@@ -13,6 +13,7 @@ import json
 import time
 import uuid
 
+from src.A_memorix.core.retrieval.dual_path import summarize_retrieval_logs
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import (
@@ -310,14 +311,22 @@ class MaisakaReasoningEngine:
                 return ""
 
         async def build_profile_messages() -> list[str]:
+            started = time.perf_counter()
             try:
-                return await build_person_profile_injection_messages(
-                    anchor_message=profile_message,
-                    pending_messages=source_messages,
-                )
+                with summarize_retrieval_logs() as retrieval:
+                    profile_messages = await build_person_profile_injection_messages(
+                        anchor_message=profile_message,
+                        pending_messages=source_messages,
+                    )
             except Exception as exc:
                 logger.debug(f"{self._runtime.log_prefix} 人物画像自动注入失败，已跳过: {exc}")
                 return []
+            if retrieval.query_count:
+                logger.info(
+                    f"{self._runtime.log_prefix} 人物画像自动注入准备完成，"
+                    f"按别名检索 {retrieval.query_count} 次，耗时 {time.perf_counter() - started:.2f} 秒"
+                )
+            return profile_messages
 
         async def build_image_memory_message() -> str:
             try:
