@@ -146,7 +146,9 @@ def measure_request_sections(
         elif isinstance(item, FunctionCallOutputItem):
             tool_name = item.tool_name or call_names.get(item.call_id)
             section = (
-                SECTION_FORWARD_MESSAGES if item.success and tool_name == "view_forward_message" else SECTION_TOOL_RESULTS
+                SECTION_FORWARD_MESSAGES
+                if item.success and tool_name == "view_forward_message"
+                else SECTION_TOOL_RESULTS
             )
         chars = measure_item_chars(item)
         if chars or section != SECTION_MESSAGES:

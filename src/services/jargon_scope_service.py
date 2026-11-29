@@ -35,8 +35,11 @@ def scope_row(session: Session, content: str, kind: str, target: str) -> Optiona
 def effective_scope_ids(chat: str, groups: List[str]) -> Select:
     """在聊天所属的学习作用域和单独的全局词库中选择生效版本。"""
     version = read_jargons(chats=[chat]) if not groups else Jargon
-    owner = (and_(version.scope_kind == "group", col(version.scope_id).in_(groups)) if groups
-             else and_(version.scope_kind == "chat", version.scope_id == chat))
+    owner = (
+        and_(version.scope_kind == "group", col(version.scope_id).in_(groups))
+        if groups
+        else and_(version.scope_kind == "chat", version.scope_id == chat)
+    )
     eligible = or_(owner, version.scope_kind == "global")
     decided = or_(
         col(version.is_jargon).is_(False), and_(col(version.is_jargon).is_(True), func.trim(version.meaning) != "")

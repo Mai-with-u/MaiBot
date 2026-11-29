@@ -109,4 +109,6 @@ def migrate_v57_to_v63(context: MigrationExecutionContext) -> None:
 
     db.exec_driver_sql("ALTER TABLE jargons ADD COLUMN allow_update BOOLEAN NOT NULL DEFAULT 1")
     db.exec_driver_sql("UPDATE jargons SET allow_update=0 WHERE created_by='MANUAL'")
-    db.exec_driver_sql("UPDATE jargons SET is_complete=0 WHERE scope_kind='global' AND archived=0 AND allow_update AND is_complete")
+    db.exec_driver_sql(
+        "UPDATE jargons SET is_complete=0 WHERE scope_kind='global' AND archived=0 AND allow_update AND is_complete"
+    )
