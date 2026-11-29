@@ -15,7 +15,11 @@ import json
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Jargon
 from src.common.database.jargon_snapshots import inherit_contributed_words
-from src.common.database.jargon_scope_transfers import inherit_configured_groups, inherit_scope_members, stored_jargon_members
+from src.common.database.jargon_scope_transfers import (
+    inherit_configured_groups,
+    inherit_scope_members,
+    stored_jargon_members,
+)
 from src.common.database.sharing_models import (
     SharingGroup,
     SharingGroupCapability,
@@ -252,14 +256,20 @@ def jargon_group_overlap(left: Dict[str, Any], right: Dict[str, Any]) -> Optiona
         return "覆盖所有聊天"
     for a in left["rules"]:
         for b in right["rules"]:
-            if all(a[key] == b[key] or wildcard in (a[key], b[key])
-                   for key, wildcard in (("platform", "*"), ("item_id", "*"), ("rule_type", "all"))):
-                return f"{a['platform']}/{a['item_id']}/{a['rule_type']} ↔ {b['platform']}/{b['item_id']}/{b['rule_type']}"
+            if all(
+                a[key] == b[key] or wildcard in (a[key], b[key])
+                for key, wildcard in (("platform", "*"), ("item_id", "*"), ("rule_type", "all"))
+            ):
+                return (
+                    f"{a['platform']}/{a['item_id']}/{a['rule_type']} ↔ {b['platform']}/{b['item_id']}/{b['rule_type']}"
+                )
     common = resolved_members(left) & resolved_members(right)
     return min(common) if common else None
 
 
-def _transfer_changed_members(session: Session, group_id: str, joined: Set[str], left: Set[str], *, was_global: bool) -> None:
+def _transfer_changed_members(
+    session: Session, group_id: str, joined: Set[str], left: Set[str], *, was_global: bool
+) -> None:
     from .jargon_scope_service import assign_deferred_learning
 
     db = session.connection()
@@ -283,8 +293,11 @@ def _transfer_changed_members(session: Session, group_id: str, joined: Set[str],
 
 
 def _global_jargon(group: Dict[str, Any]) -> bool:
-    return bool(group["enabled"] and group["capabilities"].get("jargon") and
-                {"platform": "*", "item_id": "*", "rule_type": "all"} in group["rules"])
+    return bool(
+        group["enabled"]
+        and group["capabilities"].get("jargon")
+        and {"platform": "*", "item_id": "*", "rule_type": "all"} in group["rules"]
+    )
 
 
 def _departing_scope_members(session: Session, group: Dict[str, Any], keeps_global: bool = False) -> Set[str]:
@@ -293,11 +306,18 @@ def _departing_scope_members(session: Session, group: Dict[str, Any], keeps_glob
     chats = resolved_members(group)
     if not keeps_global and _global_jargon(group):
         # 历史来源可能已无聊天元数据，冲突期的线索也需要重新分配。
-        chats.update(session.connection().exec_driver_sql("""
+        chats.update(
+            session.connection()
+            .exec_driver_sql(
+                """
             SELECT DISTINCT o.value FROM jargons g JOIN json_each(g.contributing_chats) o
             WHERE g.archived=0 AND g.scope_kind='group' AND g.scope_id=?
             UNION SELECT source_session_id FROM jargon_deferred_learning
-        """, (group["id"],)).scalars())
+        """,
+                (group["id"],),
+            )
+            .scalars()
+        )
     return chats
 
 
@@ -316,14 +336,18 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
             for session_id in set(data.member_ids) - existing_ids:
                 if chat_manager.get_existing_session_by_session_id(session_id) is None:
                     raise ValueError(f"聊天流不存在：{session_id}")
-            global_jargon = data.enabled and data.capabilities.get("jargon", False) and any(
-                r.platform == "*" and r.item_id == "*" and r.rule_type == "all" for r in data.rules
+            global_jargon = (
+                data.enabled
+                and data.capabilities.get("jargon", False)
+                and any(r.platform == "*" and r.item_id == "*" and r.rule_type == "all" for r in data.rules)
             )
             before = _departing_scope_members(session, current, keeps_global=global_jargon) if current else set()
             after = set()
             if data.enabled and data.capabilities.get("jargon"):
                 candidate = data.model_dump()
-                candidate["resolved_ids"] = set(data.member_ids).union(*(_rule_ids(rule) for rule in candidate["rules"]))
+                candidate["resolved_ids"] = set(data.member_ids).union(
+                    *(_rule_ids(rule) for rule in candidate["rules"])
+                )
                 after = resolved_members(candidate)
                 for other in groups:
                     if other["id"] != group_id and other["enabled"] and other["capabilities"].get("jargon"):
@@ -371,11 +395,19 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
             session.flush()
             if global_jargon:
                 after.update(chat for owner, chat in stored_jargon_members(session.connection()) if owner == group_id)
-            _transfer_changed_members(session, group_id, after - before, before - after,
-                                      was_global=current is not None and _global_jargon(current))
+            _transfer_changed_members(
+                session,
+                group_id,
+                after - before,
+                before - after,
+                was_global=current is not None and _global_jargon(current),
+            )
             if not (data.enabled and data.capabilities.get("jargon")):
-                session.exec(update(Jargon).where(Jargon.scope_kind == "group", Jargon.scope_id == group_id,
-                                                  col(Jargon.archived).is_(False)).values(archived=True, revision=Jargon.revision + 1))
+                session.exec(
+                    update(Jargon)
+                    .where(Jargon.scope_kind == "group", Jargon.scope_id == group_id, col(Jargon.archived).is_(False))
+                    .values(archived=True, revision=Jargon.revision + 1)
+                )
         _load_snapshot()
         return next(group for group in list_groups() if group["id"] == group_id)
 
@@ -395,7 +427,10 @@ def delete_group(group_id: str, revision: int) -> None:
             for model in (SharingGroupMember, SharingGroupRule, SharingGroupCapability):
                 session.execute(delete(model).where(model.group_id == group_id))
             _transfer_changed_members(session, group_id, set(), members, was_global=_global_jargon(current))
-            session.exec(update(Jargon).where(Jargon.scope_kind == "group", Jargon.scope_id == group_id,
-                                              col(Jargon.archived).is_(False)).values(archived=True, revision=Jargon.revision + 1))
+            session.exec(
+                update(Jargon)
+                .where(Jargon.scope_kind == "group", Jargon.scope_id == group_id, col(Jargon.archived).is_(False))
+                .values(archived=True, revision=Jargon.revision + 1)
+            )
             session.delete(group)
         _load_snapshot()

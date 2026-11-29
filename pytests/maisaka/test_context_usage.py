@@ -153,7 +153,9 @@ def test_forward_preview_and_expanded_result_are_counted_once() -> None:
             FunctionCallItem(meta=meta, tool_call=call),
             FunctionCallOutputItem(meta=meta, call_id="forward", output="展开内容"),
             FunctionCallOutputItem(meta=meta, call_id="other", tool_name="lookup", output="结果"),
-            FunctionCallOutputItem(meta=meta, call_id="failed", tool_name="view_forward_message", success=False, output="失败"),
+            FunctionCallOutputItem(
+                meta=meta, call_id="failed", tool_name="view_forward_message", success=False, output="失败"
+            ),
         ],
         history_item_count=6,
         history_sections={preview.meta.item_id: SECTION_FORWARD_MESSAGES},
