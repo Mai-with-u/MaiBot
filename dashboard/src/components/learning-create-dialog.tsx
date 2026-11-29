@@ -2,6 +2,11 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowLeft, BookOpen, Loader2, PenLine } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
+import type { JargonConflictAction, JargonImportConflict } from '@/types/jargon'
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { LearningCandidateRow } from '@/components/learning-candidate-row'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -16,6 +21,7 @@ import {
 } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { MultiSelect } from '@/components/ui/multi-select'
+import { PillNav } from '@/components/ui/pill-nav'
 import { Progress } from '@/components/ui/progress'
 import {
   Select,
@@ -65,6 +71,7 @@ export function LearningCreateDialog({
   const [text, setText] = useState('')
   const [targetIds, setTargetIds] = useState<string[]>(initialTargetIds)
   const [isGlobal, setIsGlobal] = useState(false)
+  const [lockMeaning, setLockMeaning] = useState(true)
   const [chunks, setChunks] = useState<string[]>([])
   const [chunkStates, setChunkStates] = useState<ChunkState[]>([])
   const [activeChunkIndex, setActiveChunkIndex] = useState<number | null>(null)
@@ -77,6 +84,39 @@ export function LearningCreateDialog({
   const [error, setError] = useState('')
   const [importResult, setImportResult] = useState('')
   const [importedByTarget, setImportedByTarget] = useState<Record<string, Set<number>>>({})
+  const [duplicate, setDuplicate] = useState<{
+    conflict: JargonImportConflict
+    meaning: string
+    remaining: number
+  } | null>(null)
+  const [applyToAll, setApplyToAll] = useState(false)
+  const decisionRef = useRef<{
+    resolve: (decision: { action: JargonConflictAction; applyToAll: boolean }) => void
+    reject: (error: Error) => void
+  } | null>(null)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      decisionRef.current?.reject(new Error('导入已取消'))
+      decisionRef.current = null
+    }
+  }, [])
+
+  const reviewConflict = (conflict: JargonImportConflict, meaning: string, remaining: number) =>
+    new Promise<{ action: JargonConflictAction; applyToAll: boolean }>((resolve, reject) => {
+      if (!mounted.current) return reject(new Error('导入已取消'))
+      decisionRef.current = { resolve, reject }
+      setApplyToAll(false)
+      setDuplicate({ conflict, meaning, remaining })
+    })
+
+  const resolveConflict = (action: JargonConflictAction, remember = false) => {
+    decisionRef.current?.resolve({ action, applyToAll: remember })
+    decisionRef.current = null
+    setDuplicate(null)
+  }
   const stopRequested = useRef(false)
   const learningBusy = useRef(false)
   const importBusy = useRef(false)
@@ -132,6 +172,7 @@ export function LearningCreateDialog({
     setError('')
     setImportResult('')
     setImportedByTarget({})
+    setLockMeaning(true)
   }
 
   const learn = async (retryIndices?: number[]) => {
@@ -200,12 +241,12 @@ export function LearningCreateDialog({
     setImporting(true)
     setError('')
     try {
-      const result = await importLearningCandidates(
-        kind,
-        isGlobal ? [] : validTargetIds,
-        selectedIndices.map((index) => editedCandidates[index]),
-        isGlobal
-      )
+      const targets = isGlobal ? [] : validTargetIds
+      const items = selectedIndices.map((index) => editedCandidates[index])
+      const result =
+        kind === 'jargon'
+          ? await importLearningCandidates(kind, targets, items, isGlobal, reviewConflict, lockMeaning)
+          : await importLearningCandidates(kind, targets, items, isGlobal)
       if (!result.success) throw new Error(result.message)
       onSuccess(isGlobal)
       const message = `成功导入 ${result.imported_count} 条，跳过重复 ${result.skipped_count} 条，失败 ${result.failed_count} 条`
@@ -234,7 +275,15 @@ export function LearningCreateDialog({
 
   const changeOpen = (next: boolean) => {
     if (learningBusy.current || importBusy.current) return
-    if (!next) setMode(initialMode)
+    if (!next) {
+      setMode(initialMode)
+      if (importResult) {
+        resetLearning()
+        setText('')
+        setTargetIds(initialTargetIds)
+        setIsGlobal(false)
+      }
+    }
     onOpenChange(next)
   }
 
@@ -254,14 +303,14 @@ export function LearningCreateDialog({
               : '粘贴文段，已学到的结果可随时勾选导入，失败段可单独重试。'}
           </DialogDescription>
         </DialogHeader>
-        <DialogBody>
+        <DialogBody type="auto">
           {mode === 'choose' ? (
             <div className="grid gap-3 sm:grid-cols-2">
               <button
                 type="button"
                 className="hover:bg-accent focus-visible:ring-ring flex flex-col items-start gap-3 rounded-lg border p-5 text-left outline-none focus-visible:ring-2"
                 onClick={() => {
-                  onOpenChange(false)
+                  changeOpen(false)
                   onManual()
                 }}
               >
@@ -341,29 +390,26 @@ export function LearningCreateDialog({
               {candidates.length > 0 && (
                 <>
                   <div className="space-y-2">
-                    <div role="group" aria-label="导入范围" className="flex flex-wrap gap-2">
-                      <Button
-                        variant={isGlobal ? 'outline' : 'default'}
-                        size="sm"
-                        aria-pressed={!isGlobal}
-                        disabled={importing}
-                        onClick={() => setIsGlobal(false)}
-                      >
-                        指定聊天
-                      </Button>
-                      <Button
-                        variant={isGlobal ? 'default' : 'outline'}
-                        size="sm"
-                        aria-pressed={isGlobal}
-                        disabled={importing}
-                        onClick={() => setIsGlobal(true)}
-                      >
-                        全局（所有聊天）
-                      </Button>
-                    </div>
+                    <PillNav<'scoped' | 'global'>
+                      variant="segmented"
+                      size="sm"
+                      ariaLabel="导入范围"
+                      value={isGlobal ? 'global' : 'scoped'}
+                      onChange={(value) => setIsGlobal(value === 'global')}
+                      options={[
+                        { value: 'scoped', label: '指定聊天', disabled: importing },
+                        {
+                          value: 'global',
+                          label: kind === 'jargon' ? '通用词库' : '全局（所有聊天）',
+                          disabled: importing,
+                        },
+                      ]}
+                    />
                     {isGlobal ? (
                       <p className="text-muted-foreground text-xs">
-                        所有现有及以后新增的聊天均可使用，仍遵守各聊天的使用开关。
+                        {kind === 'jargon'
+                          ? '所有启用黑话的聊天都可使用此释义。'
+                          : '所有现有及以后新增的聊天均可使用，仍遵守各聊天的使用开关。'}
                       </p>
                     ) : (
                       <>
@@ -436,6 +482,13 @@ export function LearningCreateDialog({
                       />
                       全选
                     </label>
+                    {kind === 'jargon' && (
+                      <Label className="flex items-center gap-2">
+                        <Checkbox checked={lockMeaning} disabled={importing}
+                          onCheckedChange={(checked) => setLockMeaning(checked === true)} />
+                        锁定含义
+                      </Label>
+                    )}
                     <span className="text-muted-foreground">
                       已选 {selectedIndices.length} / {availableIndices.length} 条
                     </span>
@@ -582,6 +635,40 @@ export function LearningCreateDialog({
             </Button>
           )}
         </DialogFooter>
+        <AlertDialog open={duplicate !== null} onOpenChange={(next) => { if (!next) resolveConflict('skip') }}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>「{duplicate?.conflict.content}」已有释义</AlertDialogTitle>
+              <AlertDialogDescription>合并会把新释义另起一段，追加到各作用域的已有释义后。</AlertDialogDescription>
+            </AlertDialogHeader>
+            {duplicate && (
+              <div className="max-h-[45vh] space-y-3 overflow-y-auto text-sm">
+                {duplicate.conflict.records.map((record) => (
+                  <div key={record.id}>
+                    <p className="text-muted-foreground">已有释义 · {record.is_global ? '通用词库' : record.group_name ??
+                      record.session_ids.map((id) => targets.find((target) => target.value === id)?.label ?? id).join('、')}</p>
+                    <p className="whitespace-pre-wrap break-words">{record.meaning || '暂无释义'}</p>
+                  </div>
+                ))}
+                <div>
+                  <p className="text-muted-foreground">新释义</p>
+                  <p className="whitespace-pre-wrap break-words">{duplicate.meaning}</p>
+                </div>
+              </div>
+            )}
+            {duplicate && duplicate.remaining > 1 && (
+              <div className="flex items-center gap-2">
+                <Checkbox id="jargon-replace-all" checked={applyToAll} onCheckedChange={(value) => setApplyToAll(value === true)} />
+                <Label htmlFor="jargon-replace-all">应用到剩余 {duplicate.remaining} 个重复词条</Label>
+              </div>
+            )}
+            <AlertDialogFooter>
+              <AlertDialogCancel onClick={() => resolveConflict('skip', applyToAll)}>跳过此词</AlertDialogCancel>
+              <AlertDialogAction onClick={() => resolveConflict('merge', applyToAll)}>合并释义</AlertDialogAction>
+              <AlertDialogAction onClick={() => resolveConflict('replace', applyToAll)}>确认替换</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </DialogContent>
     </Dialog>
   )

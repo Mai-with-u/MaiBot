@@ -28,6 +28,7 @@ def install(monkeypatch) -> None:
             "get_messages_by_time_in_chat": forbidden,
             "build_readable_messages": forbidden,
         },
+        "src.services.sharing_group_service": {"resolve_scope": forbidden},
         "src.llm_models.model_client": {"__path__": []},
         "src.llm_models.model_client.base_client": {"EmbeddingRequest": UnusedHost, "client_registry": UnusedHost()},
         "src.common.data_models.llm_service_data_models": {"LLMServiceResult": UnusedHost},

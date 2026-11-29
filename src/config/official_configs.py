@@ -521,7 +521,7 @@ class TalkRulesItem(ConfigBase):
             },
         },
     )
-    """该规则下的外部查看概率，取值 0 到 1；0 不主动查看。"""
+    """该规则下的基础查看频率，取值 0 到 1；0 不主动查看。"""
 
 
 class PrivateReplyPauseRule(ConfigBase):
@@ -666,8 +666,8 @@ class ChatReplyTimingConfig(ConfigBase):
             "step": 0.001,
         },
     )
-    """群聊防抖后每批消息进入 Planner 的基础概率，不代表实际回复比例。0 不主动查看，1 每批查看。
-    Planner 开始思考后连续执行。结束思考或进入定时等待后，普通消息和静默查看都按当前基础概率判定。
+    """群聊基础查看频率。调整后的频率限制在 0 到 1，再取平方作为实际查看概率。0 不主动查看，1 每批查看。
+    Planner 开始思考后连续执行。结束思考或进入定时等待后，普通消息和静默查看都按实际查看概率判定。
     等待倒计时到期时也按当前查看概率判定一次。
     根据当前和上一轮上下文的外部消息平均接收间隔预测下一条消息。到期仍无新消息时，这段静默最多判定一次。
     """
@@ -1042,6 +1042,19 @@ class CapabilitiesConfig(ConfigBase):
     )
     """启用聊天附件登记、文件工具、插件 SDK 和 WebUI 文件入口；默认关闭，不依赖 WebUI 开关。关闭后拒绝新的文件操作，不删除已有原件。"""
 
+    load_all_tools: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "加载所有工具",
+                "en_US": "Load all tools",
+                "ja_JP": "すべてのツールを読み込む",
+            },
+            "x-widget": "switch",
+        },
+    )
+    """每轮向 Planner 加载所有已注册且当前会话可用的工具。可能略微增加输入消耗、加快反应速度，也可能略微影响工具调用准确性。"""
+
     tool_result_condense: bool = Field(
         default=False,
         json_schema_extra={
@@ -1376,7 +1389,7 @@ class AMemorixIntegrationConfig(ConfigBase):
     """每轮自动注入的人物画像数量上限"""
 
     heuristic_memory_recall_enabled: bool = Field(
-        default=False,
+        default=True,
         json_schema_extra={
             "label": {
                 "zh_CN": "启发式拉起记忆",
@@ -1833,7 +1846,7 @@ class AMemorixPluginConfig(ConfigBase):
     """记忆系统  A-Memorix"""
 
     enabled: bool = Field(
-        default=False,
+        default=True,
         json_schema_extra={
             "label": {
                 "zh_CN": "启用记忆",

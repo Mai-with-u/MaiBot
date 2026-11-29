@@ -1,6 +1,7 @@
 import { backendApi } from '@/lib/http'
 import { importExpressions } from '@/lib/expression-api'
-import { importJargons } from '@/lib/jargon-api'
+import type { JargonConflictAction, JargonImportConflict, JargonImportRequest } from '@/types/jargon'
+import { importJargons, previewJargonImport } from '@/lib/jargon-api'
 
 export type LearningKind = 'expression' | 'jargon'
 
@@ -61,7 +62,11 @@ export async function importLearningCandidates(
   kind: LearningKind,
   targetIds: string[],
   candidates: LearnedCandidate[],
-  isGlobal = false
+  isGlobal = false,
+  reviewConflict?: (
+    conflict: JargonImportConflict, meaning: string, remaining: number
+  ) => Promise<{ action: JargonConflictAction; applyToAll: boolean }>,
+  lockMeaning = true
 ) {
   if ((!isGlobal && !targetIds.length) || !candidates.length)
     throw new Error('请选择导入目标和候选')
@@ -90,18 +95,44 @@ export async function importLearningCandidates(
       })),
     })
   }
-  return importJargons({
+  const request: JargonImportRequest = {
     target_session_ids: targetIds,
     ...(isGlobal ? { is_global: true } : {}),
     conflict_strategy: 'skip',
     jargons: items.map((candidate) => ({
       content: candidate.title,
+      excerpt: candidate.evidence,
       meaning: candidate.description,
       count: 1,
       is_jargon: true,
-      is_complete: true,
+      allow_update: !lockMeaning,
+      is_complete: false,
       is_global: isGlobal,
       created_by: 'MANUAL',
     })),
-  })
+  }
+  if (reviewConflict) {
+    const meanings = new Map(items.map((item) => [item.title, item.description]))
+    if (meanings.size !== items.length) throw new Error('所选候选包含同名词条，请修改后再导入')
+    const conflicts = await previewJargonImport(request)
+    const replacements = new Map<string, JargonImportConflict['records']>()
+    const merges = new Map<string, JargonImportConflict['records']>()
+    const skips: string[] = []
+    let batchDecision: JargonConflictAction | undefined
+    for (const [index, conflict] of conflicts.entries()) {
+      let action: JargonConflictAction | undefined = batchDecision
+      if (action === undefined) {
+        const decision = await reviewConflict(conflict, meanings.get(conflict.content)!, conflicts.length - index)
+        action = decision.action
+        if (decision.applyToAll) batchDecision = action
+      }
+      if (action === 'merge') merges.set(conflict.content, conflict.records)
+      else if (action === 'replace') replacements.set(conflict.content, conflict.records)
+      else skips.push(conflict.content)
+    }
+    request.replacements = Object.fromEntries(replacements)
+    if (merges.size) request.merges = Object.fromEntries(merges)
+    request.reviewed_skips = skips
+  }
+  return importJargons(request)
 }

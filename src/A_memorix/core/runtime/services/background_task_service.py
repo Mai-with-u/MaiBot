@@ -8,6 +8,7 @@ import time
 from src.common.async_work import run_sync_work
 from src.common.logger import get_logger
 
+from ...retrieval.dual_path import summarize_retrieval_logs
 from ...utils import profile_policy
 from ...utils.async_work import cancel_and_wait_for_tasks, cancellation_safe_to_thread
 from .base import KernelServiceBase
@@ -418,17 +419,36 @@ class MemoryBackgroundTaskService(KernelServiceBase):
                     )
                     if seen_at >= cutoff
                 ][:max_refresh]
-                for person_id in candidates:
-                    try:
-                        if self._has_pending_person_profile_refresh(person_id):
+                if not candidates:
+                    continue
+
+                started_at = time.perf_counter()
+                completed = 0
+                queued = 0
+                with summarize_retrieval_logs() as retrieval:
+                    for person_id in candidates:
+                        try:
+                            if self._has_pending_person_profile_refresh(person_id):
+                                queued += 1
+                                continue
+                            profile = await self.refresh_person_profile(
+                                person_id,
+                                limit=max(4, int(self._cfg("person_profile.top_k_evidence", 12) or 12)),
+                                mark_active=False,
+                            )
+                        except Exception as exc:
+                            logger.warning("定时刷新人物画像失败", person_id=person_id, error=str(exc))
                             continue
-                        await self.refresh_person_profile(
-                            person_id,
-                            limit=max(4, int(self._cfg("person_profile.top_k_evidence", 12) or 12)),
-                            mark_active=False,
-                        )
-                    except Exception as exc:
-                        logger.warning(f"刷新人物画像失败: {exc}")
+                        if profile.get("success"):
+                            completed += 1
+                        else:
+                            logger.warning("定时刷新人物画像失败", person_id=person_id, error=profile.get("error"))
+
+                logger.info(
+                    f"人物画像定时刷新完成，检查 {len(candidates)} 人，完成 {completed} 人，"
+                    f"由队列处理 {queued} 人，失败 {len(candidates) - completed - queued} 人，"
+                    f"按别名检索 {retrieval.query_count} 次，耗时 {time.perf_counter() - started_at:.2f} 秒"
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:

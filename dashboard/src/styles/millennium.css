@@ -274,7 +274,9 @@
 
 :root[data-dashboard-style='millennium'] :is(.dashboard-button, [data-dashboard-tabs-trigger='true']) {
   font-weight: 700;
-  transition: transform 60ms ease-out, background-color 120ms ease-out;
+  transition:
+    transform var(--motion-duration-instant) var(--motion-ease),
+    background-color var(--motion-duration-fast) var(--motion-ease);
 }
 
 /* 只画一层实体边框；阴影只负责底座和顶面，不重复描线。 */
@@ -347,6 +349,53 @@
   outline: 2px solid var(--mil-on-side);
   outline-offset: 2px;
 }
+
+/* 会话工具栏沿用桌面软件的平面按钮，仅在交互时显出倒角。 */
+:root[data-dashboard-style='millennium'] .observation-toolbar {
+  & :is([data-conversation-header-tools], [data-conversation-header-actions]) {
+    gap: 2px;
+    align-items: center;
+    position: relative;
+    padding-block: 3px 6px;
+
+    & > [data-dashboard-separator] { display: block; }
+  }
+
+  & [data-conversation-header-tools]::before {
+    content: '';
+    width: 6px;
+    height: 16px;
+    margin-inline-end: 4px;
+    background: radial-gradient(circle at 1px 1px, var(--mil-vent) 1px, transparent 1px) 0 0 / 3px 4px;
+  }
+
+  & :is([data-conversation-header-tools], [data-conversation-header-actions]) .dashboard-button {
+    gap: 6px;
+    padding-block: 0;
+    border: 0;
+    color: var(--mil-ink);
+    background: transparent;
+    box-shadow: none;
+    transform: none;
+
+    &:hover:not(:disabled) {
+      background-color: var(--mil-key-hover);
+      box-shadow: inset 1px 1px var(--mil-hi), inset -1px -1px var(--mil-lo);
+    }
+
+    &:is([aria-pressed='true'], [data-state='open'], :active):not(:disabled) {
+      background-color: color-mix(in srgb, var(--mil-key-side) 32%, transparent);
+      box-shadow: inset 1px 1px var(--mil-lo), inset -1px -1px var(--mil-hi);
+    }
+  }
+
+  & .pixel-icon { display: inline-block; }
+  & .pixel-icon + svg { display: none; }
+  & [data-auto-scroll='false'] > .pixel-icon { filter: grayscale(1); }
+}
+
+/* 其他主题的工具栏继续显示各自的线条图标。 */
+.observation-toolbar .pixel-icon { display: none; }
 
 /* ---------- 下沉屏幕：输入框、多行文本、下拉触发器 ---------- */
 
@@ -863,12 +912,12 @@
 
 /* 轮播时新标题从下方逐格滚入。 */
 :root[data-dashboard-style='millennium'] [data-home-news-title='true'] {
-  animation: mil-news-roll 240ms steps(4, end);
+  animation: mil-news-roll var(--motion-duration-slow) steps(4, end);
 }
 
 :root[data-dashboard-style='millennium'] [data-home-news-open='true'] > svg {
   color: var(--mil-on);
-  transition: transform 120ms steps(2, jump-none);
+  transition: transform var(--motion-duration-fast) steps(2, jump-none);
 }
 
 :root[data-dashboard-style='millennium'] [data-home-news-open='true']:is(:hover, :focus-visible) {
@@ -1259,10 +1308,12 @@
 /* ---------- 版式细节：对齐设计稿的字号与留白 ---------- */
 
 /* 页面大标题 */
-:root[data-dashboard-style='millennium'] [data-dashboard-main='true'] h1 {
-  font-size: 2.5rem;
-  font-weight: 900;
-  line-height: 1.1;
+@layer base {
+  :where(:root[data-dashboard-style='millennium'] [data-dashboard-main='true']) h1 {
+    font-size: 1.75rem;
+    font-weight: 900;
+    line-height: 1.1;
+  }
 }
 
 /* 表单标签：印在壳上的小字 */
@@ -1768,16 +1819,16 @@
   background-color: var(--mil-key);
   box-shadow: var(--mil-keycap);
   color: var(--mil-ink);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 700;
   height: 58px;
   padding-bottom: 7px;
   /* 切换标签时键帽按下 / 弹起有过渡 */
   transition:
-    background-color 0.12s steps(2),
-    box-shadow 0.12s steps(2),
-    padding 0.12s steps(2),
-    transform 0.12s steps(2);
+    background-color var(--motion-duration-fast) steps(2),
+    box-shadow var(--motion-duration-fast) steps(2),
+    padding var(--motion-duration-fast) steps(2),
+    transform var(--motion-duration-fast) steps(2);
 }
 
 :root[data-dashboard-style='millennium'] [data-mobile-tab='true'][data-active='true'] {

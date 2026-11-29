@@ -1,28 +1,29 @@
-import { useCallback, useContext, useEffect, useMemo, useState } from 'react'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { Check, ChevronsUpDown, Copy, Eye, EyeOff, Info } from 'lucide-react'
+import { Check, ChevronsUpDown, Eye, EyeOff, Info } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 
+import { MotionCollapse } from '@/components/motion'
 import { Button } from '@/components/ui/button'
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { FoldSection, FormRow, FormSection, FormUnit } from '@/components/ui/form-section'
 import { HelpTooltip } from '@/components/ui/help-tooltip'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { KeyValueEditor } from '@/components/ui/key-value-editor'
+import { Label } from '@/components/ui/label'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { CopyButton } from '@/components/ui/stateful-button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useToast } from '@/hooks/use-toast'
-import { AnimationContext } from '@/lib/animation-context'
 import { fetchModelClientTypes, type ModelClientType } from '@/lib/config-api'
 
-import { PROVIDER_TEMPLATES } from '../providerTemplates'
+import { normalizeUrl, PROVIDER_TEMPLATES } from '../providerTemplates'
 import type { APIProvider, FormErrors } from './types'
 import { validateProvider } from './utils'
 import '@/styles/provider-form.css'
 
+const BUILTIN_CLIENT_TYPES = ['openai', 'openai_responses', 'gemini', 'anthropic']
 const PROVIDER_TEMPLATE_OPTIONS = PROVIDER_TEMPLATES.filter((template) => template.id !== 'custom')
 const DEFAULT_PROVIDER_TEMPLATE = PROVIDER_TEMPLATES.find(
   (template) => template.id === 'deepseek'
@@ -65,9 +66,6 @@ export function ProviderForm({
   const [clientTypes, setClientTypes] = useState<ModelClientType[]>([])
   const [saving, setSaving] = useState(false)
   const { toast } = useToast()
-  const animationSettings = useContext(AnimationContext)
-  const reducedMotion = useReducedMotion()
-  const transitionDuration = reducedMotion || animationSettings?.enableAnimations === false ? 0 : 0.2
 
   useEffect(() => {
     if (!open) return
@@ -115,13 +113,17 @@ export function ProviderForm({
 
     // 编辑时匹配已有配置；新增时默认使用 DeepSeek 模板。
     if (editingIndex !== null && editingProvider) {
-      const matchedTemplate = PROVIDER_TEMPLATES.find(
-        (template) =>
-          template.base_url === editingProvider.base_url &&
-          (template.allowed_client_types ?? [template.client_type]).some(
-            (clientType) => clientType === editingProvider.client_type
-          )
-      )
+      const providerUrl = normalizeUrl(editingProvider.base_url)
+      const matchedTemplate = PROVIDER_TEMPLATES.find((template) => {
+        const supportedClientTypes = template.allowed_client_types ?? [template.client_type]
+        if (!supportedClientTypes.some((type) => type === editingProvider.client_type)) return false
+
+        const protocolUrl = template.baseUrlsByClientType?.[editingProvider.client_type]
+        return protocolUrl
+          ? providerUrl === protocolUrl || providerUrl === `${protocolUrl}/v1`
+          : template.base_url === editingProvider.base_url ||
+            (template.baseUrlsByClientType !== undefined && template.baseUrlPattern?.test(providerUrl) === true)
+      })
       setSelectedTemplate(matchedTemplate?.id || 'custom')
       if (matchedTemplate?.defaultApiKey) {
         setLocalProvider({ ...editingProvider, api_key: matchedTemplate.defaultApiKey })
@@ -158,14 +160,14 @@ export function ProviderForm({
     const options = [...clientTypes]
     const knownTypes = new Set(options.map((item) => item.client_type))
 
-    for (const clientType of ['openai', 'openai_responses', 'gemini', localProvider?.client_type].filter(Boolean) as string[]) {
-      if (!knownTypes.has(clientType)) {
+    for (const clientType of [...BUILTIN_CLIENT_TYPES, localProvider?.client_type]) {
+      if (clientType && !knownTypes.has(clientType)) {
         options.push({
           client_type: clientType,
           owner_plugin_id: null,
           version: '',
           description: '',
-          builtin: clientType === 'openai' || clientType === 'openai_responses' || clientType === 'gemini',
+          builtin: BUILTIN_CLIENT_TYPES.includes(clientType),
         })
         knownTypes.add(clientType)
       }
@@ -177,8 +179,9 @@ export function ProviderForm({
     const allowedClientTypes = selectedTemplateConfig?.allowed_client_types
     if (!allowedClientTypes?.length) return clientTypeOptions
 
-    const allowedClientTypeSet = new Set<string>(allowedClientTypes)
-    return clientTypeOptions.filter((item) => allowedClientTypeSet.has(item.client_type))
+    return allowedClientTypes.flatMap((clientType) =>
+      clientTypeOptions.filter((item) => item.client_type === clientType)
+    )
   }, [clientTypeOptions, selectedTemplateConfig])
 
   const handleTemplateChange = useCallback((templateId: string) => {
@@ -216,20 +219,22 @@ export function ProviderForm({
     }
   }, [handleTemplateChange, isUsingTemplate, lastTemplateId, selectedTemplate])
 
-  const copyApiKey = useCallback(async () => {
-    if (!localProvider?.api_key) return
+  const copyApiKey = useCallback(async (): Promise<boolean> => {
+    if (!localProvider?.api_key) return false
     try {
       await navigator.clipboard.writeText(localProvider.api_key)
       toast({
         title: '复制成功',
         description: 'API Key 已复制到剪贴板',
       })
+      return true
     } catch {
       toast({
         title: '复制失败',
         description: '无法访问剪贴板',
         variant: 'destructive',
       })
+      return false
     }
   }, [localProvider?.api_key, toast])
 
@@ -399,174 +404,167 @@ export function ProviderForm({
                 />
               </FormRow>
 
-              <AnimatePresence initial={false}>
-                {!isMaiReplier && (
-                  <motion.div
-                    key="provider-connection-fields"
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: 'auto', opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    transition={{ duration: transitionDuration }}
-                    className="overflow-hidden"
-                    data-provider-connection="true"
-                  >
-                    <FormRow
-                      label="基础 URL"
-                      htmlFor="base_url"
-                      required
-                      error={formErrors.base_url}
-                      data-tour="provider-url-input"
-                      labelExtra={(
-                        <HelpTooltip
-                          content={
-                            <div className="space-y-2">
-                              <p className="font-medium">API 基础地址</p>
-                              <p>提供商的 API 端点基础 URL，通常以 /v1 结尾。</p>
-                              <ul className="list-disc list-inside space-y-1 text-xs">
-                                <li><strong>OpenAI 格式：</strong>https://api.openai.com/v1</li>
-                                <li><strong>DeepSeek：</strong>https://api.deepseek.com</li>
-                                <li><strong>硅基流动：</strong>https://api.siliconflow.cn/v1</li>
-                                <li>选择模板会自动填充正确的 URL</li>
-                              </ul>
-                            </div>
-                          }
-                          side="right"
-                          maxWidth="400px"
-                        />
-                      )}
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <Input
-                          id="base_url"
-                          value={localProvider?.base_url || ''}
-                          onChange={(e) => {
-                            setLocalProvider((prev) =>
-                              prev ? { ...prev, base_url: e.target.value } : null
-                            )
-                            if (formErrors.base_url) {
-                              setFormErrors((prev) => ({ ...prev, base_url: undefined }))
-                            }
-                          }}
-                          placeholder="https://api.example.com/v1"
-                          disabled={isUsingTemplate}
-                          aria-invalid={formErrors.base_url ? true : undefined}
-                          data-provider-locked={isUsingTemplate ? 'true' : undefined}
-                          className={`min-w-0 flex-1 ${formErrors.base_url ? 'border-destructive focus-visible:ring-destructive' : ''}`}
-                        />
-                        <FormUnit data-provider-template-tag={isUsingTemplate ? 'shown' : 'hidden'} aria-hidden={!isUsingTemplate}>
-                          随模板
-                        </FormUnit>
-                      </div>
-                    </FormRow>
-
-                    <FormRow
-                      label="客户端类型"
-                      htmlFor="client_type"
-                      labelExtra={(
-                        <HelpTooltip
-                          content={
-                            <div className="space-y-2">
-                              <p className="font-medium">API 客户端类型</p>
-                              <p>指定与提供商通信时使用的 API 协议格式。</p>
-                              <ul className="list-disc list-inside space-y-1 text-xs">
-                                <li><strong>OpenAI：</strong>兼容 OpenAI API 格式的提供商</li>
-                                <li><strong>OpenAI Responses：</strong>OpenAI Responses API 原生格式</li>
-                                <li><strong>Gemini：</strong>Google Gemini 专用格式</li>
-                                <li>已加载的插件可以在这里提供新的客户端类型</li>
-                              </ul>
-                            </div>
-                          }
-                          side="right"
-                          maxWidth="350px"
-                        />
-                      )}
-                    >
-                      <Select
-                        value={localProvider?.client_type || 'openai'}
-                        onValueChange={(value) =>
-                          setLocalProvider((prev) =>
-                            prev ? { ...prev, client_type: value } : null
-                          )
+              <MotionCollapse open={!isMaiReplier}>
+                <div data-provider-connection="true">
+                  <FormRow
+                    label="基础 URL"
+                    htmlFor="base_url"
+                    required
+                    error={formErrors.base_url}
+                    data-tour="provider-url-input"
+                    labelExtra={(
+                      <HelpTooltip
+                        content={
+                          <div className="space-y-2">
+                            <p className="font-medium">API 基础地址</p>
+                            <p>提供商的 API 端点基础 URL，通常以 /v1 结尾。</p>
+                            <ul className="list-disc list-inside space-y-1 text-xs">
+                              <li><strong>OpenAI 格式：</strong>https://api.openai.com/v1</li>
+                              <li><strong>DeepSeek：</strong>https://api.deepseek.com</li>
+                              <li><strong>硅基流动：</strong>https://api.siliconflow.cn/v1</li>
+                              <li>选择模板会自动填充正确的 URL</li>
+                            </ul>
+                          </div>
                         }
-                        disabled={isClientTypeLocked}
-                      >
-                        <SelectTrigger id="client_type" data-provider-locked={isClientTypeLocked ? 'true' : undefined}>
-                          <SelectValue placeholder="选择客户端类型" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {visibleClientTypeOptions.map((item) => (
-                            <SelectItem key={item.client_type} value={item.client_type}>
-                              {item.client_type}
-                              {item.owner_plugin_id ? ` (${item.owner_plugin_id})` : ''}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </FormRow>
-
-                    <FormRow
-                      label="API Key"
-                      htmlFor="api_key"
-                      data-tour="provider-apikey-input"
-                      labelExtra={(
-                        <HelpTooltip
-                          content={
-                            <div className="space-y-2">
-                              <p className="font-medium">API 密钥</p>
-                              <p>从提供商平台获取的身份验证密钥。无鉴权服务可留空。</p>
-                              <ul className="list-disc list-inside space-y-1 text-xs">
-                                <li>通常以 <code>sk-</code> 开头</li>
-                                <li>请妥善保管，不要泄露给他人</li>
-                                <li>可以点击眼睛图标切换显示/隐藏</li>
-                                <li>点击复制图标可快速复制密钥</li>
-                              </ul>
-                            </div>
+                        side="right"
+                        maxWidth="400px"
+                      />
+                    )}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Input
+                        id="base_url"
+                        value={localProvider?.base_url || ''}
+                        onChange={(e) => {
+                          setLocalProvider((prev) =>
+                            prev ? { ...prev, base_url: e.target.value } : null
+                          )
+                          if (formErrors.base_url) {
+                            setFormErrors((prev) => ({ ...prev, base_url: undefined }))
                           }
-                          side="right"
-                          maxWidth="350px"
-                        />
-                      )}
+                        }}
+                        placeholder="https://api.example.com/v1"
+                        disabled={isUsingTemplate}
+                        aria-invalid={formErrors.base_url ? true : undefined}
+                        data-provider-locked={isUsingTemplate ? 'true' : undefined}
+                        className={`min-w-0 flex-1 ${formErrors.base_url ? 'border-destructive focus-visible:ring-destructive' : ''}`}
+                      />
+                      <FormUnit data-provider-template-tag={isUsingTemplate ? 'shown' : 'hidden'} aria-hidden={!isUsingTemplate}>
+                        随模板
+                      </FormUnit>
+                    </div>
+                  </FormRow>
+
+                  <FormRow
+                    label="客户端类型"
+                    htmlFor="client_type"
+                    labelExtra={(
+                      <HelpTooltip
+                        content={
+                          <div className="space-y-2">
+                            <p className="font-medium">API 客户端类型</p>
+                            <p>指定与提供商通信时使用的 API 协议格式。</p>
+                            <ul className="list-disc list-inside space-y-1 text-xs">
+                              <li><strong>OpenAI：</strong>兼容 OpenAI API 格式的提供商</li>
+                              <li><strong>OpenAI Responses：</strong>OpenAI Responses API 原生格式</li>
+                              <li><strong>Gemini：</strong>Google Gemini 专用格式</li>
+                              <li><strong>Anthropic Messages：</strong>Anthropic Messages API 原生格式</li>
+                              <li>已加载的插件可以在这里提供新的客户端类型</li>
+                            </ul>
+                          </div>
+                        }
+                        side="right"
+                        maxWidth="350px"
+                      />
+                    )}
+                  >
+                    <Select
+                      value={localProvider?.client_type || 'openai'}
+                      onValueChange={(value) => {
+                        const baseUrl = selectedTemplateConfig?.baseUrlsByClientType
+                          ? selectedTemplateConfig.baseUrlsByClientType[value] ?? selectedTemplateConfig.base_url
+                          : undefined
+                        setLocalProvider((prev) =>
+                          prev ? { ...prev, client_type: value, base_url: baseUrl ?? prev.base_url } : null
+                        )
+                      }}
+                      disabled={isClientTypeLocked}
                     >
-                      <div className="flex min-w-0 gap-2">
-                        <Input
-                          id="api_key"
-                          type={showApiKey ? 'text' : 'password'}
-                          value={localProvider?.api_key || ''}
-                          onChange={(e) => {
-                            setLocalProvider((prev) =>
-                              prev ? { ...prev, api_key: e.target.value } : null
-                            )
-                          }}
-                          placeholder="sk-..."
-                          className="min-w-0 flex-1"
-                        />
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="icon"
-                          className="shrink-0"
-                          onClick={() => setShowApiKey(!showApiKey)}
-                          title={showApiKey ? '隐藏密钥' : '显示密钥'}
-                          aria-label={showApiKey ? '隐藏密钥' : '显示密钥'}
-                        >
-                          {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="icon"
-                          className="shrink-0"
-                          onClick={copyApiKey}
-                          title="复制密钥"
-                          aria-label="复制密钥"
-                        >
-                          <Copy className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    </FormRow>
-                  </motion.div>
-                )}
-              </AnimatePresence>
+                      <SelectTrigger id="client_type" data-provider-locked={isClientTypeLocked ? 'true' : undefined}>
+                        <SelectValue placeholder="选择客户端类型" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {visibleClientTypeOptions.map((item) => (
+                          <SelectItem key={item.client_type} value={item.client_type}>
+                            {item.client_type === 'anthropic' ? 'Anthropic Messages' : item.client_type}
+                            {item.owner_plugin_id ? ` (${item.owner_plugin_id})` : ''}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </FormRow>
+
+                  <FormRow
+                    label="API Key"
+                    htmlFor="api_key"
+                    data-tour="provider-apikey-input"
+                    labelExtra={(
+                      <HelpTooltip
+                        content={
+                          <div className="space-y-2">
+                            <p className="font-medium">API 密钥</p>
+                            <p>从提供商平台获取的身份验证密钥。无鉴权服务可留空。</p>
+                            <ul className="list-disc list-inside space-y-1 text-xs">
+                              <li>通常以 <code>sk-</code> 开头</li>
+                              <li>请妥善保管，不要泄露给他人</li>
+                              <li>可以点击眼睛图标切换显示/隐藏</li>
+                              <li>点击复制图标可快速复制密钥</li>
+                            </ul>
+                          </div>
+                        }
+                        side="right"
+                        maxWidth="350px"
+                      />
+                    )}
+                  >
+                    <div className="flex min-w-0 gap-2">
+                      <Input
+                        id="api_key"
+                        type={showApiKey ? 'text' : 'password'}
+                        value={localProvider?.api_key || ''}
+                        onChange={(e) => {
+                          setLocalProvider((prev) =>
+                            prev ? { ...prev, api_key: e.target.value } : null
+                          )
+                        }}
+                        placeholder="sk-..."
+                        className="min-w-0 flex-1"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        className="shrink-0"
+                        onClick={() => setShowApiKey(!showApiKey)}
+                        title={showApiKey ? '隐藏密钥' : '显示密钥'}
+                        aria-label={showApiKey ? '隐藏密钥' : '显示密钥'}
+                      >
+                        {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </Button>
+                      <CopyButton
+                        iconOnly
+                        variant="outline"
+                        size="icon"
+                        className="shrink-0"
+                        onCopy={copyApiKey}
+                        title="复制密钥"
+                        aria-label="复制密钥"
+                        iconClassName="h-4 w-4"
+                      />
+                    </div>
+                  </FormRow>
+                </div>
+              </MotionCollapse>
             </FormSection>
 
             <FoldSection title="高级配置" open={advancedOpen} onOpenChange={setAdvancedOpen}>
@@ -657,9 +655,13 @@ function TemplateInfo({ description }: { description: string }) {
     <TooltipProvider delayDuration={200}>
       <Tooltip>
         <TooltipTrigger asChild>
-          <span tabIndex={0} className="ml-1 inline-flex cursor-help text-muted-foreground" aria-label={description}>
+          <button
+            type="button"
+            className="ml-1 inline-flex cursor-help border-0 bg-transparent p-0 text-muted-foreground"
+            aria-label={description}
+          >
             <Info className="h-4 w-4" />
-          </span>
+          </button>
         </TooltipTrigger>
         <TooltipContent className="z-[70] max-w-xs whitespace-pre-line">{description}</TooltipContent>
       </Tooltip>
