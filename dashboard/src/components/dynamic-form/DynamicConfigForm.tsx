@@ -287,7 +287,7 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
     const fieldPath = buildFieldPath(basePath, field.name)
     if (
       basePath === 'chat.reply_timing' && values.planner_message_steering === true &&
-      (field.name === 'message_debounce_mode' || field.name === 'private_message_debounce_mode')
+      field.name === 'message_debounce_mode'
     ) {
       field = { ...field, readOnly: true }
     }
