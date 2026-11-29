@@ -82,6 +82,11 @@ import { TaskUsageStats } from './model/components/TaskUsageStats'
 import { ThinkingProbeControls } from './model/components/ThinkingProbeControls'
 import { useModelTour, useModelFetcher, useModelConfig } from './model/hooks'
 import {
+  getEmbeddingEncodingFormat,
+  setEmbeddingEncodingFormat,
+  supportsEmbeddingEncodingFormat,
+} from './model/embeddingEncodingFormat'
+import {
   getThinkingBudget,
   getThinkingEffort,
   isThinkingEnabled,
@@ -444,6 +449,7 @@ function ModelConfigPageContent() {
   const editingModelType = editingModel?.model_type
   const editingSpeechModel = editingModel?.model_type === 'asr' || editingModel?.model_type === 'tts' ? editingModel : null
   const editingModelIsEmbedding = editingModelType === 'embedding' || editingModelType === 'image_embedding'
+  const canSetEmbeddingEncodingFormat = supportsEmbeddingEncodingFormat(editingModel, selectedProviderConfig)
   const deepSeekClientType: DeepSeekClientType | null =
     editingModelType === 'llm' && selectedThinkingTemplate?.id === 'deepseek' &&
     (selectedClientType === 'openai' || selectedClientType === 'openai_responses' || selectedClientType === 'anthropic')
@@ -1336,7 +1342,7 @@ function ModelConfigPageContent() {
               {editingIndex !== null ? '编辑模型' : editingModelType === 'tts' ? '添加语音合成模型' : editingModelType === 'asr' ? '添加语音识别' : editingModelIsEmbedding ? '添加嵌入模型' : '添加 LLM 模型'}
             </DialogTitle>
             {/* 「高级」开关浮在右上角，与 DialogContent 内置的关闭按钮同行 */}
-            {editingModelType === 'llm' && (
+            {(editingModelType === 'llm' || canSetEmbeddingEncodingFormat) && (
             <label
               htmlFor="advanced_model_settings"
               className="absolute top-4 right-12 flex cursor-pointer items-center gap-2 text-sm font-semibold"
@@ -2070,6 +2076,25 @@ function ModelConfigPageContent() {
             </>
             )}
 
+            {advancedModelSettingsVisible && canSetEmbeddingEncodingFormat && (
+              <FormRow label="向量返回格式" htmlFor="embedding_encoding_format">
+                <Select
+                  value={getEmbeddingEncodingFormat(modelExtraParams, editingModelType === 'image_embedding')}
+                  onValueChange={(value) => updateModelExtraParams((params) =>
+                    setEmbeddingEncodingFormat(params, value, editingModelType === 'image_embedding')
+                  )}
+                >
+                  <SelectTrigger id="embedding_encoding_format">
+                    <SelectValue placeholder="额外参数中的自定义值" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="default">跟随客户端默认</SelectItem>
+                    <SelectItem value="float">float（数字列表）</SelectItem>
+                    <SelectItem value="base64">base64（编码文本）</SelectItem>
+                  </SelectContent>
+                </Select>
+              </FormRow>
+            )}
             <FormRow label="额外参数">
               <Button
                 type="button"
