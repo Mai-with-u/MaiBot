@@ -1,10 +1,13 @@
 import { type UIEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useRouterState } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
+import { ActionBar } from '@/components/ui/action-bar'
 import { Button } from '@/components/ui/button'
 import { DraftNumberInput } from '@/components/ui/draft-number-input'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { PillNav } from '@/components/ui/pill-nav'
+import { StatefulButton } from '@/components/ui/stateful-button'
 import { Tabs, TabsContent } from '@/components/ui/tabs'
 import { DashboardFolderPanel, DashboardFolderTab, DashboardFolderTabBar } from '@/components/ui/dashboard-tabs'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -71,12 +74,18 @@ import { ExtraParamsDialog } from '@/components/ui/extra-params-dialog'
 import { ModelTable, ModelCardList } from './model/components'
 import { TaskAssignmentBoard } from './model/components/TaskAssignmentBoard'
 import { taskShortName } from './model/taskMeta'
+import { SpeechTemplateForm } from './model/components/SpeechTemplateForm'
 import { AddModelMenu, type ModelCreationType } from './model/components/AddModelMenu'
 import { EmbeddingBuildProgress } from './model/components/EmbeddingBuildProgress'
 import { TaskRuntimeSummary } from './model/components/TaskRuntimeSummary'
 import { TaskUsageStats } from './model/components/TaskUsageStats'
 import { ThinkingProbeControls } from './model/components/ThinkingProbeControls'
 import { useModelTour, useModelFetcher, useModelConfig } from './model/hooks'
+import {
+  getEmbeddingEncodingFormat,
+  setEmbeddingEncodingFormat,
+  supportsEmbeddingEncodingFormat,
+} from './model/embeddingEncodingFormat'
 import {
   getThinkingBudget,
   getThinkingEffort,
@@ -90,6 +99,7 @@ import {
 import { findTemplateByBaseUrl, resolveThinkingFormatForModel } from './providerTemplates'
 import {
   getDeepSeekReasoningEffort,
+  getDeepSeekSearchTool,
   isDeepSeekThinkingEnabled,
   isDeepSeekWebSearchEnabled,
   setDeepSeekReasoningEffort,
@@ -150,6 +160,7 @@ function ModelConfigPageContent() {
 
   // 核心领域 hook：models / apiProviders / model_task_config 三份草稿及其全部编排
   const mc = useModelConfig()
+  const [speechProviderDraft, setSpeechProviderDraft] = useState<APIProvider | null>(null)
   const [webSearchEditor, setWebSearchEditor] = useState<{ name: string | null } | null>(null)
   const {
     // 草稿态
@@ -247,7 +258,7 @@ function ModelConfigPageContent() {
       filteredModels.filter((model) => {
         if (modelKindFilter === 'used') return isModelUsed(model.name)
         if (modelKindFilter === 'visual') return model.model_type === 'llm' && Boolean(model.visual)
-        if (modelKindFilter === 'embedding') return model.model_type !== 'llm'
+        if (modelKindFilter === 'embedding') return model.model_type === 'embedding' || model.model_type === 'image_embedding'
         return true
       }),
     [filteredModels, isModelUsed, modelKindFilter]
@@ -432,20 +443,22 @@ function ModelConfigPageContent() {
     ? getProviderConfig(editingModel.api_provider)
     : undefined
   const selectedClientType = selectedProviderConfig?.client_type
-  const selectedThinkingTemplate = findTemplateByBaseUrl(selectedProviderConfig?.base_url ?? '')
+  const selectedThinkingTemplate = findTemplateByBaseUrl(selectedProviderConfig?.base_url ?? '', selectedClientType)
   const [thinkingProbeRunning, setThinkingProbeRunning] = useState(false)
   const modelExtraParams = editingModel?.extra_params || {}
   const editingModelType = editingModel?.model_type
+  const editingSpeechModel = editingModel?.model_type === 'asr' || editingModel?.model_type === 'tts' ? editingModel : null
   const editingModelIsEmbedding = editingModelType === 'embedding' || editingModelType === 'image_embedding'
+  const canSetEmbeddingEncodingFormat = supportsEmbeddingEncodingFormat(editingModel, selectedProviderConfig)
   const deepSeekClientType: DeepSeekClientType | null =
-    !editingModelIsEmbedding && selectedThinkingTemplate?.id === 'deepseek' &&
-    (selectedClientType === 'openai' || selectedClientType === 'openai_responses')
+    editingModelType === 'llm' && selectedThinkingTemplate?.id === 'deepseek' &&
+    (selectedClientType === 'openai' || selectedClientType === 'openai_responses' || selectedClientType === 'anthropic')
       ? selectedClientType
       : null
   // 预置思考格式直接匹配当前提供商地址；无预置时显示自动测试入口。
   // DeepSeek 有专用段（含 Responses 客户端的 reasoning.effort 与联网搜索），不走通用开关
   const thinkingFormatActive: ThinkingFormatConfig | null =
-    !editingModelIsEmbedding && selectedThinkingTemplate?.id !== 'deepseek'
+    editingModelType === 'llm' && selectedThinkingTemplate?.id !== 'deepseek'
       ? resolveThinkingFormatForModel(selectedThinkingTemplate, editingModel?.model_identifier ?? '')
       : null
   const thinkingEnabled = thinkingFormatActive
@@ -467,9 +480,15 @@ function ModelConfigPageContent() {
   const thinkingExtraParamsError = thinkingFormatActive
     ? validateThinkingParams(modelExtraParams, thinkingFormatActive)
     : null
-  const deepSeekWebSearchEnabled = deepSeekClientType === 'openai_responses'
-    ? isDeepSeekWebSearchEnabled(modelExtraParams)
-    : false
+  const modelIdentifier = editingModel?.model_identifier.trim() ?? ''
+  const deepSeekSearchTool = deepSeekClientType ? getDeepSeekSearchTool(modelIdentifier, deepSeekClientType) : null
+  const deepSeekWebSearchEnabled = isDeepSeekWebSearchEnabled(modelExtraParams)
+  const deepSeekSearchHint = deepSeekSearchTool
+    ? `由 DeepSeek 在服务端搜索（${deepSeekSearchTool}）`
+    : deepSeekClientType === 'anthropic' ? '当前客户端未接入 DeepSeek 联网搜索'
+      : !modelIdentifier ? '先选择模型标识符'
+        : modelIdentifier === 'deepseek-v4-pro' ? 'DeepSeek V4 Pro 的联网搜索需要 Responses API'
+          : '当前模型未提供原生联网搜索'
   const deepSeekThinkingEnabled = deepSeekClientType
     ? isDeepSeekThinkingEnabled(modelExtraParams, deepSeekClientType)
     : false
@@ -477,7 +496,7 @@ function ModelConfigPageContent() {
     ? getDeepSeekReasoningEffort(modelExtraParams, deepSeekClientType)
     : 'high'
   const deepSeekExtraParamsError = deepSeekClientType
-    ? validateDeepSeekExtraParams(modelExtraParams, deepSeekClientType)
+    ? validateDeepSeekExtraParams(modelExtraParams, deepSeekClientType, deepSeekSearchTool)
     : null
   const deepSeekToolsInvalid =
     modelExtraParams.tools !== undefined && !Array.isArray(modelExtraParams.tools)
@@ -509,6 +528,7 @@ function ModelConfigPageContent() {
     preferredProvider?: string,
     modelType: ModelInfo['model_type'] = 'llm'
   ) => {
+    setSpeechProviderDraft(null)
     setModelNameTouched(false)
     mc.openEditDialog(model, index, () => setAdvancedModelSettingsVisible(false), preferredProvider, modelType)
   }
@@ -530,10 +550,10 @@ function ModelConfigPageContent() {
 
   // 当选择的提供商变化时，获取模型列表
   useEffect(() => {
-    if (editDialogOpen && editingModel?.api_provider) {
+    if (editDialogOpen && !editingSpeechModel && editingModel?.api_provider) {
       fetchModelsForProvider(editingModel.api_provider)
     }
-  }, [editDialogOpen, editingModel?.api_provider, fetchModelsForProvider])
+  }, [editDialogOpen, editingSpeechModel, editingModel?.api_provider, fetchModelsForProvider])
 
   const handleActiveTabChange = (value: string) => {
     const nextTab = MODEL_CONFIG_TABS.includes(value as ModelConfigTab)
@@ -690,47 +710,49 @@ function ModelConfigPageContent() {
                 模型库
               </DashboardFolderTab>
             </DashboardFolderTabBar>
-            <div className="flex w-full min-w-0 items-center gap-2 pb-2 sm:ml-auto sm:w-auto">
-              <SplitDropdownSelect
-                value="active"
-                label="Bot 任务配置副本"
-                controlSize="sm"
-                icon={<History />}
-                className="flex-1 sm:w-[190px] sm:flex-none"
-                disabled={versionsLoading || saving || autoSaving || Boolean(switchingConfigVersion)}
-                onValueChange={(value) => {
-                  if (value !== 'active') {
-                    void handleSwitchConfigVersion(value)
-                  }
-                }}
-                options={[
-                  { value: 'active', label: activeConfigVersion?.label || '默认配置' },
-                  ...configVersions.map((version) => ({
-                    value: version.id,
-                    label: version.label,
-                    description: formatVersionTime(version.modified_at),
-                    disabled: !version.valid,
-                  })),
-                ]}
-                actions={[
-                  {
-                    id: 'save',
-                    label: '保存副本',
-                    ariaLabel: '保存当前配置副本',
-                    icon: creatingConfigVersion ? <Loader2 className="animate-spin" /> : <Copy />,
-                    disabled: saving || autoSaving || creatingConfigVersion,
-                    onSelect: () => setCreateVersionDialogOpen(true),
-                  },
-                  {
-                    id: 'manage',
-                    label: '管理副本',
-                    ariaLabel: '管理配置副本',
-                    icon: <History />,
-                    onSelect: () => setManageVersionsDialogOpen(true),
-                  },
-                ]}
-              />
-            </div>
+            {activeTab === 'tasks' && (
+              <div className="flex w-full min-w-0 items-center gap-2 pb-2 sm:ml-auto sm:w-auto">
+                <SplitDropdownSelect
+                  value="active"
+                  label="分工方案"
+                  controlSize="sm"
+                  icon={<History />}
+                  className="flex-1 sm:w-[190px] sm:flex-none"
+                  disabled={versionsLoading || saving || autoSaving || Boolean(switchingConfigVersion)}
+                  onValueChange={(value) => {
+                    if (value !== 'active') {
+                      void handleSwitchConfigVersion(value)
+                    }
+                  }}
+                  options={[
+                    { value: 'active', label: activeConfigVersion?.label || '默认配置' },
+                    ...configVersions.map((version) => ({
+                      value: version.id,
+                      label: version.label,
+                      description: formatVersionTime(version.modified_at),
+                      disabled: !version.valid,
+                    })),
+                  ]}
+                  actions={[
+                    {
+                      id: 'save',
+                      label: '保存方案',
+                      ariaLabel: '保存当前分工方案',
+                      icon: creatingConfigVersion ? <Loader2 className="animate-spin" /> : <Copy />,
+                      disabled: saving || autoSaving || creatingConfigVersion,
+                      onSelect: () => setCreateVersionDialogOpen(true),
+                    },
+                    {
+                      id: 'manage',
+                      label: '管理方案',
+                      ariaLabel: '管理分工方案',
+                      icon: <History />,
+                      onSelect: () => setManageVersionsDialogOpen(true),
+                    },
+                  ]}
+                />
+              </div>
+            )}
           </div>
           {/* 厂商与模型合并配置视图 */}
           <TabsContent
@@ -774,19 +796,16 @@ function ModelConfigPageContent() {
           <div data-library-label="true" data-model-library-toolbar="true" className="flex-wrap gap-y-2">
             <b>MODELS</b>
             <h2>模型列表</h2>
-            <div role="group" aria-label="筛选模型" data-library-filters="true" className="ml-1">
-              {MODEL_KIND_FILTERS.map((item) => (
-                <Button
-                  key={item.value}
-                  type="button"
-                  size="xs"
-                  variant={modelKindFilter === item.value ? 'default' : 'outline'}
-                  aria-pressed={modelKindFilter === item.value}
-                  onClick={() => setModelKindFilter(item.value)}
-                >
-                  {item.label}
-                </Button>
-              ))}
+            <div data-library-filters="true" className="ml-1 min-w-0">
+              <PillNav<ModelKindFilter>
+                variant="segmented"
+                size="xs"
+                scrollable
+                ariaLabel="筛选模型"
+                value={modelKindFilter}
+                onChange={setModelKindFilter}
+                options={MODEL_KIND_FILTERS}
+              />
             </div>
             <div data-model-library-filter-select="true">
               <Select value={modelKindFilter} onValueChange={(value) => setModelKindFilter(value as ModelKindFilter)}>
@@ -817,18 +836,6 @@ function ModelConfigPageContent() {
                   className="pl-8"
                 />
               </div>
-              {selectedModels.size > 0 && (
-                <Button
-                  onClick={openBatchDeleteDialog}
-                  size="sm"
-                  variant="destructive"
-                  className="shrink-0"
-                  aria-label={`批量删除 (${selectedModels.size})`}
-                >
-                  <Trash2 className="h-4 w-4" strokeWidth={2} fill="none" />
-                  <span data-model-library-batch-label="true">批量删除</span> ({selectedModels.size})
-                </Button>
-              )}
               <AddModelMenu
                 onAdd={openAddModelDialog}
                 disabled={apiProviders.length === 0}
@@ -964,10 +971,23 @@ function ModelConfigPageContent() {
               fallbackLabel={(field) => resolveFieldLabel(field, i18n.language)}
               renderExtra={(task) => (
                 <>
+                  {(task === 'voice' || task === 'tts') && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => {
+                        setTaskDrawerTask(null)
+                        handleActiveTabChange('configuration')
+                        openAddModelDialog(task === 'tts' ? 'tts' : 'asr')
+                      }}
+                    >
+                      {task === 'tts' ? '添加语音合成模型' : '添加语音识别模型'}
+                    </Button>
+                  )}
                   {task === 'embedding' && (
                     <EmbeddingBuildProgress selectedEmbeddingModel={taskConfig.embedding?.model_list[0] ?? ''} />
                   )}
-                  {task !== 'web_search' && (taskConfig[task]?.model_list.length ?? 0) > 0 && (
+                  {task !== 'web_search' && task !== 'tts' && (taskConfig[task]?.model_list.length ?? 0) > 0 && (
                     <TaskUsageStats
                       key={task}
                       taskName={task}
@@ -993,18 +1013,18 @@ function ModelConfigPageContent() {
       <Dialog open={createVersionDialogOpen} onOpenChange={setCreateVersionDialogOpen}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>保存Bot 任务配置副本</DialogTitle>
+            <DialogTitle>保存分工方案</DialogTitle>
             <DialogDescription>
-              当前启用的 model_config.toml 会复制到 config/versions/model，之后可随时切换回来。
+              保存当前 Bot 各项任务的模型选择和参数，之后可以切换回来。
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-2">
-            <Label htmlFor="model_config_version_label">副本名称</Label>
+            <Label htmlFor="model_config_version_label">方案名称</Label>
             <Input
               id="model_config_version_label"
               value={newVersionLabel}
               onChange={(event) => setNewVersionLabel(event.target.value)}
-              placeholder="例如：生产环境Bot 任务配置副本"
+              placeholder="例如：日常聊天"
               maxLength={80}
             />
           </div>
@@ -1022,7 +1042,7 @@ function ModelConfigPageContent() {
               disabled={creatingConfigVersion}
               onClick={handleCreateVersion}
             >
-              {creatingConfigVersion ? '保存中...' : '保存副本'}
+              {creatingConfigVersion ? '保存中...' : '保存方案'}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1031,9 +1051,9 @@ function ModelConfigPageContent() {
       <Dialog open={manageVersionsDialogOpen} onOpenChange={setManageVersionsDialogOpen}>
         <DialogContent className="max-w-[95vw] sm:max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Bot 任务配置副本</DialogTitle>
+            <DialogTitle>分工方案</DialogTitle>
             <DialogDescription>
-              副本保存当前 Bot 的任务选择和参数，不包含公共供应商、模型与联网服务定义；切换前会自动归档当前配置。
+              切换时会自动保存当前分工方案。所有方案共用同一个模型库。
             </DialogDescription>
           </DialogHeader>
           <DialogBody viewportClassName="max-h-[60vh] pr-3 sm:pr-4">
@@ -1050,7 +1070,7 @@ function ModelConfigPageContent() {
 
               {configVersions.length === 0 ? (
                 <div className="rounded-md border border-dashed px-3 py-6 text-center text-sm text-muted-foreground">
-                  暂无未启用副本
+                  暂无其他分工方案
                 </div>
               ) : (
                 configVersions.map((version) => (
@@ -1082,7 +1102,7 @@ function ModelConfigPageContent() {
                         variant="destructive"
                         size="icon"
                         className="h-9 w-9"
-                        aria-label={`删除副本 ${version.label}`}
+                        aria-label={`删除方案 ${version.label}`}
                         onClick={() => setDeletingVersionId(version.id)}
                       >
                         <Trash2 className="h-4 w-4" />
@@ -1319,10 +1339,10 @@ function ModelConfigPageContent() {
         >
           <DialogHeader>
             <DialogTitle>
-              {editingIndex !== null ? '编辑模型' : editingModelIsEmbedding ? '添加嵌入模型' : '添加 LLM 模型'}
+              {editingIndex !== null ? '编辑模型' : editingModelType === 'tts' ? '添加语音合成模型' : editingModelType === 'asr' ? '添加语音识别' : editingModelIsEmbedding ? '添加嵌入模型' : '添加 LLM 模型'}
             </DialogTitle>
             {/* 「高级」开关浮在右上角，与 DialogContent 内置的关闭按钮同行 */}
-            {!editingModelIsEmbedding && (
+            {(editingModelType === 'llm' || canSetEmbeddingEncodingFormat) && (
             <label
               htmlFor="advanced_model_settings"
               className="absolute top-4 right-12 flex cursor-pointer items-center gap-2 text-sm font-semibold"
@@ -1338,6 +1358,15 @@ function ModelConfigPageContent() {
           </DialogHeader>
 
           <DialogBody type="auto" data-form-scroll="true" viewportClassName="min-h-0 flex-1 pr-0 [&>div]:!block">
+          {editingSpeechModel ? (
+            <SpeechTemplateForm model={editingSpeechModel} providers={apiProviders} errors={formErrors} draftProvider={speechProviderDraft}
+              onCreateProvider={(provider) => saveProviderEdit(provider, null)}
+              onChange={(next, draft) => {
+                setEditingModel(next)
+                setSpeechProviderDraft(draft)
+                setFormErrors({})
+              }} />
+          ) : (
           <FormColumns className="py-2 sm:py-3">
           <FormColumn>
           <FormSection title="模型">
@@ -1353,7 +1382,7 @@ function ModelConfigPageContent() {
                 <SelectTrigger id="model_type"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="embedding">文本嵌入模型</SelectItem>
-                  <SelectItem value="image_embedding">图片嵌入模型</SelectItem>
+                  <SelectItem value="image_embedding">多模态嵌入模型</SelectItem>
                 </SelectContent>
               </Select>
             </FormRow>
@@ -1492,27 +1521,28 @@ function ModelConfigPageContent() {
                     />
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    {deepSeekClientType === 'openai_responses' ? '写入 reasoning.effort' : '写入 thinking.type'}
+                    {deepSeekClientType === 'anthropic' ? '写入 output_config.effort'
+                      : deepSeekClientType === 'openai_responses' ? '写入 reasoning.effort' : '写入 thinking.type'}
                   </p>
                 </FormRow>
-                <FormRow label="联网搜索" htmlFor="deepseek_web_search">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs text-muted-foreground">
-                      {deepSeekClientType === 'openai_responses'
-                        ? '添加 DeepSeek 原生 web_search 工具'
-                        : '仅 DeepSeek Responses API 支持'}
-                    </span>
-                    <Switch
-                      id="deepseek_web_search"
-                      aria-label="启用联网搜索"
-                      checked={deepSeekWebSearchEnabled}
-                      disabled={deepSeekClientType !== 'openai_responses' || deepSeekToolsInvalid}
-                      onCheckedChange={(checked) => updateModelExtraParams((params) =>
-                        setDeepSeekWebSearchEnabled(params, checked)
-                      )}
-                    />
-                  </div>
-                </FormRow>
+                {(deepSeekClientType !== 'anthropic' || deepSeekWebSearchEnabled) && (
+                  <FormRow label="联网搜索" htmlFor="deepseek_web_search">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-xs text-muted-foreground">
+                        {deepSeekSearchHint}
+                      </span>
+                      <Switch
+                        id="deepseek_web_search"
+                        aria-label="启用联网搜索"
+                        checked={deepSeekWebSearchEnabled}
+                        disabled={(!deepSeekSearchTool && !deepSeekWebSearchEnabled) || deepSeekToolsInvalid}
+                        onCheckedChange={(checked) => updateModelExtraParams((params) =>
+                          setDeepSeekWebSearchEnabled(params, checked ? deepSeekSearchTool : null)
+                        )}
+                      />
+                    </div>
+                  </FormRow>
+                )}
                 {deepSeekExtraParamsError && (
                   <p role="alert" className="text-xs text-destructive">
                     额外参数配置冲突：{deepSeekExtraParamsError}
@@ -2046,6 +2076,25 @@ function ModelConfigPageContent() {
             </>
             )}
 
+            {advancedModelSettingsVisible && canSetEmbeddingEncodingFormat && (
+              <FormRow label="向量返回格式" htmlFor="embedding_encoding_format">
+                <Select
+                  value={getEmbeddingEncodingFormat(modelExtraParams, editingModelType === 'image_embedding')}
+                  onValueChange={(value) => updateModelExtraParams((params) =>
+                    setEmbeddingEncodingFormat(params, value, editingModelType === 'image_embedding')
+                  )}
+                >
+                  <SelectTrigger id="embedding_encoding_format">
+                    <SelectValue placeholder="额外参数中的自定义值" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="default">跟随客户端默认</SelectItem>
+                    <SelectItem value="float">float（数字列表）</SelectItem>
+                    <SelectItem value="base64">base64（编码文本）</SelectItem>
+                  </SelectContent>
+                </Select>
+              </FormRow>
+            )}
             <FormRow label="额外参数">
               <Button
                 type="button"
@@ -2081,6 +2130,7 @@ function ModelConfigPageContent() {
           </FormSection>
           </FormColumn>
           </FormColumns>
+          )}
           </DialogBody>
 
           <DialogFooter className="flex-row justify-end gap-2 space-x-0">
@@ -2092,15 +2142,18 @@ function ModelConfigPageContent() {
             >
               取消
             </Button>
-            <Button
+            <StatefulButton
+              status={saving ? 'loading' : 'idle'}
+              idleLabel="保存"
+              loadingLabel="保存中..."
               data-dialog-action="confirm"
               className="flex-1 sm:flex-none"
-              onClick={handleSaveEdit}
-              disabled={saving || thinkingProbeRunning || Boolean(deepSeekExtraParamsError) || Boolean(thinkingExtraParamsError)}
+              onClick={() => void handleSaveEdit(editingSpeechModel ? speechProviderDraft : null)}
+              disabled={saving || thinkingProbeRunning || Boolean(deepSeekExtraParamsError) || Boolean(thinkingExtraParamsError)
+                || Boolean(editingSpeechModel && (!editingSpeechModel.model_identifier || !editingSpeechModel.api_provider
+                  || (speechProviderDraft && !speechProviderDraft.api_key.trim())))}
               data-tour="model-save-button"
-            >
-              {saving ? '保存中...' : '保存'}
-            </Button>
+            />
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -2176,7 +2229,7 @@ function ModelConfigPageContent() {
         value={editingModel?.extra_params || {}}
         validate={
           deepSeekClientType
-            ? (params) => validateDeepSeekExtraParams(params, deepSeekClientType)
+            ? (params) => validateDeepSeekExtraParams(params, deepSeekClientType, deepSeekSearchTool)
             : thinkingFormatActive
               ? (params) => validateThinkingParams(params, thinkingFormatActive)
               : undefined
@@ -2191,9 +2244,9 @@ function ModelConfigPageContent() {
       <AlertDialog open={deletingVersionId !== null} onOpenChange={(open) => !open && setDeletingVersionId(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>删除Bot 任务配置副本</AlertDialogTitle>
+            <AlertDialogTitle>删除分工方案</AlertDialogTitle>
             <AlertDialogDescription>
-              确定要删除副本「{deletingVersion?.label || deletingVersionId}」吗？此操作不会影响当前启用配置，但无法撤销。
+              确定要删除分工方案「{deletingVersion?.label || deletingVersionId}」吗？删除后无法恢复。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -2230,12 +2283,33 @@ function ModelConfigPageContent() {
           label="添加"
           items={[
             { label: '添加 LLM 模型', onSelect: () => openAddModelDialog('llm'), disabled: apiProviders.length === 0 },
+            { label: '添加语音合成', onSelect: () => openAddModelDialog('tts') },
+            { label: '添加语音识别', onSelect: () => openAddModelDialog('asr') },
             { label: '添加嵌入模型', onSelect: () => openAddModelDialog('embedding'), disabled: apiProviders.length === 0 },
+            { label: '添加多模态嵌入模型', onSelect: () => openAddModelDialog('image_embedding'), disabled: apiProviders.length === 0 },
             { label: '添加 LLM 模型提供商', onSelect: () => openProviderDialog(null, null) },
             { label: '添加联网搜索', onSelect: () => setWebSearchEditor({ name: null }) },
           ]}
         />
       </MobileHeaderActions>
+      <ActionBar
+        open={activeTab === 'configuration' && selectedModels.size > 0}
+        count={selectedModels.size}
+        countLabel="个模型"
+        onClear={() => mc.setSelectedModels(new Set())}
+      >
+        <Button
+          type="button"
+          onClick={openBatchDeleteDialog}
+          size="xs"
+          variant="destructive"
+          className="shrink-0 gap-1.5"
+          aria-label={`批量删除 (${selectedModels.size})`}
+        >
+          <Trash2 className="h-3.5 w-3.5" strokeWidth={2} fill="none" aria-hidden="true" />
+          <span>批量删除</span>
+        </Button>
+      </ActionBar>
       <RestartOverlay />
       </div>
     </div>

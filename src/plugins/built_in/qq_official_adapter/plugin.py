@@ -45,7 +45,7 @@ from .union_identity import UNION_IDENTITIES_FILE, UnionIdentities
 
 GATEWAY_NAME = "qq_official_gateway"
 MESSAGE_INTENTS = 1 << 25
-REPLY_LIMITS = {"group": (300, 5), "private": (3600, 4)}
+REPLY_LIMITS = {"group": (3600, 5), "private": (3600, 4)}
 # 官方引用索引（REFIDX）没有与被动回复一致的有效期，按 24 小时保留并限制条目数，防内存无限增长。
 REF_IDX_TTL_SEC = 24 * 3600
 MAX_REF_IDX_ENTRIES = 2000
@@ -331,6 +331,10 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
 
     def _identity_scope(self, group_openid: str, user_openid: str) -> IdentityScope:
         return (*self._identity_namespace(), group_openid, self._id_map["group"].get(group_openid, ""), user_openid)
+
+    def _active_group_map(self) -> Dict[str, str]:
+        """当前模式下用于群聊会话归属的群号映射。"""
+        return self._id_map["group"] if self.config.qq_official.enable_mapping else {}
 
     def _group_user_map(self, group_openid: str) -> Dict[str, str]:
         """开启映射时使用 QQ 号，否则保留原始 OpenID。"""
@@ -803,8 +807,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             await self._record_union_identity(group_openid, openid, union)
         self.ctx.logger.info("QQ 统一 ID 绑定更新: %s %s -> %s", kind, openid, value)
         result = (
-            f"已将{'当前群' if kind == 'group' else '目标用户'}的 ID 绑定为 {value}。"
-            "后续消息按该 ID 归属；会话身份改变时使用另一聊天流，旧记录不会自动迁移。"
+            f"已绑定当前群的群号 {value}。启用映射时，后续消息归入该群号的会话。"
         ) if kind == "group" else (
             f"已保留目标用户的 QQ 号关联 {value}；是否映射为 QQ 号由启用映射开关控制。"
             "需要合并旧用户数据时，可在插件页面使用用户数据灌注功能。"
@@ -819,7 +822,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         group = info.get("group_info")
         scene = "group" if group else "private"
         openid = config["qq_official_group_openid" if group else "qq_official_user_openid"]
-        target = str(group["group_id"] if group else info["user_info"]["user_id"])
+        target = openid if group else str(info["user_info"]["user_id"])
         fields = await self._claim_passive_fields(scene, target, str(message["message_id"]))
         if not fields:
             raise RuntimeError("绑定命令的回复凭证已过期或耗尽，无法发送回执")
@@ -1037,17 +1040,17 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 self.ctx.logger.debug("忽略其它机器人消息: %s | payload=%s", data.get("id"), summarize_payload(data))
                 return
             segments, labels, is_picture, is_emoji = await self._build_attachments(data)
-            group_openid = str(data.get("group_openid") or "") if event in GROUP_EVENTS else ""
+            group_openid = str(data.get("group_openid") or "").strip() if event in GROUP_EVENTS else ""
             openid = extract_user_openid(event, data)
             author = data["author"]
             supplied_union = author.get("union_openid")
             union = supplied_union.strip() if isinstance(supplied_union, str) else ""
             if not union:
                 union = self._group_union_map(group_openid).get(openid, "")
-            effective_id_map = {**self._id_map, "user": self._group_user_map(group_openid)}
             group_name = str(data.get("group_name") or "").strip()
             if group_openid and not group_name:
                 group_name = await self._get_group_name(group_openid)
+            effective_id_map = {"group": self._active_group_map(), "user": self._group_user_map(group_openid)}
             message, scene, target = decode_message(
                 event,
                 data,
@@ -1060,7 +1063,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 id_map=effective_id_map,
                 unified_account_id=self._unified_account_id,
                 group_name=group_name,
-                union_user_map=self._group_user_map(group_openid),
+                union_user_map=effective_id_map["user"],
             )
             if union:
                 await self._record_union_identity(group_openid, openid, union)
@@ -1087,7 +1090,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 self.ctx.logger.info("忽略 QQ 官方消息: %s | payload=%s", exc, summarize_payload(data))
             return
         message_id = message["message_id"]
-        key = (scene, target, message_id)
+        key = (scene, group_openid if scene == "group" else target, message_id)
         inbound_config = message.get("message_info", {}).get("additional_config", {})
         inbound_msg_idx = str(inbound_config.get("qq_official_msg_idx") or "").strip() if isinstance(inbound_config, Mapping) else ""
         inbound_ref_idx = str(inbound_config.get("qq_official_ref_msg_idx") or "").strip() if isinstance(inbound_config, Mapping) else ""
@@ -1187,30 +1190,25 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 continue
 
             if content_type == "voice" or content_type.startswith("audio/") or attachment_type == "voice":
-                # QQ may already supply a transcript. Preserve it as an actual
-                # text segment: Host rebuilds processed_plain_text from segments,
-                # so an attachment label alone is not a reliable fallback.
+                # 宿主从消息段重建正文；QQ 的转写随原音传递，避免重复识别。
                 asr_refer_text = attachment.get("asr_refer_text")
                 voice_text = asr_refer_text.strip() if isinstance(asr_refer_text, str) else ""
-                if voice_text:
-                    transcript = f"[语音: {voice_text}]"
-                    segments.append({"type": "text", "data": transcript})
-                    labels.append(transcript)
-                    continue
+                transcript = f"[语音: {voice_text}]" if voice_text else ""
                 binary = await self._download_attachment(url) if url else b""
                 if binary:
                     segments.append(
                         {
                             "type": "voice",
-                            # Empty content tells Host that ASR is still needed.
-                            "data": "",
+                            "data": transcript,  # 空内容交给宿主转写。
                             "binary_data_base64": base64.b64encode(binary).decode("ascii"),
                             "hash": sha256(binary).hexdigest(),
                         }
                     )
+                elif transcript:
+                    segments.append({"type": "text", "data": transcript})
                 else:
                     segments.append({"type": "file", "data": self._file_payload(attachment, content_type, url)})
-                labels.append("[语音]")
+                labels.append(transcript or "[语音]")
                 continue
 
             if url or filename:
@@ -1513,6 +1511,40 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             self._bot_profile_account = account
             self._bot_profile_expires_at = time.time() + BOT_PROFILE_TTL_SEC
             return avatar
+
+    async def _reply_group_message_privately(
+        self, msg_id: str, message: str, stream_id: str = "", **kwargs: Any
+    ) -> Dict[str, Any]:
+        if not self._ready:
+            return {"success": False, "error": "QQ 官方网关未连接"}
+        msg_id, content = msg_id.strip(), message.strip()
+        if not stream_id or not msg_id or not content:
+            return {"success": False, "error": "需要当前群聊、目标消息 ID 和私聊正文"}
+        source = await self.ctx.message.get_by_id(msg_id, stream_id=stream_id, include_binary_data=False)
+        if source and source.get("success") is False:
+            return {"success": False, "error": source["error"]}
+        if not source or source["session_id"] != stream_id or not source["message_info"]["group_info"]:
+            return {"success": False, "error": "在当前群聊中找不到目标群消息"}
+        config = source["message_info"]["additional_config"] or {}
+        group_openid = config.get("qq_official_group_openid")
+        author_openid = config.get("qq_official_user_openid")
+        if not group_openid or not author_openid:
+            return {"success": False, "error": "目标消息缺少 QQ 官方群或发言人 OpenID"}
+        union = config.get("qq_official_author_union_openid") or self._group_union_map(group_openid).get(author_openid)
+        recipient = self._union_identities.reverse_map(self.config.qq_official.app_id.strip()).get(union, author_openid)
+        fields = await self._claim_passive_fields("group", group_openid, msg_id)
+        if not fields:
+            return {"success": False, "error": "目标群消息的被动回复凭证不存在、已过期或次数已耗尽"}
+        try:
+            result = await self._api_post(
+                f"/v2/users/{quote(recipient, safe='')}/messages",
+                {"msg_type": 0, "content": content, **fields},
+            )
+        except (ClientError, RuntimeError, TimeoutError) as exc:
+            return {"success": False, "error": str(exc)}
+        if not result.get("id"):
+            return {"success": False, "error": "QQ 私聊回复响应缺少消息 ID"}
+        return {"success": True, "external_message_id": str(result["id"])}
 
     @Tool(
         SET_MUTE_TOOL_NAME,
@@ -1902,8 +1934,8 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             scene, target, parts, reply_target_id = await asyncio.to_thread(
                 encode_message, message, reverse_map=reverse_map
             )
-            # 被动回复窗口按入站记录的统一 ID 匹配（encode 返回的 target 已反查为 OpenID）。
-            route_target = (self._id_map["group"].get(target, target) if scene == "group"
+            # 引用索引按入站会话目标匹配。群消息的被动凭证按原始群 OpenID 共享。
+            route_target = (self._active_group_map().get(target, target) if scene == "group"
                             else self._group_user_map("").get(target, target))
             reference_scope = (self._account_id, scene, route_target)
             reply_to = str(message.get("reply_to") or "").strip()
@@ -1940,7 +1972,8 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                     self.ctx.logger.debug(
                         "QQ 官方出站缺少引用索引，消息不携带 message_reference: target=%s", quote_target
                     )
-                passive_fields = await self._claim_passive_fields(scene, route_target, reply_to)
+                passive_target = target if scene == "group" else route_target
+                passive_fields = await self._claim_passive_fields(scene, passive_target, reply_to)
                 if not passive_fields:
                     passive_fields = self._proactive_fields()
                 result = await self._api_post(
@@ -2049,6 +2082,10 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 return {}
             received_at, used = reference
             ttl, limit = REPLY_LIMITS[scene]
+            if scene == "group" and used >= limit:
+                group_ids = {route_target, self._id_map["group"].get(route_target)}
+                if any(group.id in group_ids for group in self.config.qq_official.developer_admin_groups):
+                    limit = 50
             if time.time() - received_at >= ttl or used >= limit:
                 return {}
             # HTTP 超时无法证明 QQ 未接受消息，发起发送后不再复用该序号。

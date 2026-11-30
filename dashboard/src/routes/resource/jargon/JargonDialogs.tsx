@@ -1,5 +1,7 @@
-import { Check, Hash, HelpCircle, Upload } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { ArrowLeft, ChevronLeft, ChevronRight, Upload } from 'lucide-react'
+import { JargonMeaningOverview } from './JargonMeaningOverview'
+import { JargonScopeEditor, type DetailTab } from './JargonScopeEditor'
+import { useEffect, useRef, useState } from 'react'
 
 import {
   AlertDialog,
@@ -11,6 +13,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -21,10 +24,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { MultiSelect } from '@/components/ui/multi-select'
+import { Separator } from '@/components/ui/separator'
 import {
   Select,
   SelectContent,
@@ -36,43 +39,16 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { useToast } from '@/hooks/use-toast'
 import { formatChatDisplayName } from '@/lib/chat-display'
-import { cn } from '@/lib/utils'
 
 import { createJargon, updateJargon } from '@/lib/jargon-api'
 
 import type {
   Jargon,
+  JargonGroupInfo,
   JargonChatInfo,
   JargonCreateRequest,
   JargonUpdateRequest,
 } from '@/types/jargon'
-
-// ====================
-// 信息项组件
-// ====================
-function InfoItem({
-  icon: Icon,
-  label,
-  value,
-  mono = false,
-}: {
-  icon?: typeof Hash
-  label: string
-  value: string | null | undefined
-  mono?: boolean
-}) {
-  return (
-    <div className="space-y-1">
-      <Label className="text-muted-foreground flex items-center gap-1 text-xs">
-        {Icon && <Icon className="h-3 w-3" />}
-        {label}
-      </Label>
-      <div className={cn('text-sm', mono && 'font-mono', !value && 'text-muted-foreground')}>
-        {value || '-'}
-      </div>
-    </div>
-  )
-}
 
 // ====================
 // 黑话详情对话框
@@ -82,7 +58,23 @@ interface JargonDetailDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   chatList: JargonChatInfo[]
+  groups?: JargonGroupInfo[]
+  onScopeChange?: (jargon: Jargon | null) => void
+  pageNavigation?: { index: number; count: number; go: (offset: number) => void }
   onChanged: (jargon: Jargon) => void
+}
+
+function detailForm(jargon: Jargon): JargonUpdateRequest {
+  return {
+    meaning: jargon.meaning || '',
+    session_id: jargon.session_id,
+    session_ids: jargon.session_ids?.length
+      ? jargon.session_ids
+      : [jargon.session_id].filter(Boolean),
+    is_global: jargon.is_global,
+    is_jargon: jargon.is_jargon,
+    allow_update: jargon.allow_update,
+  }
 }
 
 export function JargonDetailDialog({
@@ -91,39 +83,36 @@ export function JargonDetailDialog({
   onOpenChange,
   chatList,
   onChanged,
+  groups = [],
+  onScopeChange,
+  pageNavigation,
 }: JargonDetailDialogProps) {
   const [formData, setFormData] = useState<JargonUpdateRequest>({})
   const [saving, setSaving] = useState(false)
-  const [pinning, setPinning] = useState(false)
-  const [unpinning, setUnpinning] = useState(false)
+  const [tab, setTab] = useState<DetailTab>('meaning')
+  const [pendingLeave, setPendingLeave] = useState<'overview' | 'close' | null>(null)
+  const [changingScope, setChangingScope] = useState(false)
+  const titleRef = useRef<HTMLHeadingElement>(null)
   const { toast } = useToast()
 
   useEffect(() => {
     if (jargon && open) {
-      setFormData({
-        content: jargon.content,
-        meaning: jargon.meaning || '',
-        session_id: jargon.session_id,
-        session_ids: jargon.session_ids?.length
-          ? jargon.session_ids
-          : [jargon.session_id].filter(Boolean),
-        is_global: jargon.is_global,
-        is_jargon: jargon.is_jargon,
-      })
+      setFormData(detailForm(jargon))
+      setPendingLeave(null)
+    } else {
+      setTab('meaning')
     }
   }, [jargon, open])
 
-  const handleSave = async () => {
+  const editMeaning = (meaning: string) => {
+    setFormData({ ...formData, meaning, ...(meaning.trim() && { allow_update: false }) })
+  }
+
+  const handleSave = async (allScopeRevisions?: Record<number, number>) => {
     if (!jargon) return
-    if (formData.content !== undefined && !formData.content.trim()) {
-      toast({
-        title: '验证失败',
-        description: '黑话内容不能为空',
-        variant: 'destructive',
-      })
-      return
-    }
-    if (formData.session_ids && formData.session_ids.length === 0) {
+    const globalWithoutSources =
+      formData.is_global && !jargon.session_id && !jargon.session_ids?.length
+    if (!jargon.scope_kind && !globalWithoutSources && formData.session_ids?.length === 0) {
       toast({
         title: '验证失败',
         description: '请至少选择一个聊天',
@@ -134,13 +123,34 @@ export function JargonDetailDialog({
 
     try {
       setSaving(true)
-      const response = await updateJargon(jargon.id, formData)
-      if (response.data) {
-        onChanged(response.data)
+      const changes: JargonUpdateRequest = {
+        ...(formData.is_jargon !== false && formData.meaning !== (jargon.meaning ?? '') && { meaning: formData.meaning }),
+        ...(formData.is_jargon !== jargon.is_jargon && { is_jargon: formData.is_jargon }),
+        ...(formData.allow_update !== jargon.allow_update && { allow_update: formData.allow_update }),
       }
+      const response = await updateJargon(jargon.id, allScopeRevisions ? {
+        ...changes, all_scope_revisions: allScopeRevisions, revision: jargon.revision,
+      } : {
+        ...formData,
+        ...(formData.is_jargon === false && { meaning: undefined }),
+        ...(jargon.scope_kind && {
+          session_ids: undefined,
+          session_id: undefined,
+          is_global: undefined,
+          revision: jargon.revision,
+        }),
+        ...(globalWithoutSources &&
+          !formData.session_ids?.length && { session_ids: undefined, session_id: undefined }),
+      })
+      if (response.data) {
+        onChanged(
+          jargon.scope_name ? { ...response.data, scope_name: jargon.scope_name } : response.data
+        )
+      }
+      if (response.data) setTab('meaning')
       toast({
         title: '保存成功',
-        description: '黑话已更新',
+        description: allScopeRevisions ? `已保存到 ${Object.keys(allScopeRevisions).length} 个作用域` : '黑话已更新',
       })
     } catch (error) {
       toast({
@@ -153,230 +163,243 @@ export function JargonDetailDialog({
     }
   }
 
-  const handlePinMeaning = async () => {
-    if (!jargon) return
-    const meaning = (formData.meaning ?? jargon.meaning ?? '').trim()
-    if (!meaning) {
-      toast({
-        title: '无法固定',
-        description: '当前黑话还没有含义，不能固定为手动记录',
-        variant: 'destructive',
-      })
-      return
-    }
-
-    try {
-      setPinning(true)
-      const response = await updateJargon(jargon.id, {
-        ...formData,
-        meaning,
-        created_by: 'MANUAL',
-        is_jargon: true,
-      })
-      if (response.data) {
-        onChanged(response.data)
-      }
-      toast({
-        title: '已固定含义',
-        description: '这条黑话已标记为手动记录，后续 AI 学习不会再覆盖它',
-      })
-    } catch (error) {
-      toast({
-        title: '固定失败',
-        description: error instanceof Error ? error.message : '无法固定黑话含义',
-        variant: 'destructive',
-      })
-    } finally {
-      setPinning(false)
-    }
-  }
-
-  const handleUnpinMeaning = async () => {
-    if (!jargon) return
-
-    try {
-      setUnpinning(true)
-      const response = await updateJargon(jargon.id, {
-        ...formData,
-        created_by: 'AI',
-      })
-      if (response.data) {
-        onChanged(response.data)
-      }
-      toast({
-        title: '已取消固定',
-        description: '这条黑话已恢复为 AI 学习记录',
-      })
-    } catch (error) {
-      toast({
-        title: '取消固定失败',
-        description: error instanceof Error ? error.message : '无法取消固定黑话含义',
-        variant: 'destructive',
-      })
-    } finally {
-      setUnpinning(false)
-    }
-  }
-
   if (!jargon) return null
+  const status = formData.is_jargon
 
-  const canPinMeaning =
-    jargon.created_by !== 'MANUAL' && Boolean((formData.meaning ?? jargon.meaning ?? '').trim())
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="grid max-h-[80vh] max-w-2xl grid-rows-[auto_1fr_auto] overflow-hidden"
-        confirmOnEnter
-      >
-        <DialogHeader>
-          <DialogTitle>黑话详情</DialogTitle>
-          <DialogDescription>查看并修改黑话信息</DialogDescription>
-        </DialogHeader>
-
-        <DialogBody className="h-full">
-          <div className="space-y-4 pb-2">
-            <div className="grid grid-cols-2 gap-4">
-              <InfoItem icon={Hash} label="记录ID" value={jargon.id.toString()} mono />
-              <InfoItem label="使用次数" value={jargon.count.toString()} />
-            </div>
-
-            <div className="space-y-1">
-              <Label htmlFor="detail_content">内容</Label>
-              <Input
-                id="detail_content"
-                value={formData.content || ''}
-                onChange={(e) => setFormData({ ...formData, content: e.target.value })}
-                placeholder="输入黑话内容"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <Label htmlFor="detail_meaning">含义</Label>
-              <Textarea
-                id="detail_meaning"
-                value={formData.meaning || ''}
-                onChange={(e) => setFormData({ ...formData, meaning: e.target.value })}
-                placeholder="输入黑话含义"
-                rows={4}
-              />
-            </div>
-
-            <div className="space-y-4">
-              <div className="space-y-1">
-                <Label>聊天</Label>
-                <MultiSelect
-                  options={chatList.map((chat) => ({
-                    label: formatChatDisplayName(chat.chat_name, chat.account_id),
-                    value: chat.session_id,
-                  }))}
-                  selected={formData.session_ids || []}
-                  onChange={(values) =>
-                    setFormData({ ...formData, session_ids: values, session_id: values[0] })
-                  }
-                  placeholder="选择关联的聊天"
-                  emptyText="没有可选聊天"
-                />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-muted-foreground text-xs">状态</Label>
-                <div className="flex items-center gap-2">
-                  {formData.is_jargon === true && (
-                    <Badge variant="default" className="bg-green-600">
-                      是黑话
-                    </Badge>
-                  )}
-                  {formData.is_jargon !== true && <Badge variant="secondary">无黑话</Badge>}
-                  {jargon.is_legacy_empty_meaning && (
-                    <Badge variant="outline">
-                      <HelpCircle className="mr-1 h-3 w-3" />
-                      旧数据
-                    </Badge>
-                  )}
-                  {jargon.created_by === 'MANUAL' ? (
-                    <Badge variant="outline">手动</Badge>
-                  ) : (
-                    <Badge variant="secondary">AI</Badge>
-                  )}
-                  {jargon.is_global && (
-                    <Badge variant="outline" className="border-blue-500 text-blue-500">
-                      全局
-                    </Badge>
-                  )}
-                  {jargon.is_complete && (
-                    <Badge variant="outline" className="border-purple-500 text-purple-500">
-                      推断完成
-                    </Badge>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label>黑话状态</Label>
-              <Select
-                value={formData.is_jargon ? 'true' : 'false'}
-                onValueChange={(value) =>
-                  setFormData({
-                    ...formData,
-                    is_jargon: value === 'true',
-                  })
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="true">是黑话</SelectItem>
-                  <SelectItem value="false">无黑话</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="flex items-center space-x-2">
+  const dirty =
+    formData.meaning !== undefined &&
+    (formData.meaning !== (jargon.meaning ?? '') ||
+      formData.allow_update !== jargon.allow_update ||
+      formData.is_jargon !== jargon.is_jargon ||
+      (!jargon.scope_kind &&
+        (formData.is_global !== jargon.is_global ||
+          JSON.stringify(formData.session_ids) !== JSON.stringify(detailForm(jargon).session_ids))))
+  const busy = saving || changingScope
+  const leave = (target: 'overview' | 'close') => {
+    if (target === 'close') onOpenChange(false)
+    else {
+      setFormData(detailForm(jargon))
+      setTab('meaning')
+    }
+  }
+  const openVersion = (row: Jargon, view: DetailTab) => {
+    if (row !== jargon) onScopeChange?.(row)
+    setTab(view)
+  }
+  const requestLeave = (target: 'overview' | 'close') => {
+    if (busy) return
+    if (dirty) setPendingLeave(target)
+    else leave(target)
+  }
+  const renderEditor = (editRevisions: Record<number, number>) => (
+    <>
+      <fieldset disabled={busy} className="custom-scrollbar flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto">
+        <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2">
+          <Select
+            value={String(status ?? 'pending')}
+            disabled={busy}
+            onValueChange={(value) => setFormData({ ...formData, is_jargon: value === 'pending' ? null : value === 'true' })}
+          >
+            <SelectTrigger aria-label="黑话状态" className="w-32"><SelectValue /></SelectTrigger>
+            <SelectContent side="bottom" align="start">
+              <SelectItem value="pending">积累中</SelectItem>
+              <SelectItem value="true">黑话</SelectItem>
+              <SelectItem value="false">不是黑话</SelectItem>
+            </SelectContent>
+          </Select>
+          <Label htmlFor="detail_allow_update" className="flex items-center gap-2">
+            <Checkbox id="detail_allow_update" checked={formData.allow_update}
+              onCheckedChange={(checked) => setFormData({ ...formData, allow_update: checked === true })} />
+            允许更新
+          </Label>
+        </div>
+        <Textarea
+          id="detail_meaning"
+          aria-label="含义"
+          disabled={status === false}
+          value={formData.meaning ?? ''}
+          readOnly={jargon.archived}
+          onChange={(e) => editMeaning(e.target.value)}
+          placeholder="输入黑话含义"
+          autoResize={false}
+          className="min-h-8 flex-1 resize-none overflow-y-auto leading-relaxed"
+        />
+        {!jargon.scope_kind && (
+          <div className="space-y-3">
+            <Label>聊天</Label>
+            <MultiSelect
+              sortable={false}
+              options={chatList.map((chat) => ({
+                label: formatChatDisplayName(chat.chat_name, chat.account_id),
+                value: chat.session_id,
+              }))}
+              selected={formData.session_ids || []}
+              onChange={(values) =>
+                setFormData({ ...formData, session_ids: values, session_id: values[0] })
+              }
+              placeholder="选择关联的聊天"
+              emptyText="没有可选聊天"
+            />
+            <div className="flex items-center gap-2">
               <Switch
                 id="detail_is_global"
+                disabled={jargon.is_global}
                 checked={formData.is_global}
                 onCheckedChange={(checked) => setFormData({ ...formData, is_global: checked })}
               />
-              <Label htmlFor="detail_is_global">全局黑话</Label>
+              <Label htmlFor="detail_is_global">通用词条</Label>
             </div>
           </div>
-        </DialogBody>
+        )}
+      </fieldset>
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+        {dirty && <span className="text-muted-foreground mr-auto text-xs">有未保存的修改</span>}
+        <Button variant="ghost" size="sm" disabled={!dirty || busy} onClick={() => requestLeave('overview')}>
+          取消
+        </Button>
+        {Object.keys(editRevisions).length > 1 && (
+          <Button variant="outline" size="sm" disabled={!dirty || busy}
+            title={`将本次修改保存到此词的全部 ${Object.keys(editRevisions).length} 个作用域`}
+            onClick={() => handleSave(editRevisions)}>保存到全部</Button>
+        )}
+        <Button size="sm" disabled={!dirty || busy} onClick={() => handleSave()}>
+          {saving ? '保存中…' : '保存'}
+        </Button>
+      </div>
+    </>
+  )
 
-        <DialogFooter className="flex-shrink-0">
-          {jargon.created_by === 'MANUAL' ? (
-            <Button
-              variant="outline"
-              onClick={handleUnpinMeaning}
-              disabled={saving || unpinning}
-              title="恢复为 AI 学习记录，后续可由学习流程更新"
-            >
-              {unpinning ? '取消中...' : '取消固定'}
-            </Button>
-          ) : (
-            <Button
-              variant="outline"
-              onClick={handlePinMeaning}
-              disabled={saving || pinning || !canPinMeaning}
-              title={canPinMeaning ? '固定当前含义，后续不再由 AI 更新' : '当前黑话还没有含义'}
-            >
-              <Check className="mr-1 h-4 w-4" />
-              {pinning ? '固定中...' : '固定含义'}
-            </Button>
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) requestLeave('close')
+      }}
+    >
+      <DialogContent
+        data-jargon-detail="true"
+        className="flex h-[min(39rem,calc(100dvh-2rem))] flex-col gap-0 overflow-hidden p-0 [--dialog-width:68rem] max-sm:pt-4"
+        aria-describedby={undefined}
+        onOpenAutoFocus={(event) => {
+          event.preventDefault()
+          titleRef.current?.focus()
+        }}
+      >
+        <DialogHeader className="shrink-0 px-5 py-4 pr-12 text-left">
+          <div className="flex min-w-0 items-center justify-between gap-3">
+            <DialogTitle ref={titleRef} tabIndex={-1} className="min-w-0 break-words outline-none">
+              {jargon.content}
+            </DialogTitle>
+            {tab === 'meaning' && pageNavigation && pageNavigation.count > 1 && (
+              <nav aria-label="本页词条" className="flex shrink-0 items-center gap-1">
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="上一个词条"
+                  title="上一个词条"
+                  disabled={busy || dirty || !pageNavigation.index}
+                  onClick={() => {
+                    setTab('meaning')
+                    pageNavigation.go(-1)
+                  }}
+                >
+                  <ChevronLeft />
+                </Button>
+                <span className="text-muted-foreground text-xs tabular-nums">
+                  {pageNavigation.index + 1} / {pageNavigation.count}
+                </span>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="下一个词条"
+                  title="下一个词条"
+                  disabled={busy || dirty || pageNavigation.index === pageNavigation.count - 1}
+                  onClick={() => {
+                    setTab('meaning')
+                    pageNavigation.go(1)
+                  }}
+                >
+                  <ChevronRight />
+                </Button>
+              </nav>
+            )}
+          </div>
+          {(tab === 'evidence' || tab === 'manage') && (
+            <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => requestLeave('overview')}
+                disabled={busy}
+              >
+                <ArrowLeft />
+                返回释义
+              </Button>
+            </div>
           )}
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            关闭
-          </Button>
-          <Button
-            data-dialog-action="confirm"
-            onClick={handleSave}
-            disabled={saving || pinning || unpinning}
-          >
-            {saving ? '保存中...' : '保存'}
-          </Button>
-        </DialogFooter>
+        </DialogHeader>
+        <div className="mx-3 shrink-0 sm:mx-5">
+          <Separator variant="groove" />
+        </div>
+        <div
+          key={jargon.content}
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden px-3 py-3 sm:px-5 sm:py-4"
+        >
+          {jargon.scope_kind && onScopeChange ? (
+            <JargonScopeEditor
+              key={jargon.id}
+              jargon={jargon}
+              groups={groups}
+              chats={chatList}
+              tab={tab}
+              onTabChange={setTab}
+              busy={busy}
+              dirty={dirty}
+              onChangingScope={setChangingScope}
+              onSelect={openVersion}
+              onChange={(row) => {
+                setTab('meaning')
+                onScopeChange(row)
+              }}
+            >
+              {renderEditor}
+            </JargonScopeEditor>
+          ) : (
+            <JargonMeaningOverview
+              current={jargon}
+              rows={[jargon]}
+              onOpen={openVersion}
+              scoped={false}
+              panel={jargon.archived ? undefined : renderEditor({})}
+            />
+          )}
+        </div>
       </DialogContent>
+      <AlertDialog
+        open={pendingLeave !== null}
+        onOpenChange={(next) => {
+          if (!next) setPendingLeave(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>放弃未保存的修改？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {jargon.scope_name || jargon.content}的修改尚未保存。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>继续编辑</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (pendingLeave) leave(pendingLeave)
+              }}
+            >
+              放弃修改
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
   )
 }
@@ -385,6 +408,7 @@ export function JargonDetailDialog({
 // 黑话创建对话框
 // ====================
 interface JargonCreateDialogProps {
+  groups?: JargonGroupInfo[]
   open: boolean
   onOpenChange: (open: boolean) => void
   chatList: JargonChatInfo[]
@@ -392,6 +416,7 @@ interface JargonCreateDialogProps {
 }
 
 export function JargonCreateDialog({
+  groups = [],
   open,
   onOpenChange,
   chatList,
@@ -406,8 +431,13 @@ export function JargonCreateDialog({
   const [saving, setSaving] = useState(false)
   const { toast } = useToast()
 
+  const universalGroup = groups.find((group) => group.is_global)
+  const groupedChats = new Set(groups.flatMap((group) => group.session_ids))
+  const independentChats = universalGroup ? [] : chatList.filter((chat) => !groupedChats.has(chat.session_id))
+  const groupId = formData.group_id ?? (independentChats.length ? undefined : universalGroup?.id ?? groups[0]?.id)
+
   const handleCreate = async () => {
-    if (!formData.content.trim() || (!formData.is_global && !formData.session_ids?.length)) {
+    if (!formData.content.trim() || (!formData.is_global && !groupId && !formData.session_ids?.length)) {
       toast({
         title: '验证失败',
         description: formData.is_global ? '请填写必填字段：内容' : '请填写必填字段：内容和聊天',
@@ -426,7 +456,7 @@ export function JargonCreateDialog({
               is_global: true,
               session_ids: [],
             }
-          : formData
+          : groupId ? { ...formData, group_id: groupId, session_ids: [], session_id: undefined } : formData
       )
       toast({
         title: '创建成功',
@@ -453,7 +483,7 @@ export function JargonCreateDialog({
           <DialogDescription>创建新的黑话记录</DialogDescription>
         </DialogHeader>
 
-        <DialogBody>
+        <DialogBody viewportClassName="pr-7">
           <div className="space-y-4">
             <div className="space-y-2">
               <Label htmlFor="content">
@@ -485,15 +515,26 @@ export function JargonCreateDialog({
                 disabled={saving}
                 onCheckedChange={(checked) => setFormData({ ...formData, is_global: checked })}
               />
-              <Label htmlFor="jargon-create-global">全局（所有聊天）</Label>
+              <Label htmlFor="jargon-create-global">通用词条</Label>
             </div>
-            {!formData.is_global && (
+            {formData.is_global && <p className="text-muted-foreground text-xs">所有启用黑话的聊天都可使用。各聊天的新线索会共同用于更新通用释义。</p>}
+            {!formData.is_global && groups.length > 0 && (
+              <Select value={groupId ?? 'chat'} onValueChange={(value) =>
+                setFormData({ ...formData, group_id: value === 'chat' ? undefined : value, session_ids: [], session_id: undefined })}>
+                <SelectTrigger aria-label="释义归属"><SelectValue /></SelectTrigger>
+                <SelectContent>{independentChats.length > 0 && <SelectItem value="chat">指定聊天</SelectItem>}
+                  {groups.map(g => <SelectItem key={g.id} value={g.id}>共享组 · {g.name}{g.is_global && '（所有聊天）'}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            )}
+            {!formData.is_global && !groupId && (
               <div className="space-y-2">
                 <Label>
                   聊天 <span className="text-destructive">*</span>
                 </Label>
                 <MultiSelect
-                  options={chatList.map((chat) => ({
+                  sortable={false}
+                  options={independentChats.map((chat) => ({
                     label: formatChatDisplayName(chat.chat_name, chat.account_id),
                     value: chat.session_id,
                   }))}
@@ -636,7 +677,7 @@ export function DeleteConfirmDialog({
         <AlertDialogHeader>
           <AlertDialogTitle>确认删除</AlertDialogTitle>
           <AlertDialogDescription>
-            确定要删除黑话 "{jargon?.content}" 吗？此操作不可撤销。
+            删除「{jargon?.content}」在{jargon?.scope_names?.join("、") || jargon?.chat_name || "当前范围"}的释义？
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -675,7 +716,7 @@ export function BatchDeleteConfirmDialog({
         <AlertDialogHeader>
           <AlertDialogTitle>确认批量删除</AlertDialogTitle>
           <AlertDialogDescription>
-            您即将删除 {count} 个黑话，此操作无法撤销。确定要继续吗？
+            将删除选中词条在所选范围内的 {count} 条释义。
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
