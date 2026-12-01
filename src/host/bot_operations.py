@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict
 from uuid import uuid4
 
+import errno
 import json
 import os
 import shutil
@@ -34,9 +35,26 @@ def archive_bot(workspace: Workspace, bot: BotRecord) -> Dict[str, Any]:
     os.replace(temporary, journal)
     if bot.owned:
         # 同工作区重命名；失败时保留登记。登记删除前崩溃可由 recover_archives 完成。
-        bot.directory.rename(target)
+        _move_directory(bot.directory, target)
     workspace.registry.remove_bot(bot.bot_id)
     return {"archived": True, "record": str(journal), "directory": str(target if bot.owned else bot.directory)}
+
+
+def _move_directory(source: Path, target: Path) -> None:
+    """移动 Bot 目录；bots/ 与 host/ 分别挂载（如 Docker 卷）时无法重命名，改为复制后删除源目录。"""
+    try:
+        source.rename(target)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    # 先复制到归档目录内的临时目录，同一文件系统内改名后才删除源目录，中途失败不会留下不完整的 instance。
+    staging = target.with_name(f"{target.name}.tmp")
+    if staging.exists():
+        shutil.rmtree(staging)
+    shutil.copytree(source, staging, symlinks=True)
+    staging.rename(target)
+    shutil.rmtree(source)
 
 
 def recover_archives(workspace: Workspace) -> None:
