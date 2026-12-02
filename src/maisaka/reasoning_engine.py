@@ -727,6 +727,7 @@ class MaisakaReasoningEngine:
             f"上下文已整理：历史 {len(self._runtime._chat_history)} 条，可用工具 {state.action_tool_count} 个。",
             cycle_id=self._runtime._cycle_counter,
         )
+        await self._ingest_pending_messages()
         try:
             # 通知也可能包装为 SessionBackedMessage；引用目标必须是当前会话的非通知消息。
             # 在请求前固定目标，避免生成期间的新消息改变本次回复的引用对象。
@@ -1127,9 +1128,11 @@ class MaisakaReasoningEngine:
                         logger.info(f"{self._runtime.log_prefix} {force_continue_reason}")
                     while round_index < self._runtime._max_internal_rounds:
                         # 工具执行或整理上下文期间收到的消息，在下一次模型请求前补齐。
-                        pending_round_messages = await self._ingest_pending_messages() if round_index > 0 else []
+                        pending_round_messages = await self._ingest_pending_messages()
                         if pending_round_messages:
-                            cached_messages = pending_round_messages
+                            cached_messages = (
+                                cached_messages + pending_round_messages if round_index == 0 else pending_round_messages
+                            )
                             trigger_message = pending_round_messages[-1]
 
                         cycle_detail, round_text = await self._start_cycle_round(round_index)
@@ -1448,9 +1451,17 @@ class MaisakaReasoningEngine:
         )
 
     def _insert_chat_history_message(self, message: LLMContextMessage) -> int:
-        """将消息按处理顺序追加到聊天历史末尾。"""
-        self._runtime._chat_history.append(message)
-        return len(self._runtime._chat_history) - 1
+        """在连续的真实消息中按时间插入，不跨越内部上下文边界。"""
+        history = self._runtime._chat_history
+        index = len(history)
+        if isinstance(message, SessionBackedMessage):
+            while index > 0:
+                previous = history[index - 1]
+                if not isinstance(previous, SessionBackedMessage) or previous.timestamp <= message.timestamp:
+                    break
+                index -= 1
+        history.insert(index, message)
+        return index
 
     def _start_cycle(self) -> CycleDetail:
         """开始一轮 Maisaka 思考循环。"""

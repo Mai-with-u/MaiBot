@@ -221,6 +221,33 @@ async def test_internal_loop_runs_to_frequency_limit(
     runtime._enter_stop_state.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_first_round_merges_messages_received_after_turn_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = make_engine(monkeypatch)
+    runtime = engine._runtime
+    runtime._internal_turn_queue = asyncio.Queue()
+    runtime._internal_turn_queue.put_nowait("message")
+    runtime._consume_forced_turn_reason = lambda: None
+    runtime._start_planner_continuation = Mock()
+    runtime._update_stage_status = Mock()
+    first, late = object(), object()
+    engine._prepare_turn_start_context = AsyncMock(return_value=TurnStartContext([first], first, False, False, False))
+    engine._ingest_pending_messages = AsyncMock(return_value=[late])
+    engine._start_cycle_round = AsyncMock(return_value=(SimpleNamespace(cycle_id=1, time_records={}), "round"))
+    engine._refresh_visual_placeholders_for_cycle = AsyncMock()
+    engine._post_process_chat_history_after_cycle = AsyncMock()
+    engine._run_planner_request = AsyncMock()
+    engine._handle_planner_response_actions = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        runtime._message_turn_scheduler, "finish_planner_turn", lambda: setattr(runtime, "_running", False)
+    )
+
+    await asyncio.wait_for(engine.run_loop(), timeout=2)
+
+    assert engine._run_planner_request.await_args.kwargs["source_messages"] == [first, late]
+    assert engine._run_planner_request.await_args.kwargs["trigger_message"] is late
+
+
 def test_debt_carries_across_wait_and_frequency_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = make_engine(monkeypatch)
     runtime = engine._runtime

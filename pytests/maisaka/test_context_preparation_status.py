@@ -1,3 +1,4 @@
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -5,7 +6,10 @@ import asyncio
 
 import pytest
 
+from src.chat.message_receive.message import SessionMessage
+from src.common.data_models.message_component_data_model import MessageSequence
 from src.maisaka import reasoning_engine
+from src.maisaka.context.messages import SessionBackedMessage
 
 
 @pytest.mark.asyncio
@@ -45,6 +49,19 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
     engine._refresh_jargon_reference_message = AsyncMock(return_value=None)
     engine._emit_flow_step = AsyncMock()
     engine._run_interruptible_planner = AsyncMock()
+    late = SessionMessage("late", datetime(2026, 1, 1), "test")
+    late.session_id = "session"
+    pending = []
+    engine._runtime._has_pending_messages = lambda: bool(pending)
+    engine._runtime._wait_for_message_quiet_period = AsyncMock()
+    engine._runtime._mark_message_turn_unscheduled = lambda: None
+    engine._runtime._collect_pending_messages = lambda: [pending.pop()]
+    engine._build_history_message = AsyncMock(
+        return_value=SessionBackedMessage.from_session_message(
+            late, raw_message=MessageSequence(components=[]), visible_text="late"
+        )
+    )
+    state = reasoning_engine.CycleRuntimeState()
 
     task = asyncio.create_task(
         engine._run_planner_request(
@@ -52,15 +69,19 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
             source_messages=[],
             round_index=0,
             round_text="第 1 轮",
-            state=reasoning_engine.CycleRuntimeState(),
+            state=state,
         )
     )
     await asyncio.wait_for(started.wait(), timeout=1)
     await asyncio.sleep(0)
     assert statuses[-1] == ("组织上下文", "正在等待：人物画像")
     assert not any("上下文准备" in entry for entry in logs)
+    pending.append(late)
     release_profile.set()
     await task
+    assert not pending
+    assert state.reply_target_message is late
+    assert engine._runtime._chat_history[0].message_id == "late"
     assert engine._run_interruptible_planner.call_args.kwargs["injected_user_messages"] == ["记忆", "画像", "图片"]
     assert engine._run_interruptible_planner.call_args.kwargs["deferred_tools_reminder"] == "工具目录"
     (summary,) = [entry for entry in logs if "上下文准备" in entry]
