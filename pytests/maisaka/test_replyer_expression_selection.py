@@ -93,3 +93,24 @@ async def test_fast_reply_context_does_not_require_selector_runner(monkeypatch) 
 
     select_for_reply.assert_awaited_once()
     assert result.expression_habits == "快速表达"
+
+
+def test_expression_query_uses_reply_intent_without_analysis() -> None:
+    query = MaisakaExpressionSelector._build_expression_query_text(
+        reply_reason="",
+        reply_tool_args={"reply_intent": "请澄清用户没说完的问题"},
+    )
+
+    assert "回复意图：" in query
+    assert "请澄清用户没说完的问题" in query
+
+
+def test_expression_query_keeps_analysis_with_reply_intent() -> None:
+    query = MaisakaExpressionSelector._build_expression_query_text(
+        reply_reason="备用推理",
+        reply_tool_args={"chat_anlyze": "已确认事实", "reply_intent": "请澄清问题"},
+    )
+
+    assert "回复意图：\n请澄清问题" in query
+    assert "对话局面与关键事实：\n已确认事实" in query
+    assert "备用推理" not in query

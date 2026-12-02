@@ -1,5 +1,6 @@
 """超级创意实验的语言差异；复用原模板，仅在填入聊天材料前替换固定文案。"""
 
+import re
 from typing import Any, Callable, Dict, Tuple
 
 from src.common.i18n import get_locale
@@ -250,8 +251,12 @@ def load_reply_prompt(loader: Callable[..., str], name: str, **kwargs: Any) -> s
             if previous_transform is not None:
                 template = previous_transform(template)
             if "{planner_reply_intent}" not in template:
-                marker = "{planner_reasoning}"
-                if marker in template:
+                marker_match = re.search(
+                    r"\{planner_reasoning(?:![^}:]+)?(?:\:[^}]*)?\}",
+                    template,
+                )
+                if marker_match:
+                    marker = marker_match.group(0)
                     return template.replace(marker, f"{marker}\n{{planner_reply_intent}}", 1)
             return template
 

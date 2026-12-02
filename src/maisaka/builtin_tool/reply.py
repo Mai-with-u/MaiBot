@@ -80,6 +80,32 @@ def _normalize_reply_arguments(raw_arguments: dict[str, Any]) -> tuple[dict[str,
     return parsed_arguments, ""
 
 
+def _normalize_reply_context_arguments(arguments: Dict[str, Any]) -> tuple[Dict[str, Any], str]:
+    """保留非空的对话分析和回复意图，并允许其中一个字段缺省。"""
+
+    chat_anlyze = arguments.get("chat_anlyze")
+    reply_intent = arguments.get("reply_intent")
+    if chat_anlyze is not None and not isinstance(chat_anlyze, str):
+        return arguments, "reply 工具的 `chat_anlyze` 必须是字符串。"
+    if reply_intent is not None and not isinstance(reply_intent, str):
+        return arguments, "reply 工具的 `reply_intent` 必须是字符串。"
+
+    normalized_chat_anlyze = chat_anlyze.strip() if isinstance(chat_anlyze, str) else ""
+    normalized_reply_intent = reply_intent.strip() if isinstance(reply_intent, str) else ""
+    if not normalized_chat_anlyze and not normalized_reply_intent:
+        return arguments, "reply 工具必须提供非空的 `chat_anlyze` 或 `reply_intent`。"
+
+    if normalized_chat_anlyze:
+        arguments["chat_anlyze"] = normalized_chat_anlyze
+    else:
+        arguments.pop("chat_anlyze", None)
+    if normalized_reply_intent:
+        arguments["reply_intent"] = normalized_reply_intent
+    else:
+        arguments.pop("reply_intent", None)
+    return arguments, ""
+
+
 def _use_expression_intent() -> bool:
     return config_module.global_config.expression.use_vector_expression
 
@@ -546,24 +572,9 @@ async def _execute_reply(
     invocation_arguments = deepcopy(arguments)
     if type(invocation_arguments.get("attach_emoji")) is int and invocation_arguments["attach_emoji"] == 0:
         invocation_arguments.pop("attach_emoji")
-    chat_anlyze = invocation_arguments.get("chat_anlyze")
-    reply_intent = invocation_arguments.get("reply_intent")
-    if chat_anlyze is not None and (not isinstance(chat_anlyze, str) or not chat_anlyze.strip()):
-        return tool_ctx.build_failure_result(
-            "reply",
-            "reply 工具的 `chat_anlyze` 必须是非空字符串，请精炼转述当前对话局面与查证到的关键事实后重新调用。",
-        )
-    if reply_intent is not None and (not isinstance(reply_intent, str) or not reply_intent.strip()):
-        return tool_ctx.build_failure_result("reply", "reply 工具的 `reply_intent` 必须是非空字符串。")
-    if chat_anlyze is None and reply_intent is None:
-        return tool_ctx.build_failure_result(
-            "reply",
-            "reply 工具必须提供 `chat_anlyze` 或 `reply_intent`。",
-        )
-    if chat_anlyze is not None:
-        invocation_arguments["chat_anlyze"] = chat_anlyze.strip()
-    if reply_intent is not None:
-        invocation_arguments["reply_intent"] = reply_intent.strip()
+    _, context_error = _normalize_reply_context_arguments(invocation_arguments)
+    if context_error:
+        return tool_ctx.build_failure_result("reply", context_error)
     target_message_id = str(invocation_arguments.get("msg_id") or "").strip()
     if invocation_arguments.get("attach_at") and not config_module.global_config.chat.enable_reply_at:
         return tool_ctx.build_failure_result("reply", "回复时 @ 用户已关闭，不能使用 attach_at。")

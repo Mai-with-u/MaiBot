@@ -9,6 +9,7 @@ from jsonschema import ValidationError, validate
 import pytest
 
 from src.core.tooling import ToolExecutionResult
+from src.maisaka.builtin_tool.reply import _normalize_reply_context_arguments
 from src.maisaka.builtin_tool.reply import get_tool_spec as reply_spec
 from src.maisaka.builtin_tool.reply import handle_tool as handle_reply
 from src.maisaka.builtin_tool.wait import get_tool_spec as wait_spec
@@ -69,6 +70,22 @@ def test_reply_requires_analysis_or_planner_intent() -> None:
     validate({"reply_intent": "澄清用户的问题"}, schema)
     with pytest.raises(ValidationError):
         validate({}, schema)
+
+
+def test_reply_context_allows_intent_with_blank_analysis() -> None:
+    normalized, error = _normalize_reply_context_arguments({
+        "chat_anlyze": "   ",
+        "reply_intent": "  澄清用户的问题  ",
+    })
+
+    assert not error
+    assert normalized == {"reply_intent": "澄清用户的问题"}
+
+
+def test_reply_context_rejects_two_blank_fields() -> None:
+    _, error = _normalize_reply_context_arguments({"chat_anlyze": " ", "reply_intent": "\n"})
+
+    assert error
 
 
 @pytest.mark.asyncio

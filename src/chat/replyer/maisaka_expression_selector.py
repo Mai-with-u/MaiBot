@@ -216,6 +216,9 @@ class MaisakaExpressionSelector:
 
         reference_parts: List[str] = []
         if isinstance(reply_tool_args, dict):
+            reply_intent = str(reply_tool_args.get("reply_intent") or "").strip()
+            if reply_intent:
+                reference_parts.append(f"回复意图：\n{reply_intent}")
             chat_anlyze = str(reply_tool_args.get("chat_anlyze") or "").strip()
             if chat_anlyze:
                 reference_parts.append(f"对话局面与关键事实：\n{chat_anlyze}")
