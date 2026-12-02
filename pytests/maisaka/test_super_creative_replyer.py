@@ -395,13 +395,28 @@ def test_translated_templates_keep_chinese_structure(locale, tmp_path):
         assert custom_path.read_text(encoding="utf-8") == outdated_template
 
 
-def test_legacy_reply_template_gets_planner_intent_slot(tmp_path):
+@pytest.mark.parametrize(
+    "template, expected",
+    [
+        (
+            "{{planner_reasoning!s}}\n{planner_reasoning:>7}\n固定尾部",
+            "{planner_reasoning!s}\n  已确认事实\n请澄清用户的问题\n固定尾部",
+        ),
+        (
+            "{{planner_reply_intent}}\n{planner_reasoning!s}\n固定尾部",
+            "{planner_reply_intent}\n已确认事实\n请澄清用户的问题\n固定尾部",
+        ),
+        (
+            "{planner_reasoning}\n{planner_reply_intent!s}\n固定尾部",
+            "已确认事实\n请澄清用户的问题\n固定尾部",
+        ),
+        ("旧版自定义提示词", "旧版自定义提示词\n请澄清用户的问题"),
+    ],
+)
+def test_legacy_reply_template_gets_planner_intent_slot(tmp_path, template, expected):
     custom_path = tmp_path / "zh-CN" / "retro_private_replyer.prompt"
     custom_path.parent.mkdir()
-    custom_path.write_text(
-        "{{planner_reasoning!s}}\n{planner_reasoning:>7}\n固定尾部",
-        encoding="utf-8",
-    )
+    custom_path.write_text(template, encoding="utf-8")
     clear_prompt_cache()
 
     with use_locale("zh-CN"):
@@ -413,7 +428,7 @@ def test_legacy_reply_template_gets_planner_intent_slot(tmp_path):
             planner_reply_intent="请澄清用户的问题",
         )
 
-    assert rendered == "{planner_reasoning!s}\n  已确认事实\n请澄清用户的问题\n固定尾部"
+    assert rendered == expected
 
 
 @pytest.mark.parametrize("self_reply, shared_name, dedicated_name", [

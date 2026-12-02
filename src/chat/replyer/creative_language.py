@@ -1,6 +1,6 @@
 """超级创意实验的语言差异；复用原模板，仅在填入聊天材料前替换固定文案。"""
 
-import re
+from string import Formatter
 from typing import Any, Callable, Dict, Tuple
 
 from src.common.i18n import get_locale
@@ -250,18 +250,36 @@ def load_reply_prompt(loader: Callable[..., str], name: str, **kwargs: Any) -> s
         def add_planner_intent_slot(template: str, previous_transform=previous_transform) -> str:
             if previous_transform is not None:
                 template = previous_transform(template)
-            if "{planner_reply_intent}" not in template:
-                marker_match = re.search(
-                    r"(?<!\{)(?:\{\{)*\{planner_reasoning(?:![^}:]+)?(?:\:[^}]*)?\}",
-                    template,
-                )
-                if marker_match:
-                    return (
-                        template[:marker_match.end()]
-                        + "\n{planner_reply_intent}"
-                        + template[marker_match.end():]
-                    )
-            return template
+            template_parts = []
+            has_intent_slot = False
+            intent_insert_index = None
+            try:
+                for literal, field_name, format_spec, conversion in Formatter().parse(template):
+                    template_parts.append(literal.replace("{", "{{").replace("}", "}}"))
+                    if field_name is None:
+                        continue
+
+                    field = "{" + field_name
+                    if conversion is not None:
+                        field += "!" + conversion
+                    if format_spec:
+                        field += ":" + format_spec
+                    template_parts.append(field + "}")
+                    if field_name == "planner_reply_intent":
+                        has_intent_slot = True
+                    elif field_name == "planner_reasoning" and intent_insert_index is None:
+                        intent_insert_index = len(template_parts)
+            except ValueError:
+                return template
+
+            if has_intent_slot:
+                return template
+            if intent_insert_index is None:
+                separator = "" if not template or template.endswith("\n") else "\n"
+                return template + separator + "{planner_reply_intent}"
+
+            template_parts.insert(intent_insert_index, "\n{planner_reply_intent}")
+            return "".join(template_parts)
 
         transform_template = add_planner_intent_slot
 
