@@ -26,30 +26,33 @@ def archive_bot(workspace: Workspace, bot: BotRecord) -> Dict[str, Any]:
         raise ValueError("Bot 目录不在预期的宿主管理路径，拒绝归档移动")
     if bot.directory.is_symlink() or bot.directory.is_junction():
         raise ValueError("Bot 目录不能是链接或目录联接")
-    with ProcessLease(instance_lock_path(bot.directory)):
-        pass  # 也拒绝被另一个宿主占用的外部登记目录。
-    record = {**asdict(bot), "directory": str(bot.directory), "archive_directory": str(target) if bot.owned else None}
-    journal = archive / "record.json"
-    temporary = archive / "record.tmp"
-    temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, journal)
-    if bot.owned:
-        # 同工作区重命名；失败时保留登记。登记删除前崩溃可由 recover_archives 完成。
-        _move_directory(bot.directory, target)
-    workspace.registry.remove_bot(bot.bot_id)
+    with ProcessLease(instance_lock_path(bot.directory)) as lease:
+        record = {**asdict(bot), "directory": str(bot.directory), "archive_directory": str(target) if bot.owned else None}
+        journal = archive / "record.json"
+        temporary = archive / "record.tmp"
+        temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temporary, journal)
+        if bot.owned:
+            # Windows 上持有目录内锁文件句柄时无法 rename/rmtree；POSIX 可在持有租约期间完成删除。
+            _move_directory(bot.directory, target, release_lease=lease.__exit__ if os.name == "nt" else None)
+        workspace.registry.remove_bot(bot.bot_id)
     return {"archived": True, "record": str(journal), "directory": str(target if bot.owned else bot.directory)}
 
 
-def _move_directory(source: Path, target: Path) -> None:
+def _move_directory(source: Path, target: Path, release_lease=None) -> None:
     """移动 Bot 目录；bots/ 与 host/ 分别挂载（如 Docker 卷）时无法重命名，改为复制后删除源目录。"""
     copied = target.with_name(f"{target.name}.copied")
     if copied.is_file() and target.is_dir():
         # 上次已完整复制，只是删除源目录失败：只继续删除，不用可能已残缺的源目录覆盖完整副本。
+        if release_lease is not None:
+            release_lease(None, None, None)
         if source.exists():
             shutil.rmtree(source)
         copied.unlink()
         return
     try:
+        if release_lease is not None:
+            release_lease(None, None, None)
         source.rename(target)
         return
     except OSError as exc:
@@ -62,6 +65,8 @@ def _move_directory(source: Path, target: Path) -> None:
     shutil.copytree(source, staging, symlinks=True)
     copied.touch()
     staging.rename(target)
+    if release_lease is not None:
+        release_lease(None, None, None)
     shutil.rmtree(source)
     copied.unlink()
 

@@ -95,3 +95,57 @@ def test_archive_retry_finishes_after_source_removal_failed(tmp_path: Path, monk
     assert not bot.directory.exists()
     assert not target.with_name("instance.copied").exists()
     assert all(item.bot_id != bot.bot_id for item in workspace.registry.list_bots())
+
+
+def test_archive_holds_lease_during_copy_and_releases_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.common.process_lease import ProcessLease, instance_lock_path
+
+    workspace, bot = _setup(tmp_path)
+    original_rename = Path.rename
+    original_copytree = shutil.copytree
+    lease_held_during_copy = False
+
+    def rename(self: Path, target):
+        if self.resolve() == bot.directory.resolve():
+            raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
+        return original_rename(self, target)
+
+    def failing_copytree(src, dst, *args, **kwargs):
+        nonlocal lease_held_during_copy
+        try:
+            with ProcessLease(instance_lock_path(bot.directory)):
+                lease_held_during_copy = False
+        except RuntimeError:
+            lease_held_during_copy = True
+        raise OSError(errno.EIO, "copy failed")
+
+    monkeypatch.setattr(Path, "rename", rename)
+    monkeypatch.setattr(shutil, "copytree", failing_copytree)
+    with pytest.raises(OSError):
+        archive_bot(workspace, bot)
+    import os
+    if os.name != "nt":
+        assert lease_held_during_copy
+    # 异常退出后租约已释放，可以重新获取。
+    with ProcessLease(instance_lock_path(bot.directory)):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_supervisor_blocks_start_when_archive_pending(tmp_path: Path) -> None:
+    from src.host.supervisor import BotSupervisor
+
+    workspace, bot = _setup(tmp_path)
+    workspace.registry.set_desired_state(bot.bot_id, "running")
+    archive = workspace.host_directory / "archives" / bot.bot_id
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "record.json").write_text("{}", encoding="utf-8")
+
+    supervisor = BotSupervisor(workspace, public_base_url="http://127.0.0.1:0", command_factory=lambda _bot: ["python", "-V"])
+    with pytest.raises(RuntimeError, match="未完成的归档"):
+        await supervisor.start(bot.bot_id)
+    with pytest.raises(RuntimeError, match="未完成的归档"):
+        await supervisor.restart(bot.bot_id)
+    assert await supervisor.start_desired() == []

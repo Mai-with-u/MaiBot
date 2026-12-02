@@ -122,12 +122,20 @@ class BotSupervisor:
         self.prepare_dependencies: Optional[Callable[[], Awaitable[Any]]] = None
         self.control_endpoint: Optional[str] = None
 
-    def _start_blocker(self) -> Optional[str]:
+    def _pending_archive_blocker(self, bot_id: str) -> Optional[str]:
+        archive = self.workspace.host_directory / "archives" / bot_id
+        if (archive / "record.json").is_file() or (archive / "instance.copied").is_file():
+            return "Bot 存在未完成的归档，不能启动；请先重试归档"
+        return None
+
+    def _start_blocker(self, bot_id: Optional[str] = None) -> Optional[str]:
         """关闭或维护期间不能启动 Bot，崩溃后的自动重启与 Worker 的重启请求也一并暂停。"""
         if self._closing:
             return "宿主正在关闭，不能启动 Bot"
         if self._maintenance:
             return "宿主正在维护，完成后会按期望状态恢复 Bot"
+        if bot_id is not None:
+            return self._pending_archive_blocker(bot_id)
         return None
 
     def should_resume(self, bot: BotRecord) -> bool:
@@ -289,7 +297,7 @@ class BotSupervisor:
             await asyncio.sleep(delay)
             async with runtime.lock:
                 runtime.retry = None
-                if self._start_blocker() or runtime.process is not None or runtime.bot.desired_state != "running":
+                if self._start_blocker(runtime.bot.bot_id) or runtime.process is not None or runtime.bot.desired_state != "running":
                     return
                 await self._spawn_reported(runtime)
 
@@ -368,12 +376,12 @@ class BotSupervisor:
     async def start(self, bot_id: str) -> Dict[str, Any]:
         """把期望状态设为运行并启动；不等待就绪。"""
         runtime = await self._runtime(bot_id)
-        if blocker := self._start_blocker():
+        if blocker := self._start_blocker(bot_id):
             raise RuntimeError(blocker)
         if self.prepare_dependencies is not None:
             await self.prepare_dependencies()
         async with runtime.lock:
-            if blocker := self._start_blocker():
+            if blocker := self._start_blocker(bot_id):
                 raise RuntimeError(blocker)
             runtime.bot = await asyncio.to_thread(self.workspace.registry.set_desired_state, bot_id, "running")
             if self._manual_bots is not None:
@@ -395,12 +403,12 @@ class BotSupervisor:
 
     async def restart(self, bot_id: str) -> Dict[str, Any]:
         runtime = await self._runtime(bot_id)
-        if blocker := self._start_blocker():
+        if blocker := self._start_blocker(bot_id):
             raise RuntimeError(blocker)
         if self.prepare_dependencies is not None:
             await self.prepare_dependencies()
         async with runtime.lock:
-            if blocker := self._start_blocker():
+            if blocker := self._start_blocker(bot_id):
                 raise RuntimeError(blocker)
             runtime.bot = await asyncio.to_thread(self.workspace.registry.set_desired_state, bot_id, "running")
             if self._manual_bots is not None:
@@ -416,7 +424,7 @@ class BotSupervisor:
         if self._start_blocker():
             return []
         bots = await asyncio.to_thread(self.workspace.registry.list_bots)
-        if not any(self.should_resume(bot) and bot.initialization == "initialized" for bot in bots):
+        if not any(self.should_resume(bot) and bot.initialization == "initialized" and not self._pending_archive_blocker(bot.bot_id) for bot in bots):
             print("没有待自动启动的 Bot，宿主正在等待启动操作。请在 WebUI 机器人管理页启动 Bot。", flush=True)
             for bot in bots:
                 print(
@@ -443,7 +451,7 @@ class BotSupervisor:
         for bot in await asyncio.to_thread(self.workspace.registry.list_bots):
             if self._start_blocker():
                 break
-            if not self.should_resume(bot) or bot.initialization != "initialized":
+            if not self.should_resume(bot) or bot.initialization != "initialized" or self._pending_archive_blocker(bot.bot_id):
                 continue
             runtime = await self._runtime(bot.bot_id)
             async with runtime.lock:
