@@ -8,7 +8,15 @@ from sqlmodel import Session, col, create_engine, select
 
 import pytest
 
-from src.common.database.database_model import ChatSession, Jargon, JargonDeferredLearning, JargonEvidenceLink, JargonLearningRecord, JargonSnapshotMember, Messages
+from src.common.database.database_model import (
+    ChatSession,
+    Jargon,
+    JargonDeferredLearning,
+    JargonEvidenceLink,
+    JargonLearningRecord,
+    JargonSnapshotMember,
+    Messages,
+)
 from src.common.database.sharing_models import (
     SharingGroup,
     SharingGroupCapability,
@@ -25,7 +33,20 @@ def store(monkeypatch, tmp_path):
     from src.config import config
 
     engine = create_engine(f"sqlite:///{tmp_path / 'sharing.db'}")
-    for model in (ChatSession, Messages, Jargon, JargonDeferredLearning, JargonEvidenceLink, JargonLearningRecord, JargonSnapshotMember, SharingGroup, SharingGroupMember, SharingGroupCapability, SharingGroupRule, SharingGroupMigration):
+    for model in (
+        ChatSession,
+        Messages,
+        Jargon,
+        JargonDeferredLearning,
+        JargonEvidenceLink,
+        JargonLearningRecord,
+        JargonSnapshotMember,
+        SharingGroup,
+        SharingGroupMember,
+        SharingGroupCapability,
+        SharingGroupRule,
+        SharingGroupMigration,
+    ):
         model.__table__.create(engine)
 
     @contextmanager
@@ -200,8 +221,12 @@ def test_jargon_groups_are_exclusive_including_future_chats(store):
     service.save_group(group("AB", ["A", "B"], {"jargon": True}))
     with pytest.raises(ValueError, match="AB"):
         service.save_group(group("BC", ["B", "C"], {"jargon": True}))
-    wildcard = service.GroupInput(name="全聊天", color="#39845A", capabilities={"jargon": True},
-                                  rules=[service.MemberRule(platform="*", item_id="*", rule_type="all")])
+    wildcard = service.GroupInput(
+        name="全聊天",
+        color="#39845A",
+        capabilities={"jargon": True},
+        rules=[service.MemberRule(platform="*", item_id="*", rule_type="all")],
+    )
     with pytest.raises(ValueError, match="覆盖所有聊天"):
         service.save_group(wildcard)
     service.save_group(group("表达仍可重叠", ["B", "C"]))
@@ -243,8 +268,9 @@ def test_jargon_learning_merge_split_and_departure_preserve_progress(store, monk
         versions = {shared.id: shared.revision}
 
     with pytest.raises(api.HTTPException) as invalid:
-        api.change_jargon_scope(api.JargonScopeChange(action="split", kind="chat", target="B",
-                                                      versions=versions, inherit_id=merged))
+        api.change_jargon_scope(
+            api.JargonScopeChange(action="split", kind="chat", target="B", versions=versions, inherit_id=merged)
+        )
     assert invalid.value.status_code == 409
     assert set(scopes.learning_material(merged)[0]) == {"来自 A", "来自 B"}
     row, created, _ = scopes.collect_learning("词", "A", [], {"合并后"})
@@ -257,9 +283,14 @@ def test_jargon_learning_merge_split_and_departure_preserve_progress(store, monk
     service.save_group(service.GroupInput(**ab), ab["id"])
     departed, created, _ = scopes.collect_learning("词", "B", [], {"离组后"})
     assert not created and departed.scope_id == "B"
-    assert (departed.meaning, departed.count, departed.last_inference_count, departed.created_by) == ("甲", 14, 8, "MANUAL")
+    assert (departed.meaning, departed.count, departed.last_inference_count, departed.created_by) == (
+        "甲",
+        14,
+        8,
+        "MANUAL",
+    )
     for chat in ("A", "B"):
-        candidate, = jargon_context_matcher._load_scoped_jargon_candidates(chat)
+        (candidate,) = jargon_context_matcher._load_scoped_jargon_candidates(chat)
         assert candidate.meaning == "全局释义"
     assert set(scopes.learning_material(departed.id)[0]) == {"来自 A", "来自 B", "合并后", "离组后"}
     assert set(scopes.learning_material(merged)[0]) == {"来自 A", "来自 B", "合并后"}
@@ -295,10 +326,29 @@ async def test_conflicting_chat_keeps_evidence_until_its_owner_is_known(store, m
     with Session(engine) as session:
         session.add(SharingGroupMember(group_id=bc["id"], session_id="B", created_at=0))
         for gid, meaning in [(ab["id"], "甲"), (bc["id"], "乙")]:
-            session.add(Jargon(content="词", meaning=meaning, scope_kind="group", scope_id=gid,
-                               count=6, last_inference_count=4, is_jargon=True))
-        session.add(Jargon(content="锁定", meaning="本群定义", scope_kind="chat", scope_id="B", created_by="MANUAL", allow_update=False,
-                           count=3, is_jargon=True))
+            session.add(
+                Jargon(
+                    content="词",
+                    meaning=meaning,
+                    scope_kind="group",
+                    scope_id=gid,
+                    count=6,
+                    last_inference_count=4,
+                    is_jargon=True,
+                )
+            )
+        session.add(
+            Jargon(
+                content="锁定",
+                meaning="本群定义",
+                scope_kind="chat",
+                scope_id="B",
+                created_by="MANUAL",
+                allow_update=False,
+                count=3,
+                is_jargon=True,
+            )
+        )
         session.commit()
 
     # 到下一门槛还差很多次的词，暂存素材最终会落到“最早/最近”采样窗口之间。
@@ -316,7 +366,9 @@ async def test_conflicting_chat_keeps_evidence_until_its_owner_is_known(store, m
     with Session(engine) as session:
         records = session.exec(select(JargonLearningRecord).where(JargonLearningRecord.session_id == "B")).all()
         assert len(records) == 5
-        assert not session.exec(select(JargonEvidenceLink).where(col(JargonEvidenceLink.record_id).in_([r.id for r in records]))).all()
+        assert not session.exec(
+            select(JargonEvidenceLink).where(col(JargonEvidenceLink.record_id).in_([r.id for r in records]))
+        ).all()
         assert scopes.scope_row(session, "词", "group", ab["id"]).count == 6
         assert scopes.scope_row(session, "词", "group", bc["id"]).count == 6
 
@@ -329,7 +381,9 @@ async def test_conflicting_chat_keeps_evidence_until_its_owner_is_known(store, m
     assert len(expected) == 1 and scopes.prepare_deferred_inference("B") == expected
     with Session(engine) as session:
         shared = scopes.scope_row(session, "词", "group", ab["id"])
-        assert shared.id in expected and shared.count == 8 and shared.last_inference_count == 4 and shared.meaning == "甲"
+        assert (
+            shared.id in expected and shared.count == 8 and shared.last_inference_count == 4 and shared.meaning == "甲"
+        )
         assert scopes.scope_row(session, "词", "chat", "B") is None
         assert scopes.scope_row(session, "新词", "group", ab["id"]).count == 1
         assert scopes.scope_row(session, "锁定", "chat", "B") is None
@@ -337,10 +391,12 @@ async def test_conflicting_chat_keeps_evidence_until_its_owner_is_known(store, m
         assert scopes.scope_row(session, "锁定", "group", ab["id"]).count == 4
 
     received = []
+
     async def infer(miner, item):
         received.append((miner.session_id, item.meaning, sorted(scopes.learning_material(item.item_id)[0])))
         item.last_inference_count = item.count
         miner._modify_jargon_entry(item)
+
     monkeypatch.setattr(jargon_miner.JargonMiner, "infer_meaning", infer)
     await jargon_miner.replay_deferred_learning()
     await jargon_miner.replay_deferred_learning()
@@ -358,6 +414,7 @@ async def test_conflicting_chat_keeps_evidence_until_its_owner_is_known(store, m
     assert "4" in received[-1][2]
     assert "早期10" not in received[-1][2]
 
+
 def test_common_word_shares_each_record_once_even_during_group_conflict(store, monkeypatch):
     from src.services import jargon_scope_service as scopes
 
@@ -367,8 +424,18 @@ def test_common_word_shares_each_record_once_even_during_group_conflict(store, m
     other = service.save_group(group("C", ["C"], {"jargon": True}))
     with Session(engine) as session:
         session.add(SharingGroupMember(group_id=other["id"], session_id="B", created_at=0))
-        session.add(Jargon(content="Bot", meaning="通用释义", scope_kind="global", is_global=True,
-                           created_by="MANUAL", count=197, last_inference_count=100, allow_update=False))
+        session.add(
+            Jargon(
+                content="Bot",
+                meaning="通用释义",
+                scope_kind="global",
+                is_global=True,
+                created_by="MANUAL",
+                count=197,
+                last_inference_count=100,
+                allow_update=False,
+            )
+        )
         session.commit()
 
     local, _, common = scopes.collect_learning("bot", "D", [], {"独立聊天"})
@@ -433,10 +500,21 @@ def test_expanding_to_global_absorbs_member_and_unregistered_chat_history(store,
         assert scopes.scope_row(session, "词", "chat", "旧来源") is None
     service.delete_group(ab["id"], restored["revision"])
     independent, created, _ = scopes.collect_learning("词", "旧来源", [], {"再学习"})
-    assert not created and (independent.meaning, independent.count, independent.last_inference_count) == ("C 定义", 14, 8)
-    assert set(scopes.learning_material(independent.id)[0]) == {"A 的线索", "C 的线索", "旧来源线索", "新来源线索", "再学习"}
+    assert not created and (independent.meaning, independent.count, independent.last_inference_count) == (
+        "C 定义",
+        14,
+        8,
+    )
+    assert set(scopes.learning_material(independent.id)[0]) == {
+        "A 的线索",
+        "C 的线索",
+        "旧来源线索",
+        "新来源线索",
+        "再学习",
+    }
     first, created, _ = scopes.collect_learning("词", "B", [], {"首次出现"})
     assert created and (first.count, first.meaning) == (1, "")
+
 
 @pytest.mark.parametrize("change", ["members", "disable", "capability"])
 def test_jargon_group_changes_isolate_leaving_and_joining_chats(store, monkeypatch, change):
@@ -463,13 +541,20 @@ def test_jargon_group_changes_isolate_leaving_and_joining_chats(store, monkeypat
         off = {"enabled": False} if change == "disable" else {"capabilities": {"expression": True}}
         paused = service.save_group(service.GroupInput(**{**ab, **off}), ab["id"])
         assert service.resolve_scope("B", "expression")[0] == ({"B"} if change == "disable" else {"A", "B"})
-        bc = service.save_group(service.GroupInput(**{**paused, "enabled": True, "capabilities": enabled,
-                                                      "member_ids": ["B", "C"]}), ab["id"])
+        bc = service.save_group(
+            service.GroupInput(**{**paused, "enabled": True, "capabilities": enabled, "member_ids": ["B", "C"]}),
+            ab["id"],
+        )
     with Session(engine) as session:
         left = scopes.scope_row(session, "同词", "chat", "A")
         shared = scopes.scope_row(session, "同词", "group", bc["id"])
         assert (left.meaning, left.count, left.last_inference_count) == ("旧组释义", 7, 4)
-        assert (shared.meaning, shared.count, shared.last_inference_count, shared.created_by) == ("C 的释义", 12, 8, "MANUAL")
+        assert (shared.meaning, shared.count, shared.last_inference_count, shared.created_by) == (
+            "C 的释义",
+            12,
+            8,
+            "MANUAL",
+        )
         assert all(scopes.scope_row(session, "同词", "chat", chat) is None for chat in ["B", "C"])
         assert set(scopes.learning_material(left.id)[0]) == {"旧组线索"}
         assert set(scopes.learning_material(shared.id)[0]) == {"旧组线索", "C 的线索"}
@@ -507,7 +592,9 @@ def test_bulk_departure_snapshot_isolated_writes_and_rejoin(store, monkeypatch):
         db = session.connection()
         assert db.exec_driver_sql("SELECT count(*) FROM jargons WHERE scope_kind='snapshot'").scalar_one() == 2
         assert db.exec_driver_sql("SELECT count(*) FROM jargons WHERE scope_kind='chat'").scalar_one() == 0
-        assert db.exec_driver_sql("SELECT count(*) FROM jargon_snapshot_members WHERE chat IS NOT NULL").scalar_one() == 2
+        assert (
+            db.exec_driver_sql("SELECT count(*) FROM jargon_snapshot_members WHERE chat IS NOT NULL").scalar_one() == 2
+        )
         a = scopes.scope_row(session, "词", "chat", "A").id
         b = scopes.scope_row(session, "词", "chat", "B").id
         assert a != b and max(a, b) < 0
@@ -532,7 +619,9 @@ def test_bulk_departure_snapshot_isolated_writes_and_rejoin(store, monkeypatch):
         extra = scopes.scope_row(session, "另一个", "chat", "A").id
     exported = api.export_jargons(api.JargonExportRequest(ids=[extra]))
     assert [item.content for item in exported.jargons] == ["另一个"]
-    imported = api.JargonImportRequest(jargons=[api.JargonImportItem(content="另一个", meaning="导入")], target_session_ids=["A"])
+    imported = api.JargonImportRequest(
+        jargons=[api.JargonImportItem(content="另一个", meaning="导入")], target_session_ids=["A"]
+    )
     preview = api.preview_jargon_import(imported)
     assert len(preview) == 1 and preview[0].records[0].id == extra
     imported.replacements = {"另一个": preview[0].records}
@@ -551,8 +640,14 @@ def test_bulk_departure_snapshot_isolated_writes_and_rejoin(store, monkeypatch):
         shared = row.id
         assert (row.meaning, row.count, row.last_inference_count) == ("手动", 12, 8)
         assert scopes.scope_row(session, "另一个", "group", regrouped["id"]).meaning == "已有"
-        assert session.connection().exec_driver_sql("SELECT count(*) FROM jargons WHERE scope_kind='snapshot'").scalar_one() == 0
+        assert (
+            session.connection()
+            .exec_driver_sql("SELECT count(*) FROM jargons WHERE scope_kind='snapshot'")
+            .scalar_one()
+            == 0
+        )
     assert set(scopes.learning_material(shared)[0]) == {"来自 A", "来自 B", "独立学习"}
+
 
 def test_delete_global_only_creates_contributed_words_and_rolls_back(store, monkeypatch):
     from src.services import jargon_scope_service as scopes
@@ -561,16 +656,29 @@ def test_delete_global_only_creates_contributed_words_and_rolls_back(store, monk
     chats = [f"聊天{i}" for i in range(64)]
     monkeypatch.setattr(scopes, "get_db_session", service.get_db_session)
     monkeypatch.setattr(service, "_rule_ids", lambda _: set(chats))
-    group_data = service.GroupInput(name="全局", color="#39845A", capabilities={"jargon": True},
-                                   rules=[service.MemberRule(platform="*", item_id="*", rule_type="all")])
+    group_data = service.GroupInput(
+        name="全局",
+        color="#39845A",
+        capabilities={"jargon": True},
+        rules=[service.MemberRule(platform="*", item_id="*", rule_type="all")],
+    )
     shared = service.save_group(group_data)
     with Session(engine) as session:
         session.add_all([ChatSession(session_id=chat, platform="qq", group_id=chat) for chat in chats])
         for chat in chats:
-            session.add(Messages(session_id=chat, platform="qq", message_id=chat, user_id="user",
-                                 user_nickname="user", raw_content=b"hello"))
-        session.add_all([Jargon(scope_kind="group", scope_id=shared["id"], content=f"词{i}", meaning="释义")
-                         for i in range(250)])
+            session.add(
+                Messages(
+                    session_id=chat,
+                    platform="qq",
+                    message_id=chat,
+                    user_id="user",
+                    user_nickname="user",
+                    raw_content=b"hello",
+                )
+            )
+        session.add_all(
+            [Jargon(scope_kind="group", scope_id=shared["id"], content=f"词{i}", meaning="释义") for i in range(250)]
+        )
         session.commit()
 
     def interrupt(session, members):
@@ -598,7 +706,9 @@ def test_delete_global_only_creates_contributed_words_and_rolls_back(store, monk
         assert db.exec_driver_sql("SELECT count(*) FROM jargons").scalar_one() == 253
         assert db.exec_driver_sql("SELECT count(*) FROM jargon_snapshot_members").scalar_one() == 0
         assert set(db.exec_driver_sql("SELECT content,scope_id FROM jargons WHERE archived=0")) == {
-            ("词1", chats[0]), ("词2", chats[0]), ("词2", chats[-1]),
+            ("词1", chats[0]),
+            ("词2", chats[0]),
+            ("词2", chats[-1]),
         }
         common = scopes.scope_row(session, "词2", "chat", chats[-1])
         assert set(scopes.learning_material(common.id)[0]) == {"二号线索", "共同线索"}
@@ -612,14 +722,22 @@ def test_disable_global_preserves_previous_owners_without_learning_records(store
     monkeypatch.setattr(scopes, "get_db_session", service.get_db_session)
     with Session(engine) as session:
         for owner in ("A", "B"):
-            session.add(Jargon(content="人工词", meaning="自有释义", scope_kind="chat", scope_id=owner, created_by="MANUAL"))
+            session.add(
+                Jargon(content="人工词", meaning="自有释义", scope_kind="chat", scope_id=owner, created_by="MANUAL")
+            )
         session.commit()
-    global_group = service.save_group(service.GroupInput(
-        name="所有聊天", color="#39845A", capabilities={"jargon": True},
-        rules=[service.MemberRule(platform="*", item_id="*", rule_type="all")]))
+    global_group = service.save_group(
+        service.GroupInput(
+            name="所有聊天",
+            color="#39845A",
+            capabilities={"jargon": True},
+            rules=[service.MemberRule(platform="*", item_id="*", rule_type="all")],
+        )
+    )
     scopes.collect_learning("新词", "C", [], {"来自 C"})
     service.save_group(service.GroupInput(**{**global_group, **turn_off}), global_group["id"])
     with Session(engine) as session:
         active = session.connection().exec_driver_sql(
-            "SELECT content,scope_id FROM jargons WHERE scope_kind='chat' AND archived=0")
+            "SELECT content,scope_id FROM jargons WHERE scope_kind='chat' AND archived=0"
+        )
         assert set(active) == {("人工词", "A"), ("人工词", "B"), ("新词", "C")}

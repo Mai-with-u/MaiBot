@@ -21,6 +21,7 @@ import {
 } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { MultiSelect } from '@/components/ui/multi-select'
+import { PillNav } from '@/components/ui/pill-nav'
 import { Progress } from '@/components/ui/progress'
 import {
   Select,
@@ -240,13 +241,12 @@ export function LearningCreateDialog({
     setImporting(true)
     setError('')
     try {
-      const result = await importLearningCandidates(
-        kind,
-        isGlobal ? [] : validTargetIds,
-        selectedIndices.map((index) => editedCandidates[index]),
-        isGlobal,
-        ...(kind === 'jargon' ? [reviewConflict, lockMeaning] as const : [])
-      )
+      const targets = isGlobal ? [] : validTargetIds
+      const items = selectedIndices.map((index) => editedCandidates[index])
+      const result =
+        kind === 'jargon'
+          ? await importLearningCandidates(kind, targets, items, isGlobal, reviewConflict, lockMeaning)
+          : await importLearningCandidates(kind, targets, items, isGlobal)
       if (!result.success) throw new Error(result.message)
       onSuccess(isGlobal)
       const message = `成功导入 ${result.imported_count} 条，跳过重复 ${result.skipped_count} 条，失败 ${result.failed_count} 条`
@@ -390,26 +390,21 @@ export function LearningCreateDialog({
               {candidates.length > 0 && (
                 <>
                   <div className="space-y-2">
-                    <div role="group" aria-label="导入范围" className="flex flex-wrap gap-2">
-                      <Button
-                        variant={isGlobal ? 'outline' : 'default'}
-                        size="sm"
-                        aria-pressed={!isGlobal}
-                        disabled={importing}
-                        onClick={() => setIsGlobal(false)}
-                      >
-                        指定聊天
-                      </Button>
-                      <Button
-                        variant={isGlobal ? 'default' : 'outline'}
-                        size="sm"
-                        aria-pressed={isGlobal}
-                        disabled={importing}
-                        onClick={() => setIsGlobal(true)}
-                      >
-                        {kind === 'jargon' ? '通用词库' : '全局（所有聊天）'}
-                      </Button>
-                    </div>
+                    <PillNav<'scoped' | 'global'>
+                      variant="segmented"
+                      size="sm"
+                      ariaLabel="导入范围"
+                      value={isGlobal ? 'global' : 'scoped'}
+                      onChange={(value) => setIsGlobal(value === 'global')}
+                      options={[
+                        { value: 'scoped', label: '指定聊天', disabled: importing },
+                        {
+                          value: 'global',
+                          label: kind === 'jargon' ? '通用词库' : '全局（所有聊天）',
+                          disabled: importing,
+                        },
+                      ]}
+                    />
                     {isGlobal ? (
                       <p className="text-muted-foreground text-xs">
                         {kind === 'jargon'

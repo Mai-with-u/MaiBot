@@ -4,9 +4,11 @@
 同时检索关系和段落，实现知识图谱增强的检索。
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Tuple
 
 import asyncio
 import re
@@ -29,6 +31,28 @@ from .score_calibration import fuse_score_maps, normalize_calibration_method
 from .sparse_bm25 import SparseBM25Config, SparseBM25Index
 
 logger = get_logger("A_Memorix.DualPathRetriever")
+
+
+@dataclass
+class RetrievalLogSummary:
+    query_count: int = 0
+
+
+_retrieval_log_summary: ContextVar[Optional[RetrievalLogSummary]] = ContextVar(
+    "retrieval_log_summary", default=None
+)
+
+
+@contextmanager
+def summarize_retrieval_logs() -> Iterator[RetrievalLogSummary]:
+    """批量调用在 DEBUG 记录单次检索，由调用方汇总查询次数。"""
+    summary = RetrievalLogSummary()
+    token = _retrieval_log_summary.set(summary)
+    try:
+        yield summary
+    finally:
+        _retrieval_log_summary.reset(token)
+
 
 _RELATION_BOTH_ENTITIES_GROUNDING_FACTOR = 0.78
 _RELATION_SINGLE_ENTITY_GROUNDING_FACTOR = 0.55
@@ -441,7 +465,13 @@ class DualPathRetriever:
         request_enable_ppr = self.config.enable_ppr if enable_ppr is None else bool(enable_ppr)
         relation_intent_ctx = self._build_relation_intent_context(query=query, top_k=top_k)
 
-        logger.info(
+        summary = _retrieval_log_summary.get()
+        log_detail = logger.info
+        if summary is not None:
+            summary.query_count += 1
+            log_detail = logger.debug
+
+        log_detail(
             "执行检索: "
             f"query='{query[:50]}...', "
             f"strategy={strategy.value}, "
@@ -466,13 +496,13 @@ class DualPathRetriever:
                 enable_ppr=request_enable_ppr,
             )
 
-        logger.info(f"检索完成: 返回 {len(results)} 条结果")
+        log_detail(f"检索完成: 返回 {len(results)} 条结果")
 
         # 调试模式：打印结果原文
         if self.config.debug:
-            logger.info("[DEBUG] 检索结果内容原文:")
+            log_detail("[DEBUG] 检索结果内容原文:")
             for i, res in enumerate(results):
-                logger.info(f"  {i + 1}. [{res.result_type}] (Score: {res.score:.4f}) {res.content}")
+                log_detail(f"  {i + 1}. [{res.result_type}] (Score: {res.score:.4f}) {res.content}")
 
         return results
 

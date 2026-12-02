@@ -15,8 +15,11 @@ def list_groups():
     for group in groups:
         group["resolved_ids"] = sorted(service.resolved_members(group))
     enabled = [g for g in groups if g["enabled"] and g["capabilities"].get("jargon")]
-    overlaps = [dict(left=a["name"], right=b["name"], member=member)
-                for a, b in combinations(enabled, 2) if (member := service.jargon_group_overlap(a, b))]
+    overlaps = [
+        dict(left=a["name"], right=b["name"], member=member)
+        for a, b in combinations(enabled, 2)
+        if (member := service.jargon_group_overlap(a, b))
+    ]
     return {"data": groups, "capabilities": service.CAPABILITIES, "jargon_conflicts": overlaps}
 
 

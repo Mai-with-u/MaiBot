@@ -9,7 +9,11 @@ from sqlmodel import col, select
 import asyncio
 import json
 
-from src.common.data_models.jargon_data_model import JargonEvidenceMessageGroup, MaiJargon, normalize_evidence_message_groups
+from src.common.data_models.jargon_data_model import (
+    JargonEvidenceMessageGroup,
+    MaiJargon,
+    normalize_evidence_message_groups,
+)
 from src.common.data_models.llm_service_data_models import LLMResponseResult
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Jargon, Messages
@@ -24,8 +28,12 @@ from src.plugin_runtime.host.hook_dispatcher import HookAbortedError
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.prompt.prompt_manager import prompt_manager
 from src.services.jargon_scope_service import (
-    collect_learning, deferred_chats, finish_deferred_inference, learning_material,
-    prepare_deferred_inference, should_infer_meaning,
+    collect_learning,
+    deferred_chats,
+    finish_deferred_inference,
+    learning_material,
+    prepare_deferred_inference,
+    should_infer_meaning,
 )
 from src.services.llm_service import LLMServiceClient
 
@@ -683,7 +691,9 @@ class JargonMiner:
         def load() -> Optional[MaiJargon]:
             with get_db_session(auto_commit=False) as session:
                 row = session.get(Jargon, jargon_id)
-                return MaiJargon.from_db_instance(row) if row and not row.archived and should_infer_meaning(row) else None
+                return (
+                    MaiJargon.from_db_instance(row) if row and not row.archived and should_infer_meaning(row) else None
+                )
 
         # 正常学习与冲突恢复可能同时跨过同一门槛；等前一次写回后重新检查。
         lock = self._inference_locks.setdefault(jargon_id, asyncio.Lock())

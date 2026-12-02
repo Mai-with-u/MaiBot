@@ -192,12 +192,18 @@ class MigrationStore:
         if "scope_kind" in table.c:
             if "jargon_snapshot_members" in names:
                 table = inspect(read_jargons(chats=[source, target])).selectable
-            owned = select(table).where(table.c.scope_kind == "chat", table.c.scope_id.in_([source, target]),
-                                        table.c.archived.is_(False)).order_by(table.c.id)
+            owned = (
+                select(table)
+                .where(
+                    table.c.scope_kind == "chat", table.c.scope_id.in_([source, target]), table.c.archived.is_(False)
+                )
+                .order_by(table.c.id)
+            )
             data["tables"]["jargons"] = [dict(row) for row in conn.execute(owned).mappings()]
         else:
             data["tables"]["jargons"] = [
-                dict(row) for row in conn.execute(select(table).order_by(table.c.id)).mappings()
+                dict(row)
+                for row in conn.execute(select(table).order_by(table.c.id)).mappings()
                 if {source, target}.intersection(json.loads(row["session_id_dict"]))
             ]
         ledger = [dict(row) for row in conn.execute(select(copies)).mappings()]
@@ -215,7 +221,9 @@ class MigrationStore:
                             "label": row.get("content") or row.get("command") or f"{row['situation']} / {row['style']}",
                             "source": public_row(row),
                             "target": [public_row(item) for item in matches],
-                            "choices": ["source", "target"] if name == "jargons" and "scope_id" in row else ["source", "target", "both"],
+                            "choices": ["source", "target"]
+                            if name == "jargons" and "scope_id" in row
+                            else ["source", "target", "both"],
                         }
                     )
         identity_fields = ("session_id", "platform", "user_id", "group_id", "account_id", "scope")
@@ -235,7 +243,11 @@ class MigrationStore:
             row
             for row in data["tables"].get(name, [])
             if (
-                (row["scope_id"] == source if "scope_id" in row else source in json.loads(row["session_id_dict"]) and not row["is_global"])
+                (
+                    row["scope_id"] == source
+                    if "scope_id" in row
+                    else source in json.loads(row["session_id_dict"]) and not row["is_global"]
+                )
                 if name == "jargons"
                 else row[SCOPES[name]] == source
             )
@@ -269,7 +281,11 @@ class MigrationStore:
 
     def already_copied(self, data: Dict[str, Any], name: str, row: Dict[str, Any], source: str, target: str) -> bool:
         # 黑话可由多个聊天流直接共用；目标已在作用域内时，并不存在待迁入的副本。
-        if name == "jargons" and "scope_id" not in row and (row["is_global"] or target in json.loads(row["session_id_dict"])):
+        if (
+            name == "jargons"
+            and "scope_id" not in row
+            and (row["is_global"] or target in json.loads(row["session_id_dict"]))
+        ):
             return True
         origin = self.origin(data, name, row, source)
         if origin.startswith(f"{target}:"):
@@ -329,7 +345,9 @@ class MigrationStore:
             if "jargon_snapshot_members" in inspect(conn).get_table_names():
                 materialize(conn, [r["id"] for r in data["tables"]["jargons"]])
             before_groups = set()
-            scoped_groups = "sharing_groups" in inspect(conn).get_table_names() and "scope_id" in self._table(conn, "jargons").c
+            scoped_groups = (
+                "sharing_groups" in inspect(conn).get_table_names() and "scope_id" in self._table(conn, "jargons").c
+            )
             if scoped_groups:
                 before_groups = {g for g, _ in stored_jargon_members(conn, target)}
             for name in data["tables"]:
@@ -365,8 +383,11 @@ class MigrationStore:
                     if choice == "source":
                         for match in matches:
                             if name == "jargons" and "scope_id" in row:
-                                conn.execute(table.update().where(table.c.id == match["id"]).values(
-                                    archived=True, revision=match["revision"] + 1))
+                                conn.execute(
+                                    table.update()
+                                    .where(table.c.id == match["id"])
+                                    .values(archived=True, revision=match["revision"] + 1)
+                                )
                             elif name == "jargons":
                                 mapping = json.loads(match["session_id_dict"])
                                 mapping.pop(target, None)
@@ -406,9 +427,11 @@ class MigrationStore:
                             result = conn.execute(table.insert().values(**row))
                             target_key = str(result.inserted_primary_key[0])
                             if name == "jargons" and "scope_id" in row:
-                                conn.exec_driver_sql("""INSERT INTO jargon_evidence_links
+                                conn.exec_driver_sql(
+                                    """INSERT INTO jargon_evidence_links
                                     SELECT ?, record_id FROM jargon_evidence_links WHERE jargon_id=?""",
-                                    (result.inserted_primary_key[0], original["id"]))
+                                    (result.inserted_primary_key[0], original["id"]),
+                                )
                             counts[name] += 1
                     values = {
                         "table_name": name,

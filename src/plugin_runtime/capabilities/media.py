@@ -24,7 +24,9 @@ _MAX_IMAGE_BYTES = (MAX_FRAME_SIZE - 65536) // 4 * 3
 
 def _query(kind: ImageType) -> Select[Tuple[int, str, str, str]]:
     statement = select(
-        Images.id, Images.image_hash, func.substr(Images.description, 1, _DESCRIPTION_LIMIT).label("description"),
+        Images.id,
+        Images.image_hash,
+        func.substr(Images.description, 1, _DESCRIPTION_LIMIT).label("description"),
         Images.full_path,
     ).where(col(Images.image_type) == kind, col(Images.no_file_flag).is_(False))
     if kind == ImageType.EMOJI:
