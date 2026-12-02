@@ -142,6 +142,7 @@ class CycleRuntimeState:
     action_tool_count: int = 0
     response: Optional[ChatResponse] = None
     reply_target_message: Optional[SessionMessage] = None
+    preparation_messages: list[SessionMessage] = field(default_factory=list)
     planner_extra_lines: list[str] = field(default_factory=list)
     planner_interrupted: bool = False
     private_screen: bool = False
@@ -729,6 +730,7 @@ class MaisakaReasoningEngine:
         )
         pending_messages = await self._ingest_pending_messages()
         if pending_messages:
+            state.preparation_messages = pending_messages
             injected_user_messages = await self._build_planner_injected_user_messages(
                 profile_message=pending_messages[-1],
                 source_messages=[*source_messages, *pending_messages],
@@ -1156,6 +1158,9 @@ class MaisakaReasoningEngine:
                                 round_text=round_text,
                                 state=state,
                             )
+                            if state.preparation_messages:
+                                cached_messages = [*cached_messages, *state.preparation_messages]
+                                trigger_message = state.preparation_messages[-1]
                             cycle_detail.time_records["planner"] = state.planner_duration_ms / 1000
                             # logger.info(
                             #     f"{self._runtime.log_prefix} 规划器执行完成: "

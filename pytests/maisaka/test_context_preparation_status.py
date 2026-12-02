@@ -92,6 +92,7 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
     await task
     assert not pending
     assert state.reply_target_message is late
+    assert state.preparation_messages == [late]
     assert engine._runtime._chat_history[0].message_id == "late"
     assert profile_inputs[-1] == [late]
     assert image_inputs[-1] == [late]
