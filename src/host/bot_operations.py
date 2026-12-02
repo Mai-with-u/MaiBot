@@ -42,6 +42,13 @@ def archive_bot(workspace: Workspace, bot: BotRecord) -> Dict[str, Any]:
 
 def _move_directory(source: Path, target: Path) -> None:
     """移动 Bot 目录；bots/ 与 host/ 分别挂载（如 Docker 卷）时无法重命名，改为复制后删除源目录。"""
+    copied = target.with_name(f"{target.name}.copied")
+    if copied.is_file() and target.is_dir():
+        # 上次已完整复制，只是删除源目录失败：只继续删除，不用可能已残缺的源目录覆盖完整副本。
+        if source.exists():
+            shutil.rmtree(source)
+        copied.unlink()
+        return
     try:
         source.rename(target)
         return
@@ -53,8 +60,10 @@ def _move_directory(source: Path, target: Path) -> None:
     if staging.exists():
         shutil.rmtree(staging)
     shutil.copytree(source, staging, symlinks=True)
+    copied.touch()
     staging.rename(target)
     shutil.rmtree(source)
+    copied.unlink()
 
 
 def recover_archives(workspace: Workspace) -> None:

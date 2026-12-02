@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import errno
+import shutil
 
 import pytest
 
@@ -58,3 +59,39 @@ def test_archive_keeps_other_rename_errors(tmp_path: Path, monkeypatch: pytest.M
         archive_bot(workspace, bot)
     assert bot.directory.is_dir()
     assert any(item.bot_id == bot.bot_id for item in workspace.registry.list_bots())
+
+
+def test_archive_retry_finishes_after_source_removal_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace, bot = _setup(tmp_path)
+    (bot.directory / "data").mkdir()
+    (bot.directory / "data" / "memory.db").write_text("full", encoding="utf-8")
+    original_rename = Path.rename
+    original_rmtree = shutil.rmtree
+
+    def rename(self: Path, target):
+        if self.resolve() == bot.directory.resolve():
+            raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
+        return original_rename(self, target)
+
+    def failing_rmtree(path, *args, **kwargs):
+        # 删除源目录时只删掉一部分文件就失败。
+        if Path(path).resolve() == bot.directory.resolve():
+            (bot.directory / "data" / "memory.db").unlink()
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    monkeypatch.setattr(shutil, "rmtree", failing_rmtree)
+    with pytest.raises(PermissionError):
+        archive_bot(workspace, bot)
+    assert any(item.bot_id == bot.bot_id for item in workspace.registry.list_bots())
+
+    monkeypatch.setattr(shutil, "rmtree", original_rmtree)
+    archive_bot(workspace, bot)
+
+    target = tmp_path / "host" / "archives" / bot.bot_id / "instance"
+    # 完整副本没有被残缺的源目录覆盖。
+    assert (target / "data" / "memory.db").read_text(encoding="utf-8") == "full"
+    assert not bot.directory.exists()
+    assert not target.with_name("instance.copied").exists()
+    assert all(item.bot_id != bot.bot_id for item in workspace.registry.list_bots())
