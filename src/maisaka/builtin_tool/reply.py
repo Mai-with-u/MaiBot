@@ -163,6 +163,14 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
                 "不要原文引用，不评价回复价值、不写回复原因、不构想或指导如何回复。"
             ),
         },
+        "reply_intent": {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                "可选。本次回复要实现的动作或表达要点，例如澄清、回答或追问。"
+                "Planner 正文已经包含拟发送内容时，将其作为回复意图传递；不要把回复意图写入 chat_anlyze。"
+            ),
+        },
         "reply_style": {
             "type": "string",
             "description": "控制本次回复的篇幅和表达方式，当其他人回复都偏短时使用正常回复或者简短表达。当需要解释说明复杂问题时使用长回复，其他情况视情况决定。",
@@ -282,7 +290,10 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
         parameters_schema={
             "type": "object",
             "properties": properties,
-            "required": ["chat_anlyze"],
+            "anyOf": [
+                {"required": ["chat_anlyze"]},
+                {"required": ["reply_intent"]},
+            ],
         },
         provider_name="maisaka_builtin",
         provider_type="builtin",
@@ -536,12 +547,23 @@ async def _execute_reply(
     if type(invocation_arguments.get("attach_emoji")) is int and invocation_arguments["attach_emoji"] == 0:
         invocation_arguments.pop("attach_emoji")
     chat_anlyze = invocation_arguments.get("chat_anlyze")
-    if not isinstance(chat_anlyze, str) or not chat_anlyze.strip():
+    reply_intent = invocation_arguments.get("reply_intent")
+    if chat_anlyze is not None and (not isinstance(chat_anlyze, str) or not chat_anlyze.strip()):
         return tool_ctx.build_failure_result(
             "reply",
-            "reply 工具必须提供非空字符串 `chat_anlyze`，请精炼转述当前对话局面与查证到的关键事实后重新调用。",
+            "reply 工具的 `chat_anlyze` 必须是非空字符串，请精炼转述当前对话局面与查证到的关键事实后重新调用。",
         )
-    invocation_arguments["chat_anlyze"] = chat_anlyze.strip()
+    if reply_intent is not None and (not isinstance(reply_intent, str) or not reply_intent.strip()):
+        return tool_ctx.build_failure_result("reply", "reply 工具的 `reply_intent` 必须是非空字符串。")
+    if chat_anlyze is None and reply_intent is None:
+        return tool_ctx.build_failure_result(
+            "reply",
+            "reply 工具必须提供 `chat_anlyze` 或 `reply_intent`。",
+        )
+    if chat_anlyze is not None:
+        invocation_arguments["chat_anlyze"] = chat_anlyze.strip()
+    if reply_intent is not None:
+        invocation_arguments["reply_intent"] = reply_intent.strip()
     target_message_id = str(invocation_arguments.get("msg_id") or "").strip()
     if invocation_arguments.get("attach_at") and not config_module.global_config.chat.enable_reply_at:
         return tool_ctx.build_failure_result("reply", "回复时 @ 用户已关闭，不能使用 attach_at。")

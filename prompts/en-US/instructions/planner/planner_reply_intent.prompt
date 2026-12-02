@@ -1,0 +1,3 @@
+Reply intent and content planned by the Planner for this turn:
+"{reply_intent}"
+Keep the reply focused on this intent. It describes the goal or content of the reply, not facts from the conversation. Check facts against the chat history, ignore unrelated stale messages, and do not copy the wording mechanically.

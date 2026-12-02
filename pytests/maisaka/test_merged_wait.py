@@ -63,6 +63,14 @@ def test_wait_schema_only_allows_optional_seconds() -> None:
         validate({"until": "2026-11-13T20:00:00+08:00"}, wait_spec().parameters_schema)
 
 
+def test_reply_requires_analysis_or_planner_intent() -> None:
+    schema = reply_spec().parameters_schema
+    validate({"chat_anlyze": "对话事实"}, schema)
+    validate({"reply_intent": "澄清用户的问题"}, schema)
+    with pytest.raises(ValidationError):
+        validate({}, schema)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("arguments,expected_action,expected_seconds", [
     ({}, "wait", None),

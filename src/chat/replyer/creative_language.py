@@ -223,14 +223,40 @@ TEXT_TRANSLATIONS: Dict[str, Tuple[str, str]] = {
 def load_reply_prompt(loader: Callable[..., str], name: str, **kwargs: Any) -> str:
     """保持原有段落/占位符，先翻译模板固定行，再填入原始材料。"""
     locale = get_locale()
-    if locale not in {"ru-RU", "fr-FR"}:
-        return loader(name, **kwargs)
-    index = 0 if locale == "ru-RU" else 1
+    transform_template = kwargs.pop("transform_template", None)
+    if locale in {"ru-RU", "fr-FR"}:
+        index = 0 if locale == "ru-RU" else 1
 
-    def translate_fixed_lines(template: str) -> str:
-        return "\n".join(
-            TEXT_TRANSLATIONS[line][index] if line in TEXT_TRANSLATIONS else line for line in template.split("\n")
-        )
+        def translate_fixed_lines(template: str) -> str:
+            return "\n".join(
+                TEXT_TRANSLATIONS[line][index] if line in TEXT_TRANSLATIONS else line
+                for line in template.split("\n")
+            )
 
-    kwargs["locale"] = "zh-CN"
-    return loader(name, transform_template=translate_fixed_lines, **kwargs)
+        previous_transform = transform_template
+
+        def translate_template(template: str, previous_transform=previous_transform) -> str:
+            if previous_transform is not None:
+                template = previous_transform(template)
+            return translate_fixed_lines(template)
+
+        transform_template = translate_template
+        kwargs["locale"] = "zh-CN"
+
+    if "planner_reply_intent" in kwargs:
+        previous_transform = transform_template
+
+        def add_planner_intent_slot(template: str, previous_transform=previous_transform) -> str:
+            if previous_transform is not None:
+                template = previous_transform(template)
+            if "{planner_reply_intent}" not in template:
+                marker = "{planner_reasoning}"
+                if marker in template:
+                    return template.replace(marker, f"{marker}\n{{planner_reply_intent}}", 1)
+            return template
+
+        transform_template = add_planner_intent_slot
+
+    if transform_template is not None:
+        kwargs["transform_template"] = transform_template
+    return loader(name, **kwargs)

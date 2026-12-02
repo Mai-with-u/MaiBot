@@ -2,4 +2,5 @@ You are given real chat messages in recent_chat, the full planner_text, and the 
 Choose reply when the Planner clearly decides to reply now, join the conversation, answer, or has already written the reply it intends to send.
 Choose wait when it decides to remain silent, wait, not reply, or take no action, or merely discusses possibilities without deciding to reply now. Also choose wait when it intends to investigate before considering a reply.
 Fill the selected tool parameters according to its complete definition, following the field descriptions, types, enums, and required fields.
+When choosing reply, put the intended content or expression goal from planner_text in reply_intent. Use chat_anlyze only for conversation context, verified facts, and situation analysis; omit it when no separate analysis is available, and do not put proposed reply content there.
 You must call exactly one tool, either reply or wait, once. Do not output action JSON, Markdown, explanations, analysis, or reply prose.

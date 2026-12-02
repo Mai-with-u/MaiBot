@@ -112,6 +112,14 @@ async def complete_missing_planner_action(
         raise RespParseException(message=f"Planner 动作判断器返回了无效工具：{action!r}")
     schema = tools[action].parameters_schema
     arguments = filter_tool_arguments(calls[0].materialize_args(), schema)
+    properties = (schema or {}).get("properties", {})
+    if action == "reply" and "reply_intent" in properties:
+        reply_intent = arguments.get("reply_intent")
+        if not isinstance(reply_intent, str) or not reply_intent.strip():
+            arguments["reply_intent"] = content
+        chat_anlyze = arguments.get("chat_anlyze")
+        if isinstance(chat_anlyze, str) and chat_anlyze.strip() == content:
+            arguments.pop("chat_anlyze")
     try:
         await asyncio.to_thread(validate, arguments, schema)
     except ValidationError as exc:

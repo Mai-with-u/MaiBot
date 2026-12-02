@@ -324,6 +324,11 @@ class ChatReplyPromptMixin:
         """准备回复模板的占位符内容。"""
 
         combined_reference = self._build_chat_anlyze_message(reply_reason, str(reply_tool_args.get("chat_anlyze") or ""))
+        reply_intent = str(reply_tool_args.get("reply_intent") or "").strip()
+        planner_reply_intent = (
+            self._load_prompt("planner_reply_intent", reply_intent=reply_intent).strip()
+            if reply_intent else ""
+        )
         if mai_replier:
             image_hint, emoji_hint, voice_hint = MAI_REPLIER_ATTACHMENT_HINTS.get(
                 get_locale(), MAI_REPLIER_ATTACHMENT_HINTS["zh-CN"],
@@ -356,6 +361,7 @@ class ChatReplyPromptMixin:
             "time_block": f"当前时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             "reply_target_block": reply_target_block,
             "planner_reasoning": combined_reference,
+            "planner_reply_intent": planner_reply_intent,
         }
 
     @staticmethod

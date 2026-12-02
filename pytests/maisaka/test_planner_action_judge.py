@@ -15,8 +15,11 @@ from src.maisaka import planner_action_judge as module
 
 
 @pytest.mark.parametrize("arguments,valid", [
+    ({"chat_anlyze": "facts", "reply_intent": "answer the user", "reply_style": "长回复", "plugin_options": {"enabled": True}}, True),
+    ({"reply_intent": "Planner text", "reply_style": "长回复"}, True),
     ({"chat_anlyze": "facts", "reply_style": "长回复", "plugin_options": {"enabled": True}}, True),
-    ({"reply_style": "长回复", "text": "正文"}, False),
+    ({"chat_anlyze": "Planner text"}, True),
+    ({"reply_style": "长回复", "text": "正文"}, True),
     ({"chat_anlyze": "facts", "reply_style": "invalid"}, False),
     ({"chat_anlyze": "facts", "text": "正文"}, True),
 ])
@@ -25,10 +28,14 @@ def test_judge_uses_live_schema_and_preserves_arguments(monkeypatch, arguments, 
         "type": "object",
         "properties": {
             "chat_anlyze": {"type": "string"},
+            "reply_intent": {"type": "string"},
             "reply_style": {"type": "string", "enum": ["长回复"]},
             "plugin_options": {"type": "object"},
         },
-        "required": ["chat_anlyze"],
+        "anyOf": [
+            {"required": ["chat_anlyze"]},
+            {"required": ["reply_intent"]},
+        ],
     }
     tools = [ToolOption(name="reply", description="reply description", parameters_schema_override=schema),
              ToolOption(name="wait", description="wait description", parameters_schema_override={"type": "object"})]
@@ -46,7 +53,12 @@ def test_judge_uses_live_schema_and_preserves_arguments(monkeypatch, arguments, 
         if valid:
             judgment = await call
             expected = {key: value for key, value in arguments.items() if key in schema["properties"]}
+            expected.setdefault("reply_intent", "Planner text")
+            if expected.get("chat_anlyze", "").strip() == "Planner text":
+                expected.pop("chat_anlyze")
             assert judgment.tool_call.tool_call.materialize_args() == expected
+            assert expected["reply_intent"] == arguments.get("reply_intent") or expected["reply_intent"] == "Planner text"
+            assert expected.get("chat_anlyze") != expected["reply_intent"]
             assert judgment.tool_call.meta.logical_turn_id == "turn"
             assert judgment.metadata["action"] == "reply"
         else:
