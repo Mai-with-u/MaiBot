@@ -399,7 +399,7 @@ def test_legacy_reply_template_gets_planner_intent_slot(tmp_path):
     custom_path = tmp_path / "zh-CN" / "retro_private_replyer.prompt"
     custom_path.parent.mkdir()
     custom_path.write_text(
-        "{{planner_reasoning!s}}\n{planner_reasoning!s}\n固定尾部",
+        "{{planner_reasoning!s}}\n{planner_reasoning:>7}\n固定尾部",
         encoding="utf-8",
     )
     clear_prompt_cache()
@@ -413,7 +413,7 @@ def test_legacy_reply_template_gets_planner_intent_slot(tmp_path):
             planner_reply_intent="请澄清用户的问题",
         )
 
-    assert rendered == "{planner_reasoning!s}\n已确认事实\n请澄清用户的问题\n固定尾部"
+    assert rendered == "{planner_reasoning!s}\n  已确认事实\n请澄清用户的问题\n固定尾部"
 
 
 @pytest.mark.parametrize("self_reply, shared_name, dedicated_name", [
