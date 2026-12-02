@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import asyncio
 import errno
 import shutil
 
@@ -149,3 +150,39 @@ async def test_supervisor_blocks_start_when_archive_pending(tmp_path: Path) -> N
     with pytest.raises(RuntimeError, match="未完成的归档"):
         await supervisor.restart(bot.bot_id)
     assert await supervisor.start_desired() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["archive_pending", "stopped", "removed"])
+async def test_start_desired_rechecks_state_after_acquiring_lock(tmp_path: Path, change: str) -> None:
+    from src.host.supervisor import BotSupervisor
+
+    workspace, bot = _setup(tmp_path)
+    workspace.registry.set_desired_state(bot.bot_id, "running")
+    supervisor = BotSupervisor(workspace, public_base_url="http://127.0.0.1:0")
+    started = []
+
+    async def spawn(runtime) -> None:
+        started.append(runtime.bot.bot_id)
+        runtime.status = "running"
+        runtime.settled.set()
+
+    supervisor._spawn = spawn
+    runtime = await supervisor._runtime(bot.bot_id)
+    async with runtime.lock:
+        task = asyncio.create_task(supervisor.start_desired())
+        # 等批量启动通过预检并停在实例锁上，再改变状态。
+        async with asyncio.timeout(5):
+            while not runtime.lock._waiters:
+                await asyncio.sleep(0.01)
+        if change == "archive_pending":
+            archive = workspace.host_directory / "archives" / bot.bot_id
+            archive.mkdir(parents=True)
+            (archive / "instance.copied").touch()
+        elif change == "stopped":
+            workspace.registry.set_desired_state(bot.bot_id, "stopped")
+        else:
+            workspace.registry.remove_bot(bot.bot_id)
+
+    assert await task == []
+    assert started == []

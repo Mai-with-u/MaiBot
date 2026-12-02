@@ -455,6 +455,12 @@ class BotSupervisor:
                 continue
             runtime = await self._runtime(bot.bot_id)
             async with runtime.lock:
+                # 等待锁期间 Bot 可能已被停止、归档或移除登记，持锁后以最新登记状态为准。
+                bots = await asyncio.to_thread(self.workspace.registry.list_bots)
+                current = next((item for item in bots if item.bot_id == bot.bot_id), None)
+                if current is None or not self.should_resume(current) or self._start_blocker(bot.bot_id):
+                    continue
+                runtime.bot = current
                 if runtime.process is not None:
                     continue
                 try:
