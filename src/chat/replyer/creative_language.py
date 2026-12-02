@@ -252,12 +252,15 @@ def load_reply_prompt(loader: Callable[..., str], name: str, **kwargs: Any) -> s
                 template = previous_transform(template)
             if "{planner_reply_intent}" not in template:
                 marker_match = re.search(
-                    r"\{planner_reasoning(?:![^}:]+)?(?:\:[^}]*)?\}",
+                    r"(?<!\{)(?:\{\{)*\{planner_reasoning(?:![^}:]+)?(?:\:[^}]*)?\}",
                     template,
                 )
                 if marker_match:
-                    marker = marker_match.group(0)
-                    return template.replace(marker, f"{marker}\n{{planner_reply_intent}}", 1)
+                    return (
+                        template[:marker_match.end()]
+                        + "\n{planner_reply_intent}"
+                        + template[marker_match.end():]
+                    )
             return template
 
         transform_template = add_planner_intent_slot
