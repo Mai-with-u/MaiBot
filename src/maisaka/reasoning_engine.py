@@ -727,7 +727,13 @@ class MaisakaReasoningEngine:
             f"上下文已整理：历史 {len(self._runtime._chat_history)} 条，可用工具 {state.action_tool_count} 个。",
             cycle_id=self._runtime._cycle_counter,
         )
-        await self._ingest_pending_messages()
+        pending_messages = await self._ingest_pending_messages()
+        if pending_messages:
+            injected_user_messages = await self._build_planner_injected_user_messages(
+                profile_message=pending_messages[-1],
+                source_messages=[*source_messages, *pending_messages],
+                round_text=round_text,
+            )
         try:
             # 通知也可能包装为 SessionBackedMessage；引用目标必须是当前会话的非通知消息。
             # 在请求前固定目标，避免生成期间的新消息改变本次回复的引用对象。
@@ -735,6 +741,7 @@ class MaisakaReasoningEngine:
                 (
                     message.original_message for message in reversed(self._runtime._chat_history)
                     if isinstance(message, SessionBackedMessage)
+                    and message.source_kind != "guided_reply"
                     and message.original_message.session_id == self._runtime.session_id
                     and not message.original_message.is_notify
                 ),
