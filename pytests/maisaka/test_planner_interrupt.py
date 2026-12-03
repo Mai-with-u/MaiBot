@@ -23,6 +23,7 @@ def _runtime(monkeypatch, *, steering: bool, is_group: bool = True) -> MaisakaHe
     instance.chat_stream = cast(BotChatSession, SimpleNamespace(is_group_session=is_group))
     instance._agent_state = MaisakaHeartFlowChatting._STATE_RUNNING
     instance._planner_interrupt = PlannerInterruptController()
+    instance._planner_interrupt.start_turn(is_group=is_group)
     instance.log_prefix = "[test]"
     instance.message_cache = []
     return instance
@@ -61,9 +62,15 @@ async def test_pending_messages_interrupt_before_planner_starts(
     engine = reasoning_engine.MaisakaReasoningEngine(runtime)
 
     if not is_group or steering:
-        with pytest.raises(ReqAbortException):
-            await engine._run_interruptible_planner()
+        for _ in range(3 if is_group else 4):
+            with pytest.raises(ReqAbortException):
+                await engine._run_interruptible_planner()
         chat_loop_step.assert_not_awaited()
+        if is_group:
+            assert await engine._run_interruptible_planner() == "response"
+            runtime._planner_interrupt.start_turn(is_group=True)
+            with pytest.raises(ReqAbortException):
+                await engine._run_interruptible_planner()
     else:
         assert await engine._run_interruptible_planner() == "response"
 
@@ -75,10 +82,16 @@ def test_same_planner_request_is_interrupted_once() -> None:
     controller = PlannerInterruptController()
     assert controller.request() == "idle"
 
+    controller.start_turn(is_group=True)
+    for _ in range(3):
+        interrupt_flag = asyncio.Event()
+        controller.bind(interrupt_flag)
+        assert controller.request() == "request"
+        assert controller.request() == "duplicate"
+        controller.unbind(interrupt_flag)
+        assert controller.request() == "idle"
+
     interrupt_flag = asyncio.Event()
     controller.bind(interrupt_flag)
-    assert controller.request() == "request"
-    assert controller.request() == "duplicate"
-
-    controller.unbind(interrupt_flag)
-    assert controller.request() == "idle"
+    assert controller.request() == "limit"
+    assert not interrupt_flag.is_set()

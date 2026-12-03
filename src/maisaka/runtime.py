@@ -103,30 +103,34 @@ class PlannerInterruptController:
 
     def __init__(self) -> None:
         self._flag: Optional[asyncio.Event] = None
-        self._requested = False
+        self._remaining_interrupts: Optional[int] = None
+
+    def start_turn(self, *, is_group: bool) -> None:
+        """同一轮群聊思考最多被打断三次，私聊不限次数。"""
+        self._remaining_interrupts = 3 if is_group else None
 
     def bind(self, interrupt_flag: asyncio.Event) -> None:
         """绑定当前可打断请求使用的中断标记。"""
 
         self._flag = interrupt_flag
-        self._requested = False
 
     def unbind(self, interrupt_flag: asyncio.Event) -> None:
         """解绑当前可打断请求的中断标记。"""
 
         if self._flag is interrupt_flag:
             self._flag = None
-        self._requested = False
 
-    def request(self) -> Literal["request", "duplicate", "idle"]:
-        """尝试发起打断，返回 request/duplicate/idle。"""
+    def request(self) -> Literal["request", "duplicate", "idle", "limit"]:
+        """尝试打断当前请求，只在首次发起打断时消耗次数。"""
 
         if self._flag is None:
             return "idle"
-        if self._requested:
+        if self._flag.is_set():
             return "duplicate"
-
-        self._requested = True
+        if self._remaining_interrupts == 0:
+            return "limit"
+        if self._remaining_interrupts is not None:
+            self._remaining_interrupts -= 1
         self._flag.set()
         return "request"
 
@@ -1120,7 +1124,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             return
 
         request_result = self._planner_interrupt.request()
-        if request_result == "idle":
+        if request_result in ("idle", "limit"):
             return
         if request_result == "duplicate":
             logger.info(

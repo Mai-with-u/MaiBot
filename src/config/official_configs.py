@@ -650,7 +650,7 @@ class ChatReplyTimingConfig(ConfigBase):
             "x-widget": "switch",
         },
     )
-    """仅群聊生效：强制 Planner 使用流式请求，思考或输出期间收到新消息立即打断并带上新消息重新请求。私聊及 wait 等待唤醒不受此开关控制。"""
+    """仅群聊生效：强制 Planner 使用流式请求。思考或输出期间收到新消息时，带上新消息重新请求，每轮思考最多打断 3 次。达到上限后，后续消息留待处理。私聊及 wait 等待唤醒不受此开关控制。"""
 
     talk_value: float = Field(
         default=1,

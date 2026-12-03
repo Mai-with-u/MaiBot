@@ -288,7 +288,7 @@ class MaisakaReasoningEngine:
                 or global_config.chat.reply_timing.planner_message_steering
             ) and self._runtime._has_pending_messages():
                 # 覆盖整理上下文到绑定中断标记之间收到消息的窗口。
-                interrupt_flag.set()
+                self._runtime._planner_interrupt.request()
             planner_task = asyncio.create_task(
                 self._runtime._chat_loop_service.chat_loop_step(
                     self._runtime._chat_history,
@@ -1268,6 +1268,7 @@ class MaisakaReasoningEngine:
                     self._runtime._chat_loop_service.passive_replyer_override = self._turn_passive_replyer
                     self._active_logical_turn_id = turn_start_context.logical_turn_id or uuid.uuid4().hex
                     round_index = self._runtime._message_turn_scheduler.start_planner_turn(self._active_logical_turn_id)
+                    self._runtime._planner_interrupt.start_turn(is_group=self._runtime.chat_stream.is_group_session)
                     if force_continue_reason := self._runtime._consume_forced_turn_reason():
                         logger.info(f"{self._runtime.log_prefix} {force_continue_reason}")
                     self._turn_tool_call_counts = {}
