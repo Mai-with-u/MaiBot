@@ -208,8 +208,8 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
     properties["attach_pic"] = {
         "type": "array",
         "description": (
-            "可选。随本次回复附加一张或多张上下文图片。每项使用 msg_id + index，"
-            "或使用 media_index=tool_result:<call_id>:<item_index> 指向工具返回媒体。"
+            "可选。随本次回复附加一张或多张上下文图片；仅在需要实际发图（如工具产出的图或明确需转发的图）时填写，省略表示不发图。"
+            "每项使用 msg_id + index，或使用 media_index=tool_result:<call_id>:<item_index> 指向工具返回媒体。"
         ),
         "items": {
             "type": "object",
