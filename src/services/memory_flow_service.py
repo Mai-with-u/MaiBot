@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Awaitable, Dict, List, Optional, OrderedDict, Tuple
+from typing import Any, Awaitable, Dict, List, Optional, OrderedDict
 
 import asyncio
 import hashlib
@@ -658,10 +658,16 @@ class ChatSummaryWritebackService:
                 return min(total_message_count, checkpoint_count)
 
             # 正文去重会复用较早的段落，created_at 不能代表最后完成的窗口。
+            # 图片描述补偿段落没有正常摘要游标，不能拿来推进或兜底触发计数。
+            non_comp_paragraphs = [
+                paragraph
+                for paragraph in paragraphs
+                if self._paragraph_metadata(paragraph).get("writeback_source") != "image_description_compensation"
+            ]
             trigger_message_count = max(
                 (
                     self._coerce_positive_int(metadata.get("trigger_message_count"))
-                    for paragraph in paragraphs
+                    for paragraph in non_comp_paragraphs
                     if (metadata := self._paragraph_metadata(paragraph)).get("chat_id", session_id) == session_id
                 ),
                 default=0,
@@ -671,7 +677,9 @@ class ChatSummaryWritebackService:
 
             # 兼容旧摘要数据：没有触发计数时，只能退化为对齐当前计数，
             # 至少避免重启后立刻重复写入一条相近摘要。
-            return total_message_count
+            if non_comp_paragraphs:
+                return total_message_count
+            return checkpoint_count
         except Exception as exc:
             logger.debug(f"恢复聊天摘要写回游标失败: session_id={session_id} error={exc}")
             return 0
@@ -899,23 +907,44 @@ class ImageMemoryWritebackService:
         if not claimed.get("success"):
             return
         lease_token = str(claimed.get("lease_token") or "")
-        # 同一消息的多张图片共享聊天窗口，合并本批已领取任务后只补偿一次摘要。
-        # 消息或时间不同的任务保持独立，避免跨窗口遗漏事实。
-        grouped: Dict[Tuple[str, str, float, str], List[Dict[str, Any]]] = {}
+        # 同一会话本批只补偿一次摘要。正常摘要尚未覆盖到的图片直接完成，避免提前重跑全量摘要。
+        grouped_by_chat: Dict[str, List[Dict[str, Any]]] = {}
         for item in claimed.get("items") or []:
-            key = (
-                str(item["chat_id"]), str(item["message_id"]), float(item["occurred_at"]),
-                str(item["summary_external_id"]),
-            )
-            grouped.setdefault(key, []).append(item)
-        for (chat_id, message_id, occurred_at, external_id), items in grouped.items():
+            grouped_by_chat.setdefault(str(item["chat_id"]), []).append(item)
+        for chat_id, items in grouped_by_chat.items():
+            summarized_count = await self._summarized_message_count(chat_id)
+            late_items: List[Dict[str, Any]] = []
+            not_yet_summarized: List[Dict[str, Any]] = []
+            for item in items:
+                occurred_at = float(item["occurred_at"])
+                message_count = await asyncio.to_thread(
+                    count_messages,
+                    session_id=chat_id,
+                    end_time=occurred_at,
+                )
+                if message_count <= summarized_count:
+                    late_items.append(item)
+                else:
+                    not_yet_summarized.append(item)
+            for item in not_yet_summarized:
+                await memory_service.image_memory(
+                    action="complete_description_compensation",
+                    occurrence_id=str(item["occurrence_id"]),
+                    description_hash=str(item["description_hash"]),
+                    lease_token=lease_token,
+                    success=True,
+                    error="",
+                )
+            if not late_items:
+                continue
+            anchor = max(late_items, key=lambda item: float(item["occurred_at"]))
             try:
                 result = await memory_service.ingest_summary(
-                    external_id=external_id,
+                    external_id=str(anchor["summary_external_id"]),
                     chat_id=chat_id,
                     text="",
                     participants=[],
-                    time_end=occurred_at + 0.001,
+                    time_end=float(anchor["occurred_at"]) + 0.001,
                     metadata={
                         "generate_from_chat": True,
                         "context_length": int(
@@ -923,8 +952,8 @@ class ImageMemoryWritebackService:
                         ),
                         "writeback_source": "image_description_compensation",
                         "trigger": "image_description_ready",
-                        "image_message_id": message_id,
-                        "summary_review_count": 2,
+                        "image_message_id": str(anchor["message_id"]),
+                        "summary_review_count": 1,
                     },
                     respect_filter=True,
                 )
@@ -933,7 +962,7 @@ class ImageMemoryWritebackService:
             except Exception as exc:
                 success = False
                 error = str(exc)
-            for item in items:
+            for item in late_items:
                 await memory_service.image_memory(
                     action="complete_description_compensation",
                     occurrence_id=str(item["occurrence_id"]),
@@ -942,6 +971,15 @@ class ImageMemoryWritebackService:
                     success=success,
                     error=error,
                 )
+
+    async def _summarized_message_count(self, chat_id: str) -> int:
+        """返回该会话已被正常摘要覆盖的消息计数。"""
+        state = memory_automation_service.chat_summary_writeback._states.get(chat_id)
+        in_memory_count = 0 if state is None else state.last_trigger_message_count
+        runtime_manager = memory_service_module.a_memorix_host_service
+        kernel = await runtime_manager._ensure_kernel()
+        checkpoint_count = await asyncio.to_thread(kernel.metadata_store.get_summary_checkpoint_count, chat_id)
+        return max(in_memory_count, checkpoint_count)
 
     @staticmethod
     def _explicit_user_text(components: List[Any]) -> str:
