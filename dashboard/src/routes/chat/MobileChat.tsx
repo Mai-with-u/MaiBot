@@ -379,6 +379,9 @@ export function MobileChatList({
   onClose,
 }: MobileChatListProps) {
   const { t, i18n } = useTranslation()
+  const botName =
+    tabs.find((tab) => tab.id === 'webui-default')?.sessionInfo.bot_name?.trim() ||
+    t('chat.botNameFallback')
   const [query, setQuery] = useState('')
   const language = i18n.resolvedLanguage ?? i18n.language
   const normalizedQuery = query.trim().toLowerCase()
@@ -432,7 +435,7 @@ export function MobileChatList({
 
   const observedSection = (
     // 麦麦的聊天流接在后面，按最近活跃排序，行内标「观察」区分
-    <section data-mobile-chat-section="observed" aria-label={t('chat.sidebar.observedChats')}>
+    <section data-mobile-chat-section="observed" aria-label={t('chat.sidebar.observedChats', { name: botName })}>
       {observedSessionsError ? (
         <p className="text-destructive px-5 py-4 text-sm">
           {t('chat.sidebar.loadObservedChatsFailed')}

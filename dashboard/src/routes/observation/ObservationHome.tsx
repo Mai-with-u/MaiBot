@@ -41,6 +41,8 @@ import { StatusLight } from '@/components/ui/status-light'
 import { Tooltip as UiTooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { matchSearchItems, useSearchIndex } from '@/hooks/use-search-index'
 import type { NewsItem } from '@/lib/news-api'
+import { useHostRuntime } from '@/host/state'
+import { backendApi } from '@/lib/http'
 import { stashQuickChatMessage } from '@/lib/quick-chat'
 import { RestartProvider, useRestart } from '@/lib/restart-context'
 import { openUpdateNotice } from '@/lib/update-notice-events'
@@ -159,6 +161,14 @@ function ObservationHomeContent() {
   const [libraryOpen, setLibraryOpen] = useState(true)
   const [dragId, setDragId] = useState<HomeCardId | null>(null)
   const resetSnapshotRef = useRef<HomeLayout | null>(null)
+  const { selected_bot_id } = useHostRuntime()
+  const { data: chatInfo } = useQuery({
+    queryKey: ['local-chat-info', selected_bot_id],
+    queryFn: () =>
+      backendApi.get<{ bot_name?: string | null; bot_qq: string | null }>('/api/chat/info'),
+    staleTime: 30_000,
+  })
+  const botName = chatInfo?.bot_name?.trim() || t('chat.botNameFallback')
   const petStatusQuery = useQuery(desktopPetStatusQueryOptions)
   const petStatus = petStatusQuery.data
   const petEnabled = Boolean(petStatus?.enabled)
@@ -202,13 +212,13 @@ function ObservationHomeContent() {
     [dashboardData, timeRange]
   )
   const models = useMemo(() => {
-    const stats = [...(dashboardData?.model_stats ?? [])].sort(
-      (a, b) => b.request_count - a.request_count
-    )
-    const total = stats.reduce((sum, item) => sum + item.request_count, 0)
+    const stats = [...(dashboardData?.model_stats ?? [])]
+      .filter((item) => item.total_cost > 0)
+      .sort((a, b) => b.total_cost - a.total_cost)
+    const total = stats.reduce((sum, item) => sum + item.total_cost, 0)
     const top = stats.slice(0, 3)
-    const rest = stats.slice(3).reduce((sum, item) => sum + item.request_count, 0)
-    const rows = top.map((item) => ({ name: item.model_name, value: item.request_count }))
+    const rest = stats.slice(3).reduce((sum, item) => sum + item.total_cost, 0)
+    const rows = top.map((item) => ({ name: item.model_name, value: item.total_cost }))
     if (rest > 0) rows.push({ name: t('observation.otherModels'), value: rest })
     return { rows, total }
   }, [dashboardData?.model_stats, t])
@@ -874,7 +884,7 @@ function ObservationHomeContent() {
             <Link to="/help-history">{t('observation.helpHistory')}</Link>
           </Button>
         ) : (
-          <ConversationAvatar name={t('chat.botNameFallback')} bot />
+          <ConversationAvatar name={botName} bot />
         )}
         <label data-observation-composer-input="true">
           <span className="sr-only">

@@ -209,6 +209,9 @@ export function ChatWorkspaceSidebar({
   onClose,
 }: ChatWorkspaceSidebarProps) {
   const { t } = useTranslation()
+  const botName =
+    tabs.find((tab) => tab.id === 'webui-default')?.sessionInfo.bot_name?.trim() ||
+    t('chat.botNameFallback')
   const [searchQuery, setSearchQuery] = useState('')
   const sortedObservedSessions = useMemo(
     () => Array.from(observedSessions.values()).filter((session) => session.platform !== 'internal').sort((a, b) => b.lastActivity - a.lastActivity),
@@ -318,7 +321,7 @@ export function ChatWorkspaceSidebar({
                 id="chat-sidebar-observed-heading"
                 className="text-muted-foreground px-2.5 pt-0.5 pb-1 text-[11px] font-medium tracking-wide"
               >
-                {t('chat.sidebar.observedChats')}
+                {t('chat.sidebar.observedChats', { name: botName })}
                 <span>{filteredObservedSessions.length}</span>
               </h2>
               <DataPanel padding="none" className="flex min-h-0 flex-1 flex-col">

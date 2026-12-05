@@ -7,6 +7,7 @@
  */
 
 import { backendApi } from '@/lib/http'
+import { queryClient } from '@/lib/query'
 import type { ConfigSchema } from '@/types/config-schema'
 
 const API_BASE = '/api/webui/config'
@@ -89,6 +90,7 @@ function notifyBotConfigUpdated(): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event(BOT_CONFIG_UPDATED_EVENT))
   }
+  void queryClient.invalidateQueries({ queryKey: ['local-chat-info'] })
 }
 
 /**

@@ -10,6 +10,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  RotateCw,
   Search,
   Settings,
   Sun,
@@ -35,18 +36,32 @@ import {
   MotionIconSwap,
   type MorphTooltipTarget,
 } from '@/components/motion'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { PromptWarningDot } from '@/components/ui/prompt-warning-dot'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { RestartOverlay } from '@/components/restart-overlay'
 import { toggleThemeWithTransition, useTheme } from '@/components/use-theme'
+import { toast } from '@/hooks/use-toast'
 import { useMotion } from '@/lib/motion'
 import { promptCatalogQueryOptions } from '@/lib/prompt-query'
 import { TourContext } from '@/components/tour/tour-context'
 import { isDesktopEmbedded, reportDesktopLayout } from '@/lib/desktop-host'
+import { controlHostBot } from '@/host/api'
 import { queryClient } from '@/lib/query'
-import { isBotIndependentPath, useBotAvailable } from '@/host/state'
+import { RestartProvider, useRestart } from '@/lib/restart-context'
+import { isBotIndependentPath, useBotAvailable, useHostRuntime } from '@/host/state'
 import '@/styles/observation-key-state.css'
 import { BotSwitcher } from '@/host/BotSwitcher'
 
@@ -189,19 +204,24 @@ interface ObservationSidebarProps {
   onToggleCollapsed: () => void
 }
 
-export function ObservationSidebar({
+function ObservationSidebarContent({
   collapsed,
   settingsItems,
   onOpenSearch,
   onToggleCollapsed,
 }: ObservationSidebarProps) {
   const { t } = useTranslation()
+  const { host, selected_bot_id } = useHostRuntime()
+  const { triggerRestart, isRestarting } = useRestart()
   const botAvailable = useBotAvailable()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const { theme, setTheme, themeConfig } = useTheme()
   const dividerVariant = themeConfig.dashboardStyle === 'millennium' ? 'groove' : 'line'
   const [settingsOpen, setSettingsOpen] = useState(loadSettingsOpen)
   const [toolsOpen, setToolsOpen] = useState(false)
+  const [restartOpen, setRestartOpen] = useState(false)
+  const [hostRestarting, setHostRestarting] = useState(false)
+  const restarting = isRestarting || hostRestarting
   const [settingsLayout, setSettingsLayout] = useState(loadSettingsLayout)
   const { style: motionStyle, enabled: motionEnabled, transitions } = useMotion()
   const modernSidebarGlide = motionStyle === 'modern' && motionEnabled
@@ -329,6 +349,28 @@ export function ObservationSidebar({
     return () => window.removeEventListener('scroll', clearOnScroll, true)
   }, [modernSidebarGlide])
 
+  const confirmRestart = async () => {
+    if (host && selected_bot_id) {
+      setHostRestarting(true)
+      try {
+        const result = await controlHostBot(selected_bot_id, 'restart')
+        if (result.status === 'failed') {
+          throw new Error(result.error || t('hostManager.operationFailed'))
+        }
+        toast({ description: t('restart.success') })
+      } catch (reason) {
+        toast({
+          variant: 'destructive',
+          description: reason instanceof Error ? reason.message : String(reason),
+        })
+      } finally {
+        setHostRestarting(false)
+      }
+      return
+    }
+    await triggerRestart()
+  }
+
   const toggleSettings = () => {
     setSettingsOpen((current) => {
       try {
@@ -362,6 +404,21 @@ export function ObservationSidebar({
         <Settings aria-hidden="true" />
         {collapsed && <span>{t('sidebar.menu.settings')}</span>}
       </Link>)}
+      {toolItem(<button
+        type="button"
+        data-observation-icon-key={!collapsed || undefined}
+        className={toolClassName}
+        title={t('home.quickActions.restart')}
+        aria-label={t('home.quickActions.restart')}
+        disabled={restarting}
+        onClick={() => {
+          setToolsOpen(false)
+          setRestartOpen(true)
+        }}
+      >
+        <RotateCw aria-hidden="true" className={restarting ? 'animate-spin' : undefined} />
+        {collapsed && <span>{t('home.quickActions.restart')}</span>}
+      </button>)}
       {toolItem(<button
         type="button"
         data-observation-icon-key={!collapsed || undefined}
@@ -680,6 +737,29 @@ export function ObservationSidebar({
           </div>
         ) : tools}
       </footer>
+      <AlertDialog open={restartOpen} onOpenChange={setRestartOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('sidebar.restartConfirmTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>{t('sidebar.restartConfirmDescription')}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void confirmRestart()}>
+              {t('sidebar.restartConfirmAction')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <RestartOverlay />
     </aside>
+  )
+}
+
+export function ObservationSidebar(props: ObservationSidebarProps) {
+  return (
+    <RestartProvider>
+      <ObservationSidebarContent {...props} />
+    </RestartProvider>
   )
 }

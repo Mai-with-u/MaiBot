@@ -298,7 +298,10 @@
       "agent": "Independent Agent",
       "localChat": "Local Chat",
       "settings": "WebUI Settings"
-    }
+    },
+    "restartConfirmTitle": "Restart MaiBot",
+    "restartConfirmDescription": "Connections will briefly drop while configuration reloads. Restart now?",
+    "restartConfirmAction": "Restart"
   },
   "statisticsPage": {
     "title": "Detailed Statistics",
@@ -705,7 +708,7 @@
       "newVirtual": "New virtual identity chat",
       "observedAvatarAlt": "{{name}}'s avatar",
       "observedBadge": "Observe",
-      "observedChats": "Mai's chat streams",
+      "observedChats": "{{name}}'s chat streams",
       "openSettings": "Open chat settings for {{name}}",
       "online": "Online",
       "searchPlaceholder": "Search chats…",
