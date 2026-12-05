@@ -3,8 +3,8 @@
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional
-from uuid import uuid4
 
 import asyncio
 import json
@@ -26,16 +26,13 @@ _ANALYSIS_TIMEOUT = 120.0
 
 def _analyze_bot(directory: Path, shared_catalog: Optional[Path] = None) -> List[Dict[str, Any]]:
     """在 Bot 自己的实例目录中读取完整插件依赖声明；只读，Bot 运行时也可以执行。"""
-    output = directory / "temp" / f"plugin-requirements-{uuid4().hex}.json"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    try:
+    with TemporaryDirectory(prefix="maibot-plugin-report-") as report_dir:
+        output = Path(report_dir) / "requirements.json"
         run_in_bot(
             directory, ["src.plugin_runtime.requirements_report", "--output", str(output)],
             timeout=_ANALYSIS_TIMEOUT, purpose="插件依赖分析", shared_catalog=shared_catalog,
         )
         return json.loads(output.read_text(encoding="utf-8"))
-    finally:
-        output.unlink(missing_ok=True)
 
 
 class HostMaintenance:
@@ -112,8 +109,13 @@ class HostMaintenance:
 
     async def analyze_plugin_dependencies(self) -> Dict[str, Any]:
         """汇总各 Bot 完整声明，分别显示缺失依赖和与当前环境不兼容的声明。"""
-        bots = [bot for bot in await asyncio.to_thread(self.supervisor.workspace.registry.list_bots)
-                if bot.initialization == "initialized"]
+        def available_bots() -> List[BotRecord]:
+            return [
+                bot for bot in self.supervisor.workspace.registry.list_bots()
+                if bot.initialization == "initialized" and not self.supervisor.workspace.archive_pending(bot.bot_id)
+            ]
+
+        bots = await asyncio.to_thread(available_bots)
         analyze = partial(_analyze_bot, shared_catalog=self.supervisor.workspace.host_directory / CATALOG_FILENAME)
         reports = await asyncio.gather(*(asyncio.to_thread(analyze, bot.directory) for bot in bots))
         requirements: Dict[str, Dict[str, Any]] = {}

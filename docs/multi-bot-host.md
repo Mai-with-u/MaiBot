@@ -132,7 +132,7 @@ maibot host adopt --directory <工作区> --undo <bot_id>
 
 - 重命名只改变宿主显示名称，不改变 Bot ID、目录或人格昵称。
 - 模板克隆暂时停止源 Bot，复制 `config/` 和 `plugins/`，完成或失败后按源 Bot 的期望状态恢复。新 Bot 使用新 ID，默认停止，不复制 `data/`、日志、临时文件、配置备份、Git 历史或虚拟环境。配置中的账号与密钥会复制，启动前需调整，避免重复连接同一账号。
-- 删除宿主管理的 Bot 会先停止进程，将整个目录移到 `host/archives/<bot_id>/instance`，保存登记信息后移除活动登记。目录移动后中断，可在下次打开工作区时完成移除登记。
+- 删除宿主管理的 Bot 会先停止进程，将实例归档到 `host/archives/<bot_id>/instance`。如果 `bots/` 和 `host/` 分别挂载，宿主在完整副本就位后才清理原卷的数据。中途失败时可重试归档；在归档完成前，该实例暂停启动和数据传输。若仅剩移除登记，下次打开工作区时会自动完成。
 - 原地登记的旧 Bot 和外部目录只停止并移除登记，目录原地保留。归档记录保存在 `host/archives/<bot_id>/record.json`。需要恢复时，可使用 `maibot host adopt --mode register --from <保留目录>` 重新登记。
 
 ## 插件依赖与登录边界

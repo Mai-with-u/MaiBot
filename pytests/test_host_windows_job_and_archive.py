@@ -102,10 +102,11 @@ def test_archive_bot_copies_across_devices_when_rename_raises_exdev(monkeypatch:
     registry, workspace, bot = _owned_bot(tmp_path, bot_id)
     (bot.directory / "marker.txt").write_text("keep-me", encoding="utf-8")
     target = workspace.host_directory / "archives" / bot.bot_id / "instance"
+    isolated = bot.directory.with_name(f".archive-{bot.bot_id}")
     original_rename = Path.rename
 
     def rename(self: Path, destination: Path) -> Path:
-        if self == bot.directory and Path(destination) == target:
+        if self == isolated and destination == target:
             raise OSError(errno.EXDEV, "Invalid cross-device link")
         return original_rename(self, destination)
 
@@ -120,10 +121,11 @@ def test_archive_bot_copies_across_devices_when_rename_raises_exdev(monkeypatch:
         registry.get_bot(bot_id)
 
 
-def test_recover_archives_removes_source_left_after_cross_device_move(tmp_path: Path) -> None:
+def test_recover_committed_archive_preserves_unisolated_files(tmp_path: Path) -> None:
     bot_id = "b" * 32
     registry, workspace, bot = _owned_bot(tmp_path, bot_id)
-    (bot.directory / "leftover.txt").write_text("stale", encoding="utf-8")
+    replacement = bot.directory / "new.txt"
+    replacement.write_text("new instance", encoding="utf-8")
     archive = workspace.host_directory / "archives" / bot.bot_id
     instance = archive / "instance"
     instance.mkdir(parents=True)
@@ -132,7 +134,7 @@ def test_recover_archives_removes_source_left_after_cross_device_move(tmp_path: 
 
     recover_archives(workspace)
 
-    assert not bot.directory.exists()
+    assert replacement.read_text(encoding="utf-8") == "new instance"
     assert (instance / "marker.txt").read_text(encoding="utf-8") == "archived"
     with pytest.raises(KeyError):
         registry.get_bot(bot_id)
