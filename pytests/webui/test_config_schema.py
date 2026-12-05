@@ -227,8 +227,9 @@ def test_a_memorix_visibility_policy_marks_and_filters_fields():
     integration_schema = schema["nested"]["integration"]
     assert _schema_field(integration_schema, "enable_memory_query_tool").get("advanced") is not True
     assert _schema_field(integration_schema, "heuristic_memory_recall_window_size")["advanced"] is True
-    assert "heuristic_memory_cross_chat_enabled" not in _field_names(integration_schema)
-    assert "heuristic_memory_private_to_group_enabled" not in _field_names(integration_schema)
+    assert _schema_field(integration_schema, "heuristic_memory_cross_chat_enabled")["advanced"] is True
+    assert _schema_field(integration_schema, "heuristic_memory_group_to_private_enabled")["advanced"] is True
+    assert _schema_field(integration_schema, "heuristic_memory_private_to_group_enabled")["advanced"] is True
 
     retrieval_schema = schema["nested"]["retrieval"]
     assert "alpha" not in _field_names(retrieval_schema)
