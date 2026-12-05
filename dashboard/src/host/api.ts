@@ -58,9 +58,11 @@ export const renameHostBot = (id: string, name: string) => hostApi.patch(`/api/h
 export const cloneHostBot = (id: string, name: string) => hostApi.post(`/api/host/bots/${id}/clone`, { body: { name }, headers: mutationHeaders, signal: AbortSignal.timeout(1_800_000) })
 export const archiveHostBot = (id: string) => hostApi.delete<{ directory: string }>(`/api/host/bots/${id}`, { headers: mutationHeaders, signal: AbortSignal.timeout(180_000) })
 export interface HostUpdateCheck {
-  local: { version: string; commit?: string; blocker?: string }
-  latest_commit?: string
-  latest_version?: string
+  local: { version: string; commit?: string | null; blocker?: string | null; deployment_type?: string }
+  latest_commit?: string | null
+  latest_version?: string | null
+  behind?: number
+  update_available?: boolean
   can_apply: boolean
   blocker_messages: string[]
 }

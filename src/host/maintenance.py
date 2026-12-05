@@ -56,8 +56,12 @@ class HostMaintenance:
         from src.common import self_update
 
         check = await asyncio.to_thread(self_update.check_for_update, self.update_root)
-        return {**asdict(check), "can_apply": check.can_apply,
-                "blocker_messages": [check.local.get_blocker_message(code) for code in check.blockers]}
+        return {
+            **asdict(check),
+            "update_available": check.update_available,
+            "can_apply": check.can_apply,
+            "blocker_messages": [check.local.get_blocker_message(code) for code in check.blockers],
+        }
 
     async def manage_bot(self, bot_id: str, action: str, name: str = "") -> Dict[str, Any]:
         if self.busy:

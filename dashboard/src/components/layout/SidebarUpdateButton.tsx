@@ -55,7 +55,11 @@ export function SidebarUpdateButton({ collapsed = false }: { collapsed?: boolean
     }
   }, [embedded])
 
-  const updateAvailable = Boolean(status?.latest_commit && status?.latest_commit !== status.local.commit)
+  const updateAvailable = status
+    ? (typeof status.update_available === 'boolean'
+        ? status.update_available
+        : (status.behind ?? 0) > 0)
+    : false
   const version = updateAvailable && status?.latest_version
     ? status.latest_version
     : status?.local.version || localVersion
@@ -74,7 +78,7 @@ export function SidebarUpdateButton({ collapsed = false }: { collapsed?: boolean
         >
           <ArrowUpToLine className="h-4 w-4 shrink-0" />
           {!collapsed && <span className="min-w-0 truncate text-left text-sm font-bold">{label}</span>}
-          {updateAvailable && <span aria-hidden="true" className="absolute -right-1 -top-1 z-20 h-2.5 w-2.5 rounded-full border border-background bg-yellow-400" />}
+          {updateAvailable && <span aria-hidden="true" data-update-dot="true" className="absolute -right-1 -top-1 z-20 h-2.5 w-2.5 rounded-full border border-background bg-yellow-400" />}
         </Button>
       </DialogTrigger>
       <DialogContent className="[--dialog-width:48rem]" aria-describedby={undefined}>
