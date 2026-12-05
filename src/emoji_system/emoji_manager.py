@@ -866,8 +866,13 @@ class EmojiManager:
             logger.info("[获取表情包] 未找到匹配的表情包")
             return None
 
+        positive_matches = [(emoji, sim) for emoji, sim in emoji_similarities if sim > 0.0]
+        if not positive_matches:
+            logger.info(f"[获取表情包] 未找到与[{emotion_label}]相似度大于 0 的表情包")
+            return None
+
         # 获取前10个相似度最高的表情包
-        top_emojis = heapq.nlargest(10, emoji_similarities, key=lambda x: x[1])
+        top_emojis = heapq.nlargest(10, positive_matches, key=lambda x: x[1])
         selected_emoji, similarity = random.choice(top_emojis)
         logger.info(
             f"[获取表情包] 为[{emotion_label}]选中表情包: "

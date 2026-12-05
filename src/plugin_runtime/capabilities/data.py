@@ -17,6 +17,17 @@ if TYPE_CHECKING:
 
 logger = get_logger("plugin_runtime.integration")
 
+_UNREADY_EMOJI_SEMANTIC_MATCH_MESSAGES = (
+    "未配置表情语义匹配所需的 Embedding 模型。",
+    "当前没有完成所需维度向量索引的可用表情包。",
+    "当前 Embedding 模型空间中没有已索引的可用表情包。",
+)
+
+
+def _is_unready_emoji_semantic_match(exc: ValueError) -> bool:
+    """语义索引或 Embedding 尚未就绪时才允许回退编辑距离。"""
+    return str(exc) in _UNREADY_EMOJI_SEMANTIC_MATCH_MESSAGES
+
 
 class RuntimeDataCapabilityMixin:
     async def _cap_chat_get_avatar(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
@@ -626,13 +637,26 @@ class RuntimeDataCapabilityMixin:
 
     async def _cap_emoji_get_by_description(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
         from src.emoji_system.emoji_manager import emoji_manager
+        from src.emoji_system.semantic_match import match_emoji_description
 
-        description: str = args.get("description", "")
-        if not description:
+        del plugin_id, capability
+        emotion = str(args.get("emotion") or args.get("description") or "").strip()
+        content = str(args.get("content") or "").strip()
+        session_id = str(args.get("session_id") or "").strip()
+        if not emotion and not content:
             return {"success": False, "error": "缺少必要参数 description"}
 
         try:
-            emoji = await emoji_manager.get_emoji_for_emotion(description)
+            try:
+                emoji_hash = await match_emoji_description(emotion, session_id, content=content)
+            except ValueError as exc:
+                if not _is_unready_emoji_semantic_match(exc):
+                    logger.warning(f"[cap.emoji.get_by_description] 表情语义匹配失败: {exc}")
+                    return {"success": False, "error": str(exc)}
+                logger.info(f"[cap.emoji.get_by_description] 表情语义索引未就绪，回退编辑距离匹配: {exc}")
+                emoji = await emoji_manager.get_emoji_for_emotion(emotion or content)
+            else:
+                emoji = emoji_manager.get_emoji_by_hash(emoji_hash)
             if emoji is None:
                 return {"success": True, "emoji": None}
             serialized = self._serialize_emoji_payload(emoji)
