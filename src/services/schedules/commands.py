@@ -29,6 +29,11 @@ def execute_todo(store: TodoStore, command: Dict[str, Any]) -> Dict[str, Any]:
     if action == "claim_condition":
         return {"item": store.claim_condition(command["todo_id"], command["revision"], command["evidence"])}
     if action == "finish":
-        store.finish(command["todo_id"], command["revision"], command.get("error", ""))
+        store.finish(
+            command["todo_id"],
+            command["revision"],
+            command.get("error", ""),
+            failed=command.get("failed", False),
+        )
         return {}
     raise ValueError("未知待办操作")
