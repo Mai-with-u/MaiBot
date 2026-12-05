@@ -185,10 +185,14 @@ class FocusToolRouter:
 
     def definitions(self) -> List[Dict[str, Any]]:
         load_all = global_config.capabilities.load_all_tools
+        discovered_names = set()
+        if not load_all and global_config.capabilities.tool_search_inject_top_level:
+            for runtime in self.group.members.values():
+                discovered_names.update(runtime.discovered_tool_names)
         return [
             route.spec.to_llm_definition()
             for route in self.routes.values()
-            if load_all or self.is_default_visible(route.spec)
+            if load_all or self.is_default_visible(route.spec) or route.spec.name in discovered_names
         ]
 
     def deferred_notice(self) -> str:

@@ -5,7 +5,7 @@ from binascii import Error as BinasciiError
 from dataclasses import dataclass, field
 from datetime import datetime
 from html import escape
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import asyncio
 import difflib
@@ -109,6 +109,14 @@ logger = get_logger("maisaka_reasoning_engine")
 HISTORY_DEFERRED_TOOL_RESULT_NAMES = {"wait"}
 TOOL_RESULT_MEDIA_TYPES = {"image", "audio", "resource_link", "resource", "binary"}
 STOP_AFTER_EXECUTION_PAUSE_REASON = "stop_after_execution"
+MAX_IDENTICAL_TOOL_CALLS_PER_TURN = 2
+_FORCE_REPLY_TOOL_NAMES = {"reply", "wait"}
+
+
+def _canonical_tool_call_key(tool_name: str, arguments: Dict[str, Any]) -> Tuple[str, str]:
+    """规范化工具名和参数，作为本轮重复调用计数的键。"""
+
+    return tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +177,9 @@ class MaisakaReasoningEngine:
         self._active_logical_turn_id: str | None = None
 
         self._turn_passive_replyer: Optional[bool] = None
+        self._turn_tool_call_counts: Dict[Tuple[str, str], int] = {}
+        self._force_reply_without_tools = False
+        self._turn_has_visible_reply = False
 
     @property
     def passive_replyer_enabled(self) -> bool:
@@ -283,11 +294,23 @@ class MaisakaReasoningEngine:
         discovered_deferred_tool_specs = self._runtime.get_discovered_deferred_tool_specs()
         active_specs = [*visible_builtin_tool_specs, *discovered_deferred_tool_specs]
         self._runtime.set_current_action_tool_names([spec.name for spec in active_specs])
-        definitions = [spec.to_llm_definition() for spec in visible_builtin_tool_specs]
+        if global_config.capabilities.tool_search_inject_top_level:
+            definitions = [spec.to_llm_definition() for spec in active_specs]
+        else:
+            definitions = [spec.to_llm_definition() for spec in visible_builtin_tool_specs]
         return (
             definitions,
             self._runtime.build_deferred_tools_reminder(),
         )
+
+    def _limit_tools_for_forced_reply(self, definitions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """重复调用熔断或最后一轮时只留回复手段，避免继续空转。"""
+
+        if not self._force_reply_without_tools:
+            return definitions
+        if self.passive_replyer_enabled:
+            return []
+        return [definition for definition in definitions if definition.get("name") in _FORCE_REPLY_TOOL_NAMES]
 
     async def _build_planner_injected_user_messages(
         self,
@@ -573,6 +596,8 @@ class MaisakaReasoningEngine:
                 # 直接执行不再经过 ToolRegistry 的异常边界；记录完整异常并结束，不能重新发送。
                 logger.exception(f"{self._runtime.log_prefix} Planner 正文触发回复异常")
                 result = tool_ctx.build_failure_result("reply", f"回复执行异常：{type(exc).__name__}: {exc}")
+        if result.success:
+            self._turn_has_visible_reply = True
         if not private:
             await self._record_tool_execution_effects(
                 ToolInvocation(tool_name="reply", arguments=arguments, call_id=execution_id,
@@ -690,6 +715,7 @@ class MaisakaReasoningEngine:
         context_started = time.perf_counter()
         self._runtime._update_stage_status("组织上下文", "正在准备：可用工具", round_text=round_text)
         action_tool_definitions, deferred_tools_reminder = await self._build_action_tool_definitions()
+        action_tool_definitions = self._limit_tools_for_forced_reply(action_tool_definitions)
         context_timings = {"可用工具": time.perf_counter() - context_started}
         self._runtime._update_stage_status("组织上下文", "正在准备：黑话参考", round_text=round_text)
         jargon_started = time.perf_counter()
@@ -1125,12 +1151,21 @@ class MaisakaReasoningEngine:
                     round_index = self._runtime._message_turn_scheduler.start_planner_turn(self._active_logical_turn_id)
                     if force_continue_reason := self._runtime._consume_forced_turn_reason():
                         logger.info(f"{self._runtime.log_prefix} {force_continue_reason}")
+                    self._turn_tool_call_counts = {}
+                    self._force_reply_without_tools = False
+                    self._turn_has_visible_reply = False
                     while round_index < self._runtime._max_internal_rounds:
                         # 工具执行或整理上下文期间收到的消息，在下一次模型请求前补齐。
                         pending_round_messages = await self._ingest_pending_messages() if round_index > 0 else []
                         if pending_round_messages:
                             cached_messages = pending_round_messages
                             trigger_message = pending_round_messages[-1]
+                        if (
+                            round_index == self._runtime._max_internal_rounds - 1
+                            and self._turn_tool_call_counts
+                            and not self._turn_has_visible_reply
+                        ):
+                            self._force_reply_without_tools = True
 
                         cycle_detail, round_text = await self._start_cycle_round(round_index)
                         state = CycleRuntimeState()
@@ -2214,6 +2249,30 @@ class MaisakaReasoningEngine:
                 monitor_result["images"] = images
         tool_monitor_results.append(monitor_result)
 
+    def _block_repeated_tool_call(self, invocation: ToolInvocation) -> Optional[ToolExecutionResult]:
+        """同一轮次里，相同工具和参数最多真正执行两次。"""
+
+        if not isinstance(invocation, ToolInvocation) or invocation.tool_name in _FORCE_REPLY_TOOL_NAMES:
+            return None
+        call_key = _canonical_tool_call_key(invocation.tool_name, invocation.arguments)
+        count = self._turn_tool_call_counts.get(call_key, 0) + 1
+        self._turn_tool_call_counts[call_key] = count
+        if count <= MAX_IDENTICAL_TOOL_CALLS_PER_TURN:
+            return None
+        self._force_reply_without_tools = True
+        logger.warning(
+            f"{self._runtime.log_prefix} 相同参数重复调用已熔断: "
+            f"工具={invocation.tool_name} 次数={count} 上限={MAX_IDENTICAL_TOOL_CALLS_PER_TURN}"
+        )
+        return ToolExecutionResult(
+            tool_name=invocation.tool_name,
+            success=False,
+            content=(
+                f"本轮已连续使用相同参数调用 {invocation.tool_name} 超过上限，"
+                "请勿重复查询；请立即根据现有信息回复用户，或调用 wait 结束本轮。"
+            ),
+        )
+
     async def _handle_tool_calls(
         self,
         tool_calls: list[ToolCall],
@@ -2286,6 +2345,7 @@ class MaisakaReasoningEngine:
             )
             tool_started_at = time.time()
             is_unexpanded_tool = not self._runtime.is_action_tool_currently_available(invocation.tool_name)
+            repeat_block = self._block_repeated_tool_call(invocation) if not reply_pause else None
             if reply_pause:
                 # 同批调用都必须有回执，但回复要求结束后不能再执行其余工具。
                 result = ToolExecutionResult(
@@ -2297,6 +2357,8 @@ class MaisakaReasoningEngine:
                     tool_name="reply", success=False,
                     error_message="被动式 replyer 不调用 reply；决定发言时请直接输出回复指导，不要调用工具。",
                 )
+            elif repeat_block is not None:
+                result = repeat_block
             else:
                 if private:
                     if invocation.tool_name in tool_spec_map:
@@ -2310,6 +2372,7 @@ class MaisakaReasoningEngine:
             if invocation.tool_name != "wait":
                 self._runtime._reset_consecutive_wait_count(f"tool:{invocation.tool_name}")
             if result.success and invocation.tool_name == "reply" and not self.passive_replyer_enabled:
+                self._turn_has_visible_reply = True
                 after_reply = result.metadata.get("after_reply", "continue")
                 if after_reply == "wait":
                     reply_pause = after_reply

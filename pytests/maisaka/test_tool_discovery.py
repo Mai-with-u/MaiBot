@@ -183,6 +183,61 @@ def test_search_results_are_never_condensed():
     assert not should_condense_tool_result("tool_search", "x" * 100_000, success=True)
 
 
+@pytest.mark.asyncio
+async def test_tool_search_inject_top_level_includes_discovered_tools_in_definitions(monkeypatch):
+    monkeypatch.setattr(global_config.capabilities, "load_all_tools", False)
+    monkeypatch.setattr(global_config.capabilities, "tool_search_inject_top_level", True)
+    chat = runtime()
+    engine = MaisakaReasoningEngine(chat)
+    engine._turn_passive_replyer = False
+    before, _ = await engine._build_action_tool_definitions()
+    assert "plugin_query" not in [tool["name"] for tool in before]
+
+    result = await handle_tool(
+        BuiltinToolRuntimeContext(engine, chat),
+        ToolInvocation(tool_name="tool_search", arguments={"query": "plugin_query"}),
+    )
+    payload = json.loads(result.get_history_content())
+    assert payload["instruction"] == "已将工具定义加入下一轮可用工具列表，请直接发起调用。"
+    assert "无需等待顶层" not in payload["instruction"]
+    append_search(chat, result)
+    after, _ = await engine._build_action_tool_definitions()
+    assert "plugin_query" in [tool["name"] for tool in after]
+
+    monkeypatch.setattr(global_config.capabilities, "tool_search_inject_top_level", False)
+    hidden, _ = await engine._build_action_tool_definitions()
+    assert "plugin_query" not in [tool["name"] for tool in hidden]
+
+
+@pytest.mark.asyncio
+async def test_focus_tool_router_injects_discovered_tools_when_enabled(monkeypatch):
+    monkeypatch.setattr(global_config.capabilities, "load_all_tools", False)
+    monkeypatch.setattr(global_config.capabilities, "tool_search_inject_top_level", True)
+    spec = plugin_spec()
+    chat = runtime(spec)
+    chat.expand_message_id_aliases = lambda arguments: arguments
+    originals = {tool.name: tool for tool in chat._tool_registry.list_tools.return_value}
+    chat._tool_registry.get_tool_spec = AsyncMock(side_effect=lambda name, context: originals[name])
+
+    async def invoke(call, context):
+        if call.tool_name == "tool_search":
+            return await handle_tool(BuiltinToolRuntimeContext(None, chat), call, context)
+        return ToolExecutionResult(tool_name=call.tool_name, success=True, content="done")
+
+    chat._tool_registry.invoke = AsyncMock(side_effect=invoke)
+    group = SimpleNamespace(members={chat.session_id: chat}, is_member_valid=lambda member: member is chat, scope_id="scope")
+    router = FocusToolRouter(group)
+    await router.refresh()
+    assert "plugin_query" not in [tool["name"] for tool in router.definitions()]
+    _, result, _, _ = await router.invoke(
+        "tool_search", {"query": "plugin_query", "session_id": chat.session_id}, "search", "",
+    )
+    assert result.success
+    assert "plugin_query" in [tool["name"] for tool in router.definitions()]
+    monkeypatch.setattr(global_config.capabilities, "tool_search_inject_top_level", False)
+    assert "plugin_query" not in [tool["name"] for tool in router.definitions()]
+
+
 def test_old_native_search_history_is_only_replayed_as_plain_function():
     call = FunctionCallItem(meta=ContextItemMeta.create(logical_turn_id="turn"), tool_call=ContextToolCall(call_id="old-search", func_name="tool_search", args_json=b'{"query":"plugin_query"}'))
     scope = ProviderScope(schema_version=PROVIDER_REPLAY_SCHEMA_VERSION, client_type="openai_responses", provider_name="provider", endpoint_fingerprint=build_provider_endpoint_fingerprint("openai_responses", "https://example.test"), model_identifier="model")

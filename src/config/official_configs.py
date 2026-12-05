@@ -1055,6 +1055,20 @@ class CapabilitiesConfig(ConfigBase):
     )
     """每轮向 Planner 加载所有已注册且当前会话可用的工具。可能略微增加输入消耗、加快反应速度，也可能略微影响工具调用准确性。"""
 
+    tool_search_inject_top_level: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "tool_search 命中后注入顶层工具列表",
+                "en_US": "Inject tool_search hits into top-level tools",
+                "ja_JP": "tool_search ヒットをトップレベル tools に注入",
+            },
+            "x-widget": "switch",
+            "advanced": True,
+        },
+    )
+    """开启后，tool_search 命中的延迟加载工具会并入后续轮次的顶层 tools 数组，兼容严格校验顶层 tools 枚举的网关/供应商"""
+
     tool_result_condense: bool = Field(
         default=False,
         json_schema_extra={
