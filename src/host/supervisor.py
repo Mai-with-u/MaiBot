@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncio
 import logging
@@ -119,7 +119,7 @@ class BotSupervisor:
         self._closing = False
         self._maintenance = False
         self._resume_task: Optional["asyncio.Task[List[str]]"] = None
-        self.prepare_dependencies: Optional[Callable[[], Awaitable[Any]]] = None
+        self.prepare_dependencies: Optional[Callable[[Sequence[str]], Awaitable[Dict[str, str]]]] = None
         self.control_endpoint: Optional[str] = None
 
     def _start_blocker(self) -> Optional[str]:
@@ -383,13 +383,19 @@ class BotSupervisor:
                 await task
                 raise
 
-    async def start(self, bot_id: str) -> Dict[str, Any]:
-        """把期望状态设为运行并启动；不等待就绪。"""
+    async def _prepare_start(self, bot_id: str) -> _Runtime:
         runtime = await self._runtime(bot_id)
         if blocker := await self._bot_operation_blocker(bot_id):
             raise RuntimeError(blocker)
         if self.prepare_dependencies is not None:
-            await self.prepare_dependencies()
+            blocked = await self.prepare_dependencies((bot_id,))
+            if bot_id in blocked:
+                raise RuntimeError(blocked[bot_id])
+        return runtime
+
+    async def start(self, bot_id: str) -> Dict[str, Any]:
+        """把期望状态设为运行并启动；不等待就绪。"""
+        runtime = await self._prepare_start(bot_id)
         async with runtime.lock:
             if blocker := await self._bot_operation_blocker(bot_id):
                 raise RuntimeError(blocker)
@@ -412,11 +418,7 @@ class BotSupervisor:
             return runtime.snapshot()
 
     async def restart(self, bot_id: str) -> Dict[str, Any]:
-        runtime = await self._runtime(bot_id)
-        if blocker := await self._bot_operation_blocker(bot_id):
-            raise RuntimeError(blocker)
-        if self.prepare_dependencies is not None:
-            await self.prepare_dependencies()
+        runtime = await self._prepare_start(bot_id)
         async with runtime.lock:
             if blocker := await self._bot_operation_blocker(bot_id):
                 raise RuntimeError(blocker)
@@ -448,20 +450,15 @@ class BotSupervisor:
                     flush=True,
                 )
             return []
+        blocked: Dict[str, str] = {}
+        preparation_error: Optional[str] = None
         if self.prepare_dependencies is not None:
             print("正在检查并准备插件依赖，完成后启动 Bot…", flush=True)
             try:
-                await self.prepare_dependencies()
+                blocked = await self.prepare_dependencies([bot.bot_id for bot in candidates])
             except Exception as exc:
-                for bot in await asyncio.to_thread(self.workspace.registry.list_bots):
-                    if not self.should_resume(bot) or await self._bot_operation_blocker(bot.bot_id):
-                        continue
-                    runtime = await self._runtime(bot.bot_id)
-                    async with runtime.lock:
-                        if runtime.process is None:
-                            runtime.status, runtime.error = "failed", f"插件依赖准备失败: {exc}"
-                            runtime.settled.set()
-                return [f"插件依赖准备失败: {exc}"]
+                preparation_error = f"插件依赖准备失败: {exc}"
+                blocked = {bot.bot_id: str(exc) for bot in candidates}
         failures: List[str] = []
         for bot in candidates:
             if self._start_blocker():
@@ -478,6 +475,11 @@ class BotSupervisor:
                     or runtime.bot.initialization != "initialized" or await self._bot_operation_blocker(bot.bot_id)
                 ):
                     continue
+                if bot.bot_id in blocked:
+                    runtime.status, runtime.error = "failed", f"插件依赖准备失败: {blocked[bot.bot_id]}"
+                    runtime.settled.set()
+                    failures.append(f"{bot.name}: {runtime.error}")
+                    continue
                 try:
                     await self._spawn(runtime)
                 except Exception as exc:
@@ -486,7 +488,7 @@ class BotSupervisor:
             await runtime.settled.wait()
             if runtime.status != "running":
                 failures.append(f"{bot.name}: {runtime.error}")
-        return failures
+        return [preparation_error] if preparation_error is not None else failures
 
     async def enter_maintenance(self) -> None:
         """停止全部 Bot 但不改变期望状态；之后不再启动 Bot，直到 leave_maintenance。"""
