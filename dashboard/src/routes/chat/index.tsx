@@ -64,6 +64,9 @@ import type {
 } from './types'
 import {
   INTERNAL_CHAT_USER_ID,
+  clearChatClearedAt,
+  filterMessagesAfterClear,
+  getChatClearedAt,
   getChatTabDisplayName,
   getStoredUserAvatarVersion,
   getStoredUserName,
@@ -72,6 +75,7 @@ import {
   saveUserAvatarVersion,
   saveUserName,
   saveVirtualTabs,
+  setChatClearedAt,
 } from './utils'
 
 const MAX_CHAT_IMAGES = 8
@@ -93,6 +97,21 @@ function appendRecentMessage(messages: ChatMessage[], message: ChatMessage): Cha
     return [...messages, message]
   }
   return [...messages.slice(-(MAX_MESSAGES_PER_CHAT_TAB - 1)), message]
+}
+
+/** 恢复显示时按 id 去重，并按时间从早到晚排列。 */
+function mergeRestoredMessages(
+  rawMessages: ChatMessage[],
+  currentMessages: ChatMessage[]
+): ChatMessage[] {
+  const byId = new Map<string, ChatMessage>()
+  for (const message of rawMessages) {
+    byId.set(message.id, message)
+  }
+  for (const message of currentMessages) {
+    if (!byId.has(message.id)) byId.set(message.id, message)
+  }
+  return Array.from(byId.values()).sort((left, right) => left.timestamp - right.timestamp)
 }
 
 function buildImageDataUrl(image: ChatImageAttachment | ChatIncomingImage): string {
@@ -452,6 +471,9 @@ export function ChatPage() {
   const monitorStatusesRef = useRef<Map<string, StageStatusEvent>>(new Map())
   const processedMessagesMapRef = useRef<Map<string, Set<string>>>(new Map())
   const sessionUnsubscribeMapRef = useRef<Map<string, () => void>>(new Map())
+  const rawHistoryMessagesRef = useRef<Map<string, ChatMessage[]>>(new Map())
+  const [clearedVersion, setClearedVersion] = useState(0)
+  const [clearedAtMap, setClearedAtMap] = useState<Record<string, number | null>>({})
   const tabsRef = useRef<ChatTab[]>([])
   const { toast } = useToast()
 
@@ -719,13 +741,18 @@ export function ChatPage() {
             processedSet.delete(firstKey)
           }
           processedMessagesMapRef.current.set(tabId, processedSet)
+          rawHistoryMessagesRef.current.set(tabId, formattedMessages)
+          const clearedAt = getChatClearedAt(tabId)
+          const visibleMessages = filterMessagesAfterClear(formattedMessages, clearedAt)
+          setClearedAtMap((current) => ({ ...current, [tabId]: clearedAt }))
+          setClearedVersion((version) => version + 1)
           setTabs((prev) => prev.map((tab) => {
             if (tab.id !== tabId) return tab
             const status = tab.runtimeStatus
             if (status && !isChatRuntimeEventCurrent(formattedMessages, status.updatedAt)) {
-              return { ...tab, messages: formattedMessages, isTyping: false, runtimeStatus: null }
+              return { ...tab, messages: visibleMessages, isTyping: false, runtimeStatus: null }
             }
-            return { ...tab, messages: formattedMessages }
+            return { ...tab, messages: visibleMessages }
           }))
           setIsLoadingHistory(false)
           break
@@ -1236,8 +1263,17 @@ export function ChatPage() {
 
     void chatWsClient.closeSession(tabId)
 
-    // 清理去重缓存
+    // 清理去重缓存与该虚拟会话的清空标记，避免关掉后再打开仍隐藏历史。
     processedMessagesMapRef.current.delete(tabId)
+    rawHistoryMessagesRef.current.delete(tabId)
+    clearChatClearedAt(tabId)
+    setClearedAtMap((current) => {
+      if (!(tabId in current)) return current
+      const next = { ...current }
+      delete next[tabId]
+      return next
+    })
+    setClearedVersion((version) => version + 1)
 
     // 移除标签页并更新存储；历史虚拟身份会话仍保留，只有用户主动关闭时才移除。
     setTabs((prev) => {
@@ -1293,6 +1329,42 @@ export function ChatPage() {
       display_name: info?.display_name || sessionId,
     })
   }, [knownChatStreams])
+
+  const clearDisplayedMessages = useCallback(() => {
+    const cutoff = Math.max(
+      Date.now() / 1000,
+      ...activeTab.messages.map((message) => message.timestamp)
+    )
+    setChatClearedAt(activeTab.id, cutoff)
+    setClearedAtMap((current) => ({ ...current, [activeTab.id]: cutoff }))
+    setClearedVersion((version) => version + 1)
+    setTabs((current) =>
+      current.map((tab) => (tab.id === activeTab.id ? { ...tab, messages: [] } : tab))
+    )
+  }, [activeTab])
+
+  const restoreHiddenMessages = useCallback(() => {
+    clearChatClearedAt(activeTab.id)
+    setClearedAtMap((current) => ({ ...current, [activeTab.id]: null }))
+    setClearedVersion((version) => version + 1)
+    const rawMessages = rawHistoryMessagesRef.current.get(activeTab.id) ?? []
+    setTabs((current) =>
+      current.map((tab) =>
+        tab.id === activeTab.id
+          ? { ...tab, messages: mergeRestoredMessages(rawMessages, tab.messages) }
+          : tab
+      )
+    )
+  }, [activeTab])
+
+  const hasHiddenMessages = useMemo(() => {
+    const clearedAt = clearedAtMap[activeTab.id]
+    if (clearedAt == null) return false
+    const rawMessages = rawHistoryMessagesRef.current.get(activeTab.id) ?? []
+    return rawMessages.some((message) => message.timestamp <= clearedAt)
+    // 未过滤历史在 ref 中，clearedVersion 负责在清空或恢复后强制重算。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, clearedAtMap, clearedVersion])
 
   return (
     <div data-chat-workspace="true">
@@ -1455,7 +1527,13 @@ export function ChatPage() {
           <>
             {activeTab && (
               <div className="hidden md:block">
-                <ChatConversationHeader tab={activeTab} onObserve={observeInternalSession} onClear={() => setTabs(current => current.map(tab => tab.id === activeTab.id ? { ...tab, messages: [] } : tab))} />
+                <ChatConversationHeader
+                  tab={activeTab}
+                  onObserve={observeInternalSession}
+                  onClear={clearDisplayedMessages}
+                  hasHiddenMessages={hasHiddenMessages}
+                  onRestoreHidden={restoreHiddenMessages}
+                />
               </div>
             )}
             <MessageList
