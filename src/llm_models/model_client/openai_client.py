@@ -754,13 +754,28 @@ def _get_content_block_value(content_block: Any, key: str) -> Any:
     return getattr(content_block, key, None)
 
 
-def _extract_content_block_text(content_block: Any) -> str:
-    """从 content block 中提取文本字段。"""
+def _extract_content_block_text(content_block: Any, depth: int = 8) -> str:
+    """从 content block 中提取文本字段。
 
-    for key in ("text", "content", "reasoning", "summary"):
+    优先返回 text、content、reasoning、summary、thinking 中的非空字符串。
+    字段值是 list 或 dict 时递归拼接，深度不超过 8 层。
+    """
+
+    if isinstance(content_block, str):
+        return content_block if content_block.strip() else ""
+    if isinstance(content_block, bytes) or depth <= 0:
+        return ""
+    if isinstance(content_block, list):
+        return "".join(_extract_content_block_text(item, depth - 1) for item in content_block)
+
+    for key in ("text", "content", "reasoning", "summary", "thinking"):
         value = _get_content_block_value(content_block, key)
         if isinstance(value, str) and value.strip():
             return value
+        if isinstance(value, (list, dict)):
+            nested_text = _extract_content_block_text(value, depth - 1)
+            if nested_text.strip():
+                return nested_text
     return ""
 
 
@@ -955,6 +970,27 @@ def _snapshot_openai_argument(value: Any | Omit) -> Any | None:
     return value
 
 
+def _prepare_embedding_extra_body(extra_body: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """准备嵌入请求的 extra_body，不把 encoding_format 作为 SDK 顶层参数。
+
+    未配置时默认发送 float。显式要求省略时，SDK 侧使用 omit 让该字段离开 HTTP body，
+    快照侧删除该字段，避免失败快照无法 JSON 序列化。
+    """
+
+    snapshot_extra_body = dict(extra_body)
+    sdk_extra_body = dict(extra_body)
+    if "encoding_format" not in sdk_extra_body:
+        sdk_extra_body["encoding_format"] = "float"
+        snapshot_extra_body["encoding_format"] = "float"
+        return sdk_extra_body, snapshot_extra_body
+
+    raw_format = sdk_extra_body.get("encoding_format")
+    if raw_format in {None, "", "omit"}:
+        sdk_extra_body["encoding_format"] = omit
+        snapshot_extra_body.pop("encoding_format", None)
+    return sdk_extra_body, snapshot_extra_body
+
+
 def _build_api_status_message(error: APIStatusError) -> str:
     """构建更适合记录和展示的状态错误信息。
 
@@ -1080,9 +1116,26 @@ class _OpenAIStreamAccumulator:
             self._using_native_reasoning = True
             if self.reasoning_parse_mode != ReasoningParseMode.NONE or self.reasoning_scope is not None:
                 self.reasoning_buffer.write(native_reasoning)
-            return
 
         content_chunk = getattr(delta, "content", None)
+        if isinstance(content_chunk, list):
+            for block in content_chunk:
+                block_type = str(_get_content_block_value(block, "type") or "").strip().lower()
+                if block_type in {"reasoning", "reasoning_content", "thinking", "thought"}:
+                    block_text = _extract_content_block_text(block)
+                    if block_text.strip():
+                        self._using_native_reasoning = True
+                        if self.reasoning_parse_mode != ReasoningParseMode.NONE or self.reasoning_scope is not None:
+                            self.reasoning_buffer.write(block_text)
+                    continue
+                if block_type in {"text", "output_text", "message"} or (
+                    not block_type and _get_content_block_value(block, "text") is not None
+                ):
+                    block_text = _extract_content_block_text(block)
+                    if block_text.strip():
+                        self.content_buffer.write(block_text)
+            return
+
         if not isinstance(content_chunk, str) or content_chunk == "":
             return
 
@@ -1308,7 +1361,7 @@ def _default_normal_response_parser(
             parse_mode=reasoning_parse_mode,
         )
     else:
-        reasoning_content = content_block_reasoning
+        reasoning_content = None if reasoning_parse_mode == ReasoningParseMode.NONE else content_block_reasoning
         content = content_block_content
 
     parsed_tool_calls: List[ToolCall] = []
@@ -1783,13 +1836,14 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         if image_input is None:
             raise ValueError("图片嵌入请求模板缺少 input")
         request_overrides = split_openai_request_overrides(extra_params)
+        sdk_extra_body, snapshot_extra_body = _prepare_embedding_extra_body(request_overrides.extra_body)
         provider_request = {
             "base_url": self.api_provider.base_url,
             "endpoint": "/embeddings",
             "method": "POST",
             "operation": "embeddings.create.image",
             "request_kwargs": {
-                "extra_body": request_overrides.extra_body or None,
+                "extra_body": snapshot_extra_body,
                 "extra_headers": request_overrides.extra_headers or None,
                 "extra_query": request_overrides.extra_query or None,
                 "image": {
@@ -1805,7 +1859,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 input=cast(Any, image_input),
                 extra_headers=self._build_request_headers(request_overrides.extra_headers),
                 extra_query=request_overrides.extra_query or None,
-                extra_body=request_overrides.extra_body or None,
+                extra_body=sdk_extra_body or None,
             )
         except APIConnectionError as exc:
             wrapped_error: Exception = NetworkConnectionError(str(exc))
@@ -1948,8 +2002,9 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
 
         try:
             request_overrides = split_openai_request_overrides(extra_params)
+            sdk_extra_body, snapshot_extra_body = _prepare_embedding_extra_body(request_overrides.extra_body)
             snapshot_provider_request["request_kwargs"] = {
-                "extra_body": request_overrides.extra_body or None,
+                "extra_body": snapshot_extra_body,
                 "extra_headers": request_overrides.extra_headers or None,
                 "extra_query": request_overrides.extra_query or None,
                 "input": embedding_input,
@@ -1960,7 +2015,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 input=embedding_input,
                 extra_headers=self._build_request_headers(request_overrides.extra_headers),
                 extra_query=request_overrides.extra_query or None,
-                extra_body=request_overrides.extra_body or None,
+                extra_body=sdk_extra_body or None,
             )
         except APIConnectionError as exc:
             snapshot_path = await asyncio.to_thread(
