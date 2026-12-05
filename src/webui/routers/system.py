@@ -7,7 +7,7 @@
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Annotated, List, Literal
+from typing import Annotated, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -112,6 +112,24 @@ _DATABASE_CLEANUP_TABLES: dict[str, dict[str, str]] = {
         "label": "模型小时统计",
         "category": "统计缓存",
         "description": "按小时聚合的模型调用统计缓存。",
+        "date_column": "bucket_time",
+    },
+    "maisaka_monitor_events": {
+        "label": "MaiSaka 监控事件",
+        "category": "调用与统计",
+        "description": "思考过程、消息发送与工具执行的监控事件记录。",
+        "date_column": "created_at",
+    },
+    "statistics_usage_hourly": {
+        "label": "用量小时统计",
+        "category": "统计缓存",
+        "description": "按小时全维度汇总的模型用量统计缓存。",
+        "date_column": "bucket_time",
+    },
+    "model_task_usage": {
+        "label": "模型任务分钟统计",
+        "category": "统计缓存",
+        "description": "模型任务的分钟级调用与失败尝试汇总。",
         "date_column": "bucket_time",
     },
 }
@@ -348,6 +366,21 @@ class LocalCacheCleanupRequest(BaseModel):
     vacuum_after_cleanup: bool = True
 
 
+class DatabaseCleanupPreviewRequest(BaseModel):
+    """数据库清理预览请求。"""
+
+    tables: List[str]
+    database_mode: DatabaseCleanupMode = "all"
+    older_than_days: Optional[int] = Field(default=None, ge=1)
+
+
+class DatabaseCleanupPreviewResponse(BaseModel):
+    """数据库清理预览响应。"""
+
+    total_records: int
+    per_table: Dict[str, int]
+
+
 class LocalCacheCleanupResponse(BaseModel):
     """本地缓存清理响应。"""
 
@@ -357,6 +390,7 @@ class LocalCacheCleanupResponse(BaseModel):
     removed_files: int = 0
     removed_bytes: int = 0
     removed_records: int = 0
+    removed_by_table: Dict[str, int] = Field(default_factory=dict)
     vacuumed: bool = False
     database_size_before: int | None = None
     database_size_after: int | None = None
@@ -1232,7 +1266,9 @@ def _cleanup_local_cache_response(request: LocalCacheCleanupRequest) -> LocalCac
     if not request.tables:
         raise HTTPException(status_code=400, detail="请至少选择一个要清理的数据库表")
 
-    removed_records = _delete_database_records(list(request.tables), request.database_mode, request.older_than_days)
+    removed_records, removed_by_table = _delete_database_records(
+        list(request.tables), request.database_mode, request.older_than_days
+    )
     maintenance_result = None
     if request.vacuum_after_cleanup and removed_records > 0:
         maintenance_result = _vacuum_database_response()
@@ -1242,6 +1278,7 @@ def _cleanup_local_cache_response(request: LocalCacheCleanupRequest) -> LocalCac
         message="数据库记录已清理",
         target=request.target,
         removed_records=removed_records,
+        removed_by_table=removed_by_table,
         vacuumed=maintenance_result is not None,
         database_size_before=maintenance_result.database_size_before if maintenance_result is not None else None,
         database_size_after=maintenance_result.database_size_after if maintenance_result is not None else None,
@@ -1412,19 +1449,57 @@ def _delete_image_records(image_type: ImageType) -> int:
     return removed_records
 
 
+def _reject_invalid_cleanup_tables(table_names: list[str]) -> None:
+    invalid_tables = set(table_names) - set(_DATABASE_CLEANUP_TABLES)
+    if invalid_tables:
+        raise HTTPException(status_code=400, detail=f"不支持清理这些表: {', '.join(sorted(invalid_tables))}")
+
+
+def _database_cleanup_cutoff(mode: DatabaseCleanupMode, older_than_days: int | None) -> datetime | None:
+    if mode != "older_than_days":
+        return None
+    if older_than_days is None:
+        raise HTTPException(status_code=400, detail="按时间清理时必须设置保留天数")
+    return datetime.now() - timedelta(days=older_than_days)
+
+
+def _count_database_cleanup_records(
+    table_names: list[str],
+    mode: DatabaseCleanupMode,
+    older_than_days: int | None,
+) -> tuple[int, dict[str, int]]:
+    _reject_invalid_cleanup_tables(table_names)
+    cutoff_time = _database_cleanup_cutoff(mode, older_than_days)
+    per_table: dict[str, int] = {}
+    existing_tables = set(inspect(engine).get_table_names())
+    with engine.connect() as connection:
+        for table_name in table_names:
+            if table_name not in existing_tables:
+                continue
+            quoted_table_name = _quote_sqlite_identifier(table_name)
+            if cutoff_time is None:
+                count = connection.execute(text(f"SELECT COUNT(*) FROM {quoted_table_name}")).scalar_one()
+            else:
+                date_column = _DATABASE_CLEANUP_TABLES[table_name]["date_column"]
+                quoted_date_column = _quote_sqlite_identifier(date_column)
+                count = connection.execute(
+                    text(f"SELECT COUNT(*) FROM {quoted_table_name} WHERE {quoted_date_column} < :cutoff_time"),
+                    {"cutoff_time": cutoff_time},
+                ).scalar_one()
+            per_table[table_name] = int(count)
+    return sum(per_table.values()), per_table
+
+
 def _delete_database_records(
     table_names: list[str],
     mode: DatabaseCleanupMode,
     older_than_days: int | None,
-) -> int:
-    allowed_tables = set(_DATABASE_CLEANUP_TABLES)
-    invalid_tables = set(table_names) - allowed_tables
-    if invalid_tables:
-        raise ValueError(f"不支持清理这些表: {', '.join(sorted(invalid_tables))}")
-    if mode == "older_than_days" and older_than_days is None:
-        raise HTTPException(status_code=400, detail="按时间清理时必须设置保留天数")
+) -> tuple[int, dict[str, int]]:
+    _reject_invalid_cleanup_tables(table_names)
+    cutoff_time = _database_cleanup_cutoff(mode, older_than_days)
 
     removed_records = 0
+    per_table_counts: dict[str, int] = {}
     existing_tables = set(inspect(engine).get_table_names())
     with engine.begin() as connection:
         for table_name in table_names:
@@ -1432,19 +1507,19 @@ def _delete_database_records(
                 continue
 
             quoted_table_name = _quote_sqlite_identifier(table_name)
-            if mode == "all":
+            if cutoff_time is None:
                 result = connection.execute(text(f"DELETE FROM {quoted_table_name}"))
             else:
-                cleanup_config = _DATABASE_CLEANUP_TABLES[table_name]
-                date_column = cleanup_config["date_column"]
-                cutoff_time = datetime.now() - timedelta(days=older_than_days or 0)
+                date_column = _DATABASE_CLEANUP_TABLES[table_name]["date_column"]
                 quoted_date_column = _quote_sqlite_identifier(date_column)
                 result = connection.execute(
                     text(f"DELETE FROM {quoted_table_name} WHERE {quoted_date_column} < :cutoff_time"),
                     {"cutoff_time": cutoff_time},
                 )
-            removed_records += int(result.rowcount or 0)
-    return removed_records
+            removed = int(result.rowcount or 0)
+            per_table_counts[table_name] = removed
+            removed_records += removed
+    return removed_records, per_table_counts
 
 
 async def _stop_runtime_before_restart() -> None:
@@ -1786,6 +1861,25 @@ async def delete_local_cache_log_directory(request: LocalCacheLogDirectoryDelete
     except Exception as e:
         logger.exception(f"清理日志目录失败: {e}")
         raise HTTPException(status_code=500, detail=f"清理日志目录失败: {str(e)}") from e
+
+
+@router.post("/local-cache/database/cleanup-preview", response_model=DatabaseCleanupPreviewResponse)
+def preview_local_cache_database_cleanup(
+    request: DatabaseCleanupPreviewRequest,
+) -> DatabaseCleanupPreviewResponse:
+    """预览所选数据库表在当前清理条件下将删除的记录数。"""
+    try:
+        total_records, per_table = _count_database_cleanup_records(
+            list(request.tables),
+            request.database_mode,
+            request.older_than_days,
+        )
+        return DatabaseCleanupPreviewResponse(total_records=total_records, per_table=per_table)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception(f"预览数据库清理失败: {e}")
+        raise HTTPException(status_code=500, detail=f"预览数据库清理失败: {str(e)}") from e
 
 
 @router.post("/local-cache/cleanup", response_model=LocalCacheCleanupResponse)

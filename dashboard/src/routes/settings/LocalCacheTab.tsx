@@ -14,7 +14,7 @@ import {
   Trash2,
   Wrench,
 } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import {
   AlertDialog,
@@ -67,10 +67,13 @@ import {
   getLocalCacheImages,
   getLocalCacheLogDirectories,
   getLocalCacheStats,
+  previewLocalCacheDatabaseCleanup,
   vacuumLocalCacheDatabase,
   type CacheDirectoryStats,
   type DatabaseCleanupMode,
+  type DatabaseCleanupPreviewResult,
   type DatabaseStorageStats,
+  type LocalCacheCleanupResult,
   type LocalCacheDataEntry,
   type LocalCacheDataEntriesResponse,
   type LocalCacheImageItem,
@@ -83,6 +86,22 @@ import {
 } from '@/lib/system-api'
 
 const DATABASE_KEEP_DAY_OPTIONS = [7, 30, 90, 180, 365]
+
+function formatDatabaseCleanupToastDescription(result: LocalCacheCleanupResult): string {
+  const perTable = result.removed_by_table
+  if (!perTable || Object.keys(perTable).length === 0) {
+    return formatLocalCacheCleanupDescription(result)
+  }
+  const entries = Object.entries(perTable)
+  const removedRows = entries.reduce((total, [, count]) => total + count, 0)
+  if (removedRows === 0) {
+    return '本次清理删除 0 条数据。'
+  }
+  const detail = entries.map(([table, count]) => `${table} ${count} 条`).join('，')
+  const base = formatLocalCacheCleanupDescription(result)
+  const withoutPeriod = base.endsWith('。') ? base.slice(0, -1) : base
+  return `${withoutPeriod}（${detail}）。`
+}
 
 function CacheIcon({ cacheKey }: { cacheKey: string }) {
   if (cacheKey === 'images') {
@@ -391,6 +410,44 @@ function DatabaseManagementPanel({
     (total, tableName) => total + (tables.find((table) => table.name === tableName)?.rows ?? 0),
     0
   )
+  const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false)
+  const [cleanupPreview, setCleanupPreview] = useState<{
+    key: string
+    result: DatabaseCleanupPreviewResult
+  } | null>(null)
+  const previewRequestIdRef = useRef(0)
+  const previewKey = !cleanupDialogOpen || selectedTables.length === 0
+    ? ''
+    : `${cleanupMode}|${keepDays}|${selectedTables.join('\0')}`
+  const visiblePreview = cleanupPreview?.key === previewKey ? cleanupPreview.result : null
+
+  useEffect(() => {
+    if (!previewKey) {
+      previewRequestIdRef.current += 1
+      return
+    }
+
+    const requestId = previewRequestIdRef.current + 1
+    previewRequestIdRef.current = requestId
+    const key = previewKey
+    void previewLocalCacheDatabaseCleanup(selectedTables, {
+      database_mode: cleanupMode,
+      older_than_days: cleanupMode === 'older_than_days' ? keepDays : undefined,
+    }).then(
+      (result) => {
+        if (previewRequestIdRef.current !== requestId) {
+          return
+        }
+        setCleanupPreview({ key, result })
+      },
+      () => {
+        if (previewRequestIdRef.current !== requestId) {
+          return
+        }
+        setCleanupPreview(null)
+      },
+    )
+  }, [cleanupDialogOpen, cleanupMode, keepDays, previewKey, selectedTables])
 
   return (
     <Card className="p-4 sm:p-6">
@@ -429,7 +486,7 @@ function DatabaseManagementPanel({
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>
-          <AlertDialog>
+          <AlertDialog open={cleanupDialogOpen} onOpenChange={setCleanupDialogOpen}>
             <AlertDialogTrigger asChild>
               <Button variant="outline" className="gap-2" disabled={cleanupDisabled || isLoading || cleanableTables.length === 0}>
                 <Trash2 className="h-4 w-4" />
@@ -524,9 +581,18 @@ function DatabaseManagementPanel({
               </div>
 
               <div className="rounded-md bg-muted/50 p-3 text-xs text-muted-foreground">
-                将清理 {selectedTables.length} 张表
-                {cleanupMode === 'older_than_days' ? `，保留最近 ${keepDays} 天记录` : `，预计删除 ${selectedRows} 条记录`}。
-                {vacuumAfterCleanup ? ' 清理后会执行 VACUUM。' : ' 清理后不会立即缩小数据库文件。'}
+                {cleanupMode === 'older_than_days' && visiblePreview?.total_records === 0 ? (
+                  `保留最近 ${keepDays} 天覆盖了全部现有记录，本次清理将删除 0 条数据；如需清空当前记录，请切换为「清空所选表」。`
+                ) : (
+                  <>
+                    将清理 {selectedTables.length} 张表
+                    {cleanupMode === 'older_than_days'
+                      ? `，保留最近 ${keepDays} 天记录${visiblePreview ? `，预计删除 ${visiblePreview.total_records} 条记录` : ''}`
+                      : `，预计删除 ${selectedRows} 条记录`}
+                    。
+                    {vacuumAfterCleanup ? ' 清理后会执行 VACUUM。' : ' 清理后不会立即缩小数据库文件。'}
+                  </>
+                )}
               </div>
 
               <AlertDialogFooter>
@@ -1010,7 +1076,7 @@ export function LocalCacheTab() {
       await refreshDatabaseStats()
       toast({
         title: result.message,
-        description: formatLocalCacheCleanupDescription(result),
+        description: formatDatabaseCleanupToastDescription(result),
       })
     } catch (error) {
       toast({
