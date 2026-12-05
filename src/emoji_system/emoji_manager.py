@@ -40,6 +40,7 @@ EmojiRegisterStatus = Literal["registered", "skipped", "failed"]
 EMOJI_DIR = DATA_DIR / "emoji"  # 表情包存储目录
 MAX_EMOJI_FOR_PROMPT = 20  # 最大允许的表情包描述数量于图片替换的 prompt 中
 RECENT_EMOJI_WINDOW = 2
+MIN_EMOTION_SIMILARITY = 0.5
 BYTES_PER_MIB = 1024 * 1024
 
 
@@ -948,17 +949,13 @@ class EmojiManager:
             return None
 
         emoji_similarities = await asyncio.to_thread(self._calculate_emotion_similarity_list, emotion_label)
-        if not emoji_similarities:
+        # 从达到最低相似度的表情包中取分数最高的 10 个参与随机选择
+        eligible_emojis = (item for item in emoji_similarities if item[1] >= MIN_EMOTION_SIMILARITY)
+        top_emojis = heapq.nlargest(10, eligible_emojis, key=lambda item: item[1])
+        if not top_emojis:
             logger.info("[获取表情包] 未找到匹配的表情包")
             return None
 
-        positive_matches = [(emoji, sim) for emoji, sim in emoji_similarities if sim > 0.0]
-        if not positive_matches:
-            logger.info(f"[获取表情包] 未找到与[{emotion_label}]相似度大于 0 的表情包")
-            return None
-
-        # 获取前10个相似度最高的表情包
-        top_emojis = heapq.nlargest(10, positive_matches, key=lambda x: x[1])
         selected_emoji, similarity = random.choice(top_emojis)
         logger.info(
             f"[获取表情包] 为[{emotion_label}]选中表情包: "

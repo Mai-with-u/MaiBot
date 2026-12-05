@@ -344,11 +344,15 @@ class BuiltinToolRuntimeContext:
         if isinstance(reference, dict):
             if reference.keys() & {"emotion", "content"}:
                 if reference.keys() - {"emotion", "content"} or any(
-                    not isinstance(value, str) or not value.strip() for value in reference.values()
+                    not isinstance(value, str) for value in reference.values()
                 ):
-                    raise ValueError("语义表情引用只能填写非空的 emotion 和 content 文本。")
+                    raise ValueError("语义表情引用只能填写 emotion 和 content 文本。")
+                emotion = reference.get("emotion", "").strip()
+                content = reference.get("content", "").strip()
+                if not emotion and not content:
+                    raise ValueError("语义表情引用至少需要一项非空的情绪或画面描述。")
                 return await self.load_emoji_by_description(
-                    reference.get("emotion", ""), self.runtime.session_id, content=reference.get("content", ""),
+                    emotion, self.runtime.session_id, content=content,
                 )
             source_id = reference.get("msg_id")
             index = reference.get("index", 0)

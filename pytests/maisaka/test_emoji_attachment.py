@@ -113,17 +113,22 @@ async def test_context_emoji_uses_sticker_index_and_keeps_body_on_invalid_refere
 
 
 @pytest.mark.asyncio
-async def test_attach_emoji_routes_structured_content_to_the_content_index(monkeypatch):
+@pytest.mark.parametrize("reference, emotion, content", [
+    ({"content": "猫在捂脸"}, "", "猫在捂脸"),
+    (' {"emotion":"害羞","content":"猫在捂脸"} ', "害羞", "猫在捂脸"),
+    ('{"emotion":"轻松认可","content":""}', "轻松认可", ""),
+])
+async def test_attach_emoji_routes_semantic_fields_to_their_indexes(monkeypatch, reference, emotion, content):
     emoji = EmojiComponent(binary_hash="example", binary_data=b"emoji")
     load = AsyncMock(return_value=emoji)
     monkeypatch.setattr(BuiltinToolRuntimeContext, "load_emoji_by_description", load)
     context = _runtime_context(SimpleNamespace(session_id="session"))
 
     items = await context.post_process_reply_message_items_async(
-        "正文", {"attach_emoji": {"content": "猫在捂脸"}}, skip_post_process=True,
+        "正文", {"attach_emoji": reference}, skip_post_process=True,
     )
 
-    load.assert_awaited_once_with("", "session", content="猫在捂脸")
+    load.assert_awaited_once_with(emotion, "session", content=content)
     assert items[1].sequence.components == [emoji]
 
 
