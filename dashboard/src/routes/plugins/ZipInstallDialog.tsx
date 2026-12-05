@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -16,9 +17,16 @@ interface ZipInstallDialogProps {
 
 export function ZipInstallDialog({ open, onOpenChange, onInstalled }: ZipInstallDialogProps) {
   const [file, setFile] = useState<File | null>(null)
+  const [overwrite, setOverwrite] = useState(false)
   const [installing, setInstalling] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const { toast } = useToast()
+
+  const resetForm = () => {
+    setFile(null)
+    setOverwrite(false)
+    setError(null)
+  }
 
   const install = async () => {
     if (!file) return
@@ -27,13 +35,14 @@ export function ZipInstallDialog({ open, onOpenChange, onInstalled }: ZipInstall
     try {
       const body = new FormData()
       body.append('file', file)
+      body.append('overwrite', overwrite ? 'true' : 'false')
       const result = await backendApi.post<{ message: string }>('/api/webui/plugins/install-zip', {
         body,
         errorMessage: '从 ZIP 安装插件失败',
       })
       toast({ title: '安装成功', description: result.message })
       onOpenChange(false)
-      setFile(null)
+      resetForm()
       await getInstalledPlugins({ forceRefresh: true })
       await onInstalled()
     } catch (cause) {
@@ -47,14 +56,13 @@ export function ZipInstallDialog({ open, onOpenChange, onInstalled }: ZipInstall
     <Dialog open={open} onOpenChange={(nextOpen) => {
       if (installing) return
       onOpenChange(nextOpen)
-      setFile(null)
-      setError(null)
+      resetForm()
     }}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>从 ZIP 安装插件</DialogTitle>
           <DialogDescription>
-            选择可信来源的插件 ZIP（最大 100 MB）。压缩包根目录或一层插件目录中需包含 _manifest.json 和 plugin.py，校验通过后安装到 plugins 文件夹。已安装的插件需先卸载。
+            选择可信来源的插件 ZIP（最大 100 MB）。压缩包根目录或一层插件目录中需包含 _manifest.json 和 plugin.py，校验通过后安装到 plugins 文件夹。可选择勾选覆盖更新已有插件，内置插件不可覆盖。
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-2">
@@ -70,13 +78,21 @@ export function ZipInstallDialog({ open, onOpenChange, onInstalled }: ZipInstall
               }
               setFile(selected)
             }} />
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id="plugin-zip-overwrite"
+              checked={overwrite}
+              disabled={installing}
+              onCheckedChange={(checked) => setOverwrite(checked === true)}
+            />
+            <Label htmlFor="plugin-zip-overwrite">若插件已安装，直接覆盖更新</Label>
+          </div>
           {error && <p role="alert" className="text-destructive whitespace-pre-wrap break-all text-sm">{error}</p>}
         </div>
         <DialogFooter>
           <Button variant="outline" disabled={installing} onClick={() => {
             onOpenChange(false)
-            setFile(null)
-            setError(null)
+            resetForm()
           }}>取消</Button>
           <Button disabled={!file || installing} onClick={install}>
             {installing && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
