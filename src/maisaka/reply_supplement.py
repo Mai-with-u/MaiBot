@@ -60,10 +60,12 @@ def _is_bot_context_message(message: ContentContextMessage) -> bool:
 
 
 class SupplementNode(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="ignore", strict=True)
 
 
 class ReplyNode(SupplementNode):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     type: Literal["reply"]
 
     @model_validator(mode="before")
@@ -114,12 +116,14 @@ class EmojiNode(SupplementNode):
         return self
 
 
-class ReplySupplementPlan(SupplementNode):
+class ReplySupplementPlan(BaseModel):
     """一份发送编排；reply 只能出现一次，不能携带或改写正文。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     plugin_options: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     attach_voice: Optional[VoiceMode] = None
-    msg_id: Optional[str] = Field(min_length=1)
+    msg_id: Optional[str] = Field(default=None, min_length=1)
     parts: List[Annotated[Union[ReplyNode, AtNode, PictureNode, EmojiNode], Field(discriminator="type")]] = Field(
         min_length=1, max_length=16,
     )
@@ -194,6 +198,7 @@ class ReplySupplement:
     target_message: Optional[SessionMessage]
     attachments: asyncio.Task[List[Optional[BaseMessageComponentModel]]]
     metadata: Dict[str, Any]
+    attachment_failures: List[str]
 
     async def compose(self, body: List[PostProcessedReplyMessage]) -> List[PostProcessedReplyMessage]:
         """按顺序展开正文；相邻 @ 拼入正文，图片和表情作为独立消息发送。"""
@@ -250,21 +255,28 @@ def resolve_supplement(
             parts.append(images[part.index])
         else:
             parts.append(part)
-    attachments = asyncio.create_task(_resolve_supplement_attachments(parts, resources))
-    return ReplySupplement(plan, quote, attachments, metadata)
+    attachment_failures: List[str] = []
+    attachments = asyncio.create_task(_resolve_supplement_attachments(parts, resources, attachment_failures))
+    return ReplySupplement(plan, quote, attachments, metadata, attachment_failures)
 
 
 async def _resolve_supplement_attachments(
-    parts: List[Union[BaseMessageComponentModel, EmojiNode, None]], resources: SupplementResources,
+    parts: List[Union[BaseMessageComponentModel, EmojiNode, None]],
+    resources: SupplementResources,
+    failures: List[str],
 ) -> List[Optional[BaseMessageComponentModel]]:
     components: List[Optional[BaseMessageComponentModel]] = []
     for part in parts:
         if isinstance(part, ImageComponent):
-            await part.load_image_binary()
-            if not part.binary_data:
-                raise ValueError(f"回复补充器图片无法读取：{part.binary_hash}")
-            components.append(ImageComponent(binary_hash=part.binary_hash, content=part.content,
-                                             binary_data=part.binary_data))
+            try:
+                await part.load_image_binary()
+                if not part.binary_data:
+                    raise ValueError(f"回复补充器图片无法读取：{part.binary_hash}")
+                components.append(ImageComponent(binary_hash=part.binary_hash, content=part.content,
+                                                 binary_data=part.binary_data))
+            except Exception:
+                failures.append("图片")
+                logger.warning(f"回复补充器图片加载失败: session={resources.session_id}", exc_info=True)
         elif isinstance(part, EmojiNode):
             source = "semantic" if part.is_semantic else "context"
             try:
@@ -278,6 +290,7 @@ async def _resolve_supplement_attachments(
                         resources.context_emojis[source_id], part.index if part.index is not None else 0,
                     )
             except Exception as exc:
+                failures.append("表情包")
                 logger.warning(
                     f"attach_emoji resolution=failed source={source} path=supplement error={type(exc).__name__}",
                     exc_info=True,
@@ -293,7 +306,7 @@ async def _resolve_supplement_attachments(
 async def generate_reply_supplement(
     snapshot: PlannerRequestSnapshot, guidance: str, session_id: str, is_group: bool,
 ) -> ReplySupplement:
-    """补充生成失败时携带错误重生成一次；若仍发起工具调用，则剥离工具定义后再试一次。"""
+    """补充生成失败时携带错误重试一次；如果失败原因是发起工具调用，重试时移除工具定义。"""
     try:
         return await _generate_reply_supplement_once(snapshot, guidance, session_id, is_group)
     except Exception as exc:

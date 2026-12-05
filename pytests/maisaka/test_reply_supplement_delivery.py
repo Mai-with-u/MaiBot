@@ -1,0 +1,154 @@
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from src.chat.heart_flow.heartFC_utils import CycleDetail
+from src.chat.message_receive.message import SessionMessage
+from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
+from src.common.data_models.message_component_data_model import ImageComponent
+from src.common.data_models.reply_generation_data_models import LLMCompletionResult, ReplyGenerationResult
+from src.maisaka import reasoning_engine, reply_supplement
+from src.maisaka.builtin_tool import reply
+from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
+from src.maisaka.context.messages import ReferenceMessage
+
+
+@pytest.fixture
+def delivery(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    target = SessionMessage(message_id="incoming", timestamp=datetime.now(), platform="qq")
+    target.message_info = MessageInfo(user_info=UserInfo(user_id="user", user_nickname="User"))
+    runtime = SimpleNamespace(
+        chat_stream=SimpleNamespace(platform="qq", account_id="bot", group_id="", user_id="user",
+                                    is_group_session=False),
+        session_id="session",
+        log_prefix="[test]",
+        _chat_history=[],
+        _update_stage_status=Mock(),
+        build_reply_history=Mock(),
+        record_planner_reply=Mock(),
+    )
+    generation = ReplyGenerationResult(success=True, completion=LLMCompletionResult(response_text="正文"))
+    generate = AsyncMock(return_value=(True, generation))
+    send = AsyncMock(return_value=SimpleNamespace(message_id="sent"))
+    monkeypatch.setattr(reply, "get_bot_account", lambda *_: "bot")
+    monkeypatch.setattr(reply, "is_bot_self", lambda *_: False)
+    monkeypatch.setattr(reply, "get_reply_extensions", lambda _: {})
+    monkeypatch.setattr(reply, "_invoke_before_post_process_hook", AsyncMock(return_value=("正文", {
+        "skip_post_process": True,
+        "enable_splitter": False,
+        "enable_chinese_typo": False,
+    })))
+    monkeypatch.setattr(reply, "_resolve_reply_quote", AsyncMock(return_value=(False, 0.0)))
+    monkeypatch.setattr(reply.replyer_manager, "get_replyer", lambda **_: SimpleNamespace(
+        generate_reply_with_context=generate,
+    ))
+    monkeypatch.setattr(reply.send_service, "_send_to_target_with_message", send)
+    return SimpleNamespace(runtime=runtime, target=target, generate=generate, send=send, generation=generation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_for_target", [False, True])
+async def test_retry_failure_sends_body_and_reports_it_to_next_planner(monkeypatch, delivery, wait_for_target):
+    generate_once = AsyncMock(side_effect=ValueError("invalid plan"))
+    monkeypatch.setattr(reply_supplement, "_generate_reply_supplement_once", generate_once)
+
+    async def generate_body(**kwargs):
+        if wait_for_target:
+            assert await kwargs["resolve_reply_target"]() is delivery.target
+        return True, delivery.generation
+
+    delivery.generate.side_effect = generate_body
+    runtime = delivery.runtime
+    runtime._chat_loop_service = SimpleNamespace(planner_request_snapshot=object())
+    runtime._message_turn_scheduler = Mock()
+    runtime._max_internal_rounds = 2
+    runtime._monitor_run_id = "run"
+    runtime._agent_state = "active"
+    runtime._prepare_tool_prompt_records = Mock(return_value=[])
+    runtime._render_context_usage_panel = Mock()
+    engine = reasoning_engine.MaisakaReasoningEngine(runtime)
+    record = AsyncMock()
+    monkeypatch.setattr(engine, "_record_tool_execution_effects", record)
+    cycle = CycleDetail(cycle_id=1)
+    monkeypatch.setattr(engine, "_end_cycle", AsyncMock(return_value=cycle))
+    monkeypatch.setattr(reasoning_engine, "emit_planner_snapshot", AsyncMock())
+    state = reasoning_engine.CycleRuntimeState(reply_target_message=delivery.target)
+
+    await engine._reply_from_planner_content("发言指导", cycle, state)
+    assert generate_once.await_count == 2
+    assert generate_once.await_args_list[-1].kwargs["retry_error"] == "ValueError: invalid plan"
+    delivery.send.assert_awaited_once()
+    assert delivery.send.await_args.kwargs["reply_message"] is delivery.target
+    record.assert_awaited_once()
+    result = record.await_args_list[0].args[1]
+    assert result.success and result.structured_content["reply_text"] == "正文"
+    assert result.metadata["reply_supplement"]["status"] == "failed"
+    assert result.metadata["reply_schedule"]["mode"] == ("serial" if wait_for_target else "parallel")
+
+    assert not runtime._chat_history
+    await engine._finalize_cycle(cycle_detail=cycle, round_index=0, state=state)
+    notice, = runtime._chat_history
+    assert isinstance(notice, ReferenceMessage)
+    assert notice.content == "上一轮回复正文已发送，未发送的补充内容：补充编排。"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ["load", "send_before", "send_after", "body"])
+async def test_supplemental_image_failure_is_independent_of_body_delivery(monkeypatch, delivery, failure_stage):
+    image = ImageComponent(binary_hash="image", binary_data=b"image")
+    if failure_stage == "load":
+        monkeypatch.setattr(image, "load_image_binary", AsyncMock(side_effect=OSError("missing image")))
+
+    async def supplement_runner():
+        image_node = {"type": "pic", "source": "incoming", "index": 0}
+        reply_node = {"type": "reply"}
+        parts = [reply_node, image_node] if failure_stage == "send_after" else [image_node, reply_node]
+        plan = reply_supplement.ReplySupplementPlan.model_validate({"parts": parts})
+        resources = reply_supplement.SupplementResources(
+            messages={}, pictures={"incoming": [image]}, allow_at=False, allow_quote=False,
+            context_emojis={}, session_id="session",
+        )
+        return reply_supplement.resolve_supplement(plan, resources, {})
+
+    if failure_stage == "send_before":
+        delivery.send.side_effect = [None, SimpleNamespace(message_id="body")]
+    elif failure_stage in {"send_after", "body"}:
+        delivery.send.side_effect = [SimpleNamespace(message_id="first"), None]
+
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime), {"chat_anlyze": "发言指导", "msg_id": "incoming"},
+        call_id="reply", target_message=delivery.target, supplement_runner=supplement_runner,
+    )
+    assert delivery.send.await_count == (1 if failure_stage == "load" else 2)
+    body_call = delivery.send.await_args_list[0 if failure_stage == "send_after" else -1]
+    assert body_call.kwargs["processed_plain_text"] == "正文"
+    if failure_stage == "body":
+        assert not result.success
+        return
+    assert result.success and result.structured_content["reply_text"] == "正文"
+    assert result.metadata["reply_supplement"] == {"status": "partial", "failed_items": ["图片"]}
+
+
+@pytest.mark.asyncio
+async def test_supplemental_voice_synthesis_failure_sends_text(monkeypatch, delivery):
+    monkeypatch.setattr(reply, "voice_attachment_schema", lambda _: {"enum": ["voice_only"]})
+    monkeypatch.setattr(reply, "attach_reply_voice", AsyncMock(side_effect=OSError("TTS failed")))
+
+    async def supplement_runner():
+        plan = reply_supplement.ReplySupplementPlan.model_validate({
+            "attach_voice": "voice_only", "parts": [{"type": "reply"}],
+        })
+        resources = reply_supplement.SupplementResources(
+            messages={}, pictures={}, allow_at=False, allow_quote=False, context_emojis={}, session_id="session",
+        )
+        return reply_supplement.resolve_supplement(plan, resources, {})
+
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime), {"chat_anlyze": "发言指导", "msg_id": "incoming"},
+        call_id="reply", target_message=delivery.target, supplement_runner=supplement_runner,
+    )
+    delivery.send.assert_awaited_once()
+    assert delivery.send.await_args.kwargs["processed_plain_text"] == "正文"
+    assert result.success and result.metadata["reply_supplement"]["failed_items"] == ["语音附件"]

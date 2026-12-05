@@ -213,6 +213,7 @@ class CycleRuntimeState:
     cycle_end: CycleEnd = field(default_factory=lambda: CycleEnd("continue", "本轮思考完成，继续后续内部轮次。"))
     tool_result_summaries: list[str] = field(default_factory=list)
     tool_monitor_results: list[dict[str, Any]] = field(default_factory=list)
+    reply_delivery_notice: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -709,6 +710,13 @@ class MaisakaReasoningEngine:
             }
         ]
         if result.success:
+            failed_items = result.metadata.get("reply_supplement", {}).get("failed_items", [])
+            if failed_items:
+                failed_content = "、".join(dict.fromkeys(failed_items))
+                state.reply_delivery_notice = (
+                    "上一轮回复正文已发送，部分补充内容未发送。" if private
+                    else f"上一轮回复正文已发送，未发送的补充内容：{failed_content}。"
+                )
             state.cycle_end = CycleEnd("planner_reply_end", "回复完成，已结束本轮思考。")
         else:
             logger.error(f"{self._runtime.log_prefix} Planner 正文触发回复失败：{summary}")
@@ -1164,6 +1172,10 @@ class MaisakaReasoningEngine:
         """渲染并广播一次内部循环的收尾信息。"""
 
         completed_cycle = await self._end_cycle(cycle_detail)
+        if state.reply_delivery_notice:
+            self._runtime._chat_history.append(ReferenceMessage(
+                content=state.reply_delivery_notice, timestamp=datetime.now(), display_prefix="[回复发送回执]",
+            ))
         cycle_end = state.cycle_end
         if state.response is not None and not state.planner_interrupted and cycle_end.reason not in {
             "cycle_error", "cancelled",

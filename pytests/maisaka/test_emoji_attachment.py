@@ -506,11 +506,20 @@ def test_reply_node_strips_extra_fields_while_keeping_strict_schema():
     assert [part.type for part in plan.parts] == ["reply", "emoji"]
     assert plan.parts[0].model_dump() == {"type": "reply"}
 
+    plan = ReplySupplementPlan.model_validate({
+        "parts": [
+            {"type": "reply"},
+            {"type": "pic", "source": "m1", "index": 0, "unexpected": "x"},
+        ],
+    })
+    assert plan.msg_id is None
+    assert plan.parts[1].model_dump() == {"type": "pic", "source": "m1", "index": 0}
+
     with pytest.raises(ValidationError):
         ReplySupplementPlan.model_validate({
             "msg_id": None,
             "parts": [
                 {"type": "reply"},
-                {"type": "pic", "source": "m1", "index": 0, "unexpected": "x"},
+                {"type": "pic", "source": "m1", "index": "0"},
             ],
         })
