@@ -2,6 +2,8 @@ import type { ModelInfo, ProviderConfig } from './types'
 
 type ExtraParams = Record<string, unknown>
 
+export type EmbeddingEncodingFormatChoice = 'default' | 'float' | 'base64' | 'omit'
+
 function isRecord(value: unknown): value is ExtraParams {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -25,14 +27,19 @@ export function supportsEmbeddingEncodingFormat(model: ModelInfo | null, provide
   }
 }
 
-export function getEmbeddingEncodingFormat(params: ExtraParams, imageEmbedding: boolean): string {
+export function getEmbeddingEncodingFormat(
+  params: ExtraParams,
+  imageEmbedding: boolean
+): EmbeddingEncodingFormatChoice | '' {
   const request = imageEmbedding && isRecord(params.image_embedding_body)
     ? { ...params, ...params.image_embedding_body }
     : params
   const body = isRecord(request.body) ? request.body : {}
   const value = 'encoding_format' in request ? request.encoding_format : body.encoding_format
   if (value === undefined) return 'default'
-  return value === 'float' || value === 'base64' ? value : ''
+  if (value === 'omit' || value === null || value === '') return 'omit'
+  if (value === 'float' || value === 'base64') return value
+  return ''
 }
 
 function clearEncodingFormat(params: ExtraParams): ExtraParams {
@@ -51,6 +58,6 @@ export function setEmbeddingEncodingFormat(params: ExtraParams, value: string, i
   if (imageEmbedding && isRecord(next.image_embedding_body)) {
     next.image_embedding_body = clearEncodingFormat(next.image_embedding_body)
   }
-  if (value !== 'default') next.encoding_format = value
+  if (value === 'float' || value === 'base64' || value === 'omit') next.encoding_format = value
   return next
 }

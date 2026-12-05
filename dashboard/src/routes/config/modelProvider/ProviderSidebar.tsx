@@ -97,7 +97,7 @@ export function ProviderSidebar({
       <DataPanel
         padding="none"
         data-library-list="true"
-        className="hidden min-h-0 flex-1 overflow-y-auto overscroll-contain lg:block lg:h-0"
+        className="hidden min-h-0 flex-1 overflow-y-auto overscroll-contain lg:block lg:h-0 lg:min-h-[16rem]"
       >
         <button
           type="button"

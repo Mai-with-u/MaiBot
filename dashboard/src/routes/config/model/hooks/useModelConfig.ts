@@ -128,6 +128,48 @@ function validatePricePeriods(periods: ModelPricePeriod[] = []): string | undefi
   return undefined
 }
 
+type BatchAddModelItem = {
+  model_identifier: string
+  name: string
+  model_type: ModelInfo['model_type']
+}
+
+function allocateBatchModelName(desiredName: string, providerName: string, usedNames: Set<string>): string {
+  const base = desiredName.trim()
+  if (!usedNames.has(base.toLowerCase())) return base
+  const withProvider = `${base} (${providerName})`
+  if (!usedNames.has(withProvider.toLowerCase())) return withProvider
+  let suffix = 2
+  let candidate = `${withProvider} #${suffix}`
+  while (usedNames.has(candidate.toLowerCase())) {
+    suffix += 1
+    candidate = `${withProvider} #${suffix}`
+  }
+  return candidate
+}
+
+function createCleanBatchModel(providerName: string, item: BatchAddModelItem, name: string): ModelInfo {
+  return serializeModel({
+    model_identifier: item.model_identifier,
+    model_type: item.model_type,
+    name,
+    api_provider: providerName,
+    price_in: 0,
+    price_out: 0,
+    cache_price_in: 0,
+    price_periods: [],
+    temperature: null,
+    send_temperature: true,
+    max_tokens: null,
+    visual: false,
+    max_images: 0,
+    image_max_side: 8000,
+    image_min_side: 1,
+    force_stream_mode: false,
+    extra_params: {},
+  })
+}
+
 interface ProviderSaveBarrierCheckpoint {
   generation: number
   sourceSnapshot: string
@@ -1164,6 +1206,49 @@ export function useModelConfig() {
     [apiProviders, checkTaskConfigIssues, models, persistModelConfigDraft, syncProviderState, taskConfig, toast]
   )
 
+  const handleBatchAddModels = useCallback(async (
+    providerName: string,
+    items: BatchAddModelItem[]
+  ): Promise<{ added: number; skipped: number }> => {
+    const usedNames = new Set(models.map((model) => model.name.trim().toLowerCase()))
+    const createdModels: ModelInfo[] = []
+    let skipped = 0
+
+    for (const item of items) {
+      const identifier = item.model_identifier
+      const exists = models.some((model) =>
+        model.api_provider === providerName && model.model_identifier === identifier
+      ) || createdModels.some((model) => model.model_identifier === identifier)
+      if (exists) {
+        skipped += 1
+        continue
+      }
+      const desiredName = item.name.trim() || identifier.trim()
+      const name = allocateBatchModelName(desiredName, providerName, usedNames)
+      usedNames.add(name.toLowerCase())
+      createdModels.push(createCleanBatchModel(providerName, item, name))
+    }
+
+    if (createdModels.length === 0) return { added: 0, skipped }
+
+    const nextModels = [...models, ...createdModels]
+    try {
+      setSaving(true)
+      const persistResult = await persistModelConfigDraft(nextModels, taskConfig, apiProviders)
+      if (persistResult.applyModels) {
+        setModels(nextModels)
+        setModelNames(nextModels.map((model) => model.name))
+      }
+      if (persistResult.applyTaskConfig) setTaskConfig(taskConfig)
+      if (persistResult.applyModels && persistResult.applyTaskConfig) {
+        checkTaskConfigIssues(taskConfig, nextModels)
+      }
+      return { added: createdModels.length, skipped }
+    } finally {
+      setSaving(false)
+    }
+  }, [apiProviders, checkTaskConfigIssues, models, persistModelConfigDraft, taskConfig])
+
   // 保存模型编辑
   const handleSaveEdit = useCallback(async (newProvider?: APIProvider | null) => {
     if (!editingModel) return
@@ -1677,6 +1762,7 @@ export function useModelConfig() {
     setFormErrors,
     openEditDialog,
     handleSaveEdit,
+    handleBatchAddModels,
     handleEditDialogClose,
     deleteDialogOpen,
     setDeleteDialogOpen,

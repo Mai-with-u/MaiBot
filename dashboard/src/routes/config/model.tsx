@@ -76,6 +76,7 @@ import { TaskAssignmentBoard } from './model/components/TaskAssignmentBoard'
 import { taskShortName } from './model/taskMeta'
 import { SpeechTemplateForm } from './model/components/SpeechTemplateForm'
 import { AddModelMenu, type ModelCreationType } from './model/components/AddModelMenu'
+import { BatchAddModelsDialog } from './model/components/BatchAddModelsDialog'
 import { EmbeddingBuildProgress } from './model/components/EmbeddingBuildProgress'
 import { TaskRuntimeSummary } from './model/components/TaskRuntimeSummary'
 import { TaskUsageStats } from './model/components/TaskUsageStats'
@@ -195,6 +196,7 @@ function ModelConfigPageContent() {
     formErrors,
     setFormErrors,
     handleSaveEdit,
+    handleBatchAddModels,
     handleEditDialogClose,
     deleteDialogOpen,
     setDeleteDialogOpen,
@@ -250,6 +252,7 @@ function ModelConfigPageContent() {
   // 纯 UI 态（不属于配置草稿，留在渲染层）
   const [activeTab, setActiveTab] = useState<ModelConfigTab>(getInitialModelConfigTab)
   const [modelConfigurationHeight, setModelConfigurationHeight] = useState<number>()
+  const [batchAddOpen, setBatchAddOpen] = useState(false)
   const [visibleModelCount, setVisibleModelCount] = useState(20)
   // 模型列表上方的筛选键：全部 / 使用中 / 视觉 / 嵌入，只影响显示
   const [modelKindFilter, setModelKindFilter] = useState<ModelKindFilter>('all')
@@ -398,7 +401,7 @@ function ModelConfigPageContent() {
 
       const pageBottom = page.getBoundingClientRect().bottom
       const pageBottomPadding = parseFloat(window.getComputedStyle(page).paddingBottom) || 0
-      setModelConfigurationHeight(Math.max(pageBottom - pageBottomPadding - top, 0))
+      setModelConfigurationHeight(Math.max(pageBottom - pageBottomPadding - top, 420))
     }
 
     updateConfigurationHeight()
@@ -406,12 +409,22 @@ function ModelConfigPageContent() {
     window.addEventListener('resize', updateConfigurationHeight)
     window.visualViewport?.addEventListener('resize', updateConfigurationHeight)
 
+    const observedPage = modelConfigurationRef.current?.closest<HTMLElement>('[data-model-config-page="true"]')
+    let resizeObserver: ResizeObserver | null = null
+    if (observedPage && typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        updateConfigurationHeight()
+      })
+      resizeObserver.observe(observedPage)
+    }
+
     return () => {
       window.cancelAnimationFrame(frameId)
       window.removeEventListener('resize', updateConfigurationHeight)
       window.visualViewport?.removeEventListener('resize', updateConfigurationHeight)
+      resizeObserver?.disconnect()
     }
-  }, [activeTab, loading])
+  }, [activeTab, loading, configWarnings.length, emptyTasks.length])
 
   const providerModelCounts = useMemo(() => {
     const counts = new Map<string, number>()
@@ -871,6 +884,18 @@ function ModelConfigPageContent() {
                     <Button
                       type="button"
                       variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setBatchAddOpen(true)
+                        clearModels()
+                        void fetchModelsForProvider(selectedProviderInfo.name)
+                      }}
+                    >
+                      批量添加
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
                       size="icon-sm"
                       onClick={() => handleTestProviderConnection(selectedProviderInfo.name)}
                       disabled={testingProviders.has(selectedProviderInfo.name)}
@@ -1324,6 +1349,22 @@ function ModelConfigPageContent() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {selectedProviderInfo && (
+        <BatchAddModelsDialog
+          open={batchAddOpen}
+          onOpenChange={setBatchAddOpen}
+          providerName={selectedProviderInfo.name}
+          existingModels={models}
+          availableModels={availableModels}
+          loading={fetchingModels}
+          error={modelFetchError}
+          onRefresh={() => {
+            void fetchModelsForProvider(selectedProviderInfo.name, true)
+          }}
+          onConfirm={(items) => handleBatchAddModels(selectedProviderInfo.name, items)}
+        />
+      )}
 
       {/* 编辑模型对话框 */}
       <Dialog open={editDialogOpen} onOpenChange={handleModelEditDialogOpenChange}>
@@ -2088,9 +2129,10 @@ function ModelConfigPageContent() {
                     <SelectValue placeholder="额外参数中的自定义值" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="default">跟随客户端默认</SelectItem>
+                    <SelectItem value="default">默认（float）</SelectItem>
                     <SelectItem value="float">float（数字列表）</SelectItem>
                     <SelectItem value="base64">base64（编码文本）</SelectItem>
+                    <SelectItem value="omit">不发送该字段（omit）</SelectItem>
                   </SelectContent>
                 </Select>
               </FormRow>
