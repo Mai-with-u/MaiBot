@@ -4,15 +4,28 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import asyncio
+import json
 import pytest
 
+from src.cli.maisaka_cli_sender import CLI_PLATFORM_NAME
+from src.common.data_models.llm_service_data_models import LLMResponseResult
 from src.common.data_models.message_component_data_model import EmojiComponent, MessageSequence, TextComponent
+from src.common.data_models.reply_generation_data_models import LLMCompletionResult, ReplyGenerationResult
+from src.common.prompt_i18n import extract_prompt_placeholders, load_prompt_template
+from src.config.model_configs import ModelInfo
 from src.emoji_system import semantic_match
-from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
+from src.emoji_system.emoji_manager import emoji_manager
+from src.llm_models.model_client.base_client import ResponseRequest
+from src.llm_models.payload_content.tool_option import ToolCall, ToolOption
+from src.maisaka.builtin_tool import reply as reply_module
+from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext, PostProcessedReplyMessage
 from src.maisaka.builtin_tool.reply import get_tool_spec
+from src.maisaka.context.compaction import PlannerRequestSnapshot
 from src.maisaka.context.message_id_alias import to_display_message_id
-from src.maisaka.context.messages import ToolResultMediaMessage
-from src.maisaka.reply_supplement import ReplySupplementPlan, SupplementResources, resolve_supplement
+from src.maisaka.context.messages import SessionBackedMessage, ToolResultMediaMessage
+from src.maisaka.reply_supplement import (
+    ReplySupplementPlan, SupplementResources, generate_reply_supplement, resolve_supplement,
+)
 
 
 @pytest.mark.parametrize("elapsed, recent_hashes, expected_weight", [
@@ -208,3 +221,159 @@ async def test_backfill_persists_vectors_and_matching_only_embeds_the_query(monk
     ) == "a"
     assert [call.args[0] for call in client.embed_text.await_args_list] == ["轻松地自嘲", "猫抱在一起"]
     assert analyze.await_count == 2
+
+
+def _context_emoji_message(message_id: str, emoji_hash: str, source_kind: str) -> SessionBackedMessage:
+    original = SimpleNamespace(
+        session_id="session", is_notify=False, message_id=message_id, timestamp=datetime(2026, 1, 1),
+        platform="qq", message_info=SimpleNamespace(user_info=SimpleNamespace(user_id=f"sender-{message_id}")),
+    )
+    return SessionBackedMessage.from_session_message(
+        original, raw_message=MessageSequence([EmojiComponent(binary_hash=emoji_hash)]),
+        visible_text=message_id, source_kind=source_kind,
+    )
+
+
+@pytest.mark.asyncio
+async def test_reply_supplement_sets_tool_choice_none_and_strips_tools_on_tool_call_retry(monkeypatch):
+    tool = ToolOption(name="reply", description="send a reply", parameters_schema_override={"type": "object"})
+    request = ResponseRequest(
+        model_info=ModelInfo(name="model", model_type="llm", model_identifier="any-model", api_provider="provider"),
+        context_items=[], tool_options=[tool],
+    )
+    snapshot = PlannerRequestSnapshot(request=request, history=())
+    seen: list[ResponseRequest] = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            del args, kwargs
+
+        async def generate_response_from_snapshot(self, incoming: ResponseRequest) -> LLMResponseResult:
+            seen.append(incoming)
+            if len(seen) == 1:
+                return LLMResponseResult.from_portable_output(
+                    tool_calls=[ToolCall(call_id="call-1", func_name="reply", args={"chat_anlyze": "局面"})],
+                )
+            return LLMResponseResult.from_portable_output(
+                response=json.dumps({"msg_id": None, "parts": [{"type": "reply"}]}),
+            )
+
+    monkeypatch.setattr("src.maisaka.reply_supplement.LLMServiceClient", FakeClient)
+    monkeypatch.setattr("src.maisaka.reply_supplement.request_snapshots_suppressed", lambda: True)
+    supplement = await generate_reply_supplement(snapshot, "打招呼", "session", False)
+
+    assert len(seen) == 2
+    assert seen[0].tool_choice == "none"
+    assert [option.name for option in seen[0].tool_options or []] == ["reply"]
+    assert seen[1].tool_options == []
+    assert isinstance(supplement.plan, ReplySupplementPlan)
+    assert [part.type for part in supplement.plan.parts] == ["reply"]
+
+
+@pytest.mark.asyncio
+async def test_execute_reply_preserves_text_when_supplement_fails(monkeypatch):
+    warnings: list[str] = []
+
+    def warning(message: str, *args: object, **kwargs: object) -> None:
+        del kwargs
+        warnings.append(message % args if args else message)
+
+    async def generate_reply_with_context(**kwargs):
+        del kwargs
+        return True, ReplyGenerationResult(
+            success=True, completion=LLMCompletionResult(response_text="已经生成的正文"),
+        )
+
+    async def post_process(reply_text: str, attachments=None, **kwargs):
+        del attachments, kwargs
+        return [PostProcessedReplyMessage(MessageSequence([TextComponent(reply_text)]))]
+
+    monkeypatch.setattr(reply_module, "get_reply_extensions", lambda context=None: {})
+    monkeypatch.setattr(reply_module, "render_cli_message", lambda segment: None)
+    monkeypatch.setattr(
+        reply_module, "_invoke_before_post_process_hook",
+        AsyncMock(side_effect=lambda tool_ctx, reply_text, target_message_id, reply_tool_args: (
+            reply_text, {"skip_post_process": True, "enable_splitter": False, "enable_chinese_typo": False},
+        )),
+    )
+    monkeypatch.setattr(reply_module.logger, "warning", warning)
+    monkeypatch.setattr(
+        reply_module.replyer_manager, "get_replyer",
+        lambda **kwargs: SimpleNamespace(generate_reply_with_context=generate_reply_with_context),
+    )
+
+    async def supplement_runner():
+        raise ValueError("回复补充器不得调用工具")
+
+    runtime = SimpleNamespace(
+        session_id="session", log_prefix="[test]", _chat_history=[],
+        _update_stage_status=lambda *args: None, record_planner_reply=lambda: None,
+        build_reply_history=AsyncMock(),
+        chat_stream=SimpleNamespace(
+            platform=CLI_PLATFORM_NAME, is_group_session=False, group_id="", user_id="user", account_id="bot",
+        ),
+    )
+    tool_ctx = SimpleNamespace(
+        runtime=runtime, post_process_reply_message_items_async=post_process,
+        append_guided_reply_to_chat_history=lambda text: None,
+        build_success_result=BuiltinToolRuntimeContext.build_success_result,
+        build_failure_result=BuiltinToolRuntimeContext.build_failure_result,
+    )
+    result = await reply_module._execute_reply(
+        tool_ctx, {"chat_anlyze": "对方在等回复"}, call_id="call-1", bot_user_id="bot",
+        start_attachment_resolution=lambda attachments: (_ for _ in ()).throw(AssertionError(attachments)),
+        supplement_runner=supplement_runner,
+    )
+
+    assert result.success
+    assert result.structured_content["reply_text"] == "已经生成的正文"
+    assert result.structured_content["send_results"][0]["success"] is True
+    assert any("回复补充器执行失败，跳过补充附件并保留已生成回复正文" in item for item in warnings)
+    assert any("回复补充器不得调用工具" in item for item in warnings)
+
+
+def test_supplement_resources_excludes_bot_own_and_recent_emojis(monkeypatch):
+    monkeypatch.setattr(emoji_manager, "recent_emoji_hashes", ["recent-hash"])
+    bot_message = _context_emoji_message("bot-emoji", "bot-hash", "guided_reply")
+    recent_message = _context_emoji_message("recent-emoji", "recent-hash", "user")
+    fresh_message = _context_emoji_message("fresh-emoji", "fresh-hash", "user")
+    snapshot = PlannerRequestSnapshot(
+        request=SimpleNamespace(), history=(bot_message, recent_message, fresh_message),
+    )
+
+    resources = SupplementResources.capture(snapshot, "session", False)
+
+    assert list(resources.context_emojis) == ["fresh-emoji"]
+    assert [emoji.binary_hash for emoji in resources.context_emojis["fresh-emoji"]] == ["fresh-hash"]
+
+
+def test_select_match_expands_candidates_when_top1_is_on_cooldown():
+    now = datetime(2026, 1, 1, 12)
+    emojis = {
+        "top": SimpleNamespace(last_used_time=now - timedelta(seconds=10)),
+        "second": SimpleNamespace(last_used_time=None),
+        "border": SimpleNamespace(last_used_time=None),
+        "far": SimpleNamespace(last_used_time=None),
+    }
+    scores = {"top": 0.45, "second": 0.33, "border": 0.30, "far": 0.20}
+    assert semantic_match._MATCH_SCORE_WINDOW == 0.1
+    assert {semantic_match._select_match(scores, emojis, now, []) for _ in range(20)} == {"top"}
+
+    seen = {semantic_match._select_match(scores, emojis, now, ["top"]) for _ in range(200)}
+    assert "second" in seen
+    assert "top" in seen
+    assert "border" not in seen
+    assert "far" not in seen
+
+
+@pytest.mark.parametrize("locale,source_limit", [
+    ("zh-CN", "仅当明确要复读"),
+    ("en-US", "only when you explicitly want to echo"),
+    ("ja-JP", "復唱"),
+])
+def test_reply_supplement_prompts_keep_placeholders_and_prefer_semantic_emoji(locale, source_limit):
+    template = load_prompt_template("reply_supplement", locale=locale, include_custom=False).template
+    assert {"guidance", "resources", "schema"} <= extract_prompt_placeholders(template)
+    rendered = template.format(guidance="g", resources="r", schema="s")
+    assert '{"type":"emoji","emotion":"...","content":"..."}' in rendered
+    assert source_limit in rendered

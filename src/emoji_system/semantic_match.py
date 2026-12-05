@@ -35,6 +35,8 @@ _BACKFILL_BATCH_SIZE = 4
 _COOLDOWN_SECONDS = 600.0
 _RECENT_USE_WEIGHT = 0.2
 _MATCH_SCORE_WINDOW = 0.1
+_COOLDOWN_EXPANSION_WINDOW = 0.18
+_COOLDOWN_EXPANSION_MIN_SCORE = 0.3
 _MATCH_TEMPERATURE = 0.05
 _MATCH_CANDIDATE_LIMIT = 10
 
@@ -46,6 +48,14 @@ def _select_match(
     ranked = sorted(scores, key=scores.__getitem__, reverse=True)[:_MATCH_CANDIDATE_LIMIT]
     best_score = scores[ranked[0]]
     candidates = [key for key in ranked if best_score - scores[key] <= _MATCH_SCORE_WINDOW]
+    # top-1 刚发过且常规窗口没有替代时，把仍足够接近的候选放回冷却抽样，避免约 0.11 的分差锁死同一张。
+    if len(candidates) == 1 and candidates[0] in recent_hashes:
+        candidates.extend(
+            key for key in ranked
+            if key not in candidates
+            and best_score - scores[key] <= _COOLDOWN_EXPANSION_WINDOW
+            and scores[key] > _COOLDOWN_EXPANSION_MIN_SCORE
+        )
     weights: List[float] = []
     # 从旧到新覆盖，同一表情以最后一次发送为准。
     sends_since_use = {key: len(recent_hashes) - index - 1 for index, key in enumerate(recent_hashes)}

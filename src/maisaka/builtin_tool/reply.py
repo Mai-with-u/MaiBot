@@ -704,7 +704,10 @@ async def _execute_reply(
         )
         success, reply_result = await generation
         if supplement_runner is not None:
-            await collect_supplement()
+            try:
+                await collect_supplement()
+            except Exception as exc:
+                logger.warning("回复补充器执行失败，跳过补充附件并保留已生成回复正文: %s", exc)
             await prepare_extensions()
             if extension_execution.extra_prompt:
                 raise ValueError("平行补充器模式下请通过 generation_prompt 声明正文要求，prepare 不能在正文生成后追加要求")

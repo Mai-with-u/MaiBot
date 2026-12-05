@@ -11,6 +11,7 @@ import json
 
 from src.agent.planner import ACPPlannerSnapshot, generate_planner_response
 from src.chat.message_receive.message import SessionMessage
+from src.chat.utils.utils import is_bot_self
 from src.common.data_models.message_component_data_model import (
     AtComponent, BaseMessageComponentModel, EmojiComponent, ImageComponent, MessageSequence, TextComponent,
 )
@@ -18,6 +19,7 @@ from src.common.llm_json import validate_llm_json
 from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 from src.config.config import global_config
+from src.emoji_system.emoji_manager import emoji_manager
 from src.maisaka.scenes.factory import get_scene
 from src.core.tooling import ToolAvailabilityContext
 from src.plugin_runtime.host.reply_extensions import build_reply_extensions_schema
@@ -34,6 +36,21 @@ from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
 from src.services.llm_service import LLMServiceClient
 
 logger = get_logger("reply_supplement")
+
+
+class _SupplementToolCallError(ValueError):
+    """补充模型仍发起了工具调用，重试时需要剥离工具定义。"""
+
+
+def _is_bot_context_message(message: ContentContextMessage) -> bool:
+    """自身发送标识或发送者身份属于 Bot 时，这条消息不能再提供上下文表情。"""
+    if message.source_kind == "guided_reply":
+        return True
+    if not isinstance(message, SessionBackedMessage):
+        return False
+    original = message.original_message
+    user_info = original.message_info.user_info
+    return is_bot_self(original.platform, user_info.user_id)
 
 
 class SupplementNode(BaseModel):
@@ -114,6 +131,7 @@ class SupplementResources:
         messages: Dict[str, SessionMessage] = {}
         pictures: Dict[str, List[ImageComponent]] = {}
         context_emojis: Dict[str, List[EmojiComponent]] = {}
+        recent_hashes = set(emoji_manager.recent_emoji_hashes)
         for message in snapshot.history:
             if isinstance(message, SessionBackedMessage):
                 original = message.original_message
@@ -124,7 +142,12 @@ class SupplementResources:
                 images = [item for item in message.raw_message.components if isinstance(item, ImageComponent)]
                 if images:
                     pictures[message.message_id] = images
-                stickers = [item for item in message.raw_message.components if isinstance(item, EmojiComponent)]
+                if _is_bot_context_message(message):
+                    continue
+                stickers = [
+                    item for item in message.raw_message.components
+                    if isinstance(item, EmojiComponent) and item.binary_hash not in recent_hashes
+                ]
                 if stickers:
                     context_emojis[message.message_id] = stickers
         scene = get_scene(is_group)
@@ -248,19 +271,23 @@ async def _resolve_supplement_attachments(
 async def generate_reply_supplement(
     snapshot: PlannerRequestSnapshot, guidance: str, session_id: str, is_group: bool,
 ) -> ReplySupplement:
-    """补充生成失败时携带错误重生成一次，再失败则终止本次回复。"""
+    """补充生成失败时携带错误重生成一次；若仍发起工具调用，则剥离工具定义后再试一次。"""
     try:
         return await _generate_reply_supplement_once(snapshot, guidance, session_id, is_group)
     except Exception as exc:
         logger.warning(f"回复补充器生成失败，将重生成一次: session={session_id}", exc_info=True)
         retry_error = f"{type(exc).__name__}: {exc}"
-    return await _generate_reply_supplement_once(snapshot, guidance, session_id, is_group, retry_error=retry_error)
+        strip_tools = isinstance(exc, _SupplementToolCallError)
+    return await _generate_reply_supplement_once(
+        snapshot, guidance, session_id, is_group, retry_error=retry_error, strip_tools=strip_tools,
+    )
 
 
 async def _generate_reply_supplement_once(
-    snapshot: PlannerRequestSnapshot, guidance: str, session_id: str, is_group: bool, *, retry_error: str = "",
+    snapshot: PlannerRequestSnapshot, guidance: str, session_id: str, is_group: bool, *,
+    retry_error: str = "", strip_tools: bool = False,
 ) -> ReplySupplement:
-    """保留 Planner 的模型、工具及消息前缀，只在末尾追加编排任务。"""
+    """保留 Planner 的模型及消息前缀，只在末尾追加编排任务。首次请求保留工具定义并禁止调用。"""
     resources = SupplementResources.capture(snapshot, session_id, is_group)
     context = ToolAvailabilityContext(session_id=session_id, stream_id=session_id, is_group_chat=is_group)
     if resources.messages:
@@ -273,6 +300,12 @@ async def _generate_reply_supplement_once(
 
     def build_request() -> Union[ResponseRequest, ACPPlannerSnapshot]:
         request = snapshot.request.detached_snapshot()
+        if isinstance(request, ResponseRequest):
+            if strip_tools:
+                request.tool_options = []
+                request.tool_choice = None
+            else:
+                request.tool_choice = "none"
         schema = ReplySupplementPlan.model_json_schema()
         schema["properties"]["plugin_options"] = extension_schema
         if voice_schema is None:
@@ -327,7 +360,7 @@ async def _generate_reply_supplement_once(
         )
     logger.info(f"回复补充器缓存: session={session_id} {metadata}")
     if result.tool_calls or result.native_tool_calls:
-        raise ValueError("回复补充器不得调用工具")
+        raise _SupplementToolCallError("回复补充器不得调用工具")
     plan = validate_llm_json(result.response, ReplySupplementPlan)
     if plan.attach_voice is not None and voice_schema is None:
         raise ValueError("当前回复不可使用语音附件")
