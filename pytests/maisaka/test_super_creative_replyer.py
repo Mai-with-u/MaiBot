@@ -131,6 +131,39 @@ def test_mai_replier_attachment_hints_follow_analysis(replyer, voice_mode: str) 
     ) in get_item_text(items[1])
 
 
+def test_emoji_attachment_prompt_does_not_use_collage_index(replyer):
+    with use_locale("zh-CN"):
+        prompt = replyer.generator._build_reply_attachment_prompt(
+            chat_history=[], reply_message=None, reply_tool_args={"attach_emoji": {"emotion": "开心"}},
+        )
+    assert "第 {" not in prompt
+    assert "号表情包" not in prompt
+    assert "当前文字回复后还会单独发送一张配套表情包，无需在正文中描写表情包或输出编号。" in prompt
+
+
+def test_reply_intent_is_separate_from_conversation_analysis(replyer):
+    intent = "追问对方那句没说完的话是什么意思"
+    with use_locale("zh-CN"):
+        both = replyer.generator._build_reply_template_context(
+            chat_history=[], reply_message=None, reply_reason="",
+            reply_tool_args={"reply_intent": intent, "chat_anlyze": "用户句子中断"},
+            expression_habits="", reply_requirements="",
+        )
+        intent_only = replyer.generator._build_reply_template_context(
+            chat_history=[], reply_message=None, reply_reason="",
+            reply_tool_args={"reply_intent": intent},
+            expression_habits="", reply_requirements="",
+        )
+    reasoning = both["planner_reasoning"]
+    assert "对话局面与关键事实" in reasoning
+    assert "本轮回复意图与核心方向" in reasoning
+    assert reasoning.index("对话局面与关键事实") < reasoning.index("本轮回复意图与核心方向")
+    intent_reasoning = intent_only["planner_reasoning"]
+    assert "本轮回复意图与核心方向" in intent_reasoning
+    assert intent in intent_reasoning
+    assert "对话局面与关键事实" not in intent_reasoning
+
+
 @pytest.mark.parametrize("locale, expected", [
     ("zh-CN", "表达重点是拒绝交换。"),
     ("en-US", "Focus on 拒绝交换."),

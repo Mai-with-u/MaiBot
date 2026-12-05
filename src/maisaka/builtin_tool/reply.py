@@ -163,6 +163,10 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
                 "不要原文引用，不评价回复价值、不写回复原因、不构想或指导如何回复。"
             ),
         },
+        "reply_intent": {
+            "type": "string",
+            "description": "可选。Planner 给出的本轮回复意图或要表达的核心内容方向；与 chat_anlyze（客观对话局面与关键事实）区分开。",
+        },
         "reply_style": {
             "type": "string",
             "description": "控制本次回复的篇幅和表达方式，当其他人回复都偏短时使用正常回复或者简短表达。当需要解释说明复杂问题时使用长回复，其他情况视情况决定。",
@@ -208,8 +212,8 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
     properties["attach_pic"] = {
         "type": "array",
         "description": (
-            "可选。随本次回复附加一张或多张上下文图片。每项使用 msg_id + index，"
-            "或使用 media_index=tool_result:<call_id>:<item_index> 指向工具返回媒体。"
+            "可选。随本次回复附加一张或多张上下文图片；仅在需要实际发图（如工具产出的图或明确需转发的图）时填写，省略表示不发图。"
+            "每项二选一：使用 msg_id（及可选的 0-based index）指向聊天图片，或使用 media_index=tool_result:<call_id>:<item_index> 指向工具返回媒体；不要填入 URL 或文件路径。"
         ),
         "items": {
             "type": "object",
@@ -234,7 +238,11 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
         "default": [],
     }
     properties["attach_emoji"] = {
-        "description": "可选。在文字后发送一张表情包。可引用上下文表情，或按情绪、画面内容匹配。省略表示不发送表情包。",
+        "description": (
+            "可选。在文字后发送一张表情包。优先使用结构化对象，例如 {\"emotion\": \"害羞\", \"content\": \"捂脸偷看\"} "
+            "或 {\"msg_id\": \"...\", \"index\": 0}。包含画面要求时必须用对象拆开 emotion 与 content，不要把对象序列化成字符串。"
+            "可引用上下文表情，或按情绪、画面内容匹配。省略表示不发送表情包。"
+        ),
         "anyOf": [
             {
                 "type": "object",
@@ -246,7 +254,7 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
                 "minProperties": 1,
                 "additionalProperties": False,
             },
-            {"type": "string", "minLength": 1, "description": "想表达的情绪或意图，例如轻松地自嘲。"},
+            {"type": "string", "minLength": 1, "description": "纯文本情绪或意图，例如轻松地自嘲。不要把对象序列化成字符串。"},
             {
                 "type": "object",
                 "properties": {
@@ -535,13 +543,24 @@ async def _execute_reply(
     invocation_arguments = deepcopy(arguments)
     if type(invocation_arguments.get("attach_emoji")) is int and invocation_arguments["attach_emoji"] == 0:
         invocation_arguments.pop("attach_emoji")
-    chat_anlyze = invocation_arguments.get("chat_anlyze")
-    if not isinstance(chat_anlyze, str) or not chat_anlyze.strip():
+    chat_anlyze_value = invocation_arguments.get("chat_anlyze")
+    reply_intent_value = invocation_arguments.get("reply_intent")
+    chat_anlyze = chat_anlyze_value.strip() if isinstance(chat_anlyze_value, str) else ""
+    reply_intent = reply_intent_value.strip() if isinstance(reply_intent_value, str) else ""
+    if not chat_anlyze and not reply_intent:
         return tool_ctx.build_failure_result(
             "reply",
-            "reply 工具必须提供非空字符串 `chat_anlyze`，请精炼转述当前对话局面与查证到的关键事实后重新调用。",
+            "reply 工具必须提供非空字符串 `chat_anlyze` 或 `reply_intent`，"
+            "请精炼转述当前对话局面与查证到的关键事实，或给出本轮回复意图后重新调用。",
         )
-    invocation_arguments["chat_anlyze"] = chat_anlyze.strip()
+    if chat_anlyze:
+        invocation_arguments["chat_anlyze"] = chat_anlyze
+    else:
+        invocation_arguments.pop("chat_anlyze", None)
+    if reply_intent:
+        invocation_arguments["reply_intent"] = reply_intent
+    else:
+        invocation_arguments.pop("reply_intent", None)
     target_message_id = str(invocation_arguments.get("msg_id") or "").strip()
     if invocation_arguments.get("attach_at") and not config_module.global_config.chat.enable_reply_at:
         return tool_ctx.build_failure_result("reply", "回复时 @ 用户已关闭，不能使用 attach_at。")

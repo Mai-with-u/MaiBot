@@ -116,6 +116,10 @@ async def complete_missing_planner_action(
         await asyncio.to_thread(validate, arguments, schema)
     except ValidationError as exc:
         raise RespParseException(message=f"Planner 动作判断器的 {action} 参数不符合工具声明：{exc.message}") from exc
+    if action == "reply":
+        reply_intent = arguments.get("reply_intent")
+        if not isinstance(reply_intent, str) or not reply_intent.strip():
+            arguments["reply_intent"] = content
 
     turn_id = logical_turn_id or next(
         (item.meta.logical_turn_id for item in output_items if item.meta.logical_turn_id), uuid.uuid4().hex,

@@ -317,9 +317,8 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                 f"当前文字回复后还会另外发送图片{self._join_chinese_items(image_targets)}。"
             )
 
-        raw_emoji = str(reply_tool_args.get("attach_emoji") or "").strip()
-        if raw_emoji:
-            lines.append(f"当前文字回复后还会单独发送已选中的第 {raw_emoji} 号表情包，无需在正文中输出序号。")
+        if reply_tool_args.get("attach_emoji"):
+            lines.append("当前文字回复后还会单独发送一张配套表情包，无需在正文中描写表情包或输出编号。")
 
         if not lines:
             return ""
@@ -401,6 +400,14 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         if not thought:
             return ""
         return self._load_prompt("reply_conversation_analysis", chat_anlyze=thought).strip()
+
+    def _build_reply_intent_message(self, reply_intent: str) -> str:
+        """把本轮回复意图格式化为独立参考段。"""
+
+        intent = reply_intent.strip()
+        if not intent:
+            return ""
+        return self._load_prompt("reply_intent_guidance", reply_intent=intent).strip()
 
 
 

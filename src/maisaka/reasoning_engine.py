@@ -535,7 +535,7 @@ class MaisakaReasoningEngine:
         target = state.reply_target_message
         arguments = {
             "msg_id": target.message_id if target is not None else "",
-            "chat_anlyze": content,
+            "reply_intent": content,
         }
         private = state.response is not None and state.response.private_screen
         self._runtime._update_stage_status("Replyer", "根据 Planner 正文生成可见回复")

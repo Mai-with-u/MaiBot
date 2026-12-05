@@ -46,6 +46,7 @@ def test_judge_uses_live_schema_and_preserves_arguments(monkeypatch, arguments, 
         if valid:
             judgment = await call
             expected = {key: value for key, value in arguments.items() if key in schema["properties"]}
+            expected["reply_intent"] = "Planner text"
             assert judgment.tool_call.tool_call.materialize_args() == expected
             assert judgment.tool_call.meta.logical_turn_id == "turn"
             assert judgment.metadata["action"] == "reply"
@@ -116,5 +117,52 @@ def test_judge_reuses_text_tool_parsing_and_retry(monkeypatch, action, invalid_c
     ))
     assert provider_client.get_response.await_count == 2
     assert judgment.tool_call.tool_call.func_name == action
-    assert judgment.tool_call.tool_call.materialize_args() == {"session_id": "real-session"}
+    expected_args = {"session_id": "real-session"}
+    if action == "reply":
+        expected_args["reply_intent"] = "Planner text"
+    assert judgment.tool_call.tool_call.materialize_args() == expected_args
+
+
+def test_reply_completion_writes_planner_text_to_reply_intent(monkeypatch):
+    """补全 reply 时把 Planner 原文写入 reply_intent，不覆盖或污染 chat_anlyze。"""
+    schema = {
+        "type": "object",
+        "properties": {
+            "chat_anlyze": {"type": "string"},
+            "reply_intent": {"type": "string"},
+        },
+    }
+    tools = [
+        ToolOption(name="reply", description="reply description", parameters_schema_override=schema),
+        ToolOption(name="wait", description="wait description", parameters_schema_override={"type": "object"}),
+    ]
+    planner_text = "Planner 想追问那句没说完的话"
+    monkeypatch.setattr(module, "load_prompt", lambda _: "judge instruction")
+
+    def run(arguments):
+        result = LLMResponseResult(output_items=(FunctionCallItem(
+            meta=ContextItemMeta.create(logical_turn_id="judge-turn"),
+            tool_call=ContextToolCall.create(call_id="native_call", func_name="reply", args=arguments),
+        ),), model_name="test", prompt_tokens=1, completion_tokens=1)
+        generate = AsyncMock(return_value=result)
+        monkeypatch.setattr(
+            module, "LLMServiceClient", lambda *a, **kw: SimpleNamespace(generate_response_with_context=generate),
+        )
+        items = [ContextItemBuilder().set_role(RoleType.Assistant).add_text_content(planner_text).build()]
+        judgment = asyncio.run(module.complete_missing_planner_action(
+            items, tools, session_id="session", logical_turn_id="turn",
+        ))
+        return judgment.tool_call.tool_call.materialize_args()
+
+    kept = run({"chat_anlyze": "客观局面"})
+    assert kept["reply_intent"] == planner_text
+    assert kept["chat_anlyze"] == "客观局面"
+
+    missing_analysis = run({})
+    assert missing_analysis["reply_intent"] == planner_text
+    assert "chat_anlyze" not in missing_analysis
+
+    preset = run({"chat_anlyze": "客观局面", "reply_intent": "模型自己的意图"})
+    assert preset["reply_intent"] == "模型自己的意图"
+    assert preset["chat_anlyze"] == "客观局面"
 

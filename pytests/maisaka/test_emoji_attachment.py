@@ -84,6 +84,24 @@ async def test_attach_emoji_routes_structured_content_to_the_content_index(monke
     assert items[1].sequence.components == [emoji]
 
 
+def test_attach_pic_description_only_sends_real_images():
+    description = get_tool_spec().parameters_schema["properties"]["attach_pic"]["description"]
+    assert "仅在需要实际发图" in description
+    assert "省略表示不发图" in description
+
+
+@pytest.mark.asyncio
+async def test_attach_emoji_json_string_unpacks_emotion_and_content(monkeypatch):
+    emoji = EmojiComponent(binary_hash="example", binary_data=b"emoji")
+    load = AsyncMock(return_value=emoji)
+    monkeypatch.setattr(BuiltinToolRuntimeContext, "load_emoji_by_description", load)
+    context = BuiltinToolRuntimeContext(None, SimpleNamespace(session_id="session"))
+
+    await context._resolve_emoji_attachment('{"emotion":"害羞","content":"捂脸偷看"}')
+
+    load.assert_awaited_once_with("害羞", "session", content="捂脸偷看")
+
+
 @pytest.mark.asyncio
 async def test_removed_collage_index_cannot_attach_an_emoji():
     spec = get_tool_spec()

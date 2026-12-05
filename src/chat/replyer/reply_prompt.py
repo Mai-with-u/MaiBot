@@ -323,7 +323,9 @@ class ChatReplyPromptMixin:
     ) -> Dict[str, str]:
         """准备回复模板的占位符内容。"""
 
-        combined_reference = self._build_chat_anlyze_message(reply_reason, str(reply_tool_args.get("chat_anlyze") or ""))
+        analysis_block = self._build_chat_anlyze_message(reply_reason, str(reply_tool_args.get("chat_anlyze") or ""))
+        intent_block = self._build_reply_intent_message(str(reply_tool_args.get("reply_intent") or ""))
+        combined_reference = "\n".join(block for block in (analysis_block, intent_block) if block)
         if mai_replier:
             image_hint, emoji_hint, voice_hint = MAI_REPLIER_ATTACHMENT_HINTS.get(
                 get_locale(), MAI_REPLIER_ATTACHMENT_HINTS["zh-CN"],
