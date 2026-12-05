@@ -7,6 +7,10 @@ import ctypes
 import time
 
 
+ERROR_ACCESS_DENIED = 5
+ERROR_INVALID_PARAMETER = 87
+
+
 class _BasicLimitInformation(ctypes.Structure):
     _fields_ = [
         ("PerProcessUserTimeLimit", ctypes.c_longlong),
@@ -100,8 +104,8 @@ class WindowsJob:
             process = self._kernel.OpenProcess(0x100000 | 0x1000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
             if not process:
                 error = ctypes.get_last_error()
-                if error == 87:
-                    continue  # 查询 Job 后，进程已经退出。
+                if error in {ERROR_INVALID_PARAMETER, ERROR_ACCESS_DENIED}:
+                    continue  # 进程已退出，或无权打开高权限子进程；关闭 Job 仍会终止整棵进程树。
                 raise ctypes.WinError(error)
             in_job = wintypes.BOOL()
             if not self._kernel.IsProcessInJob(process, self._handle, ctypes.byref(in_job)):
@@ -129,6 +133,9 @@ class WindowsJob:
                 error = ctypes.get_last_error()
                 if self._kernel.WaitForSingleObject(process, 0) == 0:
                     continue  # 核实状态与读取路径之间正常退出。
+                if error == ERROR_ACCESS_DENIED:
+                    live[pid] = "<access denied>"
+                    continue
                 raise ctypes.WinError(error)
             live[pid] = path.value
         return live

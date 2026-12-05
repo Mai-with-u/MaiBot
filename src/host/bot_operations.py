@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict
 from uuid import uuid4
 
+import errno
 import json
 import os
 import shutil
@@ -13,6 +14,25 @@ from src.common.process_lease import ProcessLease, instance_lock_path
 
 from .layout import Workspace
 from .registry import BotRecord, validate_name
+
+
+def _move_directory(source: Path, target: Path) -> None:
+    try:
+        source.rename(target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        staging = target.parent / f".{target.name}.staging"
+        if staging.exists():
+            shutil.rmtree(staging)
+        try:
+            shutil.copytree(source, staging, symlinks=True)
+            staging.rename(target)
+        except BaseException:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
+        shutil.rmtree(source)
 
 
 def archive_bot(workspace: Workspace, bot: BotRecord) -> Dict[str, Any]:
@@ -33,8 +53,8 @@ def archive_bot(workspace: Workspace, bot: BotRecord) -> Dict[str, Any]:
     temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(temporary, journal)
     if bot.owned:
-        # 同工作区重命名；失败时保留登记。登记删除前崩溃可由 recover_archives 完成。
-        bot.directory.rename(target)
+        # 同挂载点重命名；跨挂载点先拷到归档侧再原子替换。失败时保留登记，登记删除前崩溃由 recover_archives 完成。
+        _move_directory(bot.directory, target)
     workspace.registry.remove_bot(bot.bot_id)
     return {"archived": True, "record": str(journal), "directory": str(target if bot.owned else bot.directory)}
 
@@ -42,8 +62,14 @@ def archive_bot(workspace: Workspace, bot: BotRecord) -> Dict[str, Any]:
 def recover_archives(workspace: Workspace) -> None:
     for bot in workspace.registry.list_bots():
         archive = workspace.host_directory / "archives" / bot.bot_id
-        if bot.owned and not bot.directory.exists() and (archive / "record.json").is_file() and (archive / "instance").is_dir():
+        instance = archive / "instance"
+        if bot.owned and (archive / "record.json").is_file() and instance.is_dir():
+            if bot.directory.exists():
+                shutil.rmtree(bot.directory)
             workspace.registry.remove_bot(bot.bot_id)
+        staging = archive / ".instance.staging"
+        if staging.exists() and not instance.exists():
+            shutil.rmtree(staging)
 
 
 def clone_bot(workspace: Workspace, source: BotRecord, name: str) -> BotRecord:
