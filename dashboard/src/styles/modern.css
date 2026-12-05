@@ -305,6 +305,12 @@
   background-color: transparent;
 }
 
+:root[data-dashboard-style='modern']
+  [data-modern-glide-container='true']
+  [cmdk-item][data-selected='true'] {
+  color: inherit;
+}
+
 /* 2. Toggle Switch 拨杆：按压微拉伸 + 收敛减速滑行 */
 :root[data-dashboard-style='modern'][data-motion-enabled='true'] [data-dashboard-switch='true'] {
   transition:

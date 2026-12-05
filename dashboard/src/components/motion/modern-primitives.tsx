@@ -186,8 +186,7 @@ export function ModernGlideHighlight({
     const updateTarget = (target: HTMLElement | null) => {
       if (
         !target ||
-        target.hasAttribute('data-disabled') ||
-        target.getAttribute('aria-disabled') === 'true'
+        target.matches("[data-disabled]:not([data-disabled='false']), [aria-disabled='true']")
       ) {
         return
       }
