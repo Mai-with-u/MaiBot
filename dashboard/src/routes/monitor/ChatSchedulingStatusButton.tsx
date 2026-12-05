@@ -45,7 +45,15 @@ export function ChatSchedulingStatusButton({ sessionId }: { sessionId: string })
     if (status.adjustment !== null && status.adjustment !== 1) {
       rows.push(['频率调整值', `乘以 ${status.adjustment}`])
     }
-    if (probability !== null) rows.push(['查看消息概率', percent.format(probability)])
+    if (probability !== null) {
+      const probabilityText = percent.format(probability)
+      rows.push([
+        '查看消息概率（生效频率²）',
+        status.effective_frequency === null
+          ? probabilityText
+          : `${status.effective_frequency.toFixed(2)}² = ${probabilityText}`,
+      ])
+    }
   } else if (status.mode === 'private') {
     rows.push(['私聊回复', status.configured_frequency > 0 ? '已开启' : '已暂停'])
   } else {
