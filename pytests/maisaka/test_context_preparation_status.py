@@ -33,6 +33,7 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
     monkeypatch.setattr(reasoning_engine, "resolve_enable_visual_planner", lambda: True)
     monkeypatch.setattr(reasoning_engine.logger, "info", logs.append)
     engine = object.__new__(reasoning_engine.MaisakaReasoningEngine)
+    engine._force_reply_without_tools = False
     engine._runtime = SimpleNamespace(
         session_id="session",
         log_prefix="[测试]",
