@@ -855,8 +855,8 @@ def _get_config_table(config_data: Any, section_name: str) -> Any:
     return config_section
 
 
-async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request: LearningUpdateRequest) -> None:
-    """写入当前聊天流的精确学习规则，并热重载配置。"""
+def _write_chat_learning_rule(chat_session: ChatSession, kind: str, request: LearningUpdateRequest) -> str:
+    """在线程池中写入当前聊天流的精确学习规则，返回需要热重载的配置节名。"""
 
     learning_config_map = {
         "expression": ("expression", "learning_list"),
@@ -904,17 +904,23 @@ async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request
 
     config_section[field_name] = rules
     save_toml_with_format(config_data, str(config_path))
+    return section_name
 
+
+async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request: LearningUpdateRequest) -> None:
+    """写入当前聊天流的精确学习规则，并热重载配置。"""
+
+    section_name = await asyncio.to_thread(_write_chat_learning_rule, chat_session, kind, request)
     if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=[section_name])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
-async def _save_chat_prompt_rule(
+def _write_chat_prompt_rule(
     chat_session: ChatSession,
     prompt_index: Optional[int],
     request: ChatPromptUpdateRequest,
 ) -> None:
-    """新增或更新当前聊天流的一条专属 Prompt，并热重载配置。"""
+    """在线程池中新增或更新当前聊天流的一条专属 Prompt。"""
 
     config_path = BOT_CONFIG_PATH
     if not config_path.exists():
@@ -962,12 +968,21 @@ async def _save_chat_prompt_rule(
     reply_style_config["chat_prompts"] = prompts
     save_toml_with_format(config_data, str(config_path))
 
+
+async def _save_chat_prompt_rule(
+    chat_session: ChatSession,
+    prompt_index: Optional[int],
+    request: ChatPromptUpdateRequest,
+) -> None:
+    """新增或更新当前聊天流的一条专属 Prompt，并热重载配置。"""
+
+    await asyncio.to_thread(_write_chat_prompt_rule, chat_session, prompt_index, request)
     if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
-async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int) -> None:
-    """删除当前聊天流的一条专属 Prompt，并热重载配置。"""
+def _remove_chat_prompt_rule(chat_session: ChatSession, prompt_index: int) -> None:
+    """在线程池中删除当前聊天流的一条专属 Prompt。"""
 
     config_path = BOT_CONFIG_PATH
     if not config_path.exists():
@@ -998,6 +1013,11 @@ async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int)
     reply_style_config["chat_prompts"] = prompts
     save_toml_with_format(config_data, str(config_path))
 
+
+async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int) -> None:
+    """删除当前聊天流的一条专属 Prompt，并热重载配置。"""
+
+    await asyncio.to_thread(_remove_chat_prompt_rule, chat_session, prompt_index)
     if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
@@ -1585,20 +1605,9 @@ async def update_chat_session_learning(
 ) -> Dict[str, object]:
     """为当前聊天流新增或更新一条精确学习配置。"""
 
-    normalized_session_id = str(session_id or "").strip()
-    if not normalized_session_id:
-        raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
-
-    with get_db_session() as session:
-        chat_session = session.exec(
-            select(ChatSession).where(col(ChatSession.session_id) == normalized_session_id)
-        ).first()
-
-    if chat_session is None:
-        raise HTTPException(status_code=404, detail=f"聊天流不存在: {normalized_session_id}")
-
+    chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await _save_chat_learning_rule(chat_session, kind, request)
-    return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
+    return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
 
 @router.put("/sessions/{session_id}/prompts")
@@ -1609,20 +1618,9 @@ async def upsert_chat_session_prompt(
 ) -> Dict[str, object]:
     """为当前聊天流新增或更新一条专属 Prompt。"""
 
-    normalized_session_id = str(session_id or "").strip()
-    if not normalized_session_id:
-        raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
-
-    with get_db_session() as session:
-        chat_session = session.exec(
-            select(ChatSession).where(col(ChatSession.session_id) == normalized_session_id)
-        ).first()
-
-    if chat_session is None:
-        raise HTTPException(status_code=404, detail=f"聊天流不存在: {normalized_session_id}")
-
+    chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await _save_chat_prompt_rule(chat_session, index, request)
-    return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
+    return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
 
 @router.put("/sessions/{session_id}/adapters/policy")
@@ -1783,20 +1781,9 @@ def update_adapter_plugin_policy(
 async def delete_chat_session_prompt(session_id: str, index: int) -> Dict[str, object]:
     """删除当前聊天流的一条专属 Prompt。"""
 
-    normalized_session_id = str(session_id or "").strip()
-    if not normalized_session_id:
-        raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
-
-    with get_db_session() as session:
-        chat_session = session.exec(
-            select(ChatSession).where(col(ChatSession.session_id) == normalized_session_id)
-        ).first()
-
-    if chat_session is None:
-        raise HTTPException(status_code=404, detail=f"聊天流不存在: {normalized_session_id}")
-
+    chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await _delete_chat_prompt_rule(chat_session, index)
-    return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
+    return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
 
 @router.delete("/history")
