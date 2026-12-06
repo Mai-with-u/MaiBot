@@ -45,7 +45,7 @@ class Connection:
             raise ValueError(f"帧大小 {length} 超过最大限制 {MAX_FRAME_SIZE}")
         header = struct.pack(">I", length)
         async with self._write_lock:
-            self._writer.write(header + data)
+            self._writer.writelines((header, data))
             await self._writer.drain()
 
     async def recv_frame(self) -> bytes:

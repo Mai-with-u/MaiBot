@@ -32,6 +32,7 @@ from src.platform_io.route_key_factory import RouteKeyFactory
 from src.core.plugin_usage import can_use_plugin
 from src.plugin_runtime.component_query import component_query_service
 from src.plugin_runtime.hook_payloads import deserialize_session_message, serialize_session_message
+from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.hook_schema_utils import build_object_schema
 from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispatchResult
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
@@ -270,15 +271,25 @@ class ChatBot:
             tuple[HookDispatchResult, SessionMessage]: Hook 聚合结果以及可能被改写后的消息对象。
         """
 
+        runtime_manager = self._get_runtime_manager()
+        if not runtime_manager.has_hook_handlers(hook_name):
+            return HookDispatchResult(hook_name=hook_name), message
+
         received_at = message.received_at
-        hook_result = await self._get_runtime_manager().invoke_hook(
+        if hook_name == "chat.receive.after_process":
+            serialized_message = dict(
+                PluginMessageUtils._session_message_to_dict(message, include_binary_data=False)
+            )
+        else:
+            serialized_message = serialize_session_message(message)
+        hook_result = await runtime_manager.invoke_hook(
             hook_name,
-            message=serialize_session_message(message),
+            message=serialized_message,
             **kwargs,
         )
         mutated_message = message
         raw_message = hook_result.kwargs.get("message")
-        if raw_message is not None:
+        if hook_result.modified and raw_message is not None:
             try:
                 mutated_message = deserialize_session_message(raw_message)
             except Exception as exc:
@@ -899,7 +910,10 @@ class ChatBot:
             )
 
             message.session_id = session_id  # 正确初始化session_id
-            image_process_report = process_received_images_in_message(message.raw_message.components)
+            image_process_report = await to_thread(
+                process_received_images_in_message,
+                message.raw_message.components,
+            )
             if image_process_report.compressed_count or image_process_report.discarded_count:
                 image_process_details = []
                 if image_process_report.compressed_count:

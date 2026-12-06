@@ -30,8 +30,7 @@ import asyncio
 import inspect
 import shutil
 import stat
-
-import tomlkit
+import tomllib
 
 from src.common.logger import get_logger
 from src.common.paths import (
@@ -1343,7 +1342,7 @@ class PluginRuntimeManager(
             if supervisor is not None:
                 requested_loaded_plugin_ids.add(plugin_id)
             else:
-                supervisor = self._find_supervisor_by_plugin_directory(plugin_id)
+                supervisor = await asyncio.to_thread(self._find_supervisor_by_plugin_directory, plugin_id)
 
             if supervisor is None:
                 missing_plugin_ids.append(plugin_id)
@@ -1500,7 +1499,9 @@ class PluginRuntimeManager(
             return False
 
         config_payload = (
-            config_data if config_data is not None else self._load_plugin_config_for_supervisor(sv, plugin_id)
+            config_data
+            if config_data is not None
+            else await asyncio.to_thread(self._load_plugin_config_for_supervisor, sv, plugin_id)
         )
         return await sv.notify_plugin_config_updated(
             plugin_id=plugin_id,
@@ -1534,7 +1535,7 @@ class PluginRuntimeManager(
             return None
 
         if supervisor is None:
-            supervisor = self._find_supervisor_by_plugin_directory(plugin_id)
+            supervisor = await asyncio.to_thread(self._find_supervisor_by_plugin_directory, plugin_id)
         if supervisor is None:
             return None
 
@@ -1608,7 +1609,7 @@ class PluginRuntimeManager(
             return None
 
         if supervisor is None:
-            supervisor = self._find_supervisor_by_plugin_directory(plugin_id)
+            supervisor = await asyncio.to_thread(self._find_supervisor_by_plugin_directory, plugin_id)
         if supervisor is None:
             return None
 
@@ -1763,6 +1764,11 @@ class PluginRuntimeManager(
 
         return await self._hook_dispatcher.invoke_hook(hook_name, **kwargs)
 
+    def has_hook_handlers(self, hook_name: str) -> bool:
+        """聚合各 Supervisor，判断是否存在启用中的命名 Hook 处理器。"""
+
+        return self._hook_dispatcher.has_hook_handlers(hook_name)
+
     # ─── 命令查找 ──────────────────────────────────────────────
 
     def find_command_by_text(self, text: str) -> Optional[Dict[str, Any]]:
@@ -1884,7 +1890,7 @@ class PluginRuntimeManager(
         if registered_supervisor is not None:
             return await self.reload_plugins_globally([normalized_plugin_id], reason=reason)
 
-        supervisor = self._find_supervisor_by_plugin_directory(normalized_plugin_id)
+        supervisor = await asyncio.to_thread(self._find_supervisor_by_plugin_directory, normalized_plugin_id)
         if supervisor is None:
             return False
 
@@ -2258,8 +2264,8 @@ class PluginRuntimeManager(
         if not config_path.exists():
             return {}
 
-        with open(config_path, "r", encoding="utf-8") as handle:
-            return tomlkit.load(handle).unwrap()
+        with open(config_path, "rb") as handle:
+            return tomllib.load(handle)
 
     # ─── 能力实现注册 ──────────────────────────────────────────
 
