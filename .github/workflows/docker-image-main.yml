@@ -21,6 +21,11 @@ on:
         description: '已验证的正式版本号，不带 v'
         required: true
         type: string
+      update_latest:
+        description: '是否同步更新 Docker latest 与 main 标签（仅合并到 main 的正式发布为 true）'
+        required: false
+        default: false
+        type: boolean
     secrets:
       DOCKERHUB_USERNAME:
         required: true
@@ -35,8 +40,47 @@ on:
 
 # Workflow's jobs
 jobs:
+  should-build:
+    name: Check Release Build Deduplication
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Skip duplicate main push for release/* PRs
+        id: check
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (context.eventName !== 'push' || context.ref !== 'refs/heads/main') {
+              core.setOutput('run', 'true');
+              return;
+            }
+            const { owner, repo } = context.repo;
+            const { data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              owner,
+              repo,
+              commit_sha: context.sha,
+            });
+            const isReleasePr = pulls.some(
+              (pr) =>
+                pr.base?.ref === 'main' &&
+                pr.head?.repo?.full_name === `${owner}/${repo}` &&
+                /^release\/\d+\.\d+\.\d+$/.test(pr.head?.ref || ''),
+            );
+            if (isReleasePr) {
+              core.info('Commit originates from a release/* PR; skipping push build in favor of publish-maibot workflow_call.');
+              core.setOutput('run', 'false');
+            } else {
+              core.setOutput('run', 'true');
+            }
+
   build-amd64:
     name: Build AMD64 Image
+    needs: should-build
+    if: needs.should-build.outputs.run == 'true'
     runs-on: ubuntu-24.04
     outputs:
       digest: ${{ steps.build.outputs.digest }}
@@ -90,6 +134,8 @@ jobs:
 
   build-arm64:
     name: Build ARM64 Image
+    needs: should-build
+    if: needs.should-build.outputs.run == 'true'
     runs-on: ubuntu-24.04-arm
     outputs:
       digest: ${{ steps.build.outputs.digest }}
@@ -170,7 +216,8 @@ jobs:
             type=ref,event=branch,enable=${{ inputs.version == '' }}
             type=ref,event=tag,enable=${{ inputs.version == '' }}
             type=raw,value=v${{ inputs.version }},enable=${{ inputs.version != '' }}
-            type=raw,value=latest,enable=${{ inputs.version == '' && github.ref == 'refs/heads/main' }}
+            type=raw,value=main,enable=${{ inputs.version != '' && inputs.update_latest }}
+            type=raw,value=latest,enable=${{ (inputs.version != '' && inputs.update_latest) || (inputs.version == '' && github.ref == 'refs/heads/main') }}
             type=semver,pattern={{version}},value=${{ inputs.version || github.ref_name }},enable=${{ inputs.version != '' || github.ref_type == 'tag' }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version || github.ref_name }},enable=${{ inputs.version != '' || github.ref_type == 'tag' }}
             type=semver,pattern={{major}},value=${{ inputs.version || github.ref_name }},enable=${{ inputs.version != '' || github.ref_type == 'tag' }}

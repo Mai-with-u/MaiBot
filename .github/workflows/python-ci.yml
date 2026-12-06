@@ -44,7 +44,7 @@ jobs:
           fi
 
           CHANGED=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)
-          if printf '%s\n' "$CHANGED" | grep -E '(^|/)(pyproject\.toml|requirements\.txt|uv\.lock|\.?ruff\.toml|setup\.py|MANIFEST\.in)$|\.py$|^(src|prompts|locales|config|pytests|\.github/scripts)/|^\.github/workflows/python-ci\.yml$' > /dev/null; then
+          if printf '%s\n' "$CHANGED" | grep -E '(^|/)(pyproject\.toml|requirements\.txt|uv\.lock|pyrightconfig\.json|\.?ruff\.toml|setup\.py|MANIFEST\.in)$|\.py$|^(src|prompts|locales|config|pytests|\.github/scripts)/|^\.github/workflows/python-ci\.yml$' > /dev/null; then
             echo "python=true" >> "$GITHUB_OUTPUT"
           else
             echo "python=false" >> "$GITHUB_OUTPUT"
@@ -57,14 +57,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
 
       - name: Check pyproject.toml and requirements.txt sync
         run: uv run --isolated --no-project --with packaging python .github/scripts/check_dependencies_sync.py
@@ -74,6 +74,34 @@ jobs:
           version: "0.15.11"
           args: "check --output-format=github"
 
+  typecheck:
+    name: Pyright Typecheck
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install project and dev dependencies
+        run: uv sync --group dev
+
+      - name: Run Pyright
+        run: npx --yes pyright@1.1.410
+
   pytest:
     name: Pytest Suite
     needs: changes
@@ -81,6 +109,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -98,7 +128,7 @@ jobs:
 
   python-ci:
     name: Python CI
-    needs: [changes, lint-and-deps, pytest]
+    needs: [changes, lint-and-deps, typecheck, pytest]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -107,15 +137,16 @@ jobs:
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           LINT_RESULT: ${{ needs.lint-and-deps.result }}
+          TYPECHECK_RESULT: ${{ needs.typecheck.result }}
           PYTEST_RESULT: ${{ needs.pytest.result }}
         run: |
           set -euo pipefail
-          echo "changes=${CHANGES_RESULT} lint-and-deps=${LINT_RESULT} pytest=${PYTEST_RESULT}"
+          echo "changes=${CHANGES_RESULT} lint-and-deps=${LINT_RESULT} typecheck=${TYPECHECK_RESULT} pytest=${PYTEST_RESULT}"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "路径变更检测失败" >&2
             exit 1
           fi
-          for result in "$LINT_RESULT" "$PYTEST_RESULT"; do
+          for result in "$LINT_RESULT" "$TYPECHECK_RESULT" "$PYTEST_RESULT"; do
             if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
               echo "Python CI 子任务未通过: $result" >&2
               exit 1

@@ -6,6 +6,9 @@ updates:
     target-branch: dev
     schedule:
       interval: monthly
+    commit-message:
+      prefix: "build"
+      include: "scope"
     ignore:
       # Keep Python on 3.13 while allowing patch and digest updates.
       - dependency-name: python

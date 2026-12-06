@@ -217,6 +217,7 @@ jobs:
     with:
       source_ref: ${{ needs.build-and-check.outputs.commit }}
       version: ${{ needs.build-and-check.outputs.version }}
+      update_latest: ${{ github.event_name == 'pull_request' && github.event.pull_request.merged == true }}
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

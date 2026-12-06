@@ -9,7 +9,7 @@ on:
         type: choice
         options:
           - main
-          - r-dev
+          - dev
       confirm_bootstrap:
         description: "Explicit confirmation for the one-time or exceptional bootstrap upload."
         required: true

@@ -308,3 +308,20 @@ test('auto-closes when FIRST_TIMER external contributor exceeds 2 concurrent ope
   assert.equal(result.status, 'failure');
   assert.ok(result.reasons.some((r) => r.includes('2')));
 });
+
+test('supports asterisk bullets, rejects trailing-punctuation placeholders, and ignores CSS hex colors', () => {
+  const asteriskBody = makeValidBody({ aiChoice: 'none' }).replace(/^- \[/gm, '* [');
+  assert.equal(evaluatePullRequest(makePr({ body: asteriskBody })).action, 'pass');
+
+  const punctuatedPlaceholder = makeValidBody({ aiChoice: 'assisted', aiNote: '无。' });
+  assert.equal(evaluatePullRequest(makePr({ body: punctuatedPlaceholder })).action, 'fail');
+
+  const hexColorFeature = makeValidBody({
+    isFeature: true,
+    summary: '调整主题主色为 #123456',
+    issue: 'Close #',
+  });
+  const hexResult = evaluatePullRequest(makePr({ body: hexColorFeature }));
+  assert.equal(hexResult.action, 'fail');
+  assert.ok(hexResult.reasons.some((r) => r.includes('Issue')));
+});

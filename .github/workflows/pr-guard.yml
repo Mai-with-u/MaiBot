@@ -83,12 +83,14 @@ jobs:
 
             if (result.shouldComment) {
               if (existingComment) {
-                await github.rest.issues.updateComment({
-                  owner,
-                  repo,
-                  comment_id: existingComment.id,
-                  body: result.commentBody,
-                });
+                if (existingComment.body !== result.commentBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existingComment.id,
+                    body: result.commentBody,
+                  });
+                }
               } else {
                 await github.rest.issues.createComment({
                   owner,

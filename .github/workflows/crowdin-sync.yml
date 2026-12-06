@@ -7,7 +7,7 @@ on:
   push:
     branches:
       - main
-      - r-dev
+      - dev
     paths:
       - "crowdin.yml"
       - "locales/zh-CN/*.json"
@@ -51,7 +51,7 @@ jobs:
       matrix:
         base_branch:
           - main
-          - r-dev
+          - dev
 
     steps:
       - uses: actions/checkout@v4

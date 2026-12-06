@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - dev
-      - r-dev
     paths:
       - "dashboard/**"
   workflow_dispatch:

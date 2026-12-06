@@ -1,0 +1,40 @@
+name: PR Title Check
+
+# 校验 PR 标题符合 Conventional Commits（因仓库启用 Squash merge 且默认取 PR Title）。
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  pull-requests: read
+
+jobs:
+  semantic-title:
+    name: Conventional PR Title
+    if: >-
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      !startsWith(github.event.pull_request.head.ref, 'l10n_')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: amannn/action-semantic-pull-request@v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            perf
+            refactor
+            docs
+            style
+            test
+            chore
+            ci
+            build
+            revert
+          requireScope: false
+          subjectPattern: ^.+

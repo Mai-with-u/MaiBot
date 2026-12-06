@@ -41,7 +41,7 @@ function stripHtmlComments(text) {
 
 function isMeaningfulValue(raw) {
   const cleaned = stripHtmlComments(String(raw || ''))
-    .replace(/^[`"'*_:\-：\s]+|[`"'*_:\-：\s]+$/g, '')
+    .replace(/^[`"'*_:\-：\s。\.]+|[`"'*_:\-：\s。\.]+$/g, '')
     .trim();
   if (!cleaned) {
     return false;
@@ -69,9 +69,9 @@ function parseAiDisclosure(body) {
   const lines = stripHtmlComments(body).split('\n');
   const selected = [];
   const options = [
-    { key: 'none', pattern: /^\s*-\s*\[([xX])\]\s*未使用\s*AI\b/i },
-    { key: 'assisted', pattern: /^\s*-\s*\[([xX])\]\s*AI\s*辅助/i },
-    { key: 'led', pattern: /^\s*-\s*\[([xX])\]\s*AI\s*主导/i },
+    { key: 'none', pattern: /^\s*[-*]\s*\[([xX])\]\s*未使用\s*AI\b/i },
+    { key: 'assisted', pattern: /^\s*[-*]\s*\[([xX])\]\s*AI\s*辅助/i },
+    { key: 'led', pattern: /^\s*[-*]\s*\[([xX])\]\s*AI\s*主导/i },
   ];
 
   for (const line of lines) {
@@ -237,7 +237,7 @@ function evaluatePullRequest(pr) {
   if (!isPrivileged) {
     const visibleBody = stripHtmlComments(body);
     const hasTestingConfirm =
-      /^\s*-\s*\[[xX]\]\s*(?:我已本地运行相关测试或完成实测验证|本次更新是否经过测试)/m.test(visibleBody);
+      /^\s*[-*]\s*\[[xX]\]\s*(?:我已本地运行相关测试或完成实测验证|本次更新是否经过测试)/m.test(visibleBody);
     if (!hasTestingConfirm) {
       failReasons.push('请完成本地测试或实测验证，并勾选 **本地测试 / 验证确认** 项。');
     }
@@ -247,9 +247,9 @@ function evaluatePullRequest(pr) {
       failReasons.push('请按模板填写 **本次更新的内容和目的**（不要清空 PR 模板）。');
     }
 
-    const isFeaturePr = /^\s*-\s*\[[xX]\]\s*(?:功能新增|本次更新类型为：功能新增)/m.test(visibleBody);
+    const isFeaturePr = /^\s*[-*]\s*\[[xX]\]\s*(?:功能新增|本次更新类型为：功能新增)/m.test(visibleBody);
     if (isFeaturePr) {
-      const hasLinkedIssue = /(?:#\d+|\/issues\/\d+)/.test(visibleBody);
+      const hasLinkedIssue = /(?:(?<![0-9a-fA-F])#\d{1,5}(?![0-9a-fA-F])|\/issues\/\d+)/.test(visibleBody);
       if (!hasLinkedIssue) {
         failReasons.push(
           '勾选了 **功能新增**，请先在 Issue 中讨论确认并在 PR 描述中关联对应 Issue（例如 `Close #123`）。',

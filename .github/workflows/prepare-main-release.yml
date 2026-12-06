@@ -19,8 +19,89 @@ permissions:
   id-token: write
 
 jobs:
+  preflight:
+    name: Release Preflight Checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.2.1"
+
+      - name: Set up Node for Pyright
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate release version, changelog, and dependency sync
+        run: |
+          set -euo pipefail
+          uv run --isolated --no-project --with packaging python - <<'PY'
+          from pathlib import Path
+          import json
+          import re
+          import sys
+          import tomllib
+          from packaging.version import Version
+
+          sys.path.insert(0, str(Path(".github/scripts").resolve()))
+          from maibot_release import release_notes
+
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          if re.fullmatch(r"\d+\.\d+\.\d+", version) is None:
+              raise ValueError(f"主程序版本号必须是 x.y.z 正式版本，当前为: {version}")
+          dashboard_version = Version(str(json.loads(Path("dashboard/package.json").read_text(encoding="utf-8"))["version"]))
+          if dashboard_version.is_prerelease:
+              raise ValueError(f"dashboard/package.json 版本号不是正式版本: {dashboard_version}")
+          release_notes(Path("changelogs/changelog.md").read_text(encoding="utf-8"), version)
+          print(f"发版元数据前置校验通过: MaiBot {version}, WebUI {dashboard_version}")
+          PY
+          uv run --isolated --no-project --with packaging python .github/scripts/check_dependencies_sync.py
+
+      - name: Install Python dependencies
+        run: uv sync --group dev
+
+      - name: Run Ruff check
+        uses: astral-sh/ruff-action@v3
+        with:
+          version: "0.15.11"
+          args: "check --output-format=github"
+
+      - name: Run Pyright
+        run: npx --yes pyright@1.1.410
+
+      - name: Run full pytest suite
+        run: uv run pytest -q pytests/ .github/scripts/test_check_dependencies_sync.py .github/scripts/test_pet_client_release.py
+
+      - name: Run WebUI checks and build
+        working-directory: dashboard
+        run: |
+          bash ../.github/scripts/install_dashboard_dependencies.sh
+          bun run typecheck
+          bun run lint
+          bun run test:run
+          bun run build
+
   prepare-dashboard-release:
     name: Prepare Dashboard Stable Release
+    needs: preflight
     runs-on: ubuntu-24.04
     environment: webui
     outputs:
