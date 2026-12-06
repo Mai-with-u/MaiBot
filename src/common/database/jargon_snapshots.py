@@ -36,28 +36,55 @@ def read_jargons(*, representative: bool = False, chats: Optional[Sequence[str]]
     virtual_id = -(member.c.shift + source.c.id)
     available = ~exists(select(1).select_from(physical).where(physical.c.id == virtual_id).correlate(member, source))
     member_filter = member.c.chat.is_not(None) if chats is None else member.c.chat.in_(chats)
+    shared_overrides = {
+        "scope_kind": literal("chat"),
+        "archived": literal(False),
+        "revision": literal(0),
+    }
     if representative:
-        first = (
-            select(member.c.end_id)
-            .where(member.c.snapshot == source.c.scope_id, member_filter, available)
-            .order_by(member.c.end_id)
+        # 代表行和外层过滤都会判断“尚未实体化”。先物化一次，避免 SQLite 把同一谓词执行两遍。
+        eligible = (
+            select(
+                member.c.end_id.label("end_id"),
+                member.c.shift.label("shift"),
+                member.c.snapshot.label("snapshot"),
+                member.c.chat.label("chat"),
+                source.c.id.label("frozen_id"),
+            )
+            .select_from(source.join(member, member.c.snapshot == source.c.scope_id))
+            .where(source.c.scope_kind == "snapshot", member_filter, available)
+            .cte("eligible_snapshot_members")
+            .prefix_with("MATERIALIZED")
+        )
+        first_end = (
+            select(eligible.c.end_id)
+            .where(eligible.c.frozen_id == source.c.id)
+            .order_by(eligible.c.end_id)
             .limit(1)
             .correlate(source)
             .scalar_subquery()
         )
-        member_filter = member.c.end_id == first
-    overrides = {
-        "id": virtual_id,
-        "scope_kind": literal("chat"),
-        "scope_id": member.c.chat,
-        "archived": literal(False),
-        "revision": literal(0),
-    }
-    inherited = (
-        select(*(overrides.get(c.name, c).label(c.name) for c in source.c))
-        .select_from(source.join(member, member.c.snapshot == source.c.scope_id))
-        .where(source.c.scope_kind == "snapshot", member_filter, available)
-    )
+        overrides = {
+            **shared_overrides,
+            "id": -(eligible.c.shift + source.c.id),
+            "scope_id": eligible.c.chat,
+        }
+        inherited = (
+            select(*(overrides.get(column.name, column).label(column.name) for column in source.c))
+            .select_from(source.join(eligible, eligible.c.frozen_id == source.c.id))
+            .where(source.c.scope_kind == "snapshot", eligible.c.end_id == first_end)
+        )
+    else:
+        overrides = {
+            **shared_overrides,
+            "id": virtual_id,
+            "scope_id": member.c.chat,
+        }
+        inherited = (
+            select(*(overrides.get(column.name, column).label(column.name) for column in source.c))
+            .select_from(source.join(member, member.c.snapshot == source.c.scope_id))
+            .where(source.c.scope_kind == "snapshot", member_filter, available)
+        )
     both = union_all(select(physical).where(physical.c.scope_kind != "snapshot"), inherited).subquery()
     return aliased(Jargon, both, adapt_on_names=True)
 

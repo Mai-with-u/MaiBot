@@ -468,8 +468,13 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
     ) -> List[ContextItem]:
         """触发 replyer 模型请求前 Hook，允许插件按 Item 改写请求。"""
 
+        runtime_manager = self._get_runtime_manager()
+        has_hook_handlers = getattr(runtime_manager, "has_hook_handlers", None)
+        if callable(has_hook_handlers) and not has_hook_handlers("maisaka.replyer.before_model_request"):
+            return request_messages
+
         try:
-            hook_result = await self._get_runtime_manager().invoke_hook(
+            hook_result = await runtime_manager.invoke_hook(
                 "maisaka.replyer.before_model_request",
                 items=serialize_prompt_items(request_messages),
                 item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,

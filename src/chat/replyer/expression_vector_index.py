@@ -87,6 +87,15 @@ class IndexedExpression:
 
 
 @dataclass(frozen=True)
+class _VectorIndexSnapshot:
+    """热读路径使用的不可变归一化矩阵、表达 ID 和聚类标签。"""
+
+    unit_matrix: VectorMatrix
+    expression_ids: Tuple[int, ...]
+    cluster_ids: Tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class ExpressionVectorIndexSnapshot:
     """一次加载完成的表达方式向量索引。"""
 
@@ -96,6 +105,7 @@ class ExpressionVectorIndexSnapshot:
     expressions: List[IndexedExpression]
     profile_vectors: Dict[str, VectorMatrix]
     profile_cluster_centers: Dict[str, np.ndarray]
+    hot_views: Dict[str, _VectorIndexSnapshot] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -152,6 +162,12 @@ class _MutableExpressionIndexState:
     previous_profile_cluster_centers: Dict[str, np.ndarray]
     prior_changes_since_recluster: int
     prior_changed_expression_ids: set[int]
+
+
+def _dump_compact_json(payload: Dict[str, Any]) -> str:
+    """紧凑编码索引 JSON，避免 pretty-print 放大落盘体积。"""
+
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def normalize_text(value: Any) -> str:
@@ -820,7 +836,7 @@ class ExpressionVectorIndex:
                 index_path=index_path, vectors_path=vectors_path, payload=payload,
                 profile_vectors=vectors, profile_cluster_centers=centers,
             )
-        self._snapshot = None
+        self._publish_read_snapshot(index_path)
         self._history_backfill_last_empty_at = 0.0
         return {"success": True, "deleted": space_id}
 
@@ -1115,6 +1131,23 @@ class ExpressionVectorIndex:
                 )
             )
 
+        hot_views: Dict[str, _VectorIndexSnapshot] = {}
+        for marker, matrix in profile_vectors.items():
+            expression_ids = [0] * int(matrix.shape[0])
+            cluster_ids = [0] * int(matrix.shape[0])
+            for indexed_expression in expressions:
+                if indexed_expression.embedding_profile_marker != marker:
+                    continue
+                vector_index = indexed_expression.index
+                if vector_index < 0 or vector_index >= matrix.shape[0]:
+                    continue
+                expression_ids[vector_index] = indexed_expression.id
+                cluster_ids[vector_index] = indexed_expression.cluster_id
+            hot_views[marker] = _VectorIndexSnapshot(
+                unit_matrix=matrix,
+                expression_ids=tuple(expression_ids),
+                cluster_ids=tuple(cluster_ids),
+            )
         self._snapshot = ExpressionVectorIndexSnapshot(
             path=index_path,
             mtime=mtime,
@@ -1122,6 +1155,7 @@ class ExpressionVectorIndex:
             expressions=expressions,
             profile_vectors=profile_vectors,
             profile_cluster_centers=profile_cluster_centers,
+            hot_views=hot_views,
         )
         profile_summary = ", ".join(
             f"{marker[:12] or 'legacy'}:{vectors.shape[0]}x{vectors.shape[1]}"
@@ -1132,6 +1166,28 @@ class ExpressionVectorIndex:
             f"profiles=[{profile_summary}]"
         )
         return self._snapshot
+
+    def _snapshot_for_read(self, index_path: Path) -> ExpressionVectorIndexSnapshot | None:
+        """命中未过期的不可变快照时直接返回，不获取更新锁。"""
+
+        snapshot = self._snapshot
+        if snapshot is None or snapshot.path != index_path:
+            return None
+        try:
+            mtime = index_path.stat().st_mtime
+        except OSError:
+            return snapshot
+        if snapshot.mtime != mtime:
+            return None
+        return snapshot
+
+    def _publish_read_snapshot(self, index_path: Path) -> None:
+        """索引落盘后一次性换成新快照；文件已删除时清空，避免读到旧矩阵。"""
+
+        if not index_path.exists():
+            self._snapshot = None
+            return
+        self._load_snapshot(index_path)
 
     @staticmethod
     def _filter_indexed_expressions(
@@ -1736,18 +1792,15 @@ class ExpressionVectorIndex:
         if vectors.size == 0:
             return np.empty((0, 0), dtype=np.float32)
 
-        max_expression_cluster_id = max(
-            (int(raw_expression.get("cluster_id") or 0) for raw_expression in raw_expressions),
-            default=0,
-        )
+        members_by_cluster: Dict[int, List[int]] = {}
+        for index, raw_expression in enumerate(raw_expressions):
+            cluster_id = int(raw_expression.get("cluster_id") or 0)
+            members_by_cluster.setdefault(cluster_id, []).append(index)
+        max_expression_cluster_id = max(members_by_cluster, default=0)
         cluster_count = max(max_expression_cluster_id + 1, int(previous_cluster_centers.shape[0] or 0), 1)
         centers: List[np.ndarray] = []
         for cluster_id in range(cluster_count):
-            member_indices = [
-                index
-                for index, raw_expression in enumerate(raw_expressions)
-                if int(raw_expression.get("cluster_id") or 0) == cluster_id
-            ]
+            member_indices = members_by_cluster.get(cluster_id, [])
             if member_indices:
                 center = vectors[member_indices].mean(axis=0)
                 norm = float(np.linalg.norm(center))
@@ -1765,20 +1818,16 @@ class ExpressionVectorIndex:
     def _build_cluster_summaries(raw_expressions: Sequence[dict[str, Any]]) -> List[dict[str, Any]]:
         """生成索引 JSON 中的轻量聚类摘要。"""
 
+        members_by_cluster: Dict[Tuple[str, int], List[dict[str, Any]]] = {}
+        for raw_expression in raw_expressions:
+            cluster_key = (
+                normalize_text(raw_expression.get("embedding_profile_marker")),
+                int(raw_expression.get("cluster_id") or 0),
+            )
+            members_by_cluster.setdefault(cluster_key, []).append(raw_expression)
         summaries: List[dict[str, Any]] = []
-        profile_cluster_keys = sorted(
-            {
-                (normalize_text(raw_expression.get("embedding_profile_marker")), int(raw_expression.get("cluster_id") or 0))
-                for raw_expression in raw_expressions
-            }
-        )
-        for profile_marker, cluster_id in profile_cluster_keys:
-            members = [
-                raw_expression
-                for raw_expression in raw_expressions
-                if normalize_text(raw_expression.get("embedding_profile_marker")) == profile_marker
-                and int(raw_expression.get("cluster_id") or 0) == cluster_id
-            ]
+        for profile_marker, cluster_id in sorted(members_by_cluster):
+            members = members_by_cluster[(profile_marker, cluster_id)]
             summaries.append(
                 {
                     "embedding_profile_marker": profile_marker,
@@ -2267,7 +2316,7 @@ class ExpressionVectorIndex:
         committed = False
         try:
             payload["vectors_file"] = next_vectors_path.name
-            serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+            serialized = _dump_compact_json(payload)
             encoding_finished = time.monotonic()
             with generation_guard():
                 committed = _atomic_write_text(index_path, serialized, publish=publish)
@@ -2621,13 +2670,13 @@ class ExpressionVectorIndex:
                 payload["updated_at"] = datetime.now().isoformat(timespec="seconds")
                 published = _atomic_write_text(
                     resolved_index_path,
-                    json.dumps(payload, ensure_ascii=False, indent=2),
+                    _dump_compact_json(payload),
                     publish=lambda temporary, path: self._publish_current_manifest(temporary, path, profile_generation),
                 )
                 if not published:
                     return None
                 _remove_embedding_failures_file(resolved_index_path)
-                self._snapshot = None
+                self._publish_read_snapshot(resolved_index_path)
             elif embedding_failures:
                 standalone_payload = {
                     "version": 1,
@@ -2636,7 +2685,7 @@ class ExpressionVectorIndex:
                 }
                 published = _atomic_write_text(
                     _resolve_embedding_failures_path(resolved_index_path),
-                    json.dumps(standalone_payload, ensure_ascii=False, indent=2),
+                    _dump_compact_json(standalone_payload),
                     publish=lambda temporary, path: self._publish_current_manifest(temporary, path, profile_generation),
                 )
                 if not published:
@@ -2679,13 +2728,13 @@ class ExpressionVectorIndex:
                 payload["updated_at"] = datetime.now().isoformat(timespec="seconds")
                 published = _atomic_write_text(
                     resolved_index_path,
-                    json.dumps(payload, ensure_ascii=False, indent=2),
+                    _dump_compact_json(payload),
                     publish=lambda temporary, path: self._publish_current_manifest(temporary, path, profile_generation),
                 )
                 if not published:
                     return None
                 _remove_embedding_failures_file(resolved_index_path)
-                self._snapshot = None
+                self._publish_read_snapshot(resolved_index_path)
             elif embedding_failures:
                 standalone_payload = {
                     "version": 1,
@@ -2694,7 +2743,7 @@ class ExpressionVectorIndex:
                 }
                 published = _atomic_write_text(
                     _resolve_embedding_failures_path(resolved_index_path),
-                    json.dumps(standalone_payload, ensure_ascii=False, indent=2),
+                    _dump_compact_json(standalone_payload),
                     publish=lambda temporary, path: self._publish_current_manifest(temporary, path, profile_generation),
                 )
                 if not published:
@@ -2832,7 +2881,7 @@ class ExpressionVectorIndex:
         if published_path is None:
             return None
         _remove_embedding_failures_file(resolved_index_path)
-        self._snapshot = None
+        self._publish_read_snapshot(resolved_index_path)
         update_result = ExpressionVectorIndexUpdateResult(
             batch_count=len(normalized_items),
             total_count=len(raw_expressions),
@@ -2983,7 +3032,7 @@ class ExpressionVectorIndex:
         if published_path is None:
             return False
         _remove_embedding_failures_file(index_path)
-        self._snapshot = None
+        self._publish_read_snapshot(index_path)
         logger.info(
             f"表达向量索引首次追平，已切换为稳定聚类: index={index_path} "
             f"profile={profile.marker[:12]} count={len(raw_expressions)}"
@@ -3155,11 +3204,10 @@ class ExpressionVectorIndex:
             logger.info("表达向量召回已跳过：query 为空")
             return []
 
-        async with self._update_lock:
-            snapshot = await asyncio.to_thread(
-                self._load_snapshot,
-                resolve_project_path(index_path),
-            )
+        resolved_index_path = resolve_project_path(index_path)
+        snapshot = self._snapshot_for_read(resolved_index_path)
+        if snapshot is None:
+            snapshot = await asyncio.to_thread(self._load_snapshot, resolved_index_path)
         if snapshot is None:
             return []
 
@@ -3238,10 +3286,11 @@ class ExpressionVectorIndex:
         if not pool_candidates:
             return []
 
+        unit_scores = profile_vectors @ query_vector
         scored_candidates: List[dict[str, Any]] = []
         total_weight = VECTOR_ITEM_WEIGHT + VECTOR_CLUSTER_WEIGHT
         for candidate in pool_candidates:
-            item_similarity = float(profile_vectors[candidate.index] @ query_vector)
+            item_similarity = float(unit_scores[candidate.index])
             cluster_similarity = float(cluster_scores[candidate.cluster_id])
             score = (
                 item_similarity * VECTOR_ITEM_WEIGHT
