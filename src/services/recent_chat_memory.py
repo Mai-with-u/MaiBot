@@ -46,9 +46,9 @@ class RecentChatMemorySearch:
         paragraphs = kernel.paragraph_vector_store if dual else kernel.vector_store
         graph_vectors = kernel.graph_vector_store if dual else kernel.vector_store
         retriever = self.retriever
+        needed_window = max(64, window_size)
         if (
             retriever is None
-            or retriever.config.max_recent_messages != window_size
             or retriever.paragraph_vector_store is not paragraphs
             or retriever.graph_vector_store is not graph_vectors
             or retriever.graph_store is not kernel.graph_store
@@ -63,10 +63,13 @@ class RecentChatMemorySearch:
                 metadata_store=kernel.metadata_store,
                 embedding_manager=kernel.embedding_manager,
                 sparse_index=kernel.sparse_index,
-                config=TopicGraphConfig(max_recent_messages=window_size),
+                config=TopicGraphConfig(max_recent_messages=needed_window),
                 graph_projection_lock=kernel._relation_graph_projection_lock,
             )
-        results = await retriever.retrieve_from_messages(messages, top_k=limit, scope=scope)
+        elif retriever.config.max_recent_messages < needed_window:
+            retriever.config.max_recent_messages = needed_window
+        trimmed = [message for message in messages if message and message.strip()][-window_size:]
+        results = await retriever.retrieve_from_messages(trimmed, top_k=limit, scope=scope)
         hits = await cancellation_safe_to_thread(self._visible_hits, kernel, results, scope, chat_id, group_id)
         return {"hits": hits}
 

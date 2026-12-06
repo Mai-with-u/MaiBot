@@ -91,13 +91,13 @@ def _usage_totals(items: list[Any]) -> dict[str, Any]:
 async def get_dashboard_statistics(hours: int = 24, *, use_cache: bool = True) -> DashboardData:
     """获取 WebUI 仪表盘统计数据。"""
     if use_cache:
-        cached_data = get_cached_dashboard_statistics(hours)
+        cached_data = await asyncio.to_thread(get_cached_dashboard_statistics, hours)
         if cached_data is not None:
             return cached_data
 
     data = await compute_dashboard_statistics(hours=hours)
     if use_cache:
-        update_dashboard_statistics_cache_entry(hours, data)
+        await asyncio.to_thread(update_dashboard_statistics_cache_entry, hours, data)
     return data
 
 
@@ -214,7 +214,7 @@ async def refresh_dashboard_statistics_cache(
     cache_entries: dict[int, DashboardData] = {}
     for hours in hours_values:
         cache_entries[hours] = await compute_dashboard_statistics(hours=hours, usage_hourly=usage_hourly)
-    store_dashboard_statistics_cache(cache_entries)
+    await asyncio.to_thread(store_dashboard_statistics_cache, cache_entries)
 
 
 def _compact_dashboard_cache_entry(data: DashboardData) -> dict[str, Any]:
@@ -878,13 +878,18 @@ def fetch_model_usage_since(
         raise ValueError("batch_size 必须大于 0")
 
     with get_db_session(auto_commit=False) as session:
-        max_id = session.exec(
-            select(func.max(col(ModelUsage.id))).where(col(ModelUsage.timestamp) >= query_start_time)
+        bounds = session.exec(
+            select(func.min(col(ModelUsage.id)), func.max(col(ModelUsage.id))).where(
+                col(ModelUsage.timestamp) >= query_start_time
+            )
         ).first()
-    if not isinstance(max_id, int):
+    if bounds is None:
+        return
+    min_id, max_id = bounds[0], bounds[1]
+    if not isinstance(min_id, int) or not isinstance(max_id, int):
         return
 
-    last_id = 0
+    last_id = min_id - 1
     while last_id < max_id:
         with get_db_session(auto_commit=False) as session:
             statement = (

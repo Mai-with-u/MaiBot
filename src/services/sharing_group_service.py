@@ -32,6 +32,8 @@ CAPABILITIES = {"expression": "表达", "jargon": "黑话", "memory": "记忆"}
 COLORS = ("#39845A", "#397FAE", "#B97132", "#9863A5", "#B45C6E", "#438E91")
 _lock = RLock()
 _snapshot: Optional[List[Dict[str, Any]]] = None
+_config_revision = 0
+_scope_cache: Dict[Tuple[Any, ...], Tuple[Set[str], bool]] = {}
 
 
 class MemberRule(BaseModel):
@@ -74,9 +76,11 @@ def _rule_ids(rule: Dict[str, str]) -> Set[str]:
 
 
 def _load_snapshot() -> None:
-    global _snapshot
+    global _snapshot, _config_revision
     with get_db_session(auto_commit=False) as session:
         _snapshot = _read_groups(session)
+    _config_revision += 1
+    _scope_cache.clear()
 
 
 def _read_groups(session: Session) -> List[Dict[str, Any]]:
@@ -218,13 +222,11 @@ def resolved_members(group: Dict[str, Any]) -> Set[str]:
     return ids
 
 
-def resolve_scope(session_id: Optional[str], capability: str) -> Tuple[Set[str], bool]:
-    result = {session_id} if session_id else set()
-    if not session_id:
-        return result, False
+def _compute_scope(session_id: str, capability: str) -> Tuple[Set[str], bool]:
+    result = {session_id}
+    global_scope = False
     if _snapshot is None:
         raise RuntimeError("相通组服务尚未初始化")
-    global_scope = False
     for group in _snapshot:
         if not group["enabled"] or not group["capabilities"].get(capability, False):
             continue
@@ -235,6 +237,26 @@ def resolve_scope(session_id: Optional[str], capability: str) -> Tuple[Set[str],
             result.update(members)
             global_scope |= all_chats
     return result, global_scope
+
+
+def resolve_scope(session_id: Optional[str], capability: str) -> Tuple[Set[str], bool]:
+    result = {session_id} if session_id else set()
+    if not session_id:
+        return result, False
+    from src.chat.message_receive.chat_manager import chat_manager
+
+    with _lock:
+        if _snapshot is None:
+            raise RuntimeError("相通组服务尚未初始化")
+        sessions = chat_manager.sessions
+        cache_key = (session_id, capability, _config_revision, id(sessions), len(sessions))
+        cached = _scope_cache.get(cache_key)
+        if cached is not None:
+            return set(cached[0]), cached[1]
+        computed = _compute_scope(session_id, capability)
+        stored = (set(computed[0]), computed[1])
+        _scope_cache[cache_key] = stored
+        return set(stored[0]), stored[1]
 
 
 @contextmanager

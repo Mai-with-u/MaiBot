@@ -17,7 +17,7 @@ from typing import Iterable, Mapping, Sequence
 import threading
 import time
 
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
 
@@ -236,7 +236,9 @@ def fetch_usage_records_after_id(cursor: int) -> Iterable[dict[str, object]]:
     with get_db_session(auto_commit=False) as session:
         rows = session.exec(select(*columns).where(
             ModelUsage.id > cursor,
-            ~ModelUsage.id.in_(select(migration_copies.c.target_key).where(migration_copies.c.table_name == "llm_usage")),
+            ~cast(ModelUsage.id, String).in_(
+                select(migration_copies.c.target_key).where(migration_copies.c.table_name == "llm_usage")
+            ),
         )).all()
     return [dict(zip(("id", *_USAGE_COLUMNS), row, strict=True)) for row in rows]
 

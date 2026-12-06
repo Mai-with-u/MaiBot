@@ -33,6 +33,24 @@ from .person_fact_reverification import reclassify_historical_person_facts
 
 logger = get_logger("memory_flow_service")
 
+_CHAT_SUMMARY_STATE_LIMIT = 512
+
+
+def _read_person_fact_reclassify_state(state_path: Path) -> Dict[str, Any]:
+    if not state_path.exists():
+        return {}
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        raise ValueError("历史人物事实分类进度文件格式错误")
+    return state
+
+
+def _write_person_fact_reclassify_state(state_path: Path, progress: Dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = state_path.with_suffix(".json.tmp")
+    temporary_path.write_text(json.dumps(progress, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary_path, state_path)
+
 
 @dataclass
 class PersonFactEvidence:
@@ -92,22 +110,17 @@ class PersonFactWritebackService:
                 if not global_config.a_memorix.integration.person_fact_writeback_enabled or get_runtime_kernel() is None:
                     await asyncio.sleep(30)
                     continue
-                state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-                if not isinstance(state, dict):
-                    raise ValueError("历史人物事实分类进度文件格式错误")
+                state = await asyncio.to_thread(_read_person_fact_reclassify_state, state_path)
                 cursor = str(state.get("cursor", "") or "")
                 result = await reclassify_historical_person_facts(cursor=cursor, limit=50)
                 next_cursor = str(result["next_cursor"]) if result["has_more"] else ""
-                state_path.parent.mkdir(parents=True, exist_ok=True)
-                temporary_path = state_path.with_suffix(".json.tmp")
                 progress = {
                     "cursor": next_cursor,
                     "processed_total": int(state.get("processed_total", 0)) + int(result["processed"]),
                     "promoted_total": int(state.get("promoted_total", 0)) + int(result["promoted"]),
                     "updated_at": time.time(),
                 }
-                temporary_path.write_text(json.dumps(progress, ensure_ascii=False), encoding="utf-8")
-                os.replace(temporary_path, state_path)
+                await asyncio.to_thread(_write_person_fact_reclassify_state, state_path, progress)
                 if int(result["promoted"]):
                     logger.info(f"历史人物事实分类完成一批：晋升 {result['promoted']} 条")
                 if result["has_more"]:
@@ -150,11 +163,9 @@ class PersonFactWritebackService:
         if self._looks_ephemeral(reply_text):
             return
 
-        target_person = self._resolve_target_person(message)
+        target_person, evidence = await asyncio.to_thread(self._load_person_fact_inputs, message)
         if target_person is None or not target_person.is_known:
             return
-
-        evidence = self._collect_user_evidence(message, target_person)
         if not evidence.target_messages:
             return
         user_evidence_text = self._format_user_evidence(evidence)
@@ -208,6 +219,31 @@ class PersonFactWritebackService:
                 fact_claim={"authority": "direct_user", "stability": "stable", "profile_section": "stable_facts"},
             )
 
+    def _load_person_fact_inputs(self, message: Any) -> tuple[Optional[Person], PersonFactEvidence]:
+        self._message_query_cache = {}
+        try:
+            target_person = self._resolve_target_person(message)
+            if target_person is None or not target_person.is_known:
+                return None, PersonFactEvidence(target_messages=[], context_messages=[])
+            return target_person, self._collect_user_evidence(message, target_person)
+        finally:
+            self._message_query_cache = None
+
+    def _query_messages(self, **kwargs: Any) -> List[Any]:
+        cache = self.__dict__.get("_message_query_cache")
+        if not isinstance(cache, dict):
+            return find_messages(**kwargs)
+        key = tuple(sorted(kwargs.items()))
+        if key not in cache:
+            try:
+                cache[key] = find_messages(**kwargs)
+            except Exception as exc:
+                cache[key] = exc
+        cached = cache[key]
+        if isinstance(cached, Exception):
+            raise cached
+        return cached
+
     def _resolve_target_person(self, message: Any) -> Optional[Person]:
         session = getattr(message, "session", None)
         session_platform = str(getattr(session, "platform", "") or getattr(message, "platform", "") or "").strip()
@@ -224,7 +260,7 @@ class PersonFactWritebackService:
         reply_to = str(getattr(message, "reply_to", "") or "").strip()
         if reply_to:
             try:
-                replies = find_messages(message_id=reply_to, limit=1)
+                replies = self._query_messages(message_id=reply_to, limit=1)
             except Exception as exc:
                 logger.debug(f"查询 reply_to 目标失败: {exc}")
                 replies = []
@@ -238,7 +274,7 @@ class PersonFactWritebackService:
         if not session_id:
             return None
         try:
-            candidates = find_messages(
+            candidates = self._query_messages(
                 session_id=session_id,
                 before_time=timestamp,
                 limit=6,
@@ -279,7 +315,7 @@ class PersonFactWritebackService:
         reply_to = str(getattr(message, "reply_to", "") or "").strip()
         if reply_to:
             try:
-                replies = find_messages(message_id=reply_to, limit=1)
+                replies = self._query_messages(message_id=reply_to, limit=1)
             except Exception as exc:
                 logger.debug("查询人物事实 reply_to 证据失败: %s", exc)
                 replies = []
@@ -290,7 +326,7 @@ class PersonFactWritebackService:
             return PersonFactEvidence(target_messages=target_messages[:3], context_messages=context_messages)
 
         try:
-            candidates = find_messages(
+            candidates = self._query_messages(
                 session_id=session_id,
                 before_time=timestamp,
                 limit=6,
@@ -308,7 +344,7 @@ class PersonFactWritebackService:
     def _collect_context_messages(self, *, session_id: str, trigger_message: Any, limit: int = 8) -> List[Any]:
         timestamp = self._extract_message_timestamp(trigger_message)
         try:
-            return find_messages(
+            return self._query_messages(
                 session_id=session_id,
                 before_time=timestamp,
                 limit=max(1, int(limit)),
@@ -524,7 +560,7 @@ class ChatSummaryWritebackService:
         self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=256)
         self._worker_task: Optional[asyncio.Task] = None
         self._stopping = False
-        self._states: dict[str, ChatSummaryWritebackState] = {}
+        self._states: OrderedDict[str, ChatSummaryWritebackState] = OrderedDict()
 
     async def start(self) -> None:
         if self._worker_task is not None and not self._worker_task.done():
@@ -575,7 +611,9 @@ class ChatSummaryWritebackService:
             return
 
         message_time = self._extract_message_timestamp(message)
-        total_message_count = self._count_messages_until_trigger(session_id=session_id, message_time=message_time)
+        total_message_count = await asyncio.to_thread(
+            self._count_messages_until_trigger, session_id=session_id, message_time=message_time
+        )
         if total_message_count <= 0:
             return
 
@@ -591,6 +629,9 @@ class ChatSummaryWritebackService:
                 last_trigger_time=time.time() if restored_count > 0 else 0.0,
             )
             self._states[session_id] = state
+        self._states.move_to_end(session_id)
+        while len(self._states) > _CHAT_SUMMARY_STATE_LIMIT:
+            self._states.popitem(last=False)
         pending_message_count = max(0, total_message_count - state.last_trigger_message_count)
         if pending_message_count < threshold:
             return

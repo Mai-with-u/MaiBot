@@ -2,7 +2,7 @@
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any, AsyncIterator, Dict, List
 
 import asyncio
@@ -19,6 +19,8 @@ logger = get_logger("model_task_usage")
 
 # 分钟汇总只保留最近七天，详细统计据此标注失败率的实际覆盖范围。
 MODEL_TASK_USAGE_RETENTION = timedelta(days=7)
+_PRUNE_INTERVAL_SECONDS = 3600.0
+_last_prune_at = float("-inf")
 
 
 def record_model_task_usage(
@@ -31,6 +33,7 @@ def record_model_task_usage(
     recorded_at: datetime,
 ) -> None:
     """原子累加分钟桶并清理七天前的汇总，存储量不随调用次数增长。"""
+    global _last_prune_at
     bucket_time = recorded_at.replace(second=0, microsecond=0)
     statement = insert(ModelTaskUsage).values(
         bucket_time=bucket_time,
@@ -52,9 +55,12 @@ def record_model_task_usage(
     )
     with get_db_session() as session:
         session.exec(statement)
-        session.exec(
-            delete(ModelTaskUsage).where(col(ModelTaskUsage.bucket_time) < bucket_time - MODEL_TASK_USAGE_RETENTION)
-        )
+        now = monotonic()
+        if now - _last_prune_at >= _PRUNE_INTERVAL_SECONDS:
+            session.exec(
+                delete(ModelTaskUsage).where(col(ModelTaskUsage.bucket_time) < bucket_time - MODEL_TASK_USAGE_RETENTION)
+            )
+            _last_prune_at = now
 
 
 @asynccontextmanager

@@ -2,12 +2,14 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterator, Optional, Set, TextIO
 
 import asyncio
 import json
 import logging
+import sys
 import threading
 import time
 
@@ -186,13 +188,14 @@ class TimestampedFileHandler(logging.Handler):
                 if self._should_rollover():
                     self._do_rollover()
 
-                # 写入日志
+                # 写入日志。普通日志留在缓冲区，WARNING 及以上立即落盘。
                 if self.current_stream:
                     msg = self.format(record)
-                    self.current_stream.write(msg + "\n")
-                    self.current_stream.flush()
-                    # flush 之后流位置即文件当前字节数，用它更新写入量。
-                    self._written_bytes = self.current_stream.tell()
+                    payload = msg + "\n"
+                    self.current_stream.write(payload)
+                    self._written_bytes += len(payload.encode(self.encoding))
+                    if record.levelno >= logging.WARNING:
+                        self.current_stream.flush()
 
         except Exception:
             self.handleError(record)
@@ -204,6 +207,20 @@ class TimestampedFileHandler(logging.Handler):
                 self.current_stream.close()
                 self.current_stream = None
         super().close()
+
+
+def _has_log_subscribers() -> bool:
+    """日志 WebSocket 尚未加载或没有订阅者时，跳过推送。"""
+    logs_ws = sys.modules.get("src.webui.logs_ws")
+    if logs_ws is not None and logs_ws.active_connections:
+        return True
+    manager_module = sys.modules.get("src.webui.routers.websocket.manager")
+    if manager_module is None:
+        return False
+    for connection in manager_module.websocket_manager.connections.values():
+        if "logs:main" in connection.subscriptions:
+            return True
+    return False
 
 
 async def stop_ws_broadcasts() -> None:
@@ -261,6 +278,8 @@ class WebSocketLogHandler(logging.Handler):
 
     def emit(self, record):
         """发送日志到 WebSocket 客户端"""
+        if not _has_log_subscribers():
+            return
         target_loop = self.loop
         if not self._initialized or target_loop is None:
             return
@@ -268,33 +287,26 @@ class WebSocketLogHandler(logging.Handler):
             return
 
         try:
-            # 获取格式化后的消息
-            # 对于 structlog,formatted message 包含完整的日志信息
-            formatted_msg = self.format(record) if self.formatter else record.getMessage()
-
-            # 如果是 JSON 格式(文件格式化器),解析它
-            message = formatted_msg
-            module_name = record.name
-            level_name = record.levelname
-            try:
-                log_dict = json.loads(formatted_msg)
-                message = log_dict.get("event", formatted_msg)
+            event_dict = record.msg if isinstance(record.msg, dict) else None
+            if event_dict is not None:
+                message = event_dict.get("event", "")
                 module_name = (
-                    log_dict.get("logger_name")
-                    or log_dict.get("logger")
-                    or log_dict.get("module")
+                    event_dict.get("logger_name")
+                    or event_dict.get("logger")
+                    or event_dict.get("module")
                     or record.name
                 )
-                level_name = str(log_dict.get("level") or record.levelname).upper()
-            except (json.JSONDecodeError, ValueError):
-                # 不是 JSON,直接使用消息
-                message = formatted_msg
+                level_name = str(event_dict.get("level") or record.levelname).upper()
+            else:
+                message = record.getMessage()
+                module_name = record.name
+                level_name = record.levelname
 
             # 生成唯一 ID: 时间戳毫秒 + 自增计数器
             WebSocketLogHandler._log_counter += 1
             log_id = f"{int(record.created * 1000)}_{WebSocketLogHandler._log_counter}"
 
-            # 格式化日志数据
+            # 直接使用结构化事件，避免 JSON 渲染后再解析回来。
             log_data = {
                 "id": log_id,
                 "timestamp": datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S"),
@@ -581,6 +593,20 @@ def normalize_embedded_event_dict(logger, method_name, event_dict):
     return event_dict
 
 
+@lru_cache(maxsize=512)
+def _cached_module_path(pathname: str) -> Optional[str]:
+    """缓存 pathname 到模块路径的转换；无法相对项目根定位时返回 None。"""
+    try:
+        pathname_path = Path(pathname).resolve()
+        rel_path = pathname_path.relative_to(PROJECT_ROOT)
+        module_path = str(rel_path).replace("\\", ".").replace("/", ".")
+        if module_path.endswith(".py"):
+            module_path = module_path[:-3]
+        return module_path
+    except Exception:
+        return None
+
+
 def convert_pathname_to_module(logger, method_name, event_dict):
     # sourcery skip: extract-method, use-string-remove-affix
     """将 pathname 转换为模块风格的路径"""
@@ -591,21 +617,11 @@ def convert_pathname_to_module(logger, method_name, event_dict):
         return event_dict
     if "pathname" in event_dict:
         pathname = event_dict["pathname"]
-        try:
-            # 使用绝对路径确保准确性
-            pathname_path = Path(pathname).resolve()
-            rel_path = pathname_path.relative_to(PROJECT_ROOT)
-
-            # 转换为模块风格：移除 .py 扩展名，将路径分隔符替换为点
-            module_path = str(rel_path).replace("\\", ".").replace("/", ".")
-            if module_path.endswith(".py"):
-                module_path = module_path[:-3]
-
-            # 使用转换后的模块路径替换 module 字段
+        module_path = _cached_module_path(pathname)
+        if module_path is not None:
             event_dict["module"] = module_path
-            # 移除原始的 pathname 字段
             del event_dict["pathname"]
-        except Exception:
+        else:
             # 如果转换失败，删除 pathname 但保留原始的 module（如果有的话）
             del event_dict["pathname"]
             # 如果没有 module 字段，使用文件名作为备选
