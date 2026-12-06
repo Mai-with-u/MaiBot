@@ -17,6 +17,7 @@ import time
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import and_, func
 from sqlmodel import Session, col, select
 
 from src.common.paths import get_instance_root
@@ -672,13 +673,70 @@ def _get_chat_name_from_session_record(chat_session: Any | ChatSession) -> str:
     return chat_session.session_id
 
 
-def _get_chat_display_name(chat_session: Any, db_session: Session) -> str:
+def _batch_chat_names_from_latest_messages(
+    session_ids: List[str],
+    db_session: Session,
+) -> Dict[str, str]:
+    unique_ids = list(dict.fromkeys(sid for sid in session_ids if sid))
+    if not unique_ids:
+        return {}
+
+    latest_subquery = (
+        select(
+            Messages.session_id,
+            func.max(Messages.timestamp).label("latest_timestamp"),
+        )
+        .where(col(Messages.session_id).in_(unique_ids))
+        .group_by(Messages.session_id)
+        .subquery()
+    )
+    statement = (
+        select(
+            Messages.session_id,
+            Messages.group_id,
+            Messages.group_name,
+            Messages.user_id,
+            Messages.user_nickname,
+            Messages.user_cardname,
+        )
+        .join(
+            latest_subquery,
+            and_(
+                col(Messages.session_id) == latest_subquery.c.session_id,
+                col(Messages.timestamp) == latest_subquery.c.latest_timestamp,
+            ),
+        )
+        .order_by(col(Messages.session_id).asc(), col(Messages.id).desc())
+    )
+    resolved: Dict[str, str] = {}
+    for row in db_session.exec(statement).all():
+        sid = str(row.session_id or "").strip()
+        if not sid or sid in resolved:
+            continue
+        if row.group_id:
+            resolved[sid] = row.group_name or f"群聊{row.group_id}"
+        else:
+            private_name = row.user_cardname or row.user_nickname or (
+                f"用户{row.user_id}" if row.user_id else None
+            )
+            if private_name:
+                resolved[sid] = f"{private_name}的私聊"
+    return resolved
+
+
+def _get_chat_display_name(
+    chat_session: Any,
+    db_session: Session,
+    latest_names: Dict[str, str] | None = None,
+) -> str:
     chat_manager = _get_chat_manager()
     if name := chat_manager.get_session_name(chat_session.session_id):
         return name
     session_record_name = _get_chat_name_from_session_record(chat_session)
     if session_record_name != chat_session.session_id:
         return session_record_name
+    if latest_names is not None:
+        return latest_names.get(chat_session.session_id, session_record_name)
     if name := _get_chat_name_from_latest_message(chat_session.session_id, db_session):
         return name
     return session_record_name
@@ -1571,6 +1629,20 @@ def _extract_jargon_learning_update_info(payload: dict[str, Any]) -> tuple[str, 
     return jargon_name, inference_stage
 
 
+@lru_cache(maxsize=4096)
+def _cached_jargon_learning_update_info(
+    root: str,
+    relative_path: str,
+    file_versions: Tuple[Tuple[str, int, int, int, int], ...],
+) -> Tuple[str, str]:
+    del root, file_versions
+    try:
+        json_file_path = _resolve_prompt_log_path(relative_path, {".json"})
+    except HTTPException:
+        return "", ""
+    return _extract_jargon_learning_update_info(_load_prompt_json(json_file_path))
+
+
 def _group_jargon_learning_update_records(records: list[dict[str, object]]) -> list[dict[str, object]]:
     """把同一黑话的一轮三次含义推断合并成一条 WebUI 列表记录。"""
 
@@ -1579,17 +1651,18 @@ def _group_jargon_learning_update_records(records: list[dict[str, object]]) -> l
 
     prepared_records: list[dict[str, object]] = []
     for record in records:
-        if record.get("stage") != "jargon_learning_update" or not isinstance(record.get("json_path"), str):
+        json_rel_path = record.get("json_path")
+        if record.get("stage") != "jargon_learning_update" or not isinstance(json_rel_path, str):
             prepared_records.append(record)
             continue
 
-        json_file_path = _resolve_record_file_path(record, "json_path", {".json"})
-        if json_file_path is None:
+        if _resolve_record_file_path(record, "json_path", {".json"}) is None:
             prepared_records.append(record)
             continue
 
-        payload = _load_prompt_json(json_file_path)
-        jargon_name, inference_stage = _extract_jargon_learning_update_info(payload)
+        jargon_name, inference_stage = _cached_jargon_learning_update_info(
+            str(PROMPT_LOG_ROOT), json_rel_path, _prompt_file_versions([json_rel_path]),
+        )
         if not jargon_name:
             prepared_records.append(record)
             continue
@@ -1731,6 +1804,7 @@ def _resolve_reasoning_session_info(
     configured_accounts: set[tuple[str, str]],
     candidates_by_key: dict[tuple[str, str, str], list[Any]],
     db_session: Session,
+    latest_names: Dict[str, str] | None = None,
 ) -> ReasoningPromptSessionInfo:
     parsed = _parse_session_directory_name(name)
     if parsed is None:
@@ -1755,7 +1829,7 @@ def _resolve_reasoning_session_info(
         chat_type=chat_type,
         target_id=target_id,
         resolved_session_id=matched_session.session_id,
-        display_name=_get_chat_display_name(matched_session, db_session),
+        display_name=_get_chat_display_name(matched_session, db_session, latest_names=latest_names),
         account_id=matched_session.account_id,
         matched_current_account=matched_current_account,
     )
@@ -1774,14 +1848,28 @@ def _list_session_infos(stage: str, session_names: list[str] | None = None) -> l
         if (parsed := _parse_session_directory_name(name)) is not None
     }
     target_keys = set(parsed_session_names.values())
+    chat_manager = _get_chat_manager()
     with get_db_session(auto_commit=False) as db_session:
         candidates_by_key = _load_session_candidates_by_target(target_keys, db_session)
+        fallback_session_ids: List[str] = []
+        for parsed in parsed_session_names.values():
+            matched_session, _ = _select_current_account_session(
+                candidates_by_key.get(parsed, []),
+                configured_accounts,
+            )
+            if matched_session is None:
+                continue
+            sid = matched_session.session_id
+            if not chat_manager.get_session_name(sid) and _get_chat_name_from_session_record(matched_session) == sid:
+                fallback_session_ids.append(sid)
+        latest_names = _batch_chat_names_from_latest_messages(fallback_session_ids, db_session)
         return [
             _resolve_reasoning_session_info(
                 name,
                 configured_accounts=configured_accounts,
                 candidates_by_key=candidates_by_key,
                 db_session=db_session,
+                latest_names=latest_names,
             )
             for name in session_names
         ]
@@ -2011,14 +2099,71 @@ def _prompt_file_versions(paths: List[str]) -> Tuple[Tuple[str, int, int, int, i
     return tuple(versions)
 
 
+def _freeze_record_fields(record: Dict[str, Any]) -> Tuple[Tuple[str, Any], ...]:
+    return tuple(
+        sorted(
+            (key, tuple(value) if isinstance(value, list) else value)
+            for key, value in record.items()
+        )
+    )
+
+
+def _thaw_record_fields(record_fields: Tuple[Tuple[str, Any], ...]) -> Dict[str, object]:
+    thawed: Dict[str, object] = dict(record_fields)
+    if isinstance(thawed.get("related_json_paths"), tuple):
+        thawed["related_json_paths"] = list(thawed["related_json_paths"])
+    return thawed
+
+
+@lru_cache(maxsize=16384)
+def _cached_stage_prompt_file_record(
+    root: str,
+    record_fields: Tuple[Tuple[str, Any], ...],
+    file_versions: Tuple[Tuple[str, int, int, int, int], ...],
+    include_previews: bool,
+    include_action_preview: bool,
+    include_output_preview: bool,
+) -> ReasoningPromptFile:
+    """按文件版本签名缓存全阶段推理记录摘要，不驻留完整请求快照。"""
+    del root, file_versions
+    return _hydrate_prompt_file_record(
+        _thaw_record_fields(record_fields),
+        include_previews=include_previews,
+        include_action_preview=include_action_preview,
+        include_output_preview=include_output_preview,
+    )
+
+
 def _hydrate_replyer_prompt_file_record(
     record: Dict[str, Any], *, include_previews: bool,
 ) -> ReasoningPromptFile:
     paths = [str(record[key]) for key in ("json_path", "text_path", "html_path") if record.get(key)]
     cached = _cached_replyer_prompt_file_record(
-        str(PROMPT_LOG_ROOT), tuple(sorted(record.items())), _prompt_file_versions(paths), include_previews,
+        str(PROMPT_LOG_ROOT), _freeze_record_fields(record), _prompt_file_versions(paths), include_previews,
     )
     # 调用方拿到自己的模型对象，不能通过修改列表项污染后续请求的缓存。
+    return cached.model_copy(deep=True)
+
+
+def _hydrate_cached_stage_prompt_file_record(
+    record: Dict[str, Any],
+    *,
+    include_previews: bool,
+    include_action_preview: bool,
+    include_output_preview: bool,
+) -> ReasoningPromptFile:
+    paths = [str(record[key]) for key in ("json_path", "text_path", "html_path") if record.get(key)]
+    related_paths = record.get("related_json_paths")
+    if isinstance(related_paths, list):
+        paths.extend(str(p) for p in related_paths if p and str(p) not in paths)
+    cached = _cached_stage_prompt_file_record(
+        str(PROMPT_LOG_ROOT),
+        _freeze_record_fields(record),
+        _prompt_file_versions(paths),
+        include_previews,
+        include_action_preview,
+        include_output_preview,
+    )
     return cached.model_copy(deep=True)
 
 
@@ -2036,7 +2181,7 @@ def _hydrate_prompt_file_records(
                 record, include_previews=include_previews or include_output_preview,
             )
         else:
-            item = _hydrate_prompt_file_record(
+            item = _hydrate_cached_stage_prompt_file_record(
                 record,
                 include_previews=include_previews,
                 include_action_preview=include_action_preview,

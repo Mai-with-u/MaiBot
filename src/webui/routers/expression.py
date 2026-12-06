@@ -1,11 +1,13 @@
 """表达方式管理 API 路由"""
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import json
 import random
+import threading
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -513,16 +515,26 @@ def parse_optional_int(value: Any) -> Optional[int]:
         return None
 
 
-def review_log_to_response(entry: Dict[str, Any], db_session: Optional[Any] = None) -> ExpressionReviewLogResponse:
+def review_log_to_response(
+    entry: Dict[str, Any],
+    db_session: Optional[Any] = None,
+    chat_names: Optional[Dict[str, str]] = None,
+) -> ExpressionReviewLogResponse:
     """将表达方式审核日志转换为 WebUI 响应对象。"""
 
     session_id = str(entry.get("session_id") or "").strip()
+    if not session_id:
+        chat_name = None
+    elif chat_names is not None and session_id in chat_names:
+        chat_name = chat_names[session_id]
+    else:
+        chat_name = get_chat_name(session_id, db_session)
     return ExpressionReviewLogResponse(
         id=str(entry.get("id") or ""),
         created_at=parse_review_log_datetime(entry.get("created_at")),
         expression_id=parse_optional_int(entry.get("expression_id")),
         session_id=session_id,
-        chat_name=get_chat_name(session_id, db_session) if session_id else None,
+        chat_name=chat_name,
         passed=bool(entry.get("passed", False)),
         reason=str(entry.get("reason") or ""),
         situation=str(entry.get("situation") or ""),
@@ -631,21 +643,28 @@ def build_chat_info(
     chat_session: Optional[ChatSession] = None,
     *,
     expression_count: Optional[int] = None,
+    chat_names: Optional[Dict[str, str]] = None,
+    configured_accounts: Optional[set[tuple[str, str]]] = None,
 ) -> ChatInfo:
     """根据聊天流 ID 构建 WebUI 展示用的聊天信息。"""
 
     use_expression, enable_learning = ExpressionConfigUtils.get_expression_config_for_chat(chat_id)
     # 旧记录缺少归属信息；归属完整但不在当前账号范围内的记录单独标记。
     is_legacy = not chat_session or not chat_session.platform.strip() or not (chat_session.account_id or "").strip()
+    chat_name = (
+        chat_names[chat_id]
+        if chat_names is not None and chat_id in chat_names
+        else get_chat_name(chat_id, db_session)
+    )
     return ChatInfo(
         chat_id=chat_id,
-        chat_name=get_chat_name(chat_id, db_session),
+        chat_name=chat_name,
         platform=chat_session.platform if chat_session else None,
         account_id=chat_session.account_id if chat_session else None,
         target_id=(chat_session.group_id or chat_session.user_id) if chat_session else None,
         is_group=bool(chat_session and chat_session.group_id),
         is_legacy=is_legacy,
-        is_other_account=not is_legacy and not is_current_account_session(chat_session),
+        is_other_account=not is_legacy and not is_current_account_session(chat_session, configured_accounts),
         use_expression=use_expression,
         enable_learning=enable_learning,
         expression_count=expression_count,
@@ -733,29 +752,44 @@ def get_chat_list(
     """
     try:
         chat_by_id: Dict[str, ChatInfo] = {}
+        latest_message_times: Dict[str, datetime] = {}
         with get_db_session() as session:
             expression_chat_ids = get_visible_expression_chat_ids(session, include_legacy)
-            # 与列表使用同一可见聊天范围，一次聚合全部聊天的记录数，不截取排行榜或逐聊天计数。
-            expression_counts = dict(session.exec(
-                select(Expression.session_id, func.count())
-                .where(col(Expression.session_id).in_(expression_chat_ids))
-                .group_by(col(Expression.session_id))
-            ).all())
-            for session_id in expression_chat_ids:
-                chat_session = session.exec(select(ChatSession).where(col(ChatSession.session_id) == session_id)).first()
-                chat_by_id[session_id] = build_chat_info(
-                    session_id,
-                    session,
-                    chat_session,
-                    expression_count=expression_counts.get(session_id, 0),
+            if expression_chat_ids:
+                accounts = get_configured_platform_accounts()
+                # 与列表使用同一可见聊天范围，一次聚合全部聊天的记录数，不截取排行榜或逐聊天计数。
+                expression_counts = dict(
+                    session.exec(
+                        select(Expression.session_id, func.count())
+                        .where(col(Expression.session_id).in_(expression_chat_ids))
+                        .group_by(col(Expression.session_id))
+                    ).all()
                 )
+                chat_sessions_by_id = {
+                    chat_session.session_id: chat_session
+                    for chat_session in session.exec(
+                        select(ChatSession).where(col(ChatSession.session_id).in_(expression_chat_ids))
+                    ).all()
+                }
+                chat_names = resolve_chat_display_names(list(expression_chat_ids), session)
+                for session_id in expression_chat_ids:
+                    chat_by_id[session_id] = build_chat_info(
+                        session_id,
+                        session,
+                        chat_sessions_by_id.get(session_id),
+                        expression_count=expression_counts.get(session_id, 0),
+                        chat_names=chat_names,
+                        configured_accounts=accounts,
+                    )
 
-            # 聚合每个聊天的最新消息时间，避免逐聊天查询消息历史。
-            latest_message_times = dict(session.exec(
-                select(Messages.session_id, func.max(Messages.timestamp))
-                .where(col(Messages.session_id).in_(chat_by_id))
-                .group_by(col(Messages.session_id))
-            ).all())
+                # 聚合每个聊天的最新消息时间，避免逐聊天查询消息历史。
+                latest_message_times = dict(
+                    session.exec(
+                        select(Messages.session_id, func.max(Messages.timestamp))
+                        .where(col(Messages.session_id).in_(chat_by_id))
+                        .group_by(col(Messages.session_id))
+                    ).all()
+                )
 
         # 有消息的聊天按时间倒序；无消息的聊天排在最后，同一时间按名称稳定排序。
         chat_list = sorted(chat_by_id.values(), key=lambda item: (item.chat_name, item.chat_id))
@@ -780,13 +814,22 @@ def get_chat_targets(
         chat_by_id: Dict[str, ChatInfo] = {}
         with get_db_session() as session:
             accounts = get_configured_platform_accounts()
-            for chat_session in session.exec(select(ChatSession)).all():
-                if not include_legacy and not is_current_account_session(chat_session, accounts):
-                    continue
+            candidate_sessions = [
+                chat_session
+                for chat_session in session.exec(select(ChatSession)).all()
+                if include_legacy or is_current_account_session(chat_session, accounts)
+            ]
+            chat_names = resolve_chat_display_names(
+                [chat_session.session_id for chat_session in candidate_sessions],
+                session,
+            )
+            for chat_session in candidate_sessions:
                 chat_by_id[chat_session.session_id] = build_chat_info(
                     chat_session.session_id,
                     session,
                     chat_session,
+                    chat_names=chat_names,
+                    configured_accounts=accounts,
                 )
 
         chat_list = list(chat_by_id.values())
@@ -814,18 +857,34 @@ def get_expression_groups(
         groups: List[ExpressionGroupInfo] = []
         with get_db_session() as session:
             all_expression_chat_ids = get_visible_expression_chat_ids(session, include_legacy)
-            chat_sessions_by_id = {
-                chat_session.session_id: chat_session
-                for chat_session in session.exec(
-                    select(ChatSession).where(col(ChatSession.session_id).in_(all_expression_chat_ids))
-                ).all()
-            }
-            for index, expression_group in enumerate(group for group in list_groups() if group["enabled"] and group["capabilities"].get("expression")):
+            accounts = get_configured_platform_accounts()
+            chat_sessions_by_id = (
+                {
+                    chat_session.session_id: chat_session
+                    for chat_session in session.exec(
+                        select(ChatSession).where(col(ChatSession.session_id).in_(all_expression_chat_ids))
+                    ).all()
+                }
+                if all_expression_chat_ids
+                else {}
+            )
+            chat_names = resolve_chat_display_names(list(all_expression_chat_ids), session)
+            for index, expression_group in enumerate(
+                group for group in list_groups() if group["enabled"] and group["capabilities"].get("expression")
+            ):
                 chat_ids = resolved_members(expression_group)
-                is_global = any(rule == {"platform": "*", "item_id": "*", "rule_type": "all"} for rule in expression_group["rules"])
+                is_global = any(
+                    rule == {"platform": "*", "item_id": "*", "rule_type": "all"} for rule in expression_group["rules"]
+                )
                 resolved_chat_ids = sorted(all_expression_chat_ids if is_global else chat_ids & all_expression_chat_ids)
                 members = [
-                    build_chat_info(chat_id, session, chat_sessions_by_id.get(chat_id))
+                    build_chat_info(
+                        chat_id,
+                        session,
+                        chat_sessions_by_id.get(chat_id),
+                        chat_names=chat_names,
+                        configured_accounts=accounts,
+                    )
                     for chat_id in resolved_chat_ids
                 ]
                 groups.append(
@@ -861,6 +920,34 @@ def read_expression_vector_index_payload() -> tuple[Path, Optional[dict[str, Any
     return index_path, payload
 
 
+_DEFAULT_READ_VECTOR_INDEX_PAYLOAD = read_expression_vector_index_payload
+_VectorIndexStatSignature = Tuple[str, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _CachedClusterProjection:
+    generated_at: Optional[str]
+    updated_at: Optional[str]
+    embedding_model: Optional[str]
+    embedding_dimension: Optional[int]
+    sample_count: int
+    clusters: Tuple[ExpressionClusterSummaryResponse, ...]
+    members_by_cluster_and_profile: Dict[Tuple[int, str], Tuple[ExpressionClusterMemberResponse, ...]]
+    members_by_cluster_all: Dict[int, Tuple[ExpressionClusterMemberResponse, ...]]
+
+
+_VECTOR_INDEX_CACHE_LOCK = threading.Lock()
+_VECTOR_INDEX_PROJECTION_CACHE: Optional[Tuple[_VectorIndexStatSignature, _CachedClusterProjection]] = None
+
+
+def invalidate_expression_vector_index_cache() -> None:
+    """清空表达向量聚类投影缓存。"""
+
+    global _VECTOR_INDEX_PROJECTION_CACHE
+    with _VECTOR_INDEX_CACHE_LOCK:
+        _VECTOR_INDEX_PROJECTION_CACHE = None
+
+
 @router.get("/vector-build-progress")
 def get_expression_vector_build_progress() -> dict[str, Any]:
     """读取表达向量补建进度；同步文件和数据库扫描交由 FastAPI 线程池执行。"""
@@ -870,25 +957,41 @@ def get_expression_vector_build_progress() -> dict[str, Any]:
     )
 
 
-def expression_cluster_member_to_response(raw_member: dict[str, Any]) -> ExpressionClusterMemberResponse:
+def expression_cluster_member_to_response(
+    raw_member: dict[str, Any],
+    *,
+    resolve_name: bool = True,
+    chat_names: Optional[Dict[str, str]] = None,
+) -> ExpressionClusterMemberResponse:
     """将索引中的表达聚类成员转换为 WebUI 响应。"""
 
     expression_id = int(raw_member.get("id") or 0)
     chat_id = normalize_text(raw_member.get("session_id")) or None
     modified_by = normalize_text(raw_member.get("modified_by")).lower() or None
+    if not chat_id or not resolve_name:
+        chat_name = None
+    elif chat_names is not None and chat_id in chat_names:
+        chat_name = chat_names[chat_id]
+    else:
+        chat_name = get_chat_name(chat_id)
     return ExpressionClusterMemberResponse(
         id=expression_id,
         situation=normalize_text(raw_member.get("situation")),
         style=normalize_text(raw_member.get("style")),
         count=int(raw_member.get("count") or 0),
         chat_id=chat_id,
-        chat_name=get_chat_name(chat_id) if chat_id else None,
+        chat_name=chat_name,
         checked=bool(raw_member.get("checked", False)),
         modified_by=modified_by,
     )
 
 
-def expression_cluster_summary_to_response(raw_cluster: dict[str, Any]) -> ExpressionClusterSummaryResponse:
+def expression_cluster_summary_to_response(
+    raw_cluster: dict[str, Any],
+    *,
+    resolve_name: bool = True,
+    chat_names: Optional[Dict[str, str]] = None,
+) -> ExpressionClusterSummaryResponse:
     """将索引中的表达聚类摘要转换为 WebUI 响应。"""
 
     return ExpressionClusterSummaryResponse(
@@ -896,26 +999,145 @@ def expression_cluster_summary_to_response(raw_cluster: dict[str, Any]) -> Expre
         cluster_id=int(raw_cluster.get("cluster_id") or 0),
         size=int(raw_cluster.get("size") or 0),
         members=[
-            expression_cluster_member_to_response(raw_member)
+            expression_cluster_member_to_response(
+                raw_member,
+                resolve_name=resolve_name,
+                chat_names=chat_names,
+            )
             for raw_member in raw_cluster.get("members") or []
             if isinstance(raw_member, dict)
         ],
     )
 
 
-def get_cluster_summaries(payload: dict[str, Any]) -> List[ExpressionClusterSummaryResponse]:
+def get_cluster_summaries(
+    payload: dict[str, Any],
+    *,
+    resolve_name: bool = True,
+) -> List[ExpressionClusterSummaryResponse]:
     """读取并排序表达聚类摘要。"""
 
+    chat_names: Optional[Dict[str, str]] = None
+    if resolve_name:
+        member_chat_ids = [
+            chat_id
+            for raw_cluster in payload.get("clusters") or []
+            if isinstance(raw_cluster, dict)
+            for raw_member in raw_cluster.get("members") or []
+            if isinstance(raw_member, dict)
+            and (chat_id := normalize_text(raw_member.get("session_id")))
+        ]
+        chat_names = resolve_chat_display_names(member_chat_ids)
     clusters = [
-        expression_cluster_summary_to_response(raw_cluster)
+        expression_cluster_summary_to_response(
+            raw_cluster,
+            resolve_name=resolve_name,
+            chat_names=chat_names,
+        )
         for raw_cluster in payload.get("clusters") or []
         if isinstance(raw_cluster, dict)
     ]
     return sorted(clusters, key=lambda item: (-item.size, item.embedding_profile_marker, item.cluster_id))
 
 
+def _cluster_member_sort_key(item: ExpressionClusterMemberResponse) -> Tuple[int, int]:
+    return (-item.count, item.id)
+
+
+def _build_cluster_projection(payload: dict[str, Any]) -> _CachedClusterProjection:
+    """从原始表达向量索引 JSON 构建只读聚类投影（不含易变聊天显示名）。"""
+
+    clusters = tuple(get_cluster_summaries(payload, resolve_name=False))
+    by_profile: Dict[Tuple[int, str], List[ExpressionClusterMemberResponse]] = {}
+    by_cluster_all: Dict[int, List[ExpressionClusterMemberResponse]] = {}
+    for raw_expression in payload.get("expressions") or []:
+        if not isinstance(raw_expression, dict):
+            continue
+        cluster_id = int(raw_expression.get("cluster_id") or 0)
+        profile_marker = normalize_text(raw_expression.get("embedding_profile_marker"))
+        member = expression_cluster_member_to_response(raw_expression, resolve_name=False)
+        by_profile.setdefault((cluster_id, profile_marker), []).append(member)
+        by_cluster_all.setdefault(cluster_id, []).append(member)
+
+    members_by_cluster_and_profile = {
+        key: tuple(sorted(items, key=_cluster_member_sort_key)) for key, items in by_profile.items()
+    }
+    members_by_cluster_all = {
+        cid: tuple(sorted(items, key=_cluster_member_sort_key)) for cid, items in by_cluster_all.items()
+    }
+    return _CachedClusterProjection(
+        generated_at=normalize_text(payload.get("generated_at")) or None,
+        updated_at=normalize_text(payload.get("updated_at")) or None,
+        embedding_model=normalize_text(payload.get("embedding_model")) or None,
+        embedding_dimension=int(payload.get("embedding_dimension") or 0) or None,
+        sample_count=int(payload.get("sample_count") or 0),
+        clusters=clusters,
+        members_by_cluster_and_profile=members_by_cluster_and_profile,
+        members_by_cluster_all=members_by_cluster_all,
+    )
+
+
+def _load_expression_cluster_projection() -> Tuple[Path, Optional[_CachedClusterProjection]]:
+    """按文件 stat 版本签名读取或命中表达聚类投影缓存。"""
+
+    global _VECTOR_INDEX_PROJECTION_CACHE
+    if read_expression_vector_index_payload is not _DEFAULT_READ_VECTOR_INDEX_PAYLOAD:
+        index_path, payload = read_expression_vector_index_payload()
+        return index_path, (_build_cluster_projection(payload) if payload is not None else None)
+
+    index_path = resolve_project_path(global_config.expression.expression_vector_index_path)
+    try:
+        stat = index_path.stat()
+    except FileNotFoundError:
+        invalidate_expression_vector_index_cache()
+        return index_path, None
+
+    signature: _VectorIndexStatSignature = (
+        str(index_path.resolve()),
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+        stat.st_ino,
+    )
+    with _VECTOR_INDEX_CACHE_LOCK:
+        cached = _VECTOR_INDEX_PROJECTION_CACHE
+        if cached is not None and cached[0] == signature:
+            return index_path, cached[1]
+
+    payload = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"表达向量索引格式异常: {index_path}")
+    projection = _build_cluster_projection(payload)
+    with _VECTOR_INDEX_CACHE_LOCK:
+        _VECTOR_INDEX_PROJECTION_CACHE = (signature, projection)
+    return index_path, projection
+
+
+def _hydrate_cluster_members(
+    members: Tuple[ExpressionClusterMemberResponse, ...] | List[ExpressionClusterMemberResponse],
+    chat_names: Dict[str, str],
+) -> List[ExpressionClusterMemberResponse]:
+    """克隆聚类成员并填充最新聊天流显示名。"""
+
+    return [
+        member.model_copy(
+            update={"chat_name": chat_names.get(member.chat_id, member.chat_id) if member.chat_id else None}
+        )
+        for member in members
+    ]
+
+
+def _hydrate_cluster_summary(
+    cluster: ExpressionClusterSummaryResponse,
+    chat_names: Dict[str, str],
+) -> ExpressionClusterSummaryResponse:
+    """克隆聚类摘要并填充最新聊天流显示名。"""
+
+    return cluster.model_copy(update={"members": _hydrate_cluster_members(cluster.members, chat_names)})
+
+
 def find_cluster_summary(
-    clusters: List[ExpressionClusterSummaryResponse],
+    clusters: List[ExpressionClusterSummaryResponse] | Tuple[ExpressionClusterSummaryResponse, ...],
     *,
     cluster_id: int,
     profile_marker: Optional[str],
@@ -937,19 +1159,28 @@ def get_expression_clusters() -> ExpressionClusterListResponse:
     """获取表达向量聚类摘要。"""
 
     try:
-        index_path, payload = read_expression_vector_index_payload()
-        if payload is None:
+        index_path, projection = _load_expression_cluster_projection()
+        if projection is None:
             return ExpressionClusterListResponse(index_exists=False, index_path=str(index_path))
 
+        chat_names = resolve_chat_display_names(
+            [
+                member.chat_id
+                for cluster in projection.clusters
+                for member in cluster.members
+                if member.chat_id
+            ]
+        )
+        clusters = [_hydrate_cluster_summary(cluster, chat_names) for cluster in projection.clusters]
         return ExpressionClusterListResponse(
             index_exists=True,
             index_path=str(index_path),
-            generated_at=normalize_text(payload.get("generated_at")) or None,
-            updated_at=normalize_text(payload.get("updated_at")) or None,
-            embedding_model=normalize_text(payload.get("embedding_model")) or None,
-            embedding_dimension=int(payload.get("embedding_dimension") or 0) or None,
-            sample_count=int(payload.get("sample_count") or 0),
-            clusters=get_cluster_summaries(payload),
+            generated_at=projection.generated_at,
+            updated_at=projection.updated_at,
+            embedding_model=projection.embedding_model,
+            embedding_dimension=projection.embedding_dimension,
+            sample_count=projection.sample_count,
+            clusters=clusters,
         )
 
     except HTTPException:
@@ -967,27 +1198,34 @@ def get_expression_cluster_members(
     """获取指定表达聚类的完整成员列表。"""
 
     try:
-        _, payload = read_expression_vector_index_payload()
-        if payload is None:
+        _, projection = _load_expression_cluster_projection()
+        if projection is None:
             return ExpressionClusterMemberListResponse(cluster=None, data=[])
 
-        clusters = get_cluster_summaries(payload)
-        cluster = find_cluster_summary(clusters, cluster_id=cluster_id, profile_marker=profile_marker)
-        if cluster is None:
+        cluster_template = find_cluster_summary(
+            projection.clusters,
+            cluster_id=cluster_id,
+            profile_marker=profile_marker,
+        )
+        if cluster_template is None:
             raise HTTPException(status_code=404, detail=f"未找到表达聚类: {cluster_id}")
 
-        members: List[ExpressionClusterMemberResponse] = []
-        for raw_expression in payload.get("expressions") or []:
-            if not isinstance(raw_expression, dict):
-                continue
-            if int(raw_expression.get("cluster_id") or 0) != cluster_id:
-                continue
-            raw_profile_marker = normalize_text(raw_expression.get("embedding_profile_marker"))
-            if cluster.embedding_profile_marker and raw_profile_marker != cluster.embedding_profile_marker:
-                continue
-            members.append(expression_cluster_member_to_response(raw_expression))
-        members.sort(key=lambda item: (-item.count, item.id))
-
+        raw_members = (
+            projection.members_by_cluster_and_profile.get(
+                (cluster_id, cluster_template.embedding_profile_marker),
+                (),
+            )
+            if cluster_template.embedding_profile_marker
+            else projection.members_by_cluster_all.get(cluster_id, ())
+        )
+        chat_names = resolve_chat_display_names(
+            [
+                *(member.chat_id for member in cluster_template.members if member.chat_id),
+                *(member.chat_id for member in raw_members if member.chat_id),
+            ]
+        )
+        cluster = _hydrate_cluster_summary(cluster_template, chat_names)
+        members = _hydrate_cluster_members(raw_members, chat_names)
         return ExpressionClusterMemberListResponse(cluster=cluster, data=members)
 
     except HTTPException:
@@ -1489,31 +1727,26 @@ def get_expression_stats(
     try:
         with get_db_session() as session:
             visible_chat_ids = get_visible_expression_chat_ids(session, include_legacy)
-            total_statement = select(Expression.id)
-            if not include_legacy:
-                total_statement = apply_valid_expression_session_scope(total_statement, visible_chat_ids)
-            else:
-                total_statement = apply_valid_expression_session_scope(total_statement, visible_chat_ids)
+            total_statement = apply_valid_expression_session_scope(select(Expression.id), visible_chat_ids)
             total = count_expressions(session, total_statement)
 
-            chat_stats_statement = (
-                select(Expression.session_id, func.count())
-                .where(col(Expression.session_id).is_not(None))
-                .group_by(col(Expression.session_id))
-            )
-            chat_stats_statement = chat_stats_statement.where(col(Expression.session_id).in_(visible_chat_ids))
-            chat_stats = {chat_id: count for chat_id, count in session.exec(chat_stats_statement).all() if chat_id}
+            if visible_chat_ids:
+                chat_stats_statement = (
+                    select(Expression.session_id, func.count())
+                    .where(col(Expression.session_id).in_(visible_chat_ids))
+                    .group_by(col(Expression.session_id))
+                )
+                chat_stats = {chat_id: count for chat_id, count in session.exec(chat_stats_statement).all() if chat_id}
+            else:
+                chat_stats = {}
 
             seven_days_ago = datetime.now() - timedelta(days=7)
-            recent_statement = (
+            recent_statement = apply_valid_expression_session_scope(
                 select(func.count())
                 .select_from(Expression)
-                .where(col(Expression.create_time).is_not(None), col(Expression.create_time) >= seven_days_ago)
+                .where(col(Expression.create_time).is_not(None), col(Expression.create_time) >= seven_days_ago),
+                visible_chat_ids,
             )
-            if not include_legacy:
-                recent_statement = apply_valid_expression_session_scope(recent_statement, visible_chat_ids)
-            else:
-                recent_statement = apply_valid_expression_session_scope(recent_statement, visible_chat_ids)
             recent = session.exec(recent_statement).one()
 
         return {
@@ -1746,7 +1979,11 @@ def get_expression_review_logs(
         normalized_chat_id = str(chat_id or "").strip() or None
         log_entries = get_recent_ai_review_logs(limit=limit, passed=passed, session_id=normalized_chat_id)
         with get_db_session() as session:
-            data = [review_log_to_response(entry, session) for entry in log_entries]
+            chat_names = resolve_chat_display_names(
+                [str(entry.get("session_id") or "").strip() for entry in log_entries],
+                session,
+            )
+            data = [review_log_to_response(entry, session, chat_names) for entry in log_entries]
         return ExpressionReviewLogListResponse(total=len(data), data=data)
 
     except HTTPException:
@@ -1849,51 +2086,45 @@ def batch_review_expressions(
         if not request.items:
             raise HTTPException(status_code=400, detail="未提供要审核的表达方式")
 
-        results = []
+        results: List[BatchReviewResultItem] = []
         succeeded = 0
         failed = 0
+        requested_ids = list(dict.fromkeys(item.id for item in request.items))
+        current_time = datetime.now()
 
-        for item in request.items:
-            try:
-                with get_db_session() as session:
-                    expression = session.exec(select(Expression).where(col(Expression.id) == item.id).limit(1)).first()
+        with get_db_session() as session:
+            expressions_by_id = {
+                expression.id: expression
+                for expression in session.exec(select(Expression).where(col(Expression.id).in_(requested_ids))).all()
+                if expression.id is not None
+            }
+            ids_to_delete: set[int] = set()
 
-                if not expression:
+            for item in request.items:
+                db_expression = expressions_by_id.get(item.id)
+                if db_expression is None:
                     results.append(
                         BatchReviewResultItem(id=item.id, success=False, message=f"未找到 ID 为 {item.id} 的表达方式")
                     )
                     failed += 1
                     continue
 
-                # 更新状态
-                with get_db_session() as session:
-                    db_expression = session.exec(
-                        select(Expression).where(col(Expression.id) == item.id).limit(1)
-                    ).first()
-                    if not db_expression:
-                        results.append(
-                            BatchReviewResultItem(
-                                id=item.id, success=False, message=f"未找到 ID 为 {item.id} 的表达方式"
-                            )
-                        )
-                        failed += 1
-                        continue
-                    if not item.approved:
-                        session.exec(delete(Expression).where(col(Expression.id) == item.id))
-                    else:
-                        db_expression.checked = True
-                        db_expression.modified_by = ModifiedBy.USER
-                        db_expression.last_active_time = datetime.now()
-                        session.add(db_expression)
+                if not item.approved:
+                    expressions_by_id.pop(item.id, None)
+                    ids_to_delete.add(item.id)
+                else:
+                    db_expression.checked = True
+                    db_expression.modified_by = ModifiedBy.USER
+                    db_expression.last_active_time = current_time
+                    session.add(db_expression)
 
                 results.append(
                     BatchReviewResultItem(id=item.id, success=True, message="通过" if item.approved else "拒绝并删除")
                 )
                 succeeded += 1
 
-            except Exception as e:
-                results.append(BatchReviewResultItem(id=item.id, success=False, message=str(e)))
-                failed += 1
+            if ids_to_delete:
+                session.exec(delete(Expression).where(col(Expression.id).in_(ids_to_delete)))
 
         logger.info(f"批量审核完成: 成功 {succeeded}, 失败 {failed}")
 

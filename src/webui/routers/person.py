@@ -260,7 +260,13 @@ def get_person_detail(person_id: str) -> PersonDetailResponse:
     """
     try:
         with get_db_session() as session:
-            statement = select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)
+            statement = (
+                select(PersonInfo)
+                .join(Individual, PersonInfo.individual_id == Individual.individual_id)
+                .options(joinedload(PersonInfo.individual))
+                .where(col(PersonInfo.person_id) == person_id)
+                .limit(1)
+            )
             person = session.exec(statement).first()
 
             if not person:
@@ -433,26 +439,36 @@ def batch_delete_persons(
 
         deleted_count = 0
         failed_count = 0
-        failed_ids = []
+        failed_ids: List[str] = []
+        deleted_ids: List[str] = []
+        unique_requested_ids = {person_id for person_id in request.person_ids if person_id}
 
-        for person_id in request.person_ids:
-            try:
-                with get_db_session() as session:
-                    person = session.exec(
-                        select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)
-                    ).first()
-                    if person:
-                        session.exec(delete(PersonInfo).where(col(PersonInfo.person_id) == person_id))
-                        invalidate_known_person_cache(person_id)
-                        deleted_count += 1
-                        logger.info(f"批量删除: {person_id}")
-                    else:
-                        failed_count += 1
-                        failed_ids.append(person_id)
-            except Exception as e:
-                logger.error(f"删除 {person_id} 失败: {e}")
-                failed_count += 1
-                failed_ids.append(person_id)
+        with get_db_session() as session:
+            existing_ids = (
+                set(
+                    session.exec(
+                        select(PersonInfo.person_id).where(col(PersonInfo.person_id).in_(unique_requested_ids))
+                    ).all()
+                )
+                if unique_requested_ids
+                else set()
+            )
+            remaining_ids = set(existing_ids)
+            for person_id in request.person_ids:
+                if person_id in remaining_ids:
+                    remaining_ids.remove(person_id)
+                    deleted_ids.append(person_id)
+                    deleted_count += 1
+                else:
+                    failed_count += 1
+                    failed_ids.append(person_id)
+
+            if deleted_ids:
+                session.exec(delete(PersonInfo).where(col(PersonInfo.person_id).in_(deleted_ids)))
+
+        for person_id in deleted_ids:
+            invalidate_known_person_cache(person_id)
+            logger.info(f"批量删除: {person_id}")
 
         message = f"成功删除 {deleted_count} 个人物"
         if failed_count > 0:
@@ -573,7 +589,6 @@ def get_individual_directory(
             matches = matches.where(
                 col(Individual.display_name).contains(keyword)
                 | col(Individual.individual_id).contains(keyword)
-                | col(Individual.display_name).contains(keyword)
                 | col(PersonInfo.user_nickname).contains(keyword)
                 | col(PersonInfo.user_id).contains(keyword)
                 | col(PersonInfo.person_id).contains(keyword)
