@@ -35,12 +35,20 @@ class BaseMessageComponentModel(ABC):
 
 
 class ByteComponent:
-    def __init__(self, *, binary_hash: str, content: Optional[str] = None, binary_data: Optional[bytes] = None) -> None:
+    def __init__(
+        self,
+        *,
+        binary_hash: Optional[str] = None,
+        content: Optional[str] = None,
+        binary_data: Optional[bytes] = None,
+    ) -> None:
         self.content: str = content if content is not None else ""
         """处理后的内容"""
         self.binary_data: bytes = binary_data if binary_data is not None else b""
         """原始二进制数据"""
-        self.binary_hash: str = hashlib.sha256(self.binary_data).hexdigest() if self.binary_data else binary_hash
+        if not binary_hash and self.binary_data:
+            binary_hash = hashlib.sha256(self.binary_data).hexdigest()
+        self.binary_hash: str = binary_hash or ""
         """二进制数据的 SHA256 哈希值，用于唯一标识该二进制数据"""
 
 
@@ -75,7 +83,7 @@ class ImageComponent(BaseMessageComponentModel, ByteComponent):
         def load_stored_image() -> bytes:
             """数据库查询与文件读取一起在线程中完成，避免占用聊天事件循环。"""
 
-            with get_db_session() as db:
+            with get_db_session(auto_commit=False) as db:
                 statement = select(Images).filter_by(image_hash=self.binary_hash, image_type=ImageType.IMAGE).limit(1)
                 if image_record := db.exec(statement).first():
                     image_path = resolve_stored_image_path(image_record.full_path)
@@ -115,7 +123,7 @@ class EmojiComponent(BaseMessageComponentModel, ByteComponent):
         from src.common.database.database_model import Images, ImageType
 
         def find_image_path() -> Path:
-            with get_db_session() as db:
+            with get_db_session(auto_commit=False) as db:
                 statement = select(Images).filter_by(image_hash=self.binary_hash, image_type=ImageType.EMOJI).limit(1)
                 if image_record := db.exec(statement).first():
                     return resolve_stored_image_path(image_record.full_path)

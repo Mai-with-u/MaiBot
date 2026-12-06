@@ -59,7 +59,7 @@ class Messages(SQLModel, table=True):
     timestamp: datetime = Field(sa_column=Column(DateTime))  # 上游消息时间，保留原始精度
     received_at: Optional[datetime] = Field(default=None, sa_column=Column(DateTime, nullable=True, index=True))
     # 主程序实际接收时间，保留微秒；旧消息与出站消息不补造接收时间。
-    platform: str = Field(index=True, max_length=100)  # 顶层平台字段
+    platform: str = Field(max_length=100)  # 顶层平台字段
     account_id: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 机器人账号归属
     scope: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 路由作用域
     # 消息发送者信息
@@ -97,7 +97,7 @@ class ModelTaskUsage(SQLModel, table=True):
     __tablename__ = "model_task_usage"  # type: ignore
 
     # 与历史数据及统计查询保持本地无时区时间，避免依赖 SQLModel 的默认 UTC 类型。
-    bucket_time: datetime = Field(primary_key=True, index=True, sa_type=DateTime(timezone=False))
+    bucket_time: datetime = Field(primary_key=True, sa_type=DateTime(timezone=False))
     task_name: str = Field(primary_key=True, max_length=100)
     model_name: str = Field(primary_key=True, max_length=255)
     model_identifier: str = Field(primary_key=True, max_length=255)
@@ -247,7 +247,6 @@ class StatisticsMessageHourly(SQLModel, table=True):
     __tablename__ = "statistics_message_hourly"  # type: ignore
     __table_args__ = (
         UniqueConstraint("bucket_time", "chat_id", name="uq_statistics_message_hourly_bucket_chat"),
-        Index("ix_statistics_message_hourly_bucket_time", "bucket_time"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -265,7 +264,6 @@ class StatisticsToolHourly(SQLModel, table=True):
     __tablename__ = "statistics_tool_hourly"  # type: ignore
     __table_args__ = (
         UniqueConstraint("bucket_time", "tool_name", name="uq_statistics_tool_hourly_bucket_tool"),
-        Index("ix_statistics_tool_hourly_bucket_time", "bucket_time"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -286,7 +284,6 @@ class StatisticsModelHourly(SQLModel, table=True):
             "provider_name",
             name="uq_statistics_model_hourly_bucket_request_model_provider",
         ),
-        Index("ix_statistics_model_hourly_bucket_time", "bucket_time"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -322,7 +319,6 @@ class StatisticsUsageHourly(SQLModel, table=True):
             "session_id",
             name="uq_statistics_usage_hourly_dimensions",
         ),
-        Index("ix_statistics_usage_hourly_bucket_time", "bucket_time"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -351,7 +347,6 @@ class HighFrequencyTerm(SQLModel, table=True):
     __tablename__ = "high_frequency_terms"  # type: ignore
     __table_args__ = (
         UniqueConstraint("chat_id", "term", name="uq_high_frequency_terms_chat_term"),
-        Index("ix_high_frequency_terms_chat_id", "chat_id"),
         Index("ix_high_frequency_terms_chat_rank", "chat_id", "rank"),
         Index("ix_high_frequency_terms_updated_at", "updated_at"),
     )
@@ -633,7 +628,7 @@ class BotPlatformAccount(SQLModel, table=True):
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    platform: str = Field(index=True, max_length=100)
+    platform: str = Field(max_length=100)
     account_id: str = Field(index=True, max_length=255)
     disabled: bool = Field(default=False, index=True)
     first_seen_at: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime, nullable=False))
