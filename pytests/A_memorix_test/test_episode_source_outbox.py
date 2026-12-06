@@ -2,7 +2,7 @@ from collections import Counter
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, cast
 
 import asyncio
 import importlib
@@ -11,8 +11,10 @@ import time
 
 import pytest
 
+from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.runtime.services.episode_admin_service import MemoryEpisodeAdminService
 from src.A_memorix.core.storage.metadata_store import MetadataStore
+from src.A_memorix.core.utils.episode_segmentation_service import EpisodeSegmentationService
 from src.A_memorix.core.utils.episode_service import EpisodeService
 
 
@@ -60,7 +62,7 @@ def _service(store: Any, *, max_paragraphs: int = 20) -> tuple[EpisodeService, _
                     "source_time_window_hours": 24,
                 }
             },
-            segmentation_service=segmentation,
+            segmentation_service=cast(Optional[EpisodeSegmentationService], segmentation),
         ),
         segmentation,
     )
@@ -91,7 +93,9 @@ async def test_discard_migration_preview_does_not_block_event_loop() -> None:
         return None
 
     store = SimpleNamespace(discard_migration_episode_rebuilds=slow_preview)
-    service = MemoryEpisodeAdminService(SimpleNamespace(metadata_store=store, initialize=initialize))
+    service = MemoryEpisodeAdminService(
+        cast(SDKMemoryKernel, SimpleNamespace(metadata_store=store, initialize=initialize))
+    )
     task = asyncio.create_task(service.memory_episode_admin(action="discard_migration_backfill"))
     try:
         await asyncio.sleep(0.02)
@@ -598,7 +602,7 @@ def test_interval_sweep_frontier_survives_model_call_chunk_boundary() -> None:
                 "source_time_window_hours": 0,
             }
         },
-        segmentation_service=_DeterministicSegmentation(),
+        segmentation_service=cast(Optional[EpisodeSegmentationService], _DeterministicSegmentation()),
     )
     source = "chat_summary:interval-frontier"
     paragraphs = [

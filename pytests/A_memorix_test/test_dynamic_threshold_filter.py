@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Tuple
 
 from pytest import approx, mark
 
@@ -21,6 +21,16 @@ def _build_results(scores: List[float]) -> List[RetrievalResult]:
     ]
 
 
+def _filter_with_threshold(
+    threshold_filter: DynamicThresholdFilter,
+    results: List[RetrievalResult],
+) -> Tuple[List[RetrievalResult], float]:
+    outcome = threshold_filter.filter(results, return_threshold=True)
+    if not isinstance(outcome, tuple):
+        raise TypeError("return_threshold=True 必须返回结果和阈值")
+    return outcome
+
+
 def _gap_filter(*, min_results: int = 0) -> DynamicThresholdFilter:
     return DynamicThresholdFilter(
         ThresholdConfig(
@@ -35,9 +45,9 @@ def _gap_filter(*, min_results: int = 0) -> DynamicThresholdFilter:
 def test_gap_detection_uses_largest_drop_midpoint() -> None:
     threshold_filter = _gap_filter()
 
-    filtered, threshold = threshold_filter.filter(
+    filtered, threshold = _filter_with_threshold(
+        threshold_filter,
         _build_results([0.90, 0.88, 0.40, 0.39]),
-        return_threshold=True,
     )
 
     assert threshold == approx(0.64)
@@ -47,9 +57,9 @@ def test_gap_detection_uses_largest_drop_midpoint() -> None:
 def test_gap_detection_finds_late_largest_drop() -> None:
     threshold_filter = _gap_filter()
 
-    filtered, threshold = threshold_filter.filter(
+    filtered, threshold = _filter_with_threshold(
+        threshold_filter,
         _build_results([0.95, 0.90, 0.89, 0.30, 0.29]),
-        return_threshold=True,
     )
 
     assert threshold == approx(0.595)
@@ -59,9 +69,9 @@ def test_gap_detection_finds_late_largest_drop() -> None:
 def test_adaptive_threshold_keeps_configured_minimum_after_gap_fix() -> None:
     threshold_filter = DynamicThresholdFilter(ThresholdConfig(min_results=3))
 
-    filtered, threshold = threshold_filter.filter(
+    filtered, threshold = _filter_with_threshold(
+        threshold_filter,
         _build_results([0.90, 0.88, 0.40, 0.39]),
-        return_threshold=True,
     )
 
     assert threshold == approx(0.40)
@@ -71,9 +81,9 @@ def test_adaptive_threshold_keeps_configured_minimum_after_gap_fix() -> None:
 def test_default_adaptive_threshold_keeps_four_results() -> None:
     threshold_filter = DynamicThresholdFilter()
 
-    filtered, threshold = threshold_filter.filter(
+    filtered, threshold = _filter_with_threshold(
+        threshold_filter,
         _build_results([0.90, 0.88, 0.40, 0.39]),
-        return_threshold=True,
     )
 
     assert threshold == approx(0.39)
@@ -93,9 +103,9 @@ def test_runtime_and_host_threshold_defaults_are_aligned() -> None:
 def test_adaptive_threshold_caps_gap_candidate_at_lower_middle_percentile() -> None:
     threshold_filter = DynamicThresholdFilter(ThresholdConfig(min_results=0))
 
-    filtered, threshold = threshold_filter.filter(
+    filtered, threshold = _filter_with_threshold(
+        threshold_filter,
         _build_results([0.90, 0.88, 0.40, 0.39, 0.38, 0.37, 0.36, 0.35, 0.34, 0.33]),
-        return_threshold=True,
     )
 
     assert threshold == approx(0.366)
@@ -115,9 +125,9 @@ def test_gap_detection_preserves_flat_and_single_score_inputs(
 ) -> None:
     threshold_filter = _gap_filter()
 
-    filtered, threshold = threshold_filter.filter(
+    filtered, threshold = _filter_with_threshold(
+        threshold_filter,
         _build_results(scores),
-        return_threshold=True,
     )
 
     assert threshold == approx(expected_threshold)
@@ -129,12 +139,12 @@ def test_threshold_is_independent_of_prior_queries() -> None:
     high_scores = _build_results([0.99, 0.97, 0.95, 0.93, 0.91, 0.89, 0.87, 0.85, 0.83, 0.81])
 
     cold_filter = DynamicThresholdFilter()
-    cold_results, cold_threshold = cold_filter.filter(target, return_threshold=True)
+    cold_results, cold_threshold = _filter_with_threshold(cold_filter, target)
 
     warmed_filter = DynamicThresholdFilter()
     for _ in range(10):
         warmed_filter.filter(high_scores)
-    warmed_results, warmed_threshold = warmed_filter.filter(target, return_threshold=True)
+    warmed_results, warmed_threshold = _filter_with_threshold(warmed_filter, target)
 
     assert warmed_threshold == approx(cold_threshold)
     assert [item.hash_value for item in warmed_results] == [item.hash_value for item in cold_results]
@@ -143,9 +153,9 @@ def test_threshold_is_independent_of_prior_queries() -> None:
 def test_threshold_statistics_use_constant_space_and_record_effective_threshold() -> None:
     threshold_filter = DynamicThresholdFilter()
 
-    _filtered, threshold = threshold_filter.filter(
+    _filtered, threshold = _filter_with_threshold(
+        threshold_filter,
         _build_results([0.90, 0.88, 0.40, 0.39]),
-        return_threshold=True,
     )
     statistics = threshold_filter.get_statistics()["statistics"]
 

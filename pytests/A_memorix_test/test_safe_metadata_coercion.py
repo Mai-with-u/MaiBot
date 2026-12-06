@@ -1,8 +1,10 @@
 from types import SimpleNamespace
+from typing import Any, Dict, cast
 
 import pytest
 
 from src.A_memorix.core.retrieval.dual_path import DualPathRetriever, RetrievalResult
+from src.A_memorix.core.storage.metadata_store import MetadataStore
 from src.A_memorix.core.utils.metadata import coerce_metadata_dict
 from src.A_memorix.core.utils.person_profile_service import PersonProfileService
 from src.A_memorix.core.utils.search_execution_service import SearchExecutionRequest, SearchExecutionService
@@ -39,7 +41,7 @@ class FakeMetadataStore:
 
 
 def test_person_fact_evidence_ignores_non_dict_metadata():
-    service = PersonProfileService(metadata_store=FakeMetadataStore(), retriever=None)
+    service = PersonProfileService(metadata_store=cast(MetadataStore, FakeMetadataStore()), retriever=None)
 
     evidence = service._collect_person_fact_evidence("person-1")
 
@@ -53,7 +55,7 @@ def test_search_serialization_ignores_non_dict_metadata():
         score=1.0,
         result_type="paragraph",
         source="test",
-        metadata=["not", "a", "dict"],
+        metadata=cast(Dict[str, Any], ["not", "a", "dict"]),
     )
 
     payload = SearchExecutionService.to_serializable_results([item])
@@ -68,7 +70,7 @@ def test_dual_path_clone_ignores_non_dict_metadata():
         score=1.0,
         result_type="relation",
         source="test",
-        metadata=["not", "a", "dict"],
+        metadata=cast(Dict[str, Any], ["not", "a", "dict"]),
     )
 
     cloned = DualPathRetriever._clone_retrieval_result(item)
@@ -78,17 +80,29 @@ def test_dual_path_clone_ignores_non_dict_metadata():
 
 def test_dual_path_graph_merge_ignores_non_dict_metadata():
     retriever = object.__new__(DualPathRetriever)
-    retriever.metadata_store = SimpleNamespace(
-        get_paragraphs_by_relation_hashes=lambda relation_hashes: {
-            relation_hash: [] for relation_hash in relation_hashes
-        }
+    retriever.metadata_store = cast(
+        MetadataStore,
+        SimpleNamespace(
+            get_paragraphs_by_relation_hashes=lambda relation_hashes: {
+                relation_hash: [] for relation_hash in relation_hashes
+            }
+        ),
     )
     retriever._build_minmax_score_map = lambda results: {item.hash_value: 1.0 for item in results}
 
     merged = DualPathRetriever._merge_relation_results_graph_enhanced(
         retriever,
         [RetrievalResult("relation-1", "a likes b", 1.0, "relation", "vector", {})],
-        [RetrievalResult("relation-1", "a likes b", 0.5, "relation", "sparse", ["not", "a", "dict"])],
+        [
+            RetrievalResult(
+                "relation-1",
+                "a likes b",
+                0.5,
+                "relation",
+                "sparse",
+                cast(Dict[str, Any], ["not", "a", "dict"]),
+            )
+        ],
         [],
     )
 
