@@ -17,22 +17,75 @@ logger = get_logger("webui.websocket")
 
 _SEND_QUEUE_MAXSIZE = 1024
 _DROPPABLE_FRAME_DOMAINS = {"logs", "maisaka_monitor", "plugin_progress"}
+_NON_DROPPABLE_EVENTS = {
+    "snapshot",
+    "planner.reset",
+    "planner.finalized",
+    "sessions.snapshot",
+    "stage.snapshot",
+    "subagent.history",
+}
+_PLUGIN_PROGRESS_TERMINAL_STAGES = {
+    "completed",
+    "success",
+    "failed",
+    "error",
+    "cancelled",
+    "done",
+    "idle",
+}
+
+
+class _BoundedSendQueue(asyncio.Queue[Optional[Dict[str, Any]]]):
+    """带保序可丢弃帧淘汰的出站队列，不打乱非可丢弃帧的因果顺序。"""
+
+    def drop_oldest_droppable(self) -> bool:
+        buf = self._queue  # type: ignore[attr-defined]
+        if not buf:
+            return False
+        if _is_droppable_frame(buf[0]):
+            self.get_nowait()
+            self.task_done()
+            return True
+        for idx, item in enumerate(buf):
+            if _is_droppable_frame(item):
+                del buf[idx]
+                self.task_done()
+                return True
+        return False
 
 
 def _create_send_queue() -> "asyncio.Queue[Optional[Dict[str, Any]]]":
     """每条连接的出站队列有硬上限，慢客户端不能无限堆积帧。"""
 
-    return asyncio.Queue(maxsize=_SEND_QUEUE_MAXSIZE)
+    return _BoundedSendQueue(maxsize=_SEND_QUEUE_MAXSIZE)
 
 
 def _is_droppable_frame(message: Optional[Dict[str, Any]]) -> bool:
-    """只丢弃日志和监控这类可重建的高频帧，响应和心跳必须保留。"""
+    """只丢弃实时日志和过程态监控帧；响应、心跳、初始快照、重放页、重置与终态帧必须保留。"""
 
     if not isinstance(message, dict):
         return False
     if message.get("op") in {"response", "pong"}:
         return False
-    return message.get("domain") in _DROPPABLE_FRAME_DOMAINS
+    domain = message.get("domain")
+    if domain not in _DROPPABLE_FRAME_DOMAINS:
+        return False
+    if message.get("event") in _NON_DROPPABLE_EVENTS:
+        return False
+    data = message.get("data")
+    if isinstance(data, dict):
+        if data.get("replayed") is True:
+            return False
+        if domain == "plugin_progress":
+            progress = data.get("progress")
+            if isinstance(progress, dict) and (
+                progress.get("stage") in _PLUGIN_PROGRESS_TERMINAL_STAGES
+                or progress.get("error") is not None
+                or progress.get("progress") == 100
+            ):
+                return False
+    return True
 
 
 @dataclass
@@ -286,13 +339,25 @@ class UnifiedWebSocketManager:
                 queue.put_nowait(message)
                 return
             except asyncio.QueueFull:
+                if message is None:
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    continue
+                if isinstance(queue, _BoundedSendQueue):
+                    if queue.drop_oldest_droppable():
+                        continue
+                    if _is_droppable_frame(message):
+                        return
+                    self._schedule_cleanup(connection.connection_id)
+                    return
                 try:
                     oldest = queue.get_nowait()
                 except asyncio.QueueEmpty:
-                    if message is not None:
-                        self._schedule_cleanup(connection.connection_id)
+                    self._schedule_cleanup(connection.connection_id)
                     return
-                if message is None or _is_droppable_frame(oldest):
+                if _is_droppable_frame(oldest):
                     continue
                 try:
                     queue.put_nowait(oldest)

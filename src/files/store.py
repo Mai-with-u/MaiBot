@@ -345,20 +345,29 @@ class FileStore:
             session.add(asset)
 
     def read_bytes(self, file_ref: str, session_id: Optional[str], *, admin: bool = False) -> bytes:
-        # 哈希在写事务之外计算，避免大文件校验占住 SQLite 写锁。
-        with Session(self.engine, expire_on_commit=False) as session:
+        # 持读计数租约期间释放 SQLite 写锁做磁盘读取与 SHA-256 校验，既不占写锁又防止并发清理删掉原件。
+        with self.transaction() as session:
             asset = self._get(session, file_ref, session_id, admin)
             if asset.state != "ready":
                 raise FileNotFoundError("附件内容尚未就绪")
             expected_size, expected_hash = asset.size, asset.sha256
-        data = self.path(file_ref).read_bytes()
-        if len(data) != expected_size or hashlib.sha256(data).hexdigest() != expected_hash:
-            raise RuntimeError("附件内容校验失败")
-        with self.transaction() as session:
-            asset = self._get(session, file_ref, session_id, admin)
-            asset.accessed_at = time.time()
+            asset.open_readers += 1
             session.add(asset)
-        return data
+        succeeded = False
+        try:
+            data = self.path(file_ref).read_bytes()
+            if len(data) != expected_size or hashlib.sha256(data).hexdigest() != expected_hash:
+                raise RuntimeError("附件内容校验失败")
+            succeeded = True
+            return data
+        finally:
+            with self.transaction() as session:
+                asset = session.get(FileAsset, file_ref)
+                if asset is not None:
+                    asset.open_readers = max(0, asset.open_readers - 1)
+                    if succeeded and asset.state != "deleted":
+                        asset.accessed_at = time.time()
+                    session.add(asset)
 
     def record_parse(self, file_ref: str, encoding: str, error: str = "") -> None:
         with self.transaction() as session:

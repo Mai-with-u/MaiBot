@@ -1,5 +1,6 @@
 from collections import OrderedDict
-from typing import Dict, Optional
+from contextlib import asynccontextmanager
+from typing import AsyncIterator, Dict, Optional
 
 import asyncio
 import time
@@ -44,6 +45,7 @@ class HeartflowManager:
     ) -> None:
         self.heartflow_chat_list: OrderedDict[str, MaisakaHeartFlowChatting] = OrderedDict()
         self._chat_create_locks: Dict[str, asyncio.Lock] = {}
+        self._chat_lock_refs: Dict[str, int] = {}
         self._chat_last_active_at: Dict[str, float] = {}
         self._stopping = False
         self.max_active_chats = max_active_chats
@@ -51,6 +53,23 @@ class HeartflowManager:
         self.active_retention_seconds = active_retention_seconds
         self.idle_sweep_interval_seconds = idle_sweep_interval_seconds
         self._idle_sweep_task: Optional[asyncio.Task[None]] = None
+
+    @asynccontextmanager
+    async def _session_lock(self, session_id: str) -> AsyncIterator[None]:
+        """按会话串行化创建与淘汰，引用归零且会话不活跃时回收锁对象。"""
+        lock = self._chat_create_locks.setdefault(session_id, asyncio.Lock())
+        self._chat_lock_refs[session_id] = self._chat_lock_refs.get(session_id, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._chat_lock_refs.get(session_id, 1) - 1
+            if remaining <= 0:
+                self._chat_lock_refs.pop(session_id, None)
+                if session_id not in self.heartflow_chat_list:
+                    self._chat_create_locks.pop(session_id, None)
+            else:
+                self._chat_lock_refs[session_id] = remaining
 
     async def get_or_create_heartflow_chat(self, session_id: str) -> MaisakaHeartFlowChatting:
         """获取或创建指定会话对应的 Maisaka runtime。"""
@@ -63,8 +82,8 @@ class HeartflowManager:
                 self._touch_chat(session_id)
                 return chat
 
-            create_lock = self._chat_create_locks.setdefault(session_id, asyncio.Lock())
-            async with create_lock:
+            created_new = False
+            async with self._session_lock(session_id):
                 self._ensure_running()
                 self._ensure_chat_online(session_id)
                 if chat := self.heartflow_chat_list.get(session_id):
@@ -81,10 +100,19 @@ class HeartflowManager:
 
                 new_chat = MaisakaHeartFlowChatting(session_id=session_id)
                 await new_chat.start()
+                try:
+                    self._ensure_running()
+                    self._ensure_chat_online(session_id)
+                except BaseException:
+                    await new_chat.stop()
+                    raise
                 self.heartflow_chat_list[session_id] = new_chat
                 self._touch_chat(session_id)
+                created_new = True
+
+            if created_new:
                 await self._evict_over_limit_chats(protected_session_id=session_id)
-                return new_chat
+            return new_chat
         except ChatPausedError:
             raise
         except HeartflowPolicyDeniedError as exc:
@@ -107,28 +135,31 @@ class HeartflowManager:
     async def stop_migrating_chats(self, session_ids: set[str]) -> None:
         """仅停止迁移双方，保留其他聊天流及其任务。"""
         for session_id in session_ids:
-            lock = self._chat_create_locks.get(session_id)
-            if lock is not None:
-                async with lock:
-                    pass
-            chat = self.heartflow_chat_list.get(session_id)
-            if chat is not None:
-                await chat.stop()
-                self.heartflow_chat_list.pop(session_id, None)
+            async with self._session_lock(session_id):
+                chat = self.heartflow_chat_list.pop(session_id, None)
                 self._chat_last_active_at.pop(session_id, None)
+                if chat is not None:
+                    await chat.stop()
 
     async def stop_paused_chats(self) -> None:
         """等待在途创建结束，再停止暂停会话的思考、回复和唤醒任务。"""
-        for lock in list(self._chat_create_locks.values()):
-            async with lock:
-                pass
-        for session_id, chat in list(self.heartflow_chat_list.items()):
-            if not chat_pause_state.is_paused(session_id, chat.chat_stream.is_group_session):
-                continue
-            # 不清空聊天历史；停止失败必须暴露，不能报告暂停成功。
-            await chat.stop()
-            self.heartflow_chat_list.pop(session_id, None)
-            self._chat_last_active_at.pop(session_id, None)
+        candidate_ids = set(self._chat_create_locks.keys()) | set(self.heartflow_chat_list.keys())
+        for session_id in candidate_ids:
+            async with self._session_lock(session_id):
+                chat = self.heartflow_chat_list.get(session_id)
+                if chat is None or not chat_pause_state.is_paused(session_id, chat.chat_stream.is_group_session):
+                    continue
+                # 先摘除再停止，防止无锁快路径拿到正在停止的实例；停止失败则回滚登记以便重试。
+                self.heartflow_chat_list.pop(session_id, None)
+                prev_active = self._chat_last_active_at.pop(session_id, None)
+                try:
+                    await chat.stop()
+                except BaseException:
+                    if session_id not in self.heartflow_chat_list:
+                        self.heartflow_chat_list[session_id] = chat
+                        if prev_active is not None:
+                            self._chat_last_active_at[session_id] = prev_active
+                    raise
 
     def _ensure_running(self) -> None:
         if self._stopping:
@@ -149,6 +180,7 @@ class HeartflowManager:
         self.heartflow_chat_list.clear()
         self._chat_last_active_at.clear()
         self._chat_create_locks.clear()
+        self._chat_lock_refs.clear()
 
     def _touch_chat(self, session_id: str) -> None:
         """记录会话最近活跃时间，并维护心流实例的 LRU 顺序。"""
@@ -236,22 +268,28 @@ class HeartflowManager:
         return None
 
     async def _evict_chat(self, session_id: str, *, reason: str) -> None:
-        """停止并移除指定会话的心流实例，再级联清掉会话侧缓存。"""
-        chat = self.heartflow_chat_list.pop(session_id, None)
-        self._chat_last_active_at.pop(session_id, None)
-        try:
-            if chat is not None and reason in {"clear_context_command", "adapter_policy_block"}:
-                await focus_mode_manager.clear_context(session_id)
-        finally:
+        """在会话锁保护下停止并移除心流实例，防止与并发重建重叠或误清新建实例缓存。"""
+        async with self._session_lock(session_id):
+            if reason == "idle_sweep":
+                last_active = self._chat_last_active_at.get(session_id, 0.0)
+                if session_id in self.heartflow_chat_list and last_active > time.time() - self.active_retention_seconds:
+                    return
+            chat = self.heartflow_chat_list.pop(session_id, None)
+            self._chat_last_active_at.pop(session_id, None)
+            if chat is None and reason != "clear_context_command":
+                return
             try:
-                if chat is not None:
-                    await chat.stop()
-                    logger.info(f"已淘汰心流聊天 {session_id}: reason={reason}")
+                if chat is not None and reason in {"clear_context_command", "adapter_policy_block"}:
+                    await focus_mode_manager.clear_context(session_id)
             finally:
-                self._chat_create_locks.pop(session_id, None)
-                tool_result_store.clear_session(session_id)
-                replyer_manager.evict(session_id)
-                chat_manager.evict_last_message(session_id)
+                try:
+                    if chat is not None:
+                        await chat.stop()
+                        logger.info(f"已淘汰心流聊天 {session_id}: reason={reason}")
+                finally:
+                    tool_result_store.clear_session(session_id)
+                    replyer_manager.evict(session_id)
+                    chat_manager.evict_last_message(session_id)
 
     async def clear_chat_history_context(self, session_id: str) -> bool:
         """停止并移除当前会话运行时，使其短期历史上下文立即失效。"""

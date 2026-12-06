@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -25,9 +26,30 @@ from .identity import alias_cache_loaded, person_id_for, resolve_person_id, reso
 
 logger = get_logger("person_info")
 
+
+@dataclass(frozen=True, slots=True)
+class _KnownPersonSnapshot:
+    nickname: str
+    person_name: Optional[str]
+    individual_id: str
+    know_times: int
+    know_since: Optional[float]
+    last_know: Optional[float]
+    cards: Dict[str, str]
+
+
 _KNOWN_PERSON_CACHE_LIMIT = 10_000
-_KNOWN_PERSON_CACHE: OrderedDict[str, Tuple[str, Dict[str, str]]] = OrderedDict()
+_KNOWN_PERSON_CACHE: OrderedDict[str, _KnownPersonSnapshot] = OrderedDict()
 _known_person_cache_lock = threading.Lock()
+
+
+def invalidate_known_person_cache(person_id: Optional[str] = None) -> None:
+    """使指定人物或全部已认识人物的内存注册缓存失效。"""
+    with _known_person_cache_lock:
+        if person_id is None:
+            _KNOWN_PERSON_CACHE.clear()
+        else:
+            _KNOWN_PERSON_CACHE.pop(person_id, None)
 
 
 def _group_cards_from_list(group_cardname_list: List[dict[str, str]]) -> Dict[str, str]:
@@ -40,16 +62,30 @@ def _group_cards_from_list(group_cardname_list: List[dict[str, str]]) -> Dict[st
     return cards
 
 
-def _store_known_person(person_id: str, nickname: str, cards: Dict[str, str]) -> None:
+def _store_known_person(snapshot_id: str, snapshot: _KnownPersonSnapshot) -> None:
     with _known_person_cache_lock:
-        _KNOWN_PERSON_CACHE[person_id] = (nickname, dict(cards))
-        _KNOWN_PERSON_CACHE.move_to_end(person_id)
+        _KNOWN_PERSON_CACHE[snapshot_id] = snapshot
+        _KNOWN_PERSON_CACHE.move_to_end(snapshot_id)
         while len(_KNOWN_PERSON_CACHE) > _KNOWN_PERSON_CACHE_LIMIT:
             _KNOWN_PERSON_CACHE.popitem(last=False)
 
 
 def _remember_known_person(person: "Person") -> None:
-    _store_known_person(person.person_id, person.nickname, _group_cards_from_list(person.group_cardname_list))
+    if not person.is_known:
+        invalidate_known_person_cache(person.person_id)
+        return
+    _store_known_person(
+        person.person_id,
+        _KnownPersonSnapshot(
+            nickname=person.nickname,
+            person_name=person.person_name if person.person_name is not None else person.nickname,
+            individual_id=person.individual_id,
+            know_times=person.know_times,
+            know_since=person.know_since,
+            last_know=person.last_know,
+            cards=_group_cards_from_list(person.group_cardname_list),
+        ),
+    )
 
 
 def _registration_unchanged(
@@ -63,8 +99,8 @@ def _registration_unchanged(
         if cached is None:
             return False
         _KNOWN_PERSON_CACHE.move_to_end(person_id)
-        cached_nickname, cards = cached
-        cards = dict(cards)
+        cached_nickname = cached.nickname
+        cards = dict(cached.cards)
     if cached_nickname != nickname:
         return False
     if group_id and group_nick_name:
@@ -77,19 +113,23 @@ def _person_from_registration_cache(cls: type, platform: str, user_id: str, pers
         cached = _KNOWN_PERSON_CACHE.get(person_id)
         if cached is None:
             return None
-        cached_nickname, cards = cached
-        cards = dict(cards)
+        cards = dict(cached.cards)
     person = cls.__new__(cls)
-    person._loaded_individual_profile = None
     person.person_id = person_id
     person.platform = platform
     person.user_id = user_id
-    person.nickname = cached_nickname
+    person.nickname = cached.nickname
     person.is_known = True
-    person.person_name = cached_nickname
-    person.know_times = 0
-    person.know_since = None
-    person.last_know = None
+    person.person_name = cached.person_name
+    person.individual_id = cached.individual_id
+    person._loaded_individual_profile = (
+        (cached.individual_id, cached.person_name, True)
+        if cached.individual_id and cached.person_name is not None
+        else None
+    )
+    person.know_times = cached.know_times
+    person.know_since = cached.know_since
+    person.last_know = cached.last_know
     person.group_cardname_list = [
         {"group_id": group_id, "group_cardname": cardname} for group_id, cardname in cards.items()
     ]
@@ -291,6 +331,7 @@ class Person:
 
         # 设置基本属性
         person._loaded_individual_profile = None
+        person.individual_id = ""
         person.person_id = person_id
         person.platform = platform
         person.user_id = user_id
@@ -353,6 +394,7 @@ class Person:
         # 使用统一的机器人识别函数（支持多平台，包括 WebUI）
         if self._is_bot_self(platform, user_id):
             self.is_known = True
+            self.individual_id = ""
             self.person_id = get_person_id(platform, user_id)
             self.user_id = user_id
             self.platform = platform
@@ -363,6 +405,7 @@ class Person:
 
         self.user_id = ""
         self.platform = ""
+        self.individual_id = ""
 
         if person_id:
             self.person_id = resolve_person_id(person_id)

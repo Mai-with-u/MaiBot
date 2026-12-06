@@ -22,6 +22,7 @@ from src.person_info.individual import (
     preview_individual_merge,
     profile_of,
 )
+from src.person_info.person_info import invalidate_known_person_cache
 
 logger = get_logger("webui.person")
 
@@ -323,6 +324,7 @@ def update_person(
             session.add(db_person)
             data = person_to_response(db_person)
 
+        invalidate_known_person_cache(person_id)
         logger.info(f"人物信息已更新: {person_id}, 字段: {list(update_data.keys())}")
 
         return PersonUpdateResponse(success=True, message=f"成功更新 {len(update_data)} 个字段", data=data)
@@ -357,6 +359,7 @@ def delete_person(person_id: str) -> PersonDeleteResponse:
 
             session.exec(delete(PersonInfo).where(col(PersonInfo.person_id) == person_id))
 
+        invalidate_known_person_cache(person_id)
         logger.info(f"人物信息已删除: {person_id} ({person_name})")
 
         return PersonDeleteResponse(success=True, message=f"成功删除人物信息: {person_name}")
@@ -440,6 +443,7 @@ def batch_delete_persons(
                     ).first()
                     if person:
                         session.exec(delete(PersonInfo).where(col(PersonInfo.person_id) == person_id))
+                        invalidate_known_person_cache(person_id)
                         deleted_count += 1
                         logger.info(f"批量删除: {person_id}")
                     else:

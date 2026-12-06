@@ -255,6 +255,9 @@ def execute(plan: Dict[str, Any], *, expected_root: Path) -> Path:
             conn.execute("INSERT OR REPLACE INTO person_identity_state VALUES (1, ?)", (fresh["aliases"]["after"],))
             conn.commit()
             invalidate_alias_cache()
+            from src.person_info.person_info import invalidate_known_person_cache
+
+            invalidate_known_person_cache()
         except BaseException:
             conn.rollback()
             state["status"] = "failed"

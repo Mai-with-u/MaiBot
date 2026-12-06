@@ -28,19 +28,21 @@ class AliasMap(dict):
 _alias_cache_lock = threading.Lock()
 _alias_cache_value: Optional[AliasMap] = None
 _alias_cache_db_path: Optional[Path] = None
+_alias_cache_path: Optional[Path] = None
 _alias_cache_loaded_at: float = 0.0
-_alias_cache_mtime_ns: Optional[int] = None
+_alias_cache_signature: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = None
 _ALIAS_CACHE_REFRESH_SECONDS = 2.0
 
 
 def invalidate_alias_cache() -> None:
     """丢弃进程内别名缓存，下次解析重新读取。"""
-    global _alias_cache_value, _alias_cache_db_path, _alias_cache_loaded_at, _alias_cache_mtime_ns
+    global _alias_cache_value, _alias_cache_db_path, _alias_cache_path, _alias_cache_loaded_at, _alias_cache_signature
     with _alias_cache_lock:
         _alias_cache_value = None
         _alias_cache_db_path = None
+        _alias_cache_path = None
         _alias_cache_loaded_at = 0.0
-        _alias_cache_mtime_ns = None
+        _alias_cache_signature = None
 
 
 def alias_cache_loaded() -> bool:
@@ -55,10 +57,17 @@ def person_id_for(platform: str, user_id: str) -> str:
     return hashlib.md5(f"{normalized_platform}_{user_id}".encode()).hexdigest()
 
 
-def _database_mtime_ns(database: Path) -> Optional[int]:
-    if not database.exists():
+def _file_mtime_ns(target: Path) -> Optional[int]:
+    try:
+        return target.stat().st_mtime_ns
+    except OSError:
         return None
-    return database.stat().st_mtime_ns
+
+
+def _alias_source_signature(path: Path, database: Path) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    """同时追踪主库、WAL 日志和回退 JSON 的修改时间，防止 WAL 未 checkpoint 或纯文件模式下漏刷新。"""
+    wal_path = database.with_name(database.name + "-wal")
+    return (_file_mtime_ns(database), _file_mtime_ns(wal_path), _file_mtime_ns(path))
 
 
 def _read_aliases(path: Path, database: Path) -> AliasMap:
@@ -75,22 +84,24 @@ def _read_aliases(path: Path, database: Path) -> AliasMap:
 
 
 def load_aliases(path: Path) -> AliasMap:
-    global _alias_cache_value, _alias_cache_db_path, _alias_cache_loaded_at, _alias_cache_mtime_ns
-    database = (path.parent / "MaiBot.db").resolve()
+    global _alias_cache_value, _alias_cache_db_path, _alias_cache_path, _alias_cache_loaded_at, _alias_cache_signature
+    resolved_path = path.resolve()
+    database = (resolved_path.parent / "MaiBot.db").resolve()
     now = time.monotonic()
     with _alias_cache_lock:
         cached = _alias_cache_value
-        if cached is not None and _alias_cache_db_path == database:
+        if cached is not None and _alias_cache_db_path == database and _alias_cache_path == resolved_path:
             if now - _alias_cache_loaded_at < _ALIAS_CACHE_REFRESH_SECONDS:
                 return cached
-            if _database_mtime_ns(database) == _alias_cache_mtime_ns:
+            if _alias_source_signature(resolved_path, database) == _alias_cache_signature:
                 _alias_cache_loaded_at = now
                 return cached
-        loaded = _read_aliases(path, database)
+        loaded = _read_aliases(resolved_path, database)
         _alias_cache_value = loaded
         _alias_cache_db_path = database
+        _alias_cache_path = resolved_path
         _alias_cache_loaded_at = now
-        _alias_cache_mtime_ns = _database_mtime_ns(database)
+        _alias_cache_signature = _alias_source_signature(resolved_path, database)
         return loaded
 
 

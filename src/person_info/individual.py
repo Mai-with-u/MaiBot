@@ -180,4 +180,8 @@ def merge_individuals(
             raise LookupError("来源人物不存在")
         session.delete(source)
     session.flush()
+    from src.person_info.person_info import invalidate_known_person_cache
+
+    for merged_person_id in expected_members:
+        invalidate_known_person_cache(merged_person_id)
     return target
