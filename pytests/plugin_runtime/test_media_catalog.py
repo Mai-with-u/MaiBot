@@ -3,7 +3,10 @@
 from base64 import b64decode
 from contextlib import contextmanager
 from hashlib import sha256
+from typing import Protocol, cast
 from unittest.mock import patch
+
+from sqlalchemy import Table
 
 from sqlmodel import Session, create_engine
 import asyncio
@@ -15,10 +18,14 @@ from src.common.utils import image_path
 from src.plugin_runtime.capabilities import media
 
 
+class _SQLModelTable(Protocol):
+    __table__: Table
+
+
 @pytest.fixture
 def catalog(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{(tmp_path / 'images.db').as_posix()}")
-    Images.__table__.create(engine)
+    cast(_SQLModelTable, Images).__table__.create(engine)
 
     @contextmanager
     def session():

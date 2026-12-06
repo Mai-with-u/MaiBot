@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Optional, Sequence, cast
 from unittest.mock import AsyncMock
 
 import asyncio
@@ -22,6 +23,8 @@ from src.plugin_runtime.host.event_dispatcher import EventDispatcher
 from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult, HookDispatcher
 from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.host.rpc_server import RPCServer
+from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
+from src.plugin_runtime.transport.base import Connection, TransportServer
 
 
 def _session_with_image(binary_data: bytes, binary_hash: str = "cleared-image-hash") -> tuple[SessionMessage, ImageComponent]:
@@ -82,7 +85,9 @@ def test_cleared_image_binary_is_not_reread_from_disk(monkeypatch: pytest.Monkey
     )
 
     assert component.binary_data == b""
-    assert "binary_data_base64" not in payload["raw_message"][0]
+    raw_message = payload.get("raw_message")
+    assert raw_message is not None
+    assert "binary_data_base64" not in raw_message[0]
 
 
 @pytest.mark.asyncio
@@ -129,8 +134,8 @@ async def test_after_process_modified_message_is_returned_and_unmodified_is_not(
 async def test_send_request_cancellation_clears_pending() -> None:
     """CancelledError 必须清掉 pending future 与诊断元数据。"""
 
-    server = RPCServer(transport=SimpleNamespace(), host_version="1.0.0")
-    server._connection = SimpleNamespace(is_closed=False)
+    server = RPCServer(transport=cast(TransportServer, SimpleNamespace()), host_version="1.0.0")
+    server._connection = cast(Optional[Connection], SimpleNamespace(is_closed=False))
 
     async def _enqueue(_conn: object, _data: bytes) -> None:
         return None
@@ -184,7 +189,11 @@ async def test_half_open_cancelled_probe_does_not_stick(monkeypatch: pytest.Monk
         invoke_plugin=_cancelled,
     )
     with pytest.raises(asyncio.CancelledError):
-        await HookDispatcher().invoke_hook("demo.hook", supervisors=[supervisor], payload={})
+        await HookDispatcher().invoke_hook(
+            "demo.hook",
+            supervisors=cast(Optional[Sequence[PluginRunnerSupervisor]], [supervisor]),
+            payload={},
+        )
 
     retried = breaker.try_acquire("demo.plugin", "demo.plugin.handler", "hook:demo.hook")
     assert retried.allowed
@@ -200,7 +209,7 @@ async def test_half_open_cancelled_probe_does_not_stick(monkeypatch: pytest.Monk
     )
     _open_then_half_open(breaker)
     with pytest.raises(asyncio.CancelledError):
-        await EventDispatcher(event_registry).dispatch_event("on_message", supervisor)
+        await EventDispatcher(event_registry).dispatch_event("on_message", cast(PluginRunnerSupervisor, supervisor))
 
     retried_event = breaker.try_acquire("demo.plugin", "demo.plugin.on_event", "event:on_message")
     assert retried_event.allowed

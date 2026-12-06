@@ -2,8 +2,10 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 from unittest.mock import AsyncMock, Mock
+
+from maibot_sdk.context import PluginContext
 
 import signal
 import sqlite3
@@ -12,8 +14,10 @@ import time
 import pytest
 
 from src.plugin_runtime.protocol.envelope import Envelope, MessageType
+from src.plugin_runtime.runner.plugin_loader import PluginLoader
 from src.plugin_runtime.runner.runner_main import PluginRunner
 from src.plugins.built_in.chinese_typo.typo_generator import ChineseTypoGenerator
+from src.plugins.built_in.telegram_adapter.api import TelegramClient
 from src.plugins.built_in.telegram_adapter.plugin import TelegramAdapterPlugin
 from src.plugins.built_in.telegram_adapter.storage import AdapterStore
 
@@ -50,7 +54,7 @@ def test_telegram_store_reuses_one_connection(tmp_path: Path, monkeypatch: pytes
     connections: List[sqlite3.Connection] = []
     real_connect = sqlite3.connect
 
-    def _connect(path: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+    def _connect(path: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
         connection = real_connect(path, *args, **kwargs)
         connections.append(connection)
         return connection
@@ -81,14 +85,14 @@ def test_telegram_store_reuses_one_connection(tmp_path: Path, monkeypatch: pytes
 async def test_non_telegram_reply_hook_skips_stream_query() -> None:
     plugin = TelegramAdapterPlugin()
     plugin._ready = True
-    plugin._client = object()
+    plugin._client = cast(Optional[TelegramClient], object())
     plugin._account_id = "bot"
     streams = AsyncMock(return_value=[])
-    plugin._set_context(SimpleNamespace(
+    plugin._set_context(cast(PluginContext, SimpleNamespace(
         logger=Mock(),
         chat=SimpleNamespace(get_all_streams=streams),
         paths=SimpleNamespace(data_dir=Path("/tmp")),
-    ))
+    )))
     assert (await plugin.on_reply_generation(session_id="qq-session", platform="qq"))["action"] == "continue"
     assert (await plugin.on_reply_generation(session_id="webui-private"))["action"] == "continue"
     streams.assert_not_awaited()
@@ -137,7 +141,9 @@ async def test_runner_skips_debug_log_and_drops_button_locks(
 
     provider = _PetButtonProvider()
     meta = SimpleNamespace(instance=provider, config_error="")
-    runner._loader = SimpleNamespace(get_plugin=lambda plugin_id: meta if plugin_id == "test.pet" else None)
+    runner._loader = cast(
+        PluginLoader, SimpleNamespace(get_plugin=lambda plugin_id: meta if plugin_id == "test.pet" else None),
+    )
     ghost = await runner._handle_desktop_pet_buttons(_button_request("ghost"))
     assert ghost.error
     assert ("test.pet", "ghost") not in runner._desktop_pet_button_locks

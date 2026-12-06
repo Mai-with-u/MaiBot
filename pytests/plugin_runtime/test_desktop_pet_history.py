@@ -43,7 +43,9 @@ async def test_history_reuses_monitor_cursor_and_only_resolves_owner_sessions(mo
         platform=INTERNAL_CHAT_PLATFORM, target_id=INTERNAL_CHAT_USER_ID, chat_type="private",
     )
     load.assert_called_once_with(session_id="owner-session", before_event_id=0)
-    response = command.await_args.args[0]
+    first_call = command.await_args
+    assert first_call is not None
+    response = first_call.args[0]
     assert response["cursors"] == {"owner-session": 20}
     assert response["has_more"]
     assert response["items"] == [{"id": "reply", "who": "mai",
@@ -53,7 +55,9 @@ async def test_history_reuses_monitor_cursor_and_only_resolves_owner_sessions(mo
     load.return_value = event_store.MonitorEventPage(events=[], oldest_event_id=0, has_more=False)
     await service._publish_history({"request_id": "older", "cursors": {"owner-session": 20, "other": 99}})
     load.assert_called_once_with(session_id="owner-session", before_event_id=20)
-    assert command.await_args.args[0]["has_more"] is False
+    older_call = command.await_args
+    assert older_call is not None
+    assert older_call.args[0]["has_more"] is False
 
 
 @pytest.mark.asyncio
@@ -64,7 +68,9 @@ async def test_history_failure_is_reported_without_advancing_cursor(monkeypatch)
     monkeypatch.setattr(chat_manager, "resolve_session_ids_by_target", Mock(return_value={"owner-session"}))
     monkeypatch.setattr(event_store, "load_session_event_page", Mock(side_effect=RuntimeError("database unavailable")))
     await service._publish_history({"request_id": "failed", "cursors": {"owner-session": 20}})
-    assert command.await_args.args[0] == {
+    failed_call = command.await_args
+    assert failed_call is not None
+    assert failed_call.args[0] == {
         "type": "history", "request_id": "failed", "error": "database unavailable",
     }
 

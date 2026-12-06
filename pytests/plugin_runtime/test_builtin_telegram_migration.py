@@ -73,7 +73,9 @@ async def test_migrate_telegram_keeps_config_and_database(
     restored = AdapterStore(target)
     assert await restored.topic_name("bot", "-123", 42) == "原话题"
     assert await restored.sticker("bot", "hash") == "file-id"
-    assert (await restored.failed_update("bot", 100))["update"]["message"] == "original"
+    failed = await restored.failed_update("bot", 100)
+    assert failed is not None
+    assert failed["update"]["message"] == "original"
     with sqlite3.connect(target) as db:
         assert db.execute("SELECT offset FROM cursors WHERE account = 'bot'").fetchone() == (101,)
     assert migrate_telegram_adapter() is None

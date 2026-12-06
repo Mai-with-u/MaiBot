@@ -1,5 +1,8 @@
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
+
+from maibot_sdk.context import PluginContext
 
 import base64
 import hashlib
@@ -30,7 +33,7 @@ def file_segment(binary=b"hello", name="测试.txt", kind="file"):
 def adapter():
     plugin = QQOfficialAdapterPlugin()
     plugin._plugin_config_instance = AdapterSettings()
-    plugin._set_context(SimpleNamespace(logger=logging.getLogger("qq-file-test")))
+    plugin._set_context(cast(PluginContext, SimpleNamespace(logger=logging.getLogger("qq-file-test"))))
     plugin._ready = True
     return plugin
 

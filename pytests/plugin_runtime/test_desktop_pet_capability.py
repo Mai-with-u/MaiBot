@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Optional, cast
 from unittest.mock import AsyncMock, Mock
 import asyncio
 import json
@@ -34,7 +35,9 @@ async def test_capability_permissions_and_validation(monkeypatch):
     control = AsyncMock(return_value={"ready": True})
     monkeypatch.setattr(desktop_pet.desktop_pet_service, "control", control)
     denied = await capability_service([]).handle_capability_request(request("say", {"text": "hi"}))
-    assert denied.error["code"] == "E_CAPABILITY_DENIED"
+    denied_error = denied.error
+    assert denied_error is not None
+    assert denied_error["code"] == "E_CAPABILITY_DENIED"
     control.assert_not_awaited()
 
     for action, args in [
@@ -80,7 +83,9 @@ async def test_restart_stops_ready_pet_before_starting_new_worker(monkeypatch):
     monkeypatch.setattr(service, "_stop", stop)
     monkeypatch.setattr(service, "_run", run)
     await service._reload(force_restart=True)
-    await service._worker
+    worker = service._worker
+    assert worker is not None
+    await worker
     assert events == ["stop", "start"]
     assert not service._closing
     assert service._active_mode == "local"
@@ -144,10 +149,10 @@ async def test_control_waits_for_ack_and_preserves_visibility_on_failure():
     service._ready = service._visible = True
     service._closing = False
     commands = asyncio.Queue()
-    service._process = SimpleNamespace(
+    service._process = cast(Optional[asyncio.subprocess.Process], SimpleNamespace(
         stdin=SimpleNamespace(write=lambda data: commands.put_nowait(json.loads(data)), drain=AsyncMock()),
         returncode=None,
-    )
+    ))
     task = asyncio.create_task(service.control("hide"))
     command = await asyncio.wait_for(commands.get(), 1)
     assert not task.done() and service.status()["visible"]
@@ -167,7 +172,9 @@ async def test_ack_timeout_cleans_pending_commands(monkeypatch):
     service = DesktopPetService()
     service._ready = True
     service._closing = False
-    service._process = SimpleNamespace(stdin=SimpleNamespace(write=lambda _: None, drain=AsyncMock()))
+    service._process = cast(
+        Optional[asyncio.subprocess.Process], SimpleNamespace(stdin=SimpleNamespace(write=lambda _: None, drain=AsyncMock())),
+    )
     monkeypatch.setattr(pet_module, "COMMAND_TIMEOUT", 0.01)
     with pytest.raises(TimeoutError):
         await service.control("hide")
@@ -221,7 +228,9 @@ async def test_shutdown_terminates_a_stuck_window(monkeypatch):
     worker = asyncio.create_task(asyncio.sleep(100))
     service._worker = worker
     closed = []
-    service._process = SimpleNamespace(stdin=SimpleNamespace(close=lambda: closed.append(True)))
+    service._process = cast(
+        Optional[asyncio.subprocess.Process], SimpleNamespace(stdin=SimpleNamespace(close=lambda: closed.append(True))),
+    )
     monkeypatch.setattr(pet_module, "STOP_TIMEOUT", 0.01)
     await service.stop()
     assert worker.cancelled() and closed == [True] and service._closing

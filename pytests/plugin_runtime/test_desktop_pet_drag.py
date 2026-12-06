@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import cast
 
 import json
 
@@ -6,12 +7,16 @@ import pytest
 
 from src.common import atomic_file
 from src.desktop_pet import pet_window
+from src.desktop_pet.todo_proxy import TodoProxy
 
 
 def make_api(tmp_path):
     events = []
     api = pet_window.PetApi(
-        SimpleNamespace(emit=events.append), None, tmp_path / "window.json", tmp_path / "requests",
+        cast(pet_window.Outbox, SimpleNamespace(emit=events.append)),
+        cast(TodoProxy, None),
+        tmp_path / "window.json",
+        tmp_path / "requests",
     )
     api._anchor = (300, 500)
     api._scale = 1.5

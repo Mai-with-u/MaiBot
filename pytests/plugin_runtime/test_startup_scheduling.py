@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from typing import List
+from typing import List, cast
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
@@ -9,13 +9,13 @@ import pytest
 from src.plugin_runtime.protocol.envelope import Envelope, MessageType, RunnerReadyPayload
 from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
 from src.plugin_runtime.runner import runner_main
-from src.plugin_runtime.runner.manifest_validator import ManifestValidator, PluginDependencyDefinition
-from src.plugin_runtime.runner.plugin_loader import PluginMeta
+from src.plugin_runtime.runner.manifest_validator import ManifestValidator, PluginDependencyDefinition, PluginManifest
+from src.plugin_runtime.runner.plugin_loader import PluginLoader, PluginMeta
 from src.plugin_runtime.runner.runner_main import PluginActivationStatus, PluginRunner
 
 
-def _meta(plugin_id: str, dependencies: List[str] | None = None, *, version_spec: str = ">=1.0.0"):
-    return SimpleNamespace(
+def _meta(plugin_id: str, dependencies: List[str] | None = None, *, version_spec: str = ">=1.0.0") -> PluginMeta:
+    return cast(PluginMeta, SimpleNamespace(
         plugin_id=plugin_id,
         plugin_dir="unused",
         version="1.0.0",
@@ -27,17 +27,17 @@ def _meta(plugin_id: str, dependencies: List[str] | None = None, *, version_spec
                 for dependency in dependencies or []
             ]
         ),
-    )
+    ))
 
 
 def _runner(monkeypatch, *, failed_imports=None):
     runner = PluginRunner("unused", "test", [])
-    runner._loader = SimpleNamespace(
+    runner._loader = cast(PluginLoader, SimpleNamespace(
         failed_plugins=failed_imports or {},
         manifest_validator=ManifestValidator(),
         purge_plugin_modules=lambda *args: None,
         set_loaded_plugin=Mock(),
-    )
+    ))
     monkeypatch.setattr(runner, "_prepare_plugin_activation", lambda meta: None)
     monkeypatch.setattr(runner._rpc_client, "send_event", AsyncMock())
     return runner
@@ -48,7 +48,7 @@ def _registration_meta(plugin_id="test.demo"):
         version="1.0.0", plugin_type="extension", capabilities=[], plugin_dependency_ids=[], plugin_dependencies=[],
         llm_provider_client_types=[], name="Demo",
     )
-    return PluginMeta(plugin_id, plugin_id, "", SimpleNamespace(), manifest)
+    return PluginMeta(plugin_id, plugin_id, "", SimpleNamespace(), cast(PluginManifest, manifest))
 
 
 @pytest.mark.asyncio
@@ -344,10 +344,10 @@ async def test_shutdown_waits_for_initialization_before_unloading(monkeypatch):
     loaded = []
     entered = asyncio.Event()
     release = asyncio.Event()
-    runner._loader = SimpleNamespace(
+    runner._loader = cast(PluginLoader, SimpleNamespace(
         discover_and_load=lambda *args, **kwargs: [meta],
         list_plugins=lambda: list(loaded), get_plugin=lambda plugin_id: meta,
-    )
+    ))
 
     async def initialize(plugins):
         entered.set()
@@ -395,7 +395,7 @@ async def test_shutdown_waits_for_initialization_before_unloading(monkeypatch):
 ])
 async def test_lifecycle_request_queued_behind_shutdown_is_rejected(monkeypatch, handler, method, payload):
     runner = PluginRunner("unused", "test", [])
-    runner._loader = SimpleNamespace(list_plugins=lambda: [])
+    runner._loader = cast(PluginLoader, SimpleNamespace(list_plugins=lambda: []))
     monkeypatch.setattr(runner, "_dump_inflight_debug", AsyncMock())
     await runner._lifecycle_lock.acquire()
     shutdown_request = Envelope(request_id=1, message_type=MessageType.REQUEST, method="plugin.shutdown")
@@ -441,7 +441,7 @@ async def test_invalid_registration_declaration_does_not_abort_other_plugins(mon
     if declaration == "components":
         bad.instance.get_components = Mock(side_effect=ValueError("bad components"))
     elif declaration == "providers":
-        bad.manifest.llm_provider_client_types = ["missing-provider"]
+        cast(SimpleNamespace, bad.manifest).llm_provider_client_types = ["missing-provider"]
     elif declaration == "webui":
         def load_webui(path):
             if path == bad.plugin_dir:
