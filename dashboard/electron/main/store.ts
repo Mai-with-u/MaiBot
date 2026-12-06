@@ -95,9 +95,7 @@ export function getBackends(): BackendConnection[] {
  * Add a new backend connection
  * Generates UUID for new backend
  */
-export function addBackend(
-  conn: Omit<BackendConnection, 'id'>,
-): BackendConnection {
+export function addBackend(conn: Omit<BackendConnection, 'id'>): BackendConnection {
   const newBackend: BackendConnection = {
     ...conn,
     id: randomUUID(),
@@ -113,10 +111,7 @@ export function addBackend(
 /**
  * Update an existing backend connection
  */
-export function updateBackend(
-  id: string,
-  patch: Partial<Omit<BackendConnection, 'id'>>,
-): void {
+export function updateBackend(id: string, patch: Partial<Omit<BackendConnection, 'id'>>): void {
   const backends = getBackends()
   const index = backends.findIndex((b) => b.id === id)
 

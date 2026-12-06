@@ -163,12 +163,12 @@ app.whenReady().then(() => {
         ...details.responseHeaders,
         'Content-Security-Policy': [
           "default-src 'self' app:; " +
-          "script-src 'self' 'unsafe-inline' app:; " +
-          "style-src 'self' 'unsafe-inline' app:; " +
-          "img-src 'self' app: data: blob:; " +
-          "font-src 'self' app: data:; " +
-          "connect-src 'self' app: ws: wss: http: https:; " +
-          "worker-src 'self' blob:;"
+            "script-src 'self' 'unsafe-inline' app:; " +
+            "style-src 'self' 'unsafe-inline' app:; " +
+            "img-src 'self' app: data: blob:; " +
+            "font-src 'self' app: data:; " +
+            "connect-src 'self' app: ws: wss: http: https:; " +
+            "worker-src 'self' blob:;",
         ],
       },
     })
