@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Literal, Optional, Protocol, Tuple, cast
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -33,6 +33,17 @@ from src.services.memory_service import MemorySearchResult, memory_service
 router = APIRouter(prefix="/memory", tags=["memory"])
 
 logger = get_logger("webui.memory")
+
+
+class _ChatNameSource(Protocol):
+    session_id: str
+    platform: str
+    group_id: Optional[str]
+    group_name: Optional[str]
+    user_id: Optional[str]
+    user_nickname: Optional[str]
+    user_cardname: Optional[str]
+    account_id: Optional[str]
 compat_router = APIRouter(prefix="/api", tags=["memory-compat"])
 STAGING_ROOT: Optional[Path] = None
 
@@ -387,7 +398,7 @@ def _get_chat_name_from_latest_message(message: Optional[dict[str, Any]]) -> Opt
     return f"{private_name}的私聊" if private_name else None
 
 
-def _get_chat_name(chat_session: ChatSession, latest_messages: dict[str, dict[str, Any]]) -> str:
+def _get_chat_name(chat_session: _ChatNameSource, latest_messages: dict[str, dict[str, Any]]) -> str:
     chat_id = str(chat_session.session_id or "").strip()
     try:
         if name := _chat_manager.get_session_name(chat_id):
@@ -421,13 +432,13 @@ def _prefetch_latest_messages_by_session(db_session: Any, session_ids: list[str]
     # 只取每个聊天流时间戳最大的一条消息（SQLite 对唯一 max 聚合的裸列取值来自命中行），
     # 原写法把会话内全部消息拉回 Python 再逐行丢弃，大聊天流会拖回几十万行
     statement = (
-        select(
-            Messages.session_id,
-            Messages.group_id,
-            Messages.group_name,
-            Messages.user_id,
-            Messages.user_cardname,
-            Messages.user_nickname,
+        cast(Any, select)(
+            col(Messages.session_id),
+            col(Messages.group_id),
+            col(Messages.group_name),
+            col(Messages.user_id),
+            col(Messages.user_cardname),
+            col(Messages.user_nickname),
             func.max(col(Messages.timestamp)).label("max_timestamp"),
         )
         .where(col(Messages.session_id).in_(session_ids))
@@ -468,7 +479,7 @@ def _validate_import_chat_id(payload: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def _find_real_chat_session(chat_id: str) -> Optional[ChatSession]:
+def _find_real_chat_session(chat_id: str) -> Optional[_ChatNameSource]:
     token = str(chat_id or "").strip()
     if not token:
         return None
@@ -611,7 +622,7 @@ def _resolve_memory_correction_chat_id(chat_id: str) -> str:
     return str(best_rows[0].session_id or raw_chat_id).strip()
 
 
-def _timeline_chat_from_session(chat_session: ChatSession) -> MemoryTimelineChat:
+def _timeline_chat_from_session(chat_session: _ChatNameSource) -> MemoryTimelineChat:
     chat_id = str(chat_session.session_id or "").strip()
     latest_messages: dict[str, dict[str, Any]] = {}
     try:
@@ -3660,8 +3671,10 @@ async def _runtime_save() -> dict:
 
 async def _runtime_config() -> dict:
     payload = await memory_service.runtime_admin(action="get_config")
-    config = payload.get("config") if isinstance(payload.get("config"), dict) else {}
-    integration = config.get("integration") if isinstance(config.get("integration"), dict) else {}
+    raw_config = payload.get("config")
+    config = raw_config if isinstance(raw_config, dict) else {}
+    raw_integration = config.get("integration")
+    integration = raw_integration if isinstance(raw_integration, dict) else {}
     candidate_limit = integration.get("fuzzy_modify_candidate_limit")
     if candidate_limit is not None:
         payload["fuzzy_modify_candidate_limit"] = candidate_limit
@@ -3847,10 +3860,13 @@ async def _fact_change_status(action: str, claim_id: str, payload: FactStatusReq
 
 async def _memory_correction_preview(payload: MemoryCorrectionPreviewRequest) -> dict:
     resolved_chat_id = _resolve_memory_correction_chat_id(payload.chat_id)
+    target_payload: Dict[str, Any] = (
+        {"targets": [target.model_dump() for target in payload.targets]} if payload.targets is not None else {}
+    )
     return await memory_service.memory_correction_admin(
         action="preview",
         request_text=payload.request_text,
-        **({"targets": [target.model_dump() for target in payload.targets]} if payload.targets is not None else {}),
+        **target_payload,
         scope=payload.scope,
         person_id=payload.person_id,
         person_keyword=payload.person_keyword,

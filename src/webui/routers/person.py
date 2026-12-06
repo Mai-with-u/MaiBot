@@ -1,11 +1,11 @@
 """人物信息管理 API 路由"""
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, cast
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, text
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import QueryableAttribute, joinedload
 from sqlmodel import col, delete, select
 
 import json
@@ -25,6 +25,10 @@ from src.person_info.individual import (
 from src.person_info.person_info import invalidate_known_person_cache
 
 logger = get_logger("webui.person")
+
+
+def _relationship(value: Any) -> QueryableAttribute[Any]:
+    return cast(QueryableAttribute[Any], value)
 
 # 创建路由器
 router = APIRouter(prefix="/person", tags=["Person"])
@@ -179,8 +183,8 @@ def get_person_list(
         # 构建查询
         statement = (
             select(PersonInfo)
-            .join(Individual, PersonInfo.individual_id == Individual.individual_id)
-            .options(joinedload(PersonInfo.individual))
+            .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
+            .options(joinedload(_relationship(PersonInfo.individual)))
         )
 
         # 搜索过滤
@@ -220,7 +224,7 @@ def get_person_list(
             count_statement = (
                 select(func.count())
                 .select_from(PersonInfo)
-                .join(Individual, PersonInfo.individual_id == Individual.individual_id)
+                .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
             )
             if search:
                 count_statement = count_statement.where(
@@ -262,8 +266,8 @@ def get_person_detail(person_id: str) -> PersonDetailResponse:
         with get_db_session() as session:
             statement = (
                 select(PersonInfo)
-                .join(Individual, PersonInfo.individual_id == Individual.individual_id)
-                .options(joinedload(PersonInfo.individual))
+                .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
+                .options(joinedload(_relationship(PersonInfo.individual)))
                 .where(col(PersonInfo.person_id) == person_id)
                 .limit(1)
             )
@@ -386,21 +390,23 @@ def get_person_stats() -> Dict[str, Any]:
     """
     try:
         with get_db_session() as session:
-            total = session.exec(select(func.count(PersonInfo.id))).one()
+            total = session.exec(select(func.count(col(PersonInfo.id)))).one()
             known = session.exec(
-                select(func.count(PersonInfo.id))
-                .join(Individual, PersonInfo.individual_id == Individual.individual_id)
+                select(func.count(col(PersonInfo.id)))
+                .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
                 .where(col(Individual.is_known))
             ).one()
             member_counts = (
-                select(func.count(PersonInfo.id).label("count")).group_by(PersonInfo.individual_id).subquery()
+                select(func.count(col(PersonInfo.id)).label("count")).group_by(col(PersonInfo.individual_id)).subquery()
             )
             individuals = session.exec(select(func.count()).select_from(member_counts)).one()
             linked = session.exec(
                 select(func.count()).select_from(member_counts).where(member_counts.c.count > 1)
             ).one()
             platforms = dict(
-                session.exec(select(PersonInfo.platform, func.count(PersonInfo.id)).group_by(PersonInfo.platform)).all()
+                session.exec(
+                    select(col(PersonInfo.platform), func.count(col(PersonInfo.id))).group_by(col(PersonInfo.platform))
+                ).all()
             )
         return {
             "success": True,
@@ -576,14 +582,14 @@ def get_individual_directory(
     with get_db_session() as session:
         membership = (
             select(
-                PersonInfo.individual_id,
-                func.count(PersonInfo.id).label("member_count"),
-                func.max(PersonInfo.last_known_time).label("last_active"),
+                col(PersonInfo.individual_id),
+                func.count(col(PersonInfo.id)).label("member_count"),
+                func.max(col(PersonInfo.last_known_time)).label("last_active"),
             )
-            .group_by(PersonInfo.individual_id)
+            .group_by(col(PersonInfo.individual_id))
             .subquery()
         )
-        matches = select(PersonInfo).join(Individual, PersonInfo.individual_id == Individual.individual_id)
+        matches = select(PersonInfo).join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
         if search.strip():
             keyword = search.strip()
             matches = matches.where(
@@ -608,7 +614,7 @@ def get_individual_directory(
         if view == "individuals":
             groups = (
                 select(Individual, membership.c.member_count)
-                .join(membership, Individual.individual_id == membership.c.individual_id)
+                .join(membership, col(Individual.individual_id) == membership.c.individual_id)
                 .where(col(Individual.individual_id).in_(select(matched.c.individual_id)))
             )
             total = session.exec(select(func.count()).select_from(groups.subquery())).one()
@@ -623,7 +629,7 @@ def get_individual_directory(
                 members = session.exec(
                     select(PersonInfo)
                     .where(col(PersonInfo.individual_id).in_(ids))
-                    .order_by(PersonInfo.platform, PersonInfo.id)
+                    .order_by(col(PersonInfo.platform), col(PersonInfo.id))
                 ).all()
                 for person in members:
                     members_by_id[person.individual_id].append(person_to_response(person))
@@ -641,7 +647,7 @@ def get_individual_directory(
         else:
             total = session.exec(select(func.count()).select_from(matched)).one()
             people = session.exec(
-                matches.order_by(col(PersonInfo.last_known_time).desc().nulls_last(), PersonInfo.id)
+                matches.order_by(col(PersonInfo.last_known_time).desc().nulls_last(), col(PersonInfo.id))
                 .offset(offset)
                 .limit(page_size)
             ).all()
@@ -650,7 +656,7 @@ def get_individual_directory(
                 individual.individual_id: (individual, count)
                 for individual, count in session.exec(
                     select(Individual, membership.c.member_count)
-                    .join(membership, Individual.individual_id == membership.c.individual_id)
+                    .join(membership, col(Individual.individual_id) == membership.c.individual_id)
                     .where(col(Individual.individual_id).in_(ids))
                 ).all()
             }

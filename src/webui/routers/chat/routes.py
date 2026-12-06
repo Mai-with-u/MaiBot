@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, cast
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -221,28 +221,28 @@ def _get_latest_messages_by_session(session_ids: List[str]) -> Dict[str, Any]:
     with get_db_session() as session:
         latest_timestamp_subquery = (
             select(
-                Messages.session_id,
-                func.max(Messages.timestamp).label("latest_timestamp"),
+                col(Messages.session_id),
+                func.max(col(Messages.timestamp)).label("latest_timestamp"),
             )
             .where(col(Messages.session_id).in_(session_ids))
-            .group_by(Messages.session_id)
+            .group_by(col(Messages.session_id))
             .subquery()
         )
         statement = (
-            select(
-                Messages.session_id,
-                Messages.group_id,
-                Messages.group_name,
-                Messages.user_id,
-                Messages.user_nickname,
-                Messages.user_cardname,
-                Messages.timestamp,
+            cast(Any, select)(
+                col(Messages.session_id),
+                col(Messages.group_id),
+                col(Messages.group_name),
+                col(Messages.user_id),
+                col(Messages.user_nickname),
+                col(Messages.user_cardname),
+                col(Messages.timestamp),
             )
             .join(
                 latest_timestamp_subquery,
                 and_(
-                    Messages.session_id == latest_timestamp_subquery.c.session_id,
-                    Messages.timestamp == latest_timestamp_subquery.c.latest_timestamp,
+                    col(Messages.session_id) == latest_timestamp_subquery.c.session_id,
+                    col(Messages.timestamp) == latest_timestamp_subquery.c.latest_timestamp,
                 ),
             )
             .order_by(col(Messages.session_id).asc(), col(Messages.id).desc())
@@ -271,9 +271,9 @@ def _get_message_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
 
     with get_db_session() as session:
         statement = (
-            select(Messages.session_id, func.count(Messages.id))
+            select(col(Messages.session_id), func.count(col(Messages.id)))
             .where(col(Messages.session_id).in_(session_ids))
-            .group_by(Messages.session_id)
+            .group_by(col(Messages.session_id))
         )
         return {
             str(session_id): int(count)
@@ -290,9 +290,9 @@ def _get_expression_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
 
     with get_db_session() as session:
         statement = (
-            select(Expression.session_id, func.count(Expression.id))
+            select(col(Expression.session_id), func.count(col(Expression.id)))
             .where(col(Expression.session_id).in_(session_ids))
-            .group_by(Expression.session_id)
+            .group_by(col(Expression.session_id))
         )
         return {
             str(session_id): int(count)
@@ -1215,10 +1215,12 @@ def _delete_rows_by_text_field(session: Any, model: Any, field_name: str, sessio
 
 def _delete_or_unlink_jargons(session: Any, session_id: str) -> Dict[str, int]:
     """删除聊天时清理可确定来源的原始素材，保留其他作用域的释义及推断进度。"""
-    evidence = select(JargonLearningRecord.id).where(JargonLearningRecord.session_id == session_id)
+    evidence = select(col(JargonLearningRecord.id)).where(col(JargonLearningRecord.session_id) == session_id)
     removed_links = session.exec(delete(JargonEvidenceLink).where(col(JargonEvidenceLink.record_id).in_(evidence)))
     detach_snapshots(session.connection(), [session_id])
-    removed_records = session.exec(delete(JargonLearningRecord).where(JargonLearningRecord.session_id == session_id))
+    removed_records = session.exec(
+        delete(JargonLearningRecord).where(col(JargonLearningRecord.session_id) == session_id)
+    )
     rows = session.exec(select(Jargon).where(
         Jargon.scope_kind == "chat", Jargon.scope_id == session_id, col(Jargon.archived).is_(False)
     )).all()
@@ -1345,14 +1347,18 @@ def search_config_targets(
                 statement = statement.where(ChatSession.platform == platform)
             if search:
                 statement = statement.where(col(ChatSession.group_name).contains(search) | col(ChatSession.group_id).contains(search))
-            statement = statement.group_by(ChatSession.platform, ChatSession.group_id).order_by(ChatSession.platform, ChatSession.group_id).limit(limit)
+            statement = statement.group_by(col(ChatSession.platform), col(ChatSession.group_id)).order_by(
+                col(ChatSession.platform), col(ChatSession.group_id)
+            ).limit(limit)
         else:
             statement = select(PersonInfo.platform, PersonInfo.user_id, func.max(PersonInfo.user_nickname))
             if platform:
                 statement = statement.where(PersonInfo.platform == platform)
             if search:
                 statement = statement.where(col(PersonInfo.user_nickname).contains(search) | col(PersonInfo.person_name).contains(search) | col(PersonInfo.user_id).contains(search))
-            statement = statement.group_by(PersonInfo.platform, PersonInfo.user_id).order_by(PersonInfo.platform, PersonInfo.user_id).limit(limit)
+            statement = statement.group_by(col(PersonInfo.platform), col(PersonInfo.user_id)).order_by(
+                col(PersonInfo.platform), col(PersonInfo.user_id)
+            ).limit(limit)
         targets = [{"platform": p, "type": target_type, "id": identity, "name": name or identity}
                    for p, identity, name in session.exec(statement).all()]
     return {"success": True, "targets": targets}
@@ -1366,7 +1372,9 @@ def get_persons_by_platform(
 ) -> Dict[str, object]:
     """获取指定平台的用户列表。"""
     try:
-        statement = select(PersonInfo).join(Individual, PersonInfo.individual_id == Individual.individual_id).where(col(PersonInfo.platform) == platform)
+        statement = select(PersonInfo).join(
+            Individual, col(PersonInfo.individual_id) == col(Individual.individual_id)
+        ).where(col(PersonInfo.platform) == platform)
         if search:
             statement = statement.where(
                 (col(Individual.display_name).contains(search))

@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, cast
 
 from fastapi import APIRouter, Form, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
@@ -594,7 +594,7 @@ def get_emoji_stats() -> Dict[str, Any]:
 
         with get_db_session() as session:
             counts_row = session.exec(
-                select(
+                cast(Any, select)(
                     func.count(),
                     func.coalesce(func.sum(case((col(Images.is_locked).is_(True), 1), else_=0)), 0),
                     func.coalesce(func.sum(case((col(Images.record_time) >= seven_days_ago, 1), else_=0)), 0),

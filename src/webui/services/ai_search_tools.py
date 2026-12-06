@@ -1,7 +1,7 @@
 """WebUI 答疑工具的定义、执行与单轮调度。"""
 
 from itertools import groupby
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Set, Tuple
+from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Literal, Set, Tuple
 from urllib.parse import parse_qs, urlsplit
 import asyncio
 import json
@@ -282,7 +282,14 @@ async def _execute_agent_tool(
 
 
 ReadTool = Callable[[ToolCall], Awaitable[Dict[str, Any]]]
-ToolExecutor = Callable[[ToolCall, ReadTool], Awaitable[Dict[str, Any]]]
+ToolExecutor = Callable[[ToolCall, ReadTool], Coroutine[Any, Any, Dict[str, Any]]]
+
+
+def tool_definition_name(tool: ToolDefinitionInput) -> str:
+    raw_name = tool["name"] if isinstance(tool, dict) else tool.name
+    if isinstance(raw_name, str):
+        return raw_name
+    return str(raw_name)
 
 
 class AISearchToolRunner:
@@ -315,7 +322,7 @@ class AISearchToolRunner:
             tools.extend(
                 tool
                 for tool in build_market_tools()
-                if self.request.allow_plugin_config_write or tool["name"] != _PLUGIN_CONFIG_WRITE_TOOL
+                if self.request.allow_plugin_config_write or tool_definition_name(tool) != _PLUGIN_CONFIG_WRITE_TOOL
             )
         return tools
 

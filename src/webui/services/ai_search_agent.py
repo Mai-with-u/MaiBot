@@ -37,7 +37,9 @@ from .ai_search_models import (
     AISearchProgressEvent,
     AISearchRequest,
     AISearchResponse,
+    AISearchSource,
 )
+from .ai_search_tools import tool_definition_name
 from .ai_search_tools import LOOKUP_HELP_TOOL, AISearchToolRunner, emit_progress
 
 logger = get_logger("webui.ai_search")
@@ -212,7 +214,7 @@ async def run_ai_search_agent(
             raise AISearchOutputError(f"模型工具调用记录无效: {exc}") from exc
 
         tool_results = await tool_runner.run_round(
-            tool_calls, {tool["name"] for tool in tools}, AI_SEARCH_MAX_TOOL_CALLS_PER_ROUND
+            tool_calls, {tool_definition_name(tool) for tool in tools}, AI_SEARCH_MAX_TOOL_CALLS_PER_ROUND
         )
         for tool_call, tool_payload in zip(tool_calls, tool_results, strict=True):
             used_local_config = used_local_config or tool_call.func_name == "read_local_config"
@@ -301,12 +303,17 @@ async def run_ai_search_agent(
         for source_id in model_output.source_ids
         if source_id not in market_store.sources and source_id not in references
     ]
+    if answer_result is None:
+        raise RuntimeError("答疑模型没有返回结果")
     return AISearchResponse(
         model_name=answer_result.model_name,
         answer=model_output.answer,
         suggestions=model_output.suggestions,
         sources=[
-            *_document_store.build_sources(official_source_ids),
+            *[
+                AISearchSource.model_validate(source)
+                for source in _document_store.build_sources(official_source_ids)
+            ],
             *references.values(),
             *(market_store.sources[sid] for sid in model_output.source_ids if sid in market_store.sources),
         ],

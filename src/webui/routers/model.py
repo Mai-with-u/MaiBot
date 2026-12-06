@@ -5,7 +5,7 @@
 """
 
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, cast
 
 import asyncio
 import io
@@ -35,7 +35,7 @@ from src.llm_models.model_client.base_client import BaseClient, SpeechAudio, cli
 from src.llm_models.model_client.openai_client import STEP_TTS_DEFAULT_VOICES, OpenaiClient
 from src.llm_models.openai_compat import build_openai_compatible_client_config, normalize_openai_base_url
 from src.llm_models.payload_content.context_item import ContextItem, ContextItemBuilder, RoleType
-from src.llm_models.payload_content.tool_option import ToolCall
+from src.llm_models.payload_content.tool_option import ToolCall, ToolDefinitionInput
 from src.llm_models.request_snapshot import format_request_snapshot_log_info
 from src.llm_models.utils_model import LLMOrchestrator, LLMResponseResult
 from src.webui.services.thinking_probe import ThinkingProbeRequest, ThinkingProbeResponse, probe_thinking
@@ -44,6 +44,17 @@ from src.common.network_security import validate_public_url
 from src.common.prompt_i18n import load_prompt
 
 logger = get_logger("webui")
+
+
+class _ClosableClient(Protocol):
+    async def close(self) -> None: ...
+
+
+class _OpenAISpeechClient(Protocol):
+    client: _ClosableClient
+
+    async def synthesize_speech(self, model: str, text: str, voice_id: str | None) -> SpeechAudio: ...
+
 
 router = APIRouter(prefix="/models", tags=["models"])
 # 模型获取器配置
@@ -203,7 +214,7 @@ class SpeechPreviewRequest(BaseModel):
 async def _preview_audio(provider: APIProvider, request: SpeechPreviewRequest) -> SpeechAudio:
     text = "你好，我是麦麦，很高兴和你聊天。"
     if provider.client_type in {"openai", "openai_responses"}:
-        client = await asyncio.to_thread(OpenaiClient, provider)
+        client = cast(_OpenAISpeechClient, await asyncio.to_thread(OpenaiClient, provider))
         try:
             return await client.synthesize_speech(request.model_identifier, text, request.voice_id)
         finally:
@@ -236,7 +247,10 @@ async def preview_speech(request: SpeechPreviewRequest) -> Response:
             raise HTTPException(status_code=400, detail="请填写 API Key")
         provider = APIProvider(name="语音试听", base_url=official_url, api_key=key)
     else:
-        saved = await asyncio.to_thread(_get_provider_config, request.api_provider)
+        provider_name = request.api_provider
+        if provider_name is None:
+            raise HTTPException(status_code=400, detail="请选择已有提供商，或填写新连接的 API Key")
+        saved = await asyncio.to_thread(_get_provider_config, provider_name)
         if saved is None:
             raise HTTPException(status_code=404, detail="找不到所选提供商")
         provider = APIProvider(**saved)
@@ -713,7 +727,7 @@ def _build_replyer_test_context_factory() -> Callable[[BaseClient], List[Context
         )["简短表达"],
         reply_style="用日常口语简短回复。",
     )
-    items = [
+    items: List[ContextItem] = [
         ContextItemBuilder().set_role(RoleType.System).add_text_content(
             "你叫麦麦，是一个说话自然、随和的群友。"
         ).build(),
@@ -742,7 +756,7 @@ def _build_model_test_prompt(visual_enabled: bool) -> str:
     )
 
 
-def _build_model_test_tools() -> List[Dict[str, Any]]:
+def _build_model_test_tools() -> List[ToolDefinitionInput]:
     """构造模型测试使用的工具定义。"""
     return [
         {
@@ -786,7 +800,8 @@ def _build_model_test_context_factory(visual_enabled: bool):
                 image_base64=MODEL_TEST_IMAGE_BASE64,
                 support_formats=client.get_support_image_formats(),
             )
-        return [builder.build()]
+        message: ContextItem = builder.build()
+        return [message]
 
     return context_factory
 

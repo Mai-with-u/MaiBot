@@ -245,7 +245,7 @@ def _snapshot_projection(snapshot: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(status, str) and status in _REASONING_STATUS:
             result["status"] = status
         duration = metadata.get("duration_ms")
-        if type(duration) in {int, float} and 0 <= duration < 86_400_000 and math.isfinite(duration):
+        if (type(duration) is int or type(duration) is float) and 0 <= duration < 86_400_000 and math.isfinite(duration):
             result["duration_ms"] = duration
         for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
             value = metadata.get(name)

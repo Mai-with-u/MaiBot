@@ -3,7 +3,7 @@
 from functools import lru_cache
 from html import unescape
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import uuid4
 import asyncio
@@ -29,6 +29,7 @@ from src.common.logger import get_logger
 from src.common.operation_timing import timed_operation
 from src.config.config import config_manager
 from src.llm_models.payload_content.context_item import CONTEXT_ITEM_SCHEMA_VERSION, ContextItem
+from src.llm_models.payload_content.tool_option import ToolDefinitionInput
 from src.llm_models.payload_content.context_protocol import ContextProtocolMode, validate_context_items
 from src.llm_models.payload_content.context_snapshot import (
     deserialize_context_item_snapshot,
@@ -683,21 +684,21 @@ def _batch_chat_names_from_latest_messages(
 
     latest_subquery = (
         select(
-            Messages.session_id,
-            func.max(Messages.timestamp).label("latest_timestamp"),
+            col(Messages.session_id),
+            func.max(col(Messages.timestamp)).label("latest_timestamp"),
         )
         .where(col(Messages.session_id).in_(unique_ids))
-        .group_by(Messages.session_id)
+        .group_by(col(Messages.session_id))
         .subquery()
     )
     statement = (
-        select(
-            Messages.session_id,
-            Messages.group_id,
-            Messages.group_name,
-            Messages.user_id,
-            Messages.user_nickname,
-            Messages.user_cardname,
+        cast(Any, select)(
+            col(Messages.session_id),
+            col(Messages.group_id),
+            col(Messages.group_name),
+            col(Messages.user_id),
+            col(Messages.user_nickname),
+            col(Messages.user_cardname),
         )
         .join(
             latest_subquery,
@@ -855,10 +856,10 @@ def _parse_token_count(value: Any) -> int | None:
     return int(match.group(0)) if match else None
 
 
-def _normalize_prompt_metadata(raw_metadata: dict[str, Any]) -> dict[str, object]:
+def _normalize_prompt_metadata(raw_metadata: dict[str, Any]) -> Dict[str, Any]:
     """归一化 prompt 预览元数据字段。"""
 
-    metadata: dict[str, object] = {}
+    metadata: Dict[str, Any] = {}
     model_name = str(raw_metadata.get("model_name") or raw_metadata.get("model") or "").strip()
     if model_name:
         metadata["model_name"] = model_name
@@ -879,7 +880,7 @@ def _normalize_prompt_metadata(raw_metadata: dict[str, Any]) -> dict[str, object
     return metadata
 
 
-def _extract_prompt_metadata_from_text(content: str) -> dict[str, object]:
+def _extract_prompt_metadata_from_text(content: str) -> Dict[str, Any]:
     """从 prompt 原始文本中提取请求模型与推理耗时。"""
 
     marker_index = content.find(PROMPT_METADATA_MARKER)
@@ -912,7 +913,7 @@ def _extract_prompt_metadata_from_text(content: str) -> dict[str, object]:
     return _normalize_prompt_metadata(raw_metadata)
 
 
-def _extract_prompt_metadata_from_html(content: str) -> dict[str, object]:
+def _extract_prompt_metadata_from_html(content: str) -> Dict[str, Any]:
     """从 prompt HTML 预览中提取请求模型与推理耗时。"""
 
     match = PROMPT_METADATA_SCRIPT_PATTERN.search(content)
@@ -1079,7 +1080,7 @@ def _load_prompt_message_avatar_map(relative_path: str, content: str) -> dict[st
     )
 
 
-def _extract_prompt_metadata_from_json_payload(payload: dict[str, Any]) -> dict[str, object]:
+def _extract_prompt_metadata_from_json_payload(payload: dict[str, Any]) -> Dict[str, Any]:
     raw_metadata = payload.get("metadata")
     metadata = _normalize_prompt_metadata(raw_metadata if isinstance(raw_metadata, dict) else {})
     if all(token_key in metadata for token_key in ("prompt_tokens", "completion_tokens", "total_tokens")):
@@ -1322,7 +1323,7 @@ def _decode_json_string_match(value: str) -> str:
     return decoded if isinstance(decoded, str) else value
 
 
-def _extract_prompt_metadata_from_json_head(file_path: Path, read_size: int = 8192) -> dict[str, object]:
+def _extract_prompt_metadata_from_json_head(file_path: Path, read_size: int = 8192) -> Dict[str, Any]:
     """从 JSON 文件头部轻量提取列表页所需元数据。"""
 
     try:
@@ -1348,7 +1349,7 @@ def _extract_prompt_metadata_from_json_head(file_path: Path, read_size: int = 81
     return _normalize_prompt_metadata(raw_metadata)
 
 
-def _extract_prompt_metadata(file_path: Path) -> dict[str, object]:
+def _extract_prompt_metadata(file_path: Path) -> Dict[str, Any]:
     try:
         content = file_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -1368,7 +1369,7 @@ def _extract_prompt_metadata(file_path: Path) -> dict[str, object]:
     return _extract_prompt_metadata_from_text(content)
 
 
-def _merge_prompt_metadata(record: dict[str, object], metadata: dict[str, object]) -> None:
+def _merge_prompt_metadata(record: Dict[str, Any], metadata: Dict[str, Any]) -> None:
     model_name = str(metadata.get("model_name") or "").strip()
     if model_name and not record.get("model_name"):
         record["model_name"] = model_name
@@ -1643,13 +1644,13 @@ def _cached_jargon_learning_update_info(
     return _extract_jargon_learning_update_info(_load_prompt_json(json_file_path))
 
 
-def _group_jargon_learning_update_records(records: list[dict[str, object]]) -> list[dict[str, object]]:
+def _group_jargon_learning_update_records(records: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
     """把同一黑话的一轮三次含义推断合并成一条 WebUI 列表记录。"""
 
     if not records:
         return records
 
-    prepared_records: list[dict[str, object]] = []
+    prepared_records: list[Dict[str, Any]] = []
     for record in records:
         json_rel_path = record.get("json_path")
         if record.get("stage") != "jargon_learning_update" or not isinstance(json_rel_path, str):
@@ -1673,8 +1674,8 @@ def _group_jargon_learning_update_records(records: list[dict[str, object]]) -> l
         prepared_record["_inference_stage"] = inference_stage
         prepared_records.append(prepared_record)
 
-    grouped_records: list[dict[str, object]] = []
-    pending_groups: dict[tuple[str, str], list[dict[str, object]]] = {}
+    grouped_records: list[Dict[str, Any]] = []
+    pending_groups: dict[tuple[str, str], list[Dict[str, Any]]] = {}
 
     def flush_group(group_key: tuple[str, str]) -> None:
         group = pending_groups.pop(group_key, [])
@@ -1755,10 +1756,9 @@ def _matches_prompt_file_search(item: ReasoningPromptFile, normalized_search: st
     ):
         return True
 
-    if item.stage not in REPLY_OUTPUT_STAGES or not (item.json_path or item.text_path):
-        return False
-
     relative_path = item.json_path or item.text_path
+    if item.stage not in REPLY_OUTPUT_STAGES or not relative_path:
+        return False
     return _cached_replyer_output_matches(
         str(PROMPT_LOG_ROOT), relative_path, _prompt_file_versions([relative_path]), normalized_search,
     )
@@ -1887,12 +1887,12 @@ def _collect_prompt_file_records_for_session(
     stage: str,
     session: str,
     session_info_map: dict[str, ReasoningPromptSessionInfo],
-) -> list[dict[str, object]]:
+) -> list[Dict[str, Any]]:
     session_dir = PROMPT_LOG_ROOT / stage / session
     if not session or not session_dir.is_dir():
         return []
 
-    records: dict[tuple[str, str, str], dict[str, object]] = {}
+    records: dict[tuple[str, str, str], Dict[str, Any]] = {}
 
     with os.scandir(session_dir) as entries:
         for entry in entries:
@@ -1980,8 +1980,8 @@ def _collect_prompt_file_records(
     stage: str,
     session: str,
     session_info_map: dict[str, ReasoningPromptSessionInfo],
-) -> list[dict[str, object]]:
-    items: list[dict[str, object]] = []
+) -> list[Dict[str, Any]]:
+    items: list[Dict[str, Any]] = []
     session_names = (
         [name for name, info in session_info_map.items() if _is_group_session_info(name, info)]
         if session == ALL_GROUP_SESSIONS else [session]
@@ -2000,7 +2000,7 @@ def _collect_prompt_file_records(
     return items
 
 
-def _resolve_record_file_path(record: dict[str, object], field_name: str, suffixes: set[str]) -> Path | None:
+def _resolve_record_file_path(record: Dict[str, Any], field_name: str, suffixes: set[str]) -> Path | None:
     relative_path = record.get(field_name)
     if not isinstance(relative_path, str) or not relative_path:
         return None
@@ -2012,7 +2012,7 @@ def _resolve_record_file_path(record: dict[str, object], field_name: str, suffix
 
 
 def _hydrate_prompt_file_record(
-    record: dict[str, object],
+    record: Dict[str, Any],
     *,
     include_previews: bool = True,
     include_action_preview: bool = False,
@@ -2108,8 +2108,8 @@ def _freeze_record_fields(record: Dict[str, Any]) -> Tuple[Tuple[str, Any], ...]
     )
 
 
-def _thaw_record_fields(record_fields: Tuple[Tuple[str, Any], ...]) -> Dict[str, object]:
-    thawed: Dict[str, object] = dict(record_fields)
+def _thaw_record_fields(record_fields: Tuple[Tuple[str, Any], ...]) -> Dict[str, Any]:
+    thawed: Dict[str, Any] = dict(record_fields)
     if isinstance(thawed.get("related_json_paths"), tuple):
         thawed["related_json_paths"] = list(thawed["related_json_paths"])
     return thawed
@@ -2168,7 +2168,7 @@ def _hydrate_cached_stage_prompt_file_record(
 
 
 def _hydrate_prompt_file_records(
-    records: list[dict[str, object]],
+    records: list[Dict[str, Any]],
     *,
     include_previews: bool = True,
     include_action_preview: bool = False,
@@ -2661,7 +2661,7 @@ async def replay_reasoning_prompt(request: ReasoningReplayRequest):
             request_type=f"webui.reasoning_replay.{request.stage or 'unknown'}",
             context_factory=lambda _: replay_items,
             model_name=model_name,
-            tool_options=tool_definitions,
+            tool_options=cast(Optional[List[ToolDefinitionInput]], tool_definitions),
             temperature=request.temperature,
             max_tokens=request.max_tokens,
         )
