@@ -328,7 +328,6 @@
   color: var(--mil-on-ink);
 }
 
-
 :root[data-dashboard-style='millennium'] [data-task-board-label] > b,
 :root[data-dashboard-style='millennium'] [data-task-board-more] > b {
   font-family: var(--mil-font-mono, 'Departure Mono', monospace);
@@ -340,7 +339,8 @@
   border-color: var(--mil-lo);
 }
 
-:root[data-dashboard-style='millennium'] :is([data-task-card-foot], [data-task-row], [data-task-order] > li),
+:root[data-dashboard-style='millennium']
+  :is([data-task-card-foot], [data-task-row], [data-task-order] > li),
 :root[data-dashboard-style='millennium'] [data-task-board-list]::after {
   border-color: var(--mil-lo);
 }

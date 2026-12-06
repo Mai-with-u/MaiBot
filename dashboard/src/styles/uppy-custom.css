@@ -96,17 +96,17 @@
 }
 
 /* 暗色主题适配 */
-[data-uppy-theme="dark"] .uppy-Dashboard-AddFiles,
+[data-uppy-theme='dark'] .uppy-Dashboard-AddFiles,
 .dark .uppy-Dashboard-AddFiles {
   background: hsl(var(--color-muted) / 0.2) !important;
 }
 
-[data-uppy-theme="dark"] .uppy-Dashboard-AddFiles-title,
+[data-uppy-theme='dark'] .uppy-Dashboard-AddFiles-title,
 .dark .uppy-Dashboard-AddFiles-title {
   color: hsl(var(--color-foreground)) !important;
 }
 
-[data-uppy-theme="dark"] .uppy-StatusBar,
+[data-uppy-theme='dark'] .uppy-StatusBar,
 .dark .uppy-StatusBar {
   background: hsl(var(--color-muted) / 0.5) !important;
 }
