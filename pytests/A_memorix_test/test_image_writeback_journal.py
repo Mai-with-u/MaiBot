@@ -11,9 +11,13 @@ def test_unfinished_job_survives_reopen_and_completed_job_is_not_replayed(tmp_pa
     path = tmp_path / "jobs.sqlite3"
     journal = ImageWritebackJournal(path)
     journal.enqueue("real-chat", "message-1")
-    assert journal.next_job()["message_id"] == "message-1"
+    pending = journal.next_job()
+    assert pending is not None
+    assert pending["message_id"] == "message-1"
     journal = ImageWritebackJournal(path)
-    assert journal.next_job()["session_id"] == "real-chat"
+    reopened = journal.next_job()
+    assert reopened is not None
+    assert reopened["session_id"] == "real-chat"
     journal.complete("real-chat", "message-1")
     journal.enqueue("real-chat", "message-1")
     assert journal.next_job() is None
@@ -24,10 +28,13 @@ def test_failure_keeps_error_caps_retries_and_can_be_requeued(tmp_path: Path, mo
     monkeypatch.setattr("src.services.image_writeback_journal.time.time", lambda: 100)
     journal = ImageWritebackJournal(tmp_path / "jobs.sqlite3")
     journal.enqueue("real-chat", "message-1")
-    journal.fail(journal.next_job(), "图片文件缺失", 2)
+    failed_job = journal.next_job()
+    assert failed_job is not None
+    journal.fail(failed_job, "图片文件缺失", 2)
     assert journal.next_job() is None
     monkeypatch.setattr("src.services.image_writeback_journal.time.time", lambda: 103)
     job = journal.next_job()
+    assert job is not None
     assert job["attempts"] == 1
     journal.fail(job, "模型不可用", 2)
     assert journal.next_job() is None
@@ -35,7 +42,9 @@ def test_failure_keeps_error_caps_retries_and_can_be_requeued(tmp_path: Path, mo
     assert failed["last_error"] == "模型不可用"
     journal = ImageWritebackJournal(tmp_path / "jobs.sqlite3")
     assert journal.retry_failed() == 1
-    assert journal.next_job()["attempts"] == 0
+    retried = journal.next_job()
+    assert retried is not None
+    assert retried["attempts"] == 0
 
 
 def test_message_identity_includes_real_session(tmp_path: Path):
@@ -130,7 +139,9 @@ async def test_enqueue_runs_database_work_outside_event_loop(tmp_path: Path, mon
         session_id="real-chat", message_id="image-message", raw_message=SimpleNamespace(components=[])
     )
     await service.enqueue(message)
-    assert journal.next_job()["message_id"] == "image-message"
+    enqueued = journal.next_job()
+    assert enqueued is not None
+    assert enqueued["message_id"] == "image-message"
 
 
 @pytest.mark.asyncio

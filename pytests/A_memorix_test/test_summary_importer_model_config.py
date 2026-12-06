@@ -1,12 +1,14 @@
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 
 import asyncio
 import json
 
 import pytest
 
+from src.A_memorix.core.embedding import EmbeddingAPIAdapter
+from src.A_memorix.core.storage import GraphStore, MetadataStore, VectorStore
 from src.A_memorix.core.utils.summary_importer import (
     SUMMARY_PROMPT_TEMPLATE,
     SummaryImporter,
@@ -32,10 +34,29 @@ class _SummaryCheckpoints:
         self.__dict__.setdefault("checkpoints", {})[kwargs["external_id"]] = kwargs
 
 
+def _summary_importer(
+    *,
+    vector_store: Any = None,
+    graph_store: Any = None,
+    metadata_store: Any = None,
+    embedding_manager: Any = None,
+    plugin_config: Optional[Dict[str, Any]] = None,
+) -> SummaryImporter:
+    if plugin_config is None:
+        plugin_config = {}
+    return SummaryImporter(
+        cast(VectorStore, vector_store),
+        cast(GraphStore, graph_store),
+        cast(MetadataStore, metadata_store),
+        cast(EmbeddingAPIAdapter, embedding_manager),
+        plugin_config,
+    )
+
+
 def test_persist_vector_store_delegates_to_runtime_facade() -> None:
     persisted: list[object] = []
     plugin = SimpleNamespace(persist_vector_store=lambda store: persisted.append(store))
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=None,
@@ -75,7 +96,7 @@ def _fake_available_models() -> dict[str, TaskConfig]:
 def test_resolve_summary_model_config_uses_auto_list_when_summarization_missing(monkeypatch):
     monkeypatch.setattr(llm_api, "get_available_models", _fake_available_models)
 
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=None,
@@ -90,7 +111,7 @@ def test_resolve_summary_model_config_uses_auto_list_when_summarization_missing(
 
 
 def test_resolve_summary_model_config_auto_falls_back_to_utils_then_planner(monkeypatch):
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=None,
@@ -134,7 +155,7 @@ def test_resolve_summary_model_config_auto_does_not_fallback_to_replyer(monkeypa
         },
     )
 
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=None,
@@ -148,7 +169,7 @@ def test_resolve_summary_model_config_auto_does_not_fallback_to_replyer(monkeypa
 def test_resolve_summary_model_config_rejects_legacy_string_selector(monkeypatch):
     monkeypatch.setattr(llm_api, "get_available_models", _fake_available_models)
 
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=None,
@@ -162,7 +183,7 @@ def test_resolve_summary_model_config_rejects_legacy_string_selector(monkeypatch
 
 def test_resolve_summary_model_config_skips_task_with_invalid_model(monkeypatch):
     monkeypatch.setattr(llm_api, "get_available_models", _fake_available_models)
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=None,
@@ -246,7 +267,7 @@ async def test_empty_incremental_summary_is_successful_noop(monkeypatch, facts_f
             assert source == "stream-1"
             return [{"content": "用户喜欢绿茶。", "created_at": 1.0, "metadata": {}}]
 
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=SummaryStore(),
@@ -300,12 +321,10 @@ async def test_history_only_followup_windows_do_not_write_repeated_paragraphs(mo
         def save(self) -> None:
             return None
 
-    from src.A_memorix.core.storage.metadata_store import MetadataStore
-
     store = MetadataStore(data_dir=tmp_path / "metadata")
     store.connect()
     request.addfinalizer(store.close)
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=GraphStore(),
         metadata_store=store,
@@ -346,7 +365,7 @@ async def test_history_only_followup_windows_do_not_write_repeated_paragraphs(mo
         return paragraph_hash
 
     importer._ensure_runtime_self_check = fake_self_check
-    importer._execute_import = fake_execute_import
+    monkeypatch.setattr(importer, "_execute_import", fake_execute_import)
     importer._persist_vector_store = lambda store: None
     monkeypatch.setattr(
         "src.A_memorix.core.utils.summary_importer.message_api.get_messages_by_time_in_chat",
@@ -408,7 +427,7 @@ async def test_summary_external_id_short_circuits_before_runtime_or_model() -> N
             assert paragraph_hash == "paragraph-1"
             return {"hash": paragraph_hash, "source": "chat_summary:stream-1", "is_deleted": 0}
 
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=ExistingSummaryStore(),
@@ -444,7 +463,7 @@ def test_summary_external_id_cannot_be_reused_across_streams() -> None:
                 "is_deleted": 0,
             }
 
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=ExistingSummaryStore(),
@@ -477,7 +496,7 @@ def test_summary_review_uses_explicit_supersession_instead_of_keywords() -> None
                 },
             ]
 
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=SummaryStore(),
@@ -492,8 +511,8 @@ def test_summary_review_uses_explicit_supersession_instead_of_keywords() -> None
 
 
 @pytest.mark.asyncio
-async def test_summary_import_serializes_same_stream_concurrency() -> None:
-    importer = SummaryImporter(
+async def test_summary_import_serializes_same_stream_concurrency(monkeypatch: pytest.MonkeyPatch) -> None:
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=None,
@@ -512,7 +531,7 @@ async def test_summary_import_serializes_same_stream_concurrency() -> None:
         active -= 1
         return stream_id
 
-    importer._import_from_stream_unlocked = fake_import
+    monkeypatch.setattr(importer, "_import_from_stream_unlocked", fake_import)
 
     results = await asyncio.gather(
         importer.import_from_stream("stream-1"),
@@ -524,8 +543,8 @@ async def test_summary_import_serializes_same_stream_concurrency() -> None:
 
 
 @pytest.mark.asyncio
-async def test_summary_import_serializes_same_external_id_across_streams() -> None:
-    importer = SummaryImporter(
+async def test_summary_import_serializes_same_external_id_across_streams(monkeypatch: pytest.MonkeyPatch) -> None:
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=None,
@@ -544,7 +563,7 @@ async def test_summary_import_serializes_same_external_id_across_streams() -> No
         active -= 1
         return stream_id
 
-    importer._import_from_stream_unlocked = fake_import
+    monkeypatch.setattr(importer, "_import_from_stream_unlocked", fake_import)
 
     results = await asyncio.gather(
         importer.import_from_stream("stream-1", metadata={"external_id": "summary-shared"}),
@@ -558,7 +577,7 @@ async def test_summary_import_serializes_same_external_id_across_streams() -> No
 @pytest.mark.asyncio
 async def test_generated_summary_uses_common_ingest_when_external_id_is_available() -> None:
     class SummaryStore:
-        ref = None
+        ref: Optional[Dict[str, Any]] = None
 
         def get_external_memory_ref(self, external_id: str):
             assert external_id == "summary-common-1"
@@ -584,7 +603,7 @@ async def test_generated_summary_uses_common_ingest_when_external_id_is_availabl
 
     store = SummaryStore()
     plugin = PluginInstance(store)
-    importer = SummaryImporter(
+    importer = _summary_importer(
         vector_store=None,
         graph_store=None,
         metadata_store=store,

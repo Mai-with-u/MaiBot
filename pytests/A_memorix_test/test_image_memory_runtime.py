@@ -1,6 +1,6 @@
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional, TypedDict, cast
 
 import asyncio
 import subprocess
@@ -15,9 +15,25 @@ from src.A_memorix.core.image.embedder import HostImageEmbedder
 from src.A_memorix.core.image.fingerprints import build_image_embedding_fingerprint
 from src.A_memorix.core.image.runtime import ImageMemoryRuntime
 from src.A_memorix.core.storage import MetadataStore
+from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.runtime.services.bundle_admin_service import MemoryBundleAdminService
 from src.A_memorix.core.utils.hash import compute_hash, normalize_text
 from pytests.A_memorix_test.test_memory_bundle_admin import _BundleKernel, _copy_bundle_for_install
+
+
+class _ReplayIngest(TypedDict):
+    image_bytes: bytes
+    source_kind: str
+    scope_type: str
+    external_ref: str
+    chat_id: str
+    user_statement: str
+
+
+class _ImageBundleKernel(_BundleKernel):
+    def __init__(self, data_dir: Path) -> None:
+        super().__init__(data_dir)
+        self.image_memory_runtime: Optional[ImageMemoryRuntime] = None
 
 
 def _png(color: tuple[int, int, int]) -> bytes:
@@ -70,6 +86,7 @@ async def test_recovery_keeps_referenced_assets_and_reports_missing_file(tmp_pat
         await runtime.recover_assets()
         assert runtime.recovery["removed_files"] == 0
         asset = metadata.get_image_asset(image["asset_id"])
+        assert asset is not None
         runtime.asset_store.delete(asset["storage_key"])
         await runtime.recover_assets()
         assert len(runtime.recovery["issues"]) == 1
@@ -111,14 +128,14 @@ async def test_image_task_diagnostics_progress_and_timings(tmp_path: Path) -> No
 async def test_backfill_does_not_duplicate_or_revive_corrected_observation(tmp_path: Path) -> None:
     metadata, runtime = _runtime(tmp_path, _Embedder())
     try:
-        kwargs = dict(
-            image_bytes=_png((25, 35, 45)),
-            source_kind="chat",
-            scope_type="chat",
-            external_ref="replay",
-            chat_id="real",
-            user_statement="原始说明",
-        )
+        kwargs: _ReplayIngest = {
+            "image_bytes": _png((25, 35, 45)),
+            "source_kind": "chat",
+            "scope_type": "chat",
+            "external_ref": "replay",
+            "chat_id": "real",
+            "user_statement": "原始说明",
+        }
         first = await runtime.ingest(**kwargs)
         occurrence_id = first["occurrence_id"]
         observation = metadata.list_image_observations([occurrence_id])[0]
@@ -133,7 +150,11 @@ async def test_backfill_does_not_duplicate_or_revive_corrected_observation(tmp_p
         await runtime.ingest(**kwargs)
         current = metadata.list_image_observations([occurrence_id])
         assert [item["text"] for item in current] == ["已修正说明"]
-        assert metadata._conn.execute("SELECT COUNT(*) FROM image_observations").fetchone()[0] == 2
+        connection = metadata._conn
+        assert connection is not None
+        observation_count = connection.execute("SELECT COUNT(*) FROM image_observations").fetchone()
+        assert observation_count is not None
+        assert observation_count[0] == 2
     finally:
         metadata.close()
 
@@ -184,9 +205,15 @@ async def test_background_jobs_train_index_at_image_threshold(tmp_path: Path) ->
                 chat_id="real",
             )
         assert (await runtime.process_jobs_once())["processed"] == 40
-        assert runtime.vector_store._is_trained
-        assert runtime.vector_store._index.ntotal == 40
-        assert runtime.vector_store._fallback_index.ntotal == 0
+        vector_store = runtime.vector_store
+        assert vector_store is not None
+        assert vector_store._is_trained
+        index = vector_store._index
+        fallback_index = vector_store._fallback_index
+        assert index is not None
+        assert fallback_index is not None
+        assert index.ntotal == 40
+        assert fallback_index.ntotal == 0
     finally:
         metadata.close()
 
@@ -205,7 +232,10 @@ class _Embedder:
     async def embed(self, image_bytes: bytes, *, mime_type: str, session_id: str = "") -> Dict[str, Any]:
         del mime_type, session_id
         with Image.open(BytesIO(image_bytes)) as image:
-            red, green, _ = image.convert("RGB").getpixel((0, 0))
+            pixel = image.convert("RGB").getpixel((0, 0))
+            if not isinstance(pixel, tuple) or len(pixel) < 2:
+                raise TypeError(f"RGB pixel expected, got {pixel!r}")
+            red, green = pixel[0], pixel[1]
         vector = np.asarray([red + 1.0, green + 1.0], dtype=np.float32)
         vector /= np.linalg.norm(vector)
         return {"embedding": vector, "fingerprint": dict(self.fingerprint)}
@@ -624,8 +654,8 @@ async def test_failed_bundle_record_import_releases_orphan_asset(tmp_path: Path)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_link", [False, True])
 async def test_pure_image_bundle_round_trip_has_no_phantom_occurrence(tmp_path: Path, with_link: bool) -> None:
-    source_kernel = _BundleKernel(tmp_path / "bundle-source")
-    target_kernel = _BundleKernel(tmp_path / "bundle-target")
+    source_kernel = _ImageBundleKernel(tmp_path / "bundle-source")
+    target_kernel = _ImageBundleKernel(tmp_path / "bundle-target")
     source_runtime = ImageMemoryRuntime(
         metadata_store=source_kernel.metadata_store,
         asset_store=ImageAssetStore(tmp_path / "bundle-source-assets", max_bytes=1024 * 1024, max_pixels=1000),
@@ -667,7 +697,7 @@ async def test_pure_image_bundle_round_trip_has_no_phantom_occurrence(tmp_path: 
                 link_kind="fact_evidence",
                 evidence={"fact_id": "f1"},
             )
-        source_bundle_service = MemoryBundleAdminService(source_kernel)
+        source_bundle_service = MemoryBundleAdminService(cast(SDKMemoryKernel, source_kernel))
         preview = await source_bundle_service.memory_bundle_admin(
             action="export",
             selector={"type": "image", "content_hashes": [image["content_hash"]]},
@@ -691,7 +721,7 @@ async def test_pure_image_bundle_round_trip_has_no_phantom_occurrence(tmp_path: 
         assert "members" not in loaded
         assert any(name.startswith("images/assets/") for name in loaded["member_names"])
 
-        installed = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        installed = await MemoryBundleAdminService(cast(SDKMemoryKernel, target_kernel)).memory_bundle_admin(
             action="import",
             path=str(_copy_bundle_for_install(exported["path"], target_kernel.data_dir)),
             scope_type="chat",
@@ -709,7 +739,7 @@ async def test_pure_image_bundle_round_trip_has_no_phantom_occurrence(tmp_path: 
                 content_hash=image["content_hash"], chat_ids=["new"], candidate_limit=8, similarity_threshold=0.72
             )
             assert result["hits"][0]["related_memories"][0]["content"] == "旧书封面对应周日读书会。"
-        reexported = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        reexported = await MemoryBundleAdminService(cast(SDKMemoryKernel, target_kernel)).memory_bundle_admin(
             action="export",
             selector={"type": "image", "content_hashes": [image["content_hash"]]},
             include_vectors=True,
@@ -723,7 +753,7 @@ async def test_pure_image_bundle_round_trip_has_no_phantom_occurrence(tmp_path: 
             assert reexported["counts"]["paragraphs"] == 1
             assert reexported["counts"]["image_links"] == 1
 
-        uninstalled = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        uninstalled = await MemoryBundleAdminService(cast(SDKMemoryKernel, target_kernel)).memory_bundle_admin(
             action="uninstall",
             installation_id=installed["installation_id"],
         )
@@ -736,7 +766,7 @@ async def test_pure_image_bundle_round_trip_has_no_phantom_occurrence(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_image_bundle_stream_validation_supports_more_than_32_assets(tmp_path: Path) -> None:
-    kernel = _BundleKernel(tmp_path / "many-images")
+    kernel = _ImageBundleKernel(tmp_path / "many-images")
     runtime = ImageMemoryRuntime(
         metadata_store=kernel.metadata_store,
         asset_store=ImageAssetStore(tmp_path / "many-image-assets", max_bytes=1024 * 1024, max_pixels=1000),
@@ -761,7 +791,7 @@ async def test_image_bundle_stream_validation_supports_more_than_32_assets(tmp_p
             )
             content_hashes.append(ingested["content_hash"])
 
-        service = MemoryBundleAdminService(kernel)
+        service = MemoryBundleAdminService(cast(SDKMemoryKernel, kernel))
         exported = await service.memory_bundle_admin(
             action="export",
             selector={"type": "image", "content_hashes": content_hashes},

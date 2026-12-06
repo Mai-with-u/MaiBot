@@ -36,7 +36,9 @@ def test_person_search_notice_survives_preview_and_full_result(monkeypatch, leng
     assert len(preview) <= 2800
     assert "甲" in preview and "乙" in preview
     if length > 2800:
-        assert store.get("chat", "r1").content == notice + "\n" + content
+        stored = store.get("chat", "r1")
+        assert stored is not None
+        assert stored.content == notice + "\n" + content
         assert store.get("other-chat", "r1") is None
 
 
@@ -186,13 +188,14 @@ async def test_compensation_reuses_durable_batch_after_partial_completion(tmp_pa
         assert calls[0] == calls[1]
         assert calls[2] != calls[0]
         assert len(generations) == 2
-        assert (
-            store._conn.execute(
-                "SELECT status FROM image_description_compensations WHERE occurrence_id=?",
-                (first,),
-            ).fetchone()[0]
-            == "done"
-        )
+        connection = store._conn
+        assert connection is not None
+        status_row = connection.execute(
+            "SELECT status FROM image_description_compensations WHERE occurrence_id=?",
+            (first,),
+        ).fetchone()
+        assert status_row is not None
+        assert status_row[0] == "done"
         assert (
             store.claim_image_description_compensations(
                 lease_token="again",
