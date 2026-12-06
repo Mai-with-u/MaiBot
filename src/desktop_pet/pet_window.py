@@ -16,6 +16,7 @@ import ctypes
 import io
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -58,9 +59,12 @@ DWMSBT_NONE = 1
 
 # 独立 DLL 包装器隔离 argtypes；不能修改 pywebview 共用的 ctypes.windll 缓存。
 # 特别是 DWM 的 MARGINS，pywebview 创建普通窗口时会传入它自己的结构体类型。
-user32 = ctypes.WinDLL("user32") if sys.platform == "win32" else None
-gdi32 = ctypes.WinDLL("gdi32") if sys.platform == "win32" else None
-dwmapi = ctypes.WinDLL("dwmapi") if sys.platform == "win32" else None
+# WinDLL 只在窗口进程启动时加载，导入本模块不会触碰系统库。
+user32 = None
+gdi32 = None
+dwmapi = None
+RGNDATAHEADER_SIZE = 32
+RDH_RECTANGLES = 1
 
 
 class MARGINS(ctypes.Structure):
@@ -72,7 +76,15 @@ class MARGINS(ctypes.Structure):
     ]
 
 
+def _load_native_libraries() -> None:
+    global user32, gdi32, dwmapi
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+
+
 def _bind_win32() -> None:
+    _load_native_libraries()
     dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
     dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
     dwmapi.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.POINTER(MARGINS)]
@@ -115,9 +127,40 @@ def _bind_win32() -> None:
     gdi32.CombineRgn.restype = ctypes.c_int
     gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
     gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.ExtCreateRegion.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]
+    gdi32.ExtCreateRegion.restype = wintypes.HRGN
 
 
-def apply_region(hwnd: int, rects: List[List[float]], scale: float) -> None:
+def pack_rgndata(rects: List[Tuple[int, int, int, int]]) -> bytes:
+    """把物理像素矩形打成 ExtCreateRegion 使用的 RGNDATA（头 32 字节 + RECT）。"""
+    if not rects:
+        raise ValueError("RGNDATA 至少需要一个矩形")
+    ordered = sorted(rects, key=lambda item: (item[1], item[0], item[3], item[2]))
+    left = min(item[0] for item in ordered)
+    top = min(item[1] for item in ordered)
+    right = max(item[2] for item in ordered)
+    bottom = max(item[3] for item in ordered)
+    header = struct.pack("<IIII", RGNDATAHEADER_SIZE, RDH_RECTANGLES, len(ordered), len(ordered) * 16)
+    bound = struct.pack("<iiii", left, top, right, bottom)
+    body = b"".join(struct.pack("<iiii", *item) for item in ordered)
+    return header + bound + body
+
+
+def _win32_error() -> OSError:
+    try:
+        return ctypes.WinError()
+    except AttributeError:
+        return OSError("Win32 调用失败")
+
+
+def apply_region(
+    hwnd: int,
+    rects: List[List[float]],
+    scale: float,
+    *,
+    native_user32: Any = None,
+    native_gdi32: Any = None,
+) -> None:
     """把窗口可见/可点击区域设为矩形或圆角矩形的并集。
 
     Args:
@@ -125,20 +168,46 @@ def apply_region(hwnd: int, rects: List[List[float]], scale: float) -> None:
         rects: ``[x, y, 宽, 高, 圆角半径]`` 列表，单位为 CSS 像素。
         scale: CSS 像素到物理像素的缩放比例。
     """
-    region = gdi32.CreateRectRgn(0, 0, 0, 0)
+    win_user = user32 if native_user32 is None else native_user32
+    win_gdi = gdi32 if native_gdi32 is None else native_gdi32
+    plain: List[Tuple[int, int, int, int]] = []
+    rounded: List[Tuple[Tuple[int, int, int, int], int]] = []
     for x, y, width, height, radius in rects:
-        diameter = round(radius * 2 * scale)
         bounds = (round(x * scale), round(y * scale), round((x + width) * scale), round((y + height) * scale))
-        if radius == 0:
-            part = gdi32.CreateRectRgn(*bounds)
+        if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+            continue
+        diameter = round(radius * 2 * scale)
+        if diameter == 0:
+            plain.append(bounds)
         else:
-            part = gdi32.CreateRoundRectRgn(bounds[0], bounds[1], bounds[2] + 1, bounds[3] + 1, diameter, diameter)
-        gdi32.CombineRgn(region, region, part, RGN_OR)
-        gdi32.DeleteObject(part)
-    # 设置成功后区域归系统所有，不能再释放。
-    if not user32.SetWindowRgn(hwnd, region, True):
-        gdi32.DeleteObject(region)
-        raise ctypes.WinError()
+            rounded.append((bounds, diameter))
+    owned: List[int] = []
+    try:
+        if plain:
+            blob = pack_rgndata(plain)
+            buffer = ctypes.create_string_buffer(blob)
+            region = win_gdi.ExtCreateRegion(None, len(blob), buffer)
+        else:
+            region = win_gdi.CreateRectRgn(0, 0, 0, 0)
+        if not region:
+            raise _win32_error()
+        owned.append(region)
+        for bounds, diameter in rounded:
+            part = win_gdi.CreateRoundRectRgn(bounds[0], bounds[1], bounds[2] + 1, bounds[3] + 1, diameter, diameter)
+            if not part:
+                raise _win32_error()
+            owned.append(part)
+            if win_gdi.CombineRgn(region, region, part, RGN_OR) == 0:
+                raise _win32_error()
+            owned.remove(part)
+            win_gdi.DeleteObject(part)
+        # 设置成功后区域归系统所有，不能再释放。
+        if not win_user.SetWindowRgn(hwnd, region, True):
+            raise _win32_error()
+        owned.remove(region)
+    finally:
+        for handle in owned:
+            win_gdi.DeleteObject(handle)
 
 
 def clear_gdi_layer(hwnd: int) -> None:
@@ -286,12 +355,14 @@ class PetApi:
         initial_rect = list(INITIAL_HIT_RECT)
         initial_rect[1] += self._size[1] / scale - PAGE_HEIGHT
         apply_region(self._hwnd, [initial_rect], scale)
+        clear_gdi_layer(self._hwnd)
 
     def _place(self) -> None:
         width, height = self._size
         anchor_x, anchor_y = self._anchor
+        resized = self._size != self._placed_size
         flags = SWP_NOZORDER | SWP_NOACTIVATE
-        if self._size == self._placed_size:
+        if not resized:
             flags |= SWP_NOSIZE
         else:
             # 带着窗口区域改尺寸会在区域内残留白底，先撤掉区域，由页面在 fit() 之后重新上报。
@@ -299,6 +370,8 @@ class PetApi:
         if not user32.SetWindowPos(self._hwnd, None, anchor_x - width // 2, anchor_y - height, width, height, flags):
             raise ctypes.WinError()
         self._placed_size = self._size
+        if resized:
+            clear_gdi_layer(self._hwnd)
 
     def _allow_close(self) -> bool:
         # 桌宠随主程序启停，Alt+F4 等用户关闭操作一律忽略。
@@ -471,8 +544,6 @@ class PetApi:
 
     def region(self, rects: List[List[float]], scale: float) -> None:
         apply_region(self._hwnd, rects, scale)
-        # 页面每次上报区域（含就绪、fit 改尺寸之后）都清一次 GDI 层，启动时残留的白底首帧不会留到可见区域里。
-        clear_gdi_layer(self._hwnd)
 
 
 class ExplorationRecordsApi:

@@ -758,8 +758,11 @@ class DesktopPetService:
 
     async def _check_app_todos(self) -> None:
         result = await self._command({"type": "todo", "action": "list"})
-        candidates = [item for item in result["items"] if item.get("condition_type") == "app"
-                      and item["status"] == "pending" and (item["due_at"] is None or item["due_at"] <= time.time())]
+        pending = [item for item in result["items"] if item.get("condition_type") == "app" and item["status"] == "pending"]
+        if not pending:
+            return
+        now = time.time()
+        candidates = [item for item in pending if item["due_at"] is None or item["due_at"] <= now]
         if not candidates:
             return
         applications = await self._running_applications()

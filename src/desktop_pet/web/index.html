@@ -683,6 +683,24 @@
   let historyCursors = {};
   let historyLoaded = false;
   const chatMessageIds = new Set();
+  const MAX_CHAT_LOG = 200;
+  function trimChatLog() {
+    while (log.childElementCount > MAX_CHAT_LOG) {
+      const node = log.firstElementChild;
+      if (node.dataset.messageId) chatMessageIds.delete(node.dataset.messageId);
+      node.remove();
+    }
+    if (chatMessageIds.size <= MAX_CHAT_LOG) return;
+    const visible = new Set();
+    for (const node of log.children) if (node.dataset.messageId) visible.add(node.dataset.messageId);
+    const stale = [];
+    for (const id of chatMessageIds) if (!visible.has(id)) stale.push(id);
+    for (const id of stale) {
+      if (chatMessageIds.size <= MAX_CHAT_LOG) break;
+      chatMessageIds.delete(id);
+    }
+    while (chatMessageIds.size > MAX_CHAT_LOG) chatMessageIds.delete(chatMessageIds.values().next().value);
+  }
   let historyHasMore = true;
   let historyRequest = null;
   let historyConnected = !window.desktopPetBridge;
@@ -697,6 +715,10 @@
   let regionFrame = 0;
   let regionSignature = '';
   let regionSending = false;
+  let regionTimer = 0;
+  let regionDirty = false;
+  let lastRegionSentAt = 0;
+  const REGION_INTERVAL_MS = 100;
   // 用不受 transform 影响的布局盒计算，弹出动画进行中也按最终大小放行点击。
   function layoutBox(el) {
     if (el instanceof SVGElement || el === say || el.id === "chat") {
@@ -718,10 +740,21 @@
     return [x, y, el.offsetWidth, el.offsetHeight];
   }
   function updateRegion() {
-    if (regionFrame || regionSending) return;
-    regionFrame = requestAnimationFrame(async () => {
-      regionFrame = 0;
-      if (!api) return;
+    regionDirty = true;
+    if (regionFrame || regionSending || regionTimer) return;
+    const delay = Math.max(0, REGION_INTERVAL_MS - (performance.now() - lastRegionSentAt));
+    regionTimer = setTimeout(() => {
+      regionTimer = 0;
+      if (!regionDirty || regionSending) return;
+      regionFrame = requestAnimationFrame(() => { void flushRegion(); });
+    }, delay);
+  }
+  async function flushRegion() {
+    regionFrame = 0;
+    if (!api) return;
+    regionSending = true;
+    regionDirty = false;
+    try {
       const pad = 8;
       const rects = [];
       for (const el of document.querySelectorAll("[data-hit]")) {
@@ -746,15 +779,13 @@
       }
       const signature = JSON.stringify([rects, devicePixelRatio]);
       if (signature === regionSignature) return;
-      regionSending = true;
-      try {
-        await api.region(rects, devicePixelRatio);
-        regionSignature = signature;
-      } finally {
-        regionSending = false;
-        updateRegion();
-      }
-    });
+      await api.region(rects, devicePixelRatio);
+      regionSignature = signature;
+      lastRegionSentAt = performance.now();
+    } finally {
+      regionSending = false;
+      if (regionDirty) updateRegion();
+    }
   }
 
   // ---------- 模式 ----------
@@ -1130,8 +1161,11 @@
     if (messageId && chatMessageIds.has(messageId)) return;
     if (messageId) chatMessageIds.add(messageId);
     log.querySelector(".dots")?.remove();
-    log.append(lineNode(who, parts));
+    const line = lineNode(who, parts);
+    if (messageId) line.dataset.messageId = messageId;
+    log.append(line);
     if (waitTimer) log.append(dotsNode());
+    trimChatLog();
     scrollLog();
     updateRegion();
   }
@@ -1785,9 +1819,12 @@
         for (const item of message.items) {
           if (chatMessageIds.has(item.id)) continue;
           chatMessageIds.add(item.id);
-          fragment.append(lineNode(item.who, item.parts));
+          const line = lineNode(item.who, item.parts);
+          line.dataset.messageId = item.id;
+          fragment.append(line);
         }
         log.prepend(fragment);
+        trimChatLog();
         historyLoaded = true;
         historyCursors = message.cursors;
         historyHasMore = message.has_more;

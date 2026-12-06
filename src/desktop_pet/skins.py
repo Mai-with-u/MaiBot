@@ -176,15 +176,23 @@ def find_skin(root: Path, skin_id: str, *, assets: bool = True, asset_blobs: Ski
 
 
 def list_skins(root: Path) -> Dict[str, Any]:
-    skins = [find_skin(root, "builtin", assets=False)]
+    skins = [json.loads(json.dumps(BUILTIN))]
     errors = []
+    loaded: List[Tuple[str, Dict[str, Any]]] = []
+    seen: Dict[str, int] = {}
     for path in skin_directories(root):
         try:
             skin = load_skin(path, assets=False)
-            find_skin(root, skin["id"], assets=False)
-            skins.append(skin)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             errors.append({"package": str(path.parent.name), "error": str(exc)})
+            continue
+        seen[skin["id"]] = seen.get(skin["id"], 0) + 1
+        loaded.append((str(path.parent.name), skin))
+    for package, skin in loaded:
+        if seen[skin["id"]] != 1:
+            errors.append({"package": package, "error": f"皮肤 {skin['id']} 不存在或 ID 重复"})
+            continue
+        skins.append(skin)
     return {"skins": skins, "errors": errors}
 
 
