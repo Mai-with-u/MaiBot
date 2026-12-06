@@ -3,7 +3,7 @@ from copy import deepcopy
 from maim_message import BaseMessageInfo, MessageBase, Seg, UserInfo
 from pathlib import Path
 from sqlmodel import select
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union, cast
 
 import asyncio
 import base64
@@ -200,7 +200,7 @@ class FileComponent(BaseMessageComponentModel):
         self.busid = busid
 
     async def to_seg(self) -> Seg:
-        return Seg(type="file", data=self.to_payload())
+        return Seg(type="file", data=cast(Any, self.to_payload()))
 
     def to_payload(self) -> Dict[str, Any]:
         """转换为稳定的文件消息负载。"""
@@ -345,6 +345,11 @@ class DictComponent:
     def __init__(self, data: Dict[str, Any]):
         self.data = data
         assert isinstance(data, dict), "DictComponent 的 data 必须是字典类型"
+
+    @property
+    def format_name(self) -> str:
+        custom_type = str(self.data.get("type") or "").strip()
+        return custom_type or "dict"
 
 
 StandardMessageComponents = Union[

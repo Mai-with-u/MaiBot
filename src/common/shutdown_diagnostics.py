@@ -58,6 +58,7 @@ def shutdown_step(step_name: str, *, warn_after: float = 3.0, interval: float = 
             names = {thread.ident: thread.name for thread in threading.enumerate()}
             # 主循环卡住时仍可捕获同步调用；工作线程栈用于定位 to_thread 等待。
             frames = sys._current_frames()
+            frame = None
             try:
                 stacks = []
                 for ident, frame in frames.items():

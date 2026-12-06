@@ -6,7 +6,7 @@ from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional
 
 from sqlalchemy import delete, func, update
 from sqlalchemy.engine import Engine
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 import hashlib
 import json
@@ -132,14 +132,16 @@ class FileStore:
             query = select(FileAsset).where(FileAsset.state != "deleted")
             if session_id:
                 query = query.join(FileBinding).where(FileBinding.session_id == session_id)
-            assets = session.exec(query.order_by(FileAsset.created_at.desc(), FileAsset.file_ref).offset(offset).limit(limit)).all()
+            assets = session.exec(
+                query.order_by(col(FileAsset.created_at).desc(), col(FileAsset.file_ref)).offset(offset).limit(limit)
+            ).all()
             refs = [asset.file_ref for asset in assets]
             bindings: Dict[str, List[str]] = {}
             parses: Dict[str, FileParse] = {}
             if refs:
-                for binding in session.exec(select(FileBinding).where(FileBinding.file_ref.in_(refs))).all():
+                for binding in session.exec(select(FileBinding).where(col(FileBinding.file_ref).in_(refs))).all():
                     bindings.setdefault(binding.file_ref, []).append(binding.session_id)
-                for parsed in session.exec(select(FileParse).where(FileParse.file_ref.in_(refs))).all():
+                for parsed in session.exec(select(FileParse).where(col(FileParse.file_ref).in_(refs))).all():
                     parses[parsed.file_ref] = parsed
             results = []
             for asset in assets:
@@ -300,7 +302,7 @@ class FileStore:
             stream = self._transfers.get(transfer_id)
         if stream is not None and stream.file_ref != file_ref:
             raise PermissionError("文件传输凭证无效或已取消")
-        hashed = None if stream is not None else self._hash_partial(file_ref)
+        partial_hash = self._hash_partial(file_ref) if stream is None else None
         with self.transaction() as session:
             asset = session.get(FileAsset, file_ref)
             if asset is None or not transfer_id or not secrets.compare_digest(asset.transfer_id, transfer_id):
@@ -312,7 +314,9 @@ class FileStore:
                         stream.handle.close()
                     size, digest = stream.bytes_written, stream.digest.hexdigest()
             else:
-                size, digest = hashed
+                if partial_hash is None:
+                    raise RuntimeError("缺少未完成传输的文件摘要")
+                size, digest = partial_hash
             os.replace(self.path(file_ref, partial=True), self.path(file_ref))
             asset.size, asset.sha256 = size, digest
             asset.state, asset.error = "ready", ""
@@ -392,7 +396,7 @@ class FileStore:
             self.path(file_ref).unlink(missing_ok=True)
             asset.state, asset.error = ("remote" if cache_only else "deleted"), ""
             session.add(asset)
-            session.exec(delete(FileParse).where(FileParse.file_ref == file_ref))
+            session.exec(delete(FileParse).where(col(FileParse.file_ref) == file_ref))
 
     def cleanup(self, *, startup: bool = False) -> Dict[str, int]:
         now = time.time()
@@ -424,7 +428,7 @@ class FileStore:
                 for asset in session.exec(expired_query).all():
                     self.path(asset.file_ref).unlink(missing_ok=True)
                     asset.state = "remote"
-                    session.exec(delete(FileParse).where(FileParse.file_ref == asset.file_ref))
+                    session.exec(delete(FileParse).where(col(FileParse.file_ref) == asset.file_ref))
                     expired += 1
                     session.add(asset)
                 if startup:

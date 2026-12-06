@@ -1,4 +1,4 @@
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, cast
 
 import time
 
@@ -548,7 +548,7 @@ class ChatConfigUtils:
     def _get_rule_value(rule) -> float:
         value = rule.get("value") if isinstance(rule, dict) else rule.value
         try:
-            return float(value)
+            return float(cast(Any, value))
         except (TypeError, ValueError):
             return 0.0
 

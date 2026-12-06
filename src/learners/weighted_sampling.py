@@ -56,7 +56,7 @@ def weighted_sample(population: List[Dict], k: int) -> List[Dict]:
     weights = _compute_weights(population)
     # Efraimidis–Spirakis：键越大越优先，heapq 只保留 Top-K。
     keyed: List[Tuple[float, Dict]] = []
-    for item, weight in zip(population, weights):
+    for item, weight in zip(population, weights, strict=True):
         if weight <= 0:
             key = random.random()
         else:

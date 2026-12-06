@@ -16,10 +16,11 @@ from hashlib import sha256
 from pathlib import Path
 from random import Random
 from sys import path as sys_path
-from typing import Any, List, Sequence
+from typing import Any, List, Sequence, cast
 
 import argparse
 import asyncio
+import io
 import json
 import sys
 
@@ -29,7 +30,7 @@ ROOT_PATH = Path(__file__).resolve().parents[2]
 if str(ROOT_PATH) not in sys_path:
     sys_path.insert(0, str(ROOT_PATH))
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    cast(io.TextIOWrapper, sys.stdout).reconfigure(encoding="utf-8", errors="replace")
 
 from src.chat.replyer.maisaka_expression_selector import maisaka_expression_selector  # noqa: E402
 from src.chat.replyer.expression_vector_index import expression_vector_index  # noqa: E402
@@ -325,10 +326,10 @@ async def build_vector_no_intent_candidates(
 
     reply_reason = str(sample.get("content") or "").strip()
     reply_tool_args = build_reply_tool_args(sample)
+    reply_tool_args.pop("expression_intent", None)
     query_text = maisaka_expression_selector._build_expression_query_text(
         reply_reason,
         reply_tool_args,
-        use_expression_intent=False,
     )
     return await expression_vector_index.select_candidates(
         index_path=global_config.expression.expression_vector_index_path,

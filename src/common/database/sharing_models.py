@@ -6,7 +6,7 @@ from sqlmodel import Field, SQLModel
 
 
 class SharingGroup(SQLModel, table=True):
-    __tablename__ = "sharing_groups"
+    __tablename__ = "sharing_groups"  # type: ignore[reportAssignmentType]
     id: str = Field(primary_key=True)
     name: str
     color: str
@@ -18,21 +18,21 @@ class SharingGroup(SQLModel, table=True):
 
 
 class SharingGroupMember(SQLModel, table=True):
-    __tablename__ = "sharing_group_members"
+    __tablename__ = "sharing_group_members"  # type: ignore[reportAssignmentType]
     group_id: str = Field(primary_key=True, foreign_key="sharing_groups.id")
     session_id: str = Field(primary_key=True, index=True)
     created_at: float
 
 
 class SharingGroupCapability(SQLModel, table=True):
-    __tablename__ = "sharing_group_capabilities"
+    __tablename__ = "sharing_group_capabilities"  # type: ignore[reportAssignmentType]
     group_id: str = Field(primary_key=True, foreign_key="sharing_groups.id")
     capability: str = Field(primary_key=True)
     enabled: bool = True
 
 
 class SharingGroupRule(SQLModel, table=True):
-    __tablename__ = "sharing_group_rules"
+    __tablename__ = "sharing_group_rules"  # type: ignore[reportAssignmentType]
     id: str = Field(primary_key=True)
     group_id: str = Field(foreign_key="sharing_groups.id", index=True)
     platform: str
@@ -41,7 +41,7 @@ class SharingGroupRule(SQLModel, table=True):
 
 
 class SharingGroupMigration(SQLModel, table=True):
-    __tablename__ = "sharing_group_migrations"
+    __tablename__ = "sharing_group_migrations"  # type: ignore[reportAssignmentType]
     source: str = Field(primary_key=True)
     group_id: Optional[str] = None
     payload: str

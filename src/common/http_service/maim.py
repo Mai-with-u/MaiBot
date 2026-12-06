@@ -1,5 +1,8 @@
 """将私有 IPC 上的消息协议 ASGI 请求切回 Bot 主循环，读写仍在 HTTP 循环。"""
 
+from collections.abc import Coroutine
+from typing import Any, cast
+
 from starlette.types import Message, Receive, Scope, Send
 
 import asyncio
@@ -12,10 +15,12 @@ class MaimApplication:
         http_loop = asyncio.get_running_loop()
 
         async def main_receive() -> Message:
-            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(receive(), http_loop))
+            incoming = cast(Coroutine[Any, Any, Message], receive())
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(incoming, http_loop))
 
         async def main_send(message: Message) -> None:
-            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(send(message), http_loop))
+            outgoing = cast(Coroutine[Any, Any, None], send(message))
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(outgoing, http_loop))
 
         async def dispatch() -> None:
             from src.common.message_server.api import global_api, message_app

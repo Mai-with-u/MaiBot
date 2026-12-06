@@ -1,9 +1,9 @@
 """退组共享快照。负 ID 唯一标识一个聊天继承的词；首次写入沿用该 ID。"""
 
-from typing import List, Optional, Sequence, Tuple, Type
+from typing import List, Optional, Sequence, Tuple, Type, cast
 from uuid import uuid4
 
-from sqlalchemy import exists, literal, select, union_all
+from sqlalchemy import Table, exists, inspect, literal, select, union_all
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import aliased
 import json
@@ -30,8 +30,8 @@ _SOURCE = ", ".join(f"s.{name}" for name in _FIELDS)
 
 def read_jargons(*, representative: bool = False, chats: Optional[Sequence[str]] = None) -> Type[Jargon]:
     """组合实存版本和继承版本。词库分页时每个快照词只取一个代表，当前页再展开。"""
-    physical = Jargon.__table__
-    member = JargonSnapshotMember.__table__
+    physical = cast(Table, inspect(Jargon).local_table)
+    member = cast(Table, inspect(JargonSnapshotMember).local_table)
     source = physical.alias("frozen")
     virtual_id = -(member.c.shift + source.c.id)
     available = ~exists(select(1).select_from(physical).where(physical.c.id == virtual_id).correlate(member, source))

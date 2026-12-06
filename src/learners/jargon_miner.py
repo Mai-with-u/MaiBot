@@ -370,7 +370,10 @@ class JargonMiner:
             logger.debug(f"jargon {content} 已暂停更新，跳过含义推断")
             return
 
-        excerpts, refs = await asyncio.to_thread(learning_material, jargon_obj.item_id)
+        jargon_id = jargon_obj.item_id
+        if jargon_id is None:
+            raise ValueError("黑话条目缺少 item_id，无法推断含义")
+        excerpts, refs = await asyncio.to_thread(learning_material, jargon_id)
         jargon_obj.evidence_messages = json.dumps(refs, ensure_ascii=False)
         resolved, _, _ = await asyncio.to_thread(self._load_evidence_contexts, jargon_obj)
         raw_content_list = list(dict.fromkeys([*excerpts, *resolved]))
@@ -602,14 +605,20 @@ class JargonMiner:
             content = entry["content"]
             self._add_to_cache(content)
             if common is not None and should_infer_meaning(common):
-                self._schedule_inference(common.id)
+                common_id = common.id
+                if common_id is None:
+                    raise ValueError("全局黑话缺少 id，无法安排推断")
+                self._schedule_inference(common_id)
             if row is None:
                 deferred += 1
                 continue
             saved += int(created)
             updated += int(not created)
             if should_infer_meaning(row):
-                self._schedule_inference(row.id)
+                row_id = row.id
+                if row_id is None:
+                    raise ValueError("黑话缺少 id，无法安排推断")
+                self._schedule_inference(row_id)
         # 固定输出提取的jargon结果，格式化为可读形式（只要有提取结果就输出）
         if uniq_entries:
             # 收集所有提取的jargon内容
@@ -788,7 +797,10 @@ class JargonMiner:
                 db_record.updated_timestamp = datetime.now()
                 session.add(db_record)
                 if db_record.scope_kind != "global":
-                    finish_deferred_inference(session, db_record.id)
+                    record_id = db_record.id
+                    if record_id is None:
+                        raise ValueError("黑话记录缺少 id，无法结束延迟推断")
+                    finish_deferred_inference(session, record_id)
 
     async def _infer_meaning_by_id(self, jargon_id: int) -> None:
         def load() -> Optional[MaiJargon]:

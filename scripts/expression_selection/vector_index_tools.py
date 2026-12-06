@@ -14,9 +14,10 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from sys import path as sys_path
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, cast
 
 import asyncio
+import io
 import json
 import math
 import sys
@@ -27,7 +28,7 @@ ROOT_PATH = Path(__file__).resolve().parents[2]
 if str(ROOT_PATH) not in sys_path:
     sys_path.insert(0, str(ROOT_PATH))
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(errors="replace")
+    cast(io.TextIOWrapper, sys.stdout).reconfigure(errors="replace")
 
 INDEX_VERSION = 2
 DEFAULT_OUTPUT_JSON = "data/expression_selection/expression_vector_index.json"
@@ -181,8 +182,8 @@ def load_expression_samples(args: Namespace) -> List[ExpressionIndexSample]:
     if normalize_text(args.source_analysis_json):
         return load_analysis_samples(str(args.source_analysis_json), limit=max(0, int(args.limit)))
 
-    from sqlalchemy import func
-    from sqlmodel import select
+    from sqlalchemy import func, select
+    from sqlmodel import col
 
     from src.common.database.database import get_db_session
     from src.common.database.database_model import Expression, ModifiedBy
@@ -191,29 +192,29 @@ def load_expression_samples(args: Namespace) -> List[ExpressionIndexSample]:
     with get_db_session(auto_commit=False) as session:
         statement = (
             select(
-                Expression.id,
-                Expression.situation,
-                Expression.style,
-                Expression.count,
-                Expression.session_id,
-                Expression.checked,
-                Expression.modified_by,
+                col(Expression.id),
+                col(Expression.situation),
+                col(Expression.style),
+                col(Expression.count),
+                col(Expression.session_id),
+                col(Expression.checked),
+                col(Expression.modified_by),
             )
-            .where(Expression.situation.is_not(None))  # type: ignore[attr-defined]
-            .where(Expression.style.is_not(None))  # type: ignore[attr-defined]
-            .where(func.length(Expression.situation) > 0)
-            .where(func.length(Expression.style) > 0)
-            .order_by(Expression.id.asc())
+            .where(col(Expression.situation).is_not(None))
+            .where(col(Expression.style).is_not(None))
+            .where(func.length(col(Expression.situation)) > 0)
+            .where(func.length(col(Expression.style)) > 0)
+            .order_by(col(Expression.id).asc())
         )
         if session_id:
-            statement = statement.where(Expression.session_id == session_id)
+            statement = statement.where(col(Expression.session_id) == session_id)
         if args.checked_only:
-            statement = statement.where(Expression.checked.is_(True))  # type: ignore[attr-defined]
+            statement = statement.where(col(Expression.checked).is_(True))
         if args.user_modified_only:
-            statement = statement.where(Expression.modified_by == ModifiedBy.USER)
+            statement = statement.where(col(Expression.modified_by) == ModifiedBy.USER)
         if int(args.limit) > 0:
             statement = statement.limit(int(args.limit))
-        rows = session.exec(statement).all()
+        rows = session.execute(statement).all()
 
     samples: List[ExpressionIndexSample] = []
     seen_ids: set[int] = set()
@@ -287,13 +288,17 @@ def load_cached_embeddings(samples: Sequence[ExpressionIndexSample], raw_cache_p
     if missing_ids:
         raise ValueError(f"embedding cache 缺少表达 ID: {missing_ids[:10]}，缺失数={len(missing_ids)}")
 
-    model_name = str(raw_model_name.item()) if hasattr(raw_model_name, "item") else str(raw_model_name or "")
-    profile_marker = (
-        str(raw_profile_marker.item())
-        if hasattr(raw_profile_marker, "item")
-        else str(raw_profile_marker or "")
-    )
+    model_name = _cached_text(raw_model_name)
+    profile_marker = _cached_text(raw_profile_marker)
     return np.vstack(ordered_embeddings).astype(np.float32), model_name, profile_marker
+
+
+def _cached_text(value: object) -> str:
+    """读取 npz 标量；0 维数组用 item，普通字符串保持原样。"""
+
+    if isinstance(value, np.ndarray):
+        return str(value.item())
+    return str(value or "")
 
 
 def l2_normalize(matrix: np.ndarray) -> np.ndarray:

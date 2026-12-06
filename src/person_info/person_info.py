@@ -1,7 +1,7 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 from rapidfuzz.distance import Levenshtein
 from sqlalchemy import text
@@ -108,7 +108,9 @@ def _registration_unchanged(
     return True
 
 
-def _person_from_registration_cache(cls: type, platform: str, user_id: str, person_id: str) -> Optional["Person"]:
+def _person_from_registration_cache(
+    cls: type["Person"], platform: str, user_id: str, person_id: str
+) -> Optional["Person"]:
     with _known_person_cache_lock:
         cached = _KNOWN_PERSON_CACHE.get(person_id)
         if cached is None:
@@ -171,7 +173,12 @@ def get_person_id_by_person_name(person_name: str) -> str:
     """根据用户名获取用户ID"""
     try:
         with get_db_session(auto_commit=False) as session:
-            statement = select(PersonInfo.person_id).join(Individual, PersonInfo.individual_id == Individual.individual_id).where(col(Individual.display_name) == person_name).limit(2)
+            statement = (
+                select(PersonInfo.person_id)
+                .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
+                .where(col(Individual.display_name) == person_name)
+                .limit(2)
+            )
             person_ids = session.exec(statement).all()
             return str(person_ids[0]) if len(person_ids) == 1 else ""
     except Exception as e:
@@ -476,7 +483,7 @@ class Person:
             statement = (
                 select(PersonInfo)
                 .where(col(PersonInfo.person_id) == self.person_id)
-                .options(joinedload(PersonInfo.individual))
+                .options(joinedload(cast(Any, PersonInfo.individual)))
                 .limit(1)
             )
             record = session.exec(statement).first()

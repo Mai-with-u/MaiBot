@@ -327,10 +327,9 @@ class EmojiManager:
 
         if emoji := self.get_emoji_by_hash(emoji_hash):
             emoji_path = resolve_stored_image_path(emoji.full_path) if emoji.full_path else None
-            file_missing = bool(emoji_bytes) and (
+            if emoji_bytes and (
                 emoji_path is None or not await asyncio.to_thread(emoji_path.exists)
-            )
-            if file_missing:
+            ):
                 try:
                     restored_emoji = await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
                     emoji.full_path = restored_emoji.full_path

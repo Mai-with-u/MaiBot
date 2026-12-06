@@ -595,7 +595,7 @@ class ExpressionLearner:
     ) -> List[ContextItem]:
         """从已准备的纯文字副本构造学习请求，不触发识图或其他消息处理。"""
 
-        learning_messages = [
+        learning_messages: List[ContextItem] = [
             ContextItemBuilder()
             .set_role(RoleType.System)
             .add_text_content(

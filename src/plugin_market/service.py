@@ -105,7 +105,10 @@ def _icon_url(icon: str, target: GitSource) -> str:
         "raw.githubusercontent.com": "/Mai-with-u/plugin-repo/",
         "cnb.cool": "/Mai-with-u/plugin-repo/-/git/raw/",
     }
-    prefix = prefixes.get(parsed.hostname)
+    hostname = parsed.hostname
+    if hostname is None:
+        return icon
+    prefix = prefixes.get(hostname)
     if prefix is None or not parsed.path.lower().startswith(prefix.lower()):
         return icon
     ref, separator, path = parsed.path[len(prefix):].partition("/")

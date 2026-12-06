@@ -5,8 +5,8 @@ from __future__ import annotations
 from ctypes import (
     POINTER,
     Structure,
-    WinDLL,
-    WinError,
+    WinDLL,  # type: ignore[reportAttributeAccessIssue]
+    WinError,  # type: ignore[reportAttributeAccessIssue]
     addressof,
     byref,
     c_int,
@@ -18,7 +18,7 @@ from ctypes import (
     cast,
     create_string_buffer,
     create_unicode_buffer,
-    get_last_error,
+    get_last_error,  # type: ignore[reportAttributeAccessIssue]
     sizeof,
 )
 from datetime import datetime

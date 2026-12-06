@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Callable, Optional, Set, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol, Set, cast
 
 import asyncio
 import httpx
@@ -95,6 +95,29 @@ except ImportError:
 
 
 logger = logging.getLogger(__name__)
+
+
+class _LegacyStreamableHttpClient(Protocol):
+    def __call__(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = ...,
+        timeout: float | timedelta = ...,
+        sse_read_timeout: float | timedelta = ...,
+        terminate_on_close: bool = ...,
+        httpx_client_factory: Callable[..., httpx.AsyncClient] = ...,
+    ) -> Any: ...
+
+
+class _ModernStreamableHttpClient(Protocol):
+    def __call__(
+        self,
+        url: str,
+        *,
+        http_client: httpx.AsyncClient | None = ...,
+        terminate_on_close: bool = ...,
+    ) -> Any: ...
 
 
 class MCPConnection:
@@ -261,8 +284,9 @@ class MCPConnection:
             raise ValueError(f"MCP 服务器 '{self.config.name}' 缺少 Streamable HTTP url 配置")
 
         if STREAMABLE_HTTP_USES_LEGACY_CLIENT:
+            legacy_client = cast(_LegacyStreamableHttpClient, streamable_http_client)
             read_stream, write_stream, session_id_getter = await self._exit_stack.enter_async_context(
-                streamable_http_client(
+                legacy_client(
                     url=self.config.url,
                     headers=self.config.build_http_headers(),
                     timeout=self.config.http_timeout_seconds,
@@ -273,8 +297,9 @@ class MCPConnection:
             )
         else:
             self._http_client = await self._exit_stack.enter_async_context(self._build_http_client())
+            modern_client = cast(_ModernStreamableHttpClient, streamable_http_client)
             read_stream, write_stream, session_id_getter = await self._exit_stack.enter_async_context(
-                streamable_http_client(
+                modern_client(
                     url=self.config.url,
                     http_client=self._http_client,
                     terminate_on_close=True,
@@ -502,7 +527,11 @@ class MCPConnection:
         try:
             return await self._list_resource_templates()
         except McpError as exc:
-            if exc.error.code != mcp_types.METHOD_NOT_FOUND:
+            if mcp_types is None:
+                raise
+            error = getattr(exc, "error", None)
+            code = getattr(error, "code", None)
+            if code != mcp_types.METHOD_NOT_FOUND:
                 raise
             console.print(
                 f"[warning]⚠️ MCP 服务器 '{self.config.name}' 未实现 "
@@ -548,11 +577,12 @@ class MCPConnection:
             list[Any]: MCP SDK 的原始工具对象列表。
         """
 
-        if self.session is None:
+        session = self.session
+        if session is None:
             return []
 
         async def fetch(cursor: Optional[str]) -> Any:
-            return await self.session.list_tools(cursor=cursor)
+            return await session.list_tools(cursor=cursor)
 
         return await self._collect_pages(fetch, lambda result: list(getattr(result, "tools", []) or []))
 
@@ -563,11 +593,12 @@ class MCPConnection:
             list[Any]: MCP SDK 的原始 Prompt 对象列表。
         """
 
-        if self.session is None:
+        session = self.session
+        if session is None:
             return []
 
         async def fetch(cursor: Optional[str]) -> Any:
-            return await self.session.list_prompts(cursor=cursor)
+            return await session.list_prompts(cursor=cursor)
 
         return await self._collect_pages(fetch, lambda result: list(getattr(result, "prompts", []) or []))
 
@@ -578,11 +609,12 @@ class MCPConnection:
             list[Any]: MCP SDK 的原始 Resource 对象列表。
         """
 
-        if self.session is None:
+        session = self.session
+        if session is None:
             return []
 
         async def fetch(cursor: Optional[str]) -> Any:
-            return await self.session.list_resources(cursor=cursor)
+            return await session.list_resources(cursor=cursor)
 
         return await self._collect_pages(fetch, lambda result: list(getattr(result, "resources", []) or []))
 
@@ -593,11 +625,12 @@ class MCPConnection:
             list[Any]: MCP SDK 的原始 Resource Template 对象列表。
         """
 
-        if self.session is None:
+        session = self.session
+        if session is None:
             return []
 
         async def fetch(cursor: Optional[str]) -> Any:
-            return await self.session.list_resource_templates(cursor=cursor)
+            return await session.list_resource_templates(cursor=cursor)
 
         return await self._collect_pages(
             fetch, lambda result: list(getattr(result, "resourceTemplates", []) or [])

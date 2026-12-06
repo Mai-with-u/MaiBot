@@ -130,6 +130,8 @@ class MainSystem:
         logger.info(t("startup.initialization_completed_banner", nickname=global_config.bot.nickname))
         if global_config.maim_message.enabled:
             self._register_message_handlers()
+            if self.app is None:
+                raise RuntimeError("消息 API 初始化失败")
             await self.app.run()
         # 消息协议与 HTTP 均已就绪，宿主才能开始转发。
         report_phase("ready")

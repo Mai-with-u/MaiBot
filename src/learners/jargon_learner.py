@@ -380,7 +380,7 @@ class JargonLearner:
     ) -> List[ContextItem]:
         """构造黑话学习使用的多 message 请求。"""
 
-        learning_messages = [
+        learning_messages: List[ContextItem] = [
             ContextItemBuilder()
             .set_role(RoleType.System)
             .add_text_content(

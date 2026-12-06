@@ -9,7 +9,7 @@
 
 import asyncio
 import contextlib
-from typing import Any, Callable, Dict, List, Optional, Tuple, Coroutine
+from typing import Any, Callable, Dict, List, Optional, Tuple, Coroutine, cast
 
 from src.common.logger import get_logger
 from src.core.types import EventType, MaiMessages
@@ -187,8 +187,10 @@ class EventBus:
             if not prm.is_running:
                 return continue_flag, message
 
+            from src.plugin_runtime.host.message_utils import MessageDict
+
             event_value = event_type.value if isinstance(event_type, EventType) else str(event_type)
-            message_dict = message.to_transport_dict() if message else None
+            message_dict = cast(MessageDict, message.to_transport_dict()) if message else None
 
             new_continue, modified_dict = await prm.bridge_event(
                 event_type_value=event_value,
@@ -197,7 +199,7 @@ class EventBus:
             if not new_continue:
                 continue_flag = False
             if modified_dict is not None and message is not None:
-                message = self._apply_ipc_message_update(message, modified_dict)
+                message = self._apply_ipc_message_update(message, dict(modified_dict))
         except Exception as e:
             logger.warning(f"桥接事件到 IPC 运行时失败: {e}")
 

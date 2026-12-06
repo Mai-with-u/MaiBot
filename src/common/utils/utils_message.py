@@ -446,7 +446,7 @@ class MessageUtils:
 
                 session.exec(
                     update(Messages)
-                    .where(Messages.reply_to == normalized_old_message_id)
+                    .where(col(Messages.reply_to) == normalized_old_message_id)
                     .values(reply_to=normalized_new_message_id)
                 )
 

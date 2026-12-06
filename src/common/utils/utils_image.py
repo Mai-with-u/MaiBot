@@ -112,6 +112,8 @@ class ImageUtils:
 
                     selected = frame_index == 0
                     if not selected:
+                        if last_selected_frame_np is None:
+                            raise RuntimeError("GIF 关键帧比较缺少上一帧")
                         mse = np.mean((frame_np - last_selected_frame_np) ** 2, dtype=np.float64)
                         selected = bool(mse > similarity_threshold)
                     if selected:

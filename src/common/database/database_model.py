@@ -1,9 +1,9 @@
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import Optional, cast
 from uuid import uuid4
 
-from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, Index, Integer, String, Text, UniqueConstraint, event, text
+from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, Index, Integer, String, Table, Text, UniqueConstraint, event, inspect, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Mapper
 from sqlmodel import Field, LargeBinary, Relationship, SQLModel
@@ -464,7 +464,7 @@ def assign_jargon_scope(mapper: Mapper, connection: Connection, row: Jargon) -> 
 class JargonSnapshotMember(SQLModel, table=True):
     """退组时为一个聊天预留的逻辑词条 ID 区间；退出引用后仍保留区间以免复用。"""
 
-    __tablename__ = "jargon_snapshot_members"
+    __tablename__ = "jargon_snapshot_members"  # type: ignore[reportAssignmentType]
     end_id: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
     shift: int
     snapshot: str = Field(index=True)
@@ -472,7 +472,7 @@ class JargonSnapshotMember(SQLModel, table=True):
 
 
 class JargonLearningRecord(SQLModel, table=True):
-    __tablename__ = "jargon_learning_records"
+    __tablename__ = "jargon_learning_records"  # type: ignore[reportAssignmentType]
     id: Optional[int] = Field(default=None, primary_key=True)
     content: str
     session_id: Optional[str] = None
@@ -486,14 +486,14 @@ class JargonLearningRecord(SQLModel, table=True):
 class JargonDeferredLearning(SQLModel, table=True):
     """冲突期间的学习记录，完成归属和推断检查后移出队列。"""
 
-    __tablename__ = "jargon_deferred_learning"
+    __tablename__ = "jargon_deferred_learning"  # type: ignore[reportAssignmentType]
     record_id: int = Field(primary_key=True, foreign_key="jargon_learning_records.id", ondelete="CASCADE")
     source_session_id: str = Field(index=True)
     needs_dispatch: bool = True
 
 
 class JargonEvidenceLink(SQLModel, table=True):
-    __tablename__ = "jargon_evidence_links"
+    __tablename__ = "jargon_evidence_links"  # type: ignore[reportAssignmentType]
     jargon_id: int = Field(primary_key=True, foreign_key="jargons.id")
     record_id: int = Field(primary_key=True, foreign_key="jargon_learning_records.id", index=True)
 
@@ -512,7 +512,7 @@ class BinaryData(SQLModel, table=True):
 class Individual(SQLModel, table=True):
     """跨平台统一个体；平台账号通过 PersonInfo 归属于个体。"""
 
-    __tablename__ = "individuals"
+    __tablename__ = "individuals"  # type: ignore[reportAssignmentType]
 
     individual_id: str = Field(default_factory=lambda: uuid4().hex, primary_key=True)
     display_name: str
@@ -524,7 +524,7 @@ class Individual(SQLModel, table=True):
 class IndividualMergeEvent(SQLModel, table=True):
     """手动合并的成员归属快照，保留被合并个体的历史 ID。"""
 
-    __tablename__ = "individual_merge_events"
+    __tablename__ = "individual_merge_events"  # type: ignore[reportAssignmentType]
 
     id: Optional[int] = Field(default=None, primary_key=True)
     target_individual_id: str = Field(index=True)
@@ -566,7 +566,7 @@ class PersonInfo(SQLModel, table=True):
 @event.listens_for(PersonInfo, "before_insert")
 def create_person_individual(mapper: Mapper, connection: Connection, person: PersonInfo) -> None:
     """所有 ORM 建档入口都在同一事务内创建默认个体。"""
-    table = Individual.__table__
+    table = cast(Table, inspect(Individual).local_table)
     existing = connection.execute(
         table.select().where(table.c.individual_id == person.individual_id)
     ).first()

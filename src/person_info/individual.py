@@ -44,7 +44,9 @@ def get_individual_members(session: Session, individual_id: str) -> List[PersonI
     if session.get(Individual, individual_id) is None:
         raise LookupError("个体不存在")
     return list(
-        session.exec(select(PersonInfo).where(PersonInfo.individual_id == individual_id).order_by(PersonInfo.id)).all()
+        session.exec(
+            select(PersonInfo).where(PersonInfo.individual_id == individual_id).order_by(col(PersonInfo.id))
+        ).all()
     )
 
 
