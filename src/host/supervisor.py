@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Set
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 import asyncio
 import logging
@@ -24,7 +24,7 @@ from src.config.shared_models import CATALOG_FILENAME, SHARED_MODELS_ENV
 from src.config.legacy_upgrade_confirmation import LEGACY_UPGRADE_CONFIRM_ENV, collect_legacy_upgrade_reasons
 
 from .layout import Workspace, bot_environment
-from .process import ManagedProcess
+from .process import IDLE_POLL_SECONDS, ManagedProcess, file_signature
 from .registry import BotRecord
 
 
@@ -218,8 +218,18 @@ class BotSupervisor:
 
     async def _watch(self, runtime: _Runtime, process: ManagedProcess) -> None:
         wait = asyncio.ensure_future(process.wait())
+        previous_signature: Optional[Tuple[int, int]] = None
+        signature_seen = False
+        interval = _POLL_INTERVAL
         while not wait.done():
-            await asyncio.wait({wait}, timeout=_POLL_INTERVAL)
+            await asyncio.wait({wait}, timeout=interval)
+            current_signature = await asyncio.to_thread(file_signature, runtime.status_path)
+            if signature_seen and current_signature == previous_signature:
+                interval = IDLE_POLL_SECONDS
+                continue
+            signature_seen = True
+            previous_signature = current_signature
+            interval = _POLL_INTERVAL
             try:
                 phase = await asyncio.to_thread(read_phase, runtime.status_path)
             except ValueError as exc:

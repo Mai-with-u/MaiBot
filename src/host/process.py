@@ -38,6 +38,18 @@ def gated_python_environment(env: Mapping[str, str]) -> Dict[str, str]:
     return python_environment(env)
 
 
+IDLE_POLL_SECONDS = 1.5
+
+
+def file_signature(path: Path) -> Optional[Tuple[int, int]]:
+    """日志或状态文件的 (mtime_ns, size)；不存在时不打开文件。"""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
 def release_process(process: subprocess.Popen) -> None:
     if process.stdin is None:
         raise RuntimeError("受管进程缺少控制管道")
@@ -126,8 +138,17 @@ class ManagedProcess:
                 sys.stdout.flush()
             return len(chunk)
 
+        signature: Optional[Tuple[int, int]] = None
         while True:
             finished = self.returncode is not None
+            current = await asyncio.to_thread(file_signature, log_path)
+            if signature is not None and current == signature:
+                if finished:
+                    await asyncio.to_thread(forward, True)
+                    return
+                await asyncio.sleep(IDLE_POLL_SECONDS)
+                continue
+            signature = current
             size = await asyncio.to_thread(forward, finished)
             if finished and not size:
                 return

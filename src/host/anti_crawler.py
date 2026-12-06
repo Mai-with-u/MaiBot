@@ -3,13 +3,13 @@
 提供爬虫检测和阻止功能，保护 WebUI 不被搜索引擎和恶意爬虫访问；设置来自宿主配置。
 """
 
+from collections import OrderedDict, deque
+from typing import Callable, Dict, List, Optional, Tuple
+
 import ipaddress
 import re
 import time
-from collections import deque
-from typing import Callable, Dict, List, Optional, Tuple
 
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
@@ -404,8 +404,8 @@ class ClientIPResolver:
             return False
 
 
-class AntiCrawlerMiddleware(BaseHTTPMiddleware):
-    """防爬虫中间件"""
+class AntiCrawlerMiddleware:
+    """防爬虫中间件。IP 记录用 OrderedDict，满载时从头部 O(1) 淘汰。"""
 
     def __init__(
         self, app, *, mode: str, allowed_ips: str, get_client_ip: Callable[[Request], str],
@@ -415,13 +415,13 @@ class AntiCrawlerMiddleware(BaseHTTPMiddleware):
         初始化防爬虫中间件
 
         Args:
-            app: FastAPI 应用实例
+            app: ASGI 应用
             mode: 防爬虫模式 (false/strict/loose/basic)
             allowed_ips: IP 白名单，逗号分隔
             get_client_ip: 按可信代理配置获取客户端 IP
             is_authenticated: 判断请求是否来自已登录用户
         """
-        super().__init__(app)
+        self.app = app
         self.mode = mode.lower()
         self.allowed_ips = _parse_allowed_ips(allowed_ips)
         self._get_client_ip = get_client_ip
@@ -437,8 +437,8 @@ class AntiCrawlerMiddleware(BaseHTTPMiddleware):
         self.check_rate_limit = config["check_rate_limit"]
         self.block_on_detect = config["block_on_detect"]  # 是否阻止检测到的恶意访问
 
-        # 用于存储每个IP的请求时间戳（使用deque提高性能）
-        self.request_times: Dict[str, deque] = {}
+        # 按最近访问排序；满载时从头部淘汰，避免每次扫描全表找最旧时间戳。
+        self.request_times: OrderedDict[str, deque] = OrderedDict()
         # 上次清理时间
         self.last_cleanup = time.time()
         # 将关键词列表转换为集合以提高查找性能
@@ -569,19 +569,15 @@ class AntiCrawlerMiddleware(BaseHTTPMiddleware):
             return False
 
         current_time = time.time()
-
-        # 定期清理过期的请求记录（每5分钟清理一次）
+        self._drop_expired(current_time)
         if current_time - self.last_cleanup > 300:
-            self._cleanup_old_requests(current_time)
             self.last_cleanup = current_time
 
-        # 限制跟踪的IP数量，防止内存泄漏
-        if self.max_tracked_ips > 0 and len(self.request_times) > self.max_tracked_ips:
-            # 清理最旧的记录（删除最久未访问的IP）
-            self._cleanup_oldest_ips()
-
-        # 获取或创建该IP的请求时间deque（不使用maxlen，避免限流变松）
-        if client_ip not in self.request_times:
+        if client_ip in self.request_times:
+            self.request_times.move_to_end(client_ip)
+        else:
+            if self.max_tracked_ips > 0 and len(self.request_times) >= self.max_tracked_ips:
+                self._evict_oldest_batch()
             self.request_times[client_ip] = deque()
 
         request_times = self.request_times[client_ip]
@@ -598,42 +594,34 @@ class AntiCrawlerMiddleware(BaseHTTPMiddleware):
         request_times.append(current_time)
         return False
 
-    def _cleanup_old_requests(self, current_time: float):
-        """清理过期的请求记录（只清理当前需要检查的IP，不全量遍历）"""
-        # 这个方法现在主要用于定期清理，实际清理在_check_rate_limit中按需进行
-        # 清理最久未访问的IP记录
-        if len(self.request_times) > self.max_tracked_ips * 0.8:
-            self._cleanup_oldest_ips()
+    def _drop_expired(self, current_time: float) -> None:
+        """从最久未访问的一头丢掉过期 IP；头部仍有效时后面的也未过期。"""
+        window = self.rate_limit_window
+        while self.request_times:
+            _ip, times = next(iter(self.request_times.items()))
+            if times and current_time - times[-1] < window:
+                return
+            self.request_times.popitem(last=False)
 
-    def _cleanup_oldest_ips(self):
-        """清理最久未访问的IP记录（全量遍历找真正的oldest）"""
-        if not self.request_times:
+    def _evict_oldest_batch(self) -> None:
+        """容量已满时从头部一次丢掉约 10%，每次 popitem 都是 O(1)。"""
+        if self.max_tracked_ips <= 0 or not self.request_times:
             return
+        evict_count = max(1, self.max_tracked_ips // 10)
+        removed = 0
+        while self.request_times and removed < evict_count:
+            self.request_times.popitem(last=False)
+            removed += 1
 
-        # 先收集空deque的IP（优先删除）
-        empty_ips = []
-        # 找到最久未访问的IP（最旧时间戳）
-        oldest_ip = None
-        oldest_time = float("inf")
+    def _cleanup_old_requests(self, current_time: float) -> None:
+        """清理过期记录，满载时再按头部批次淘汰。"""
+        self._drop_expired(current_time)
+        if self.max_tracked_ips > 0 and len(self.request_times) >= self.max_tracked_ips:
+            self._evict_oldest_batch()
 
-        # 全量遍历找真正的oldest（超限时性能可接受）
-        for ip, times in self.request_times.items():
-            if not times:
-                # 空deque，记录待删除
-                empty_ips.append(ip)
-            else:
-                # 找到最旧的时间戳
-                if times[0] < oldest_time:
-                    oldest_time = times[0]
-                    oldest_ip = ip
-
-        # 先删除空deque的IP
-        for ip in empty_ips:
-            del self.request_times[ip]
-
-        # 如果没有空deque可删除，且仍需要清理，删除最旧的一个IP
-        if not empty_ips and oldest_ip:
-            del self.request_times[oldest_ip]
+    def _cleanup_oldest_ips(self) -> None:
+        """按最近访问顺序从头部淘汰一批 IP。"""
+        self._evict_oldest_batch()
 
     def _is_ip_allowed(self, ip: str) -> bool:
         """
@@ -679,24 +667,16 @@ class AntiCrawlerMiddleware(BaseHTTPMiddleware):
 
         return False
 
-    async def dispatch(self, request: Request, call_next):
-        """
-        处理请求
+    async def __call__(self, scope, receive, send):
+        """纯 ASGI 入口，避免 BaseHTTPMiddleware 为每个请求再包一层请求体。"""
+        if scope["type"] != "http" or not self.enabled:
+            await self.app(scope, receive, send)
+            return
 
-        Args:
-            request: 请求对象
-            call_next: 下一个中间件或路由处理函数
-
-        Returns:
-            响应对象
-        """
-        # 如果未启用，直接通过
-        if not self.enabled:
-            return await call_next(request)
-
-        # 允许访问 robots.txt（由专门的路由处理）
+        request = Request(scope)
         if request.url.path == "/robots.txt":
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
         # 允许访问静态资源（CSS、JS、图片等）
         # 注意：.json 已移除，避免 API 路径绕过防护
@@ -727,18 +707,21 @@ class AntiCrawlerMiddleware(BaseHTTPMiddleware):
         is_root_static = path.count("/") == 1 and any(path.endswith(ext) for ext in static_extensions)
 
         if is_static_path or is_root_static:
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
         # 获取客户端IP（只获取一次，避免重复调用）
         client_ip = self._get_client_ip(request)
 
         # 检查IP白名单（优先检查，白名单IP直接通过）
         if self._is_ip_allowed(client_ip):
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
         # 已登录用户跳过防爬虫检查，避免正常使用被频率限制误拦截。
         if self._is_authenticated(request):
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
         # 获取 User-Agent
         user_agent = request.headers.get("User-Agent")
@@ -753,31 +736,36 @@ class AntiCrawlerMiddleware(BaseHTTPMiddleware):
                 )
                 # 根据配置决定是否阻止
                 if self.block_on_detect:
-                    return PlainTextResponse(
+                    response = PlainTextResponse(
                         "Access Denied: Asset scanning tools are not allowed",
                         status_code=403,
                     )
+                    await response(scope, receive, send)
+                    return
 
         # 检测爬虫 User-Agent
         if self.check_user_agent and self._is_crawler_user_agent(user_agent):
             logger.warning(f"🚫 检测到爬虫请求 - IP: {client_ip}, User-Agent: {user_agent}, Path: {request.url.path}")
             # 根据配置决定是否阻止
             if self.block_on_detect:
-                return PlainTextResponse(
+                response = PlainTextResponse(
                     "Access Denied: Crawlers are not allowed",
                     status_code=403,
                 )
+                await response(scope, receive, send)
+                return
 
         # 检查请求频率限制
         if self.check_rate_limit and self._check_rate_limit(client_ip):
             logger.warning(f"🚫 请求频率过高 - IP: {client_ip}, User-Agent: {user_agent}, Path: {request.url.path}")
-            return PlainTextResponse(
+            response = PlainTextResponse(
                 "Too Many Requests: Rate limit exceeded",
                 status_code=429,
             )
+            await response(scope, receive, send)
+            return
 
-        # 正常请求，继续处理
-        return await call_next(request)
+        await self.app(scope, receive, send)
 
 
 def create_robots_txt_response() -> PlainTextResponse:
