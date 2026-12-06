@@ -1,7 +1,7 @@
 """相同参数重复调用工具时熔断，并在耗尽内部轮次前收束。"""
 
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 from unittest.mock import AsyncMock
 
 import asyncio
@@ -9,13 +9,16 @@ import asyncio
 import pytest
 
 from src.chat.heart_flow.heartFC_utils import CycleDetail
+from src.chat.message_receive.chat_manager import BotChatSession
+from src.chat.message_receive.message import SessionMessage
 from src.config.config import global_config
-from src.core.tooling import ToolExecutionResult, ToolSpec
+from src.core.tooling import ToolExecutionResult, ToolRegistry, ToolSpec
 from src.llm_models.payload_content.context_item import ContextToolCall, build_portable_output_items
-from src.maisaka.chat_loop_service import ChatResponse
+from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine, TurnStartContext
 from src.maisaka.runtime import MaisakaHeartFlowChatting
+from src.maisaka.turn_trigger.scheduler import MessageTurnScheduler
 
 REPEAT_GUARD_TEXT = "本轮已连续使用相同参数调用 query_memory 超过上限，请勿重复查询；请立即根据现有信息回复用户，或调用 wait 结束本轮。"
 MEMORY_ARGS = {
@@ -65,7 +68,9 @@ async def _run_turn(monkeypatch: pytest.MonkeyPatch, planner) -> tuple[MaisakaHe
     chat.session_id = "real-session"
     chat.session_name = "测试"
     chat.log_prefix = "[测试]"
-    chat.chat_stream = SimpleNamespace(is_group_session=False, group_id="", user_id="owner", platform="internal")
+    chat.chat_stream = cast(
+        BotChatSession, SimpleNamespace(is_group_session=False, group_id="", user_id="owner", platform="internal"),
+    )
     chat._chat_history = []
     chat.message_cache = []
     chat._last_processed_index = 0
@@ -94,24 +99,29 @@ async def _run_turn(monkeypatch: pytest.MonkeyPatch, planner) -> tuple[MaisakaHe
         _action_spec("wait", "等待"),
         _action_spec("query_memory", "按时间查询记忆"),
     ]
-    chat._tool_registry = SimpleNamespace(list_tools=AsyncMock(return_value=specs), invoke=AsyncMock(side_effect=invoke))
-    chat._chat_loop_service = SimpleNamespace(select_llm_context_messages=lambda history, **kwargs: (history, "test"))
+    chat._tool_registry = cast(
+        ToolRegistry, SimpleNamespace(list_tools=AsyncMock(return_value=specs), invoke=AsyncMock(side_effect=invoke)),
+    )
+    chat._chat_loop_service = cast(
+        MaisakaChatLoopService, SimpleNamespace(select_llm_context_messages=lambda history, **kwargs: (history, "test")),
+    )
 
     def finish_planner_turn() -> None:
         chat._running = False
 
-    chat._message_turn_scheduler = SimpleNamespace(
+    chat._message_turn_scheduler = cast(MessageTurnScheduler, SimpleNamespace(
         start_planner_turn=lambda logical_turn_id: 0,
         finish_planner_turn=finish_planner_turn,
         end_logical_turn=lambda: None,
         record_cycle_result=lambda reason: None,
-    )
+    ))
     chat._enter_stop_state = lambda: setattr(chat, "_agent_state", chat._STATE_STOP)
 
     engine = MaisakaReasoningEngine(chat)
+    trigger_message = cast(SessionMessage, SimpleNamespace(message_id="m1"))
     engine._prepare_turn_start_context = AsyncMock(return_value=TurnStartContext(
-        cached_messages=[SimpleNamespace(message_id="m1")],
-        trigger_message=SimpleNamespace(message_id="m1"),
+        cached_messages=[trigger_message],
+        trigger_message=trigger_message,
         timeout_triggered=False,
         proactive_triggered=False,
         silent_reply_frequency=False,

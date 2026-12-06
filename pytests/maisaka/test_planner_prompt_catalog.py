@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any, Dict
 
 import pytest
 
@@ -41,7 +42,7 @@ def test_renamed_planners_keep_existing_custom_templates(tmp_path: Path, locale:
     directory = tmp_path / locale
     directory.mkdir()
     (directory / f"{old_name}.prompt").write_text(template + "\nexisting-custom-content", encoding="utf-8")
-    values = {key: f"material-{key}" for key in extract_prompt_placeholders(template)}
+    values: Dict[str, Any] = {key: f"material-{key}" for key in extract_prompt_placeholders(template)}
     result = load_prompt(new_name, locale=locale, custom_prompts_root=tmp_path, **values)
     assert "existing-custom-content" in result
     assert result == load_prompt(old_name, locale=locale, custom_prompts_root=tmp_path, **values)

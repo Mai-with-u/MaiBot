@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import Any, Iterator, cast
 from unittest.mock import patch
 
 import asyncio
@@ -12,9 +12,11 @@ import json
 import weakref
 
 import pytest
-from sqlalchemy import create_engine, event
+from sqlalchemy import Table, create_engine, event
+from sqlalchemy.orm import class_mapper
 from sqlmodel import Session, SQLModel
 
+from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import ImageComponent, MessageSequence, TextComponent
 from src.common.database.database_model import Images, MaisakaMonitorEventRecord
 from src.core.tooling import ToolRegistry, ToolSpec
@@ -173,9 +175,16 @@ async def test_tool_registry_reuses_immutable_specs_without_deepcopy() -> None:
     assert second[0].metadata["registry_original_name"] == "echo"
 
 
+def _sql_table(model: type[object]) -> Table:
+    table = class_mapper(model).local_table
+    if not isinstance(table, Table):
+        raise TypeError(f"{model.__name__} 没有映射到 SQL 表")
+    return table
+
+
 def test_record_monitor_event_inserts_once_and_drops_data_url() -> None:
     engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine, tables=[MaisakaMonitorEventRecord.__table__, Images.__table__])
+    SQLModel.metadata.create_all(engine, tables=[_sql_table(MaisakaMonitorEventRecord), _sql_table(Images)])
     statements: list[str] = []
 
     @event.listens_for(engine, "before_cursor_execute")
@@ -200,7 +209,9 @@ def test_record_monitor_event_inserts_once_and_drops_data_url() -> None:
                 raise
 
     image = ImageComponent(binary_hash="abc123", content="[图片]", binary_data=b"\x89PNG\r\n\x1a\n" + b"y" * 32)
-    media = build_monitor_message_media(SimpleNamespace(raw_message=SimpleNamespace(components=[image])))
+    media = build_monitor_message_media(cast(
+        SessionMessage, SimpleNamespace(raw_message=SimpleNamespace(components=[image])),
+    ))
     assert media and "data_url" not in media[0]
     assert not hasattr(message_payload_module, "build_monitor_media_data_url")
 

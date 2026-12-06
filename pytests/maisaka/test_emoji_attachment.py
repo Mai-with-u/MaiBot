@@ -1,18 +1,23 @@
 from collections import deque
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from typing import Any, Dict, Optional, cast
 from unittest.mock import AsyncMock
 
 import asyncio
 import json
 import pytest
+from pydantic import ValidationError
 
+from src.chat.message_receive.message import SessionMessage
 from src.cli.maisaka_cli_sender import CLI_PLATFORM_NAME
+from src.common.data_models.image_data_model import MaiEmoji
 from src.common.data_models.llm_service_data_models import LLMResponseResult
 from src.common.data_models.message_component_data_model import EmojiComponent, MessageSequence, TextComponent
 from src.common.data_models.reply_generation_data_models import LLMCompletionResult, ReplyGenerationResult
 from src.common.prompt_i18n import extract_prompt_placeholders, load_prompt_template
 from src.config.model_configs import ModelInfo
+from src.core.tooling import ToolSpec
 from src.emoji_system import semantic_match
 from src.emoji_system.emoji_manager import emoji_manager
 from src.llm_models.model_client.base_client import ResponseRequest
@@ -23,9 +28,34 @@ from src.maisaka.builtin_tool.reply import get_tool_spec
 from src.maisaka.context.compaction import PlannerRequestSnapshot
 from src.maisaka.context.message_id_alias import to_display_message_id
 from src.maisaka.context.messages import SessionBackedMessage, ToolResultMediaMessage
+from src.maisaka.reasoning_engine import MaisakaReasoningEngine
 from src.maisaka.reply_supplement import (
     ReplySupplementPlan, SupplementResources, generate_reply_supplement, resolve_supplement,
 )
+from src.maisaka.runtime import MaisakaHeartFlowChatting
+
+
+def _runtime_context(runtime: object, engine: Optional[MaisakaReasoningEngine] = None) -> BuiltinToolRuntimeContext:
+    return BuiltinToolRuntimeContext(cast(MaisakaReasoningEngine, engine), cast(MaisakaHeartFlowChatting, runtime))
+
+
+def _schema(spec: ToolSpec) -> Dict[str, Any]:
+    schema = spec.parameters_schema
+    if schema is None:
+        raise AssertionError("工具声明缺少参数 schema")
+    return schema
+
+
+def _text(component: object) -> str:
+    if not isinstance(component, TextComponent):
+        raise AssertionError(f"期望文本组件，实际是 {type(component).__name__}")
+    return component.text
+
+
+def _emoji_bytes(component: object) -> bytes:
+    if not isinstance(component, EmojiComponent):
+        raise AssertionError(f"期望表情组件，实际是 {type(component).__name__}")
+    return component.binary_data
 
 
 @pytest.mark.parametrize("elapsed, recent_hashes, expected_weight", [
@@ -58,7 +88,7 @@ def test_semantic_selection_cooldown_recovers_and_excludes_poor_matches(
 
     monkeypatch.setattr(semantic_match.random, "choices", choose)
     assert semantic_match._select_match(
-        {"recent": 0.9, "unused": 0.9, "irrelevant": 0.5}, emojis, now, recent_hashes,
+        {"recent": 0.9, "unused": 0.9, "irrelevant": 0.5}, cast(Dict[str, MaiEmoji], emojis), now, recent_hashes,
     ) == "unused"
 
 
@@ -70,16 +100,16 @@ async def test_context_emoji_uses_sticker_index_and_keeps_body_on_invalid_refere
         raw_message=MessageSequence([TextComponent("caption"), original]),
         visible_text="caption", timestamp=datetime.now(), message_id=source, tool_call_id="call_emoji",
     )
-    context = BuiltinToolRuntimeContext(None, SimpleNamespace(_chat_history=[message]))
+    context = _runtime_context(SimpleNamespace(_chat_history=[message]))
     for index, expected_size in [(0, 2), (1, 1)]:
         items = await context.post_process_reply_message_items_async(
             "正文", {"attach_emoji": {"msg_id": to_display_message_id(source), "index": index}},
             skip_post_process=True,
         )
         assert len(items) == expected_size
-        assert items[0].sequence.components[0].text == "正文"
+        assert _text(items[0].sequence.components[0]) == "正文"
         if index == 0:
-            assert items[1].sequence.components[0].binary_data == b"emoji"
+            assert _emoji_bytes(items[1].sequence.components[0]) == b"emoji"
 
 
 @pytest.mark.asyncio
@@ -87,7 +117,7 @@ async def test_attach_emoji_routes_structured_content_to_the_content_index(monke
     emoji = EmojiComponent(binary_hash="example", binary_data=b"emoji")
     load = AsyncMock(return_value=emoji)
     monkeypatch.setattr(BuiltinToolRuntimeContext, "load_emoji_by_description", load)
-    context = BuiltinToolRuntimeContext(None, SimpleNamespace(session_id="session"))
+    context = _runtime_context(SimpleNamespace(session_id="session"))
 
     items = await context.post_process_reply_message_items_async(
         "正文", {"attach_emoji": {"content": "猫在捂脸"}}, skip_post_process=True,
@@ -98,7 +128,7 @@ async def test_attach_emoji_routes_structured_content_to_the_content_index(monke
 
 
 def test_attach_pic_description_only_sends_real_images():
-    description = get_tool_spec().parameters_schema["properties"]["attach_pic"]["description"]
+    description = _schema(get_tool_spec())["properties"]["attach_pic"]["description"]
     assert "仅在需要实际发图" in description
     assert "省略表示不发图" in description
 
@@ -108,7 +138,7 @@ async def test_attach_emoji_json_string_unpacks_emotion_and_content(monkeypatch)
     emoji = EmojiComponent(binary_hash="example", binary_data=b"emoji")
     load = AsyncMock(return_value=emoji)
     monkeypatch.setattr(BuiltinToolRuntimeContext, "load_emoji_by_description", load)
-    context = BuiltinToolRuntimeContext(None, SimpleNamespace(session_id="session"))
+    context = _runtime_context(SimpleNamespace(session_id="session"))
 
     await context._resolve_emoji_attachment('{"emotion":"害羞","content":"捂脸偷看"}')
 
@@ -118,14 +148,14 @@ async def test_attach_emoji_json_string_unpacks_emotion_and_content(monkeypatch)
 @pytest.mark.asyncio
 async def test_removed_collage_index_cannot_attach_an_emoji():
     spec = get_tool_spec()
-    emoji_schema = spec.parameters_schema["properties"]["attach_emoji"]
+    emoji_schema = _schema(spec)["properties"]["attach_emoji"]
     assert all(option["type"] != "integer" for option in emoji_schema["anyOf"])
 
-    context = BuiltinToolRuntimeContext(None, SimpleNamespace())
+    context = _runtime_context(SimpleNamespace())
     items = await context.post_process_reply_message_items_async(
         "正文", {"attach_emoji": 1}, skip_post_process=True,
     )
-    assert [item.sequence.components[0].text for item in items] == ["正文"]
+    assert [_text(item.sequence.components[0]) for item in items] == ["正文"]
 
 
 @pytest.mark.asyncio
@@ -145,7 +175,7 @@ async def test_supplement_exposes_reply_target_while_attachment_is_pending(monke
         "msg_id": "target", "parts": [{"type": "reply"}, {"type": "emoji", "emotion": "开心"}],
     })
     resources = SupplementResources(
-        messages={"target": target}, pictures={}, allow_at=False, allow_quote=True,
+        messages=cast(Dict[str, SessionMessage], {"target": target}), pictures={}, allow_at=False, allow_quote=True,
         context_emojis={}, session_id="session",
     )
     supplement = resolve_supplement(plan, resources, {})
@@ -190,13 +220,17 @@ async def test_backfill_persists_vectors_and_matching_only_embeds_the_query(monk
 
     await semantic_match.backfill_emoji_index()
     assert [call.args[0] for call in client.embed_text.await_args_list] == ["猫、拥抱", "安慰"]
-    assert semantic_match.get_emoji_tags("a").content_tags == ["猫", "拥抱"]
+    content_tags = semantic_match.get_emoji_tags("a")
+    assert content_tags is not None
+    assert content_tags.content_tags == ["猫", "拥抱"]
 
     # 模拟注册提交后排队，第二张图无需等下一轮定时维护。
     semantic_match.schedule_emoji_index("b")
     await asyncio.sleep(0)
     await semantic_match._pending["b"]
-    assert semantic_match.get_emoji_tags("b").emotion_tags == ["自嘲"]
+    emotion_tags = semantic_match.get_emoji_tags("b")
+    assert emotion_tags is not None
+    assert emotion_tags.emotion_tags == ["自嘲"]
     client.embed_text.reset_mock()
     await semantic_match.backfill_emoji_index()
     assert await semantic_match.match_emoji_description("轻松地自嘲", "session") == "b"
@@ -229,7 +263,7 @@ def _context_emoji_message(message_id: str, emoji_hash: str, source_kind: str) -
         platform="qq", message_info=SimpleNamespace(user_info=SimpleNamespace(user_id=f"sender-{message_id}")),
     )
     return SessionBackedMessage.from_session_message(
-        original, raw_message=MessageSequence([EmojiComponent(binary_hash=emoji_hash)]),
+        cast(SessionMessage, original), raw_message=MessageSequence([EmojiComponent(binary_hash=emoji_hash)]),
         visible_text=message_id, source_kind=source_kind,
     )
 
@@ -320,7 +354,7 @@ async def test_execute_reply_preserves_text_when_supplement_fails(monkeypatch):
         build_failure_result=BuiltinToolRuntimeContext.build_failure_result,
     )
     result = await reply_module._execute_reply(
-        tool_ctx, {"chat_anlyze": "对方在等回复"}, call_id="call-1", bot_user_id="bot",
+        cast(BuiltinToolRuntimeContext, tool_ctx), {"chat_anlyze": "对方在等回复"}, call_id="call-1", bot_user_id="bot",
         start_attachment_resolution=lambda attachments: (_ for _ in ()).throw(AssertionError(attachments)),
         supplement_runner=supplement_runner,
     )
@@ -338,7 +372,7 @@ def test_supplement_resources_excludes_bot_own_and_recent_emojis(monkeypatch):
     recent_message = _context_emoji_message("recent-emoji", "recent-hash", "user")
     fresh_message = _context_emoji_message("fresh-emoji", "fresh-hash", "user")
     snapshot = PlannerRequestSnapshot(
-        request=SimpleNamespace(), history=(bot_message, recent_message, fresh_message),
+        request=cast(ResponseRequest, SimpleNamespace()), history=(bot_message, recent_message, fresh_message),
     )
 
     resources = SupplementResources.capture(snapshot, "session", False)
@@ -357,9 +391,9 @@ def test_select_match_expands_candidates_when_top1_is_on_cooldown():
     }
     scores = {"top": 0.45, "second": 0.33, "border": 0.30, "far": 0.20}
     assert semantic_match._MATCH_SCORE_WINDOW == 0.1
-    assert {semantic_match._select_match(scores, emojis, now, []) for _ in range(20)} == {"top"}
+    assert {semantic_match._select_match(scores, cast(Dict[str, MaiEmoji], emojis), now, []) for _ in range(20)} == {"top"}
 
-    seen = {semantic_match._select_match(scores, emojis, now, ["top"]) for _ in range(200)}
+    seen = {semantic_match._select_match(scores, cast(Dict[str, MaiEmoji], emojis), now, ["top"]) for _ in range(200)}
     assert "second" in seen
     assert "top" in seen
     assert "border" not in seen
@@ -443,8 +477,9 @@ async def test_execute_reply_preserves_text_when_supplement_fails_during_resolve
         build_failure_result=BuiltinToolRuntimeContext.build_failure_result,
     )
     result = await reply_module._execute_reply(
-        tool_ctx, {"msg_id": "m-fallback", "chat_anlyze": "对方在等回复"}, call_id="call-2", bot_user_id="bot",
-        target_message=fallback_target,
+        cast(BuiltinToolRuntimeContext, tool_ctx),
+        {"msg_id": "m-fallback", "chat_anlyze": "对方在等回复"}, call_id="call-2", bot_user_id="bot",
+        target_message=cast(SessionMessage, fallback_target),
         start_attachment_resolution=lambda attachments: (_ for _ in ()).throw(AssertionError(attachments)),
         supplement_runner=supplement_runner,
     )
@@ -471,7 +506,7 @@ def test_reply_node_strips_extra_fields_while_keeping_strict_schema():
     assert [part.type for part in plan.parts] == ["reply", "emoji"]
     assert plan.parts[0].model_dump() == {"type": "reply"}
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         ReplySupplementPlan.model_validate({
             "msg_id": None,
             "parts": [

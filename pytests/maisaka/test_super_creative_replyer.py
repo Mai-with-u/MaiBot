@@ -2,13 +2,14 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, cast
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
 import json
 import pytest
 
+from src.chat.message_receive.chat_manager import BotChatSession
 from src.chat.replyer import maisaka_generator_base
 from src.chat.replyer.creative_language import load_reply_prompt
 from src.chat.replyer.document_generator import DocumentReplyGenerator
@@ -65,7 +66,7 @@ def replyer(monkeypatch):
 
     model = SimpleNamespace(task_name="replyer", generate_response_with_context=generate_response_with_context)
     generator = BaseMaisakaReplyGenerator(
-        chat_stream=SimpleNamespace(session_id="test-session", is_group_session=True),
+        chat_stream=cast(BotChatSession, SimpleNamespace(session_id="test-session", is_group_session=True)),
         llm_client_cls=lambda **kwargs: model,
         load_prompt_func=load_prompt,
     )
