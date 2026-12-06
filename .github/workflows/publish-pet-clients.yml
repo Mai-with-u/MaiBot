@@ -86,10 +86,13 @@ jobs:
         if: matrix.platform == 'windows'
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             source/pet-clients/desktop/src-tauri/target
           key: pet-windows-${{ runner.os }}-${{ hashFiles('source/pet-clients/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            pet-windows-${{ runner.os }}-
       - name: Build Windows installer
         if: matrix.platform == 'windows'
         working-directory: source/pet-clients/desktop

@@ -25,6 +25,9 @@ jobs:
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
 
       - name: Verify dashboard version is ahead of all published stable releases
         shell: bash
@@ -85,14 +88,8 @@ jobs:
           print(f"版本号校验通过：目标序列 {target} 严格高于 PyPI 最新正式版 {latest_stable}")
           PY
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.2.1"
-
-      - name: Install dashboard dependencies
-        working-directory: dashboard
-        run: bash ../.github/scripts/install_dashboard_dependencies.sh
+      - name: Setup Dashboard (Bun + Cache)
+        uses: ./.github/actions/setup-dashboard
 
       - name: Type check dashboard
         working-directory: dashboard
@@ -162,16 +159,12 @@ jobs:
           EOF
           cp -a dashboard/dist/. .webui_dist_pkg/maibot_dashboard/dist/
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
       - name: Build and publish
         working-directory: .webui_dist_pkg
         env:
+          UV_INDEX: https://pypi.org/simple
           PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         run: |
-          python -m pip install --upgrade build twine
-          python -m build
-          python -m twine upload -u __token__ -p "$PYPI_API_TOKEN" dist/*
+          uv build
+          uvx twine check --strict dist/*
+          uvx twine upload -u __token__ -p "$PYPI_API_TOKEN" dist/*

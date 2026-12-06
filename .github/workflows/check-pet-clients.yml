@@ -52,8 +52,9 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             pet-clients/desktop/src-tauri/target
           key: pet-desktop-check-${{ runner.os }}-${{ hashFiles('pet-clients/desktop/src-tauri/Cargo.lock') }}
           restore-keys: |

@@ -78,6 +78,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
 
       - uses: oven-sh/setup-bun@v2
         with:

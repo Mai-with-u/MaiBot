@@ -104,6 +104,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
       - name: Find validated artifact from this run
         id: recovery
         env:
@@ -216,6 +218,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
       - uses: actions/download-artifact@v4
         with:
           name: maibot-${{ needs.build-and-check.outputs.version }}
@@ -257,6 +261,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
       - uses: actions/download-artifact@v4
         with:
           name: maibot-${{ needs.build-and-check.outputs.version }}

@@ -41,16 +41,18 @@ jobs:
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.2.1"
+          cache-dependency-glob: "pyproject.toml"
 
       - name: Set up Node for Pyright
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Cache Pyright npm package
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: pyright-1.1.410-${{ runner.os }}
 
       - name: Validate release version, changelog, and dependency sync
         run: |
@@ -95,10 +97,12 @@ jobs:
       - name: Run full pytest suite
         run: uv run pytest -q pytests/ .github/scripts/
 
+      - name: Setup Dashboard (Bun + Cache)
+        uses: ./.github/actions/setup-dashboard
+
       - name: Run WebUI checks and build
         working-directory: dashboard
         run: |
-          bash ../.github/scripts/install_dashboard_dependencies.sh
           bun run typecheck
           bun run lint
           bun run test:run
@@ -139,11 +143,6 @@ jobs:
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.2.1"
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -153,6 +152,8 @@ jobs:
         uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
 
       - name: Read Dashboard stable version
         id: dashboard-version
@@ -179,12 +180,14 @@ jobs:
               ;;
           esac
 
+      - name: Setup Dashboard (Bun + Cache)
+        if: steps.dashboard-version.outputs.published == 'false'
+        uses: ./.github/actions/setup-dashboard
+
       - name: Build Dashboard
         if: steps.dashboard-version.outputs.published == 'false'
         working-directory: dashboard
-        run: |
-          bash ../.github/scripts/install_dashboard_dependencies.sh
-          bun run build
+        run: bun run build
 
       - name: Prepare Dashboard package
         if: steps.dashboard-version.outputs.published == 'false'

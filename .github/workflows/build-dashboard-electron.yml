@@ -37,15 +37,10 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Setup Dashboard (Bun + Electron Cache)
+        uses: ./.github/actions/setup-dashboard
         with:
-          bun-version: "1.2.1"
-
-      - name: Install dashboard dependencies
-        working-directory: dashboard
-        shell: bash
-        run: bash ../.github/scripts/install_dashboard_dependencies.sh
+          skip-electron-download: "false"
 
       - name: Run quality checks before packaging
         working-directory: dashboard
