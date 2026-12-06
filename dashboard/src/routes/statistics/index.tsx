@@ -11,7 +11,11 @@ import { Skeleton } from '@/components/ui/skeleton'
 import '@/styles/statistics.css'
 
 import { ActivitySection } from './sections/ActivitySection'
-import { DetailSection, type DetailDimension, type DetailFilterRequest } from './sections/DetailSection'
+import {
+  DetailSection,
+  type DetailDimension,
+  type DetailFilterRequest,
+} from './sections/DetailSection'
 import { DistributionSection } from './sections/DistributionSection'
 import { OverviewSection } from './sections/OverviewSection'
 import { ReliabilitySection } from './sections/ReliabilitySection'
@@ -44,12 +48,23 @@ interface StatisticsPageProps {
   toolbarVisible?: boolean
 }
 
-export function StatisticsPage({ embedded = false, toolbarContainerId, toolbarVisible = true }: StatisticsPageProps = {}) {
+export function StatisticsPage({
+  embedded = false,
+  toolbarContainerId,
+  toolbarVisible = true,
+}: StatisticsPageProps = {}) {
   const { t, i18n } = useTranslation()
   const [toolbarRoot, setToolbarRoot] = useState<HTMLElement | null>(null)
 
   useEffect(() => {
-    setToolbarRoot(embedded && toolbarContainerId ? document.getElementById(toolbarContainerId) : null)
+    let active = true
+    const root = embedded && toolbarContainerId ? document.getElementById(toolbarContainerId) : null
+    queueMicrotask(() => {
+      if (active) setToolbarRoot(root)
+    })
+    return () => {
+      active = false
+    }
   }, [embedded, toolbarContainerId])
   const locale = i18n.resolvedLanguage || i18n.language
   const { data, error, loading, refresh } = useDetailedStatistics()
@@ -72,7 +87,13 @@ export function StatisticsPage({ embedded = false, toolbarContainerId, toolbarVi
     </span>
   )
   const refreshButton = (
-    <Button type="button" variant="outline" size="sm" onClick={() => void refresh()} disabled={loading}>
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      onClick={() => void refresh()}
+      disabled={loading}
+    >
       <RefreshCw className={loading ? 'animate-spin' : undefined} />
       {t('statisticsPage.actions.refresh')}
     </Button>
@@ -129,12 +150,12 @@ export function StatisticsPage({ embedded = false, toolbarContainerId, toolbarVi
                   end: formatDateTime(period.end_time, locale),
                 })}
               </span>
-              <div className="flex min-w-0 max-w-full items-center gap-2 max-sm:flex-wrap">
+              <div className="flex max-w-full min-w-0 items-center gap-2 max-sm:flex-wrap">
                 <OptionSwitch
                   label={t('statisticsPage.sections.period')}
                   value={period.key}
                   onChange={setPeriodKey}
-                  className="min-w-0 max-w-full"
+                  className="max-w-full min-w-0"
                   options={periods.map((item) => ({
                     value: item.key,
                     label: PERIOD_CODES[item.key] ?? item.key,
@@ -144,7 +165,7 @@ export function StatisticsPage({ embedded = false, toolbarContainerId, toolbarVi
                 <label
                   htmlFor="stats-compare-previous"
                   data-stats-toggle-pill="true"
-                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg border border-border/70 bg-muted/45 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted/75 has-[:disabled]:pointer-events-none has-[:disabled]:opacity-50"
+                  className="border-border/70 bg-muted/45 text-foreground hover:bg-muted/75 inline-flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-colors has-[:disabled]:pointer-events-none has-[:disabled]:opacity-50"
                 >
                   <Checkbox
                     id="stats-compare-previous"

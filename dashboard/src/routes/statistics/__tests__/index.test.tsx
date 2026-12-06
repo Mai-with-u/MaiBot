@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { backendApi } from '@/lib/http'
 
 import { StatisticsPage } from '../index'
-import { buildTrendSeries } from '../sections/TrendSection'
+import { buildTrendSeries } from '../sections/trend-series'
 import type {
   DetailedPeriodTrend,
   DetailedReliabilityData,

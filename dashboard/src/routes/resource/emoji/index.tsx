@@ -67,7 +67,11 @@ import { emojiPageSizes, useEmojiPageSize } from './useEmojiPageSize'
 const EMOJI_REFRESH_INTERVAL = 10_000
 const batchStatusLabels = { register: '注册', lock: '锁定', ban: '禁用' } as const
 
-export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChange }: {
+export function EmojiManagementPage({
+  browserTabs,
+  uploadOpen,
+  onUploadOpenChange,
+}: {
   browserTabs?: LearningBrowserTabs
   uploadOpen: boolean
   onUploadOpenChange: (open: boolean) => void
@@ -77,7 +81,10 @@ export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChang
   const detailEmojiId = selectedEmoji?.id
   const detailQuery = useQuery({
     queryKey: ['emoji', 'detail', detailEmojiId],
-    queryFn: detailDialogOpen && detailEmojiId !== undefined ? () => getEmojiDetail(detailEmojiId) : skipToken,
+    queryFn:
+      detailDialogOpen && detailEmojiId !== undefined
+        ? () => getEmojiDetail(detailEmojiId)
+        : skipToken,
   })
   const [editDialogOpen, setEditDialogOpen] = useState(false)
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
@@ -134,11 +141,9 @@ export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChang
     if (pageSize !== preferredPageSize) setPageSize(preferredPageSize)
   }, [preferredPageSize, pageSize, setPageSize])
   // 删除末页最后一项后，真实查询也回到有效页，不能只修正分页文案。
-  useEffect(() => {
-    if (!list.isPending && !list.isFetching && !list.isError && list.page > list.totalPages) {
-      list.goToPage(list.totalPages)
-    }
-  }, [list.isPending, list.isFetching, list.isError, list.page, list.totalPages, list.goToPage])
+  if (!list.isPending && !list.isFetching && !list.isError && list.page > list.totalPages) {
+    list.goToPage(list.totalPages)
+  }
 
   // 统计失败时显示未知数，筛选和列表仍可使用。
   const statsQuery = useQuery({
@@ -165,14 +170,18 @@ export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChang
     setSelectingResults(true)
     try {
       const { status, format } = list.filters
-      const ids = await getEmojiSelectionIds({
-        search: list.searchInput.trim() || undefined,
-        status: status === 'all' ? undefined : status,
-        format: format === 'all' ? undefined : format,
-      }, request.signal)
+      const ids = await getEmojiSelectionIds(
+        {
+          search: list.searchInput.trim() || undefined,
+          status: status === 'all' ? undefined : status,
+          format: format === 'all' ? undefined : format,
+        },
+        request.signal
+      )
       if (!request.signal.aborted) list.replaceSelection(new Set(ids))
     } catch (error) {
-      if (!request.signal.aborted) toast({ title: '选择全部失败', description: String(error), variant: 'destructive' })
+      if (!request.signal.aborted)
+        toast({ title: '选择全部失败', description: String(error), variant: 'destructive' })
     } finally {
       if (!request.signal.aborted) setSelectingResults(false)
     }
@@ -269,7 +278,7 @@ export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChang
     mutationFn: (emoji: Emoji) => updateEmoji(emoji.id, { is_locked: !emoji.is_locked }),
     meta: { errorTitle: '更新表情包锁定状态失败' },
     onSuccess: ({ data }) => {
-      if (data) setSelectedEmoji((current) => current?.id === data.id ? data : current)
+      if (data) setSelectedEmoji((current) => (current?.id === data.id ? data : current))
       refreshData()
     },
   })
@@ -292,13 +301,23 @@ export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChang
 
   // 限制同时发出的请求数，避免跨页全选时一次发出数千次请求。
   const batchStatusMutation = useMutation({
-    mutationFn: async ({ ids, action }: { ids: number[]; action: keyof typeof batchStatusLabels }) => {
-      const apply = { register: registerEmoji, ban: banEmoji, lock: (id: number) => updateEmoji(id, { is_locked: true }) }[action]
+    mutationFn: async ({
+      ids,
+      action,
+    }: {
+      ids: number[]
+      action: keyof typeof batchStatusLabels
+    }) => {
+      const apply = {
+        register: registerEmoji,
+        ban: banEmoji,
+        lock: (id: number) => updateEmoji(id, { is_locked: true }),
+      }[action]
       const failedIds = new Set<number>()
       let firstError = ''
       for (let start = 0; start < ids.length; start += 4) {
         const group = ids.slice(start, start + 4)
-        const results = await Promise.allSettled(group.map(id => apply(id)))
+        const results = await Promise.allSettled(group.map((id) => apply(id)))
         results.forEach((result, index) => {
           if (result.status === 'rejected') {
             failedIds.add(group[index])
@@ -333,10 +352,16 @@ export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChang
     batchDeleteMutation.mutate(Array.from(list.selectedIds))
   }
 
-  const quickSettings = stats?.max_reg_num != null && stats.collecting_enabled != null && stats.do_replace != null && (
-    <EmojiQuickSettings maxCount={stats.max_reg_num} autoRegister={stats.collecting_enabled}
-      replaceWhenFull={stats.do_replace} onSaved={() => statsQuery.refetch()} />
-  )
+  const quickSettings = stats?.max_reg_num != null &&
+    stats.collecting_enabled != null &&
+    stats.do_replace != null && (
+      <EmojiQuickSettings
+        maxCount={stats.max_reg_num}
+        autoRegister={stats.collecting_enabled}
+        replaceWhenFull={stats.do_replace}
+        onSaved={() => statsQuery.refetch()}
+      />
+    )
 
   // 获取格式选项
   const formatOptions = stats ? Object.keys(stats.formats) : []
@@ -398,7 +423,9 @@ export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChang
             variant="outline"
             size="xs"
             disabled={batchStatusMutation.isPending}
-            onClick={() => batchStatusMutation.mutate({ ids: Array.from(list.selectedIds), action })}
+            onClick={() =>
+              batchStatusMutation.mutate({ ids: Array.from(list.selectedIds), action })
+            }
           >
             {action === 'lock' ? <Lock /> : <Ban />}
             {batchStatusMutation.isPending && batchStatusMutation.variables.action === action
@@ -511,7 +538,11 @@ export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChang
               >
                 编辑
               </Button>
-              <Button variant="outline" onClick={() => lockMutation.mutate(selectedEmoji)} disabled={lockMutation.isPending}>
+              <Button
+                variant="outline"
+                onClick={() => lockMutation.mutate(selectedEmoji)}
+                disabled={lockMutation.isPending}
+              >
                 {selectedEmoji.is_locked ? '解除锁定' : '锁定'}
               </Button>
               {selectedEmoji.status !== 'adopted' ? (
@@ -586,18 +617,18 @@ export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChang
             </button>
           </>
         ) : (
-            <button
-              type="button"
-              aria-label="筛选与排序"
-              onClick={() => setMobileFilterOpen(true)}
-              data-mobile-header-icon-button="true"
-              className={cn(
-                'flex h-11 w-11 items-center justify-center rounded-full',
-                MOBILE_GLASS_CLASS
-              )}
-            >
-              <SlidersHorizontal className="h-5 w-5" strokeWidth={1.7} />
-            </button>
+          <button
+            type="button"
+            aria-label="筛选与排序"
+            onClick={() => setMobileFilterOpen(true)}
+            data-mobile-header-icon-button="true"
+            className={cn(
+              'flex h-11 w-11 items-center justify-center rounded-full',
+              MOBILE_GLASS_CLASS
+            )}
+          >
+            <SlidersHorizontal className="h-5 w-5" strokeWidth={1.7} />
+          </button>
         )}
       </MobileHeaderActions>
 
@@ -624,12 +655,14 @@ export function EmojiManagementPage({ browserTabs, uploadOpen, onUploadOpenChang
                   MOBILE_GLASS_CLASS
                 )}
               >
-                {([
-                  { key: 'register', label: '注册' },
-                  { key: 'lock', label: '锁定' },
-                  { key: 'ban', label: '禁用' },
-                  { key: 'delete', label: '删除' },
-                ] as const).map((action) => (
+                {(
+                  [
+                    { key: 'register', label: '注册' },
+                    { key: 'lock', label: '锁定' },
+                    { key: 'ban', label: '禁用' },
+                    { key: 'delete', label: '删除' },
+                  ] as const
+                ).map((action) => (
                   <button
                     key={action.key}
                     type="button"

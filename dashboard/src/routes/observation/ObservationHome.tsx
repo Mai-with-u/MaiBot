@@ -170,6 +170,7 @@ function ObservationHomeContent() {
   const [isReviewerOpen, setIsReviewerOpen] = useState(false)
   const [hitokotoEditorOpen, setHitokotoEditorOpen] = useState(false)
   const [layout, setLayout] = useState<HomeLayout>(loadHomeLayout)
+  const [pendingPetLayout, setPendingPetLayout] = useState<HomeLayout | null>(null)
   const [editing, setEditing] = useState(false)
   const [libraryOpen, setLibraryOpen] = useState(true)
   const [dragId, setDragId] = useState<HomeCardId | null>(null)
@@ -287,15 +288,19 @@ function ObservationHomeContent() {
     resetSnapshotRef.current = null
   }, [])
 
-  // 开启桌宠后把桌宠卡片放进图表行；用户移除过就不再自动放回
-  useEffect(() => {
-    if (!petEnabled) return
+  // 开启桌宠后把桌宠卡片放进图表行；用户移除过就不再自动放回。
+  // 排法在渲染时定下来，写存储留到提交之后，避免未提交的渲染把排法写进本地。
+  if (petEnabled) {
     const next = insertDesktopPetCard(layout)
     if (next !== layout) {
+      setPendingPetLayout(next)
       setLayout(next)
-      saveHomeLayout(next)
     }
-  }, [layout, petEnabled])
+  }
+  useEffect(() => {
+    if (pendingPetLayout === null || pendingPetLayout !== layout) return
+    saveHomeLayout(pendingPetLayout)
+  }, [layout, pendingPetLayout])
   const updateZone = (zone: HomeZone, slots: HomeCardSlot[]) =>
     updateLayout({ ...layout, [zone]: slots })
   const resizeCard = (zone: HomeZone, id: HomeCardId, span: HomeCardSpan) =>
@@ -756,7 +761,9 @@ function ObservationHomeContent() {
       body: petStatus ? (
         <DesktopPetCardBody status={petStatus} onChanged={() => void petStatusQuery.refetch()} />
       ) : (
-        <BoardScreen className="flex items-center justify-center text-sm">{t('observation.loading')}</BoardScreen>
+        <BoardScreen className="flex items-center justify-center text-sm">
+          {t('observation.loading')}
+        </BoardScreen>
       ),
     },
   }
@@ -868,8 +875,8 @@ function ObservationHomeContent() {
         open={editing}
         className="mb-14 sm:mb-16"
         leading={
-          <span className="inline-flex items-center gap-1.5 pl-1 text-xs font-medium text-foreground">
-            <Pencil className="size-3.5 text-primary" aria-hidden="true" />
+          <span className="text-foreground inline-flex items-center gap-1.5 pl-1 text-xs font-medium">
+            <Pencil className="text-primary size-3.5" aria-hidden="true" />
             <span className="whitespace-nowrap">{t('observation.editCards')}</span>
           </span>
         }
