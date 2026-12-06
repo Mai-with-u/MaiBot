@@ -14,7 +14,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { VirtualList } from '@/components/ui/virtual-list'
 import { useFeatureFlags } from '@/hooks/use-feature-flags'
-import { useHostRuntime } from '@/host/state'
+import { useSelectedBotId } from '@/host/state'
 import { backendApi } from '@/lib/http'
 import { useResolvedAvatarUrl } from '@/lib/avatar-url'
 import { getAllChatStreams } from '@/lib/chat-management-api'
@@ -124,11 +124,11 @@ const ObservedRow = memo(function ObservedRow({
  * 侧栏下半区：所有对话。数据与聊天页同源（聊天流列表 + 监控概览），
  * 点一下跳到对应页面，选择状态完全由路由决定。
  */
-export function ObservationConversations({ collapsed }: { collapsed: boolean }) {
+export const ObservationConversations = memo(function ObservationConversations({ collapsed }: { collapsed: boolean }) {
   const { t } = useTranslation()
-  const { selected_bot_id } = useHostRuntime()
+  const selectedBotId = useSelectedBotId()
   const { data: chatInfo } = useQuery({
-    queryKey: ['local-chat-info', selected_bot_id],
+    queryKey: ['local-chat-info', selectedBotId],
     queryFn: () =>
       backendApi.get<{ bot_name?: string | null; bot_qq: string | null }>('/api/chat/info'),
     staleTime: 30_000,
@@ -144,6 +144,11 @@ export function ObservationConversations({ collapsed }: { collapsed: boolean }) 
   const [query, setQuery] = useState('')
   const [chatsOpen, setChatsOpen] = useState(false)
   const [frozenSessions, setFrozenSessions] = useState<SessionInfo[] | null>(null)
+  const [frozenScope, setFrozenScope] = useState({ collapsed, selectedBotId })
+  if (frozenScope.collapsed !== collapsed || frozenScope.selectedBotId !== selectedBotId) {
+    setFrozenScope({ collapsed, selectedBotId })
+    setFrozenSessions(null)
+  }
   const [settingsChat, setSettingsChat] = useState<ChatStreamSettingsTarget | null>(null)
   const { data: chatStreams = [], isError } = useQuery({
     queryKey: ['chat-streams', 'all'],
@@ -170,9 +175,6 @@ export function ObservationConversations({ collapsed }: { collapsed: boolean }) 
   )
   // 悬停期间固定列表成员与顺序，避免实时活跃更新使点击目标和滚动位置跳动。
   const sorted = frozenSessions ?? latestSorted
-  useEffect(() => {
-    setFrozenSessions(null)
-  }, [collapsed, selected_bot_id])
 
   const normalizedQuery = query.trim().toLowerCase()
   const observedItems = useMemo<ObservedListEntry[]>(() => {
@@ -382,4 +384,4 @@ export function ObservationConversations({ collapsed }: { collapsed: boolean }) 
       />
     </section>
   )
-}
+})

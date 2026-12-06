@@ -171,16 +171,33 @@ export function ThemeProvider({
     }
   }, [settingsAvailable])
 
-  useEffect(() => {
-    void loadRemoteWebUIStyle()
+  const remoteStyleRequestRef = useRef<Promise<void> | null>(null)
+  const requestRemoteWebUIStyle = useCallback(() => {
+    if (remoteStyleRequestRef.current) return remoteStyleRequestRef.current
+    const request = loadRemoteWebUIStyle().finally(() => {
+      if (remoteStyleRequestRef.current === request) remoteStyleRequestRef.current = null
+    })
+    remoteStyleRequestRef.current = request
+    return request
+  }, [loadRemoteWebUIStyle])
 
+  useEffect(() => {
+    void requestRemoteWebUIStyle()
+
+    let queued = false
+    const schedule = () => {
+      if (queued) return
+      queued = true
+      queueMicrotask(() => {
+        queued = false
+        void requestRemoteWebUIStyle()
+      })
+    }
     const handleFocus = () => {
-      void loadRemoteWebUIStyle()
+      schedule()
     }
     const handleVisibilityChange = () => {
-      if (!document.hidden) {
-        void loadRemoteWebUIStyle()
-      }
+      if (!document.hidden) schedule()
     }
 
     window.addEventListener('focus', handleFocus)
@@ -190,7 +207,7 @@ export function ThemeProvider({
       window.removeEventListener('focus', handleFocus)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
-  }, [loadRemoteWebUIStyle])
+  }, [requestRemoteWebUIStyle])
 
   const setTheme = useCallback((mode: Theme) => {
     localStorage.setItem(THEME_STORAGE_KEYS.MODE, mode)

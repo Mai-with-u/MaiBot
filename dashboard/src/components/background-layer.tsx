@@ -103,17 +103,21 @@ export function BackgroundLayer({ config, layerId }: BackgroundLayerProps) {
 
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
     const apply = () => {
-      if (videoRef.current) {
-        if (mq.matches) {
-          videoRef.current.pause()
-        } else {
-          videoRef.current.play().catch(() => {})
-        }
+      const node = videoRef.current
+      if (!node) return
+      if (mq.matches || document.visibilityState === 'hidden') {
+        node.pause()
+        return
       }
+      void node.play().catch(() => {})
     }
     apply()
     mq.addEventListener('change', apply)
-    return () => mq.removeEventListener('change', apply)
+    document.addEventListener('visibilitychange', apply)
+    return () => {
+      mq.removeEventListener('change', apply)
+      document.removeEventListener('visibilitychange', apply)
+    }
   }, [config.type])
 
   if (config.type === 'none') {

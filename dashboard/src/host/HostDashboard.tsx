@@ -153,10 +153,6 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
 
   useEffect(() => {
     void refresh()
-    const timer = window.setInterval(() => {
-      void refresh()
-    }, 3_000)
-    return () => window.clearInterval(timer)
   }, [refresh])
 
   function reportActionError(reason: unknown) {
@@ -219,7 +215,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
     }
   }
 
-  const bots = data?.bots ?? []
+  const bots = runtime.host ? runtime.bots : (data?.bots ?? [])
   const running = bots.filter((bot) => bot.status === 'running').length
   const failures = bots.filter(
     (bot) =>
@@ -407,7 +403,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
           </PageFrame>
         )}
 
-        {data?.bots.length === 0 && (
+        {data && bots.length === 0 && (
           <PageFrame className="p-3">
             <DataPanel className="py-10 text-center">
               <h3 className="font-semibold">{t('hostManager.emptyTitle')}</h3>

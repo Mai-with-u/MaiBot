@@ -8,7 +8,7 @@
  * - 加载失败显示占位图标
  */
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect } from 'react'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ImageIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -46,58 +46,60 @@ export function EmojiThumbnail({
     setCurrentSrc(src)
   }
 
-  const loadImage = useCallback(async () => {
-    try {
-      const response = await fetch(await resolveApiPath(src), {
-        credentials: 'include', // 携带 Cookie
-      })
+  useEffect(() => {
+    const controller = new AbortController()
+    let retryTimer: ReturnType<typeof setTimeout> | null = null
 
-      if (response.status === 202) {
-        // 缩略图正在生成中
-        setState('generating')
-        
-        if (retryCount < maxRetries) {
-          // 延迟后重试
-          setTimeout(() => {
-            setRetryCount(prev => prev + 1)
-          }, retryInterval)
-        } else {
-          // 超过最大重试次数，显示错误
-          setState('error')
+    const loadImage = async () => {
+      try {
+        const resolved = await resolveApiPath(src)
+        if (controller.signal.aborted) return
+        const response = await fetch(resolved, {
+          credentials: 'include', // 携带 Cookie
+          signal: controller.signal,
+        })
+        if (controller.signal.aborted) return
+
+        if (response.status === 202) {
+          // 缩略图正在生成中
+          setState('generating')
+
+          if (retryCount < maxRetries) {
+            // 延迟后重试；卸载或地址切换时必须清掉这个定时器
+            retryTimer = setTimeout(() => {
+              if (controller.signal.aborted) return
+              setRetryCount((prev) => prev + 1)
+            }, retryInterval)
+          } else {
+            // 超过最大重试次数，显示错误
+            setState('error')
+          }
+          return
         }
-        return
-      }
 
-      if (!response.ok) {
+        if (!response.ok) {
+          setState('error')
+          return
+        }
+
+        // 非 202 直接走图片地址，避免为每一张缩略图分配 Blob URL。
+        if (controller.signal.aborted) return
+        setImageSrc(resolved)
+        setState('loaded')
+      } catch (error) {
+        if (controller.signal.aborted) return
+        console.error('加载缩略图失败:', error)
         setState('error')
-        return
       }
+    }
 
-      // 成功获取图片
-      const blob = await response.blob()
-      const objectUrl = URL.createObjectURL(blob)
-      setImageSrc(objectUrl)
-      setState('loaded')
-    } catch (error) {
-      console.error('加载缩略图失败:', error)
-      setState('error')
+    void loadImage()
+
+    return () => {
+      controller.abort()
+      if (retryTimer !== null) clearTimeout(retryTimer)
     }
   }, [src, retryCount, maxRetries, retryInterval])
-
-  useEffect(() => {
-    queueMicrotask(() => {
-      void loadImage()
-    })
-  }, [loadImage])
-
-  // 清理 Object URL
-  useEffect(() => {
-    return () => {
-      if (imageSrc) {
-        URL.revokeObjectURL(imageSrc)
-      }
-    }
-  }, [imageSrc])
 
   // 加载中或生成中显示 Skeleton
   if (state === 'loading' || state === 'generating') {

@@ -54,7 +54,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { RestartOverlay } from '@/components/restart-overlay'
 import { toggleThemeWithTransition, useTheme } from '@/components/use-theme'
 import { toast } from '@/hooks/use-toast'
-import { useMotion } from '@/lib/motion'
+import { useMotion, type MotionRuntime } from '@/lib/motion'
 import { promptCatalogQueryOptions } from '@/lib/prompt-query'
 import { TourContext } from '@/components/tour/tour-context'
 import { isDesktopEmbedded, reportDesktopLayout } from '@/lib/desktop-host'
@@ -125,6 +125,64 @@ function loadSettingsOpen(): boolean {
   }
 }
 
+interface KeyTooltipBinding {
+  getTrigger: () => HTMLButtonElement | null
+  setOpen: (open: boolean) => void
+}
+
+const keyTooltipBindings = new Set<KeyTooltipBinding>()
+let keyTooltipPointer: { x: number; y: number } | null = null
+let keyTooltipFrame: number | null = null
+let keyTooltipListening = false
+
+function onKeyTooltipPointerMove(event: PointerEvent) {
+  if (event.pointerType === 'mouse') keyTooltipPointer = { x: event.clientX, y: event.clientY }
+}
+
+function onKeyTooltipWheel(event: WheelEvent) {
+  keyTooltipPointer = { x: event.clientX, y: event.clientY }
+}
+
+function onKeyTooltipScroll(event: Event) {
+  if (!(event.target instanceof Element)) return
+  const affected: KeyTooltipBinding[] = []
+  for (const binding of keyTooltipBindings) {
+    const trigger = binding.getTrigger()
+    if (trigger && event.target.contains(trigger)) affected.push(binding)
+  }
+  if (affected.length === 0) return
+  if (keyTooltipFrame !== null) cancelAnimationFrame(keyTooltipFrame)
+  // Radix 会在滚动时关闭提示；等滚动和命中区域更新后，展开鼠标实际停留的键位。
+  keyTooltipFrame = requestAnimationFrame(() => {
+    keyTooltipFrame = null
+    if (!keyTooltipPointer) return
+    const target = document.elementFromPoint(keyTooltipPointer.x, keyTooltipPointer.y)
+    for (const binding of affected) {
+      const trigger = binding.getTrigger()
+      binding.setOpen(target !== null && trigger?.contains(target) === true)
+    }
+  })
+}
+
+function attachKeyTooltipListeners() {
+  if (keyTooltipListening) return
+  keyTooltipListening = true
+  window.addEventListener('pointermove', onKeyTooltipPointerMove, true)
+  window.addEventListener('wheel', onKeyTooltipWheel, { capture: true, passive: true })
+  window.addEventListener('scroll', onKeyTooltipScroll, true)
+}
+
+function detachKeyTooltipListeners() {
+  if (!keyTooltipListening || keyTooltipBindings.size > 0) return
+  keyTooltipListening = false
+  window.removeEventListener('pointermove', onKeyTooltipPointerMove, true)
+  window.removeEventListener('wheel', onKeyTooltipWheel, true)
+  window.removeEventListener('scroll', onKeyTooltipScroll, true)
+  if (keyTooltipFrame !== null) cancelAnimationFrame(keyTooltipFrame)
+  keyTooltipFrame = null
+  keyTooltipPointer = null
+}
+
 /**
  * 侧栏键位的悬停提示：只在鼠标悬停或键盘聚焦时出现，鼠标离开、点击后立即收起。
  * Radix 默认会在鼠标移到提示上时保持打开，而提示正好盖在下一排键上，往下移鼠标时会一直挂着。
@@ -142,37 +200,17 @@ function KeyTooltip({
   const triggerRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
-    let pointer: { x: number; y: number } | null = null
-    let frame: number | null = null
-    const updateAfterScroll = () => {
-      if (frame !== null) cancelAnimationFrame(frame)
-      // Radix 会在滚动时关闭提示；等滚动和命中区域更新后，展开鼠标实际停留的键位。
-      frame = requestAnimationFrame(() => {
-        frame = null
-        if (!pointer) return
-        const target = document.elementFromPoint(pointer.x, pointer.y)
-        setOpen(target !== null && triggerRef.current?.contains(target) === true)
-      })
+    const binding: KeyTooltipBinding = {
+      getTrigger: () => triggerRef.current,
+      setOpen,
     }
-    const trackPointer = (event: PointerEvent) => {
-      if (event.pointerType === 'mouse') pointer = { x: event.clientX, y: event.clientY }
-    }
-    const trackWheel = (event: WheelEvent) => {
-      pointer = { x: event.clientX, y: event.clientY }
-    }
-    const handleScroll = (event: Event) => {
-      if (event.target instanceof Element && event.target.contains(triggerRef.current)) updateAfterScroll()
-    }
-    window.addEventListener('pointermove', trackPointer, true)
-    window.addEventListener('wheel', trackWheel, { capture: true, passive: true })
-    window.addEventListener('scroll', handleScroll, true)
+    keyTooltipBindings.add(binding)
+    attachKeyTooltipListeners()
     return () => {
-      window.removeEventListener('pointermove', trackPointer, true)
-      window.removeEventListener('wheel', trackWheel, true)
-      window.removeEventListener('scroll', handleScroll, true)
-      if (frame !== null) cancelAnimationFrame(frame)
+      keyTooltipBindings.delete(binding)
+      detachKeyTooltipListeners()
     }
-  }, [])
+  }, [setOpen])
 
   return (
     <Tooltip open={open} onOpenChange={setOpen} disableHoverableContent>
@@ -193,6 +231,179 @@ function KeyTooltip({
       </TooltipTrigger>
       <TooltipContent side={side} className="pointer-events-none">{label}</TooltipContent>
     </Tooltip>
+  )
+}
+
+function ObservationSettingsKeys({
+  collapsed,
+  modernSidebarGlide,
+  settingsPaginated,
+  currentSettingsPage,
+  settingsPageDirection,
+  rows,
+  motionEnabled,
+  transitions,
+  visibleSettingsItems,
+  botAvailable,
+  pathname,
+  hasPromptWarnings,
+}: {
+  collapsed: boolean
+  modernSidebarGlide: boolean
+  settingsPaginated: boolean
+  currentSettingsPage: number
+  settingsPageDirection: number
+  rows: number
+  motionEnabled: boolean
+  transitions: MotionRuntime['transitions']
+  visibleSettingsItems: MenuItem[]
+  botAvailable: boolean
+  pathname: string
+  hasPromptWarnings: boolean
+}) {
+  const { t } = useTranslation()
+  const [hoveredKeyTooltip, setHoveredKeyTooltip] = useState<MorphTooltipTarget | null>(null)
+  const keysListRef = useRef<HTMLUListElement>(null)
+
+  useEffect(() => {
+    if (!modernSidebarGlide) return
+    const clearOnScroll = () => setHoveredKeyTooltip(null)
+    window.addEventListener('scroll', clearOnScroll, true)
+    return () => window.removeEventListener('scroll', clearOnScroll, true)
+  }, [modernSidebarGlide])
+
+  return (
+    <ScrollArea
+      scrollbars="vertical"
+      className={collapsed ? 'min-h-0 flex-1' : 'min-h-0'}
+    >
+      <nav aria-label={t('observation.settingsBlock')}>
+        <motion.ul
+          ref={keysListRef}
+          key={settingsPaginated ? currentSettingsPage : 'unpaged'}
+          data-observation-keys="true"
+          data-paginated={settingsPaginated || undefined}
+          data-modern-sidebar-glide={modernSidebarGlide ? 'true' : undefined}
+          className={modernSidebarGlide ? 'relative' : undefined}
+          style={settingsPaginated ? { gridTemplateRows: `repeat(${rows}, 3.125rem)` } : undefined}
+          initial={!motionEnabled || !settingsPaginated ? false : { opacity: 0, x: settingsPageDirection * 12 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={transitions.fast}
+          onPointerLeave={modernSidebarGlide ? () => setHoveredKeyTooltip(null) : undefined}
+          onBlur={
+            modernSidebarGlide
+              ? (event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                    setHoveredKeyTooltip(null)
+                  }
+                }
+              : undefined
+          }
+        >
+          <ModernGlideHighlight
+            containerRef={keysListRef}
+            itemSelector="[data-observation-key='true']"
+            className="rounded-lg bg-foreground/[0.05] dark:bg-foreground/[0.08]"
+          />
+          {visibleSettingsItems.map((item) => {
+            const Icon = item.icon
+            const label = item.literalLabel ? item.label : t(item.label)
+            const shortLabel = SHORT_LABELS[item.path] ? t(SHORT_LABELS[item.path]) : label
+            const active = isItemActive(item, pathname)
+            // Bot 还在加载或没有运行时，依赖 Bot 的键不可点；管理与 WebUI 设置照常可用
+            const disabled = !botAvailable && !isBotIndependentPath(item.path)
+            const tooltipLabel = disabled ? t('observation.keyNeedsBot', { label }) : label
+            const keyContent = (
+              <>
+                <Icon className="h-5 w-5" />
+                {!collapsed && <span data-observation-key-label="true">{shortLabel}</span>}
+                {!disabled && item.path === '/config/prompts' && hasPromptWarnings && (
+                  <PromptWarningDot />
+                )}
+              </>
+            )
+            const morphHandlers = modernSidebarGlide
+              ? {
+                  onPointerEnter: (event: ReactPointerEvent<HTMLElement>) => {
+                    if (event.pointerType === 'mouse') {
+                      setHoveredKeyTooltip({
+                        id: item.path,
+                        label: tooltipLabel,
+                        anchor: event.currentTarget,
+                      })
+                    }
+                  },
+                  onFocus: (event: ReactFocusEvent<HTMLElement>) => {
+                    if (event.currentTarget.matches(':focus-visible')) {
+                      setHoveredKeyTooltip({
+                        id: item.path,
+                        label: tooltipLabel,
+                        anchor: event.currentTarget,
+                      })
+                    }
+                  },
+                  onClick: () => setHoveredKeyTooltip(null),
+                }
+              : undefined
+            const keyElement = disabled ? (
+              <span
+                role="link"
+                aria-disabled="true"
+                aria-label={label}
+                tabIndex={0}
+                data-observation-key="true"
+                data-disabled="true"
+                data-active="false"
+                data-tour={item.tourId}
+                {...morphHandlers}
+              >
+                {keyContent}
+              </span>
+            ) : (
+              <Link
+                to={item.path}
+                aria-label={label}
+                data-observation-key="true"
+                data-active={active ? 'true' : 'false'}
+                data-tour={item.tourId}
+                aria-current={active ? 'page' : undefined}
+                className={modernSidebarGlide ? 'relative isolate' : undefined}
+                {...morphHandlers}
+              >
+                {modernSidebarGlide && active && (
+                  <motion.span
+                    layoutId="modern-sidebar-active-pill"
+                    aria-hidden="true"
+                    transition={transitions.snappy}
+                    className="pointer-events-none absolute inset-0 -z-10 rounded-lg bg-primary/10 ring-1 ring-primary/20 shadow-[0_1px_2px_hsl(var(--foreground)/0.06)] dark:bg-primary/15"
+                  />
+                )}
+                {keyContent}
+              </Link>
+            )
+            return (
+              <li key={item.path}>
+                {/* 现代风格由单一 ModernMorphTooltip 连续变形跟随；其余风格沿用 KeyTooltip。 */}
+                {modernSidebarGlide ? (
+                  keyElement
+                ) : (
+                  <KeyTooltip
+                    label={tooltipLabel}
+                    side={collapsed ? 'right' : 'bottom'}
+                  >
+                    {keyElement}
+                  </KeyTooltip>
+                )}
+              </li>
+            )
+          })}
+        </motion.ul>
+        <ModernMorphTooltip
+          target={modernSidebarGlide ? hoveredKeyTooltip : null}
+          side={collapsed ? 'right' : 'bottom'}
+        />
+      </nav>
+    </ScrollArea>
   )
 }
 
@@ -227,9 +438,7 @@ function ObservationSidebarContent({
   const modernSidebarGlide = motionStyle === 'modern' && motionEnabled
   const [settingsPage, setSettingsPage] = useState(0)
   const [settingsPageDirection, setSettingsPageDirection] = useState(1)
-  const [hoveredKeyTooltip, setHoveredKeyTooltip] = useState<MorphTooltipTarget | null>(null)
   const settingsSection = useRef<HTMLElement>(null)
-  const keysListRef = useRef<HTMLUListElement>(null)
   const { data: promptCatalog } = useQuery(
     {
       ...promptCatalogQueryOptions,
@@ -341,13 +550,6 @@ function ObservationSidebarContent({
     layoutRef.current = { collapsed, homeLocked }
     if (lockChanged) reportLayoutRef.current()
   }, [collapsed, homeLocked])
-
-  useEffect(() => {
-    if (!modernSidebarGlide) return
-    const clearOnScroll = () => setHoveredKeyTooltip(null)
-    window.addEventListener('scroll', clearOnScroll, true)
-    return () => window.removeEventListener('scroll', clearOnScroll, true)
-  }, [modernSidebarGlide])
 
   const confirmRestart = async () => {
     if (host && selected_bot_id) {
@@ -567,137 +769,20 @@ function ObservationSidebarContent({
         )}
         {(() => {
           const settingsGrid = (
-            <ScrollArea
-              scrollbars="vertical"
-              className={collapsed ? 'min-h-0 flex-1' : 'min-h-0'}
-            >
-              <nav aria-label={t('observation.settingsBlock')}>
-                <motion.ul
-                  ref={keysListRef}
-                  key={settingsPaginated ? currentSettingsPage : 'unpaged'}
-                  data-observation-keys="true"
-                  data-paginated={settingsPaginated || undefined}
-                  data-modern-sidebar-glide={modernSidebarGlide ? 'true' : undefined}
-                  className={modernSidebarGlide ? 'relative' : undefined}
-                  style={settingsPaginated ? { gridTemplateRows: `repeat(${settingsLayout.rows}, 3.125rem)` } : undefined}
-                  initial={!motionEnabled || !settingsPaginated ? false : { opacity: 0, x: settingsPageDirection * 12 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  transition={transitions.fast}
-                  onPointerLeave={modernSidebarGlide ? () => setHoveredKeyTooltip(null) : undefined}
-                  onBlur={
-                    modernSidebarGlide
-                      ? (event) => {
-                          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                            setHoveredKeyTooltip(null)
-                          }
-                        }
-                      : undefined
-                  }
-                >
-                  <ModernGlideHighlight
-                    containerRef={keysListRef}
-                    itemSelector="[data-observation-key='true']"
-                    className="rounded-lg bg-foreground/[0.05] dark:bg-foreground/[0.08]"
-                  />
-                  {visibleSettingsItems.map((item) => {
-                    const Icon = item.icon
-                    const label = item.literalLabel ? item.label : t(item.label)
-                    const shortLabel = SHORT_LABELS[item.path] ? t(SHORT_LABELS[item.path]) : label
-                    const active = isItemActive(item, pathname)
-                    // Bot 还在加载或没有运行时，依赖 Bot 的键不可点；管理与 WebUI 设置照常可用
-                    const disabled = !botAvailable && !isBotIndependentPath(item.path)
-                    const tooltipLabel = disabled ? t('observation.keyNeedsBot', { label }) : label
-                    const keyContent = (
-                      <>
-                        <Icon className="h-5 w-5" />
-                        {!collapsed && <span data-observation-key-label="true">{shortLabel}</span>}
-                        {!disabled && item.path === '/config/prompts' && hasPromptWarnings && (
-                          <PromptWarningDot />
-                        )}
-                      </>
-                    )
-                    const morphHandlers = modernSidebarGlide
-                      ? {
-                          onPointerEnter: (event: ReactPointerEvent<HTMLElement>) => {
-                            if (event.pointerType === 'mouse') {
-                              setHoveredKeyTooltip({
-                                id: item.path,
-                                label: tooltipLabel,
-                                anchor: event.currentTarget,
-                              })
-                            }
-                          },
-                          onFocus: (event: ReactFocusEvent<HTMLElement>) => {
-                            if (event.currentTarget.matches(':focus-visible')) {
-                              setHoveredKeyTooltip({
-                                id: item.path,
-                                label: tooltipLabel,
-                                anchor: event.currentTarget,
-                              })
-                            }
-                          },
-                          onClick: () => setHoveredKeyTooltip(null),
-                        }
-                      : undefined
-                    const keyElement = disabled ? (
-                      <span
-                        role="link"
-                        aria-disabled="true"
-                        aria-label={label}
-                        tabIndex={0}
-                        data-observation-key="true"
-                        data-disabled="true"
-                        data-active="false"
-                        data-tour={item.tourId}
-                        {...morphHandlers}
-                      >
-                        {keyContent}
-                      </span>
-                    ) : (
-                      <Link
-                        to={item.path}
-                        aria-label={label}
-                        data-observation-key="true"
-                        data-active={active ? 'true' : 'false'}
-                        data-tour={item.tourId}
-                        aria-current={active ? 'page' : undefined}
-                        className={modernSidebarGlide ? 'relative isolate' : undefined}
-                        {...morphHandlers}
-                      >
-                        {modernSidebarGlide && active && (
-                          <motion.span
-                            layoutId="modern-sidebar-active-pill"
-                            aria-hidden="true"
-                            transition={transitions.snappy}
-                            className="pointer-events-none absolute inset-0 -z-10 rounded-lg bg-primary/10 ring-1 ring-primary/20 shadow-[0_1px_2px_hsl(var(--foreground)/0.06)] dark:bg-primary/15"
-                          />
-                        )}
-                        {keyContent}
-                      </Link>
-                    )
-                    return (
-                      <li key={item.path}>
-                        {/* 现代风格由单一 ModernMorphTooltip 连续变形跟随；其余风格沿用 KeyTooltip。 */}
-                        {modernSidebarGlide ? (
-                          keyElement
-                        ) : (
-                          <KeyTooltip
-                            label={tooltipLabel}
-                            side={collapsed ? 'right' : 'bottom'}
-                          >
-                            {keyElement}
-                          </KeyTooltip>
-                        )}
-                      </li>
-                    )
-                  })}
-                </motion.ul>
-                <ModernMorphTooltip
-                  target={modernSidebarGlide ? hoveredKeyTooltip : null}
-                  side={collapsed ? 'right' : 'bottom'}
-                />
-              </nav>
-            </ScrollArea>
+            <ObservationSettingsKeys
+              collapsed={collapsed}
+              modernSidebarGlide={modernSidebarGlide}
+              settingsPaginated={settingsPaginated}
+              currentSettingsPage={currentSettingsPage}
+              settingsPageDirection={settingsPageDirection}
+              rows={settingsLayout.rows}
+              motionEnabled={motionEnabled}
+              transitions={transitions}
+              visibleSettingsItems={visibleSettingsItems}
+              botAvailable={botAvailable}
+              pathname={pathname}
+              hasPromptWarnings={hasPromptWarnings}
+            />
           )
 
           if (collapsed) {

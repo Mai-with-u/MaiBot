@@ -184,6 +184,8 @@ export function ModernGlideHighlight({
 
     container.dataset.modernGlideContainer = 'true'
 
+    let activeTarget: HTMLElement | null = null
+
     const updateTarget = (target: HTMLElement | null) => {
       if (
         !target ||
@@ -200,11 +202,23 @@ export function ModernGlideHighlight({
         width: Math.max(0, next.width - inset * 2),
         height: Math.max(0, next.height - inset * 2),
       }
-      setHighlight((prev) => ({
-        rect: nextRect,
-        visible: true,
-        animatePosition: prev.rect !== null,
-      }))
+      setHighlight((prev) => {
+        if (
+          prev.visible &&
+          prev.rect !== null &&
+          prev.rect.x === nextRect.x &&
+          prev.rect.y === nextRect.y &&
+          prev.rect.width === nextRect.width &&
+          prev.rect.height === nextRect.height
+        ) {
+          return prev
+        }
+        return {
+          rect: nextRect,
+          visible: true,
+          animatePosition: prev.rect !== null,
+        }
+      })
     }
 
     const resolveItem = (node: EventTarget | null) => {
@@ -213,11 +227,11 @@ export function ModernGlideHighlight({
       return matched && container.contains(matched) ? matched : null
     }
 
-    const handlePointerMove = (event: PointerEvent) => {
+    const handlePointerOver = (event: PointerEvent) => {
       const item = resolveItem(event.target)
-      if (item) {
-        updateTarget(item)
-      }
+      if (!item || item === activeTarget) return
+      activeTarget = item
+      updateTarget(item)
     }
 
     const handleFocusIn = (event: FocusEvent) => {
@@ -228,6 +242,7 @@ export function ModernGlideHighlight({
     }
 
     const handlePointerLeave = () => {
+      activeTarget = null
       setHighlight((prev) => (prev.visible ? { ...prev, visible: false } : prev))
     }
 
@@ -238,7 +253,7 @@ export function ModernGlideHighlight({
       }
     }
 
-    container.addEventListener('pointermove', handlePointerMove)
+    container.addEventListener('pointerover', handlePointerOver)
     container.addEventListener('focusin', handleFocusIn)
     container.addEventListener('pointerleave', handlePointerLeave)
     container.addEventListener('focusout', handleFocusOut)
@@ -263,7 +278,7 @@ export function ModernGlideHighlight({
 
     return () => {
       if (frameId !== null) window.cancelAnimationFrame(frameId)
-      container.removeEventListener('pointermove', handlePointerMove)
+      container.removeEventListener('pointerover', handlePointerOver)
       container.removeEventListener('focusin', handleFocusIn)
       container.removeEventListener('pointerleave', handlePointerLeave)
       container.removeEventListener('focusout', handleFocusOut)
@@ -355,26 +370,41 @@ export function MotionNumber({ value, format, className }: MotionNumberProps) {
   const motionVal = useMotionValue(value)
   const springVal = useSpring(motionVal, { stiffness: 260, damping: 28, mass: 0.7 })
   const staticDisplay = format ? format(value) : String(value)
-  const [animatedDisplay, setAnimatedDisplay] = useState(staticDisplay)
+  const spanRef = useRef<HTMLSpanElement>(null)
+  const valueRef = useRef(value)
+  const formatRef = useRef(format)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    valueRef.current = value
+    formatRef.current = format
+    const node = spanRef.current
     if (!animateNumber) {
       motionVal.jump(value)
+      if (node) node.textContent = staticDisplay
       return
     }
+    if (node && node.textContent === '') node.textContent = staticDisplay
     motionVal.set(value)
-  }, [animateNumber, motionVal, value])
+  }, [animateNumber, format, motionVal, staticDisplay, value])
 
   useEffect(() => {
     if (!animateNumber) return
-    const isInteger = Number.isInteger(value)
     return springVal.on('change', (latest) => {
-      const rounded = isInteger ? Math.round(latest) : Number(latest.toFixed(2))
-      setAnimatedDisplay(format ? format(rounded) : String(rounded))
+      const node = spanRef.current
+      if (!node) return
+      const current = valueRef.current
+      const rounded = Number.isInteger(current) ? Math.round(latest) : Number(latest.toFixed(2))
+      const formatValue = formatRef.current
+      const next = formatValue ? formatValue(rounded) : String(rounded)
+      if (node.textContent !== next) node.textContent = next
     })
-  }, [animateNumber, format, springVal, value])
+  }, [animateNumber, springVal])
 
-  return <span className={cn('tabular-nums', className)}>{animateNumber ? animatedDisplay : staticDisplay}</span>
+  return (
+    <span ref={spanRef} className={cn('tabular-nums', className)}>
+      {animateNumber ? null : staticDisplay}
+    </span>
+  )
 }
 
 export interface MorphTooltipTarget {

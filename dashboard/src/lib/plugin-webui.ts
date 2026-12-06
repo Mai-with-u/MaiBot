@@ -288,7 +288,32 @@ let activeUsers = 0
 let registryTimer: number | null = null
 let unsubscribeBackend: (() => void) | null = null
 
+function sameStringList(left: readonly string[], right: readonly string[]): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false
+  }
+  return true
+}
+
+function sameRegistry(left: RegistryState, right: RegistryState): boolean {
+  if (left.loading !== right.loading || left.error !== right.error) return false
+  if (
+    !sameStringList(left.preferences.hidden, right.preferences.hidden) ||
+    !sameStringList(left.preferences.order, right.preferences.order)
+  ) {
+    return false
+  }
+  if (left.extensions.length !== right.extensions.length) return false
+  for (let index = 0; index < left.extensions.length; index += 1) {
+    if (left.extensions[index] !== right.extensions[index]) return false
+  }
+  return true
+}
+
 function publish(next: RegistryState) {
+  if (sameRegistry(state, next)) return
   state = next
   listeners.forEach((listener) => listener())
 }

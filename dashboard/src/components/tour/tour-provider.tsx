@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { Step, CallBackProps, Status } from 'react-joyride'
 import { TourContext } from './tour-context'
 import type { TourId, TourState } from './types'
@@ -30,8 +30,8 @@ export function TourProvider({ children }: { children: ReactNode }) {
   // 使用 useState 存储 tours（Map 对象是可变的，可以直接修改）
   const [tours] = useState<Map<TourId, Step[]>>(() => new Map())
   const [completedTours, setCompletedTours] = useState<Set<TourId>>(getCompletedTours)
-  // 用于强制重新渲染的计数器
-  const [, forceUpdate] = useState(0)
+  // 用于强制重新渲染的计数器；注册 Tour 只改 Map 内容，必须进入 context value 依赖
+  const [tourVersion, forceUpdate] = useState(0)
 
   useEffect(() => {
     const handleGuidesReset = () => {
@@ -162,9 +162,11 @@ export function TourProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
-  return (
-    <TourContext
-      value={{
+  const value = useMemo(
+    () => {
+      // tourVersion 让原地修改的 tours Map 仍能换新 context 引用
+      void tourVersion
+      return {
         state,
         tours,
         registerTour,
@@ -179,7 +181,30 @@ export function TourProvider({ children }: { children: ReactNode }) {
         isTourCompleted,
         markTourCompleted,
         resetTourCompleted,
-      }}
+      }
+    },
+    [
+      state,
+      tours,
+      tourVersion,
+      registerTour,
+      unregisterTour,
+      startTour,
+      stopTour,
+      goToStep,
+      nextStep,
+      prevStep,
+      getCurrentSteps,
+      handleJoyrideCallback,
+      isTourCompleted,
+      markTourCompleted,
+      resetTourCompleted,
+    ]
+  )
+
+  return (
+    <TourContext
+      value={value}
     >
       {children}
     </TourContext>

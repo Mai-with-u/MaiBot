@@ -13,6 +13,7 @@ import {
   useContext,
   useState,
   useCallback,
+  useEffect,
   useRef,
   type ReactElement,
   type ReactNode,
@@ -119,6 +120,18 @@ export function RestartProvider({
     elapsed?: ReturnType<typeof setInterval>
     check?: ReturnType<typeof setTimeout>
   }>({})
+  const pendingTimeouts = useRef(new Set<ReturnType<typeof setTimeout>>())
+  const mountedRef = useRef(true)
+  const healthAbortRef = useRef<AbortController | null>(null)
+
+  const trackTimeout = useCallback((callback: () => void, delayMs: number) => {
+    const id = setTimeout(() => {
+      pendingTimeouts.current.delete(id)
+      callback()
+    }, delayMs)
+    pendingTimeouts.current.add(id)
+    return id
+  }, [])
 
   // 清理所有定时器
   const clearAllTimers = useCallback(() => {
@@ -135,7 +148,19 @@ export function RestartProvider({
       clearTimeout(timers.check)
       timers.check = undefined
     }
+    for (const id of pendingTimeouts.current) clearTimeout(id)
+    pendingTimeouts.current.clear()
   }, [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      healthAbortRef.current?.abort()
+      healthAbortRef.current = null
+      clearAllTimers()
+    }
+  }, [clearAllTimers])
 
   // 重置状态
   const resetState = useCallback(() => {
@@ -152,25 +177,25 @@ export function RestartProvider({
   // 健康检查
   const checkHealth = useCallback(
     async (): Promise<boolean> => {
+      const controller = new AbortController()
+      healthAbortRef.current = controller
+      const timeoutId = setTimeout(() => controller.abort(), CONFIG.CHECK_TIMEOUT)
+      pendingTimeouts.current.add(timeoutId)
       try {
-        const controller = new AbortController()
-        const timeoutId = setTimeout(
-          () => controller.abort(),
-          CONFIG.CHECK_TIMEOUT
-        )
-
         const response = await fetch(await resolveApiPath(healthCheckUrl), {
           method: 'GET',
           headers: { 'Content-Type': 'application/json' },
           credentials: 'include',
           signal: controller.signal,
         })
-
-        clearTimeout(timeoutId)
         return response.ok
       } catch {
         // 网络错误、超时等都视为服务不可用，这是正常的
         return false
+      } finally {
+        clearTimeout(timeoutId)
+        pendingTimeouts.current.delete(timeoutId)
+        if (healthAbortRef.current === controller) healthAbortRef.current = null
       }
     },
     [healthCheckUrl]
@@ -189,6 +214,7 @@ export function RestartProvider({
       }))
 
       const isHealthy = await checkHealth()
+      if (!mountedRef.current) return
 
       if (isHealthy) {
         // 成功
@@ -200,7 +226,8 @@ export function RestartProvider({
         }))
 
         // 延迟后跳转
-        setTimeout(() => {
+        trackTimeout(() => {
+          if (!mountedRef.current) return
           onRestartComplete?.()
           // 重启后重新加载页面，清空旧连接并检查登录状态。
           window.location.href = '/auth'
@@ -223,7 +250,7 @@ export function RestartProvider({
     }
 
     doCheck()
-  }, [checkHealth, clearAllTimers, maxAttempts, onRestartComplete, onRestartFailed])
+  }, [checkHealth, clearAllTimers, maxAttempts, onRestartComplete, onRestartFailed, trackTimeout])
 
   // 重试健康检查
   const retryHealthCheck = useCallback(() => {
@@ -258,7 +285,10 @@ export function RestartProvider({
 
       // 可选延迟
       if (delay > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delay))
+        await new Promise<void>((resolve) => {
+          trackTimeout(resolve, delay)
+        })
+        if (!mountedRef.current) return
       }
 
       // 调用重启 API
@@ -269,8 +299,11 @@ export function RestartProvider({
           await Promise.race([
             restartMaiBot(),
             // 5秒超时，超时也视为成功（服务已关闭）
-            new Promise((resolve) => setTimeout(resolve, 5000)),
+            new Promise<void>((resolve) => {
+              trackTimeout(resolve, 5000)
+            }),
           ])
+          if (!mountedRef.current) return
         } catch {
           // API 调用失败也是正常的（服务已关闭）
           // 继续进行健康检查
@@ -299,11 +332,12 @@ export function RestartProvider({
       timersRef.current.elapsed = elapsedTimer
 
       // 延迟后开始健康检查
-      setTimeout(() => {
+      trackTimeout(() => {
+        if (!mountedRef.current) return
         startHealthCheck(attemptLimit)
       }, CONFIG.INITIAL_DELAY)
     },
-    [state.status, clearAllTimers, maxAttempts, startHealthCheck]
+    [state.status, clearAllTimers, maxAttempts, startHealthCheck, trackTimeout]
   )
 
   const contextValue: RestartContextValue = {

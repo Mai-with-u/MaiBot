@@ -16,7 +16,7 @@
  *   />
  */
 
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import {
@@ -313,11 +313,31 @@ function StandaloneRestartOverlay({
     maxAttempts: 60,
   })
 
+  const timeoutsRef = useRef(new Set<ReturnType<typeof setTimeout>>())
+  const intervalsRef = useRef(new Set<ReturnType<typeof setInterval>>())
+  const cancelledRef = useRef(false)
+
+  const clearTrackedTimers = useCallback(() => {
+    for (const id of timeoutsRef.current) clearTimeout(id)
+    timeoutsRef.current.clear()
+    for (const id of intervalsRef.current) clearInterval(id)
+    intervalsRef.current.clear()
+  }, [])
+
+  const later = useCallback((fn: () => void, delayMs: number) => {
+    const id = setTimeout(() => {
+      timeoutsRef.current.delete(id)
+      if (!cancelledRef.current) fn()
+    }, delayMs)
+    timeoutsRef.current.add(id)
+  }, [])
+
   const startHealthCheck = useCallback(() => {
     let attempts = 0
     const maxAttempts = 60
 
     const check = async () => {
+      if (cancelledRef.current) return
       attempts++
       setState((prev) => ({
         ...prev,
@@ -330,31 +350,37 @@ function StandaloneRestartOverlay({
           method: 'GET',
           signal: AbortSignal.timeout(3000),
         })
+        if (cancelledRef.current) return
 
         if (response.ok) {
           setState((prev) => ({ ...prev, status: 'success', progress: 100 }))
-          setTimeout(() => {
+          later(() => {
             onComplete?.()
             window.location.href = '/auth'
           }, 1500)
           return
         }
       } catch {
+        if (cancelledRef.current) return
         // 继续重试
       }
 
+      if (cancelledRef.current) return
       if (attempts >= maxAttempts) {
         setState((prev) => ({ ...prev, status: 'failed' }))
         onFailed?.()
       } else {
-        setTimeout(check, 2000)
+        later(() => {
+          void check()
+        }, 2000)
       }
     }
 
-    check()
-  }, [onComplete, onFailed])
+    void check()
+  }, [later, onComplete, onFailed])
 
   useEffect(() => {
+    cancelledRef.current = false
     // 进度条动画
     const progressInterval = setInterval(() => {
       setState((prev) => ({
@@ -367,18 +393,19 @@ function StandaloneRestartOverlay({
     const timerInterval = setInterval(() => {
       setState((prev) => ({ ...prev, elapsedTime: prev.elapsedTime + 1 }))
     }, 1000)
+    intervalsRef.current.add(progressInterval)
+    intervalsRef.current.add(timerInterval)
 
     // 3秒后开始健康检查
-    const initialDelay = setTimeout(() => {
+    later(() => {
       startHealthCheck()
     }, 3000)
 
     return () => {
-      clearInterval(progressInterval)
-      clearInterval(timerInterval)
-      clearTimeout(initialDelay)
+      cancelledRef.current = true
+      clearTrackedTimers()
     }
-  }, [startHealthCheck])
+  }, [clearTrackedTimers, later, startHealthCheck])
 
   return (
     <RestartOverlayContent
