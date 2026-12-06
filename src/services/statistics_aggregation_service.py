@@ -146,6 +146,108 @@ def fetch_message_count_by_chat_since(start_time: datetime) -> list[dict[str, An
     ]
 
 
+def fetch_message_counts_for_periods(
+    periods: list[tuple[str, datetime]],
+) -> dict[str, list[dict[str, Any]]]:
+    """单次扫描按聊天对象聚合多个起始时间之后的消息数与最新名称。"""
+
+    if not periods:
+        return {}
+
+    earliest_start = min(start_time for _, start_time in periods)
+    count_exprs = [
+        f"SUM(CASE WHEN effective_ts >= :start_{idx} THEN 1 ELSE 0 END) AS cnt_{idx}"
+        for idx in range(len(periods))
+    ]
+    select_counts = [f"message_aggregate.cnt_{idx}" for idx in range(len(periods))]
+    params: dict[str, Any] = {
+        "earliest_start": earliest_start,
+        **{f"start_{idx}": start_time for idx, (_, start_time) in enumerate(periods)},
+    }
+
+    with get_db_session(auto_commit=False) as session:
+        rows = session.exec(
+            text(
+                f"""
+                WITH filtered_messages AS (
+                    SELECT
+                        id,
+                        CASE
+                            WHEN group_id IS NOT NULL AND group_id != '' THEN 'g' || group_id
+                            ELSE 'u' || user_id
+                        END AS chat_id,
+                        COALESCE(
+                            CASE WHEN group_id IS NOT NULL AND group_id != '' THEN group_name ELSE user_nickname END,
+                            CASE
+                                WHEN group_id IS NOT NULL AND group_id != '' THEN '群' || group_id
+                                ELSE '用户' || user_id
+                            END
+                        ) AS chat_name,
+                        COALESCE(received_at, timestamp) AS effective_ts
+                    FROM mai_messages
+                    WHERE NOT EXISTS (
+                        SELECT 1
+                        FROM chat_migration_copies AS migration
+                        WHERE migration.table_name = 'mai_messages'
+                          AND migration.target_key = CAST(mai_messages.id AS TEXT)
+                    )
+                      AND COALESCE(received_at, timestamp) >= :earliest_start
+                      AND (
+                          (group_id IS NOT NULL AND group_id != '')
+                          OR (user_id IS NOT NULL AND user_id != '')
+                      )
+                ),
+                message_aggregate AS (
+                    SELECT
+                        chat_id,
+                        MAX(effective_ts) AS latest_timestamp,
+                        {", ".join(count_exprs)}
+                    FROM filtered_messages
+                    GROUP BY chat_id
+                ),
+                latest_message AS (
+                    SELECT
+                        chat_id,
+                        chat_name,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY chat_id
+                            ORDER BY effective_ts DESC, id DESC
+                        ) AS row_num
+                    FROM filtered_messages
+                )
+                SELECT
+                    message_aggregate.chat_id,
+                    latest_message.chat_name,
+                    message_aggregate.latest_timestamp,
+                    {", ".join(select_counts)}
+                FROM message_aggregate
+                JOIN latest_message
+                  ON latest_message.chat_id = message_aggregate.chat_id
+                 AND latest_message.row_num = 1
+                """
+            ),
+            params=params,
+        ).all()
+
+    result: dict[str, list[dict[str, Any]]] = {period_key: [] for period_key, _ in periods}
+    for row in rows:
+        chat_id = row[0]
+        chat_name = row[1]
+        latest_timestamp = _coerce_datetime(row[2])
+        for idx, (period_key, _) in enumerate(periods):
+            count = int(row[3 + idx] or 0)
+            if count > 0:
+                result[period_key].append(
+                    {
+                        "chat_id": chat_id,
+                        "chat_name": chat_name,
+                        "message_count": count,
+                        "latest_timestamp": latest_timestamp,
+                    }
+                )
+    return result
+
+
 def count_chat_messages_between(start_time: datetime, end_time: datetime) -> int:
     """按 fetch_message_count_by_chat_since 的口径统计 [start_time, end_time) 内的消息数。"""
 
@@ -206,6 +308,46 @@ def count_tool_records_since(start_time: datetime, tool_name: str) -> int:
         return int(row[0])
     except (TypeError, IndexError):
         return int(row)
+
+
+def count_tool_records_for_periods(
+    periods: list[tuple[str, datetime]],
+    tool_name: str,
+) -> dict[str, int]:
+    """单次扫描统计多个起始时间之后的工具调用次数。"""
+
+    if not periods:
+        return {}
+
+    earliest_start = min(start_time for _, start_time in periods)
+    select_exprs = [
+        f"COALESCE(SUM(CASE WHEN timestamp >= :start_{idx} THEN 1 ELSE 0 END), 0) AS cnt_{idx}"
+        for idx in range(len(periods))
+    ]
+    params: dict[str, Any] = {
+        "earliest_start": earliest_start,
+        "tool_name": tool_name,
+        **{f"start_{idx}": start_time for idx, (_, start_time) in enumerate(periods)},
+    }
+    with get_db_session(auto_commit=False) as session:
+        row = session.exec(
+            text(
+                f"""
+                SELECT {", ".join(select_exprs)}
+                FROM tool_records
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM chat_migration_copies AS migration
+                    WHERE migration.table_name = 'tool_records'
+                      AND migration.target_key = CAST(tool_records.id AS TEXT)
+                )
+                  AND timestamp >= :earliest_start
+                  AND tool_name = :tool_name
+                """
+            ),
+            params=params,
+        ).one()
+    return {period_key: int(row[idx] or 0) for idx, (period_key, _) in enumerate(periods)}
 
 
 def _aggregate_messages(session) -> None:
