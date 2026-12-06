@@ -1,6 +1,6 @@
 """插件 WebUI 协议：共享 API 边界，分别定义简单组件页面与隔离 HTML 页面。"""
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
@@ -569,10 +569,14 @@ def load_webui_extension(plugin_dir: str) -> Optional[WebUIExtension]:
             if not isinstance(entry, str) or not entry or len(entry) > 200 or "document" in page:
                 raise ValueError("custom 页面必须通过 entry 读取 HTML，不能内联 document")
             relative = Path(entry)
+            windows_relative = PureWindowsPath(entry)
             if (
                 relative.is_absolute()
                 or relative.anchor
                 or ".." in relative.parts
+                or windows_relative.is_absolute()
+                or windows_relative.anchor
+                or ".." in windows_relative.parts
                 or relative.suffix.lower() != ".html"
             ):
                 raise ValueError("entry 必须是插件内的相对 HTML 路径")

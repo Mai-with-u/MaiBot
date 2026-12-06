@@ -199,6 +199,7 @@ async def test_query_and_execution_enforce_scope(monkeypatch, platform):
         invoke_plugin=AsyncMock(return_value=SimpleNamespace(payload={"success": True, "result": {"success": True}})),
     )
     monkeypatch.setattr(service, "_iter_supervisors", lambda: [supervisor])
+    monkeypatch.setattr("src.files.service.get_file_service", lambda: SimpleNamespace(enabled=False, revoke=Mock()))
     availability = ToolAvailabilityContext(platform=platform) if platform is not None else None
     specs = service.get_llm_available_tool_specs(context=availability)
     assert ("restricted" in specs) == (platform in {None, "telegram"})
@@ -237,6 +238,7 @@ async def test_legacy_action_registers_with_warning_and_invokes_as_tool(monkeypa
     )
     service = ComponentQueryService()
     monkeypatch.setattr(service, "_iter_supervisors", lambda: [supervisor])
+    monkeypatch.setattr("src.files.service.get_file_service", lambda: SimpleNamespace(enabled=False, revoke=Mock()))
     spec = service.get_llm_available_tool_specs()["greet"]
     schema = spec.parameters_schema
     assert schema is not None

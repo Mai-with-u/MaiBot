@@ -823,8 +823,8 @@ def _extract_content_blocks(
     for content_block in message_content:
         block_type = str(_get_content_block_value(content_block, "type") or "").strip().lower()
         if block_type in {"reasoning", "reasoning_content", "thinking", "thought"}:
-            block_text = _extract_content_block_text(content_block).strip()
-            if block_text:
+            block_text = _extract_content_block_text(content_block)
+            if block_text.strip():
                 reasoning_parts.append(block_text)
             continue
 
@@ -839,16 +839,16 @@ def _extract_content_blocks(
             continue
 
         if block_type in {"text", "output_text", "message"}:
-            block_text = _extract_content_block_text(content_block).strip()
-            if block_text:
+            block_text = _extract_content_block_text(content_block)
+            if block_text.strip():
                 content_parts.append(block_text)
 
     tool_call_source = (
         TOOL_CALL_SOURCE_REASONING if reasoning_parts and not content_parts else TOOL_CALL_SOURCE_RESPONSE
     )
     tool_calls = [_set_tool_call_source(tool_call, tool_call_source) for tool_call in tool_calls]
-    reasoning_content = "\n".join(reasoning_parts).strip() or None
-    content = "\n".join(content_parts).strip() or None
+    reasoning_content = "".join(reasoning_parts).strip() or None
+    content = "".join(content_parts).strip() or None
     return reasoning_content, content, tool_calls or None
 
 

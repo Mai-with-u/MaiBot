@@ -550,7 +550,7 @@ def test_reasoning_all_stages_summary_cache_and_batch_session_names(
         stem = 200_000 + idx * 1_000
         p = tmp_path / "planner" / "chat-p" / f"{stem}.json"
         p.parent.mkdir(parents=True, exist_ok=True)
-        action_name = "reply" if idx % 2 == 0 else "no_reply"
+        action_name = "reply" if idx % 2 == 0 else "skip_turn"
         p.write_text(
             json.dumps(
                 {
@@ -608,7 +608,7 @@ def test_reasoning_all_stages_summary_cache_and_batch_session_names(
     queries = [
         {"stage": "planner", "session": "chat-p", "action": "", "search": "", "target_stem": "", "page": 1, "page_size": 10},
         {"stage": "planner", "session": "chat-p", "action": "reply", "search": "", "target_stem": "", "page": 1, "page_size": 10},
-        {"stage": "planner", "session": "chat-p", "action": "", "search": "no_reply", "target_stem": "", "page": 1, "page_size": 10},
+        {"stage": "planner", "session": "chat-p", "action": "", "search": "skip_turn", "target_stem": "", "page": 1, "page_size": 10},
         {"stage": "jargon_learning_update", "session": "chat-p", "action": "", "search": "", "target_stem": "", "page": 1, "page_size": 10},
         {"stage": "llm_error", "session": "chat-p", "action": "", "search": "rate limit", "target_stem": "", "page": 1, "page_size": 10},
     ]

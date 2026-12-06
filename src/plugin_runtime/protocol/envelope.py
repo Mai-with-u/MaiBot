@@ -76,7 +76,7 @@ class Envelope(BaseModel):
 
     protocol_version: str = Field(default=PROTOCOL_VERSION, description="协议版本")
     """协议版本"""
-    request_id: int = Field(description="单调递增请求 ID")
+    request_id: int = Field(strict=True, description="单调递增请求 ID")
     """单调递增请求 ID"""
     message_type: MessageType = Field(description="消息类型")
     """消息类型"""

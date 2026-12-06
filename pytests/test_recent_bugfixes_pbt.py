@@ -26,6 +26,7 @@ from src.config.config import global_config
 from src.config.model_configs import ReasoningParseMode, ToolArgumentParseMode
 from src.core.tooling import ToolInvocation, ToolSpec
 from src.emoji_system.emoji_manager import emoji_manager
+from src.llm_models.exceptions import EmptyResponseException
 from src.llm_models.model_client.base_client import ResponseRequest
 from src.llm_models.payload_content.tool_option import ToolDefinitionInput
 from src.llm_models.model_client.openai_client import (
@@ -650,7 +651,7 @@ def test_pbt_mistral_interleaved_thinking_and_text_blocks_across_normal_and_stre
                 blocks.append({"type": "text", "text": txt})
 
         expected_thinking = "".join(expected_thinking_parts) or None
-        expected_visible = "".join(expected_text_parts)
+        expected_visible = "".join(expected_text_parts) or None
 
         for mode in (ReasoningParseMode.AUTO, ReasoningParseMode.NONE):
             raw_resp = SimpleNamespace(
@@ -658,6 +659,31 @@ def test_pbt_mistral_interleaved_thinking_and_text_blocks_across_normal_and_stre
                 model="mistral-medium",
                 usage=None,
             )
+            acc = _OpenAIStreamAccumulator(
+                reasoning_parse_mode=mode,
+                tool_argument_parse_mode=ToolArgumentParseMode.AUTO,
+                reasoning_key="reasoning_content",
+                logical_turn_id=f"turn-stream-{step}",
+            )
+            for block in blocks:
+                acc.process_delta(ChoiceDelta.model_construct(content=[block]))
+
+            expected_r = expected_thinking if mode == ReasoningParseMode.AUTO else None
+            if expected_visible is None and expected_r is None:
+                with pytest.raises(EmptyResponseException):
+                    _default_normal_response_parser(
+                        cast(ChatCompletion, raw_resp),
+                        reasoning_parse_mode=mode,
+                        tool_argument_parse_mode=ToolArgumentParseMode.AUTO,
+                        reasoning_key="reasoning_content",
+                        logical_turn_id=f"turn-{step}",
+                        max_tokens=None,
+                        trace_context=None,
+                    )
+                with pytest.raises(EmptyResponseException):
+                    acc.build_response()
+                continue
+
             normal_parsed, _ = _default_normal_response_parser(
                 cast(ChatCompletion, raw_resp),
                 reasoning_parse_mode=mode,
@@ -667,22 +693,51 @@ def test_pbt_mistral_interleaved_thinking_and_text_blocks_across_normal_and_stre
                 max_tokens=None,
                 trace_context=None,
             )
-
-            acc = _OpenAIStreamAccumulator(
-                reasoning_parse_mode=mode,
-                tool_argument_parse_mode=ToolArgumentParseMode.AUTO,
-                reasoning_key="reasoning_content",
-                logical_turn_id=f"turn-stream-{step}",
-            )
-            for block in blocks:
-                acc.process_delta(ChoiceDelta.model_construct(content=[block]))
             stream_parsed = acc.build_response()
 
-            expected_r = expected_thinking if mode == ReasoningParseMode.AUTO else None
             assert normal_parsed.content == expected_visible
             assert stream_parsed.content == expected_visible
             assert (normal_parsed.reasoning_content or None) == expected_r
             assert (stream_parsed.reasoning_content or None) == expected_r
+
+
+def test_openai_content_blocks_preserve_boundary_whitespace_between_blocks() -> None:
+    """非流式多 text/thinking 块拼接应保留块边界空白，与流式累加器保持一致。"""
+
+    blocks = [
+        {"type": "thinking", "thinking": [{"type": "text", "text": "step 1\n"}]},
+        {"type": "thinking", "thinking": [{"type": "text", "text": "step 2"}]},
+        {"type": "text", "text": "Hello "},
+        {"type": "text", "text": "world"},
+    ]
+    raw_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=blocks, tool_calls=None), finish_reason="stop")],
+        model="mistral-medium",
+        usage=None,
+    )
+    normal_parsed, _ = _default_normal_response_parser(
+        cast(ChatCompletion, raw_resp),
+        reasoning_parse_mode=ReasoningParseMode.AUTO,
+        tool_argument_parse_mode=ToolArgumentParseMode.AUTO,
+        reasoning_key="reasoning_content",
+        logical_turn_id="turn-boundary-ws",
+        max_tokens=None,
+        trace_context=None,
+    )
+    acc = _OpenAIStreamAccumulator(
+        reasoning_parse_mode=ReasoningParseMode.AUTO,
+        tool_argument_parse_mode=ToolArgumentParseMode.AUTO,
+        reasoning_key="reasoning_content",
+        logical_turn_id="turn-boundary-ws-stream",
+    )
+    for block in blocks:
+        acc.process_delta(ChoiceDelta.model_construct(content=[block]))
+    stream_parsed = acc.build_response()
+
+    assert normal_parsed.content == "Hello world"
+    assert stream_parsed.content == "Hello world"
+    assert normal_parsed.reasoning_content == "step 1\nstep 2"
+    assert stream_parsed.reasoning_content == "step 1\nstep 2"
 
 
 def _build_url(scheme: str, authority: str, path: str = "/v1") -> str:

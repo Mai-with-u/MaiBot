@@ -512,12 +512,17 @@ async def test_runtime_admin_rebuild_all_vectors_replaces_existing_store(
     assert relation_hash in kernel.vector_store
     assert inactive_relation_hash not in kernel.vector_store
     assert "stale-vector" not in kernel.vector_store
-    assert summary_importer.vector_store is kernel.vector_store
-    assert person_profile_service.vector_store is kernel.vector_store
-    assert episode_retriever_service.retriever is kernel.retriever
-    assert summary_importer.vector_store is not old_summary_importer_store
-    assert person_profile_service.vector_store is not old_profile_store
-    assert episode_retriever_service.retriever is not old_episode_retriever
+    rebuilt_summary_importer = kernel.summary_importer
+    rebuilt_profile_service = kernel.person_profile_service
+    rebuilt_episode_retriever = kernel.episode_retriever
+    if rebuilt_summary_importer is None or rebuilt_profile_service is None or rebuilt_episode_retriever is None:
+        raise AssertionError("重建后的运行时服务未初始化")
+    assert rebuilt_summary_importer.vector_store is kernel.vector_store
+    assert rebuilt_profile_service.vector_store is kernel.vector_store
+    assert rebuilt_episode_retriever.retriever is kernel.retriever
+    assert rebuilt_summary_importer.vector_store is not old_summary_importer_store
+    assert rebuilt_profile_service.vector_store is not old_profile_store
+    assert rebuilt_episode_retriever.retriever is not old_episode_retriever
     assert kernel.retriever._runtime_sparse_only is False
 
     config = await kernel.memory_runtime_admin(action="get_config")

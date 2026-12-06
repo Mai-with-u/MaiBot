@@ -24,7 +24,7 @@ class _RuntimeOverrides(Protocol):
 
 
 def _group_scheduler(runtime: MaisakaHeartFlowChatting) -> GroupTurnScheduler:
-    scheduler = _group_scheduler(runtime)
+    scheduler = runtime._message_turn_scheduler
     if not isinstance(scheduler, GroupTurnScheduler):
         raise AssertionError(f"期望群聊调度器，实际是 {type(scheduler).__name__}")
     return scheduler

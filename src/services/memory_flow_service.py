@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Awaitable, Dict, List, Optional, OrderedDict
+from typing import Any, Awaitable, Dict, List, Optional, OrderedDict, Tuple
 
 import asyncio
 import hashlib
@@ -356,7 +356,7 @@ class PersonFactWritebackService:
 
     @staticmethod
     def _extract_message_timestamp(message: Any) -> float | None:
-        raw_timestamp: Any = message.timestamp
+        raw_timestamp: Any = getattr(message, "timestamp", None)
         if isinstance(raw_timestamp, datetime):
             return raw_timestamp.timestamp()
         timestamp_method: Any = raw_timestamp.timestamp if hasattr(raw_timestamp, "timestamp") else None
@@ -778,7 +778,7 @@ class ChatSummaryWritebackService:
 
     @staticmethod
     def _extract_message_timestamp(message: Any) -> float | None:
-        raw_timestamp: Any = message.timestamp
+        raw_timestamp: Any = getattr(message, "timestamp", None)
         if isinstance(raw_timestamp, datetime):
             return raw_timestamp.timestamp()
         timestamp_method: Any = raw_timestamp.timestamp if hasattr(raw_timestamp, "timestamp") else None
@@ -980,40 +980,50 @@ class ImageMemoryWritebackService:
                 )
             if not late_items:
                 continue
-            anchor = max(late_items, key=lambda item: float(item["occurred_at"]))
-            try:
-                result = await memory_service.ingest_summary(
-                    external_id=str(anchor["summary_external_id"]),
-                    chat_id=chat_id,
-                    text="",
-                    participants=[],
-                    time_end=float(anchor["occurred_at"]) + 0.001,
-                    metadata={
-                        "generate_from_chat": True,
-                        "context_length": int(
-                            global_config.a_memorix.integration.chat_summary_writeback_context_length
-                        ),
-                        "writeback_source": "image_description_compensation",
-                        "trigger": "image_description_ready",
-                        "image_message_id": str(anchor["message_id"]),
-                        "summary_review_count": 1,
-                    },
-                    respect_filter=True,
-                )
-                success = result.success
-                error = "" if success else result.detail
-            except Exception as exc:
-                success = False
-                error = str(exc)
+            # 已进入重试的旧批次必须沿用原 summary_external_id，避免吞并新到达的图片描述。
+            batches: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
             for item in late_items:
-                await memory_service.image_memory(
-                    action="complete_description_compensation",
-                    occurrence_id=str(item["occurrence_id"]),
-                    description_hash=str(item["description_hash"]),
-                    lease_token=lease_token,
-                    success=success,
-                    error=error,
+                batch_key = (
+                    ("retry", str(item["summary_external_id"]))
+                    if int(item.get("attempt_count") or 0) > 0
+                    else ("fresh", "")
                 )
+                batches.setdefault(batch_key, []).append(item)
+            for batch_items in batches.values():
+                anchor = max(batch_items, key=lambda item: float(item["occurred_at"]))
+                try:
+                    result = await memory_service.ingest_summary(
+                        external_id=str(anchor["summary_external_id"]),
+                        chat_id=chat_id,
+                        text="",
+                        participants=[],
+                        time_end=float(anchor["occurred_at"]) + 0.001,
+                        metadata={
+                            "generate_from_chat": True,
+                            "context_length": int(
+                                global_config.a_memorix.integration.chat_summary_writeback_context_length
+                            ),
+                            "writeback_source": "image_description_compensation",
+                            "trigger": "image_description_ready",
+                            "image_message_id": str(anchor["message_id"]),
+                            "summary_review_count": 1,
+                        },
+                        respect_filter=True,
+                    )
+                    success = result.success
+                    error = "" if success else result.detail
+                except Exception as exc:
+                    success = False
+                    error = str(exc)
+                for item in batch_items:
+                    await memory_service.image_memory(
+                        action="complete_description_compensation",
+                        occurrence_id=str(item["occurrence_id"]),
+                        description_hash=str(item["description_hash"]),
+                        lease_token=lease_token,
+                        success=success,
+                        error=error,
+                    )
 
     async def _summarized_message_count(self, chat_id: str) -> int:
         """返回该会话已被正常摘要覆盖的消息计数。"""

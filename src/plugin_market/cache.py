@@ -2,9 +2,12 @@
 
 from concurrent.futures import Future
 from copy import deepcopy
+from itertools import count
 from threading import RLock
 from typing import Any, Callable, Dict, OrderedDict, Tuple
 import time
+
+_GLOBAL_ETAG_COUNTER = count(1)
 
 
 def _cached_view(value: Any) -> Any:
@@ -21,11 +24,9 @@ class MarketCache:
         self._pending: Dict[str, Future[Tuple[float, Any, str]]] = {}
         self._lock = RLock()
         self._max_entries = max_entries
-        self._etag_counter = 0
 
     def _allocate_etag(self) -> str:
-        self._etag_counter += 1
-        return str(self._etag_counter)
+        return str(next(_GLOBAL_ETAG_COUNTER))
 
     def get(
         self, key: str, loader: Callable[[], Any], ttl: int, force_refresh: bool = False,

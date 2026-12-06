@@ -167,6 +167,15 @@ async def test_compensation_reuses_durable_batch_after_partial_completion(tmp_pa
             calls.append(external_id)
             return generations.setdefault(external_id, SimpleNamespace(success=True, detail=""))
 
+        async def ensure_kernel():
+            return SimpleNamespace(metadata_store=store)
+
+        monkeypatch.setattr(
+            memory_flow_service.memory_service_module.a_memorix_host_service,
+            "_ensure_kernel",
+            ensure_kernel,
+        )
+        monkeypatch.setattr(memory_flow_service, "count_messages", lambda **kwargs: 0)
         monkeypatch.setattr(
             memory_flow_service,
             "memory_service",
