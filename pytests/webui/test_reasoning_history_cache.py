@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any, Dict
 import json
 import os
 
@@ -37,10 +38,33 @@ def history(tmp_path, monkeypatch):
     routes._cached_replyer_output_matches.cache_clear()
 
 
-def query(**overrides):
-    params = dict(stage="replyer", session="chat-a", action="", search="", target_stem="", page=1, page_size=10)
-    params.update(overrides)
-    return routes.list_reasoning_prompt_files(**params).model_dump()
+def query(**overrides: Any) -> Dict[str, Any]:
+    stage = overrides.get("stage", "replyer")
+    session = overrides.get("session", "chat-a")
+    action = overrides.get("action", "")
+    search = overrides.get("search", "")
+    target_stem = overrides.get("target_stem", "")
+    page = overrides.get("page", 1)
+    page_size = overrides.get("page_size", 10)
+    if (
+        not isinstance(stage, str)
+        or not isinstance(session, str)
+        or not isinstance(action, str)
+        or not isinstance(search, str)
+        or not isinstance(target_stem, str)
+    ):
+        raise TypeError("推理历史查询的文本参数必须是字符串")
+    if not isinstance(page, int) or isinstance(page, bool) or not isinstance(page_size, int) or isinstance(page_size, bool):
+        raise TypeError("推理历史查询的页码必须是整数")
+    return routes.list_reasoning_prompt_files(
+        stage=stage,
+        session=session,
+        action=action,
+        search=search,
+        target_stem=target_stem,
+        page=page,
+        page_size=page_size,
+    ).model_dump()
 
 
 def test_reply_history_includes_request_type_directory(history):

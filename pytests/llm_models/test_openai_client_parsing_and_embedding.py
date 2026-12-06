@@ -1,11 +1,12 @@
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Dict, Literal, Protocol, cast
 
 import json
 
 import httpx
 import pytest
-from openai import omit
+from openai import AsyncOpenAI, omit
+from openai.types.chat import ChatCompletion
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 
 from src.config.model_configs import APIProvider, ModelInfo, ReasoningParseMode, ToolArgumentParseMode
@@ -31,7 +32,7 @@ def _parse_mistral_message(parse_mode: ReasoningParseMode) -> Any:
         usage=None,
     )
     parsed, _usage = _default_normal_response_parser(
-        response,
+        cast(ChatCompletion, response),
         reasoning_parse_mode=parse_mode,
         tool_argument_parse_mode=ToolArgumentParseMode.AUTO,
         reasoning_key="reasoning_content",
@@ -90,7 +91,17 @@ def test_stream_accumulator_keeps_content_when_delta_also_has_reasoning() -> Non
     assert response.content == "391"
 
 
-def _embedding_model(model_type: str) -> ModelInfo:
+class _EmbeddingClient(Protocol):
+    client: AsyncOpenAI
+
+    async def _get_openai_compatible_image_embedding(
+        self, request: ImageEmbeddingRequest, extra_params: Dict[str, Any]
+    ) -> Any: ...
+
+    async def _execute_embedding_request(self, request: EmbeddingRequest) -> Any: ...
+
+
+def _embedding_model(model_type: Literal["embedding", "image_embedding"]) -> ModelInfo:
     return ModelInfo(
         name="embed-model",
         model_type=model_type,
@@ -125,7 +136,10 @@ async def _capture_embedding_call(
         "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient",
         lambda **kwargs: http_client,
     )
-    client = OpenaiClient(APIProvider(name="embed-provider", base_url="https://embed.test/v1", api_key="test-key"))
+    client = cast(
+        _EmbeddingClient,
+        OpenaiClient(APIProvider(name="embed-provider", base_url="https://embed.test/v1", api_key="test-key")),
+    )
     monkeypatch.setattr(client.client.embeddings, "create", fake_create)
     model = _embedding_model("image_embedding" if image else "embedding")
     if image:

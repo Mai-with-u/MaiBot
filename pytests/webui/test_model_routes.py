@@ -10,7 +10,7 @@ import struct
 import sys
 import zlib
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, Dict, List, TypeVar
 
 import pytest
 
@@ -123,9 +123,12 @@ class FakeResponse:
         self.status_code = status_code
 
 
+_ResponseT = TypeVar("_ResponseT")
+
+
 def build_async_client_factory(
-    responses: list[FakeResponse],
-    calls: list[dict[str, Any]],
+    responses: List[_ResponseT],
+    calls: List[Dict[str, Any]],
 ):
     """构造一个可记录请求参数的 AsyncClient 替身。"""
 
@@ -147,7 +150,7 @@ def build_async_client_factory(
             url: str,
             headers: dict[str, Any] | None = None,
             params: dict[str, Any] | None = None,
-        ) -> FakeResponse:
+        ) -> _ResponseT:
             calls.append(
                 {
                     "url": url,

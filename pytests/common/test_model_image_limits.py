@@ -8,7 +8,9 @@ import pytest
 from src.llm_models.image_normalizer import normalize_context_images, normalize_image_part
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
+    ContextContentPart,
     ContextImagePart,
+    ContextItem,
     ContextItemMeta,
     ContextTextPart,
     ProviderReplayFragment,
@@ -16,6 +18,24 @@ from src.llm_models.payload_content.context_item import (
     UserMessageItem,
 )
 from src.llm_models.utils import compress_messages
+
+
+def _user_message(item: ContextItem) -> UserMessageItem:
+    if not isinstance(item, UserMessageItem):
+        raise TypeError("结果必须是用户消息")
+    return item
+
+
+def _assistant_message(item: ContextItem) -> AssistantMessageItem:
+    if not isinstance(item, AssistantMessageItem):
+        raise TypeError("结果必须是助手消息")
+    return item
+
+
+def _image_part(part: ContextContentPart) -> ContextImagePart:
+    if not isinstance(part, ContextImagePart):
+        raise TypeError("内容必须是图片")
+    return part
 
 
 def picture(size: Tuple[int, int], color: str = "red") -> ContextImagePart:
@@ -46,7 +66,7 @@ def test_request_limit_keeps_recent_images_and_history_immutable() -> None:
     first = UserMessageItem(ContextItemMeta.create(), (older,))
     last = AssistantMessageItem(ContextItemMeta.create(), (ContextTextPart("描述"), newer))
     result = normalize_context_images([first, last], max_images=1)
-    assert result[0].parts == (ContextTextPart("[图片因模型数量限制已省略]"),)
+    assert _user_message(result[0]).parts == (ContextTextPart("[图片因模型数量限制已省略]"),)
     assert result[1] is last
     assert first.parts == (older,)
 
@@ -54,9 +74,11 @@ def test_request_limit_keeps_recent_images_and_history_immutable() -> None:
 def test_limit_counts_generated_slices() -> None:
     item = UserMessageItem(ContextItemMeta.create(), (picture((20, 2000)),))
     result = normalize_context_images([item], max_images=2, max_side=100)
-    images: List[ContextImagePart] = [part for part in result[0].parts if isinstance(part, ContextImagePart)]
+    images: List[ContextImagePart] = [
+        part for part in _user_message(result[0]).parts if isinstance(part, ContextImagePart)
+    ]
     assert len(images) == 2
-    assert item.parts[0].image_base64 != images[0].image_base64
+    assert _image_part(item.parts[0]).image_base64 != images[0].image_base64
 
 
 @pytest.mark.parametrize("max_images,max_side", [(1, 8000), (0, 8)])
@@ -68,7 +90,7 @@ def test_changed_assistant_images_invalidate_provider_replay(max_images: int, ma
         ContextItemMeta.create(), (picture((10, 10)), picture((10, 10), "blue")), replay=replay
     )
     result = normalize_context_images([original], max_images=max_images, max_side=max_side)
-    assert result[0].replay is None
+    assert _assistant_message(result[0]).replay is None
     assert original.replay is replay
 
 
@@ -170,7 +192,7 @@ def test_compress_messages_handles_jpeg_and_bmp_without_is_animated_error(monkey
     compressed = compress_messages([item], img_target_size=2048)
     assert errors == []
     assert len(compressed) == 1
-    parts = [part for part in compressed[0].parts if isinstance(part, ContextImagePart)]
+    parts = [part for part in _user_message(compressed[0]).parts if isinstance(part, ContextImagePart)]
     assert len(parts) == 2
     for part in parts:
         assert part.normalized_image_format == "jpeg"

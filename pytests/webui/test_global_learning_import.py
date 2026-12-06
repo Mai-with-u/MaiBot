@@ -1,23 +1,51 @@
 from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Any, Optional, TypeVar, cast
 import json
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import Table
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 import pytest
 
 from src.common.database.database_model import ChatSession, Expression, JargonSnapshotMember, Jargon, JargonCreatedBy, JargonEvidenceLink, JargonLearningRecord, Messages, ModifiedBy
+from src.common.database.migrations.models import MigrationExecutionContext
 from src.common.database.sharing_models import SharingGroup, SharingGroupCapability, SharingGroupMember, SharingGroupRule
 from src.webui.routers import expression, jargon
+
+_RowT = TypeVar("_RowT")
+
+
+def _table(model: type[Any]) -> Table:
+    table = cast(Any, model).__table__
+    if not isinstance(table, Table):
+        raise TypeError(f"{model.__name__} 没有 SQLAlchemy Table")
+    return table
+
+
+def _required(row: Optional[_RowT]) -> _RowT:
+    if row is None:
+        raise AssertionError("查询结果为空")
+    return row
+
+
+def _row_id(value: Optional[int]) -> int:
+    if value is None:
+        raise AssertionError("主键尚未分配")
+    return value
 
 
 @pytest.fixture
 def storage(monkeypatch):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    SQLModel.metadata.create_all(engine, tables=[ChatSession.__table__, SharingGroup.__table__, SharingGroupCapability.__table__, SharingGroupMember.__table__, SharingGroupRule.__table__, Expression.__table__, Jargon.__table__, JargonSnapshotMember.__table__, JargonLearningRecord.__table__, JargonEvidenceLink.__table__])
+    SQLModel.metadata.create_all(engine, tables=[
+        _table(ChatSession), _table(SharingGroup), _table(SharingGroupCapability), _table(SharingGroupMember),
+        _table(SharingGroupRule), _table(Expression), _table(Jargon), _table(JargonSnapshotMember),
+        _table(JargonLearningRecord), _table(JargonEvidenceLink),
+    ])
 
     @contextmanager
     def db_session(*_args, **_kwargs):
@@ -78,7 +106,7 @@ def test_global_jargon_is_not_blocked_by_local_term_and_does_not_overwrite_it(st
     assert client.post("/jargon/import", json=payload).json()["imported_count"] == 1
     assert client.post("/jargon/import", json=payload).json()["skipped_count"] == 1
     with Session(engine) as session:
-        rows = session.exec(select(Jargon).order_by(Jargon.id)).all()
+        rows = session.exec(select(Jargon).order_by(_table(Jargon).c.id)).all()
         assert len(rows) == 2
         assert rows[0].meaning == "局部含义"
         assert rows[1].is_global and rows[1].allow_update
@@ -136,7 +164,7 @@ def test_manual_global_jargon_needs_no_chat_and_preserves_same_local_term(storag
     assert result.json()["data"]["allow_update"]
     assert client.post("/jargon/", json=payload).status_code == 400
     with Session(engine) as session:
-        rows = session.exec(select(Jargon).order_by(Jargon.id)).all()
+        rows = session.exec(select(Jargon).order_by(_table(Jargon).c.id)).all()
         assert len(rows) == 2
         assert rows[0].meaning == "局部含义"
         assert rows[1].is_global
@@ -177,7 +205,10 @@ def test_jargon_verdict_filters_and_counts_match_after_legacy_migration(storage)
         ])
         session.commit()
     with engine.begin() as connection:
-        migrate_v56_to_v57(SimpleNamespace(connection=connection))
+        migrate_v56_to_v57(MigrationExecutionContext(
+            connection=connection, current_version=56, target_version=57, step_index=1, step_name="v56_to_v57",
+            total_steps=1,
+        ))
     with Session(engine) as session:
         session.add(Jargon(scope_id="real-chat", content="新候选", meaning=""))
         session.add(Jargon(scope_id="real-chat", content="已判非黑话", meaning="", is_jargon=False, is_complete=False))
@@ -228,7 +259,7 @@ def test_jargon_import_review_updates_in_place_and_rolls_back_stale_decisions(st
     assert result.status_code == 200, result.text
     assert result.json()["imported_count"] == 2
     with Session(engine) as session:
-        row = session.get(Jargon, records[0]["id"])
+        row = _required(session.get(Jargon, records[0]["id"]))
         assert row.meaning == expected_meaning
         assert row.count == 37
         assert row.is_global and row.created_by == JargonCreatedBy.MANUAL
@@ -286,7 +317,7 @@ def test_promotion_preserves_progress_and_rejects_scope_merges(storage, monkeypa
         event = JargonLearningRecord(content="词", session_id="A", scope_kind="chat", scope_id="A", excerpt="素材")
         session.add_all([first, other, event])
         session.flush()
-        first_id, other_id, event_id = first.id, other.id, event.id
+        first_id, other_id, event_id = _row_id(first.id), _row_id(other.id), _row_id(event.id)
         session.add(JargonEvidenceLink(jargon_id=first_id, record_id=event_id))
         session.commit()
 
@@ -304,12 +335,12 @@ def test_promotion_preserves_progress_and_rejects_scope_merges(storage, monkeypa
     assert change("merge", "global", "", common_id, other_id).status_code == 409
     assert change("move", "global", "", other_id).status_code == 409
     with Session(engine) as session:
-        common = session.get(Jargon, common_id)
+        common = _required(session.get(Jargon, common_id))
         assert common.scope_kind == "global" and common.is_global and common.allow_update and not common.archived
         assert (common.meaning, common.count, common.last_inference_count, common.created_by) == ("甲", 14, 8, "MANUAL")
         assert session.get(JargonEvidenceLink, (common_id, event_id))
-        assert session.get(Jargon, first_id).archived
-        assert not session.get(Jargon, other_id).archived
+        assert _required(session.get(Jargon, first_id)).archived
+        assert not _required(session.get(Jargon, other_id)).archived
 
 
 def test_imported_excerpt_attaches_to_the_reviewed_version(storage):
@@ -328,13 +359,13 @@ def test_imported_excerpt_attaches_to_the_reviewed_version(storage):
     events = client.get(f"/jargon/library/evidence/{row_id}").json()
     assert [event["excerpt"] for event in events] == ["另一段用法", "导入的文段"]
     with Session(engine) as session:
-        row = session.get(Jargon, row_id)
+        row = _required(session.get(Jargon, row_id))
         assert (row.meaning, row.count, row.last_inference_count) == ("新义", 12, 8)
 
 
 def test_historical_evidence_resolves_messages_in_order_within_source_chat(storage):
     engine, client = storage
-    Messages.__table__.create(engine)
+    _table(Messages).create(engine)
     with Session(engine) as session:
         word = Jargon(content="鱼", scope_kind="chat", scope_id="A", meaning="")
         refs = [{"platform": "qq", "message_id": key} for key in ("2", "missing", "1")]
@@ -342,7 +373,7 @@ def test_historical_evidence_resolves_messages_in_order_within_source_chat(stora
                                      evidence=json.dumps([refs]))
         session.add_all([word, event])
         session.flush()
-        session.add(JargonEvidenceLink(jargon_id=word.id, record_id=event.id))
+        session.add(JargonEvidenceLink(jargon_id=_row_id(word.id), record_id=_row_id(event.id)))
         for chat, key, text in [("A", "1", "第二句"), ("A", "2", "第一句"), ("B", "2", "其他群的消息")]:
             session.add(Messages(platform="qq", message_id=key, session_id=chat, timestamp=datetime(2026, 1, 1),
                                  user_id="1", user_nickname="小麦", raw_content=b"", processed_plain_text=text))
@@ -364,7 +395,7 @@ def test_multi_chat_import_contributes_excerpt_once_to_common_term(storage, monk
     assert client.post("/jargon/import", json=payload).json()["imported_count"] == 1
     assert client.post("/jargon/import", json=payload).json()["skipped_count"] == 1
     with Session(engine) as session:
-        saved = session.get(Jargon, common["id"])
+        saved = _required(session.get(Jargon, common["id"]))
         assert saved.count == common["count"] + 1 and saved.meaning == "通用释义"
         event = session.exec(select(JargonLearningRecord)).one()
         assert event.session_id is None
@@ -396,9 +427,11 @@ def test_edit_all_current_scopes_is_atomic_and_preserves_unedited_fields(storage
     assert client.patch(url, json={"all_scope_revisions": versions, "meaning": "覆盖"}).status_code == 409
     with Session(engine) as session:
         for ident, meaning in [(local, "群内义"), (common, "通用义")]:
-            row = session.get(Jargon, ident)
+            row = _required(session.get(Jargon, ident))
             assert row.revision == 1 and row.meaning == meaning and row.is_jargon is False and not row.allow_update
-        assert session.get(Jargon, historical).revision == session.get(Jargon, other).revision == 0
+        historical_row = _required(session.get(Jargon, historical))
+        other_row = _required(session.get(Jargon, other))
+        assert historical_row.revision == other_row.revision == 0
 
 
 def test_group_members_share_manual_creation_and_import_conflicts(storage, monkeypatch):

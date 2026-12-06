@@ -1,7 +1,7 @@
 """LLM 客户端连接池关闭、缓存统计短路与图片限额先截断。"""
 
 from io import BytesIO
-from typing import Any, List
+from typing import Any, List, cast
 
 import asyncio
 import base64
@@ -17,7 +17,15 @@ from src.common.data_models.llm_service_data_models import LLMResponseResult
 from src.config.config import config_manager, global_config
 from src.llm_models.image_normalizer import normalize_context_images
 from src.llm_models.model_client.base_client import BaseClient, ClientRegistry
-from src.llm_models.payload_content.context_item import ContextItem, ContextItemBuilder, UserMessageItem
+from src.llm_models.payload_content.context_item import (
+    ContextContentPart,
+    ContextImagePart,
+    ContextItem,
+    ContextItemBuilder,
+    ContextTextPart,
+    UserMessageItem,
+)
+from src.llm_models.utils_model import LLMOrchestrator
 from src.services.llm_service import LLMServiceClient
 
 
@@ -51,8 +59,26 @@ def _png(size: tuple[int, int], color: str) -> str:
     return base64.b64encode(output.getvalue()).decode("ascii")
 
 
+def _image_part(part: ContextContentPart) -> ContextImagePart:
+    if not isinstance(part, ContextImagePart):
+        raise TypeError("内容必须是图片")
+    return part
+
+
+def _text_part(part: ContextContentPart) -> ContextTextPart:
+    if not isinstance(part, ContextTextPart):
+        raise TypeError("内容必须是文本")
+    return part
+
+
+def _user_message(item: ContextItem) -> UserMessageItem:
+    if not isinstance(item, UserMessageItem):
+        raise TypeError("结果必须是用户消息")
+    return item
+
+
 def _user_image(image_base64: str) -> UserMessageItem:
-    return ContextItemBuilder().add_image_base64_part("png", image_base64).build()
+    return _user_message(ContextItemBuilder().add_image_base64_part("png", image_base64).build())
 
 
 class _Orchestrator:
@@ -83,7 +109,7 @@ def _service_client(result: LLMResponseResult) -> tuple[LLMServiceClient, _Orche
     client.request_type = "perf.cache_stats"
     client.session_id = "session"
     orchestrator = _Orchestrator(result)
-    client._orchestrator = orchestrator
+    client._orchestrator = cast(LLMOrchestrator, orchestrator)
     return client, orchestrator
 
 
@@ -226,8 +252,8 @@ def test_normalize_context_images_truncates_before_pil(monkeypatch: pytest.Monke
 
     limited = normalize_context_images([older, newer], max_images=1, max_side=10, min_side=1)
 
-    assert older.parts[0].image_base64 == older_base64
-    assert limited[0].parts[0].text == "[图片因模型数量限制已省略]"
+    assert _image_part(older.parts[0]).image_base64 == older_base64
+    assert _text_part(_user_message(limited[0]).parts[0]).text == "[图片因模型数量限制已省略]"
     assert older_bytes not in opened
     assert newer_bytes in opened
     assert opened == [newer_bytes]

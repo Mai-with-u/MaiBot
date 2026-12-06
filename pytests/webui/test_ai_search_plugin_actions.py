@@ -6,8 +6,18 @@ import json
 
 import pytest
 
+from src.llm_models.payload_content.tool_option import ToolDefinitionInput, ToolOption
 from src.webui.services import ai_search_market as market
 from src.webui.services import ai_search_plugin_config as config
+
+
+def _tool_name(tool: ToolDefinitionInput) -> str:
+    if isinstance(tool, ToolOption):
+        return tool.name
+    name = tool["name"]
+    if not isinstance(name, str):
+        raise TypeError("工具名称必须是字符串")
+    return name
 
 
 @pytest.mark.asyncio
@@ -214,7 +224,7 @@ async def test_prepare_install_only_produces_manual_confirmation_request(monkeyp
     assert repeated["install_request"]["id"] == request["id"]
     assert len(store.install_requests) == 1
     assert "install_plugin" not in market.PLUGIN_TOOL_NAMES
-    assert "install_plugin" not in {tool["name"] for tool in market.build_market_tools()}
+    assert "install_plugin" not in {_tool_name(tool) for tool in market.build_market_tools()}
 
 
 @pytest.mark.asyncio

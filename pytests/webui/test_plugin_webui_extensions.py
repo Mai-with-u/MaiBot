@@ -1,5 +1,6 @@
 from copy import deepcopy
 from types import SimpleNamespace
+from typing import List, Literal, Optional, Tuple
 from unittest.mock import AsyncMock
 
 import asyncio
@@ -14,8 +15,34 @@ from src.plugin_runtime.host.api_registry import APIRegistry
 from src.plugin_runtime.host.supervisor import PluginSupervisor
 from src.plugin_runtime.protocol.envelope import Envelope, MessageType, RegisterPluginPayload
 from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
-from src.plugin_runtime.webui_schema import MAX_DOCUMENTS_BYTES, WebUIExtension, load_webui_extension, replace_webui_documents
+from src.plugin_runtime.webui_schema import (
+    MAX_DOCUMENTS_BYTES,
+    CustomPage,
+    DeclarativePage,
+    StackNode,
+    WebUIExtension,
+    load_webui_extension,
+    replace_webui_documents,
+)
 from src.webui.routers.plugin import webui_extensions as routes
+
+
+def _declarative(page: object) -> DeclarativePage:
+    if not isinstance(page, DeclarativePage):
+        raise TypeError("页面必须是声明式页面")
+    return page
+
+
+def _custom(page: object) -> CustomPage:
+    if not isinstance(page, CustomPage):
+        raise TypeError("页面必须是自定义页面")
+    return page
+
+
+def _extension(extension: Optional[WebUIExtension]) -> WebUIExtension:
+    if extension is None:
+        raise AssertionError("插件没有 WebUI 声明")
+    return extension
 
 
 def declaration():
@@ -60,7 +87,7 @@ def test_pagination_requires_bound_query_and_page_parameter():
     raw["pages"][0]["auto_refresh"] = True
     node = {"type": "pagination", "name": "page", "value": {"source": "summary", "field": "pagination"}}
     raw["pages"][0]["content"] = [node]
-    assert WebUIExtension.model_validate(raw).pages[0].auto_refresh
+    assert _declarative(WebUIExtension.model_validate(raw).pages[0]).auto_refresh
     del node["name"]
     with pytest.raises(ValidationError):
         WebUIExtension.model_validate(raw)
@@ -103,11 +130,14 @@ def test_declarative_page_accepts_more_components_and_bindings():
     node = {"type": "text", "value": "内容"}
     page["content"] = [node] * 51 + [{"type": "stack", "children": [node] * 151}]
 
-    registered = WebUIExtension.model_validate(raw).pages[0]
+    registered = _declarative(WebUIExtension.model_validate(raw).pages[0])
     assert len(registered.queries) == 12
     assert len(registered.actions) == 22
     assert len(registered.content) == 52
-    assert len(registered.content[-1].children) == 151
+    last = registered.content[-1]
+    if not isinstance(last, StackNode):
+        raise TypeError("最后一个节点必须是容器")
+    assert len(last.children) == 151
 
 
 def detail_declaration():
@@ -179,11 +209,12 @@ async def test_invokes_only_registered_owner_and_handler(supervisor):
     result = await routes._invoke("test.plugin", "overview", "queries", "summary", routes.Invocation())
     assert result == {"success": True, "result": {"count": 3}}
     supervisor.invoke_api.assert_awaited_once_with("test.plugin", "get_summary", args={}, timeout_ms=10000)
-    for plugin_id, kind, name in [
+    cases: List[Tuple[str, Literal["queries", "actions"], str]] = [
         ("other.plugin", "queries", "summary"),
         ("test.plugin", "actions", "summary"),
         ("test.plugin", "queries", "other.api"),
-    ]:
+    ]
+    for plugin_id, kind, name in cases:
         with pytest.raises(HTTPException) as exc:
             await routes._invoke(plugin_id, "overview", kind, name, routes.Invocation())
         assert exc.value.status_code in {403, 404}
@@ -361,14 +392,16 @@ def test_custom_loader_reads_bounded_utf8_snapshot(tmp_path):
     entry = tmp_path / "webui/index.html"
     entry.write_text("<script>console.log('自由页面')</script>", encoding="utf-8")
     (tmp_path / "webui.json").write_text(json.dumps(raw), encoding="utf-8")
-    extension = load_webui_extension(str(tmp_path))
-    assert "自由页面" in extension.pages[0].document
-    revision = extension.pages[0].document_revision
+    extension = _extension(load_webui_extension(str(tmp_path)))
+    assert "自由页面" in _custom(extension.pages[0]).document
+    revision = _custom(extension.pages[0]).document_revision
     entry.write_text("<h1>Changed</h1>", encoding="utf-8")
-    assert load_webui_extension(str(tmp_path)).pages[0].document_revision != revision
+    changed = _extension(load_webui_extension(str(tmp_path)))
+    assert _custom(changed.pages[0]).document_revision != revision
     large_document = "x" * (3 * 1024 * 1024)
     entry.write_text(large_document, encoding="utf-8")
-    assert load_webui_extension(str(tmp_path)).pages[0].document == large_document
+    enlarged = _extension(load_webui_extension(str(tmp_path)))
+    assert _custom(enlarged.pages[0]).document == large_document
     entry.write_bytes(b"x" * (MAX_DOCUMENTS_BYTES + 1))
     with pytest.raises(ValueError, match="总量超过 8 MiB"):
         load_webui_extension(str(tmp_path))
@@ -395,7 +428,7 @@ def test_custom_document_is_authenticated_json_and_unload_revokes_access(supervi
         listed = client.get("/plugins/runtime/webui").json()
         page = listed["extensions"][0]["pages"][0]
         assert "document" not in page
-        assert page["document_revision"] == extension.pages[0].document_revision
+        assert page["document_revision"] == _custom(extension.pages[0]).document_revision
         response = client.get(path)
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("application/json")
@@ -416,17 +449,17 @@ def test_custom_pages_can_register_and_reload_more_than_twenty_documents(tmp_pat
     (tmp_path / "webui/index.html").write_text("<h1>Original</h1>", encoding="utf-8")
     (tmp_path / "webui.json").write_text(json.dumps(raw), encoding="utf-8")
 
-    extension = load_webui_extension(str(tmp_path))
+    extension = _extension(load_webui_extension(str(tmp_path)))
     assert len(extension.pages) == 21
     payload = RegisterPluginPayload(plugin_id="test.plugin", webui=extension)
     assert RegisterPluginPayload.model_validate(payload.model_dump()).webui == extension
     documents = [
-        {"id": page.id, "entry": page.entry, "document": "<h1>Updated</h1>"}
+        {"id": page.id, "entry": _custom(page).entry, "document": "<h1>Updated</h1>"}
         for page in extension.pages
     ]
     updated = replace_webui_documents(extension, {"documents": documents})
     assert len(updated.pages) == 21
-    assert all(page.document == "<h1>Updated</h1>" for page in updated.pages)
+    assert all(_custom(page).document == "<h1>Updated</h1>" for page in updated.pages)
 
 
 def test_custom_loader_bounds_total_documents_before_registration(tmp_path):

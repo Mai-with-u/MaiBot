@@ -1,18 +1,26 @@
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, Set
+from typing import Any, Dict, Iterator, Set, cast
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import Table
 from sqlmodel import Session, SQLModel, create_engine
 
 from src.common.database.database_model import Expression, Jargon, JargonSnapshotMember
 from src.webui.routers import expression, jargon
 
 
+def _table(model: type[Any]) -> Table:
+    table = cast(Any, model).__table__
+    if not isinstance(table, Table):
+        raise TypeError(f"{model.__name__} 没有 SQLAlchemy Table")
+    return table
+
+
 @pytest.fixture
 def export_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine, tables=[Expression.__table__, Jargon.__table__, JargonSnapshotMember.__table__])
+    SQLModel.metadata.create_all(engine, tables=[_table(Expression), _table(Jargon), _table(JargonSnapshotMember)])
     with Session(engine) as session:
         session.add_all([
             Expression(id=1, situation="a", style="a", content_list="[]", session_id="chat-a"),

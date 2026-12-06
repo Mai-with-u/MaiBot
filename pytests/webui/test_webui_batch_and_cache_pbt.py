@@ -163,6 +163,7 @@ def test_expression_chat_list_and_review_logs_avoid_n_plus_one(monkeypatch: pyte
                     last_active_timestamp=now,
                     platform="qq",
                     account_id="bot-1",
+                    user_id=None,
                     group_id=f"g-{idx}",
                 )
             )

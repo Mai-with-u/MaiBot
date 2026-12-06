@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 from fastapi import Response
 from fastapi.testclient import TestClient
@@ -17,6 +18,7 @@ from src.host.config import HostConfig
 from src.host.layout import Workspace
 from src.host.maintenance import HostMaintenance
 from src.host.registry import Registry
+from src.chat.message_receive.message import SessionMessage
 from src.host.supervisor import BotSupervisor
 from src.host.webui import create_host_app
 from src.platform_io.adapter_policy import AdapterIdentity, AdapterPolicyManager
@@ -145,10 +147,10 @@ def test_outbound_tracker_caps_entries_and_releases_cancelled_send() -> None:
     manager.register_driver(driver)
     route = RouteKey(platform="internal")
     manager.bind_send_route(RouteBinding(route_key=route, driver_id=driver.driver_id, driver_kind=driver.descriptor.kind))
-    message = SimpleNamespace(
+    message = cast(SessionMessage, SimpleNamespace(
         message_id="cancelled-message",
         message_info=SimpleNamespace(group_info=None, additional_config={"platform_io_target_user_id": "user-1"}),
-    )
+    ))
 
     async def send_cancelled() -> None:
         with pytest.raises(asyncio.CancelledError):

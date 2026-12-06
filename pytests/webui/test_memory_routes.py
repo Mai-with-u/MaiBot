@@ -1,5 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Optional, Sequence, cast
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -9,6 +10,7 @@ import pytest
 
 from src.services.memory_service import MemorySearchResult
 from src.A_memorix.core.storage.metadata_store import MetadataStore
+from src.common.database.database_model import ChatSession
 from src.webui.routers import memory as memory_router_module
 from src.webui.routers.memory import compat_router
 from src.webui.routes import router as main_router
@@ -134,8 +136,9 @@ class _FakeMemoryMetadataStore:
             }
         ]
 
-    def query(self, sql: str, params=None):
+    def query(self, sql: str, params: Optional[Sequence[Any]] = None):
         if "FROM paragraphs" in sql and "WHERE hash = ?" in sql:
+            assert params is not None
             wanted_hash = params[0]
             return [row for row in self.paragraph_rows if row["hash"] == wanted_hash]
         if "FROM paragraphs" in sql and "ORDER BY COALESCE(updated_at" in sql:
@@ -1811,7 +1814,7 @@ def test_memory_chat_name_ignores_private_latest_message_identity(monkeypatch):
     monkeypatch.setattr(memory_router_module._chat_manager, "get_session_name", lambda chat_id: "")
 
     assert (
-        memory_router_module._get_chat_name(chat_session, latest_messages)
+        memory_router_module._get_chat_name(cast(ChatSession, chat_session), latest_messages)
         == "麦麦脑电图｜技术交流群｜部署/配置"
     )
 
