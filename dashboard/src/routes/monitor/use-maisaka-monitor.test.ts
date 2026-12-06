@@ -5,13 +5,16 @@
  * 因此所有用例都通过 vi.resetModules + 动态 import 获取全新模块实例，避免跨用例污染。
  * WebSocket 订阅链路整体 mock @/lib/maisaka-monitor-client，历史通过事件回放恢复。
  */
-import { act, renderHook } from '@testing-library/react'
+import { createElement } from 'react'
+
+import { act, render, renderHook, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Mock } from 'vitest'
 
 import type { MaisakaEventListener, MaisakaMonitorEvent } from '@/lib/maisaka-monitor-client'
 import type { TimelineEntry } from './use-maisaka-monitor'
+import { StageStatusLabel } from './StageStatusLabel'
 
 type MonitorHookModule = typeof import('./use-maisaka-monitor')
 
@@ -1496,5 +1499,64 @@ describe('历史分页', () => {
       '继续查',
     ])
     expect(view.result.current.timeline).toHaveLength(1)
+  })
+
+  it('向上翻页前插超量历史后仍不超过 3000，并优先丢掉最新尾部', async () => {
+    clientMocks.loadHistory.mockResolvedValueOnce({ count: 3000, oldestEventId: 1001, hasMore: true })
+    const view = await mountMonitor(await importHookModule())
+    act(() => {
+      for (let index = 0; index < 3000; index += 1) {
+        const eventId = index + 1001
+        capturedHandler?.({
+          type: 'message.ingested',
+          data: makeMessageData({
+            event_id: eventId,
+            message_id: `msg-${eventId}`,
+            timestamp: eventId,
+          }),
+        } as unknown as MaisakaMonitorEvent)
+      }
+    })
+    await flushHistory()
+    expect(view.result.current.allTimeline).toHaveLength(3000)
+    expect(view.result.current.hasMoreHistory).toBe(true)
+
+    clientMocks.loadHistory.mockResolvedValueOnce({ count: 2, oldestEventId: 1, hasMore: true })
+    act(() => view.result.current.loadOlderHistory())
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 1, message_id: 'old-1', timestamp: 1 }))
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 2, message_id: 'old-2', timestamp: 2 }))
+    await flushHistory()
+
+    expect(view.result.current.allTimeline).toHaveLength(3000)
+    expect(view.result.current.allTimeline[0].eventId).toBe(1)
+    expect(view.result.current.allTimeline.at(-1)?.eventId).toBe(3998)
+    expect(view.result.current.allTimeline.some((entry) => entry.eventId === 4000)).toBe(false)
+  })
+})
+
+describe('StageStatusLabel', () => {
+  it('倒计时归零后立刻停止定时器', () => {
+    vi.useFakeTimers()
+    const clearIntervalSpy = vi.spyOn(window, 'clearInterval')
+    const startedAt = Date.now() / 1000
+    render(createElement(StageStatusLabel, {
+      status: {
+        sessionId: 'session-a',
+        stage: '等待',
+        detail: '',
+        roundText: '',
+        agentState: 'wait',
+        waitUntil: startedAt + 1.2,
+        stageStartedAt: startedAt,
+        updatedAt: startedAt,
+      },
+    }))
+    expect(screen.getByText('等待(2s)')).toBeInTheDocument()
+    act(() => {
+      vi.advanceTimersByTime(2000)
+    })
+    expect(screen.getByText('等待(0s)')).toBeInTheDocument()
+    expect(clearIntervalSpy).toHaveBeenCalled()
+    vi.useRealTimers()
   })
 })

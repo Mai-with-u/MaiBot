@@ -1343,6 +1343,7 @@ function PlannerToolResultCard({
     if (hideHeader) return <ToolResultImages images={tool.images} />
     return (
       <div
+        ref={activeToolRef(tool.tool_call_id)}
         data-maisaka-active-tool={tool.tool_call_id}
         className="space-y-1.5"
       >
@@ -1373,6 +1374,7 @@ function PlannerToolResultCard({
 
   return (
     <div
+      ref={!hideHeader && tool.status === 'running' ? activeToolRef(tool.tool_call_id) : undefined}
       data-maisaka-active-tool={!hideHeader && tool.status === 'running' ? tool.tool_call_id : undefined}
       className="space-y-1.5"
     >
@@ -1546,10 +1548,13 @@ function PlannerToolCallsBlock({
   return (
     <TraceStep
       data-maisaka-trace-card="true"
-      data-maisaka-active-tool={singleTool && (singleTool.status === 'running' || (singleToolIsWait && data.final_state.agent_state === 'wait')) ? singleTool.tool_call_id : undefined}
       tone="tool"
     >
-      <div className="space-y-2">
+      <div
+        ref={singleTool && (singleTool.status === 'running' || (singleToolIsWait && data.final_state.agent_state === 'wait')) ? activeToolRef(singleTool.tool_call_id) : undefined}
+        data-maisaka-active-tool={singleTool && (singleTool.status === 'running' || (singleToolIsWait && data.final_state.agent_state === 'wait')) ? singleTool.tool_call_id : undefined}
+        className="space-y-2"
+      >
         <div
           data-maisaka-trace-meta="true"
           className="flex flex-wrap items-center gap-2"
@@ -1983,7 +1988,7 @@ function CollapsedPlannerToolSummary({ data, isProgress }: {
   )
 }
 
-export function TimelineEventRenderer({
+export const TimelineEventRenderer = memo(function TimelineEventRenderer({
   entry,
   onJumpToMessage,
   onOpenReasoning,
@@ -2113,7 +2118,7 @@ export function TimelineEventRenderer({
     default:
       return null
   }
-}
+})
 
 // ─── 主组件 ─────────────────────────────────────────────────
 
@@ -2128,12 +2133,40 @@ interface MaisakaMonitorProps {
   floatingToolbarContainer?: HTMLElement | null
 }
 
-/** 虚拟列表会卸载屏外工具，重新挂载时也需要重新观察其可见性。 */
+const activeToolElements = new Map<string, HTMLElement>()
+const activeToolRefCallbacks = new Map<string, (element: HTMLElement | null) => void>()
+const activeToolRegistryListeners = new Set<() => void>()
+
+function notifyActiveToolRegistry() {
+  for (const listener of activeToolRegistryListeners) listener()
+}
+
+function activeToolRef(toolCallId: string) {
+  let callback = activeToolRefCallbacks.get(toolCallId)
+  if (!callback) {
+    callback = (element) => {
+      const current = activeToolElements.get(toolCallId)
+      if (element) {
+        if (current === element) return
+        activeToolElements.set(toolCallId, element)
+      } else if (current) {
+        activeToolElements.delete(toolCallId)
+      } else {
+        return
+      }
+      notifyActiveToolRegistry()
+    }
+    activeToolRefCallbacks.set(toolCallId, callback)
+  }
+  return callback
+}
+
+/** 虚拟列表会卸载屏外工具；用回调 ref 登记当前工具，避免整棵时间线的 MutationObserver。 */
 function useActiveToolVisible(viewport: HTMLDivElement | null, toolCallId?: string) {
   const [visibility, setVisibility] = useState<{ id?: string; visible: boolean }>({ visible: false })
   useLayoutEffect(() => {
     if (!viewport || !toolCallId) return
-    let target: Element | null | undefined
+    let target: Element | null = null
     const update = (visible: boolean) =>
       setVisibility((current) =>
         current.id === toolCallId && current.visible === visible ? current : { id: toolCallId, visible }
@@ -2145,8 +2178,7 @@ function useActiveToolVisible(viewport: HTMLDivElement | null, toolCallId?: stri
       { root: viewport }
     )
     const observeTarget = () => {
-      const nextTarget = Array.from(viewport.querySelectorAll('[data-maisaka-active-tool]'))
-        .find((element) => element.getAttribute('data-maisaka-active-tool') === toolCallId) ?? null
+      const nextTarget = activeToolElements.get(toolCallId) ?? null
       if (nextTarget === target) return
       observer.disconnect()
       target = nextTarget
@@ -2160,16 +2192,10 @@ function useActiveToolVisible(viewport: HTMLDivElement | null, toolCallId?: stri
       }
     }
     observeTarget()
-    const mutations = new MutationObserver(observeTarget)
-    mutations.observe(viewport, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['data-maisaka-active-tool'],
-    })
+    activeToolRegistryListeners.add(observeTarget)
     return () => {
       observer.disconnect()
-      mutations.disconnect()
+      activeToolRegistryListeners.delete(observeTarget)
     }
   }, [viewport, toolCallId])
   return visibility.id === toolCallId && visibility.visible
@@ -2197,12 +2223,23 @@ const MonitorTimeline = memo(function MonitorTimeline({
 
   // 展开状态放在虚拟列表外，屏外轮次重新挂载时仍保留用户选择。
   const [roundExpansion, setRoundExpansion] = useState<{ all: boolean; entries: Record<string, boolean> }>({ all: true, entries: {} })
-  const allRoundsExpanded = timeline.filter(entry => {
+  const roundToggleRef = useRef(new Map<string, (open: boolean) => void>())
+  const allRoundsExpanded = useMemo(() => timeline.filter(entry => {
     if (entry.type === 'planner.finalized' || entry.type === 'planner.progress') {
       return (entry.data as PlannerFinalizedEvent).private_screen_tool_names === undefined
     }
     return entry.type === 'flow.step' && (entry.data as FlowStepEvent).step === 'context.trimmed'
-  }).every(entry => roundExpansion.entries[entry.id] ?? roundExpansion.all)
+  }).every(entry => roundExpansion.entries[entry.id] ?? roundExpansion.all), [roundExpansion, timeline])
+  const getRoundToggle = useCallback((entryId: string) => {
+    let toggle = roundToggleRef.current.get(entryId)
+    if (!toggle) {
+      toggle = (open: boolean) => {
+        setRoundExpansion((current) => ({ ...current, entries: { ...current.entries, [entryId]: open } }))
+      }
+      roundToggleRef.current.set(entryId, toggle)
+    }
+    return toggle
+  }, [])
   const scrollRef = useRef<HTMLDivElement>(null)
   const [scrollViewport, setScrollViewport] = useState<HTMLDivElement | null>(null)
   const [timelineElement, setTimelineElement] = useState<HTMLDivElement | null>(null)
@@ -2466,15 +2503,18 @@ const MonitorTimeline = memo(function MonitorTimeline({
   // 库负责测量，不再按缓存 scrollOffset 提前写滚动位置。
   // 行高与结构变化全部交给 TimelineScrollPosition 在 DOM 提交后一次性保位。
   timelineVirtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false
+  const timelineVirtualizerRef = useRef(timelineVirtualizer)
+  timelineVirtualizerRef.current = timelineVirtualizer
 
   useLayoutEffect(() => {
     // 推理更新会改变已挂载行的高度，但稳定的 ref 不会重新测量这些行。
     // 在绘制前更新尺寸，让保位组件在同一帧完成补偿，避免先显示旧高度再被 ResizeObserver 修正。
     // 只测量当前挂载的虚拟行；尺寸不变时虚拟列表不会触发更新。
-    for (const element of timelineVirtualizer.elementsCache.values()) {
-      if (element.isConnected) timelineVirtualizer.measureElement(element)
+    const virtualizer = timelineVirtualizerRef.current
+    for (const element of virtualizer.elementsCache.values()) {
+      if (element.isConnected) virtualizer.measureElement(element)
     }
-  })
+  }, [roundExpansion, selectedStageStatus, visibleTimelineEntries])
 
   const messageEntryIndexes = useMemo(() => {
     const indexes = new Map<string, number>()
@@ -2854,7 +2894,7 @@ const MonitorTimeline = memo(function MonitorTimeline({
                           messages={monitorMessages}
                           entry={entry}
                           roundOpen={roundExpansion.entries[entry.id] ?? roundExpansion.all}
-                          onRoundOpenChange={open => setRoundExpansion(current => ({ ...current, entries: { ...current.entries, [entry.id]: open } }))}
+                          onRoundOpenChange={getRoundToggle(entry.id)}
                           waitUntil={entry.id === latestPlannerEntry?.id ? activeWaitUntil : undefined}
                           onJumpToMessage={handleJumpToMessage}
                           onOpenReasoning={handleOpenReasoning}

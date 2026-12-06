@@ -9,8 +9,16 @@ export function StageStatusLabel({ status }: { status: StageStatusInfo }) {
 
   useEffect(() => {
     if (waitUntil === undefined) return
-    setNow(Date.now() / 1000)
-    const timer = window.setInterval(() => setNow(Date.now() / 1000), 1000)
+    let timer = 0
+    const tick = () => {
+      const next = Date.now() / 1000
+      setNow(next)
+      if (waitUntil <= next) window.clearInterval(timer)
+    }
+    const nowSeconds = Date.now() / 1000
+    setNow(nowSeconds)
+    if (waitUntil <= nowSeconds) return
+    timer = window.setInterval(tick, 1000)
     return () => window.clearInterval(timer)
   }, [waitUntil])
 

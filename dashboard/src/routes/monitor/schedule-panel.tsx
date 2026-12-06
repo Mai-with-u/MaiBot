@@ -44,8 +44,9 @@ export function ScheduleInspectorView({ sessionId }: { sessionId: string | null 
   useEffect(() => {
     const controller = new AbortController()
     let inFlight = false
+    let timer = 0
     const load = async () => {
-      if (inFlight) return
+      if (document.visibilityState !== 'visible' || inFlight) return
       inFlight = true
       try {
         const result = await backendApi.get<{ items: ScheduleItem[] }>('/api/webui/schedules', {
@@ -64,13 +65,28 @@ export function ScheduleInspectorView({ sessionId }: { sessionId: string | null 
         inFlight = false
       }
     }
+    const stop = () => {
+      if (!timer) return
+      window.clearInterval(timer)
+      timer = 0
+    }
+    const start = () => {
+      if (document.visibilityState !== 'visible' || timer) return
+      void load()
+      timer = window.setInterval(() => void load(), 3000)
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') start()
+      else stop()
+    }
     setItems(null)
     setError(null)
-    void load()
-    const timer = window.setInterval(() => void load(), 3000)
+    start()
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       controller.abort()
-      window.clearInterval(timer)
+      stop()
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [includeCompleted])
 

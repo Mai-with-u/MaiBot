@@ -25,19 +25,20 @@ import { chatWsClient } from '@/lib/chat-ws-client'
 import { uploadFile, type StoredFile } from '@/lib/files-api'
 import { getAllChatStreams } from '@/lib/chat-management-api'
 import {
-  maisakaMonitorClient,
-  type LlmErrorEvent,
   type LlmRetryEvent,
   type MessageIngestedEvent,
   type MessageSentEvent,
-  type StageRemovedEvent,
   type StageStatusEvent,
 } from '@/lib/maisaka-monitor-client'
 import { loadUserEmojiPayload, type UserEmojiItem } from '@/lib/user-emoji-api'
 import { cn } from '@/lib/utils'
 import { MaisakaMonitor } from '@/routes/monitor/maisaka-monitor'
 import { StageStatusLabel } from '@/routes/monitor/StageStatusLabel'
-import { useMaisakaMonitorOverview } from '@/routes/monitor/use-maisaka-monitor'
+import {
+  useMaisakaMonitorOverview,
+  type LlmRuntimeNotice,
+  type StageStatusInfo,
+} from '@/routes/monitor/use-maisaka-monitor'
 
 import { buildObservedSessions, isFocusFlowId } from './observed-sessions'
 import { ChatComposer } from './ChatComposer'
@@ -244,10 +245,32 @@ function buildObservedMessagePreview(
   }
 }
 
-function matchesMonitorTarget(
-  tab: ChatTab,
-  data: StageStatusEvent | StageRemovedEvent | LlmRetryEvent | LlmErrorEvent
-): boolean {
+interface MonitorMatchTarget {
+  session_id?: string
+  group_id?: string | null
+  user_id?: string | null
+  platform?: string
+}
+
+function stageInfoToEvent(status: StageStatusInfo): StageStatusEvent {
+  return {
+    session_id: status.sessionId,
+    session_name: status.sessionName,
+    platform: status.platform,
+    user_id: status.userId,
+    group_id: status.groupId,
+    stage: status.stage,
+    detail: status.detail,
+    round_text: status.roundText,
+    agent_state: status.agentState,
+    wait_until: status.waitUntil,
+    stage_started_at: status.stageStartedAt,
+    updated_at: status.updatedAt,
+    timestamp: status.updatedAt,
+  }
+}
+
+function matchesMonitorTarget(tab: ChatTab, data: MonitorMatchTarget): boolean {
   if (data.session_id && data.session_id === tab.sessionInfo.session_id) {
     return true
   }
@@ -269,6 +292,86 @@ function matchesMonitorTarget(
   const tabPlatform =
     tab.type === 'virtual' ? tab.virtualConfig?.platform || '' : tab.sessionInfo.platform || 'internal'
   return !eventPlatform || !tabPlatform || eventPlatform === tabPlatform
+}
+
+function runtimeStatusEqual(
+  current: ChatRuntimeStatus | null | undefined,
+  next: ChatRuntimeStatus | null
+) {
+  if (!current && !next) return true
+  if (!current || !next) return false
+  return current.kind === next.kind
+    && current.stage === next.stage
+    && current.detail === next.detail
+    && current.updatedAt === next.updatedAt
+    && current.retry?.attempt === next.retry?.attempt
+    && current.retry?.maxAttempts === next.retry?.maxAttempts
+}
+
+function findStageForTab(tab: ChatTab, statuses: Map<string, StageStatusInfo>) {
+  for (const status of statuses.values()) {
+    if (matchesMonitorTarget(tab, stageInfoToEvent(status))) return status
+  }
+  return undefined
+}
+
+function findNoticeForTab(tab: ChatTab, notices: Map<string, LlmRuntimeNotice>) {
+  let latest: LlmRuntimeNotice | undefined
+  for (const notice of notices.values()) {
+    if (!matchesMonitorTarget(tab, {
+      session_id: notice.sessionId,
+      group_id: notice.groupId,
+      user_id: notice.userId,
+      platform: notice.platform,
+    })) continue
+    if (!latest || notice.timestamp >= latest.timestamp) latest = notice
+  }
+  return latest
+}
+
+function monitorRuntimeSignature(status?: StageStatusInfo, notice?: LlmRuntimeNotice) {
+  return [
+    status?.updatedAt ?? '',
+    status?.stage ?? '',
+    status?.detail ?? '',
+    status?.agentState ?? '',
+    notice?.timestamp ?? '',
+    notice?.kind ?? '',
+    notice?.detail ?? '',
+    notice?.attempt ?? '',
+    notice?.maxAttempts ?? '',
+  ].join('|')
+}
+
+function runtimeFromMonitor(
+  tab: ChatTab,
+  status: StageStatusInfo | undefined,
+  notice: LlmRuntimeNotice | undefined
+): ChatRuntimeStatus | null {
+  const stageRuntime = status ? buildRuntimeStatusFromStage(stageInfoToEvent(status)) : null
+  if (!notice || !isChatRuntimeEventCurrent(tab.messages, notice.timestamp, notice.replayed)) {
+    return stageRuntime
+  }
+  if (status && notice.timestamp < status.updatedAt) return stageRuntime
+  if (notice.kind === 'error') {
+    return {
+      kind: 'error',
+      stage: stageRuntime?.stage,
+      detail: notice.detail,
+      retry: stageRuntime?.retry,
+      updatedAt: notice.timestamp,
+    }
+  }
+  return {
+    kind: stageRuntime?.kind ?? resolveRetryStatusKind({
+      task_name: notice.taskName,
+      request_type: notice.requestType,
+    } as LlmRetryEvent),
+    stage: stageRuntime?.stage,
+    detail: notice.detail,
+    retry: { attempt: notice.attempt, maxAttempts: notice.maxAttempts },
+    updatedAt: notice.timestamp,
+  }
 }
 
 function buildRuntimeStatusFromStage(data: StageStatusEvent): ChatRuntimeStatus | null {
@@ -321,8 +424,12 @@ export function ChatPage() {
     sessions: observedSessions,
     stageStatuses: observedStageStatuses,
     latestMessages,
+    llmNotices,
     setSelectedSession: setSelectedObservedSession,
   } = useMaisakaMonitorOverview()
+  const observedStageStatusesRef = useRef(observedStageStatuses)
+  observedStageStatusesRef.current = observedStageStatuses
+  const monitorRuntimeRevisionRef = useRef(new Map<string, string>())
 
   const { data: knownChatStreams = [], isError: knownChatStreamsError } = useQuery({
     queryKey: ['chat-streams', 'all'],
@@ -416,6 +523,7 @@ export function ChatPage() {
 
   // 手机端（md 以下）先显示会话列表，点进会话后进入全屏对话页并隐藏底部标签栏
   const isMobileChat = useMediaQuery('(max-width: 767.98px)')
+  const isDesktopChat = useMediaQuery('(min-width: 1024px)')
   // 手机端观察页的工具栏挂到悬浮顶栏里
   const [observedToolbarSlot, setObservedToolbarSlot] = useState<HTMLDivElement | null>(null)
   const [mobileRoomOpen, setMobileRoomOpen] = useState(
@@ -468,7 +576,6 @@ export function ChatPage() {
   const userId = INTERNAL_CHAT_USER_ID
 
   const messageIdCounterRef = useRef(0)
-  const monitorStatusesRef = useRef<Map<string, StageStatusEvent>>(new Map())
   const processedMessagesMapRef = useRef<Map<string, Set<string>>>(new Map())
   const sessionUnsubscribeMapRef = useRef<Map<string, () => void>>(new Map())
   const rawHistoryMessagesRef = useRef<Map<string, ChatMessage[]>>(new Map())
@@ -533,17 +640,18 @@ export function ChatPage() {
                   virtual_mode: data.virtual_mode,
                 },
               }
-              const currentStatus = Array.from(monitorStatusesRef.current.values()).find((status) =>
-                matchesMonitorTarget(nextTab, status)
+              const currentStatus = Array.from(observedStageStatusesRef.current.values()).find((status) =>
+                matchesMonitorTarget(nextTab, stageInfoToEvent(status))
               )
-              if (!currentStatus) {
+              const currentStatusEvent = currentStatus ? stageInfoToEvent(currentStatus) : undefined
+              if (!currentStatusEvent) {
                 return {
                   ...nextTab,
                   isTyping: false,
                   runtimeStatus: null,
                 }
               }
-              const runtimeStatus = buildRuntimeStatusFromStage(currentStatus)
+              const runtimeStatus = buildRuntimeStatusFromStage(currentStatusEvent)
               return {
                 ...nextTab,
                 isTyping: runtimeStatus?.kind === 'typing',
@@ -863,134 +971,24 @@ export function ChatPage() {
   }, [])
 
   useEffect(() => {
-    let active = true
-    let unsubscribe: (() => Promise<void>) | undefined
-
-    void maisakaMonitorClient
-      .subscribe((event) => {
-        if (!active) {
-          return
-        }
-
-        if (event.type === 'stage.snapshot') {
-          monitorStatusesRef.current = new Map(
-            event.data.entries.map((entry) => [entry.session_id, entry])
-          )
-          setTabs((prev) =>
-            prev.map((tab) => {
-              // 阶段快照描述的是服务端“此刻”的完整状态。刷新后此前回放的
-              // llm.error 可能已过期，未命中快照时必须清空，不能保留旧状态。
-              const status = event.data.entries.find((entry) => matchesMonitorTarget(tab, entry))
-              const runtimeStatus = status ? buildRuntimeStatusFromStage(status) : null
-              return {
-                ...tab,
-                isTyping: runtimeStatus?.kind === 'typing',
-                runtimeStatus,
-              }
-            })
-          )
-          return
-        }
-
-        if (event.type === 'stage.status') {
-          monitorStatusesRef.current.set(event.data.session_id, event.data)
-          setTabs((prev) =>
-            prev.map((tab) => {
-              if (!matchesMonitorTarget(tab, event.data)) {
-                return tab
-              }
-              const nextStatus = buildRuntimeStatusFromStage(event.data)
-              return {
-                ...tab,
-                runtimeStatus: nextStatus,
-                isTyping: nextStatus?.kind === 'typing',
-              }
-            })
-          )
-          return
-        }
-
-        if (event.type === 'stage.removed') {
-          monitorStatusesRef.current.delete(event.data.session_id)
-          setTabs((prev) =>
-            prev.map((tab) =>
-              matchesMonitorTarget(tab, event.data)
-                ? { ...tab, isTyping: false, runtimeStatus: null }
-                : tab
-            )
-          )
-          return
-        }
-
-        if (event.type === 'llm.retry') {
-          setTabs((prev) =>
-            prev.map((tab) => {
-              if (!matchesMonitorTarget(tab, event.data) ||
-                !isChatRuntimeEventCurrent(tab.messages, event.data.timestamp, event.data.replayed)) {
-                return tab
-              }
-              const currentStatus = tab.runtimeStatus
-              const nextStatus: ChatRuntimeStatus = {
-                kind: currentStatus?.kind ?? resolveRetryStatusKind(event.data),
-                stage: currentStatus?.stage,
-                detail: event.data.reason,
-                retry: {
-                  attempt: event.data.attempt,
-                  maxAttempts: event.data.max_attempts,
-                },
-                updatedAt: event.data.timestamp || Date.now() / 1000,
-              }
-              return {
-                ...tab,
-                runtimeStatus: nextStatus,
-                isTyping: nextStatus.kind === 'typing',
-              }
-            })
-          )
-          return
-        }
-
-        if (event.type === 'llm.error') {
-          setTabs((prev) =>
-            prev.map((tab) => {
-              if (!matchesMonitorTarget(tab, event.data) ||
-                !isChatRuntimeEventCurrent(tab.messages, event.data.timestamp, event.data.replayed)) {
-                return tab
-              }
-              const currentStatus = tab.runtimeStatus
-              return {
-                ...tab,
-                isTyping: false,
-                runtimeStatus: {
-                  kind: 'error',
-                  stage: currentStatus?.stage,
-                  detail: event.data.message,
-                  retry: currentStatus?.retry,
-                  updatedAt: event.data.timestamp || Date.now() / 1000,
-                },
-              }
-            })
-          )
-        }
+    // 概览仓库已经持有唯一的监控订阅。无关群只改变别的切片时，这里必须返回原 tabs 引用。
+    setTabs((prev) => {
+      let changed = false
+      const next = prev.map((tab) => {
+        const status = findStageForTab(tab, observedStageStatuses)
+        const notice = findNoticeForTab(tab, llmNotices)
+        const signature = monitorRuntimeSignature(status, notice)
+        if (monitorRuntimeRevisionRef.current.get(tab.id) === signature) return tab
+        monitorRuntimeRevisionRef.current.set(tab.id, signature)
+        const runtimeStatus = runtimeFromMonitor(tab, status, notice)
+        const isTyping = runtimeStatus?.kind === 'typing'
+        if (runtimeStatusEqual(tab.runtimeStatus, runtimeStatus) && tab.isTyping === isTyping) return tab
+        changed = true
+        return { ...tab, runtimeStatus, isTyping }
       })
-      .then((cleanup) => {
-        if (active) {
-          unsubscribe = cleanup
-          return
-        }
-        void cleanup()
-      })
-      .catch((error) => {
-        console.error('[Chat] 订阅 MaiSaka 状态失败:', error)
-      })
-
-    return () => {
-      active = false
-      if (unsubscribe) {
-        void unsubscribe()
-      }
-    }
-  }, [])
+      return changed ? next : prev
+    })
+  }, [llmNotices, observedStageStatuses])
 
   // 发送消息到当前活动标签页
   const sendMessage = useCallback(async () => {
@@ -1368,8 +1366,9 @@ export function ChatPage() {
 
   return (
     <div data-chat-workspace="true">
-      {/* 平板端提供页内会话列表，桌面端由外壳侧栏提供。 */}
-      <div className="hidden shrink-0 md:block lg:hidden">
+      {/* 平板端才挂页内会话列表；桌面端由外壳侧栏提供，避免 lg:hidden 仍渲染一整份 DOM。 */}
+      {!isMobileChat && !isDesktopChat && (
+      <div className="shrink-0">
         <ChatWorkspaceSidebar
           agentEnabled={agentEnabled}
           agentActive={agentActive}
@@ -1387,6 +1386,7 @@ export function ChatPage() {
           onClose={closeTab}
         />
       </div>
+      )}
 
       {/* 移动端：会话列表（未进入对话时） */}
       {!mobileRoomOpen && (

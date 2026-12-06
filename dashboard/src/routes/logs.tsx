@@ -8,6 +8,7 @@ import {
   Calendar as CalendarIcon,
   Check,
   ChevronDown,
+  Copy,
   ChevronUp,
   Download,
   Filter,
@@ -63,7 +64,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { CopyButton, UndoButton } from '@/components/ui/stateful-button'
+import { UndoButton } from '@/components/ui/stateful-button'
 import { StatusLight } from '@/components/ui/status-light'
 import { Tabs, TabsContent } from '@/components/ui/tabs'
 import { useMediaQuery } from '@/hooks/use-media-query'
@@ -74,11 +75,15 @@ import { useVirtualizerUnmountGuard } from '@/lib/use-virtualizer-unmount-guard'
 import { cn } from '@/lib/utils'
 import '@/styles/logs.css'
 
-import { ReasoningProcessPage } from './reasoning-process'
+const ReasoningProcessPage = lazy(() =>
+  import('./reasoning-process').then((module) => ({ default: module.ReasoningProcessPage }))
+)
 
 const StatisticsPage = lazy(() =>
   import('./statistics').then((module) => ({ default: module.StatisticsPage }))
 )
+
+const moduleNameCollator = new Intl.Collator('zh-CN')
 
 // 字号配置
 type FontSize = 'xs' | 'sm' | 'base'
@@ -281,6 +286,8 @@ function LogTerminalPane({
   const [filtersOpen, setFiltersOpen] = useState(() => getSetting('logFiltersOpen'))
   // 手机上的筛选弹层与桌面端的展开状态分开，避免把弹层的开关记进设置
   const isMobileViewport = useMediaQuery('(max-width: 1023.98px)')
+  const isWideLogRow = useMediaQuery('(min-width: 768px)')
+  const [copiedLogId, setCopiedLogId] = useState<string | null>(null)
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false)
   const [sourcesOpen, setSourcesOpen] = useState(false)
   const [toolbarRoot, setToolbarRoot] = useState<HTMLElement | null>(null)
@@ -336,7 +343,7 @@ function LogTerminalPane({
       }
     }
     return Array.from(modules, ([id, displayName]) => ({ id, displayName })).sort((a, b) =>
-      a.displayName.localeCompare(b.displayName, 'zh-CN')
+      moduleNameCollator.compare(a.displayName, b.displayName)
     )
   }, [logs])
 
@@ -495,38 +502,29 @@ function LogTerminalPane({
 
   // 过滤日志
   const filteredLogs = useMemo(() => {
+    const lowerQuery = searchQuery.toLowerCase()
+    const fromTs = dateFrom
+      ? new Date(dateFrom.getFullYear(), dateFrom.getMonth(), dateFrom.getDate()).getTime()
+      : null
+    const toTs = dateTo
+      ? new Date(dateTo.getFullYear(), dateTo.getMonth(), dateTo.getDate(), 23, 59, 59, 999).getTime()
+      : null
     return logs.filter((log) => {
-      // 搜索过滤
       const matchesSearch =
-        searchQuery === '' ||
-        log.message.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        log.module.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        getModuleDisplayName(log).toLowerCase().includes(searchQuery.toLowerCase())
+        lowerQuery === '' ||
+        log.message.toLowerCase().includes(lowerQuery) ||
+        log.module.toLowerCase().includes(lowerQuery) ||
+        getModuleDisplayName(log).toLowerCase().includes(lowerQuery)
 
       // 级别过滤：选择某个级别时显示该级别及以上的日志
       const matchesLevel =
         levelFilter === 'all' || levelPriority[log.level] >= levelPriority[levelFilter]
 
-      // 模块过滤
       const matchesModule = !hiddenModules.has(log.module)
-
-      // 时间过滤
-      let matchesDate = true
-      if (dateFrom || dateTo) {
-        const logDate = new Date(log.timestamp)
-        if (dateFrom) {
-          const fromDate = new Date(dateFrom)
-          fromDate.setHours(0, 0, 0, 0)
-          matchesDate = matchesDate && logDate >= fromDate
-        }
-        if (dateTo) {
-          const toDate = new Date(dateTo)
-          toDate.setHours(23, 59, 59, 999)
-          matchesDate = matchesDate && logDate <= toDate
-        }
-      }
-
-      return matchesSearch && matchesLevel && matchesModule && matchesDate
+      if (!matchesSearch || !matchesLevel || !matchesModule) return false
+      if (fromTs === null && toTs === null) return true
+      const logTs = new Date(log.timestamp).getTime()
+      return (fromTs === null || logTs >= fromTs) && (toTs === null || logTs <= toTs)
     })
   }, [logs, searchQuery, levelFilter, hiddenModules, dateFrom, dateTo])
 
@@ -543,7 +541,7 @@ function LogTerminalPane({
     count: filteredLogs.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => estimatedRowHeight,
-    overscan: 50, // 增加预渲染数量以减少快速滚动时的空白
+    overscan: 14,
   })
   useVirtualizerUnmountGuard(rowVirtualizer)
 
@@ -1010,9 +1008,68 @@ function LogTerminalPane({
                           paddingBottom: `${Math.max(2, lineSpacing / 2)}px`,
                         }}
                       >
-                        {/* 移动端：垂直布局 */}
-                        <div className="flex flex-col gap-1 sm:hidden">
-                          {/* 第一行：时间戳和级别 */}
+                        {isWideLogRow ? (
+                        <div className={cn('flex items-start', logColumnLayout.gapClass)}>
+                          <span
+                            data-log-timestamp="true"
+                            title={log.timestamp}
+                            className="shrink-0 pt-0.5 leading-snug whitespace-nowrap tabular-nums"
+                            style={{ width: timestampWidth }}
+                          >
+                            {timestampText}
+                          </span>
+                          <div
+                            className="flex shrink-0 items-center pt-0.5"
+                            style={{ width: levelWidth }}
+                          >
+                            <span
+                              className={cn(
+                                'inline-flex items-center justify-center rounded px-1.5 py-0.5 font-mono text-xs leading-none font-medium whitespace-nowrap',
+                                getLevelColor(log.level)
+                              )}
+                            >
+                              [{levelText}]
+                            </span>
+                          </div>
+                          <div
+                            className="flex shrink-0 items-center overflow-hidden pt-0.5"
+                            style={{ width: moduleWidth }}
+                          >
+                            <span
+                              data-log-module="true"
+                              data-log-module-default={!moduleTextStyle ? 'true' : undefined}
+                              title={`${moduleDisplayName}（${log.module}）`}
+                              className="inline-block max-w-full truncate rounded px-1.5 py-0.5 text-xs leading-tight"
+                              style={moduleTextStyle}
+                            >
+                              {moduleDisplayName}
+                            </span>
+                          </div>
+                          <span
+                            data-log-message="true"
+                            className="min-w-0 flex-1 leading-relaxed break-words whitespace-pre-wrap text-foreground/90"
+                          >
+                            {log.message}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="复制该条日志"
+                            title="复制该条日志"
+                            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(formatLogCopyText(log)).then(() => {
+                                setCopiedLogId(log.id)
+                                window.setTimeout(() => {
+                                  setCopiedLogId((current) => (current === log.id ? null : current))
+                                }, 1200)
+                              })
+                            }}
+                          >
+                            {copiedLogId === log.id ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                          </button>
+                        </div>
+                        ) : (
+                        <div className="flex flex-col gap-1">
                           <div className="flex items-center gap-2">
                             <span
                               data-log-timestamp="true"
@@ -1030,7 +1087,6 @@ function LogTerminalPane({
                               [{levelText}]
                             </span>
                           </div>
-                          {/* 第二行：模块名 */}
                           <div className="flex items-center">
                             <span
                               data-log-module="true"
@@ -1042,7 +1098,6 @@ function LogTerminalPane({
                               {moduleDisplayName}
                             </span>
                           </div>
-                          {/* 第三行：消息内容 */}
                           <div
                             data-log-message="true"
                             className="text-xs leading-relaxed break-words whitespace-pre-wrap text-foreground/90"
@@ -1050,71 +1105,7 @@ function LogTerminalPane({
                             {log.message}
                           </div>
                         </div>
-
-                        {/* 平板/桌面端：水平栅格布局 */}
-                        <div
-                          className={cn('hidden items-start sm:flex', logColumnLayout.gapClass)}
-                        >
-                          {/* 时间戳 */}
-                          <span
-                            data-log-timestamp="true"
-                            title={log.timestamp}
-                            className="shrink-0 pt-0.5 leading-snug whitespace-nowrap tabular-nums"
-                            style={{ width: timestampWidth }}
-                          >
-                            {timestampText}
-                          </span>
-
-                          {/* 日志级别 */}
-                          <div
-                            className="flex shrink-0 items-center pt-0.5"
-                            style={{ width: levelWidth }}
-                          >
-                            <span
-                              className={cn(
-                                'inline-flex items-center justify-center rounded px-1.5 py-0.5 font-mono text-xs leading-none font-medium whitespace-nowrap',
-                                getLevelColor(log.level)
-                              )}
-                            >
-                              [{levelText}]
-                            </span>
-                          </div>
-
-                          {/* 模块名 */}
-                          <div
-                            className="flex shrink-0 items-center overflow-hidden pt-0.5"
-                            style={{ width: moduleWidth }}
-                          >
-                            <span
-                              data-log-module="true"
-                              data-log-module-default={!moduleTextStyle ? 'true' : undefined}
-                              title={`${moduleDisplayName}（${log.module}）`}
-                              className="inline-block max-w-full truncate rounded px-1.5 py-0.5 text-xs leading-tight"
-                              style={moduleTextStyle}
-                            >
-                              {moduleDisplayName}
-                            </span>
-                          </div>
-
-                          {/* 消息内容 */}
-                          <span
-                            data-log-message="true"
-                            className="min-w-0 flex-1 leading-relaxed break-words whitespace-pre-wrap text-foreground/90"
-                          >
-                            {log.message}
-                          </span>
-
-                          {/* 悬停浮现复制按钮 */}
-                          <CopyButton
-                            iconOnly
-                            size="icon-xs"
-                            variant="ghost"
-                            text={formatLogCopyText(log)}
-                            aria-label="复制该条日志"
-                            title="复制该条日志"
-                            className="shrink-0 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
-                          />
-                        </div>
+                        )}
                       </div>
                     )
                   })}
@@ -1217,13 +1208,21 @@ export function LogViewerPage({ defaultTab }: LogViewerPageProps) {
           />
         </TabsContent>
         <TabsContent value="reasoning" className="m-0 min-h-0 flex-1 overflow-hidden">
-          <ReasoningProcessPage
-            embedded
-            toolbarContainerId={toolbarContainerId}
-            statusContainerId={statusContainerId}
-            toolbarVisible={activeTab === 'reasoning'}
-            onToolbarContentVisibleChange={setReasoningToolbarVisible}
-          />
+          <Suspense
+            fallback={
+              <div className="text-muted-foreground flex h-full items-center justify-center text-sm">
+                正在加载推理过程…
+              </div>
+            }
+          >
+            <ReasoningProcessPage
+              embedded
+              toolbarContainerId={toolbarContainerId}
+              statusContainerId={statusContainerId}
+              toolbarVisible={activeTab === 'reasoning'}
+              onToolbarContentVisibleChange={setReasoningToolbarVisible}
+            />
+          </Suspense>
         </TabsContent>
         <TabsContent value="statistics" className="m-0 min-h-0 flex-1 overflow-y-auto">
           <Suspense

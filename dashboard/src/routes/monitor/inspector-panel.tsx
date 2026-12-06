@@ -24,7 +24,7 @@ import {
 import { InspectorRow, InspectorSection } from './inspector-rows'
 import { SubagentInspectorView } from './subagent-panel'
 import { ScheduleInspectorView } from './schedule-panel'
-import { useMaisakaMonitorSession } from './use-maisaka-monitor'
+import { useSubagentTasks } from './use-maisaka-monitor'
 
 /** 上下文文本分段的字符数及其占可测文本的比例。 */
 export interface MonitorContextSection {
@@ -180,7 +180,11 @@ function ContextView({ sessionId }: { sessionId: string | null }) {
   useEffect(() => {
     if (!sessionId) return
     const controller = new AbortController()
+    let inFlight = false
+    let timer = 0
     const load = () => {
+      if (document.visibilityState !== 'visible' || inFlight) return
+      inFlight = true
       backendApi
         .get<ChatActiveContext>('/api/webui/reasoning-process/active-context', {
           query: { session_id: sessionId },
@@ -195,14 +199,32 @@ function ContextView({ sessionId }: { sessionId: string | null }) {
         .catch(() => {
           if (!controller.signal.aborted) setError(true)
         })
+        .finally(() => {
+          inFlight = false
+        })
+    }
+    const stop = () => {
+      if (!timer) return
+      window.clearInterval(timer)
+      timer = 0
+    }
+    const start = () => {
+      if (document.visibilityState !== 'visible' || timer) return
+      load()
+      timer = window.setInterval(load, 10000)
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') start()
+      else stop()
     }
     setContext(null)
     setError(false)
-    load()
-    const timer = window.setInterval(load, 10000)
+    start()
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       controller.abort()
-      window.clearInterval(timer)
+      stop()
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [sessionId])
 
@@ -308,7 +330,7 @@ const INSPECTOR_SEGMENT_SLOT_CLASSES: Record<InspectorView, string> = {
 /** 时间线工具栏上的检查器开关；各视图共用一个右侧栏，选中项是按下的键。 */
 export function InspectorToggleButton({ view }: { view: InspectorView }) {
   const { open, view: activeView } = useSubagentPanelState()
-  const { subagentTasks } = useMaisakaMonitorSession()
+  const subagentTasks = useSubagentTasks()
   const { enabled, style, transitions } = useMotion()
   const runningCount = subagentTasks.filter((task) => task.status === 'running').length
   const { label, icon: Icon } = VIEW_META[view]
@@ -381,7 +403,7 @@ export function InspectorToggleButton({ view }: { view: InspectorView }) {
 /** 聊天工作区的检查器右侧栏，浮在观察时间线上方。 */
 export function InspectorPanel({ stats, sessionId }: { stats: MonitorStats; sessionId: string | null }) {
   const { open, view } = useSubagentPanelState()
-  const { subagentTasks } = useMaisakaMonitorSession()
+  const subagentTasks = useSubagentTasks()
   if (!open) return null
 
   const label = VIEW_META[view].label

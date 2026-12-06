@@ -208,6 +208,7 @@ export const MessageList = memo(function MessageList({
   const highlightTimerRef = useRef<number | null>(null)
   const highlightedElementRef = useRef<HTMLDivElement | null>(null)
   const scrollAnchorsRef = useRef<ScrollAnchor[]>([])
+  const scrollFrameRef = useRef<number | null>(null)
   const [playingMessageIds, setPlayingMessageIds] = useState<Set<string>>(
     () => new Set()
   )
@@ -219,23 +220,41 @@ export const MessageList = memo(function MessageList({
       return
     }
 
+    const mounted = Array.from(messageRefs.current.entries())
+      .map(([messageId, element]) => ({ messageId, element, index: Number(element.dataset.index) }))
+      .filter((item) => Number.isFinite(item.index))
+      .sort((left, right) => left.index - right.index)
+    if (mounted.length === 0) {
+      scrollAnchorsRef.current = []
+      return
+    }
+
     const viewportRect = viewport.getBoundingClientRect()
-    const anchors: ScrollAnchor[] = []
-    messageRefs.current.forEach((element, messageId) => {
-      const elementRect = element.getBoundingClientRect()
-      if (
-        elementRect.bottom <= viewportRect.top ||
-        elementRect.top >= viewportRect.bottom
-      ) {
-        return
+    let low = 0
+    let high = mounted.length - 1
+    let found = -1
+    let foundRect: DOMRect | null = null
+    while (low <= high) {
+      const mid = (low + high) >>> 1
+      const rect = mounted[mid].element.getBoundingClientRect()
+      if (rect.bottom <= viewportRect.top) {
+        low = mid + 1
+      } else if (rect.top >= viewportRect.bottom) {
+        high = mid - 1
+      } else {
+        found = mid
+        foundRect = rect
+        high = mid - 1
       }
-      anchors.push({
-        messageId,
-        offsetTop: elementRect.top - viewportRect.top,
-      })
-    })
-    anchors.sort((left, right) => left.offsetTop - right.offsetTop)
-    scrollAnchorsRef.current = anchors
+    }
+    if (found < 0 || !foundRect) {
+      scrollAnchorsRef.current = []
+      return
+    }
+    scrollAnchorsRef.current = [{
+      messageId: mounted[found].messageId,
+      offsetTop: foundRect.top - viewportRect.top,
+    }]
   }, [])
 
   useEffect(() => {
@@ -245,14 +264,24 @@ export const MessageList = memo(function MessageList({
     }
 
     const updateNearBottom = () => {
-      const distanceFromBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
-      isNearBottomRef.current = distanceFromBottom <= 80
-      captureScrollAnchors()
+      if (scrollFrameRef.current !== null) return
+      scrollFrameRef.current = window.requestAnimationFrame(() => {
+        scrollFrameRef.current = null
+        const distanceFromBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
+        isNearBottomRef.current = distanceFromBottom <= 80
+        captureScrollAnchors()
+      })
     }
     // 新会话挂载时视口天然位于顶部，但首次展示应由下方 effect 自动定位到最新消息。
     // 此后只根据用户的真实滚动更新跟随状态，避免初始位置阻断首次到底部定位。
     viewport.addEventListener('scroll', updateNearBottom, { passive: true })
-    return () => viewport.removeEventListener('scroll', updateNearBottom)
+    return () => {
+      viewport.removeEventListener('scroll', updateNearBottom)
+      if (scrollFrameRef.current !== null) {
+        window.cancelAnimationFrame(scrollFrameRef.current)
+        scrollFrameRef.current = null
+      }
+    }
   }, [captureScrollAnchors])
 
   const messageIndexById = useMemo(
