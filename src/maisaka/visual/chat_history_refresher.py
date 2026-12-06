@@ -1,7 +1,7 @@
 """Maisaka 聊天历史视觉占位刷新器。"""
 
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from sqlmodel import col, select
 
@@ -290,7 +290,7 @@ def _collect_history_image_components(chat_history: list[LLMContextMessage]) -> 
 
 
 def _collect_visual_components(
-    components: list[object],
+    components: Sequence[object],
     image_components: Optional[list[ImageComponent]],
     emoji_components: Optional[list[EmojiComponent]],
 ) -> None:
@@ -352,7 +352,7 @@ def _load_image_record_views(hashes: list[str], image_type: ImageType) -> dict[s
         return {}
 
 
-def _refresh_pending_visual_components(components: list[object]) -> bool:
+def _refresh_pending_visual_components(components: Sequence[object]) -> bool:
     """用缓存中的描述更新尚未补全文本的图片与表情组件。"""
 
     image_components: list[ImageComponent] = []
@@ -370,7 +370,7 @@ def _refresh_pending_visual_components(components: list[object]) -> bool:
 
 
 def _apply_visual_descriptions(
-    components: list[object],
+    components: Sequence[object],
     image_records: dict[str, _ImageRecordView],
     emoji_records: dict[str, _ImageRecordView],
 ) -> bool:

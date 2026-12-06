@@ -415,9 +415,12 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             # 会话流发生分裂迁移时，历史消息仍挂在旧 session_id 下，
             # 此时按平台目标（群号或用户号）回退查询，保证仍能取到历史。
             if not recent_messages:
+                history_target = self.scene.history_target(self.chat_stream)
                 recent_messages = await asyncio.to_thread(
                     find_messages,
-                    **self.scene.history_target(self.chat_stream),
+                    platform=history_target.get("platform"),
+                    group_id=history_target.get("group_id"),
+                    user_id=history_target.get("user_id"),
                     limit=self._get_context_restore_limit(),
                     limit_mode="latest",
                     filter_bot=True,

@@ -1,7 +1,7 @@
 """与正文回复并行生成富文本编排，复用实际 Planner 请求前缀。"""
 
 from dataclasses import dataclass
-from typing import Annotated, Any, Dict, List, Literal, Optional, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union, cast
 
 from jsonschema import validate
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -13,7 +13,13 @@ from src.agent.planner import ACPPlannerSnapshot, generate_planner_response
 from src.chat.message_receive.message import SessionMessage
 from src.chat.utils.utils import is_bot_self
 from src.common.data_models.message_component_data_model import (
-    AtComponent, BaseMessageComponentModel, EmojiComponent, ImageComponent, MessageSequence, TextComponent,
+    AtComponent,
+    BaseMessageComponentModel,
+    EmojiComponent,
+    ImageComponent,
+    MessageSequence,
+    StandardMessageComponents,
+    TextComponent,
 )
 from src.common.llm_json import validate_llm_json
 from src.common.logger import get_logger
@@ -197,7 +203,9 @@ class ReplySupplement:
         pending: List[BaseMessageComponentModel] = []
         for component in await self.attachments:
             if component is None:
-                body[0].sequence.components = pending + body[0].sequence.components
+                body[0].sequence.components = cast(
+                    List[StandardMessageComponents], [*pending, *body[0].sequence.components],
+                )
                 pending = []
                 result.extend(body)
             elif isinstance(component, AtComponent):
@@ -206,10 +214,14 @@ class ReplySupplement:
                 else:
                     pending.extend([component, TextComponent(" ")])
             else:
-                result.append(PostProcessedReplyMessage(MessageSequence([*pending, component])))
+                result.append(
+                    PostProcessedReplyMessage(
+                        MessageSequence(cast(List[StandardMessageComponents], [*pending, component]))
+                    )
+                )
                 pending = []
         if pending:
-            result.append(PostProcessedReplyMessage(MessageSequence(pending)))
+            result.append(PostProcessedReplyMessage(MessageSequence(cast(List[StandardMessageComponents], pending))))
         return result
 
 

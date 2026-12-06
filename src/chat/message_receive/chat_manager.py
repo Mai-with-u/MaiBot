@@ -546,8 +546,8 @@ class ChatManager:
                 statement = select(ChatSession).where(
                     ChatSession.platform == normalized_platform,
                     or_(
-                        ChatSession.group_id == normalized_target_id,
-                        ChatSession.user_id == normalized_target_id,
+                        col(ChatSession.group_id) == normalized_target_id,
+                        col(ChatSession.user_id) == normalized_target_id,
                     ),
                 )
                 for db_instance in db_session.exec(statement).all():

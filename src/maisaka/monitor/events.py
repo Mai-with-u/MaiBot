@@ -4,6 +4,7 @@
 """
 
 from datetime import datetime
+from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
 import asyncio
 import json
@@ -169,7 +170,7 @@ def _serialize_message(message: Any) -> Dict[str, Any]:
         return serialized
 
     raw_role = getattr(message, "role", "unknown")
-    role_str = raw_role.value if hasattr(raw_role, "value") else str(raw_role)
+    role_str = str(raw_role.value) if isinstance(raw_role, Enum) else str(raw_role)
 
     serialized = {
         "role": role_str,

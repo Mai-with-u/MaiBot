@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, TypedDict, cast
 
 import asyncio
 import time
@@ -29,6 +29,7 @@ from src.llm_models.payload_content.context_item import (
     ContextItemBuilder,
     FunctionCallItem,
     FunctionCallOutputItem,
+    ModelOutputItem,
     ProviderActivityItem,
     RoleType,
     UserMessageItem,
@@ -108,6 +109,26 @@ PROMPT_PREVIEW_CATEGORY_BY_REQUEST_KIND = {
     "sub_agent": "sub_agent",
 }
 CONTEXT_SELECTION_CACHE_STABILITY_RATIO = 2.0
+
+
+class _PromptTemplateContext(TypedDict):
+    bot_name: str
+    bot_alias_notice: str
+    bot_nickname_notice: str
+    personality: str
+    behavior_style: str
+    file_tools_section: str
+    group_chat_attention_block: str
+    private_chat_attention_block: str
+    planner_idle_focus_rule: str
+    query_memory_rule: str
+    subagent_rule: str
+
+
+def _select_built_request_items(result: tuple[List[ContextItem], int]) -> List[ContextItem]:
+    return result[0]
+
+
 @dataclass(slots=True)
 class ChatResponse:
     """LLM 对话循环单步响应。"""
@@ -161,7 +182,7 @@ class ChatResponse:
     def raw_messages(self) -> List[ModelOutputContextMessage]:
         """按 Item 粒度派生可写入 Maisaka 历史的 envelope。"""
 
-        return build_model_output_context_messages(self.output_items)
+        return build_model_output_context_messages(cast(Sequence[ModelOutputItem], self.output_items))
 
     @property
     def native_tool_calls(self) -> List[NativeToolCallSummary]:
@@ -867,7 +888,9 @@ class MaisakaChatLoopService:
             }
         )
 
-    def build_prompt_template_context(self, tools_section: str = "", bot_nickname_notice: str = "") -> dict[str, str]:
+    def build_prompt_template_context(
+        self, tools_section: str = "", bot_nickname_notice: str = "",
+    ) -> _PromptTemplateContext:
         """构造 Maisaka prompt 模板的公共渲染参数。"""
 
         return {
@@ -1000,7 +1023,7 @@ class MaisakaChatLoopService:
                 if component.target_user_nickname:
                     self._bot_platform_nickname = component.target_user_nickname
                 self._bot_group_cardname = self._scene_prompts.update_group_cardname(
-                    self._bot_group_cardname, component.target_user_cardname,
+                    self._bot_group_cardname, component.target_user_cardname or "",
                 )
 
         bot_name = global_config.bot.nickname.strip()
@@ -1017,7 +1040,7 @@ class MaisakaChatLoopService:
             lines.append(notice)
         return (" " if get_locale() == "en-US" else "").join(lines)
 
-    @defer_context_image_encoding(lambda result: result[0])
+    @defer_context_image_encoding(_select_built_request_items)
     def _build_request_messages(
         self,
         selected_history: List[LLMContextMessage],
@@ -1066,7 +1089,7 @@ class MaisakaChatLoopService:
                 capabilities = build_reply_extension_capabilities(ToolAvailabilityContext(
                     session_id=session.session_id, stream_id=session.session_id,
                     platform=session.platform, is_group_chat=session.is_group_session,
-                    group_id=session.group_id, user_id=session.user_id,
+                    group_id=session.group_id or "", user_id=session.user_id or "",
                 ))
                 if capabilities:
                     resolved_system_prompt += "\n\n" + load_prompt(
@@ -1338,6 +1361,7 @@ class MaisakaChatLoopService:
             and global_config.agent.planner_enabled
             and self._session_id in global_config.agent.planner_sessions
         )
+        external_snapshot = None
         private_screen_items = []
         if screen_observations is not None and request_kind == "planner" and not external_planner:
             # 在普通历史和请求 Hook 之外加入，避免进入共享上下文或附件索引。
@@ -1416,11 +1440,14 @@ class MaisakaChatLoopService:
             ])
             private_reply_snapshot = PlannerRequestSnapshot(clean_request, tuple(selected_history))
         if request_kind == "planner":
-            self.planner_request_snapshot = (
-                PlannerRequestSnapshot(external_snapshot, tuple(selected_history)) if external_planner else
-                PlannerRequestSnapshot(generation_result.request_snapshot, tuple(selected_history))
-                if generation_result.request_snapshot is not None else None
-            )
+            if external_snapshot is not None:
+                self.planner_request_snapshot = PlannerRequestSnapshot(external_snapshot, tuple(selected_history))
+            elif generation_result.request_snapshot is not None:
+                self.planner_request_snapshot = PlannerRequestSnapshot(
+                    generation_result.request_snapshot, tuple(selected_history),
+                )
+            else:
+                self.planner_request_snapshot = None
         if logical_turn_id:
             generation_result.output_items = bind_output_items_to_turn(
                 generation_result.output_items,
@@ -1519,7 +1546,7 @@ class MaisakaChatLoopService:
                 chat_id=self._session_id,
                 request_kind=request_kind,
                 selection_reason=prompt_selection_reason,
-                tool_definitions=list(all_tools),
+                tool_definitions=cast(list[dict[str, Any]] | None, list(all_tools)),
                 output_items=final_output_items,
                 metadata=prompt_metadata,
                 generation_attempts=generation_result.generation_attempts,

@@ -161,6 +161,8 @@ class ImageManager:
             self._schedule_description_build(hash_str, saved_image.full_path)
             return ""
         logger.info(f"图片描述未找到，哈希值: {hash_str}，准备生成新描述")
+        if image_bytes is None:
+            raise ValueError("图片字节缺失")
         try:
             image = await self.build_image_description(image_bytes, saved_image=saved_image)
             return image.description

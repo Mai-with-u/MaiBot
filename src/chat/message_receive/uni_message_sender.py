@@ -70,7 +70,7 @@ async def _send_message(message: SessionMessage, show_log: bool = True) -> bool:
     Returns:
         bool: 是否最终发送成功。
     """
-    message_preview = truncate_message(message.processed_plain_text, max_length=200)
+    message_preview = truncate_message(message.processed_plain_text or "", max_length=200)
     platform = message.platform
     group_info = message.message_info.group_info
     group_id = group_info.group_id if group_info is not None else ""

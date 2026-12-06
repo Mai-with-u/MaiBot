@@ -729,11 +729,11 @@ class StatisticOutputTask(AsyncTask):
         }
 
     @staticmethod
-    def _add_int_stat(stats_period: StatPeriodData, key: str, amount: int) -> None:
+    def _add_int_stat(stats_period: Dict[str, object], key: str, amount: int) -> None:
         stats_period[key] = cast(int, stats_period.get(key, 0)) + amount
 
     @staticmethod
-    def _add_defaultdict_int(stats_period: StatPeriodData, key: str, subkey: str, amount: int) -> None:
+    def _add_defaultdict_int(stats_period: Dict[str, object], key: str, subkey: str, amount: int) -> None:
         counter = cast(defaultdict[str, int], stats_period[key])
         counter[subkey] += amount
 
@@ -1138,7 +1138,7 @@ class StatisticOutputTask(AsyncTask):
                     # 直接合并
                     stat["all_time"][key] += val
 
-        self._refresh_all_time_duration_stats(stat["all_time"])
+        self._refresh_all_time_duration_stats(cast(StatPeriodData, stat["all_time"]))
 
         # 更新上次完整统计数据的时间戳
         # 将所有defaultdict转换为普通dict以避免类型冲突
@@ -1487,7 +1487,7 @@ class StatisticOutputTask(AsyncTask):
         return sorted(rows, key=lambda row: (row.is_embedding, row.name))
 
     @staticmethod
-    def _build_distribution_items(values: dict[str, float | int]) -> list["DetailedDistributionItem"]:
+    def _build_distribution_items(values: Mapping[str, float | int]) -> list["DetailedDistributionItem"]:
         from src.webui.schemas.statistics import DetailedDistributionItem
 
         return [
@@ -1694,7 +1694,7 @@ class StatisticOutputTask(AsyncTask):
         stat: StatPeriodMapping,
         now: datetime,
         chart_data: dict[str, dict[str, object]],
-        metrics_data: dict[str, object],
+        metrics_data: Mapping[str, object],
         period_trends: dict[str, dict[str, object]],
     ) -> "DetailedStatisticsData":
         """构造 WebUI 详细统计快照。"""

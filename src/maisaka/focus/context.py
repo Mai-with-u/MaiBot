@@ -50,10 +50,10 @@ class RestoredContextMessage(LLMContextMessage):
     source_kind: str
     counted: bool
     message_role: str
+    timestamp: datetime = field(init=False)
 
-    @property
-    def timestamp(self) -> datetime:
-        return self.item.meta.timestamp
+    def __post_init__(self) -> None:
+        self.timestamp = self.item.meta.timestamp
 
     @property
     def processed_plain_text(self) -> str:

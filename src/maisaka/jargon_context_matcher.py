@@ -221,15 +221,16 @@ def _load_scoped_jargon_candidates(session_id: str) -> list[_JargonCandidate]:
         ).all()
 
     for record in records:
-        content = str(record.content or "").strip()
-        meaning = str(record.meaning or "").strip()
+        content_value, meaning_value, count_value = record
+        content = str(content_value or "").strip()
+        meaning = str(meaning_value or "").strip()
         if not content or not meaning:
             continue
         candidates.append(
             _JargonCandidate(
                 content=content,
                 meaning=meaning,
-                count=int(record.count or 0),
+                count=int(count_value or 0),
             )
         )
 

@@ -306,8 +306,9 @@ def _build_monitor_metadata(reply_result: ReplyGenerationResult, reply_id: str =
     supplement_detail = reply_result.metrics.extra.get("reply_supplement")
     if isinstance(supplement_detail, dict):
         metadata["reply_supplement"] = supplement_detail
-        monitor_detail = dict(monitor_detail)
-        monitor_detail["reply_supplement"] = supplement_detail
+        detail_copy = dict(monitor_detail) if isinstance(monitor_detail, dict) else {}
+        detail_copy["reply_supplement"] = supplement_detail
+        monitor_detail = detail_copy
     if isinstance(monitor_detail, dict):
         metadata["monitor_detail"] = monitor_detail
     return metadata
@@ -492,10 +493,19 @@ async def execute_reply(
     bot_user_id = await asyncio.to_thread(get_bot_account, stream.platform, stream.account_id)
     if not bot_user_id:
         return tool_ctx.build_failure_result("reply", "无法确定 Bot 发送账号，请为聊天流明确指定 account_id。")
-    task = asyncio.create_task(supplement_runner()) if supplement_runner is not None else None
+    supplement_awaitable = supplement_runner() if supplement_runner is not None else None
+
+    async def _await_supplement() -> "ReplySupplement":
+        if supplement_awaitable is None:
+            raise RuntimeError("补充回复任务缺失")
+        return await supplement_awaitable
+
+    task = asyncio.create_task(_await_supplement()) if supplement_awaitable is not None else None
     attachment_task: Optional[asyncio.Task[ResolvedReplyAttachments]] = None
 
     async def resolve_supplement() -> "ReplySupplement":
+        if task is None:
+            raise RuntimeError("补充回复任务缺失")
         return await asyncio.shield(task)
 
     def start_attachment_resolution(attachments: Dict[str, Any]) -> asyncio.Task[ResolvedReplyAttachments]:
@@ -595,7 +605,8 @@ async def _execute_reply(
         session_id=tool_ctx.runtime.session_id, stream_id=tool_ctx.runtime.session_id,
         platform=tool_ctx.runtime.chat_stream.platform,
         is_group_chat=tool_ctx.runtime.chat_stream.is_group_session,
-        group_id=tool_ctx.runtime.chat_stream.group_id, user_id=tool_ctx.runtime.chat_stream.user_id,
+        group_id=tool_ctx.runtime.chat_stream.group_id or "",
+        user_id=tool_ctx.runtime.chat_stream.user_id or "",
     )
     available_extensions = get_reply_extensions(context)
     dependencies: List[str] = []
@@ -784,7 +795,9 @@ async def _execute_reply(
         reply_items = await tool_ctx.post_process_reply_message_items_async(
             reply_text,
             resolved_attachments=resolved_attachments,
-            **post_process_options,
+            skip_post_process=post_process_options["skip_post_process"],
+            enable_splitter=post_process_options["enable_splitter"],
+            enable_chinese_typo=post_process_options["enable_chinese_typo"],
         )
         if supplement is not None:
             reply_items = await supplement.compose(reply_items)
@@ -868,6 +881,9 @@ async def _execute_reply(
         reply_metadata["quote_probability"] = quote_probability
     sent_message_ids: list[str] = []
     send_results: list[dict[str, Any]] = []
+    index = 0
+    segment = ""
+    segment_set_quote = False
     # 逐段更新回执，后续发送抛错时也保留已经送达的消息，避免误判为完全未发送。
     reply_metadata["sent_message_ids"] = sent_message_ids
     reply_metadata["send_results"] = send_results
@@ -876,11 +892,12 @@ async def _execute_reply(
         if tool_ctx.runtime.chat_stream.platform == CLI_PLATFORM_NAME:
             for index, segment in enumerate(reply_segments):
                 render_cli_message(segment)
+                segment_set_quote = effective_set_quote if index == first_reply_index else False
                 send_results.append(
                     _build_send_result(
                         index=index,
                         segment=segment,
-                        set_quote=effective_set_quote if index == first_reply_index else False,
+                        set_quote=segment_set_quote,
                         success=True,
                     )
                 )
@@ -914,8 +931,8 @@ async def _execute_reply(
                     maisaka_source_kind="guided_reply",
                     raise_on_hook_abort=True,
                 )
-                sent = sent_message is not None
-                if not sent:
+                if sent_message is None:
+                    sent = False
                     send_results.append(
                         _build_send_result(
                             index=index,
@@ -925,6 +942,7 @@ async def _execute_reply(
                         )
                     )
                     break
+                sent = True
                 sent_message_id = sent_message.message_id.strip()
                 if sent_message_id:
                     sent_message_ids.append(sent_message_id)

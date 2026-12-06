@@ -677,7 +677,6 @@ class ToolResultMediaMessage(InternalContextMessage):
 class SessionBackedMessage(ContentContextMessage):
     """真实接收或发送的 IM 消息，必须保留原始消息与消息编号。"""
 
-    message_id: str = field(kw_only=True)
     original_message: SessionMessage = field(kw_only=True)
 
     def __post_init__(self) -> None:
@@ -753,7 +752,7 @@ class ComplexSessionMessage(SessionBackedMessage):
         )
 
     @classmethod
-    def from_session_message(
+    def from_complex_session_message(
         cls,
         session_message: SessionMessage,
         *,
@@ -837,6 +836,10 @@ class ModelOutputContextMessage(LLMContextMessage):
 
     output_item: ModelOutputItem
     source_kind: str = "assistant"
+    timestamp: datetime = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.timestamp = self.output_item.meta.timestamp
 
     @property
     def content(self) -> str:
@@ -855,10 +858,6 @@ class ModelOutputContextMessage(LLMContextMessage):
             )
             for tool_call in get_response_tool_calls((self.output_item,))
         ]
-
-    @property
-    def timestamp(self) -> datetime:
-        return self.output_item.meta.timestamp
 
     @property
     def role(self) -> str:

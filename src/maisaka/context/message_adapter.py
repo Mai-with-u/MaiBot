@@ -15,6 +15,7 @@ from src.common.data_models.message_component_data_model import (
     ImageComponent,
     MessageSequence,
     ReplyComponent,
+    StandardMessageComponents,
     TextComponent,
     VoiceComponent,
 )
@@ -54,7 +55,7 @@ def clone_message_sequence(message_sequence: MessageSequence) -> MessageSequence
     return MessageSequence([_clone_message_component(component) for component in message_sequence.components])
 
 
-def _clone_message_component(component: object) -> object:
+def _clone_message_component(component: object) -> StandardMessageComponents:
     if isinstance(component, TextComponent):
         return TextComponent(component.text)
     if isinstance(component, ImageComponent):

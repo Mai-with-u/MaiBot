@@ -160,7 +160,8 @@ def _trim_history_to_context_target(
             call.call_id in (pending_call_ids or set()) for call in message.tool_calls
         ):
             turn_id = _get_logical_turn_id(message)
-            protected_start = min(protected_start, anchors.get(turn_id, index))
+            anchor_index = index if turn_id is None else anchors.get(turn_id, index)
+            protected_start = min(protected_start, anchor_index)
 
     boundary = 0
     for candidate in range(1, protected_start + 1):

@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 import asyncio
 import copy
@@ -104,7 +104,7 @@ class ExpressionVectorIndexSnapshot:
     embedding_model: str
     expressions: List[IndexedExpression]
     profile_vectors: Dict[str, VectorMatrix]
-    profile_cluster_centers: Dict[str, np.ndarray]
+    profile_cluster_centers: Dict[str, VectorMatrix]
     hot_views: Dict[str, _VectorIndexSnapshot] = field(default_factory=dict)
 
 
@@ -159,7 +159,7 @@ class _MutableExpressionIndexState:
     vectors_path: Path
     raw_expressions: List[dict[str, Any]]
     vector_by_expression_id: Dict[int, np.ndarray]
-    previous_profile_cluster_centers: Dict[str, np.ndarray]
+    previous_profile_cluster_centers: Dict[str, VectorMatrix]
     prior_changes_since_recluster: int
     prior_changed_expression_ids: set[int]
 
@@ -427,6 +427,12 @@ def l2_normalize(matrix: np.ndarray) -> np.ndarray:
     return normalize(matrix)
 
 
+def _as_ndarray(matrix: VectorMatrix) -> np.ndarray:
+    if isinstance(matrix, np.ndarray):
+        return matrix
+    return np.asarray(matrix)
+
+
 def _load_npz_array(npz_path: Path, key: str) -> VectorMatrix:
     """兼容历史 NPZ，或加载已归一化的只读 NPY 映射。"""
     return load_array(npz_path, key)
@@ -601,22 +607,26 @@ def _load_expression_rows_snapshot() -> List[tuple[Any, ...]]:
         if cached is not None and now - cached[0] < _EXPRESSION_ROWS_TTL_SECONDS:
             return cached[1]
 
-    from sqlmodel import select
+    from sqlalchemy import select as select_columns
+    from sqlmodel import col
 
     from src.common.database.database import get_db_session
     from src.common.database.database_model import Expression
 
     with get_db_session(auto_commit=False) as session:
         rows = session.exec(
-            select(
-                Expression.id,
-                Expression.situation,
-                Expression.style,
-                Expression.count,
-                Expression.session_id,
-                Expression.checked,
-                Expression.modified_by,
-            ).order_by(Expression.id)
+            cast(
+                Any,
+                select_columns(
+                    col(Expression.id),
+                    col(Expression.situation),
+                    col(Expression.style),
+                    col(Expression.count),
+                    col(Expression.session_id),
+                    col(Expression.checked),
+                    col(Expression.modified_by),
+                ).order_by(col(Expression.id)),
+            )
         ).all()
 
     materialized = [tuple(row) for row in rows]
@@ -753,7 +763,8 @@ class ExpressionVectorIndex:
             fingerprint = item.get("embedding_fingerprint") or {
                 "model": item.get("embedding_model", ""), "dimension": item.get("embedding_dimension", 0),
             }
-            stored = payload.get("embedding_profile", {})
+            raw_stored = payload.get("embedding_profile", {}) if payload is not None else {}
+            stored = raw_stored if isinstance(raw_stored, dict) else {}
             if marker == stored.get("marker"):
                 fingerprint = self._stored_profile_fingerprint(stored)
             vector_count = int(item.get("expression_count", 0))
@@ -1054,7 +1065,7 @@ class ExpressionVectorIndex:
         vectors_path = _resolve_vectors_path(index_path, payload)
 
         profile_vectors: Dict[str, VectorMatrix] = {}
-        profile_cluster_centers: Dict[str, np.ndarray] = {}
+        profile_cluster_centers: Dict[str, VectorMatrix] = {}
         raw_profiles = payload.get("embedding_profiles")
         if isinstance(raw_profiles, list) and raw_profiles:
             for raw_profile in raw_profiles:
@@ -1095,7 +1106,10 @@ class ExpressionVectorIndex:
                 or LEGACY_EMBEDDING_PROFILE_MARKER
             )
             profile_vectors_for_marker = profile_vectors.get(profile_marker)
-            vector_index = int(raw_expression.get("vector_index") if "vector_index" in raw_expression else index)
+            if "vector_index" in raw_expression:
+                vector_index = int(raw_expression["vector_index"])
+            else:
+                vector_index = index
             if profile_vectors_for_marker is None:
                 continue
             if vector_index < 0 or vector_index >= profile_vectors_for_marker.shape[0]:
@@ -1470,7 +1484,7 @@ class ExpressionVectorIndex:
                 continue
 
             failure_record = failure_records.get(int(expression_id))
-            if self._matches_embedding_failure_record(
+            if failure_record is not None and self._matches_embedding_failure_record(
                 failure_record,
                 expression_id=int(expression_id),
                 situation=normalized_situation,
@@ -1851,9 +1865,9 @@ class ExpressionVectorIndex:
         *,
         raw_expressions: List[dict[str, Any]],
         vector_by_expression_id: Dict[int, np.ndarray],
-        previous_profile_cluster_centers: Dict[str, np.ndarray],
+        previous_profile_cluster_centers: Dict[str, VectorMatrix],
         reuse_previous_centers: bool = True,
-    ) -> tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], List[dict[str, Any]]]:
+    ) -> tuple[Dict[str, VectorMatrix], Dict[str, VectorMatrix], List[dict[str, Any]]]:
         """按 embedding profile 分组重建向量矩阵、聚类中心和 profile 元数据。"""
 
         grouped_expression_indices: Dict[str, List[int]] = {}
@@ -1865,7 +1879,7 @@ class ExpressionVectorIndex:
             grouped_expression_indices.setdefault(profile_marker, []).append(expression_index)
 
         profile_vectors: Dict[str, VectorMatrix] = {}
-        profile_cluster_centers: Dict[str, np.ndarray] = {}
+        profile_cluster_centers: Dict[str, VectorMatrix] = {}
         profile_metadata: List[dict[str, Any]] = []
         for profile_index, profile_marker in enumerate(sorted(grouped_expression_indices)):
             expression_indices = grouped_expression_indices[profile_marker]
@@ -1888,7 +1902,7 @@ class ExpressionVectorIndex:
                 and previous_centers is not None
                 and previous_centers.shape == (cluster_count, vectors.shape[1])
             ):
-                initial_centers = previous_centers
+                initial_centers = _as_ndarray(previous_centers)
             labels = self._run_kmeans(
                 vectors,
                 cluster_count=cluster_count,
@@ -1937,9 +1951,9 @@ class ExpressionVectorIndex:
         *,
         raw_expressions: List[dict[str, Any]],
         vector_by_expression_id: Dict[int, np.ndarray],
-        previous_profile_cluster_centers: Dict[str, np.ndarray],
+        previous_profile_cluster_centers: Dict[str, VectorMatrix],
         changed_expression_ids: set[int],
-    ) -> tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], List[dict[str, Any]]]:
+    ) -> tuple[Dict[str, VectorMatrix], Dict[str, VectorMatrix], List[dict[str, Any]]]:
         """保留已有标签，仅将变化表达分配到最近的现有簇。"""
 
         grouped_expression_indices: Dict[str, List[int]] = {}
@@ -1952,7 +1966,7 @@ class ExpressionVectorIndex:
             grouped_expression_indices.setdefault(profile_marker, []).append(expression_index)
 
         profile_vectors: Dict[str, VectorMatrix] = {}
-        profile_cluster_centers: Dict[str, np.ndarray] = {}
+        profile_cluster_centers: Dict[str, VectorMatrix] = {}
         profile_metadata: List[dict[str, Any]] = []
         for profile_index, profile_marker in enumerate(sorted(grouped_expression_indices)):
             expression_indices = grouped_expression_indices[profile_marker]
@@ -1994,7 +2008,7 @@ class ExpressionVectorIndex:
                 changed_vectors = vectors[changed_local_indices]
                 labels[changed_local_indices] = self._select_nearest_clusters(
                     changed_vectors,
-                    previous_centers,
+                    _as_ndarray(previous_centers),
                 )
 
             labels = self._compact_cluster_labels(labels)
@@ -2036,7 +2050,7 @@ class ExpressionVectorIndex:
         *,
         raw_expressions: Sequence[dict[str, Any]],
         vector_by_expression_id: Dict[int, np.ndarray],
-        previous_profile_cluster_centers: Dict[str, np.ndarray],
+        previous_profile_cluster_centers: Dict[str, VectorMatrix],
     ) -> bool:
         """判断当前各向量空间是否都有可复用的聚类中心。"""
 
@@ -2104,7 +2118,7 @@ class ExpressionVectorIndex:
         vectors_path = index_path.with_suffix(".npz")
         raw_expressions: List[dict[str, Any]] = []
         vector_by_expression_id: Dict[int, np.ndarray] = {}
-        previous_profile_cluster_centers: Dict[str, np.ndarray] = {}
+        previous_profile_cluster_centers: Dict[str, VectorMatrix] = {}
         prior_changes_since_recluster = 0
         prior_changed_expression_ids: set[int] = set()
         # 这份 payload 会被改写并写回索引文件，必须取独立副本，不能改到缓存对象上。
@@ -2154,7 +2168,7 @@ class ExpressionVectorIndex:
                                              or cached_snapshot.mtime != index_path.stat().st_mtime):
             cached_snapshot = None
 
-        def read_vectors(marker: str, key: str, *, centers: bool = False) -> np.ndarray:
+        def read_vectors(marker: str, key: str, *, centers: bool = False) -> VectorMatrix:
             if cached_snapshot is not None:
                 cached_arrays = (cached_snapshot.profile_cluster_centers if centers else cached_snapshot.profile_vectors)
                 if marker in cached_arrays:
@@ -2280,7 +2294,7 @@ class ExpressionVectorIndex:
         vectors_path: Path,
         payload: dict[str, Any],
         profile_vectors: Dict[str, VectorMatrix],
-        profile_cluster_centers: Dict[str, np.ndarray],
+        profile_cluster_centers: Dict[str, VectorMatrix],
         publish: Optional[Callable[[Path, Path], bool]] = None,
     ) -> Optional[Path]:
         """先提交不可变 NPY 代，再原子切换 JSON 清单；保留旧 NPZ 供恢复。"""
@@ -3252,7 +3266,7 @@ class ExpressionVectorIndex:
 
     def _score_indexed_candidates(
         self, *, indexed_candidates: Sequence[IndexedExpression], query_embedding: Sequence[float],
-        profile_vectors: VectorMatrix, profile_cluster_centers: np.ndarray,
+        profile_vectors: VectorMatrix, profile_cluster_centers: VectorMatrix,
         candidate_pool_size: int, cluster_pool_size: int,
     ) -> List[dict[str, Any]]:
         """工作线程内完成映射页读取、向量打分及 MMR，避免同步计算占住主循环。"""

@@ -329,15 +329,18 @@ class ChatBot:
             # 本体命令与插件命令共用权限校验、执行钩子和结果处理。
             command_result = None if pm_command else component_query_service.find_command_by_text(text)
             if pm_command or command_result:
+                command_executor = None
                 if pm_command:
                     plugin_name, command_name = PM_COMMAND_ID.rsplit(".", 1)
                     matched_groups = {"manage_command": pm_command}
                     permission = "operator"
-                else:
+                elif command_result is not None:
                     command_executor, matched_groups, command_info = command_result
                     plugin_name = command_info.plugin_name
                     command_name = command_info.name
                     permission = command_info.permission
+                else:
+                    return False, None, True
                 command_id = f"{plugin_name}.{command_name}"
                 if message.session_id and command_name in global_announcement_manager.get_disabled_chat_commands(
                     message.session_id
@@ -404,7 +407,7 @@ class ChatBot:
                         success, response, intercept_message_level = await PluginManagementCommand().execute(
                             matched_groups.get("manage_command", pm_command), message.session_id
                         )
-                    else:
+                    elif command_executor is not None:
                         # 获取插件配置后调用插件命令执行器。
                         plugin_config = component_query_service.get_plugin_config(plugin_name)
                         success, response, intercept_message_level = await command_executor(
@@ -412,6 +415,8 @@ class ChatBot:
                             plugin_config=plugin_config,
                             matched_groups=matched_groups,
                         )
+                    else:
+                        raise RuntimeError("命令执行器缺失")
                     continue_process = not bool(intercept_message_level)
                 except Exception as exc:
                     logger.error(f"执行命令时出错: {command_name} - {exc}")

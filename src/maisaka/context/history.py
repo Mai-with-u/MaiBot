@@ -1,8 +1,13 @@
 """Maisaka 历史消息处理辅助工具。"""
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, List, cast
 
-from src.common.data_models.message_component_data_model import MessageSequence, ReplyComponent, TextComponent
+from src.common.data_models.message_component_data_model import (
+    MessageSequence,
+    ReplyComponent,
+    StandardMessageComponents,
+    TextComponent,
+)
 from src.llm_models.payload_content.context_item import ContextItem, FunctionCallItem, RoleType
 from src.llm_models.payload_content.context_protocol import (
     analyze_context_item_relations,
@@ -26,11 +31,10 @@ def build_prefixed_message_sequence(
 ) -> MessageSequence:
     """基于原始消息序列构造带规划器前缀的新序列。"""
 
-    planner_components = [
-        component
-        for component in clone_message_sequence(source_sequence).components
-        if not isinstance(component, ReplyComponent)
-    ]
+    planner_components: List[StandardMessageComponents] = []
+    for component in clone_message_sequence(source_sequence).components:
+        if not isinstance(component, ReplyComponent):
+            planner_components.append(component)
     if planner_components and isinstance(planner_components[0], TextComponent):
         planner_components[0].text = f"{planner_prefix}{planner_components[0].text}"
     else:

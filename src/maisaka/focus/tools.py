@@ -20,6 +20,7 @@ from src.core.tooling import (
     ToolInvocation,
     ToolSpec,
 )
+from src.llm_models.payload_content.tool_option import ToolDefinitionInput
 from src.maisaka.builtin_tool import get_builtin_tool_visibility, is_builtin_tool_in_action_stage
 
 if TYPE_CHECKING:
@@ -183,7 +184,7 @@ class FocusToolRouter:
             return is_builtin_tool_in_action_stage(spec) and get_builtin_tool_visibility(spec) == "visible"
         return spec.metadata.get("visibility") == "visible"
 
-    def definitions(self) -> List[Dict[str, Any]]:
+    def definitions(self) -> List[ToolDefinitionInput]:
         load_all = global_config.capabilities.load_all_tools
         discovered_names = set()
         if not load_all and global_config.capabilities.tool_search_inject_top_level:
