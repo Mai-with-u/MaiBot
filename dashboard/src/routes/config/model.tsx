@@ -1,4 +1,5 @@
-import { type UIEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { type UIEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useMediaQuery } from '@/hooks/use-media-query'
 import { useRouterState } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 import { ActionBar } from '@/components/ui/action-bar'
@@ -244,6 +245,9 @@ function ModelConfigPageContent() {
     setModelProviderFilter,
     filteredModels,
     isModelUsed,
+    providerSnapshot,
+    modelIndexMap,
+    taskUsageMap,
     getProviderConfig,
     // embedding 警告
     embeddingWarning,
@@ -272,7 +276,10 @@ function ModelConfigPageContent() {
   )
   // 全选只作用于当前筛选出的模型
   const toggleShownSelectAll = () => {
-    const indices = shownModels.map((shown) => models.findIndex((model) => model === shown))
+    const indices = shownModels.flatMap((shown) => {
+      const index = modelIndexMap.get(shown)
+      return index === undefined ? [] : [index]
+    })
     const allSelected = indices.length > 0 && indices.every((index) => selectedModels.has(index))
     mc.setSelectedModels(allSelected ? new Set() : new Set(indices))
   }
@@ -295,10 +302,11 @@ function ModelConfigPageContent() {
   const [advancedTaskSettingsVisible, setAdvancedTaskSettingsVisible] = useState(false)
   const [selectedTaskName, setSelectedTaskName] = useState('replyer')
   // 模型库里每个模型负责哪些工作，和「分工」页互相对应
-  const getModelTasks = (modelName: string) =>
-    Object.entries(taskConfig ?? {})
-      .filter(([task, config]) => task !== 'web_search' && config?.model_list?.includes(modelName))
-      .map(([task]) => taskShortName(task))
+  const getModelTasks = useCallback(
+    (modelName: string) => (taskUsageMap.get(modelName) ?? []).map((task) => taskShortName(task)),
+    [taskUsageMap]
+  )
+  const showDesktopModelList = useMediaQuery('(min-width: 768px)')
   // 分工页编辑抽屉里正在编辑的工作；搜索定位到某项工作时直接打开它
   const [taskDrawerTask, setTaskDrawerTask] = useState<string | null>(null)
   const [extraParamsDialogOpen, setExtraParamsDialogOpen] = useState(false)
@@ -431,16 +439,17 @@ function ModelConfigPageContent() {
     models.forEach((model) => counts.set(model.api_provider, (counts.get(model.api_provider) ?? 0) + 1))
     return counts
   }, [models])
-  const selectedProviderInfo = apiProviders.find((provider) => provider.name === modelProviderFilter)
-  const selectedProviderIndex = selectedProviderInfo
-    ? apiProviders.findIndex((provider) => provider.name === selectedProviderInfo.name)
-    : -1
+  const selectedProviderEntry = modelProviderFilter
+    ? providerSnapshot.apis.get(modelProviderFilter)
+    : undefined
+  const selectedProviderInfo = selectedProviderEntry?.provider
+  const selectedProviderIndex = selectedProviderEntry?.index ?? -1
 
   useEffect(() => {
-    if (modelProviderFilter && !apiProviders.some((provider) => provider.name === modelProviderFilter)) {
+    if (modelProviderFilter && !providerSnapshot.apis.has(modelProviderFilter)) {
       setModelProviderFilter('')
     }
-  }, [apiProviders, modelProviderFilter, setModelProviderFilter])
+  }, [modelProviderFilter, providerSnapshot, setModelProviderFilter])
 
   // 模型列表获取 (使用 hook 封装的逻辑)
   const {
@@ -932,37 +941,38 @@ function ModelConfigPageContent() {
                 </div>
               </div>
             )}
-            <ModelCardList
-              paginatedModels={visibleModels}
-              allModels={models}
-              onEdit={openEditDialog}
-              onDelete={openDeleteDialog}
-              onTest={handleTestModelCapability}
-              isModelUsed={isModelUsed}
-              getModelTasks={getModelTasks}
-              testingModels={testingModels}
-              modelTestResults={modelTestResults}
-              searchQuery={searchQuery}
-            />
-
-            {/* 模型列表 - 桌面端表格视图 */}
-            <ModelTable
-              paginatedModels={visibleModels}
-              allModels={models}
-              filteredModels={shownModels}
-              selectedModels={selectedModels}
-              onEdit={openEditDialog}
-              onDelete={openDeleteDialog}
-              onTest={handleTestModelCapability}
-              onToggleSelection={toggleModelSelection}
-              onToggleSelectAll={toggleShownSelectAll}
-              isModelUsed={isModelUsed}
-              getModelTasks={getModelTasks}
-              testingModels={testingModels}
-              modelTestResults={modelTestResults}
-              searchQuery={searchQuery}
-              onAdd={openAddModelDialog}
-            />
+            {showDesktopModelList ? (
+              <ModelTable
+                paginatedModels={visibleModels}
+                allModels={models}
+                filteredModels={shownModels}
+                selectedModels={selectedModels}
+                onEdit={openEditDialog}
+                onDelete={openDeleteDialog}
+                onTest={handleTestModelCapability}
+                onToggleSelection={toggleModelSelection}
+                onToggleSelectAll={toggleShownSelectAll}
+                isModelUsed={isModelUsed}
+                getModelTasks={getModelTasks}
+                testingModels={testingModels}
+                modelTestResults={modelTestResults}
+                searchQuery={searchQuery}
+                onAdd={openAddModelDialog}
+              />
+            ) : (
+              <ModelCardList
+                paginatedModels={visibleModels}
+                allModels={models}
+                onEdit={openEditDialog}
+                onDelete={openDeleteDialog}
+                onTest={handleTestModelCapability}
+                isModelUsed={isModelUsed}
+                getModelTasks={getModelTasks}
+                testingModels={testingModels}
+                modelTestResults={modelTestResults}
+                searchQuery={searchQuery}
+              />
+            )}
           </div>
 
               </section>

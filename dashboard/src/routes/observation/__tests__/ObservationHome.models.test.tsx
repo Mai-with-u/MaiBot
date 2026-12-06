@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render } from '@testing-library/react'
-import type { ReactNode } from 'react'
+import { render, screen, waitFor } from '@testing-library/react'
+import { useState, type ReactNode } from 'react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -52,22 +53,27 @@ const modelStats = [
   },
 ]
 
+const fetchDashboardDataMock = vi.hoisted(() => vi.fn(() => Promise.resolve()))
+
 vi.mock('@/routes/home/hooks/useDashboardData', () => ({
-  useDashboardData: () => ({
-    dashboardData: {
-      summary: null,
-      model_stats: modelStats,
-      hourly_data: [],
-      daily_data: [],
-      recent_activity: [],
-    },
-    timeRange: 24,
-    setTimeRange: vi.fn(),
-    fetchDashboardData: vi.fn(() => Promise.resolve()),
-    loading: false,
-    loadingProgress: 100,
-    error: null,
-  }),
+  useDashboardData: () => {
+    const [timeRange, setTimeRange] = useState(24)
+    return {
+      dashboardData: {
+        summary: null,
+        model_stats: modelStats,
+        hourly_data: [],
+        daily_data: [],
+        recent_activity: [],
+      },
+      timeRange,
+      setTimeRange,
+      fetchDashboardData: fetchDashboardDataMock,
+      loading: false,
+      loadingProgress: 100,
+      error: null,
+    }
+  },
 }))
 
 function renderHome() {
@@ -110,5 +116,18 @@ describe('ObservationHome 模型花费分布', () => {
     expect(bar0).not.toBeNull()
     expect(bar1).not.toBeNull()
     expect(Number(bar0?.style.flexGrow)).toBeGreaterThan(Number(bar1?.style.flexGrow))
+  })
+
+  it('切换时间范围只重拉仪表盘统计', async () => {
+    const user = userEvent.setup()
+    renderHome()
+    await waitFor(() => expect(fetchDashboardDataMock).toHaveBeenCalledTimes(1))
+    const statusCalls = () =>
+      vi.mocked(backendApi.get).mock.calls.filter((call) => call[0] === '/api/webui/system/status').length
+    const statusCount = statusCalls()
+
+    await user.click(screen.getByRole('radio', { name: '7D' }))
+    await waitFor(() => expect(fetchDashboardDataMock).toHaveBeenCalledTimes(2))
+    expect(statusCalls()).toBe(statusCount)
   })
 })

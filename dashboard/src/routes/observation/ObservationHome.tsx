@@ -26,8 +26,6 @@ import {
   type ReactNode,
 } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-
 import { RestartOverlay } from '@/components/restart-overlay'
 import { SearchSuggestions } from '@/components/search-suggestions'
 import { ActionBar } from '@/components/ui/action-bar'
@@ -48,7 +46,6 @@ import { RestartProvider, useRestart } from '@/lib/restart-context'
 import { openUpdateNotice } from '@/lib/update-notice-events'
 import { APP_VERSION } from '@/lib/version'
 import { HitokotoEditorDialog } from '@/routes/home/HitokotoEditorDialog'
-import { NewsDialog } from '@/routes/home/NewsCard'
 import { NewsStrip } from '@/routes/home/NewsStrip'
 import { useBotStatus } from '@/routes/home/hooks/useBotStatus'
 import { useDashboardData } from '@/routes/home/hooks/useDashboardData'
@@ -89,6 +86,30 @@ import { useQuery } from '@tanstack/react-query'
 const ExpressionReviewer = lazy(() =>
   import('@/components/expression-reviewer').then((module) => ({
     default: module.ExpressionReviewer,
+  }))
+)
+
+const NewsDialog = lazy(() =>
+  import('@/routes/home/NewsCard').then((module) => ({
+    default: module.NewsDialog,
+  }))
+)
+
+type RechartsModule = typeof import('recharts')
+
+interface ObservationBarChartProps {
+  data: TimeSeriesData[]
+  keys: Array<{ key: keyof TimeSeriesData; label: string; color: string }>
+  timeRange: number
+  locale: string
+  tokenAxis?: boolean
+}
+
+const ObservationBarChart = lazy(() =>
+  import('recharts').then((recharts) => ({
+    default: function ObservationBarChart(props: ObservationBarChartProps) {
+      return <ObservationBarChartView recharts={recharts} {...props} />
+    },
   }))
 )
 
@@ -136,7 +157,6 @@ export function ObservationHome() {
 function ObservationHomeContent() {
   const { t, i18n } = useTranslation()
   const locale = i18n.resolvedLanguage ?? i18n.language
-  const navigate = useNavigate()
   const { triggerRestart, isRestarting } = useRestart()
   const { botStatus, fetchBotStatus } = useBotStatus()
   const { dashboardData, timeRange, setTimeRange, fetchDashboardData } = useDashboardData()
@@ -149,13 +169,6 @@ function ObservationHomeContent() {
   const [selectedNews, setSelectedNews] = useState<NewsItem | null>(null)
   const [isReviewerOpen, setIsReviewerOpen] = useState(false)
   const [hitokotoEditorOpen, setHitokotoEditorOpen] = useState(false)
-  const [draft, setDraft] = useState('')
-  const [composerMode, setComposerMode] = useState<ComposerMode>(loadComposerMode)
-  const helpQuery = composerMode === 'ask' ? draft.trim().toLowerCase() : ''
-  const { searchItems, configSearchItems } = useSearchIndex(Boolean(helpQuery))
-  const helpMatches = helpQuery
-    ? matchSearchItems([...searchItems, ...configSearchItems], helpQuery, 6)
-    : []
   const [layout, setLayout] = useState<HomeLayout>(loadHomeLayout)
   const [editing, setEditing] = useState(false)
   const [libraryOpen, setLibraryOpen] = useState(true)
@@ -186,19 +199,16 @@ function ObservationHomeContent() {
 
   useEffect(() => {
     void fetchBotStatus()
-    void fetchDashboardData()
     fetchFeatureStatus()
     fetchLocalCacheStats()
     fetchReviewStats()
     fetchHitokoto()
-  }, [
-    fetchBotStatus,
-    fetchDashboardData,
-    fetchFeatureStatus,
-    fetchHitokoto,
-    fetchLocalCacheStats,
-    fetchReviewStats,
-  ])
+  }, [fetchBotStatus, fetchFeatureStatus, fetchHitokoto, fetchLocalCacheStats, fetchReviewStats])
+
+  // 时间范围只重拉仪表盘统计；状态、缓存、审核和一言不跟着刷新。
+  useEffect(() => {
+    void fetchDashboardData()
+  }, [fetchDashboardData, timeRange])
 
   const openNews = (item: NewsItem) => {
     newsReadState.markRead(item)
@@ -325,30 +335,6 @@ function ObservationHomeContent() {
     const others = layout[zone].filter((slot) => slot.id !== dragId)
     const target = others.findIndex((slot) => slot.id === targetId)
     moveCard(zone, dragId, target + (after ? 1 : 0))
-  }
-
-  const changeComposerMode = (next: string) => {
-    const mode: ComposerMode = next === 'ask' ? 'ask' : 'chat'
-    setComposerMode(mode)
-    try {
-      localStorage.setItem(COMPOSER_MODE_STORAGE_KEY, mode)
-    } catch {
-      // 存储不可用时只影响下次打开时的默认模式
-    }
-  }
-
-  const submitDraft = (event: FormEvent) => {
-    event.preventDefault()
-    // 答疑交给独立帮助页，聊天带着草稿进入本地聊天室。
-    if (composerMode === 'ask') {
-      const question = draft.trim()
-      if (!question) return
-      void navigate({ to: '/help-history', state: { helpDraft: { id: Date.now(), question } } })
-      setDraft('')
-      return
-    }
-    if (draft.trim()) stashQuickChatMessage(draft)
-    void navigate({ to: '/chat', search: {} })
   }
 
   const cards: Record<HomeCardId, HomeCardDef> = {
@@ -716,18 +702,20 @@ function ObservationHomeContent() {
       tone: 2,
       body: (
         <BoardScreen flush className="min-h-0">
-          <ObservationBarChart
-            data={series}
-            keys={[
-              {
-                key: 'requests',
-                label: t('home.stats.totalRequests'),
-                color: 'var(--board-chart-1)',
-              },
-            ]}
-            timeRange={timeRange}
-            locale={locale}
-          />
+          <Suspense fallback={null}>
+            <ObservationBarChart
+              data={series}
+              keys={[
+                {
+                  key: 'requests',
+                  label: t('home.stats.totalRequests'),
+                  color: 'var(--board-chart-1)',
+                },
+              ]}
+              timeRange={timeRange}
+              locale={locale}
+            />
+          </Suspense>
         </BoardScreen>
       ),
     },
@@ -737,24 +725,26 @@ function ObservationHomeContent() {
       tone: 0,
       body: (
         <BoardScreen flush className="min-h-0">
-          <ObservationBarChart
-            data={series}
-            keys={[
-              {
-                key: 'input_tokens',
-                label: t('home.stats.inputTokens'),
-                color: 'var(--board-chart-1)',
-              },
-              {
-                key: 'output_tokens',
-                label: t('home.stats.outputTokens'),
-                color: 'var(--board-chart-2)',
-              },
-            ]}
-            timeRange={timeRange}
-            locale={locale}
-            tokenAxis
-          />
+          <Suspense fallback={null}>
+            <ObservationBarChart
+              data={series}
+              keys={[
+                {
+                  key: 'input_tokens',
+                  label: t('home.stats.inputTokens'),
+                  color: 'var(--board-chart-1)',
+                },
+                {
+                  key: 'output_tokens',
+                  label: t('home.stats.outputTokens'),
+                  color: 'var(--board-chart-2)',
+                },
+              ]}
+              timeRange={timeRange}
+              locale={locale}
+              tokenAxis
+            />
+          </Suspense>
         </BoardScreen>
       ),
     },
@@ -872,94 +862,7 @@ function ObservationHomeContent() {
         )}
       </div>
 
-      <form
-        data-observation-composer="true"
-        data-mode={composerMode}
-        onSubmit={submitDraft}
-        aria-label={t(composerMode === 'ask' ? 'observation.askTitle' : 'observation.quickChat')}
-      >
-        <SearchSuggestions items={helpMatches} />
-        {composerMode === 'ask' ? (
-          <Button asChild variant="outline" size="sm" className="shrink-0 whitespace-nowrap">
-            <Link to="/help-history">{t('observation.helpHistory')}</Link>
-          </Button>
-        ) : (
-          <ConversationAvatar name={botName} bot />
-        )}
-        <label data-observation-composer-input="true">
-          <span className="sr-only">
-            {composerMode === 'ask' ? t('observation.askTitle') : t('observation.quickChat')}
-          </span>
-          {/* 占位文字自己画：原生 placeholder 换文案时没法过渡 */}
-          <ModeStack
-            mode={composerMode}
-            hidden={draft.length > 0}
-            data-observation-composer-placeholder="true"
-            chat={t('observation.quickChatPlaceholder')}
-            ask={t('observation.askPlaceholder')}
-          />
-          <input
-            value={draft}
-            maxLength={composerMode === 'ask' ? 500 : undefined}
-            onChange={(event) => setDraft(event.target.value)}
-          />
-        </label>
-        {/* 当前档：发送键左边一行小字，亮灯表示正在用的模式 */}
-        <span data-observation-mode-label="true">
-          <span data-observation-mode-lamp="true" aria-hidden="true" />
-          <ModeStack
-            mode={composerMode}
-            chat={t('observation.modeChatLabel')}
-            ask={t('observation.modeAskLabel')}
-          />
-        </span>
-        {/* 发送键右侧接一截换档尾段：按主键发送，按尾段在聊天 / 答疑之间切换 */}
-        <span data-observation-send-group="true">
-          <Button type="submit" data-observation-send="true">
-            <ModeStack
-              mode={composerMode}
-              layerClassName="gap-2"
-              chat={
-                <>
-                  <Send aria-hidden="true" />
-                  {t('observation.send')}
-                </>
-              }
-              ask={
-                <>
-                  <Sparkles aria-hidden="true" />
-                  {t('observation.ask')}
-                </>
-              }
-            />
-          </Button>
-          <UiTooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                data-observation-mode-tail="true"
-                aria-label={t('observation.switchMode', {
-                  mode:
-                    composerMode === 'ask'
-                      ? t('observation.modeChatLabel')
-                      : t('observation.modeAskLabel'),
-                })}
-                onClick={() => changeComposerMode(composerMode === 'ask' ? 'chat' : 'ask')}
-              >
-                <ArrowUpDown aria-hidden="true" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="top">
-              {t('observation.switchMode', {
-                mode:
-                  composerMode === 'ask'
-                    ? t('observation.modeChatLabel')
-                    : t('observation.modeAskLabel'),
-              })}
-            </TooltipContent>
-          </UiTooltip>
-        </span>
-      </form>
+      <HomeQuickComposer botName={botName} />
 
       <ActionBar
         open={editing}
@@ -999,7 +902,11 @@ function ObservationHomeContent() {
         </Button>
       </ActionBar>
 
-      <NewsDialog selectedNews={selectedNews} onClose={() => setSelectedNews(null)} />
+      {selectedNews && (
+        <Suspense fallback={null}>
+          <NewsDialog selectedNews={selectedNews} onClose={() => setSelectedNews(null)} />
+        </Suspense>
+      )}
       {hitokotoEditorOpen && (
         <HitokotoEditorDialog
           initialSettings={hitokotoSettings}
@@ -1277,19 +1184,15 @@ function ModeStack({
   )
 }
 
-function ObservationBarChart({
+function ObservationBarChartView({
+  recharts,
   data,
   keys,
   timeRange,
   locale,
   tokenAxis = false,
-}: {
-  data: TimeSeriesData[]
-  keys: Array<{ key: keyof TimeSeriesData; label: string; color: string }>
-  timeRange: number
-  locale: string
-  tokenAxis?: boolean
-}) {
+}: ObservationBarChartProps & { recharts: RechartsModule }) {
+  const { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } = recharts
   // 中尺寸下图表只有半屏宽，刻度减到三格、时间标签拉开，避免挤成一排数字
   const [compact, setCompact] = useState(false)
   return (
@@ -1349,5 +1252,133 @@ function ObservationBarChart({
         </ResponsiveContainer>
       </div>
     </div>
+  )
+}
+
+/** 快捷输入的草稿留在子树里，打字不会重绘首页图表。 */
+function HomeQuickComposer({ botName }: { botName: string }) {
+  const { t } = useTranslation()
+  const navigate = useNavigate()
+  const [draft, setDraft] = useState('')
+  const [composerMode, setComposerMode] = useState<ComposerMode>(loadComposerMode)
+  const helpQuery = composerMode === 'ask' ? draft.trim().toLowerCase() : ''
+  const { searchItems, configSearchItems } = useSearchIndex(Boolean(helpQuery))
+  const helpMatches = helpQuery
+    ? matchSearchItems([...searchItems, ...configSearchItems], helpQuery, 6)
+    : []
+
+  const changeComposerMode = (next: string) => {
+    const mode: ComposerMode = next === 'ask' ? 'ask' : 'chat'
+    setComposerMode(mode)
+    try {
+      localStorage.setItem(COMPOSER_MODE_STORAGE_KEY, mode)
+    } catch {
+      // 存储不可用时只影响下次打开时的默认模式
+    }
+  }
+
+  const submitDraft = (event: FormEvent) => {
+    event.preventDefault()
+    // 答疑交给独立帮助页，聊天带着草稿进入本地聊天室。
+    if (composerMode === 'ask') {
+      const question = draft.trim()
+      if (!question) return
+      void navigate({ to: '/help-history', state: { helpDraft: { id: Date.now(), question } } })
+      setDraft('')
+      return
+    }
+    if (draft.trim()) stashQuickChatMessage(draft)
+    void navigate({ to: '/chat', search: {} })
+  }
+
+  return (
+    <form
+      data-observation-composer="true"
+      data-mode={composerMode}
+      onSubmit={submitDraft}
+      aria-label={t(composerMode === 'ask' ? 'observation.askTitle' : 'observation.quickChat')}
+    >
+      <SearchSuggestions items={helpMatches} />
+      {composerMode === 'ask' ? (
+        <Button asChild variant="outline" size="sm" className="shrink-0 whitespace-nowrap">
+          <Link to="/help-history">{t('observation.helpHistory')}</Link>
+        </Button>
+      ) : (
+        <ConversationAvatar name={botName} bot />
+      )}
+      <label data-observation-composer-input="true">
+        <span className="sr-only">
+          {composerMode === 'ask' ? t('observation.askTitle') : t('observation.quickChat')}
+        </span>
+        {/* 占位文字自己画：原生 placeholder 换文案时没法过渡 */}
+        <ModeStack
+          mode={composerMode}
+          hidden={draft.length > 0}
+          data-observation-composer-placeholder="true"
+          chat={t('observation.quickChatPlaceholder')}
+          ask={t('observation.askPlaceholder')}
+        />
+        <input
+          value={draft}
+          maxLength={composerMode === 'ask' ? 500 : undefined}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </label>
+      {/* 当前档：发送键左边一行小字，亮灯表示正在用的模式 */}
+      <span data-observation-mode-label="true">
+        <span data-observation-mode-lamp="true" aria-hidden="true" />
+        <ModeStack
+          mode={composerMode}
+          chat={t('observation.modeChatLabel')}
+          ask={t('observation.modeAskLabel')}
+        />
+      </span>
+      {/* 发送键右侧接一截换档尾段：按主键发送，按尾段在聊天 / 答疑之间切换 */}
+      <span data-observation-send-group="true">
+        <Button type="submit" data-observation-send="true">
+          <ModeStack
+            mode={composerMode}
+            layerClassName="gap-2"
+            chat={
+              <>
+                <Send aria-hidden="true" />
+                {t('observation.send')}
+              </>
+            }
+            ask={
+              <>
+                <Sparkles aria-hidden="true" />
+                {t('observation.ask')}
+              </>
+            }
+          />
+        </Button>
+        <UiTooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              data-observation-mode-tail="true"
+              aria-label={t('observation.switchMode', {
+                mode:
+                  composerMode === 'ask'
+                    ? t('observation.modeChatLabel')
+                    : t('observation.modeAskLabel'),
+              })}
+              onClick={() => changeComposerMode(composerMode === 'ask' ? 'chat' : 'ask')}
+            >
+              <ArrowUpDown aria-hidden="true" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="top">
+            {t('observation.switchMode', {
+              mode:
+                composerMode === 'ask'
+                  ? t('observation.modeChatLabel')
+                  : t('observation.modeAskLabel'),
+            })}
+          </TooltipContent>
+        </UiTooltip>
+      </span>
+    </form>
   )
 }

@@ -396,13 +396,22 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
       return
     }
 
+    let scrollSaveTimer: ReturnType<typeof window.setTimeout> | null = null
     const handleScroll = () => {
-      sessionStorage.setItem(PLUGIN_MARKET_SCROLL_TOP_KEY, String(viewport.scrollTop))
+      if (scrollSaveTimer !== null) return
+      scrollSaveTimer = window.setTimeout(() => {
+        scrollSaveTimer = null
+        sessionStorage.setItem(PLUGIN_MARKET_SCROLL_TOP_KEY, String(viewport.scrollTop))
+      }, 200)
     }
 
     viewport.addEventListener('scroll', handleScroll, { passive: true })
     return () => {
       viewport.removeEventListener('scroll', handleScroll)
+      if (scrollSaveTimer !== null) {
+        window.clearTimeout(scrollSaveTimer)
+        scrollSaveTimer = null
+      }
     }
   }, [])
 

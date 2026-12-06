@@ -15,7 +15,6 @@ import './styles/management.css'
 import './styles/conversation.css'
 import './styles/mobile.css'
 import './styles/desktop-embedded.css'
-import './i18n'
 import { ElectronShell } from './components/electron/electron-shell'
 import { AnnouncerProvider } from './components/ui/announcer'
 import { AssetStoreProvider } from './components/asset-provider'
@@ -39,8 +38,12 @@ import { HostRuntimeObserver, HostVersionCompatibility } from './host/HostRuntim
 installMillenniumIconStyle()
 applyDesktopEmbedding()
 
+function initI18n(): Promise<unknown> {
+  return import('./i18n')
+}
+
 const root = createRoot(document.getElementById('root')!)
-void bootstrapHostRuntime()
+void Promise.all([initI18n(), bootstrapHostRuntime()])
   .then(() =>
     root.render(
       <StrictMode>

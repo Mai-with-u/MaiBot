@@ -718,14 +718,20 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     expect(screen.queryByText('晚饭计划')).not.toBeInTheDocument()
     expect(screen.getByText('午饭计划')).toBeInTheDocument()
 
+    const callsBeforeSearch = vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.length
     fireEvent.change(screen.getByPlaceholderText('搜索会话、文件名、模型或记录摘要'), {
       target: { value: '不存在的关键词' },
     })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(
+      vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.slice(callsBeforeSearch)
+    ).toHaveLength(0)
     await waitFor(() => {
       expect(lastFilesQuery()).toMatchObject({
         action: '午饭',
         search: '不存在的关键词',
         page: 1,
+        signal: expect.any(AbortSignal),
       })
     })
     expect(await screen.findByText('没有找到推理过程记录')).toBeInTheDocument()

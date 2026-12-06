@@ -635,6 +635,13 @@ describe('useModelConfig 任务配置与 embedding', () => {
     const { result, unmount } = await renderLoadedHook()
     expect(result.current.isModelUsed('chat')).toBe(true)
     expect(result.current.isModelUsed('ghost')).toBe(false)
+    expect(result.current.taskUsageMap.get('chat')).toEqual(['replyer', 'embedding'])
+    expect(result.current.taskUsageMap.has('ghost')).toBe(false)
+    expect(result.current.modelIndexMap.get(result.current.models[0])).toBe(0)
+    expect(result.current.providerSnapshot.apis.get('main')?.index).toBe(0)
+    expect(result.current.providerSnapshot.configs.get('spare')?.base_url).toBe(
+      'https://spare.example.com/v1'
+    )
 
     stubConfig({ model_task_config: null })
     const empty = await renderLoadedHook()

@@ -220,10 +220,9 @@ function clickLatestToastAction() {
   payload?.action?.props?.onClick?.()
 }
 
-function stubMatchMedia(matchesMinWidthLg: boolean) {
-  const original = window.matchMedia
-  window.matchMedia = ((query: string) => ({
-    matches: matchesMinWidthLg && query.includes('min-width: 1024px'),
+function matchMediaStub(matches: (query: string) => boolean): typeof window.matchMedia {
+  return ((query: string) => ({
+    matches: matches(query),
     media: query,
     onchange: null,
     addListener: () => undefined,
@@ -232,6 +231,14 @@ function stubMatchMedia(matchesMinWidthLg: boolean) {
     removeEventListener: () => undefined,
     dispatchEvent: () => false,
   })) as typeof window.matchMedia
+}
+
+function stubMatchMedia(matchesMinWidthLg: boolean) {
+  const original = window.matchMedia
+  window.matchMedia = matchMediaStub((query) => {
+    if (query.includes('min-width: 1024px')) return matchesMinWidthLg
+    return query.includes('min-width: 768px')
+  })
   return () => {
     window.matchMedia = original
   }
@@ -279,6 +286,7 @@ function extraVersions() {
 
 beforeEach(() => {
   routeState.searchStr = ''
+  window.matchMedia = matchMediaStub((query) => query.includes('min-width: 768px'))
   window.history.replaceState(null, '', '/config/model')
   localStorage.removeItem('maibot-model-task-guide-dismissed')
   installPointerCaptureStub()
@@ -812,7 +820,7 @@ describe('ModelConfigPage 特征化', () => {
     vi.mocked(configApi.getModelConfig).mockResolvedValue(timedConfig as never)
     await renderModelPage()
     await openConfigurationTab(user)
-    expect(screen.getAllByText('1 个价格时段')).toHaveLength(2)
+    expect(screen.getAllByText('1 个价格时段')).toHaveLength(1)
     expect(within(getModelTable()).getByRole('columnheader', { name: /^价格/ })).toBeInTheDocument()
     await user.click(within(getModelTable()).getByRole('button', { name: '编辑模型 gpt-4' }))
     const dialog = await screen.findByRole('dialog', { name: '编辑模型' })
@@ -979,7 +987,7 @@ describe('ModelConfigPage 特征化', () => {
     expect(savedConfig.models?.some((m) => m.name === 'gpt-4')).toBe(false)
   })
 
-  it('同时渲染移动端卡片和桌面端表格，并用响应式 class 切换', async () => {
+  it('按视口只挂载桌面表格或移动端卡片其中一套', async () => {
     const user = userEvent.setup()
     await renderModelPage()
     await openConfigurationTab(user)
@@ -987,12 +995,17 @@ describe('ModelConfigPage 特征化', () => {
     const tableSurface = document.querySelector('[data-model-config-table-surface="true"]')
     expect(tableSurface).toHaveClass('hidden', 'md:block')
     expectTableHasModel('gpt-4')
+    expect(document.querySelector('div.space-y-2\\.5.md\\:hidden')).not.toBeInTheDocument()
 
-    // 卡片标题用测试状态作为 aria-label，不能按 heading name=模型名查询
+    cleanup()
+    window.matchMedia = matchMediaStub(() => false)
+    await renderModelPage()
+    await user.click(screen.getByRole('tab', { name: /^模型库/ }))
     const cardList = document.querySelector('div.space-y-2\\.5.md\\:hidden')
     expect(cardList).toHaveClass('md:hidden')
     expect(cardList).toHaveTextContent('gpt-4')
     expect(within(cardList as HTMLElement).getByRole('button', { name: '编辑模型 gpt-4' })).toBeInTheDocument()
+    expect(document.querySelector('[data-model-config-table-surface="true"]')).not.toBeInTheDocument()
   })
 
   it('空厂商与空模型时展示侧栏全部入口和双视图空态', async () => {
@@ -1016,7 +1029,7 @@ describe('ModelConfigPage 特征化', () => {
     await openConfigurationTab(user)
     expect(within(document.querySelector<HTMLElement>('[data-config-field-path="api_providers"]')!).getByRole('button', { name: '全部' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /筛选厂商/ })).not.toBeInTheDocument()
-    expect(screen.getAllByText('暂无模型配置')).toHaveLength(2)
+    expect(screen.getAllByText('暂无模型配置')).toHaveLength(1)
     expect(screen.queryByRole('heading', { name: 'openai' })).not.toBeInTheDocument()
   })
 
@@ -1091,14 +1104,14 @@ describe('ModelConfigPage 特征化', () => {
     )
   })
 
-  it('搜索无匹配时卡片和表格都显示未找到，并给出结果计数', async () => {
+  it('搜索无匹配时当前视口的列表显示未找到，并给出结果计数', async () => {
     const user = userEvent.setup()
     await renderModelPage()
     await openConfigurationTab(user)
 
     await user.type(screen.getByRole('textbox', { name: '搜索模型' }), 'zzzz-missing')
     expect(screen.getByText('找到 0 个')).toBeInTheDocument()
-    expect(screen.getAllByText('未找到匹配的模型')).toHaveLength(2)
+    expect(screen.getAllByText('未找到匹配的模型')).toHaveLength(1)
   })
 
   it('模型列表首屏只展示 20 条，接近底部时再加载下一批', async () => {
@@ -1351,7 +1364,7 @@ describe('ModelConfigPage 特征化', () => {
     expect(await screen.findByText('确认批量删除')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '批量删除' }))
     await waitFor(() => expect(within(getModelTable()).queryByText('gpt-4')).not.toBeInTheDocument())
-    expect(screen.getAllByText('暂无模型配置')).toHaveLength(2)
+    expect(screen.getAllByText('暂无模型配置')).toHaveLength(1)
   })
 
   it('确认删除单个模型后从列表移除', async () => {

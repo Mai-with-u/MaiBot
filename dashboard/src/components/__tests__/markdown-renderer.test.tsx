@@ -1,4 +1,4 @@
-// @vitest-environment node
+import { render, waitFor } from '@testing-library/react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 
@@ -107,5 +107,21 @@ describe('MarkdownRenderer', () => {
     expect(html).toContain('prose prose-sm dark:prose-invert max-w-none custom-md')
     expect(html).toContain('<p class="my-2 leading-relaxed"')
     expect(html).toContain('一段正文</p>')
+  })
+
+  it('普通文本同步渲染且不插入 KaTeX', () => {
+    const html = renderToStaticMarkup(<MarkdownRenderer content="没有公式的正文" />)
+
+    expect(html).toContain('没有公式的正文')
+    expect(html).not.toContain('katex')
+  })
+
+  it('含公式时再加载 KaTeX', async () => {
+    const { container } = render(<MarkdownRenderer content={'能量 $E=mc^2$'} />)
+
+    expect(container.textContent).toContain('E=mc^2')
+    await waitFor(() => {
+      expect(container.querySelector('.katex')).not.toBeNull()
+    })
   })
 })

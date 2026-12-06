@@ -399,15 +399,36 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function eraseNicknamesFromText(text: string, nameMap: Map<string, string>): string {
-  return Array.from(nameMap.entries())
+interface NicknameEraser {
+  pattern: RegExp
+  replacements: Map<string, string>
+}
+
+const nicknameEraserCache = new WeakMap<Map<string, string>, NicknameEraser | null>()
+
+function nicknameEraserFor(nameMap: Map<string, string>): NicknameEraser | null {
+  const cached = nicknameEraserCache.get(nameMap)
+  if (cached !== undefined) return cached
+  const entries = Array.from(nameMap.entries())
     .filter(([name]) => name.length > 0)
-    .sort(([left], [right]) => right.length - left.length)
-    .reduce(
-      (current, [name, anonymousName]) =>
-        current.replace(new RegExp(escapeRegExp(name), 'g'), anonymousName),
-      text
-    )
+    .sort(([left], [right]) => right.length - left.length || (left < right ? -1 : left > right ? 1 : 0))
+  if (entries.length === 0) {
+    nicknameEraserCache.set(nameMap, null)
+    return null
+  }
+  const eraser: NicknameEraser = {
+    pattern: new RegExp(entries.map(([name]) => escapeRegExp(name)).join('|'), 'g'),
+    replacements: new Map(entries),
+  }
+  nicknameEraserCache.set(nameMap, eraser)
+  return eraser
+}
+
+function eraseNicknamesFromText(text: string, nameMap: Map<string, string>): string {
+  const eraser = nicknameEraserFor(nameMap)
+  if (!eraser) return text
+  eraser.pattern.lastIndex = 0
+  return text.replace(eraser.pattern, (matched) => eraser.replacements.get(matched) ?? matched)
 }
 
 function eraseNicknames(value: unknown, nameMap = new Map<string, string>()): unknown {
@@ -533,6 +554,7 @@ export function ReasoningProcessPage({
   const [session, setSession] = useState(initialSession)
   const [actionFilter, setActionFilter] = useState('')
   const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [page, setPage] = useState(1)
   const [targetStem, setTargetStem] = useState(initialTargetStem)
   const [refreshKey, setRefreshKey] = useState(0)
@@ -663,6 +685,12 @@ export function ReasoningProcessPage({
   }, [browsingStage, refreshKey])
 
   useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search), 280)
+    return () => window.clearTimeout(timer)
+  }, [search])
+
+  useEffect(() => {
+    const controller = new AbortController()
     let ignore = false
 
     async function loadFiles() {
@@ -674,12 +702,13 @@ export function ReasoningProcessPage({
           stage,
           session,
           action: actionFilter,
-          search,
+          search: debouncedSearch,
           targetStem,
           page,
           pageSize: PAGE_SIZE,
+          signal: controller.signal,
         })
-        if (ignore) return
+        if (ignore || controller.signal.aborted) return
         const targetItem = targetStem
           ? (data.items.find(
               (item) =>
@@ -721,17 +750,19 @@ export function ReasoningProcessPage({
           setTargetStem('')
         }
       } catch (err) {
-        if (!ignore) setError(err instanceof Error ? err.message : '加载推理过程失败')
+        if (ignore || controller.signal.aborted) return
+        setError(err instanceof Error ? err.message : '加载推理过程失败')
       } finally {
-        if (!ignore) setLoading(false)
+        if (!ignore && !controller.signal.aborted) setLoading(false)
       }
     }
 
     void loadFiles()
     return () => {
       ignore = true
+      controller.abort()
     }
-  }, [actionFilter, browsingStage, page, refreshKey, search, session, stage, targetStem])
+  }, [actionFilter, browsingStage, debouncedSearch, page, refreshKey, session, stage, targetStem])
 
   useEffect(() => {
     let ignore = false

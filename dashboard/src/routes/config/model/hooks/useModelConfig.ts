@@ -540,12 +540,44 @@ export function useModelConfig() {
     loadConfig()
   }, [loadConfig])
 
+  const providerSnapshot = useMemo(() => {
+    const configs = new Map<string, ProviderConfig>()
+    for (const provider of providerConfigs) {
+      configs.set(provider.name, provider)
+    }
+    const apis = new Map<string, { provider: APIProvider; index: number }>()
+    apiProviders.forEach((provider, index) => {
+      apis.set(provider.name, { provider, index })
+    })
+    return { configs, apis }
+  }, [apiProviders, providerConfigs])
+
+  const modelIndexMap = useMemo(() => {
+    const indexes = new Map<ModelInfo, number>()
+    models.forEach((item, index) => {
+      if (!indexes.has(item)) indexes.set(item, index)
+    })
+    return indexes
+  }, [models])
+
+  const taskUsageMap = useMemo(() => {
+    const usage = new Map<string, string[]>()
+    if (!taskConfig) return usage
+    for (const [taskName, task] of Object.entries(taskConfig)) {
+      if (taskName === 'web_search' || !task?.model_list) continue
+      for (const modelName of task.model_list) {
+        const tasks = usage.get(modelName)
+        if (tasks) tasks.push(taskName)
+        else usage.set(modelName, [taskName])
+      }
+    }
+    return usage
+  }, [taskConfig])
+
   // 获取指定提供商的配置
   const getProviderConfig = useCallback(
-    (providerName: string): ProviderConfig | undefined => {
-      return providerConfigs.find((p) => p.name === providerName)
-    },
-    [providerConfigs]
+    (providerName: string): ProviderConfig | undefined => providerSnapshot.configs.get(providerName),
+    [providerSnapshot]
   )
 
   // ---- 提供商状态同步 / 级联删除 ----
@@ -1615,10 +1647,13 @@ export function useModelConfig() {
       if (prev.size === filteredModels.length) {
         return new Set()
       }
-      const allIndices = filteredModels.map((fm) => models.findIndex((m) => m === fm))
+      const allIndices = filteredModels.flatMap((fm) => {
+        const index = modelIndexMap.get(fm)
+        return index === undefined ? [] : [index]
+      })
       return new Set(allIndices)
     })
-  }, [filteredModels, models])
+  }, [filteredModels, modelIndexMap])
 
   // 打开批量删除确认对话框
   const openBatchDeleteDialog = useCallback(() => {
@@ -1706,11 +1741,8 @@ export function useModelConfig() {
 
   // 检查模型是否被任务使用
   const isModelUsed = useCallback(
-    (modelName: string): boolean => {
-      if (!taskConfig) return false
-      return Object.entries(taskConfig).some(([name, task]) => name !== 'web_search' && task?.model_list?.includes(modelName))
-    },
-    [taskConfig]
+    (modelName: string): boolean => (taskUsageMap.get(modelName)?.length ?? 0) > 0,
+    [taskUsageMap]
   )
 
   const saveWebConfig = useCallback(async (next: WebSearchConfig) => {
@@ -1823,6 +1855,9 @@ export function useModelConfig() {
     setJumpToPage,
     handleJumpToPage,
     isModelUsed,
+    providerSnapshot,
+    modelIndexMap,
+    taskUsageMap,
     // embedding 警告
     embeddingWarning,
   }
