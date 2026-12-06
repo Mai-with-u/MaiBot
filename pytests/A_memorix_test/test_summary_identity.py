@@ -2,6 +2,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import json
@@ -10,7 +11,10 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import Session, SQLModel, create_engine
 import pytest
 
+from src.A_memorix.core.embedding.api_adapter import EmbeddingAPIAdapter
+from src.A_memorix.core.storage.graph_store import GraphStore
 from src.A_memorix.core.storage.metadata_store import MetadataStore
+from src.A_memorix.core.storage.vector_store import VectorStore
 from src.A_memorix.core.utils.summary_identity import SummaryIdentityContext
 from src.A_memorix.core.utils.person_profile_service import PersonProfileService
 from src.chat.message_receive.message import MsgIDMapping, SessionMessage
@@ -346,7 +350,7 @@ async def test_sender_identity_registration_uses_sender_id_not_group_session(mon
         flow, "global_config", SimpleNamespace(a_memorix=SimpleNamespace(plugin=SimpleNamespace(enabled=True)))
     )
     item = message("1001", "当前名", "我住杭州")
-    item.session = SimpleNamespace(user_id=None, group_id="g1")
+    cast(Any, item).session = SimpleNamespace(user_id=None, group_id="g1")
     await flow.MemoryAutomationService._observe_sender_identity(item)
     register.assert_awaited_once_with(
         action="observe_identity",
@@ -392,10 +396,10 @@ async def test_importer_rejects_invalid_identity_contract_before_any_paragraph_w
 
     store, _ = identity_store
     importer = importer_module.SummaryImporter(
-        vector_store=None,
-        graph_store=None,
+        vector_store=cast(VectorStore, None),
+        graph_store=cast(GraphStore, None),
         metadata_store=store,
-        embedding_manager=None,
+        embedding_manager=cast(EmbeddingAPIAdapter, None),
         plugin_config={"summarization": {"model_name": ["memory"]}},
     )
     importer._ensure_runtime_self_check = AsyncMock(return_value=(True, ""))
@@ -408,25 +412,22 @@ async def test_importer_rejects_invalid_identity_contract_before_any_paragraph_w
     monkeypatch.setattr(
         importer_module.llm_api, "get_available_models", lambda: {"memory": TaskConfig(model_list=["fake"])}
     )
-    monkeypatch.setattr(
-        importer_module.llm_api,
-        "generate",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                success=True,
-                completion=SimpleNamespace(
-                    response=json.dumps(
-                        {
-                            "summary": "[U99]住杭州",
-                            "entities": ["[U99]"],
-                            "relations": [],
-                            "facts": [{"fact_id": "f1", "text": "[U99]住杭州", "image_evidence": []}],
-                        }
-                    )
-                ),
-            )
-        ),
+    generate = AsyncMock(
+        return_value=SimpleNamespace(
+            success=True,
+            completion=SimpleNamespace(
+                response=json.dumps(
+                    {
+                        "summary": "[U99]住杭州",
+                        "entities": ["[U99]"],
+                        "relations": [],
+                        "facts": [{"fact_id": "f1", "text": "[U99]住杭州", "image_evidence": []}],
+                    }
+                )
+            ),
+        )
     )
+    monkeypatch.setattr(importer_module.llm_api, "generate", generate)
     if legacy_template:
         monkeypatch.setattr(
             importer_module, "load_prompt_template", lambda name: SimpleNamespace(template="旧模板仅有 {chat_history}")
@@ -435,6 +436,6 @@ async def test_importer_rejects_invalid_identity_contract_before_any_paragraph_w
     assert not result.success
     assert ("identity_catalog" if legacy_template else "未登记") in result.detail
     if legacy_template:
-        importer_module.llm_api.generate.assert_not_awaited()
+        generate.assert_not_awaited()
     importer._execute_import.assert_not_awaited()
     assert store.get_paragraphs_by_source("chat_summary:existing-real-session") == []
