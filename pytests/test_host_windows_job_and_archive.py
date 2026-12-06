@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import List
+from typing import Any, List
 
 import ctypes
 import errno
@@ -26,7 +26,7 @@ class _Kernel:
     def OpenProcess(self, _access: int, _inherit: bool, _pid: int) -> int:
         return self.open_result
 
-    def IsProcessInJob(self, _process: int, _job: int, result: ctypes._CArgObject) -> bool:
+    def IsProcessInJob(self, _process: int, _job: int, result: Any) -> bool:
         from ctypes import wintypes
 
         ctypes.cast(result, ctypes.POINTER(wintypes.BOOL))[0] = self.in_job

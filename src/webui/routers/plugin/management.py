@@ -572,11 +572,8 @@ async def uninstall_plugin(
 @router.post("/update")
 async def update_plugin(
     request: UpdatePluginRequest,
-    http_request: Optional[Request] = None,
+    http_request: Request,
 ) -> Dict[str, Any]:
-    if http_request is None:
-        return await _perform_update_plugin(request)
-
     async def watch_disconnect() -> None:
         # 请求体已由 FastAPI 解析完毕，此处直接等待 ASGI 断开事件。
         while True:

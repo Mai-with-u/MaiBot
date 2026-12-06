@@ -1,0 +1,123 @@
+name: Python CI
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+  push:
+    branches:
+      - dev
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: python-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  UV_INDEX: https://pypi.org/simple
+
+jobs:
+  changes:
+    name: Detect Python Changes
+    runs-on: ubuntu-24.04
+    outputs:
+      python: ${{ steps.filter.outputs.python }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+
+      - name: Check changed paths
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)
+          if printf '%s\n' "$CHANGED" | grep -E '(^|/)(pyproject\.toml|requirements\.txt|uv\.lock|\.?ruff\.toml|setup\.py|MANIFEST\.in)$|\.py$|^(src|prompts|locales|config|pytests|\.github/scripts)/|^\.github/workflows/python-ci\.yml$' > /dev/null; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "python=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  lint-and-deps:
+    name: Lint & Dependency Sync
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Check pyproject.toml and requirements.txt sync
+        run: uv run --isolated --no-project --with packaging python .github/scripts/check_dependencies_sync.py
+
+      - uses: astral-sh/ruff-action@v3
+        with:
+          version: "0.15.11"
+          args: "check --output-format=github"
+
+  pytest:
+    name: Pytest Suite
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install project and dev dependencies
+        run: uv sync --group dev
+
+      - name: Run full pytest suite
+        run: uv run pytest -q pytests/ .github/scripts/test_check_dependencies_sync.py .github/scripts/test_pet_client_release.py
+
+  python-ci:
+    name: Python CI
+    needs: [changes, lint-and-deps, pytest]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify required Python CI jobs
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          LINT_RESULT: ${{ needs.lint-and-deps.result }}
+          PYTEST_RESULT: ${{ needs.pytest.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} lint-and-deps=${LINT_RESULT} pytest=${PYTEST_RESULT}"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "路径变更检测失败" >&2
+            exit 1
+          fi
+          for result in "$LINT_RESULT" "$PYTEST_RESULT"; do
+            if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+              echo "Python CI 子任务未通过: $result" >&2
+              exit 1
+            fi
+          done

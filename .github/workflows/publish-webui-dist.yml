@@ -30,11 +30,25 @@ jobs:
         with:
           bun-version: "1.2.1"
 
+      - name: Install dashboard dependencies
+        working-directory: dashboard
+        run: bash ../.github/scripts/install_dashboard_dependencies.sh
+
+      - name: Type check dashboard
+        working-directory: dashboard
+        run: bun run typecheck
+
+      - name: Lint dashboard
+        working-directory: dashboard
+        run: bun run lint
+
+      - name: Test dashboard
+        working-directory: dashboard
+        run: bun run test:run
+
       - name: Build dashboard
         working-directory: dashboard
-        run: |
-          bash ../.github/scripts/install_dashboard_dependencies.sh
-          bun run build
+        run: bun run build
 
       - name: Prepare dist package
         id: package_version
