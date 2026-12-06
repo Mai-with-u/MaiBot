@@ -146,9 +146,7 @@ export async function resetPluginConfig(
 /**
  * 切换插件启用状态
  */
-export async function togglePlugin(
-  pluginId: string
-): Promise<{
+export async function togglePlugin(pluginId: string): Promise<{
   success: boolean
   enabled: boolean
   message: string
