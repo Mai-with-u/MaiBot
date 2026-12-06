@@ -356,10 +356,14 @@ class PersonFactWritebackService:
 
     @staticmethod
     def _extract_message_timestamp(message: Any) -> float | None:
-        raw_timestamp = getattr(message, "timestamp", None)
-        if hasattr(raw_timestamp, "timestamp") and callable(raw_timestamp.timestamp):
+        raw_timestamp: Any = message.timestamp
+        if isinstance(raw_timestamp, datetime):
+            return raw_timestamp.timestamp()
+        timestamp_method: Any = raw_timestamp.timestamp if hasattr(raw_timestamp, "timestamp") else None
+        if callable(timestamp_method):
             try:
-                return float(raw_timestamp.timestamp())
+                called: Any = timestamp_method()
+                return float(called)
             except Exception:
                 return None
         if isinstance(raw_timestamp, (int, float)):
@@ -679,13 +683,9 @@ class ChatSummaryWritebackService:
     async def _load_last_trigger_message_count(self, *, session_id: str, total_message_count: int) -> int:
         """从已落库的聊天摘要恢复触发游标，避免服务重启后重复摘要。"""
         try:
-            runtime_manager = getattr(memory_service_module, "a_memorix_host_service", None)
-            ensure_kernel = getattr(runtime_manager, "_ensure_kernel", None)
-            if not callable(ensure_kernel):
-                return 0
-
-            kernel = await ensure_kernel()
-            metadata_store = getattr(kernel, "metadata_store", None)
+            runtime_manager = memory_service_module.a_memorix_host_service
+            kernel = await runtime_manager._ensure_kernel()
+            metadata_store = kernel.metadata_store
             if metadata_store is None:
                 return 0
 
@@ -778,12 +778,14 @@ class ChatSummaryWritebackService:
 
     @staticmethod
     def _extract_message_timestamp(message: Any) -> float | None:
-        raw_timestamp = getattr(message, "timestamp", None)
+        raw_timestamp: Any = message.timestamp
         if isinstance(raw_timestamp, datetime):
             return raw_timestamp.timestamp()
-        if hasattr(raw_timestamp, "timestamp") and callable(raw_timestamp.timestamp):
+        timestamp_method: Any = raw_timestamp.timestamp if hasattr(raw_timestamp, "timestamp") else None
+        if callable(timestamp_method):
             try:
-                return float(raw_timestamp.timestamp())
+                called: Any = timestamp_method()
+                return float(called)
             except Exception:
                 return None
         if isinstance(raw_timestamp, (int, float)):
@@ -1019,7 +1021,10 @@ class ImageMemoryWritebackService:
         in_memory_count = 0 if state is None else state.last_trigger_message_count
         runtime_manager = memory_service_module.a_memorix_host_service
         kernel = await runtime_manager._ensure_kernel()
-        checkpoint_count = await asyncio.to_thread(kernel.metadata_store.get_summary_checkpoint_count, chat_id)
+        metadata_store = kernel.metadata_store
+        if metadata_store is None:
+            raise RuntimeError("记忆元数据存储尚未就绪")
+        checkpoint_count = await asyncio.to_thread(metadata_store.get_summary_checkpoint_count, chat_id)
         return max(in_memory_count, checkpoint_count)
 
     @staticmethod

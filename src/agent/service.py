@@ -188,7 +188,8 @@ class AgentService:
                     await self._turn_task
                     self.error = ""
                 except asyncio.CancelledError:
-                    if asyncio.current_task().cancelling():
+                    current = asyncio.current_task()
+                    if current is None or current.cancelling():
                         raise
                 finally:
                     self._turn_task = None

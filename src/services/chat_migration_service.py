@@ -237,7 +237,10 @@ async def recover(job_id: str) -> Dict[str, Any]:
     job = await asyncio.to_thread(store.get, job_id)
     if job_id in running or job["status"] in {"preview", "completed", "failed"}:
         raise ValueError("该任务不需要恢复或仍在执行")
-    running[job_id] = asyncio.current_task()
+    task = asyncio.current_task()
+    if task is None:
+        raise RuntimeError("聊天迁移恢复必须在任务中执行")
+    running[job_id] = task
     try:
         if job["payload"].get("database_committed"):
             await finalize(job_id)

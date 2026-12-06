@@ -12,7 +12,7 @@ import json
 import re
 
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI, AsyncStream, DefaultAsyncHttpxClient
-from openai._types import Omit, omit
+from openai._types import Omit, RequestOptions, omit
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionAssistantMessageParam,
@@ -413,6 +413,8 @@ def _convert_user_message_content(message: UserMessageItem) -> str | List[ChatCo
             if part.text.strip():
                 content.append(_build_text_content_part(part.text))
             continue
+        if not isinstance(part, ContextImagePart):
+            raise ValueError("用户消息仅支持文本和图片片段")
 
         normalized_image = _normalize_image_part_for_openai(part)
         if normalized_image is None:
@@ -1369,7 +1371,6 @@ def _default_normal_response_parser(
     )
 
 
-@client_registry.register_client_class("openai")
 class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletion]):
     """OpenAI 兼容客户端。"""
 
@@ -1893,7 +1894,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 "payload": build_native_image_embedding_diagnostic_payload(native_request.payload),
             },
         }
-        options: Dict[str, Any] = {}
+        options: RequestOptions = {}
         request_headers = self._build_request_headers(native_request.extra_headers)
         if request_headers:
             options["headers"] = request_headers
@@ -2076,11 +2077,14 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         else:
             raise ValueError(f"不支持的语音合成模型：{model}")
         endpoint = path if self.client.base_url.path.rstrip("/").endswith("/v1") else "/v1" + path
+        speech_headers = self._build_request_headers({"Accept": "audio/wav"})
+        if speech_headers is None:
+            raise RuntimeError("语音合成请求头为空")
         response = await self.client.post(
             endpoint,
             cast_to=Response,
             body=body,
-            options={"headers": self._build_request_headers({"Accept": "audio/wav"})},
+            options={"headers": speech_headers},
         )
         audio = response.content
         if len(audio) <= 44 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
@@ -2234,3 +2238,6 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             List[str]: 当前客户端支持的图片格式列表。
         """
         return ["jpg", "jpeg", "png", "webp", "gif"]
+
+
+client_registry.register_client_class("openai")(OpenaiClient)

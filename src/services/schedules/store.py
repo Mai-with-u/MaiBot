@@ -235,7 +235,10 @@ class TodoStore:
             raise ValueError("图片标识无效")
         raw = (directory / image_id).read_bytes()
         with Image.open(BytesIO(raw)) as image:
-            mime = Image.MIME[image.format]
+            image_format = image.format
+            if image_format is None:
+                raise ValueError("无法识别图片格式")
+            mime = Image.MIME[image_format]
         return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
 
     def claim_due(self, kind: Optional[str] = None) -> List[Dict[str, Any]]:

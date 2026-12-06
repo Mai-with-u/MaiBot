@@ -696,17 +696,15 @@ def _aggregate_usage_events_by_call_site(
             str(event.get("request_type") or ""),
             str(event.get("model_name") or ""),
         )
-        key = (
-            *base_key,
-            _normalize_session_id(str(event.get("session_id") or "")),
-        ) if include_session else base_key
+        session_id = _normalize_session_id(str(event.get("session_id") or "")) if include_session else ""
+        key = (*base_key, session_id) if include_session else base_key
         item = grouped.setdefault(
             key,
             {
                 "task_name": key[0],
                 "request_type": key[1],
                 "model_name": key[2],
-                "session_id": key[3] if include_session else "",
+                "session_id": session_id,
                 "calls": 0,
                 "prompt_cache_hit_tokens": 0,
                 "prompt_cache_miss_tokens": 0,

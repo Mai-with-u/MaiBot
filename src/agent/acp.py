@@ -105,11 +105,18 @@ class ACPConnection:
         executable = await asyncio.to_thread(shutil.which, command, path=process_env.get("PATH"))
         if executable is None:
             raise FileNotFoundError(f"找不到 ACP 启动程序：{command}")
-        options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
-        self.process = await asyncio.create_subprocess_exec(
-            executable, *args, cwd=cwd, env=process_env, stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024, **options,
-        )
+        if os.name == "nt":
+            self.process = await asyncio.create_subprocess_exec(
+                executable, *args, cwd=cwd, env=process_env, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        else:
+            self.process = await asyncio.create_subprocess_exec(
+                executable, *args, cwd=cwd, env=process_env, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024,
+                start_new_session=True,
+            )
         self.stdout, self.stdin = self.process.stdout, self.process.stdin
         self._reader = asyncio.create_task(self._read(), name="agent.acp.read")
         self._stderr = asyncio.create_task(self._read_errors(), name="agent.acp.stderr")
@@ -168,14 +175,21 @@ class ACPConnection:
                 future.cancel()
 
     async def _read_errors(self) -> None:
-        while line := await self.process.stderr.readline():
+        process = self.process
+        if process is None or process.stderr is None:
+            raise RuntimeError("ACP 进程 stderr 未就绪")
+        stderr = process.stderr
+        while line := await stderr.readline():
             text = line.decode("utf-8", errors="replace").rstrip()
             self._errors.append(text)
             logger.info("ACP stderr: %s", text)
 
     async def _read(self) -> None:
+        stdout = self.stdout
+        if stdout is None:
+            raise RuntimeError("ACP stdout 未就绪")
         try:
-            while line := await self.stdout.readline():
+            while line := await stdout.readline():
                 try:
                     message = json.loads(line)
                 except json.JSONDecodeError as exc:

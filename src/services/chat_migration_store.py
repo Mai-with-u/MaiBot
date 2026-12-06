@@ -466,12 +466,15 @@ class MigrationStore:
                             target_key = str(existing.get("id", existing.get("group_id", "")))
                         else:
                             result = conn.execute(table.insert().values(**row))
-                            target_key = str(result.inserted_primary_key[0])
+                            inserted_key = result.inserted_primary_key
+                            if inserted_key is None:
+                                raise RuntimeError(f"迁移插入 {name} 未返回主键")
+                            target_key = str(inserted_key[0])
                             if name == "jargons" and "scope_id" in row:
                                 conn.exec_driver_sql(
                                     """INSERT INTO jargon_evidence_links
                                     SELECT ?, record_id FROM jargon_evidence_links WHERE jargon_id=?""",
-                                    (result.inserted_primary_key[0], original["id"]),
+                                    (inserted_key[0], original["id"]),
                                 )
                             counts[name] += 1
                     values = {

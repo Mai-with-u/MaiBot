@@ -140,7 +140,7 @@ async def _generate_planner_response(
         load_prompt, "agent_planner",
     )
     manifest = desktop_manifest(config)
-    identity = {"connection": config.connection, "cwd": str(cwd)}
+    identity: Dict[str, Any] = {"connection": config.connection, "cwd": str(cwd)}
     if config.acp_remote_cwd:
         identity["remote_cwd"] = remote_cwd
     if config.connection == "dsh_desktop":
@@ -163,10 +163,15 @@ async def _generate_planner_response(
         capabilities = await connection.initialize(config, cwd, "maibot-planner", mcp_port=mcp.port)
         if "resume" not in capabilities.get("sessionCapabilities", {}):
             raise ValueError("外接 Planner 需要 session/resume 能力以恢复持久会话")
-        session_id = state.data.get("session_id")
-        session = await connection.open_session(remote_cwd, mount, session_id, config.acp_timeout)
-        external_session = session_id if session_id else session["sessionId"]
-        if not session_id:
+        stored_session_id = state.data.get("session_id")
+        if stored_session_id is not None and not isinstance(stored_session_id, str):
+            raise ValueError("外接 Planner 会话 ID 类型不合法")
+        session = await connection.open_session(remote_cwd, mount, stored_session_id, config.acp_timeout)
+        resolved_session = stored_session_id if stored_session_id else session["sessionId"]
+        if not isinstance(resolved_session, str) or not resolved_session:
+            raise ValueError("外接 Planner 未返回会话 ID")
+        external_session = resolved_session
+        if not stored_session_id:
             state.data.update(session_id=external_session, identity=identity)
             await state.save()
 

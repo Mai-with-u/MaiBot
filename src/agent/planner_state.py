@@ -57,7 +57,10 @@ class PlannerState:
         await run_sync_work(write)
 
     def bind(self) -> None:
-        _active[str(self.path)] = asyncio.current_task()
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("外接 Planner 状态必须在任务中绑定")
+        _active[str(self.path)] = task
 
     def unbind(self) -> None:
         _active.pop(str(self.path), None)

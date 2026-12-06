@@ -1,5 +1,3 @@
-# ruff: noqa: B025
-
 from typing import Any, AsyncIterator, Callable, Coroutine, Dict, List, Optional, Tuple, cast
 
 import asyncio
@@ -27,6 +25,7 @@ from google.genai.types import (
     EmbedContentResponse,
     FunctionCall,
     FunctionCallingConfig,
+    FunctionCallingConfigMode,
     FunctionDeclaration,
     FunctionResponse,
     GenerateContentConfig,
@@ -817,13 +816,8 @@ class GeminiClient(AdapterClient[AsyncIterator[GenerateContentResponse], Generat
 
     async def aclose(self) -> None:
         """关闭 Gemini 同步客户端与异步传输。"""
-        close = getattr(self.client, "close", None)
-        if callable(close):
-            close()
-        aio_client = getattr(self.client, "aio", None)
-        aio_close = getattr(aio_client, "aclose", None) if aio_client is not None else None
-        if callable(aio_close):
-            await aio_close()
+        self.client.close()
+        await self.client.aio.aclose()
 
     def _save_failed_snapshot(
         self,
@@ -1080,7 +1074,9 @@ class GeminiClient(AdapterClient[AsyncIterator[GenerateContentResponse], Generat
                 enable_google_search=enable_google_search,
             )
             if request.tool_choice == "none":
-                generation_config.tool_config = ToolConfig(function_calling_config=FunctionCallingConfig(mode="NONE"))
+                generation_config.tool_config = ToolConfig(
+                    function_calling_config=FunctionCallingConfig(mode=FunctionCallingConfigMode.NONE)
+                )
             snapshot_provider_request["request_kwargs"] = {
                 "config": generation_config,
                 "contents": contents,
@@ -1184,12 +1180,6 @@ class GeminiClient(AdapterClient[AsyncIterator[GenerateContentResponse], Generat
             if wrapped_error is exc:
                 raise
             raise wrapped_error from exc
-        except (UnknownFunctionCallArgumentError, UnsupportedFunctionError, FunctionInvocationError) as exc:
-            raise RespParseException(None, f"Gemini 工具调用参数错误: {exc}") from exc
-        except EmptyResponseException:
-            raise
-        except Exception as exc:
-            raise NetworkConnectionError(str(exc)) from exc
 
     async def _execute_embedding_request(
         self,

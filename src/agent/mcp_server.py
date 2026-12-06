@@ -45,14 +45,20 @@ class ToolMCPServer:
         @server.list_tools()
         async def list_tools() -> List[types.Tool]:
             specs = await provider.list_tools(ToolAvailabilityContext(session_id=self.session_id))
-            return [types.Tool(name=spec.name, description=spec.description, inputSchema=spec.parameters_schema) for spec in specs]
+            tools: List[types.Tool] = []
+            for spec in specs:
+                schema = spec.parameters_schema
+                if schema is None:
+                    raise ValueError(f"工具 {spec.name} 缺少参数 schema")
+                tools.append(types.Tool(name=spec.name, description=spec.description, inputSchema=schema))
+            return tools
 
         @server.call_tool()
         async def call_tool(name: str, arguments: Dict[str, Any]) -> types.CallToolResult:
             result = await provider.invoke(
                 ToolInvocation(name, arguments), ToolExecutionContext(session_id=self.session_id),
             )
-            content = [types.TextContent(type="text", text=result.get_history_content())]
+            content: List[types.ContentBlock] = [types.TextContent(type="text", text=result.get_history_content())]
             content.extend(types.ImageContent(type="image", data=item.data, mimeType=item.mime_type)
                            for item in result.content_items if item.content_type == "image")
             return types.CallToolResult(content=content, isError=not result.success)
@@ -91,13 +97,15 @@ class ToolMCPServer:
                 yield
 
         app = Starlette(routes=[Route("/mcp", AuthorizedEndpoint(), methods=["GET", "POST", "DELETE"])], lifespan=lifespan)
-        self.server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, log_level="warning", ws="none"))
-        self.task = asyncio.create_task(self.server.serve(sockets=[sock]), name="agent.mcp")
+        server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, log_level="warning", ws="none"))
+        task = asyncio.create_task(server.serve(sockets=[sock]), name="agent.mcp")
+        self.server = server
+        self.task = task
         try:
-            async def ready():
-                while not self.server.started:
-                    if self.task.done():
-                        await self.task
+            async def ready() -> None:
+                while not server.started:
+                    if task.done():
+                        await task
                         raise RuntimeError("外接 Agent MCP 服务未能启动")
                     await asyncio.sleep(0.01)
             await asyncio.wait_for(ready(), self.timeout)

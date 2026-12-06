@@ -60,8 +60,7 @@ def verify_direct_person_fact(
         return False
     message = messages[0]
     platform = str(message.platform or "").strip()
-    user_info = message.message_info.user_info if message.message_info else None
-    user_id = str(user_info.user_id if user_info else message.user_id or "").strip()
+    user_id = str(message.message_info.user_info.user_id).strip()
     if not platform or not user_id or is_bot_self(platform, user_id) or get_person_id(platform, user_id) != person_id:
         return False
     message_text = unicodedata.normalize("NFKC", str(message.processed_plain_text or "")).casefold()

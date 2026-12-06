@@ -3,11 +3,12 @@
 from contextlib import contextmanager
 from threading import RLock
 from time import time
-from typing import Any, Dict, Iterator, List, Literal, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Literal, Optional, Set, Tuple, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import delete, update
+from sqlalchemy.engine import CursorResult
 from sqlmodel import Session, col, select
 
 import json
@@ -84,7 +85,9 @@ def _load_snapshot() -> None:
 
 
 def _read_groups(session: Session) -> List[Dict[str, Any]]:
-    groups = session.exec(select(SharingGroup).order_by(SharingGroup.created_at, SharingGroup.id)).all()
+    groups = session.exec(
+        select(SharingGroup).order_by(col(SharingGroup.created_at), col(SharingGroup.id))
+    ).all()
     members = session.exec(select(SharingGroupMember)).all()
     rules = session.exec(select(SharingGroupRule)).all()
     capabilities = session.exec(select(SharingGroupCapability)).all()
@@ -394,7 +397,7 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
             else:
                 statement = (
                     update(SharingGroup)
-                    .where(SharingGroup.id == group_id, SharingGroup.revision == data.revision)
+                    .where(col(SharingGroup.id) == group_id, col(SharingGroup.revision) == data.revision)
                     .values(
                         name=data.name,
                         color=data.color,
@@ -404,10 +407,11 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
                         revision=SharingGroup.revision + 1,
                     )
                 )
-                if session.execute(statement).rowcount != 1:
+                updated = session.execute(statement)
+                if cast(CursorResult[Any], updated).rowcount != 1:
                     raise ValueError("相通组已被修改，请刷新后重试")
             for model in (SharingGroupMember, SharingGroupRule, SharingGroupCapability):
-                session.execute(delete(model).where(model.group_id == group_id))
+                session.execute(delete(model).where(col(model.group_id) == group_id))
             for session_id in data.member_ids:
                 session.add(SharingGroupMember(group_id=group_id, session_id=session_id, created_at=now))
             for rule in data.rules:
@@ -427,7 +431,11 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
             if not (data.enabled and data.capabilities.get("jargon")):
                 session.exec(
                     update(Jargon)
-                    .where(Jargon.scope_kind == "group", Jargon.scope_id == group_id, col(Jargon.archived).is_(False))
+                    .where(
+                        col(Jargon.scope_kind) == "group",
+                        col(Jargon.scope_id) == group_id,
+                        col(Jargon.archived).is_(False),
+                    )
                     .values(archived=True, revision=Jargon.revision + 1)
                 )
         _load_snapshot()
@@ -447,11 +455,15 @@ def delete_group(group_id: str, revision: int) -> None:
             current = next(item for item in _read_groups(session) if item["id"] == group_id)
             members = _departing_scope_members(session, current)
             for model in (SharingGroupMember, SharingGroupRule, SharingGroupCapability):
-                session.execute(delete(model).where(model.group_id == group_id))
+                session.execute(delete(model).where(col(model.group_id) == group_id))
             _transfer_changed_members(session, group_id, set(), members, was_global=_global_jargon(current))
             session.exec(
                 update(Jargon)
-                .where(Jargon.scope_kind == "group", Jargon.scope_id == group_id, col(Jargon.archived).is_(False))
+                .where(
+                    col(Jargon.scope_kind) == "group",
+                    col(Jargon.scope_id) == group_id,
+                    col(Jargon.archived).is_(False),
+                )
                 .values(archived=True, revision=Jargon.revision + 1)
             )
             session.delete(group)
