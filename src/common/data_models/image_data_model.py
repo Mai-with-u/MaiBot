@@ -141,7 +141,7 @@ class BaseImageDataModel(BaseDatabaseDataModel[Images]):
             else:
                 image_bytes = self.image_bytes
 
-            self.image_bytes = image_bytes
+            # 磁盘读出的字节只用于计算哈希和格式，不留在对象上。
             self.file_hash = hashlib.sha256(image_bytes).hexdigest()
             logger.debug(f"[初始化] {self.file_name} 计算哈希值成功: {self.file_hash}")
 
@@ -171,6 +171,7 @@ class MaiEmoji(BaseImageDataModel):
     def __init__(self, full_path: str | Path, image_bytes: Optional[bytes] = None):
         self.description: str = ""
         self.emotion: List[str] = []
+        self.normalized_emotions: List[str] = []
         self.query_count = 0
         self.register_time: Optional[datetime] = None
         self.last_used_time: Optional[datetime] = None

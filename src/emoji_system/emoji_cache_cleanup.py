@@ -83,13 +83,14 @@ def _resolve_path(path_text: str | None) -> Path | None:
         return None
 
 
-def _resolve_cache_emoji_path(path_text: str | None) -> Path | None:
+def _resolve_cache_emoji_path(path_text: str | None, emoji_root: Path | None = None) -> Path | None:
     path = _resolve_path(path_text)
     if path is None or path.suffix.lower() not in _CACHE_EMOJI_EXTENSIONS:
         return None
 
+    root = emoji_root if emoji_root is not None else EMOJI_DIR.resolve()
     try:
-        path.relative_to(EMOJI_DIR.resolve())
+        path.relative_to(root)
     except (OSError, RuntimeError, ValueError):
         return None
     return path
@@ -108,18 +109,19 @@ def _cleanup_unregistered_emoji_files(
 ) -> EmojiCacheCleanupResult:
     result = EmojiCacheCleanupResult()
     processed_records = 0
+    emoji_root = EMOJI_DIR.resolve()
     registered_paths = _get_registered_emoji_paths()
 
     with get_db_session() as session:
-        statement = select(Images).where(col(Images.image_type) == ImageType.EMOJI)
+        statement = select(Images).where(
+            col(Images.image_type) == ImageType.EMOJI,
+            col(Images.is_registered).is_(False),
+        )
         for record in session.exec(statement).yield_per(100):
             if processed_records >= batch_size:
                 break
-            if record.is_registered:
-                result.skipped_registered_files += 1
-                continue
 
-            cache_path = _resolve_cache_emoji_path(record.full_path)
+            cache_path = _resolve_cache_emoji_path(record.full_path, emoji_root)
             file_exists = _record_file_exists(record)
 
             if record.no_file_flag:
@@ -165,12 +167,13 @@ def _cleanup_unregistered_emoji_files(
 
 def _get_registered_emoji_paths() -> set[Path]:
     paths: set[Path] = set()
+    emoji_root = EMOJI_DIR.resolve()
     with get_db_session(auto_commit=False) as session:
         statement = select(Images.full_path).where(
             (col(Images.image_type) == ImageType.EMOJI) & (col(Images.is_registered).is_(True))
         )
         for full_path in session.exec(statement).all():
-            cache_path = _resolve_cache_emoji_path(full_path)
+            cache_path = _resolve_cache_emoji_path(full_path, emoji_root)
             if cache_path is not None:
                 paths.add(cache_path)
     return paths
@@ -178,10 +181,11 @@ def _get_registered_emoji_paths() -> set[Path]:
 
 def _get_tracked_emoji_paths() -> set[Path]:
     paths: set[Path] = set()
+    emoji_root = EMOJI_DIR.resolve()
     with get_db_session(auto_commit=False) as session:
         statement = select(Images.full_path).where(col(Images.image_type) == ImageType.EMOJI)
         for full_path in session.exec(statement).all():
-            cache_path = _resolve_cache_emoji_path(full_path)
+            cache_path = _resolve_cache_emoji_path(full_path, emoji_root)
             if cache_path is not None:
                 paths.add(cache_path)
     return paths
@@ -195,6 +199,7 @@ def _cleanup_orphan_emoji_files(*, cutoff_time: datetime, batch_size: int) -> Em
     registered_paths = _get_registered_emoji_paths()
     tracked_paths = _get_tracked_emoji_paths()
     cutoff_timestamp = cutoff_time.timestamp()
+    emoji_root = EMOJI_DIR.resolve()
 
     for file_path in EMOJI_DIR.rglob("*"):
         if result.removed_orphan_files >= batch_size:
@@ -204,7 +209,7 @@ def _cleanup_orphan_emoji_files(*, cutoff_time: datetime, batch_size: int) -> Em
 
         try:
             resolved_path = file_path.resolve()
-            resolved_path.relative_to(EMOJI_DIR.resolve())
+            resolved_path.relative_to(emoji_root)
             file_stat = file_path.stat()
         except (OSError, RuntimeError, ValueError) as exc:
             logger.warning(f"读取孤立表情包缓存文件失败: {file_path}, error={exc}")
@@ -238,12 +243,13 @@ def _cleanup_unregistered_no_file_records(
     processed_records = 0
 
     with get_db_session() as session:
-        statement = select(Images).where(col(Images.image_type) == ImageType.EMOJI)
+        statement = select(Images).where(
+            col(Images.image_type) == ImageType.EMOJI,
+            col(Images.is_registered).is_(False),
+        )
         for record in session.exec(statement).yield_per(100):
             if processed_records >= batch_size:
                 break
-            if record.is_registered:
-                continue
 
             if _record_file_exists(record):
                 if record.no_file_flag:
