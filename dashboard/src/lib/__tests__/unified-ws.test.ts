@@ -10,7 +10,10 @@ const apiState = vi.hoisted(() => ({
 }))
 
 vi.mock('@/lib/api-base', () => ({
-  getWsBaseUrl: async () => { if (apiState.wsBaseError) throw apiState.wsBaseError; return apiState.wsBaseUrl },
+  getWsBaseUrl: async () => {
+    if (apiState.wsBaseError) throw apiState.wsBaseError
+    return apiState.wsBaseUrl
+  },
 }))
 
 vi.mock('../settings-manager', () => ({

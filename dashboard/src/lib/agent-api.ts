@@ -23,13 +23,22 @@ export interface AgentEvent {
 const root = '/api/webui/agent'
 
 export const agentApi = {
-  events: (after: number, signal: AbortSignal) => backendApi.get<{
-    events: AgentEvent[]; queued: AgentEvent[]; state: string; error: string; pending: boolean; backend: string;
-  }>(`${root}/events`, { query: { after }, signal }),
-  message: (text: string) => backendApi.post<{ id: string; backend: string }>(`${root}/message`, { body: { text } }),
-  resume: (signal: AbortSignal) => backendApi.post<{ agent_state: string; error: string }>(`${root}/control`, {
-    body: { operation: 'resume' }, signal,
-  }),
+  events: (after: number, signal: AbortSignal) =>
+    backendApi.get<{
+      events: AgentEvent[]
+      queued: AgentEvent[]
+      state: string
+      error: string
+      pending: boolean
+      backend: string
+    }>(`${root}/events`, { query: { after }, signal }),
+  message: (text: string) =>
+    backendApi.post<{ id: string; backend: string }>(`${root}/message`, { body: { text } }),
+  resume: (signal: AbortSignal) =>
+    backendApi.post<{ agent_state: string; error: string }>(`${root}/control`, {
+      body: { operation: 'resume' },
+      signal,
+    }),
 }
 
 export type AgentApi = typeof agentApi

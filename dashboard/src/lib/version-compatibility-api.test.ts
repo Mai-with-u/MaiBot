@@ -60,7 +60,9 @@ describe('getVersionCompatibility', () => {
         webui_version: '2.0.0',
         required_webui_version: '2.0.1',
       }
-      mockFetch(jsonResponse(payload, { headers: { 'content-type': 'application/json; charset=utf-8' } }))
+      mockFetch(
+        jsonResponse(payload, { headers: { 'content-type': 'application/json; charset=utf-8' } })
+      )
 
       await expect(getVersionCompatibility()).resolves.toEqual(payload)
     }
@@ -102,7 +104,10 @@ describe('getVersionCompatibility', () => {
 
   it.each([
     ['非对象', 'compatible'],
-    ['缺少版本字段', { status: 'compatible', main_program_version: '1.0.0', webui_version: '1.0.0' }],
+    [
+      '缺少版本字段',
+      { status: 'compatible', main_program_version: '1.0.0', webui_version: '1.0.0' },
+    ],
     [
       '版本字段不是字符串',
       {

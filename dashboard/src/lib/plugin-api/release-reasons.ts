@@ -48,12 +48,16 @@ export function describeRejectedReleaseError(error: string): string {
 
 /** 版本下拉选项用的短原因：压缩校验器的长文案，无法识别时原样返回 */
 export function shortenReleaseReason(reason: string): string {
-  const hostAboveMax = /^Host 版本不兼容: 版本 \S+ 高于最大支持 (\S+) \(当前 Host: \S+\)$/.exec(reason)
+  const hostAboveMax = /^Host 版本不兼容: 版本 \S+ 高于最大支持 (\S+) \(当前 Host: \S+\)$/.exec(
+    reason
+  )
   if (hostAboveMax) {
     return `仅支持麦麦 ≤ ${hostAboveMax[1]}`
   }
 
-  const hostBelowMin = /^Host 版本不兼容: 版本 \S+ 低于最小要求 (\S+) \(当前 Host: \S+\)$/.exec(reason)
+  const hostBelowMin = /^Host 版本不兼容: 版本 \S+ 低于最小要求 (\S+) \(当前 Host: \S+\)$/.exec(
+    reason
+  )
   if (hostBelowMin) {
     return `需要麦麦 ≥ ${hostBelowMin[1]}`
   }

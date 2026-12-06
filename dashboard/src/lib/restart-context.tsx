@@ -23,13 +23,7 @@ import { resolveApiPath } from './api-base'
 
 // ============ 类型定义 ============
 
-export type RestartStatus =
-  | 'idle'
-  | 'requesting'
-  | 'restarting'
-  | 'checking'
-  | 'success'
-  | 'failed'
+export type RestartStatus = 'idle' | 'requesting' | 'restarting' | 'checking' | 'success' | 'failed'
 
 export interface RestartState {
   status: RestartStatus
@@ -175,82 +169,82 @@ export function RestartProvider({
   }, [clearAllTimers, maxAttempts])
 
   // 健康检查
-  const checkHealth = useCallback(
-    async (): Promise<boolean> => {
-      const controller = new AbortController()
-      healthAbortRef.current = controller
-      const timeoutId = setTimeout(() => controller.abort(), CONFIG.CHECK_TIMEOUT)
-      pendingTimeouts.current.add(timeoutId)
-      try {
-        const response = await fetch(await resolveApiPath(healthCheckUrl), {
-          method: 'GET',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          signal: controller.signal,
-        })
-        return response.ok
-      } catch {
-        // 网络错误、超时等都视为服务不可用，这是正常的
-        return false
-      } finally {
-        clearTimeout(timeoutId)
-        pendingTimeouts.current.delete(timeoutId)
-        if (healthAbortRef.current === controller) healthAbortRef.current = null
-      }
-    },
-    [healthCheckUrl]
-  )
+  const checkHealth = useCallback(async (): Promise<boolean> => {
+    const controller = new AbortController()
+    healthAbortRef.current = controller
+    const timeoutId = setTimeout(() => controller.abort(), CONFIG.CHECK_TIMEOUT)
+    pendingTimeouts.current.add(timeoutId)
+    try {
+      const response = await fetch(await resolveApiPath(healthCheckUrl), {
+        method: 'GET',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        signal: controller.signal,
+      })
+      return response.ok
+    } catch {
+      // 网络错误、超时等都视为服务不可用，这是正常的
+      return false
+    } finally {
+      clearTimeout(timeoutId)
+      pendingTimeouts.current.delete(timeoutId)
+      if (healthAbortRef.current === controller) healthAbortRef.current = null
+    }
+  }, [healthCheckUrl])
 
   // 开始健康检查循环
-  const startHealthCheck = useCallback((attemptLimit: number = maxAttempts) => {
-    let currentAttempt = 0
+  const startHealthCheck = useCallback(
+    (attemptLimit: number = maxAttempts) => {
+      let currentAttempt = 0
 
-    const doCheck = async () => {
-      currentAttempt++
-      setState((prev) => ({
-        ...prev,
-        status: 'checking',
-        checkAttempts: currentAttempt,
-      }))
-
-      const isHealthy = await checkHealth()
-      if (!mountedRef.current) return
-
-      if (isHealthy) {
-        // 成功
-        clearAllTimers()
+      const doCheck = async () => {
+        currentAttempt++
         setState((prev) => ({
           ...prev,
-          status: 'success',
-          progress: 100,
+          status: 'checking',
+          checkAttempts: currentAttempt,
         }))
 
-        // 延迟后跳转
-        trackTimeout(() => {
-          if (!mountedRef.current) return
-          onRestartComplete?.()
-          // 重启后重新加载页面，清空旧连接并检查登录状态。
-          window.location.href = '/auth'
-        }, CONFIG.SUCCESS_REDIRECT_DELAY)
-      } else if (currentAttempt >= attemptLimit) {
-        // 失败
-        clearAllTimers()
-        const error = `健康检查超时 (${currentAttempt}/${attemptLimit})`
-        setState((prev) => ({
-          ...prev,
-          status: 'failed',
-          error,
-        }))
-        onRestartFailed?.(error)
-      } else {
-        // 继续检查
-        const checkTimer = setTimeout(doCheck, CONFIG.CHECK_INTERVAL)
-        timersRef.current.check = checkTimer
+        const isHealthy = await checkHealth()
+        if (!mountedRef.current) return
+
+        if (isHealthy) {
+          // 成功
+          clearAllTimers()
+          setState((prev) => ({
+            ...prev,
+            status: 'success',
+            progress: 100,
+          }))
+
+          // 延迟后跳转
+          trackTimeout(() => {
+            if (!mountedRef.current) return
+            onRestartComplete?.()
+            // 重启后重新加载页面，清空旧连接并检查登录状态。
+            window.location.href = '/auth'
+          }, CONFIG.SUCCESS_REDIRECT_DELAY)
+        } else if (currentAttempt >= attemptLimit) {
+          // 失败
+          clearAllTimers()
+          const error = `健康检查超时 (${currentAttempt}/${attemptLimit})`
+          setState((prev) => ({
+            ...prev,
+            status: 'failed',
+            error,
+          }))
+          onRestartFailed?.(error)
+        } else {
+          // 继续检查
+          const checkTimer = setTimeout(doCheck, CONFIG.CHECK_INTERVAL)
+          timersRef.current.check = checkTimer
+        }
       }
-    }
 
-    doCheck()
-  }, [checkHealth, clearAllTimers, maxAttempts, onRestartComplete, onRestartFailed, trackTimeout])
+      doCheck()
+    },
+    [checkHealth, clearAllTimers, maxAttempts, onRestartComplete, onRestartFailed, trackTimeout]
+  )
 
   // 重试健康检查
   const retryHealthCheck = useCallback(() => {
@@ -266,7 +260,11 @@ export function RestartProvider({
   // 触发重启
   const triggerRestart = useCallback(
     async (options?: TriggerRestartOptions) => {
-      const { delay = 0, skipApiCall = false, maxAttempts: attemptLimit = maxAttempts } = options ?? {}
+      const {
+        delay = 0,
+        skipApiCall = false,
+        maxAttempts: attemptLimit = maxAttempts,
+      } = options ?? {}
 
       // 已经在重启中，忽略
       if (state.status !== 'idle' && state.status !== 'failed') {
@@ -348,11 +346,7 @@ export function RestartProvider({
     retryHealthCheck,
   }
 
-  return (
-    <RestartContext value={contextValue}>
-      {children}
-    </RestartContext>
-  )
+  return <RestartContext value={contextValue}>{children}</RestartContext>
 }
 
 // ============ Hook ============

@@ -82,7 +82,10 @@ export function useResolvedAvatarUrl(
   const scope = route?.scope
   const avatarPath = useMemo(
     () => {
-      const path = buildWebuiAvatarPath(platform, targetId, targetType, version, { accountId, scope })
+      const path = buildWebuiAvatarPath(platform, targetId, targetType, version, {
+        accountId,
+        scope,
+      })
       return path ? scopeBotResourcePath(path) : null
     },
     // selectedBotId 不出现在拼接里，但切换 Bot 后 scopeBotResourcePath 的结果会变。

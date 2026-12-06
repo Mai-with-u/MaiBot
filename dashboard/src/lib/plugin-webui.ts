@@ -439,12 +439,12 @@ export function visibleExtensions(registry: RegistryState): WebUIExtension[] {
 
 export function orderExtensions(extensions: WebUIExtension[], order: string[]): WebUIExtension[] {
   return [...extensions].sort((a, b) => {
-      const rank = (id: string) => {
-        const index = order.indexOf(id)
-        return index === -1 ? order.length : index
-      }
-      return rank(a.plugin_id) - rank(b.plugin_id) || a.plugin_id.localeCompare(b.plugin_id)
-    })
+    const rank = (id: string) => {
+      const index = order.indexOf(id)
+      return index === -1 ? order.length : index
+    }
+    return rank(a.plugin_id) - rank(b.plugin_id) || a.plugin_id.localeCompare(b.plugin_id)
+  })
 }
 
 export async function invokePluginWebUI(

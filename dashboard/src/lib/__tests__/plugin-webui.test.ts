@@ -144,7 +144,10 @@ describe('plugin WebUI gateway', () => {
       selected_bot_running: true,
       bots: [],
     })
-    vi.mocked(backendApi.get).mockResolvedValueOnce({ document: '<h1>bot-a</h1>', revision: 'rev-1' })
+    vi.mocked(backendApi.get).mockResolvedValueOnce({
+      document: '<h1>bot-a</h1>',
+      revision: 'rev-1',
+    })
     expect(await getCustomPageDocument('plugin.a', 'overview', 'rev-1')).toBe('<h1>bot-a</h1>')
 
     setHostRuntime({

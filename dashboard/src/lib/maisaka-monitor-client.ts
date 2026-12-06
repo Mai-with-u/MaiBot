@@ -80,11 +80,27 @@ export interface FlowStepEvent {
     removed_count: number
     remaining_count: number
     learning: {
-      status: 'pending' | 'running' | 'waiting' | 'completed' | 'no_results' | 'skipped' | 'cancelled' | 'failed'
+      status:
+        | 'pending'
+        | 'running'
+        | 'waiting'
+        | 'completed'
+        | 'no_results'
+        | 'skipped'
+        | 'cancelled'
+        | 'failed'
       detail: string
       learners: {
         name: string
-        status: 'running' | 'waiting' | 'completed' | 'no_results' | 'skipped' | 'disabled' | 'failed' | 'cancelled'
+        status:
+          | 'running'
+          | 'waiting'
+          | 'completed'
+          | 'no_results'
+          | 'skipped'
+          | 'disabled'
+          | 'failed'
+          | 'cancelled'
         detail: string
         contents: string[]
       }[]

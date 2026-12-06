@@ -35,11 +35,20 @@ describe('multipart transport', () => {
     vi.stubGlobal('XMLHttpRequest', FakeXHR)
     try {
       const progress = vi.fn()
-      const result = await uploadPluginWebUI('test.plugin', 'images', 'add', new File(['bytes'], 'x.png'), {}, progress)
+      const result = await uploadPluginWebUI(
+        'test.plugin',
+        'images',
+        'add',
+        new File(['bytes'], 'x.png'),
+        {},
+        progress
+      )
       expect(result).toEqual({ id: 'image' })
       expect((body as unknown as FormData).get('file')).toBeInstanceOf(File)
       expect((body as unknown as FormData).get('args')).toBe('{}')
       expect(progress).toHaveBeenCalledWith(50)
-    } finally { vi.unstubAllGlobals() }
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

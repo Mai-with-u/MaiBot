@@ -1,6 +1,10 @@
 import { backendApi } from '@/lib/http'
 import { importExpressions } from '@/lib/expression-api'
-import type { JargonConflictAction, JargonImportConflict, JargonImportRequest } from '@/types/jargon'
+import type {
+  JargonConflictAction,
+  JargonImportConflict,
+  JargonImportRequest,
+} from '@/types/jargon'
 import { importJargons, previewJargonImport } from '@/lib/jargon-api'
 
 export type LearningKind = 'expression' | 'jargon'
@@ -64,7 +68,9 @@ export async function importLearningCandidates(
   candidates: LearnedCandidate[],
   isGlobal = false,
   reviewConflict?: (
-    conflict: JargonImportConflict, meaning: string, remaining: number
+    conflict: JargonImportConflict,
+    meaning: string,
+    remaining: number
   ) => Promise<{ action: JargonConflictAction; applyToAll: boolean }>,
   lockMeaning = true
 ) {
@@ -122,7 +128,11 @@ export async function importLearningCandidates(
     for (const [index, conflict] of conflicts.entries()) {
       let action: JargonConflictAction | undefined = batchDecision
       if (action === undefined) {
-        const decision = await reviewConflict(conflict, meanings.get(conflict.content)!, conflicts.length - index)
+        const decision = await reviewConflict(
+          conflict,
+          meanings.get(conflict.content)!,
+          conflicts.length - index
+        )
         action = decision.action
         if (decision.applyToAll) batchDecision = action
       }

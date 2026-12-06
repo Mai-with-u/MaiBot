@@ -384,7 +384,10 @@ describe('chatWsClient', () => {
         restore: true,
       },
     })
-    expect(consoleErrorSpy).toHaveBeenCalledWith('恢复聊天会话失败 (restore-fail):', expect.any(Error))
+    expect(consoleErrorSpy).toHaveBeenCalledWith(
+      '恢复聊天会话失败 (restore-fail):',
+      expect.any(Error)
+    )
 
     wsMocks.call.mockClear()
     await client.openSession('restore-ok', { ...defaultPayload, user_name: 'Erin' })

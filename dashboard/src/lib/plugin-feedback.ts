@@ -27,6 +27,6 @@ export interface PluginFeedbackPage {
 export function getPluginFeedback(pluginId: string, offset: number, signal?: AbortSignal) {
   return backendApi.get<PluginFeedbackPage>(
     `/api/webui/plugins/marketplace/${encodeURIComponent(pluginId)}/feedback`,
-    { query: { offset }, signal, cache: 'no-store', errorMessage: '获取评论与开发者回复失败' },
+    { query: { offset }, signal, cache: 'no-store', errorMessage: '获取评论与开发者回复失败' }
   )
 }

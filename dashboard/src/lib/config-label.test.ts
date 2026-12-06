@@ -2,13 +2,11 @@ import { describe, expect, it } from 'vitest'
 
 import type { FieldSchema } from '@/types/config-schema'
 
-import {
-  getAllLocalizedText,
-  resolveFieldLabel,
-  resolveLocalizedText,
-} from './config-label'
+import { getAllLocalizedText, resolveFieldLabel, resolveLocalizedText } from './config-label'
 
-function makeField(overrides: Partial<FieldSchema> & Pick<FieldSchema, 'name' | 'label'>): FieldSchema {
+function makeField(
+  overrides: Partial<FieldSchema> & Pick<FieldSchema, 'name' | 'label'>
+): FieldSchema {
   return {
     type: 'string',
     description: '',
@@ -43,11 +41,7 @@ describe('resolveLocalizedText', () => {
 
   it('未指定语言时按中文候选查找，而不是直接取对象第一个值', () => {
     expect(
-      resolveLocalizedText(
-        { en: 'English first', zh_CN: '中文配置' },
-        undefined,
-        'fallback'
-      )
+      resolveLocalizedText({ en: 'English first', zh_CN: '中文配置' }, undefined, 'fallback')
     ).toBe('中文配置')
   })
 

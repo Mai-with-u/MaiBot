@@ -237,7 +237,11 @@ export function scaleDuration(seconds: number, speedScale: number, enabled: bool
 /**
  * 按谐振子频率缩放弹簧参数，保持阻尼比 ζ 不变的同时调整响应快慢。
  */
-export function scaleSpring(spring: SpringConfig, speedScale: number, enabled: boolean): Transition {
+export function scaleSpring(
+  spring: SpringConfig,
+  speedScale: number,
+  enabled: boolean
+): Transition {
   if (!enabled || speedScale <= 0) return ZERO_TRANSITION
   if (speedScale === 1) return spring
   const factor = 1 / speedScale
