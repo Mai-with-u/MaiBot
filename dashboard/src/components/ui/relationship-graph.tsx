@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import { Globe, MessageCircle, UsersRound } from 'lucide-react'
 
 import { Button } from './button'
@@ -64,7 +72,7 @@ function buildRelationshipLayout(
   columns: string[],
   layout: 'columns' | 'overview',
   mergeShared: boolean,
-  viewportWidth: number,
+  viewportWidth: number
 ): RelationshipLayout {
   const columnNodes = columns.map((_, index) => nodes.filter((node) => node.column === index))
   const overview = layout === 'overview'
@@ -85,7 +93,7 @@ function buildRelationshipLayout(
     memberRank.set(id, incoming.length ? sum / incoming.length : 0)
   }
   columnNodes[groupColumn + 1]?.sort(
-    (a, b) => (memberRank.get(a.id) ?? 0) - (memberRank.get(b.id) ?? 0),
+    (a, b) => (memberRank.get(a.id) ?? 0) - (memberRank.get(b.id) ?? 0)
   )
   const groupNodes = columnNodes[0] ?? []
   const columnOne = columnNodes[1] ?? []
@@ -107,7 +115,7 @@ function buildRelationshipLayout(
     columnOne.filter((node) => {
       if (sharedIds.has(node.id)) return false
       return incomingByTo.get(node.id)?.[0]?.from === group.id
-    }),
+    })
   )
   const regionHeight = Math.max(220, ...membersByGroup.map((items) => items.length * 88 + 120))
   const sharedTop = regionHeight + 80
@@ -169,7 +177,7 @@ function buildRelationshipLayout(
     groupNodes.forEach((group, index) => {
       positions.set(group.id, { x: index * 280 + 32, y: 60 })
       membersByGroup[index].forEach((node, row) =>
-        positions.set(node.id, { x: index * 280 + 32, y: 150 + row * 88 }),
+        positions.set(node.id, { x: index * 280 + 32, y: 150 + row * 88 })
       )
     })
     if (mergeShared) {
@@ -179,22 +187,22 @@ function buildRelationshipLayout(
           positions.set(node.id, {
             x: bandX + 12 + (index % bandColumns) * 260,
             y: band.y + 16 + Math.floor(index / bandColumns) * 88,
-          }),
-        ),
+          })
+        )
       )
     } else {
       sharedMembers.forEach((node, index) =>
         positions.set(node.id, {
           x: (index % sharedColumns) * 280 + 32,
           y: sharedTop + 56 + Math.floor(index / sharedColumns) * 88,
-        }),
+        })
       )
     }
   } else {
     columnNodes.forEach((items, column) =>
       items.forEach((node, row) =>
-        positions.set(node.id, { x: column * 430 + 24, y: row * 88 + 60 }),
-      ),
+        positions.set(node.id, { x: column * 430 + 24, y: row * 88 + 60 })
+      )
     )
   }
 
@@ -204,14 +212,14 @@ function buildRelationshipLayout(
     for (const [from, list] of outgoingByFrom) {
       outgoingSorted.set(
         from,
-        [...list].sort((a, b) => positions.get(a.to)!.y - positions.get(b.to)!.y),
+        [...list].sort((a, b) => positions.get(a.to)!.y - positions.get(b.to)!.y)
       )
     }
     const incomingSorted = new Map<string, RelationshipEdge[]>()
     for (const [to, list] of incomingByTo) {
       incomingSorted.set(
         to,
-        [...list].sort((a, b) => positions.get(a.from)!.y - positions.get(b.from)!.y),
+        [...list].sort((a, b) => positions.get(a.from)!.y - positions.get(b.from)!.y)
       )
     }
     const outgoingIndex = new Map<RelationshipEdge, number>()
@@ -311,7 +319,7 @@ export function RelationshipGraph({
       })
       rafRef.current = invoked ? null : id
     },
-    [paintView],
+    [paintView]
   )
 
   const commitView = useCallback(
@@ -329,7 +337,7 @@ export function RelationshipGraph({
       paintView(next)
       setView(next)
     },
-    [paintView],
+    [paintView]
   )
 
   const scheduleCommit = useCallback(() => {
@@ -385,7 +393,7 @@ export function RelationshipGraph({
   const activeId = focusedId ?? selectedId
   const model = useMemo(
     () => buildRelationshipLayout(nodes, edges, columns, layout, mergeShared, viewportWidth),
-    [columns, edges, layout, mergeShared, nodes, viewportWidth],
+    [columns, edges, layout, mergeShared, nodes, viewportWidth]
   )
   const orderedColumnEdges = useMemo(() => {
     if (!activeId || model.columnEdgePaths.length === 0) return model.columnEdgePaths
@@ -411,7 +419,11 @@ export function RelationshipGraph({
     const element = viewport.current!
     const scale = Math.max(
       0.2,
-      Math.min(1, (element.clientWidth - 32) / model.width, (element.clientHeight - 64) / model.height),
+      Math.min(
+        1,
+        (element.clientWidth - 32) / model.width,
+        (element.clientHeight - 64) / model.height
+      )
     )
     commitView({ scale, x: (element.clientWidth - model.width * scale) / 2, y: 48 })
   }
@@ -441,7 +453,9 @@ export function RelationshipGraph({
         <Button size="xs" variant="outline" onClick={() => commitView({ x: 0, y: 0, scale: 1 })}>
           重置
         </Button>
-        {toolbarActions && <div className="ml-auto flex flex-wrap items-center gap-3">{toolbarActions}</div>}
+        {toolbarActions && (
+          <div className="ml-auto flex flex-wrap items-center gap-3">{toolbarActions}</div>
+        )}
       </div>
       <div
         ref={viewport}
@@ -510,176 +524,186 @@ export function RelationshipGraph({
             }
           }}
         >
-        <div
-          ref={canvasRef}
-          className="relative origin-top-left select-none"
-          style={{
-            width: model.width,
-            height: model.height,
-          }}
-        >
-          {overview && mergeShared && (
+          <div
+            ref={canvasRef}
+            className="relative origin-top-left select-none"
+            style={{
+              width: model.width,
+              height: model.height,
+            }}
+          >
+            {overview && mergeShared && (
+              <svg
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0"
+                width={model.width}
+                height={model.height}
+              >
+                {model.groupNodes.map((group) => (
+                  <path
+                    key={group.id}
+                    data-group-region={group.id}
+                    d={regionOutline(model.mergedRegions.get(group.id)!)}
+                    fill={group.colors?.[0] ?? '#888888'}
+                    fillOpacity={0.12 * (group.opacity ?? 1)}
+                    stroke={group.colors?.[0] ?? '#888888'}
+                    strokeWidth={2}
+                    opacity={activeId && !linked.has(group.id) ? 0.3 : 1}
+                  />
+                ))}
+              </svg>
+            )}
+            {overview &&
+              model.groupNodes.map((group, index) => (
+                <section
+                  key={`region:${group.id}`}
+                  aria-label={`${group.label}相通组`}
+                  className={mergeShared ? 'absolute' : 'absolute border-2'}
+                  style={{
+                    left: mergeShared ? 20 : index * 280 + 20,
+                    top: mergeShared ? 60 + index * 104 : 48,
+                    width: mergeShared ? 244 : 254,
+                    height: mergeShared || group.isGlobal ? 72 : model.regionHeight,
+                    borderColor: group.colors?.[0],
+                    backgroundColor: mergeShared
+                      ? 'transparent'
+                      : `${group.colors?.[0] ?? '#888888'}12`,
+                    opacity: (group.opacity ?? 1) * (activeId && !linked.has(group.id) ? 0.4 : 1),
+                  }}
+                >
+                  <button
+                    type="button"
+                    className={`hover:bg-accent flex w-full cursor-pointer items-start gap-2 px-3 py-3 text-left focus-visible:outline-2 ${mergeShared || group.isGlobal ? 'h-full' : 'border-b-2'}`}
+                    style={{ borderColor: group.colors?.[0] }}
+                    title={
+                      group.isGlobal
+                        ? `${group.label} · 覆盖所有现有和新增聊天，点击编辑`
+                        : `编辑${group.label}`
+                    }
+                    onClick={() => onSelect(group.id)}
+                    onMouseEnter={() => setFocusedId(group.id)}
+                    onMouseLeave={() => setFocusedId(null)}
+                    onFocus={() => setFocusedId(group.id)}
+                    onBlur={() => setFocusedId(null)}
+                  >
+                    <span className="mt-0.5 shrink-0" style={{ color: group.colors?.[0] }}>
+                      {group.isGlobal ? (
+                        <Globe className="h-5 w-5" />
+                      ) : (
+                        <UsersRound className="h-5 w-5" />
+                      )}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-2">
+                        <strong className="truncate">{group.label}</strong>
+                        {group.isGlobal && (
+                          <span className="shrink-0 rounded border px-1 text-xs">所有聊天</span>
+                        )}
+                      </span>
+                      <span className="text-muted-foreground block truncate text-xs">
+                        {group.description}
+                      </span>
+                    </span>
+                  </button>
+                  {!mergeShared && !group.isGlobal && model.membersByGroup[index].length === 0 && (
+                    <p className="text-muted-foreground px-3 pt-8 text-xs">
+                      {model.groupsWithOutgoing.has(group.id)
+                        ? mergeShared
+                          ? '成员位于下方交叠区域'
+                          : '成员均位于下方共同成员区'
+                        : '暂无成员，点击组名添加'}
+                    </p>
+                  )}
+                </section>
+              ))}
+            {overview && !mergeShared && model.sharedMembers.length > 0 && (
+              <section
+                aria-label="共同成员"
+                className="absolute border-2 border-dashed"
+                style={{
+                  left: 20,
+                  top: model.sharedTop,
+                  width: model.sharedColumns * 280 - 26,
+                  height: Math.ceil(model.sharedMembers.length / model.sharedColumns) * 88 + 72,
+                }}
+              >
+                <h3 className="px-3 py-3 text-sm font-semibold">
+                  共同成员
+                  <span className="text-muted-foreground ml-2 text-xs font-normal">
+                    多色标记对应所属相通组，每个聊天只显示一次
+                  </span>
+                </h3>
+              </section>
+            )}
+            {(overview ? ['点击组名编辑 · 悬停聊天查看所属组'] : columns).map((label, index) => (
+              <div
+                key={label}
+                className="text-muted-foreground absolute text-xs font-semibold"
+                style={{
+                  left: overview ? 32 : index * 430 + 24,
+                  top: overview ? SECTION_STARTS[index] - 36 : 20,
+                }}
+              >
+                {label}
+              </div>
+            ))}
             <svg
               aria-hidden="true"
               className="pointer-events-none absolute inset-0"
-              width={model.width}
-              height={model.height}
+              width="100%"
+              height="100%"
             >
-              {model.groupNodes.map((group) => (
-                <path
-                  key={group.id}
-                  data-group-region={group.id}
-                  d={regionOutline(model.mergedRegions.get(group.id)!)}
-                  fill={group.colors?.[0] ?? '#888888'}
-                  fillOpacity={0.12 * (group.opacity ?? 1)}
-                  stroke={group.colors?.[0] ?? '#888888'}
-                  strokeWidth={2}
-                  opacity={activeId && !linked.has(group.id) ? 0.3 : 1}
-                />
-              ))}
+              {orderedColumnEdges.map(({ edge, d }) => {
+                const active = edge.from === activeId || edge.to === activeId
+                return (
+                  <path
+                    key={`${edge.from}:${edge.to}`}
+                    d={d}
+                    fill="none"
+                    stroke={edge.color ?? 'currentColor'}
+                    strokeWidth={active ? 4 : 3}
+                    opacity={(edge.opacity ?? 1) * (active ? 1 : activeId ? 0.12 : 0.65)}
+                  />
+                )
+              })}
             </svg>
-          )}
-          {overview &&
-            model.groupNodes.map((group, index) => (
-              <section
-                key={`region:${group.id}`}
-                aria-label={`${group.label}相通组`}
-                className={mergeShared ? 'absolute' : 'absolute border-2'}
-                style={{
-                  left: mergeShared ? 20 : index * 280 + 20,
-                  top: mergeShared ? 60 + index * 104 : 48,
-                  width: mergeShared ? 244 : 254,
-                  height: mergeShared || group.isGlobal ? 72 : model.regionHeight,
-                  borderColor: group.colors?.[0],
-                  backgroundColor: mergeShared
-                    ? 'transparent'
-                    : `${group.colors?.[0] ?? '#888888'}12`,
-                  opacity: (group.opacity ?? 1) * (activeId && !linked.has(group.id) ? 0.4 : 1),
-                }}
-              >
-                <button
-                  type="button"
-                  className={`hover:bg-accent flex w-full cursor-pointer items-start gap-2 px-3 py-3 text-left focus-visible:outline-2 ${mergeShared || group.isGlobal ? 'h-full' : 'border-b-2'}`}
-                  style={{ borderColor: group.colors?.[0] }}
-                  title={group.isGlobal ? `${group.label} · 覆盖所有现有和新增聊天，点击编辑` : `编辑${group.label}`}
-                  onClick={() => onSelect(group.id)}
-                  onMouseEnter={() => setFocusedId(group.id)}
-                  onMouseLeave={() => setFocusedId(null)}
-                  onFocus={() => setFocusedId(group.id)}
-                  onBlur={() => setFocusedId(null)}
-                >
-                  <span className="mt-0.5 shrink-0" style={{ color: group.colors?.[0] }}>
-                    {group.isGlobal ? <Globe className="h-5 w-5" /> : <UsersRound className="h-5 w-5" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center gap-2">
-                      <strong className="truncate">{group.label}</strong>
-                      {group.isGlobal && <span className="shrink-0 rounded border px-1 text-xs">所有聊天</span>}
+            {nodes
+              .filter((node) => !overview || node.column !== 0)
+              .map((node) => {
+                const position = model.positions.get(node.id)!
+                return (
+                  <Button
+                    key={node.id}
+                    variant="outline"
+                    className="absolute h-[60px] w-[230px] flex-col items-start gap-1 border-2 px-3 text-left"
+                    style={{
+                      left: position.x,
+                      top: position.y,
+                      opacity: (node.opacity ?? 1) * (activeId && !linked.has(node.id) ? 0.5 : 1),
+                    }}
+                    aria-pressed={selectedId === node.id}
+                    title={[node.label, node.description].filter(Boolean).join(' · ')}
+                    onMouseEnter={() => setFocusedId(node.id)}
+                    onMouseLeave={() => setFocusedId(null)}
+                    onFocus={() => setFocusedId(node.id)}
+                    onBlur={() => setFocusedId(null)}
+                    onClick={() => onSelect(node.id)}
+                  >
+                    <span aria-hidden="true" className="absolute inset-x-0 top-0 flex h-1.5">
+                      {node.colors?.map((color) => (
+                        <span key={color} className="flex-1" style={{ backgroundColor: color }} />
+                      ))}
                     </span>
-                    <span className="text-muted-foreground block truncate text-xs">
-                      {group.description}
+                    <span className="flex w-full items-center gap-2 font-medium">
+                      <MessageCircle aria-hidden="true" className="h-4 w-4 shrink-0 opacity-60" />
+                      <span className="truncate">{node.label}</span>
                     </span>
-                  </span>
-                </button>
-                {!mergeShared && !group.isGlobal && model.membersByGroup[index].length === 0 && (
-                  <p className="text-muted-foreground px-3 pt-8 text-xs">
-                    {model.groupsWithOutgoing.has(group.id)
-                      ? mergeShared
-                        ? '成员位于下方交叠区域'
-                        : '成员均位于下方共同成员区'
-                      : '暂无成员，点击组名添加'}
-                  </p>
-                )}
-              </section>
-            ))}
-          {overview && !mergeShared && model.sharedMembers.length > 0 && (
-            <section
-              aria-label="共同成员"
-              className="absolute border-2 border-dashed"
-              style={{
-                left: 20,
-                top: model.sharedTop,
-                width: model.sharedColumns * 280 - 26,
-                height: Math.ceil(model.sharedMembers.length / model.sharedColumns) * 88 + 72,
-              }}
-            >
-              <h3 className="px-3 py-3 text-sm font-semibold">
-                共同成员
-                <span className="text-muted-foreground ml-2 text-xs font-normal">
-                  多色标记对应所属相通组，每个聊天只显示一次
-                </span>
-              </h3>
-            </section>
-          )}
-          {(overview ? ['点击组名编辑 · 悬停聊天查看所属组'] : columns).map((label, index) => (
-            <div
-              key={label}
-              className="text-muted-foreground absolute text-xs font-semibold"
-              style={{
-                left: overview ? 32 : index * 430 + 24,
-                top: overview ? SECTION_STARTS[index] - 36 : 20,
-              }}
-            >
-              {label}
-            </div>
-          ))}
-          <svg
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0"
-            width="100%"
-            height="100%"
-          >
-            {orderedColumnEdges.map(({ edge, d }) => {
-              const active = edge.from === activeId || edge.to === activeId
-              return (
-                <path
-                  key={`${edge.from}:${edge.to}`}
-                  d={d}
-                  fill="none"
-                  stroke={edge.color ?? 'currentColor'}
-                  strokeWidth={active ? 4 : 3}
-                  opacity={(edge.opacity ?? 1) * (active ? 1 : activeId ? 0.12 : 0.65)}
-                />
-              )
-            })}
-          </svg>
-          {nodes
-            .filter((node) => !overview || node.column !== 0)
-            .map((node) => {
-              const position = model.positions.get(node.id)!
-              return (
-                <Button
-                  key={node.id}
-                  variant="outline"
-                  className="absolute h-[60px] w-[230px] flex-col items-start gap-1 border-2 px-3 text-left"
-                  style={{
-                    left: position.x,
-                    top: position.y,
-                    opacity: (node.opacity ?? 1) * (activeId && !linked.has(node.id) ? 0.5 : 1),
-                  }}
-                  aria-pressed={selectedId === node.id}
-                  title={[node.label, node.description].filter(Boolean).join(' · ')}
-                  onMouseEnter={() => setFocusedId(node.id)}
-                  onMouseLeave={() => setFocusedId(null)}
-                  onFocus={() => setFocusedId(node.id)}
-                  onBlur={() => setFocusedId(null)}
-                  onClick={() => onSelect(node.id)}
-                >
-                  <span aria-hidden="true" className="absolute inset-x-0 top-0 flex h-1.5">
-                    {node.colors?.map((color) => (
-                      <span key={color} className="flex-1" style={{ backgroundColor: color }} />
-                    ))}
-                  </span>
-                  <span className="flex w-full items-center gap-2 font-medium">
-                    <MessageCircle aria-hidden="true" className="h-4 w-4 shrink-0 opacity-60" />
-                    <span className="truncate">{node.label}</span>
-                  </span>
-                  <span className="text-muted-foreground block w-full truncate text-xs">
-                    {node.description}
-                  </span>
-                </Button>
-              )
-            })}
+                    <span className="text-muted-foreground block w-full truncate text-xs">
+                      {node.description}
+                    </span>
+                  </Button>
+                )
+              })}
           </div>
         </div>
       </div>

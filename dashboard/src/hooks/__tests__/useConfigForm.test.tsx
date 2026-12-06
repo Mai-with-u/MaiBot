@@ -27,11 +27,14 @@ function makeWrapper() {
 
 const seed = (config: RawConfig): Draft => ({ value: config.config?.section?.value ?? 0 })
 
-function renderConfigForm(overrides: {
-  loadConfig?: () => Promise<RawConfig>
-  loadSchema?: () => Promise<Schema>
-} = {}) {
-  const loadConfig = overrides.loadConfig ?? vi.fn(async () => ({ config: { section: { value: 1 } } }))
+function renderConfigForm(
+  overrides: {
+    loadConfig?: () => Promise<RawConfig>
+    loadSchema?: () => Promise<Schema>
+  } = {}
+) {
+  const loadConfig =
+    overrides.loadConfig ?? vi.fn(async () => ({ config: { section: { value: 1 } } }))
   return renderHook(
     () =>
       useConfigForm<Draft, RawConfig, Schema>({
@@ -40,7 +43,7 @@ function renderConfigForm(overrides: {
         loadSchema: overrides.loadSchema,
         seed,
       }),
-    { wrapper: makeWrapper() },
+    { wrapper: makeWrapper() }
   )
 }
 
@@ -113,18 +116,28 @@ describe('useConfigForm', () => {
   })
 
   it('提供 loadSchema 时暴露 schema，且 schema 失败不阻塞草稿', async () => {
-    const okSchema = renderConfigForm({ loadSchema: vi.fn(async () => ({ nested: { section: { fields: ['a'] } } })) })
-    await waitFor(() => expect(okSchema.result.current.schema).toEqual({ nested: { section: { fields: ['a'] } } }))
+    const okSchema = renderConfigForm({
+      loadSchema: vi.fn(async () => ({ nested: { section: { fields: ['a'] } } })),
+    })
+    await waitFor(() =>
+      expect(okSchema.result.current.schema).toEqual({ nested: { section: { fields: ['a'] } } })
+    )
     expect(okSchema.result.current.draft).toEqual({ value: 1 })
 
     // schema 失败：草稿仍 seed 成功
-    const failSchema = renderConfigForm({ loadSchema: vi.fn(async () => { throw new Error('schema 挂了') }) })
+    const failSchema = renderConfigForm({
+      loadSchema: vi.fn(async () => {
+        throw new Error('schema 挂了')
+      }),
+    })
     await waitFor(() => expect(failSchema.result.current.draft).toEqual({ value: 1 }))
     expect(failSchema.result.current.schema).toBeUndefined()
   })
 
   it('config 加载失败时 error 暴露、草稿保持 undefined', async () => {
-    const loadConfig = vi.fn(async () => { throw new Error('config 挂了') })
+    const loadConfig = vi.fn(async () => {
+      throw new Error('config 挂了')
+    })
     const { result } = renderConfigForm({ loadConfig })
     await waitFor(() => expect(result.current.error).toBeTruthy())
     expect(result.current.draft).toBeUndefined()
@@ -134,7 +147,7 @@ describe('useConfigForm', () => {
     const stringifySpy = vi.spyOn(JSON, 'stringify')
     const countDraftSerializations = () =>
       stringifySpy.mock.calls.filter(
-        ([arg]) => typeof arg === 'object' && arg !== null && !Array.isArray(arg),
+        ([arg]) => typeof arg === 'object' && arg !== null && !Array.isArray(arg)
       ).length
 
     const { result, rerender } = renderConfigForm()

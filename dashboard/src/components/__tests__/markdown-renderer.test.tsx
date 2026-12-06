@@ -8,7 +8,9 @@ describe('MarkdownRenderer', () => {
   it('renders raw HTML blocks from README content', () => {
     const html = renderToStaticMarkup(
       <MarkdownRenderer
-        content={'<p align="center"><img src="https://example.com/icon.png" alt="图标" /></p>\n\n<h1 align="center">插件标题</h1>'}
+        content={
+          '<p align="center"><img src="https://example.com/icon.png" alt="图标" /></p>\n\n<h1 align="center">插件标题</h1>'
+        }
       />
     )
 
@@ -100,9 +102,7 @@ describe('MarkdownRenderer', () => {
   })
 
   it('appends the optional className onto the prose wrapper', () => {
-    const html = renderToStaticMarkup(
-      <MarkdownRenderer content="一段正文" className="custom-md" />
-    )
+    const html = renderToStaticMarkup(<MarkdownRenderer content="一段正文" className="custom-md" />)
 
     expect(html).toContain('prose prose-sm dark:prose-invert max-w-none custom-md')
     expect(html).toContain('<p class="my-2 leading-relaxed"')

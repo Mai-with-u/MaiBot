@@ -1,4 +1,10 @@
-import { memo, useEffect, useState, type ComponentProps, type ComponentPropsWithoutRef } from 'react'
+import {
+  memo,
+  useEffect,
+  useState,
+  type ComponentProps,
+  type ComponentPropsWithoutRef,
+} from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import rehypeRaw from 'rehype-raw'
 import remarkGfm from 'remark-gfm'
@@ -31,7 +37,10 @@ const MARKDOWN_COMPONENTS: Components = {
     void node
 
     return (
-      <code className={`${className ?? ''} bg-muted px-1.5 py-0.5 rounded text-sm font-mono`} {...props}>
+      <code
+        className={`${className ?? ''} bg-muted rounded px-1.5 py-0.5 font-mono text-sm`}
+        {...props}
+      >
         {children}
       </code>
     )
@@ -41,7 +50,7 @@ const MARKDOWN_COMPONENTS: Components = {
 
     return (
       <pre
-        className="my-3 overflow-x-auto rounded-lg bg-muted p-4 text-sm [&>code]:block [&>code]:bg-transparent [&>code]:p-0"
+        className="bg-muted my-3 overflow-x-auto rounded-lg p-4 text-sm [&>code]:block [&>code]:bg-transparent [&>code]:p-0"
         {...props}
       >
         {children}
@@ -52,7 +61,7 @@ const MARKDOWN_COMPONENTS: Components = {
   table({ children, ...props }) {
     return (
       <div className="overflow-x-auto">
-        <table className="border-collapse border border-border" {...props}>
+        <table className="border-border border-collapse border" {...props}>
           {children}
         </table>
       </div>
@@ -60,14 +69,14 @@ const MARKDOWN_COMPONENTS: Components = {
   },
   th({ children, ...props }) {
     return (
-      <th className="border border-border bg-muted px-4 py-2 text-left font-semibold" {...props}>
+      <th className="border-border bg-muted border px-4 py-2 text-left font-semibold" {...props}>
         {children}
       </th>
     )
   },
   td({ children, ...props }) {
     return (
-      <td className="border border-border px-4 py-2" {...props}>
+      <td className="border-border border px-4 py-2" {...props}>
         {children}
       </td>
     )
@@ -75,7 +84,12 @@ const MARKDOWN_COMPONENTS: Components = {
   // 自定义链接样式
   a({ children, ...props }) {
     return (
-      <a className="text-primary hover:underline" target="_blank" rel="noopener noreferrer" {...props}>
+      <a
+        className="text-primary hover:underline"
+        target="_blank"
+        rel="noopener noreferrer"
+        {...props}
+      >
         {children}
       </a>
     )
@@ -83,7 +97,10 @@ const MARKDOWN_COMPONENTS: Components = {
   // 自定义引用块样式
   blockquote({ children, ...props }) {
     return (
-      <blockquote className="border-l-4 border-primary pl-4 italic text-muted-foreground" {...props}>
+      <blockquote
+        className="border-primary text-muted-foreground border-l-4 pl-4 italic"
+        {...props}
+      >
         {children}
       </blockquote>
     )
@@ -91,28 +108,28 @@ const MARKDOWN_COMPONENTS: Components = {
   // 自定义标题样式
   h1({ children, ...props }) {
     return (
-      <h1 className="text-3xl font-bold mt-6 mb-4" {...props}>
+      <h1 className="mt-6 mb-4 text-3xl font-bold" {...props}>
         {children}
       </h1>
     )
   },
   h2({ children, ...props }) {
     return (
-      <h2 className="text-2xl font-bold mt-5 mb-3" {...props}>
+      <h2 className="mt-5 mb-3 text-2xl font-bold" {...props}>
         {children}
       </h2>
     )
   },
   h3({ children, ...props }) {
     return (
-      <h3 className="text-xl font-bold mt-4 mb-2" {...props}>
+      <h3 className="mt-4 mb-2 text-xl font-bold" {...props}>
         {children}
       </h3>
     )
   },
   h4({ children, ...props }) {
     return (
-      <h4 className="text-lg font-semibold mt-3 mb-2" {...props}>
+      <h4 className="mt-3 mb-2 text-lg font-semibold" {...props}>
         {children}
       </h4>
     )
@@ -120,14 +137,14 @@ const MARKDOWN_COMPONENTS: Components = {
   // 自定义列表样式
   ul({ children, ...props }) {
     return (
-      <ul className="list-disc list-inside space-y-1 my-2" {...props}>
+      <ul className="my-2 list-inside list-disc space-y-1" {...props}>
         {children}
       </ul>
     )
   },
   ol({ children, ...props }) {
     return (
-      <ol className="list-decimal list-inside space-y-1 my-2" {...props}>
+      <ol className="my-2 list-inside list-decimal space-y-1" {...props}>
         {children}
       </ol>
     )
@@ -142,7 +159,7 @@ const MARKDOWN_COMPONENTS: Components = {
   },
   // 自定义分隔线样式
   hr({ ...props }) {
-    return <hr className="my-4 border-border" {...props} />
+    return <hr className="border-border my-4" {...props} />
   },
 }
 

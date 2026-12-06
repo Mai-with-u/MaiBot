@@ -12,7 +12,11 @@ interface AnnouncerState {
 type AnnounceFn = (message: string, politeness?: Politeness) => void
 
 /** 高频播报只更新这块叶子，不让 AnnouncerProvider 带着 children 一起重渲染。 */
-function AnnouncerLiveRegion({ announceRef }: { announceRef: MutableRefObject<AnnounceFn | null> }) {
+function AnnouncerLiveRegion({
+  announceRef,
+}: {
+  announceRef: MutableRefObject<AnnounceFn | null>
+}) {
   const [messages, setMessages] = useState<AnnouncerState>({ polite: '', assertive: '' })
   // 用于清空 -> 重新设置，触发屏幕阅读器重新朗读相同消息
   const politeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -47,18 +51,10 @@ function AnnouncerLiveRegion({ announceRef }: { announceRef: MutableRefObject<An
   return (
     <>
       {/* aria-live 区域：视觉隐藏，屏幕阅读器可读 */}
-      <div
-        aria-live="polite"
-        aria-atomic="true"
-        className="sr-only"
-      >
+      <div aria-live="polite" aria-atomic="true" className="sr-only">
         {messages.polite}
       </div>
-      <div
-        aria-live="assertive"
-        aria-atomic="true"
-        className="sr-only"
-      >
+      <div aria-live="assertive" aria-atomic="true" className="sr-only">
         {messages.assertive}
       </div>
     </>

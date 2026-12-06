@@ -1,9 +1,9 @@
-import * as React from "react"
-import * as TooltipPrimitive from "@radix-ui/react-tooltip"
-import { animate } from "motion/react"
+import * as React from 'react'
+import * as TooltipPrimitive from '@radix-ui/react-tooltip'
+import { animate } from 'motion/react'
 
-import { useMotion } from "@/lib/motion"
-import { cn } from "@/lib/utils"
+import { useMotion } from '@/lib/motion'
+import { cn } from '@/lib/utils'
 
 const TooltipProvider = TooltipPrimitive.Provider
 
@@ -59,7 +59,7 @@ const TooltipContent = React.forwardRef<
         animatedNodeRef.current = null
       }
 
-      if (typeof ref === "function") {
+      if (typeof ref === 'function') {
         ref(node)
       } else if (ref) {
         ref.current = node
@@ -79,7 +79,7 @@ const TooltipContent = React.forwardRef<
         data-motion-floating="tooltip"
         sideOffset={sideOffset}
         className={cn(
-          "z-50 overflow-hidden rounded-md border bg-popover px-3 py-1.5 text-xs text-popover-foreground shadow-lg origin-[var(--radix-tooltip-content-transform-origin)]",
+          'bg-popover text-popover-foreground z-50 origin-[var(--radix-tooltip-content-transform-origin)] overflow-hidden rounded-md border px-3 py-1.5 text-xs shadow-lg',
           className
         )}
         {...props}

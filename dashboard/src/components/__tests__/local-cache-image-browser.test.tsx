@@ -4,10 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CacheImageListPanel } from '../local-cache-image-browser'
 
 import { backendApi } from '@/lib/http'
-import type {
-  LocalCacheImageItem,
-  LocalCacheImageListResponse,
-} from '@/lib/system-api'
+import type { LocalCacheImageItem, LocalCacheImageListResponse } from '@/lib/system-api'
 
 // 只替换 backendApi.get（预览图请求），其余导出保持原样
 vi.mock('@/lib/http', async (importOriginal) => {
@@ -80,9 +77,7 @@ describe('CacheImageListPanel', () => {
 
   it('加载中且无数据时渲染骨架屏', () => {
     const props = makeProps()
-    const { container } = render(
-      <CacheImageListPanel {...props} isLoading list={null} />
-    )
+    const { container } = render(<CacheImageListPanel {...props} isLoading list={null} />)
 
     expect(container.querySelectorAll('.animate-pulse').length).toBeGreaterThan(0)
     expect(screen.queryByText('暂无图片缓存')).not.toBeInTheDocument()
@@ -92,10 +87,7 @@ describe('CacheImageListPanel', () => {
   it('空列表时展示空态提示且不渲染分页', () => {
     const props = makeProps()
     render(
-      <CacheImageListPanel
-        {...props}
-        list={makeList({ total: 0, total_size: 0, data: [] })}
-      />
+      <CacheImageListPanel {...props} list={makeList({ total: 0, total_size: 0, data: [] })} />
     )
 
     expect(screen.getByText('暂无图片缓存')).toBeInTheDocument()
@@ -132,9 +124,7 @@ describe('CacheImageListPanel', () => {
     // 预览图通过 backendApi.get 拉取 blob 并生成对象 URL
     const image = await screen.findByAltText('cat.png')
     expect(image.getAttribute('src')).toMatch(/^blob:/)
-    expect(vi.mocked(backendApi.get).mock.calls[0][0]).toContain(
-      'relative_path=2026-01%2Fcat.png'
-    )
+    expect(vi.mocked(backendApi.get).mock.calls[0][0]).toContain('relative_path=2026-01%2Fcat.png')
   })
 
   it('预览加载失败时显示占位图标', async () => {
@@ -151,10 +141,7 @@ describe('CacheImageListPanel', () => {
   it('修改时间无效时显示横杠占位', () => {
     const props = makeProps()
     render(
-      <CacheImageListPanel
-        {...props}
-        list={makeList({ data: [makeItem({ modified_time: 0 })] })}
-      />
+      <CacheImageListPanel {...props} list={makeList({ data: [makeItem({ modified_time: 0 })] })} />
     )
 
     expect(screen.getByText('-')).toBeInTheDocument()
@@ -295,12 +282,7 @@ describe('CacheImageListPanel', () => {
 
   it('有日期筛选时可确认删除区间', async () => {
     const props = makeProps()
-    render(
-      <CacheImageListPanel
-        {...props}
-        filters={{ startDate: '2026-01-01', endDate: '' }}
-      />
-    )
+    render(<CacheImageListPanel {...props} filters={{ startDate: '2026-01-01', endDate: '' }} />)
 
     fireEvent.click(screen.getByRole('button', { name: '删除区间' }))
     // 结束日期为空时提示文案回退为「最晚」

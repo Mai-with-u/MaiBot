@@ -1,6 +1,6 @@
 /**
  * 表情包缩略图组件
- * 
+ *
  * 特性：
  * - 自动处理 202 响应（缩略图生成中）
  * - 显示 Skeleton 占位符
@@ -103,26 +103,18 @@ export function EmojiThumbnail({
 
   // 加载中或生成中显示 Skeleton
   if (state === 'loading' || state === 'generating') {
-    return (
-      <Skeleton className={cn('w-full h-full', className)} />
-    )
+    return <Skeleton className={cn('h-full w-full', className)} />
   }
 
   // 加载失败显示占位图标
   if (state === 'error' || !imageSrc) {
     return (
-      <div className={cn('w-full h-full flex items-center justify-center bg-muted', className)}>
-        <ImageIcon className="h-8 w-8 text-muted-foreground" />
+      <div className={cn('bg-muted flex h-full w-full items-center justify-center', className)}>
+        <ImageIcon className="text-muted-foreground h-8 w-8" />
       </div>
     )
   }
 
   // 加载成功显示图片
-  return (
-    <img
-      src={imageSrc}
-      alt={alt}
-      className={cn('w-full h-full object-contain', className)}
-    />
-  )
+  return <img src={imageSrc} alt={alt} className={cn('h-full w-full object-contain', className)} />
 }

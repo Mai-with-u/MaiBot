@@ -38,7 +38,13 @@ interface LearningExportDialogProps {
   kind: 'expression' | 'jargon'
   selectedIds: Set<number>
   chats: { id: string; name: string; targetId?: string | null }[]
-  groups: { id: string | number; name: string; chatIds: string[]; isGlobal: boolean; details: string }[]
+  groups: {
+    id: string | number
+    name: string
+    chatIds: string[]
+    isGlobal: boolean
+    details: string
+  }[]
   loading: boolean
   error: boolean
   onRetry: () => void
@@ -91,7 +97,8 @@ export function LearningExportDialog({
   const invalid =
     (scope === 'selected' && selectedIds.size === 0) ||
     (scope === 'chat' && !chat) ||
-    (scope === 'group' && (!group || (kind !== 'jargon' && !group.isGlobal && group.chatIds.length === 0))) ||
+    (scope === 'group' &&
+      (!group || (kind !== 'jargon' && !group.isGlobal && group.chatIds.length === 0))) ||
     (needsTargets && (loading || error))
 
   const handleExport = async () => {
@@ -199,7 +206,7 @@ export function LearningExportDialog({
                         </span>
                         <ChevronsUpDown
                           strokeWidth={1.75}
-                          className="size-3.5 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-foreground/80"
+                          className="text-muted-foreground/70 group-hover:text-foreground/80 size-3.5 shrink-0 transition-colors"
                         />
                       </Button>
                     </PopoverTrigger>
@@ -236,7 +243,9 @@ export function LearningExportDialog({
                                   {/* cmdk 会覆盖行上的 onPointerMove，提示触发器放在内部以保留悬停事件。 */}
                                   <TooltipTrigger asChild>
                                     <span className="flex w-full min-w-0 items-center gap-2 px-2 py-1.5">
-                                      <span className="min-w-0 flex-1 break-words">{item.label}</span>
+                                      <span className="min-w-0 flex-1 break-words">
+                                        {item.label}
+                                      </span>
                                       {item.id === selectedTargetId && (
                                         <Check className="h-4 w-4 shrink-0" />
                                       )}

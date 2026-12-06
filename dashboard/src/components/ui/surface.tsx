@@ -26,21 +26,19 @@ PageFrame.displayName = 'PageFrame'
 const DataPanel = React.forwardRef<
   HTMLDivElement,
   SurfaceProps & { padding?: 'default' | 'none' | 'list'; inset?: boolean }
->(
-  ({ asChild = false, padding = 'default', inset = false, className, ...props }, ref) => {
-    const Comp = asChild ? Slot : 'div'
-    return (
-      <Comp
-        ref={ref}
-        data-dashboard-data-panel="true"
-        data-padding={padding}
-        data-inset={inset}
-        className={cn('min-w-0', className)}
-        {...props}
-      />
-    )
-  }
-)
+>(({ asChild = false, padding = 'default', inset = false, className, ...props }, ref) => {
+  const Comp = asChild ? Slot : 'div'
+  return (
+    <Comp
+      ref={ref}
+      data-dashboard-data-panel="true"
+      data-padding={padding}
+      data-inset={inset}
+      className={cn('min-w-0', className)}
+      {...props}
+    />
+  )
+})
 DataPanel.displayName = 'DataPanel'
 
 export { DataPanel, PageFrame }

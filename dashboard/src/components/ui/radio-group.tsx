@@ -1,6 +1,6 @@
-import * as React from "react"
-import * as RadioGroupPrimitive from "@radix-ui/react-radio-group"
-import { cn } from "@/lib/utils"
+import * as React from 'react'
+import * as RadioGroupPrimitive from '@radix-ui/react-radio-group'
+import { cn } from '@/lib/utils'
 
 const RadioGroup = React.forwardRef<
   React.ElementRef<typeof RadioGroupPrimitive.Root>,
@@ -9,7 +9,7 @@ const RadioGroup = React.forwardRef<
   return (
     <RadioGroupPrimitive.Root
       data-dashboard-radio-group="true"
-      className={cn("grid gap-2", className)}
+      className={cn('grid gap-2', className)}
       {...props}
       ref={ref}
     />
@@ -27,7 +27,7 @@ const RadioGroupItem = React.forwardRef<
       data-dashboard-radio-item="true"
       data-control-size={size}
       className={cn(
-        "grid place-items-center aspect-square h-[var(--choice-size)] w-[var(--choice-size)] shrink-0 cursor-pointer rounded-full border border-primary text-primary shadow focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+        'border-primary text-primary focus-visible:ring-ring grid aspect-square h-[var(--choice-size)] w-[var(--choice-size)] shrink-0 cursor-pointer place-items-center rounded-full border shadow focus:outline-none focus-visible:ring-1 disabled:cursor-not-allowed disabled:opacity-50',
         className
       )}
       {...props}

@@ -64,48 +64,48 @@ export function PluginPagesSettings({
               <li key={extension.plugin_id} className="plugin-pages-row" data-hidden={!shown}>
                 <div className="plugin-pages-details">
                   {extension.pages.length !== 1 && (
-                    <div className="plugin-pages-title"><h3>{title}</h3></div>
-                  )}
-                    <div className="plugin-pages-links">
-                      {extension.pages.map((page) => (
-                        <Fragment key={page.id}>
-                          {shown ? (
-                            renderPageLink(extension, page)
-                          ) : (
-                            <Button variant="outline" size="xs" disabled>
-                              {page.title}
-                            </Button>
-                          )}
-                        </Fragment>
-                      ))}
+                    <div className="plugin-pages-title">
+                      <h3>{title}</h3>
                     </div>
-                    {extension.compatibility_error && (
-                      <p className="text-destructive text-sm">
-                        {extension.compatibility_error}
-                      </p>
-                    )}
+                  )}
+                  <div className="plugin-pages-links">
+                    {extension.pages.map((page) => (
+                      <Fragment key={page.id}>
+                        {shown ? (
+                          renderPageLink(extension, page)
+                        ) : (
+                          <Button variant="outline" size="xs" disabled>
+                            {page.title}
+                          </Button>
+                        )}
+                      </Fragment>
+                    ))}
                   </div>
-                  <div className="plugin-pages-actions">
-                    <label className="plugin-pages-visibility">
-                      <span>{t('pluginWebUI.visibleLabel')}</span>
-                      <Switch
-                        aria-label={t('pluginWebUI.show', { plugin: title })}
-                        checked={shown}
-                        onCheckedChange={(checked) =>
-                          onPreferencesChange({
-                            ...preferences,
-                            hidden: checked
-                              ? preferences.hidden.filter((id) => id !== extension.plugin_id)
-                              : [...preferences.hidden, extension.plugin_id],
-                          })
-                        }
-                      />
-                    </label>
-                  </div>
-                </li>
-              )
-            })}
-          </ul>
+                  {extension.compatibility_error && (
+                    <p className="text-destructive text-sm">{extension.compatibility_error}</p>
+                  )}
+                </div>
+                <div className="plugin-pages-actions">
+                  <label className="plugin-pages-visibility">
+                    <span>{t('pluginWebUI.visibleLabel')}</span>
+                    <Switch
+                      aria-label={t('pluginWebUI.show', { plugin: title })}
+                      checked={shown}
+                      onCheckedChange={(checked) =>
+                        onPreferencesChange({
+                          ...preferences,
+                          hidden: checked
+                            ? preferences.hidden.filter((id) => id !== extension.plugin_id)
+                            : [...preferences.hidden, extension.plugin_id],
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
       )}
     </section>
   )

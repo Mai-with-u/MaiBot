@@ -37,7 +37,6 @@ describe('useMenuSections', () => {
     expect(result.current).toHaveLength(5)
   })
 
-
   it('收到配置更新事件后重新拉取并刷新菜单', async () => {
     mockGetBotConfigCached
       .mockResolvedValueOnce({ desktop_pet: { enabled: false } })

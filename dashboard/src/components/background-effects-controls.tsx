@@ -13,10 +13,7 @@ import {
 } from '@/components/ui/select'
 import { Slider } from '@/components/ui/slider'
 import { hexToHSL } from '@/lib/theme/palette'
-import {
-  type BackgroundEffects,
-  defaultBackgroundEffects,
-} from '@/lib/theme/tokens'
+import { type BackgroundEffects, defaultBackgroundEffects } from '@/lib/theme/tokens'
 
 function hslToHex(hsl: string): string {
   if (!hsl) return '#000000'
@@ -140,7 +137,7 @@ export function BackgroundEffectsControls({
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <Label>模糊程度 (Blur)</Label>
-            <span className="text-xs text-muted-foreground">{effects.blur}px</span>
+            <span className="text-muted-foreground text-xs">{effects.blur}px</span>
           </div>
           <Slider
             value={[effects.blur]}
@@ -176,7 +173,7 @@ export function BackgroundEffectsControls({
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <Label>遮罩不透明度 (Opacity)</Label>
-            <span className="text-xs text-muted-foreground">
+            <span className="text-muted-foreground text-xs">
               {Math.round(effects.overlayOpacity * 100)}%
             </span>
           </div>
@@ -208,7 +205,7 @@ export function BackgroundEffectsControls({
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <Label>亮度 (Brightness)</Label>
-            <span className="text-xs text-muted-foreground">{effects.brightness}%</span>
+            <span className="text-muted-foreground text-xs">{effects.brightness}%</span>
           </div>
           <Slider
             value={[effects.brightness]}
@@ -223,7 +220,7 @@ export function BackgroundEffectsControls({
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <Label>对比度 (Contrast)</Label>
-            <span className="text-xs text-muted-foreground">{effects.contrast}%</span>
+            <span className="text-muted-foreground text-xs">{effects.contrast}%</span>
           </div>
           <Slider
             value={[effects.contrast]}
@@ -238,7 +235,7 @@ export function BackgroundEffectsControls({
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <Label>饱和度 (Saturate)</Label>
-            <span className="text-xs text-muted-foreground">{effects.saturate}%</span>
+            <span className="text-muted-foreground text-xs">{effects.saturate}%</span>
           </div>
           <Slider
             value={[effects.saturate]}
@@ -259,7 +256,7 @@ export function BackgroundEffectsControls({
             placeholder="e.g. linear-gradient(to bottom, transparent, black)"
             className="font-mono text-xs"
           />
-          <p className="text-[10px] text-muted-foreground">可选：输入有效的 CSS gradient 字符串</p>
+          <p className="text-muted-foreground text-[10px]">可选：输入有效的 CSS gradient 字符串</p>
         </div>
       </div>
     </div>

@@ -126,14 +126,10 @@ function SortableItem({
   placeholder,
   renderItemSuffix,
 }: SortableItemProps) {
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id, disabled })
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id,
+    disabled,
+  })
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -145,9 +141,9 @@ function SortableItem({
       ref={setNodeRef}
       style={style}
       className={cn(
-        'flex items-start group',
+        'group flex items-start',
         renderItemSuffix && itemType === 'string' ? 'gap-1' : 'gap-2',
-        isDragging && 'opacity-50 z-50'
+        isDragging && 'z-50 opacity-50'
       )}
     >
       {/* 拖拽手柄 */}
@@ -167,7 +163,12 @@ function SortableItem({
       </button>
 
       {/* 内容区域 */}
-      <div className={cn('flex-1 min-w-0', renderItemSuffix && itemType === 'string' && 'flex items-center gap-2')}>
+      <div
+        className={cn(
+          'min-w-0 flex-1',
+          renderItemSuffix && itemType === 'string' && 'flex items-center gap-2'
+        )}
+      >
         {itemType === 'object' && itemFields ? (
           <ObjectItemEditor
             value={value as Record<string, unknown>}
@@ -188,7 +189,7 @@ function SortableItem({
         ) : (
           <Input
             type="text"
-            value={value as string ?? ''}
+            value={(value as string) ?? ''}
             onChange={(e) => onChange(e.target.value)}
             placeholder={placeholder ?? `第 ${index + 1} 项`}
             disabled={disabled}
@@ -206,8 +207,8 @@ function SortableItem({
         onClick={onRemove}
         disabled={disabled || !canRemove}
         className={cn(
-          'flex-shrink-0 text-muted-foreground hover:text-destructive',
-          'opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity'
+          'text-muted-foreground hover:text-destructive flex-shrink-0',
+          'opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100'
         )}
       >
         <Trash2 className="h-4 w-4" />
@@ -239,14 +240,14 @@ function ChipListInput({ value, onChange, placeholder, disabled }: ChipListInput
   return (
     <div
       className={cn(
-        'flex min-h-8 flex-wrap items-center gap-1.5 rounded-md border bg-background px-2 py-1',
+        'bg-background flex min-h-8 flex-wrap items-center gap-1.5 rounded-md border px-2 py-1',
         disabled && 'opacity-60'
       )}
     >
       {value.map((item, index) => (
         <span
           key={`${item}-${index}`}
-          className="inline-flex max-w-full items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
+          className="bg-muted inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.5 font-mono text-xs"
         >
           <span className="truncate">{item}</span>
           <button
@@ -264,7 +265,7 @@ function ChipListInput({ value, onChange, placeholder, disabled }: ChipListInput
         value={draft}
         disabled={disabled}
         placeholder={value.length === 0 ? (placeholder ?? '输入后回车添加') : '继续添加'}
-        className="min-w-24 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+        className="placeholder:text-muted-foreground min-w-24 flex-1 bg-transparent text-sm outline-none"
         onChange={(event) => setDraft(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {
@@ -289,12 +290,7 @@ interface ObjectItemEditorProps {
   disabled?: boolean
 }
 
-function ObjectItemEditor({
-  value,
-  onChange,
-  fields,
-  disabled,
-}: ObjectItemEditorProps) {
+function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEditorProps) {
   const handleFieldChange = useCallback(
     (fieldName: string, fieldValue: unknown) => {
       onChange({
@@ -313,9 +309,7 @@ function ObjectItemEditor({
     if (fieldDef.type === 'boolean' || fieldDef.type === 'switch') {
       return (
         <div className="flex items-center justify-between py-1">
-          <Label className="text-xs text-muted-foreground">
-            {fieldDef.label ?? fieldName}
-          </Label>
+          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
           <Switch
             checked={Boolean(fieldValue ?? fieldDef.default)}
             onCheckedChange={(checked) => handleFieldChange(fieldName, checked)}
@@ -326,15 +320,16 @@ function ObjectItemEditor({
     }
 
     // slider (number / integer with min/max)
-    if (fieldDef.type === 'slider' || (isNumericField && fieldDef.min != null && fieldDef.max != null)) {
+    if (
+      fieldDef.type === 'slider' ||
+      (isNumericField && fieldDef.min != null && fieldDef.max != null)
+    ) {
       const numValue = (fieldValue as number) ?? (fieldDef.default as number) ?? fieldDef.min ?? 0
       return (
         <div className="space-y-1">
           <div className="flex items-center justify-between">
-            <Label className="text-xs text-muted-foreground">
-              {fieldDef.label ?? fieldName}
-            </Label>
-            <span className="text-xs text-muted-foreground">{numValue}</span>
+            <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+            <span className="text-muted-foreground text-xs">{numValue}</span>
           </div>
           <Slider
             value={[numValue]}
@@ -352,18 +347,15 @@ function ObjectItemEditor({
     // select
     if (fieldDef.type === 'select' && fieldDef.choices) {
       const selectedValues = Array.isArray(fieldValue)
-            ? fieldValue.map((item) => String(item))
-            : Array.isArray(fieldDef.default)
-              ? fieldDef.default.map((item) => String(item))
-              : []
+        ? fieldValue.map((item) => String(item))
+        : Array.isArray(fieldDef.default)
+          ? fieldDef.default.map((item) => String(item))
+          : []
 
       return (
         <div className="space-y-1">
-          <Label className="text-xs text-muted-foreground">
-            {fieldDef.label ?? fieldName}
-          </Label>
-         {
-            fieldDef.multiple ? 
+          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+          {fieldDef.multiple ? (
             <MultiSelect
               options={fieldDef.choices.map((choice) => ({
                 label: String(choice),
@@ -374,7 +366,8 @@ function ObjectItemEditor({
               placeholder={fieldDef.placeholder ?? '请选择'}
               compact
               disabled={disabled}
-            />: 
+            />
+          ) : (
             <Select
               value={String(fieldValue ?? fieldDef.default ?? '')}
               onValueChange={(v) => handleFieldChange(fieldName, v)}
@@ -391,7 +384,7 @@ function ObjectItemEditor({
                 ))}
               </SelectContent>
             </Select>
-          }
+          )}
         </div>
       )
     }
@@ -400,9 +393,7 @@ function ObjectItemEditor({
     if (isNumericField) {
       return (
         <div className="space-y-1">
-          <Label className="text-xs text-muted-foreground">
-            {fieldDef.label ?? fieldName}
-          </Label>
+          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
           <DraftNumberInput
             value={fieldValue}
             defaultValue={fieldDef.default}
@@ -430,9 +421,7 @@ function ObjectItemEditor({
 
       return (
         <div className="space-y-1">
-          <Label className="text-xs text-muted-foreground">
-            {fieldDef.label ?? fieldName}
-          </Label>
+          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
           {itemType === 'string' ? (
             <ChipListInput
               value={selectedValues.map(String)}
@@ -460,15 +449,16 @@ function ObjectItemEditor({
     const textValue = (fieldValue as string) ?? (fieldDef.default as string) ?? ''
     return (
       <div className="space-y-1">
-        <Label className="text-xs text-muted-foreground">
-          {fieldDef.label ?? fieldName}
-        </Label>
+        <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
         <Textarea
           value={textValue}
           onChange={(e) => handleFieldChange(fieldName, e.target.value)}
           placeholder={fieldDef.placeholder}
           disabled={disabled}
-          rows={Math.min(8, Math.max(1, Math.ceil(textValue.length / 56), textValue.split('\n').length))}
+          rows={Math.min(
+            8,
+            Math.max(1, Math.ceil(textValue.length / 56), textValue.split('\n').length)
+          )}
           className="min-h-8 resize-y py-1.5 text-sm leading-6"
         />
       </div>
@@ -480,7 +470,7 @@ function ObjectItemEditor({
     !['array', 'boolean', 'switch', 'integer', 'number', 'slider', 'select'].includes(fieldDef.type)
 
   return (
-    <Card className="grid gap-x-4 gap-y-3 bg-muted/30 p-3 sm:grid-cols-2">
+    <Card className="bg-muted/30 grid gap-x-4 gap-y-3 p-3 sm:grid-cols-2">
       {Object.entries(fields).map(([fieldName, fieldDef]) => (
         <div key={fieldName} className={cn('min-w-0', isFullRow(fieldDef) && 'sm:col-span-2')}>
           {renderField(fieldName, fieldDef)}
@@ -576,9 +566,7 @@ export function ListFieldEditor({
     let newItem: unknown
     if (itemType === 'object' && itemFields) {
       // 创建包含默认值的对象
-      newItem = Object.fromEntries(
-        Object.entries(itemFields).map(([k, v]) => [k, v.default ?? ''])
-      )
+      newItem = Object.fromEntries(Object.entries(itemFields).map(([k, v]) => [k, v.default ?? '']))
     } else if (itemType === 'number' || itemType === 'integer') {
       newItem = 0
     } else {
@@ -623,20 +611,13 @@ export function ListFieldEditor({
     <div className="space-y-2">
       {/* 列表项 */}
       {items.length === 0 ? (
-        <div className="flex items-center gap-2 text-sm text-muted-foreground py-4 justify-center border border-dashed rounded-md">
+        <div className="text-muted-foreground flex items-center justify-center gap-2 rounded-md border border-dashed py-4 text-sm">
           <AlertCircle className="h-4 w-4" />
           <span>{emptyText}</span>
         </div>
       ) : (
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragEnd={handleDragEnd}
-        >
-          <SortableContext
-            items={sortableIds}
-            strategy={verticalListSortingStrategy}
-          >
+        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+          <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
             <div className="space-y-2">
               {items.map((item: unknown, index: number) => (
                 <SortableItem
@@ -668,10 +649,10 @@ export function ListFieldEditor({
         disabled={disabled || !canAdd}
         className="w-full"
       >
-        <Plus className="h-4 w-4 mr-1" />
+        <Plus className="mr-1 h-4 w-4" />
         添加项目
         {maxItems !== undefined && (
-          <span className="ml-2 text-xs text-muted-foreground">
+          <span className="text-muted-foreground ml-2 text-xs">
             ({items.length}/{maxItems})
           </span>
         )}
@@ -679,7 +660,7 @@ export function ListFieldEditor({
 
       {/* 限制提示 */}
       {(minItems != null || maxItems != null) && (minItems !== null || maxItems !== null) && (
-        <p className="text-xs text-muted-foreground text-center">
+        <p className="text-muted-foreground text-center text-xs">
           {minItems != null && maxItems != null
             ? `允许 ${minItems} - ${maxItems} 项`
             : minItems != null

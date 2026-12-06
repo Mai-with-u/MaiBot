@@ -5,7 +5,13 @@ import { getApiBaseUrl, getControlApiBaseUrl, getWsBaseUrl, resolveApiPath } fro
 import { authApi, backendApi } from '@/lib/http/instances'
 
 import { bootstrapHostRuntime, type HostBot } from '../api'
-import { getHostRuntime, scopeBotResourcePath, setHostRuntime, updateHostBots, useHostRuntime } from '../state'
+import {
+  getHostRuntime,
+  scopeBotResourcePath,
+  setHostRuntime,
+  updateHostBots,
+  useHostRuntime,
+} from '../state'
 
 const fetchMock = vi.fn()
 

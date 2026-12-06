@@ -28,9 +28,7 @@ describe('HelpTooltip', () => {
   })
 
   it('合并触发器与图标的自定义 className', () => {
-    render(
-      <HelpTooltip content="样式帮助" className="extra-trigger" iconClassName="extra-icon" />
-    )
+    render(<HelpTooltip content="样式帮助" className="extra-trigger" iconClassName="extra-icon" />)
 
     const trigger = screen.getByRole('button', { name: '帮助信息' })
     expect(trigger).toHaveClass('extra-trigger', 'inline-flex')
@@ -54,9 +52,7 @@ describe('HelpTooltip', () => {
 
   it('可覆盖 side、align 与 maxWidth', async () => {
     const user = userEvent.setup()
-    render(
-      <HelpTooltip content="右侧提示" side="right" align="start" maxWidth="160px" />
-    )
+    render(<HelpTooltip content="右侧提示" side="right" align="start" maxWidth="160px" />)
 
     await user.hover(screen.getByRole('button', { name: '帮助信息' }))
     expect(await screen.findByRole('tooltip')).toHaveTextContent('右侧提示')

@@ -15,7 +15,12 @@ type BackgroundUploaderProps = {
   disabled?: boolean
 }
 
-export function BackgroundUploader({ assetId, onAssetSelect, className, disabled = false }: BackgroundUploaderProps) {
+export function BackgroundUploader({
+  assetId,
+  onAssetSelect,
+  className,
+  disabled = false,
+}: BackgroundUploaderProps) {
   const { getAssetUrl } = useAssetStore()
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -23,7 +28,7 @@ export function BackgroundUploader({ assetId, onAssetSelect, className, disabled
   const [previewUrl, setPreviewUrl] = useState<string | undefined>(undefined)
   const [assetType, setAssetType] = useState<'image' | 'video' | undefined>(undefined)
   const [urlInput, setUrlInput] = useState('')
-  
+
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   // 加载预览
@@ -40,7 +45,7 @@ export function BackgroundUploader({ assetId, onAssetSelect, className, disabled
       try {
         const url = await getAssetUrl(assetId)
         const record = await getAsset(assetId)
-        
+
         if (active) {
           if (url && record) {
             setPreviewUrl(url)
@@ -101,11 +106,13 @@ export function BackgroundUploader({ assetId, onAssetSelect, className, disabled
       }
 
       const blob = await response.blob()
-      
+
       // 尝试从 Content-Type 或 URL 推断文件名和类型
       const contentType = response.headers.get('content-type') || ''
       const urlFilename = urlInput.split('/').pop() || 'downloaded-file'
-      const filename = urlFilename.includes('.') ? urlFilename : `${urlFilename}.${contentType.split('/')[1] || 'bin'}`
+      const filename = urlFilename.includes('.')
+        ? urlFilename
+        : `${urlFilename}.${contentType.split('/')[1] || 'bin'}`
 
       const file = new File([blob], filename, { type: contentType })
       await handleFile(file)
@@ -149,18 +156,18 @@ export function BackgroundUploader({ assetId, onAssetSelect, className, disabled
   }
 
   return (
-    <div className={cn("space-y-4", disabled && 'opacity-50', className)}>
+    <div className={cn('space-y-4', disabled && 'opacity-50', className)}>
       <div className="grid gap-2">
         <Label>背景资源</Label>
-        
+
         {/* 预览区域 / 上传区域 */}
         <div
           className={cn(
-            "relative flex min-h-[200px] flex-col items-center justify-center rounded-lg border-2 border-dashed p-4 transition-colors",
+            'relative flex min-h-[200px] flex-col items-center justify-center rounded-lg border-2 border-dashed p-4 transition-colors',
             disabled && 'pointer-events-none',
-            dragActive ? "border-primary bg-primary/5" : "border-muted-foreground/25",
-            error ? "border-destructive/50 bg-destructive/5" : "",
-            assetId ? "border-solid" : ""
+            dragActive ? 'border-primary bg-primary/5' : 'border-muted-foreground/25',
+            error ? 'border-destructive/50 bg-destructive/5' : '',
+            assetId ? 'border-solid' : ''
           )}
           onDragEnter={handleDrag}
           onDragLeave={handleDrag}
@@ -168,29 +175,29 @@ export function BackgroundUploader({ assetId, onAssetSelect, className, disabled
           onDrop={handleDrop}
         >
           {isLoading ? (
-            <div className="flex flex-col items-center gap-2 text-muted-foreground">
+            <div className="text-muted-foreground flex flex-col items-center gap-2">
               <Loader2 className="h-8 w-8 animate-spin" />
               <p className="text-sm">处理中...</p>
             </div>
           ) : assetId && previewUrl ? (
             <div className="relative h-full w-full">
               {assetType === 'video' ? (
-                <video 
-                  src={previewUrl} 
+                <video
+                  src={previewUrl}
                   className="h-full max-h-[300px] w-full rounded-md object-contain"
                   controls={false}
                   muted
                 />
               ) : (
-                <img 
-                  src={previewUrl} 
-                  alt="Background preview" 
+                <img
+                  src={previewUrl}
+                  alt="Background preview"
                   className="h-full max-h-[300px] w-full rounded-md object-contain"
                 />
               )}
-              
-              <div className="absolute right-2 top-2 flex gap-2">
-                 <Button
+
+              <div className="absolute top-2 right-2 flex gap-2">
+                <Button
                   variant="destructive"
                   size="icon"
                   className="h-8 w-8 shadow-sm"
@@ -200,24 +207,22 @@ export function BackgroundUploader({ assetId, onAssetSelect, className, disabled
                   <Trash2 className="h-4 w-4" />
                 </Button>
               </div>
-              
+
               <div className="absolute bottom-2 left-2 rounded bg-black/50 px-2 py-1 text-xs text-white backdrop-blur">
                 {assetType === 'video' ? '视频' : '图片'}
               </div>
             </div>
           ) : (
             <div className="flex flex-col items-center gap-4 text-center">
-              <div className="rounded-full bg-muted p-4">
-                <Upload className="h-8 w-8 text-muted-foreground" />
+              <div className="bg-muted rounded-full p-4">
+                <Upload className="text-muted-foreground h-8 w-8" />
               </div>
               <div className="space-y-1">
                 <p className="font-medium">点击或拖拽上传</p>
-                <p className="text-xs text-muted-foreground">
-                  支持 JPG, PNG, GIF, MP4, WebM
-                </p>
+                <p className="text-muted-foreground text-xs">支持 JPG, PNG, GIF, MP4, WebM</p>
               </div>
-              <Button 
-                variant="outline" 
+              <Button
+                variant="outline"
                 size="sm"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={disabled}
@@ -244,18 +249,16 @@ export function BackgroundUploader({ assetId, onAssetSelect, className, disabled
         </div>
 
         {error && (
-          <div className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
-            {error}
-          </div>
+          <div className="bg-destructive/10 text-destructive rounded-md p-3 text-sm">{error}</div>
         )}
       </div>
 
       {/* URL 上传 */}
       <div className="grid gap-2">
-        <Label className="text-xs text-muted-foreground">或从 URL 获取</Label>
+        <Label className="text-muted-foreground text-xs">或从 URL 获取</Label>
         <div className="flex gap-2">
           <div className="relative flex-1">
-            <Link className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+            <Link className="text-muted-foreground absolute top-2.5 left-2.5 h-4 w-4" />
             <Input
               placeholder="https://example.com/image.jpg"
               className="pl-9"
@@ -270,8 +273,8 @@ export function BackgroundUploader({ assetId, onAssetSelect, className, disabled
               }}
             />
           </div>
-          <Button 
-            variant="secondary" 
+          <Button
+            variant="secondary"
             onClick={handleUrlUpload}
             disabled={disabled || !urlInput || isLoading}
           >

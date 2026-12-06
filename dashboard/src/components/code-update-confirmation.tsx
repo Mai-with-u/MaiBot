@@ -1,16 +1,29 @@
 import { useSyncExternalStore } from 'react'
 import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
-  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import {
-  getUpdateConfirmation, resolveUpdateConfirmation, subscribeUpdateConfirmation,
+  getUpdateConfirmation,
+  resolveUpdateConfirmation,
+  subscribeUpdateConfirmation,
 } from '@/lib/update-confirmation'
 
 export function CodeUpdateConfirmation() {
   const request = useSyncExternalStore(subscribeUpdateConfirmation, getUpdateConfirmation)
   return (
-    <AlertDialog open={request !== null} onOpenChange={(open) => { if (!open) resolveUpdateConfirmation(false) }}>
+    <AlertDialog
+      open={request !== null}
+      onOpenChange={(open) => {
+        if (!open) resolveUpdateConfirmation(false)
+      }}
+    >
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>备份并强制更新</AlertDialogTitle>
@@ -21,12 +34,20 @@ export function CodeUpdateConfirmation() {
         </AlertDialogHeader>
         {!!request?.files.length && (
           <ul className="max-h-52 overflow-auto text-sm break-all">
-            {request.files.map((file) => <li key={file}><code>{file}</code></li>)}
+            {request.files.map((file) => (
+              <li key={file}>
+                <code>{file}</code>
+              </li>
+            ))}
           </ul>
         )}
         <AlertDialogFooter>
-          <AlertDialogCancel onClick={() => resolveUpdateConfirmation(false)}>取消</AlertDialogCancel>
-          <AlertDialogAction onClick={() => resolveUpdateConfirmation(true)}>备份并强制更新</AlertDialogAction>
+          <AlertDialogCancel onClick={() => resolveUpdateConfirmation(false)}>
+            取消
+          </AlertDialogCancel>
+          <AlertDialogAction onClick={() => resolveUpdateConfirmation(true)}>
+            备份并强制更新
+          </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

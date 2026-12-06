@@ -6,7 +6,9 @@ import userEvent from '@testing-library/user-event'
 import { DynamicField } from '../DynamicField'
 import type { FieldSchema, FieldType, XWidgetType } from '@/types/config-schema'
 
-function makeField(overrides: Partial<FieldSchema> & Pick<FieldSchema, 'name' | 'type'>): FieldSchema {
+function makeField(
+  overrides: Partial<FieldSchema> & Pick<FieldSchema, 'name' | 'type'>
+): FieldSchema {
   return {
     label: overrides.label ?? overrides.name,
     description: overrides.description ?? '',
@@ -309,7 +311,9 @@ describe('DynamicField', () => {
       })
       const user = userEvent.setup()
 
-      const view = render(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
+      const view = render(
+        <DynamicField schema={schema} value={controlledValue} onChange={onChange} />
+      )
       await user.type(screen.getByPlaceholderText('127.0.0.1'), '192.168.1.1{Enter}')
 
       expect(onChange).toHaveBeenLastCalledWith('127.0.0.1,192.168.1.1')
@@ -334,7 +338,9 @@ describe('DynamicField', () => {
       })
       const user = userEvent.setup()
 
-      const view = render(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
+      const view = render(
+        <DynamicField schema={schema} value={controlledValue} onChange={onChange} />
+      )
       const textbox = screen.getByRole('textbox')
       await user.click(textbox)
       await user.keyboard('{End}{Enter}')
@@ -399,7 +405,7 @@ describe('DynamicField', () => {
       const input = screen.getByRole('textbox')
       input.focus()
       await userEvent.keyboard('Hello')
-      
+
       expect(onChange).toHaveBeenCalledTimes(5)
       expect(onChange).toHaveBeenNthCalledWith(1, 'H')
       expect(onChange).toHaveBeenNthCalledWith(2, 'e')
@@ -444,7 +450,9 @@ describe('DynamicField', () => {
       })
       const user = userEvent.setup()
 
-      const view = render(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
+      const view = render(
+        <DynamicField schema={schema} value={controlledValue} onChange={onChange} />
+      )
       const input = screen.getByRole('spinbutton') as HTMLInputElement
 
       await user.clear(input)
@@ -614,7 +622,9 @@ describe('DynamicField', () => {
       })
       const user = userEvent.setup()
 
-      const view = render(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
+      const view = render(
+        <DynamicField schema={schema} value={controlledValue} onChange={onChange} />
+      )
       const input = screen.getByRole('spinbutton', { name: 'Test Slider Manual Value 数值' })
 
       await user.clear(input)
@@ -695,7 +705,7 @@ describe('DynamicField', () => {
           })}
           value="secret"
           onChange={vi.fn()}
-        />,
+        />
       )
 
       const input = document.querySelector('input[type="password"]')
@@ -717,7 +727,9 @@ describe('DynamicField', () => {
         view.rerender(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
       })
       const user = userEvent.setup()
-      const view = render(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
+      const view = render(
+        <DynamicField schema={schema} value={controlledValue} onChange={onChange} />
+      )
 
       const rangeInput = screen.getByPlaceholderText('HH:MM-HH:MM')
       expect(rangeInput).toBeDisabled()
@@ -756,7 +768,7 @@ describe('DynamicField', () => {
           })}
           value={undefined}
           onChange={vi.fn()}
-        />,
+        />
       )
 
       expect(screen.getByPlaceholderText('HH:MM-HH:MM')).toBeDisabled()
@@ -774,7 +786,7 @@ describe('DynamicField', () => {
           })}
           value="hello"
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByRole('textbox')).toHaveValue('hello')
 
@@ -787,7 +799,7 @@ describe('DynamicField', () => {
           })}
           value=""
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByText('Unknown field type: mystery')).toBeInTheDocument()
 
@@ -801,7 +813,7 @@ describe('DynamicField', () => {
           })}
           value=""
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByText('Custom field requires Hook')).toBeInTheDocument()
 
@@ -815,7 +827,7 @@ describe('DynamicField', () => {
           })}
           value={[]}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByText('Complex array requires Hook')).toBeInTheDocument()
 
@@ -828,7 +840,7 @@ describe('DynamicField', () => {
           })}
           value={[]}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByText('Complex array requires Hook')).toBeInTheDocument()
     })
@@ -845,7 +857,7 @@ describe('DynamicField', () => {
           })}
           value={['alpha']}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByRole('textbox')).toHaveValue('alpha')
 
@@ -859,7 +871,7 @@ describe('DynamicField', () => {
           })}
           value={{ foo: 'bar' }}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByDisplayValue('foo')).toBeInTheDocument()
 
@@ -872,7 +884,7 @@ describe('DynamicField', () => {
           })}
           value={['not-an-object']}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.queryByDisplayValue('not-an-object')).not.toBeInTheDocument()
       expect(screen.getByText('可视化编辑')).toBeInTheDocument()
@@ -890,11 +902,13 @@ describe('DynamicField', () => {
           })}
           value={{ foo: 1 }}
           onChange={onChange}
-        />,
+        />
       )
 
       await user.click(screen.getByRole('tab', { name: 'JSON 编辑' }))
-      const jsonEditor = screen.getByPlaceholderText((content) => content.includes('"key": "value"'))
+      const jsonEditor = screen.getByPlaceholderText((content) =>
+        content.includes('"key": "value"')
+      )
 
       fireEvent.change(jsonEditor, { target: { value: '[1, 2]' } })
       expect(screen.getAllByText('必须是一个 JSON 对象 {}').length).toBeGreaterThan(0)
@@ -919,7 +933,9 @@ describe('DynamicField', () => {
         view.rerender(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
       })
       const user = userEvent.setup()
-      const view = render(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
+      const view = render(
+        <DynamicField schema={schema} value={controlledValue} onChange={onChange} />
+      )
 
       expect(screen.getByPlaceholderText('输入后按回车添加')).toBeInTheDocument()
 
@@ -948,7 +964,9 @@ describe('DynamicField', () => {
         view.rerender(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
       })
       const user = userEvent.setup()
-      const view = render(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
+      const view = render(
+        <DynamicField schema={schema} value={controlledValue} onChange={onChange} />
+      )
 
       expect(screen.getByText('127.0.0.1')).toBeInTheDocument()
       await user.click(screen.getByRole('button', { name: '添加白名单' }))
@@ -968,10 +986,12 @@ describe('DynamicField', () => {
       let controlledValue: unknown = ['  8  ', 'xx']
       const onChange = vi.fn((nextValue: unknown) => {
         controlledValue = nextValue
-        view.rerender(<DynamicField schema={intSchema} value={controlledValue} onChange={onChange} />)
+        view.rerender(
+          <DynamicField schema={intSchema} value={controlledValue} onChange={onChange} />
+        )
       })
       const view = render(
-        <DynamicField schema={intSchema} value={controlledValue} onChange={onChange} />,
+        <DynamicField schema={intSchema} value={controlledValue} onChange={onChange} />
       )
 
       const textbox = screen.getByRole('textbox')
@@ -989,9 +1009,7 @@ describe('DynamicField', () => {
         items: { type: 'number' },
         default: [1.5],
       })
-      view.rerender(
-        <DynamicField schema={numberSchema} value={undefined} onChange={onChange} />,
-      )
+      view.rerender(<DynamicField schema={numberSchema} value={undefined} onChange={onChange} />)
       expect(screen.getByRole('textbox')).toHaveValue('1.5')
       fireEvent.change(screen.getByRole('textbox'), { target: { value: '2.5\nnot-a-number' } })
       expect(onChange).toHaveBeenLastCalledWith([2.5, 0])
@@ -1019,7 +1037,7 @@ describe('DynamicField', () => {
           })}
           value={[1, 2]}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByRole('textbox')).toHaveValue('1\n2')
       expect(screen.queryByPlaceholderText('输入后按回车添加')).not.toBeInTheDocument()
@@ -1034,7 +1052,7 @@ describe('DynamicField', () => {
           })}
           value={3}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByRole('textbox')).toHaveValue('3')
     })
@@ -1051,7 +1069,7 @@ describe('DynamicField', () => {
           })}
           value="also-not-an-array"
           onChange={vi.fn()}
-        />,
+        />
       )
 
       expect(screen.getByRole('textbox')).toHaveValue('')
@@ -1072,7 +1090,7 @@ describe('DynamicField', () => {
           })}
           value=""
           onChange={vi.fn()}
-        />,
+        />
       )
 
       await user.hover(screen.getByRole('button', { name: '图标字段 说明' }))
@@ -1089,7 +1107,7 @@ describe('DynamicField', () => {
           })}
           value=""
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByText('行内说明文案')).toBeInTheDocument()
 
@@ -1107,7 +1125,7 @@ describe('DynamicField', () => {
           })}
           value="a"
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.queryByText('不该行内展示')).not.toBeInTheDocument()
     })
@@ -1123,7 +1141,7 @@ describe('DynamicField', () => {
           })}
           value=""
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByText('右对齐文本').closest('[data-dynamic-field]')).toHaveStyle({
         '--field-input-width': '12rem',
@@ -1140,7 +1158,7 @@ describe('DynamicField', () => {
           })}
           value={1}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByText('右对齐数字').closest('[data-dynamic-field]')).toHaveStyle({
         '--field-input-width': '7.5rem',
@@ -1157,7 +1175,7 @@ describe('DynamicField', () => {
           })}
           value={1}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByText('自定义宽度').closest('[data-dynamic-field]')).toHaveStyle({
         '--field-input-width': '10rem',
@@ -1175,7 +1193,7 @@ describe('DynamicField', () => {
           })}
           value="line"
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByRole('textbox')).toHaveAttribute('rows', '8')
     })
@@ -1191,7 +1209,7 @@ describe('DynamicField', () => {
           })}
           value={null}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByRole('textbox')).toHaveValue('fallback-text')
 
@@ -1204,7 +1222,7 @@ describe('DynamicField', () => {
           })}
           value={123}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByRole('textbox')).toHaveValue('123')
 
@@ -1218,7 +1236,7 @@ describe('DynamicField', () => {
           })}
           value={undefined}
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByRole('textbox')).toHaveValue('textarea-default')
 
@@ -1233,7 +1251,7 @@ describe('DynamicField', () => {
           })}
           value="not-a-number"
           onChange={vi.fn()}
-        />,
+        />
       )
       expect(screen.getByRole('slider')).toHaveAttribute('aria-valuenow', '9')
     })
@@ -1254,7 +1272,9 @@ describe('DynamicField', () => {
         view.rerender(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
       })
       const user = userEvent.setup()
-      const view = render(<DynamicField schema={schema} value={controlledValue} onChange={onChange} />)
+      const view = render(
+        <DynamicField schema={schema} value={controlledValue} onChange={onChange} />
+      )
       const input = screen.getByRole('spinbutton', { name: '受限滑块 数值' })
 
       await user.clear(input)

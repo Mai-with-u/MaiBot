@@ -12,15 +12,34 @@ import millenniumSprite from '@/assets/millennium-pixel-icons.svg'
  */
 
 export const millenniumNames = [
-  'desktop', 'plugin', 'adapter', 'store', 'bookmark', 'trash',
-  'wrench', 'book', 'search', 'globe', 'calendar', 'message',
+  'desktop',
+  'plugin',
+  'adapter',
+  'store',
+  'bookmark',
+  'trash',
+  'wrench',
+  'book',
+  'search',
+  'globe',
+  'calendar',
+  'message',
 ] as const
 
-export const menuIconNames = ['home', 'maibot', 'model', 'prompt', 'learn', 'knowledge', 'contacts', 'drive'] as const
+export const menuIconNames = [
+  'home',
+  'maibot',
+  'model',
+  'prompt',
+  'learn',
+  'knowledge',
+  'contacts',
+  'drive',
+] as const
 
 export interface MillenniumIconDef {
-  menuPixel?: typeof menuIconNames[number]
-  pixel?: typeof millenniumNames[number]
+  menuPixel?: (typeof menuIconNames)[number]
+  pixel?: (typeof millenniumNames)[number]
   /** SVG 路径，24x24 网格 */
   path: string
   /** 顶替的侧栏/菜单图标名称 */
@@ -213,7 +232,14 @@ export const MILLENNIUM_ICON_SET: MillenniumIconDef[] = [
     path: 'M12 3 3 8v9l9 5 9-5V8zM3 8l9 5 9-5M12 13v9',
   },
   {
-    lucide: ['user', 'circle-user', 'user-circle', 'circle-user-round', 'user-circle-2', 'user-round'],
+    lucide: [
+      'user',
+      'circle-user',
+      'user-circle',
+      'circle-user-round',
+      'user-circle-2',
+      'user-round',
+    ],
     path: 'M9 4h6v6H9zM5 20v-6h14v6',
   },
   {
@@ -330,10 +356,12 @@ export function buildMillenniumLucideCss(): string {
     if (!pixel && !menuPixel) return []
     const slots: readonly string[] = menuPixel ? menuIconNames : millenniumNames
     const icon = (menuPixel ?? pixel)!
-    const background = menuPixel ? `url("${menuSprite}")` : `var(--mil-icon-sprite, url("${millenniumSprite}"))`
+    const background = menuPixel
+      ? `url("${menuSprite}")`
+      : `var(--mil-icon-sprite, url("${millenniumSprite}"))`
     const selectors = [`${colorfulScope} svg[data-color-icon='${icon}']`]
     if (lucide?.length) selectors.push(`${colorfulScope} svg.lucide:is(${toSelector(lucide)})`)
-    const position = slots.indexOf(icon) * 100 / (slots.length - 1)
+    const position = (slots.indexOf(icon) * 100) / (slots.length - 1)
     return [
       `${selectors.join(',')}{mask:none;background:transparent ${background} ${position}% center/${slots.length * 100}% 100% no-repeat;image-rendering:pixelated}`,
       `${selectors.map((selector) => selector + '>*').join(',')}{display:none}`,
@@ -343,7 +371,9 @@ export function buildMillenniumLucideCss(): string {
   return [
     `${scope}:is(${all}){-webkit-mask:var(--mil-icon) center/100% 100% no-repeat;mask:var(--mil-icon) center/100% 100% no-repeat;background-color:currentColor}`,
     `${scope}:is(${all})>*{display:none}`,
-    ...replaced.map((icon) => `${scope}:is(${toSelector(icon.lucide ?? [])}){--mil-icon:${toMaskUrl(icon)}}`),
+    ...replaced.map(
+      (icon) => `${scope}:is(${toSelector(icon.lucide ?? [])}){--mil-icon:${toMaskUrl(icon)}}`
+    ),
     ...pixelRules,
   ].join(' ')
 }

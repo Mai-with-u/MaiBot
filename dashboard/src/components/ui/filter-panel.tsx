@@ -99,7 +99,7 @@ export function FilterPanel({
                         animate={{ width: 12, opacity: 1, scale: 1 }}
                         exit={enabled ? { width: 0, opacity: 0, scale: 0.5 } : undefined}
                         transition={transitions.snappy}
-                        className="inline-flex shrink-0 items-center justify-center overflow-hidden text-primary"
+                        className="text-primary inline-flex shrink-0 items-center justify-center overflow-hidden"
                       >
                         <Check className="size-3" strokeWidth={2.4} />
                       </motion.span>

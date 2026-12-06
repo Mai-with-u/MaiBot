@@ -63,7 +63,7 @@ function BotError({ error }: { error: string }) {
           aria-readonly="true"
           aria-label="错误详情"
           tabIndex={0}
-          className="max-h-60 overflow-auto whitespace-pre-wrap break-all font-mono text-xs [overflow-wrap:anywhere]"
+          className="max-h-60 overflow-auto font-mono text-xs [overflow-wrap:anywhere] break-all whitespace-pre-wrap"
         >
           {error}
         </div>
@@ -71,7 +71,11 @@ function BotError({ error }: { error: string }) {
           <Copy className="size-3.5" />
           {t(copied ? 'errorBoundary.copiedToClipboard' : 'errorBoundary.copyError')}
         </Button>
-        {copyError && <p role="status" className="break-all text-xs">{copyError}</p>}
+        {copyError && (
+          <p role="status" className="text-xs break-all">
+            {copyError}
+          </p>
+        )}
       </AlertDescription>
     </Alert>
   )
@@ -225,7 +229,10 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
 
   return (
     <div
-      className={cn('flex w-full flex-col gap-5', !embedded && 'mx-auto max-w-7xl p-4 sm:p-6 lg:p-7')}
+      className={cn(
+        'flex w-full flex-col gap-5',
+        !embedded && 'mx-auto max-w-7xl p-4 sm:p-6 lg:p-7'
+      )}
     >
       {selectedBot && (
         <div>
@@ -234,7 +241,9 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
             className="gap-1.5"
           >
             <StatusLight status={botLightStatus(selectedBot)} decorative />
-            <span>{t('hostManager.currentBot')}：{selectedBot.name}</span>
+            <span>
+              {t('hostManager.currentBot')}：{selectedBot.name}
+            </span>
           </Badge>
         </div>
       )}
@@ -538,7 +547,9 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
                           </dd>
                           {bot.started_at && (
                             <>
-                              <dt className="text-muted-foreground">{t('hostManager.startedAt')}</dt>
+                              <dt className="text-muted-foreground">
+                                {t('hostManager.startedAt')}
+                              </dt>
                               <dd className="tabular-nums">
                                 {new Date(bot.started_at).toLocaleString(i18n.language)}
                               </dd>
@@ -572,7 +583,9 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
                         <Button
                           variant="outline"
                           size="sm"
-                          disabled={bot.initialization !== 'initialized' || bot.pid !== null || busy}
+                          disabled={
+                            bot.initialization !== 'initialized' || bot.pid !== null || busy
+                          }
                           onClick={() => void controlBot(bot, 'start')}
                         >
                           {action === 'start' ? <Loader2 className="animate-spin" /> : <Play />}
@@ -619,11 +632,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
           {data && (
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="text-muted-foreground">{t('hostManager.workspace')}：</span>
-              <DataPanel
-                asChild
-                padding="none"
-                className="px-2 py-0.5 font-mono text-xs break-all"
-              >
+              <DataPanel asChild padding="none" className="px-2 py-0.5 font-mono text-xs break-all">
                 <code>{data.workspace}</code>
               </DataPanel>
             </div>

@@ -74,17 +74,17 @@ export function ActionBar({
         'pointer-events-auto flex max-w-[calc(100vw-2rem)] flex-wrap items-center gap-2',
         placement === 'floating'
           ? isModern
-            ? 'rounded-full border border-border/75 bg-card/92 px-3.5 py-2 shadow-xl backdrop-blur-xl'
-            : 'rounded-lg border border-border bg-card px-3.5 py-2 shadow-lg'
-          : 'rounded-lg border border-border/75 bg-card/95 px-3 py-2 shadow-sm',
+            ? 'border-border/75 bg-card/92 rounded-full border px-3.5 py-2 shadow-xl backdrop-blur-xl'
+            : 'border-border bg-card rounded-lg border px-3.5 py-2 shadow-lg'
+          : 'border-border/75 bg-card/95 rounded-lg border px-3 py-2 shadow-sm',
         className
       )}
     >
       {leading}
       {(count !== undefined || countLabel) && (
-        <div className="inline-flex items-center gap-1.5 pr-1 text-xs font-medium text-foreground">
+        <div className="text-foreground inline-flex items-center gap-1.5 pr-1 text-xs font-medium">
           {count !== undefined && (
-            <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-primary/14 px-1.5 text-xs font-semibold text-primary tabular-nums">
+            <span className="bg-primary/14 text-primary inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-xs font-semibold tabular-nums">
               <MotionNumber value={count} />
             </span>
           )}
@@ -92,18 +92,18 @@ export function ActionBar({
         </div>
       )}
       {(count !== undefined || countLabel || leading) && (
-        <span aria-hidden="true" className="h-4 w-px bg-border/80" />
+        <span aria-hidden="true" className="bg-border/80 h-4 w-px" />
       )}
       <div className="flex flex-wrap items-center gap-1.5">{children}</div>
       {onClear && (
         <>
-          <span aria-hidden="true" className="h-4 w-px bg-border/80" />
+          <span aria-hidden="true" className="bg-border/80 h-4 w-px" />
           <Button
             type="button"
             variant="ghost"
             size="xs"
             onClick={onClear}
-            className="gap-1 text-muted-foreground hover:text-foreground"
+            className="text-muted-foreground hover:text-foreground gap-1"
           >
             <X className="size-3.5" aria-hidden="true" />
             <span>{clearLabel}</span>

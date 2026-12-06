@@ -26,10 +26,7 @@ const AccentPanel = React.forwardRef<HTMLDivElement, AccentPanelProps>(
       data-dashboard-accent-panel="true"
       data-retro-stripes={showRetroStripes ? 'true' : 'false'}
       data-retro-stripe-divider={showRetroStripeDivider ? 'true' : 'false'}
-      className={cn(
-        'text-card-foreground relative overflow-hidden',
-        className
-      )}
+      className={cn('text-card-foreground relative overflow-hidden', className)}
       {...props}
     >
       <div

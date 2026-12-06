@@ -77,7 +77,7 @@ export function AssetStoreProvider({ children }: AssetStoreProviderProps) {
     () => ({
       getAssetUrl: readAssetUrl,
     }),
-    [],
+    []
   )
 
   // Cleanup: revoke all blob URLs on unmount

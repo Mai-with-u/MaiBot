@@ -34,7 +34,9 @@ type SourceState = { status: 'ready'; src: string } | { status: 'loading' } | { 
 
 /** 解析可直接交给 img 的地址；需要登录态的图片取回后转成本地地址，切换或关闭时释放。 */
 function useGalleryImageSource(image: GalleryImage | null): SourceState {
-  const [fetched, setFetched] = useState<{ src: string; url: string } | { src: string; error: true }>()
+  const [fetched, setFetched] = useState<
+    { src: string; url: string } | { src: string; error: true }
+  >()
   const remoteSrc = image?.authenticated ? image.src : null
 
   useEffect(() => {
@@ -113,7 +115,9 @@ export function ImageGalleryProvider({
     } catch {
       toast({
         title: t('chat.media.saveFailed', { defaultValue: '保存图片失败' }),
-        description: t('chat.media.saveFailedDescription', { defaultValue: '无法下载这张图片，请稍后重试。' }),
+        description: t('chat.media.saveFailedDescription', {
+          defaultValue: '无法下载这张图片，请稍后重试。',
+        }),
         variant: 'destructive',
       })
     } finally {
@@ -164,7 +168,11 @@ export function ImageGalleryProvider({
               disabled={source.status !== 'ready' || isSaving}
               onClick={saveImage}
             >
-              {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+              {isSaving ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
               {t('chat.media.saveImage', { defaultValue: '保存图片' })}
             </Button>
             {source.status === 'ready' && active ? (
@@ -217,7 +225,13 @@ export function ImageGalleryProvider({
 }
 
 /** 保证子组件身处图库之内：外层已有图库时直接使用，否则为这一张图片单独建一个。 */
-export function EnsureImageGallery({ image, children }: { image: GalleryImage; children: ReactNode }) {
+export function EnsureImageGallery({
+  image,
+  children,
+}: {
+  image: GalleryImage
+  children: ReactNode
+}) {
   const gallery = useImageGallery()
   const images = useMemo(() => [image], [image])
   if (gallery) return <>{children}</>

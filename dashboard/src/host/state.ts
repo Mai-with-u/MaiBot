@@ -28,12 +28,7 @@ export function getHostRuntime(): HostRuntime {
 
 /** 用于 img/audio/link 等同步资源地址，外部 URL 和已固定实例的地址保持原样。 */
 export function scopeBotResourcePath(path: string): string {
-  if (
-    !state.host ||
-    path.startsWith('/api/host/') ||
-    !path.startsWith('/api/')
-  )
-    return path
+  if (!state.host || path.startsWith('/api/host/') || !path.startsWith('/api/')) return path
   if (!state.selected_bot_id) throw new Error('请先选择 Bot')
   return `/api/host/bots/${encodeURIComponent(state.selected_bot_id)}/proxy${path}`
 }

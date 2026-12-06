@@ -62,7 +62,9 @@ function getBackgroundSize(position: BackgroundConfig['effects']['position']): s
   }
 }
 
-function getObjectFit(position: BackgroundConfig['effects']['position']): React.CSSProperties['objectFit'] {
+function getObjectFit(
+  position: BackgroundConfig['effects']['position']
+): React.CSSProperties['objectFit'] {
   switch (position) {
     case 'cover':
       return 'cover'
@@ -125,7 +127,9 @@ export function BackgroundLayer({ config, layerId }: BackgroundLayerProps) {
   }
 
   const blobUrl =
-    resolvedAssetUrl && resolvedAssetUrl.assetId === config.assetId ? resolvedAssetUrl.url : undefined
+    resolvedAssetUrl && resolvedAssetUrl.assetId === config.assetId
+      ? resolvedAssetUrl.url
+      : undefined
   const filterString = buildFilterString(config.effects)
   const { overlayColor, overlayOpacity, gradientOverlay } = config.effects
   const hasMediaAsset = (config.type === 'image' || config.type === 'video') && Boolean(blobUrl)

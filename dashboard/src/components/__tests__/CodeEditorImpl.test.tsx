@@ -233,9 +233,7 @@ describe('CodeEditorImpl', () => {
     render(<CodeEditorImpl value="" />)
 
     const viewPlugin = findByMarker('view-plugin')
-    const PluginClass = viewPlugin?.pluginClass as new (view: {
-      scrollDOM: HTMLElement
-    }) => unknown
+    const PluginClass = viewPlugin?.pluginClass as new (view: { scrollDOM: HTMLElement }) => unknown
     const scroller = document.createElement('div')
     new PluginClass({ scrollDOM: scroller })
 

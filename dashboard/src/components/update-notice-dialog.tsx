@@ -1,12 +1,4 @@
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-} from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import { ArrowRight, Check, ChevronDown, CircleAlert, CircleCheck, CircleX } from 'lucide-react'
 import { motion } from 'motion/react'
@@ -80,7 +72,13 @@ function getUpdateStatus(plugin: IncompatiblePluginNotice) {
 
 export function UpdateNoticeDialog() {
   const navigate = useNavigate()
-  const { enabled: motionEnabled, profile: motionProfile, transitions: motionTransitions, staggerDelay, duration } = useMotion()
+  const {
+    enabled: motionEnabled,
+    profile: motionProfile,
+    transitions: motionTransitions,
+    staggerDelay,
+    duration,
+  } = useMotion()
   const alwaysShowUpdateNotice = getSetting('alwaysShowUpdateNotice')
   const [notice, setNotice] = useState<UpdateNoticeResponse | null>(null)
   const [stage, setStage] = useState<NoticeStage>(null)
@@ -204,24 +202,14 @@ export function UpdateNoticeDialog() {
       historyRequestedRef.current = false
       setHistoryLoading(false)
     }
-  }, [
-    historyHasMore,
-    historyLoaded,
-    historyLoading,
-    historyOffset,
-    manualTarget,
-    notice?.versions,
-  ])
+  }, [historyHasMore, historyLoaded, historyLoading, historyOffset, manualTarget, notice?.versions])
 
   const shouldLoadMoreHistory = useCallback(() => {
     const viewport = noticeViewportRef.current
     if (!viewport) {
       return !historyLoaded
     }
-    return (
-      !historyLoaded ||
-      viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 96
-    )
+    return !historyLoaded || viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 96
   }, [historyLoaded])
 
   const syncActiveManualVersion = useCallback(() => {
@@ -372,9 +360,7 @@ export function UpdateNoticeDialog() {
               <DialogTitle>更新内容</DialogTitle>
             )}
             {!manualTarget && (
-              <DialogDescription>
-                查看本次 MaiBot 更新包含的功能与修复。
-              </DialogDescription>
+              <DialogDescription>查看本次 MaiBot 更新包含的功能与修复。</DialogDescription>
             )}
           </DialogHeader>
           <DialogBody
@@ -483,7 +469,7 @@ export function UpdateNoticeDialog() {
                                   ? extractWebuiSections(entry.content)
                                   : removeWebuiVersions(entry.content)
                               }
-                              className="[&_h1]:hidden [&_h2]:!text-xl [&_h3]:!text-lg [&_h2:first-child]:!mt-0 [&_h3:first-child]:!mt-0"
+                              className="[&_h1]:hidden [&_h2]:!text-xl [&_h2:first-child]:!mt-0 [&_h3]:!text-lg [&_h3:first-child]:!mt-0"
                             />
                           </motion.article>
                         ))}
@@ -530,7 +516,7 @@ export function UpdateNoticeDialog() {
           <DialogBody className="max-h-[min(65vh,36rem)]">
             <div className="space-y-3 pr-1">
               {incompatiblePlugins.length === 0 && (
-                <div className="rounded-lg border border-dashed bg-muted/30 p-4 text-sm text-muted-foreground">
+                <div className="bg-muted/30 text-muted-foreground rounded-lg border border-dashed p-4 text-sm">
                   当前版本未检测到因主程序更新而失去兼容性的已安装插件。
                 </div>
               )}
@@ -538,13 +524,10 @@ export function UpdateNoticeDialog() {
                 const status = getUpdateStatus(plugin)
                 const StatusIcon = status.icon
                 return (
-                  <div
-                    key={plugin.plugin_id}
-                    className="rounded-lg border bg-muted/30 p-4"
-                  >
+                  <div key={plugin.plugin_id} className="bg-muted/30 rounded-lg border p-4">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium">{plugin.name}</span>
-                      <span className="text-xs text-muted-foreground">
+                      <span className="text-muted-foreground text-xs">
                         v{plugin.installed_version}
                       </span>
                       <Badge variant="outline" className={status.className}>
@@ -552,8 +535,9 @@ export function UpdateNoticeDialog() {
                         {status.label}
                       </Badge>
                     </div>
-                    <p className="mt-2 text-sm text-muted-foreground">
-                      {plugin.plugin_id} · 支持 MaiBot v{plugin.host_min_version} - v{plugin.host_max_version}
+                    <p className="text-muted-foreground mt-2 text-sm">
+                      {plugin.plugin_id} · 支持 MaiBot v{plugin.host_min_version} - v
+                      {plugin.host_max_version}
                     </p>
                   </div>
                 )
@@ -563,7 +547,11 @@ export function UpdateNoticeDialog() {
           <DialogFooter>
             {incompatiblePlugins.length > 0 ? (
               <>
-                <Button type="button" variant="outline" onClick={() => void acknowledgeNoticeSequence()}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => void acknowledgeNoticeSequence()}
+                >
                   稍后处理
                 </Button>
                 <Button type="button" onClick={() => void openPluginManagement()}>

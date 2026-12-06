@@ -189,7 +189,11 @@ export function LiquidGlassTabRail({
       drag.lastX = event.clientX
       drag.lastTime = now
 
-      const { banded, snapped } = positionFromClientX(event.clientX, drag.innerLeft, drag.innerWidth)
+      const { banded, snapped } = positionFromClientX(
+        event.clientX,
+        drag.innerLeft,
+        drag.innerWidth
+      )
       targetPosition.set(banded)
       setPreviewIndex(snapped)
 
@@ -300,7 +304,7 @@ export function LiquidGlassTabRail({
             initial={false}
             animate={{ x: `${hoverIndex * 100}%`, opacity: 1 }}
             transition={motionEnabled ? transitions.snappy : { duration: 0 }}
-            className="bg-foreground/[0.06] dark:bg-white/[0.08] block h-full rounded-full"
+            className="bg-foreground/[0.06] block h-full rounded-full dark:bg-white/[0.08]"
             style={{ width: `${100 / count}%` }}
           />
         </span>

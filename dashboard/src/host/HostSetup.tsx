@@ -22,7 +22,8 @@ export function HostSetup({ children }: { children: ReactNode }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(0)
-  const canSave = requiresToken && !saving && token === confirmation && validateToken(token.trim()).isValid
+  const canSave =
+    requiresToken && !saving && token === confirmation && validateToken(token.trim()).isValid
 
   useEffect(() => {
     let active = true
@@ -73,7 +74,13 @@ export function HostSetup({ children }: { children: ReactNode }) {
     )
 
   if (!requiresToken && !error) {
-    return botRunning ? children : <div className="h-screen"><BotUnavailable /></div>
+    return botRunning ? (
+      children
+    ) : (
+      <div className="h-screen">
+        <BotUnavailable />
+      </div>
+    )
   }
 
   return (
@@ -88,10 +95,7 @@ export function HostSetup({ children }: { children: ReactNode }) {
         ]}
         currentStep={0}
         actions={
-          <Button
-            disabled={!canSave}
-            onClick={() => void saveToken()}
-          >
+          <Button disabled={!canSave} onClick={() => void saveToken()}>
             {saving && <Loader2 className="animate-spin" />}
             {t('setupPage.actions.saveToken')}
           </Button>

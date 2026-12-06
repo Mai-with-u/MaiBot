@@ -57,18 +57,30 @@ describe('DynamicConfigForm debounce lock', () => {
           private_message_debounce_mode: 'balanced',
         }}
         onChange={onChange}
-      />,
+      />
     )
 
-    const groupButtons = within(debounceFieldRoot(container, 'message_debounce_mode')).getAllByRole('button')
-    const privateButtons = within(debounceFieldRoot(container, 'private_message_debounce_mode')).getAllByRole('button')
+    const groupButtons = within(debounceFieldRoot(container, 'message_debounce_mode')).getAllByRole(
+      'button'
+    )
+    const privateButtons = within(
+      debounceFieldRoot(container, 'private_message_debounce_mode')
+    ).getAllByRole('button')
 
     for (const button of [...groupButtons, ...privateButtons]) {
       expect(button).not.toBeDisabled()
     }
 
-    await user.click(within(debounceFieldRoot(container, 'message_debounce_mode')).getByRole('button', { name: 'fast' }))
-    await user.click(within(debounceFieldRoot(container, 'private_message_debounce_mode')).getByRole('button', { name: 'fast' }))
+    await user.click(
+      within(debounceFieldRoot(container, 'message_debounce_mode')).getByRole('button', {
+        name: 'fast',
+      })
+    )
+    await user.click(
+      within(debounceFieldRoot(container, 'private_message_debounce_mode')).getByRole('button', {
+        name: 'fast',
+      })
+    )
 
     expect(onChange).toHaveBeenCalledWith('message_debounce_mode', 'fast')
     expect(onChange).toHaveBeenCalledWith('private_message_debounce_mode', 'fast')
