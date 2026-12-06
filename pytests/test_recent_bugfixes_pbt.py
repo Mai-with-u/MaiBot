@@ -27,6 +27,7 @@ from src.config.model_configs import ReasoningParseMode, ToolArgumentParseMode
 from src.core.tooling import ToolInvocation, ToolSpec
 from src.emoji_system.emoji_manager import emoji_manager
 from src.llm_models.model_client.base_client import ResponseRequest
+from src.llm_models.payload_content.tool_option import ToolDefinitionInput
 from src.llm_models.model_client.openai_client import (
     _OpenAIStreamAccumulator,
     _default_normal_response_parser,
@@ -44,6 +45,7 @@ from src.maisaka.reasoning_engine import (
     MAX_IDENTICAL_TOOL_CALLS_PER_TURN,
     MaisakaReasoningEngine,
     _canonical_tool_call_key,
+    _tool_definition_name,
 )
 from src.maisaka.reply_supplement import EmojiNode, ReplySupplementPlan, SupplementResources
 from src.maisaka.tool_discovery import (
@@ -118,7 +120,7 @@ def test_pbt_repeat_guard_state_machine_and_forced_reply_tool_filtering(
 
     rng = random.Random(2026120502)
     tool_pool = ["query_memory", "web_search", "tool_search", "reply", "wait"]
-    all_defs = [{"name": name} for name in tool_pool]
+    all_defs: List[ToolDefinitionInput] = [{"name": name} for name in tool_pool]
 
     for seed_round in range(30):
         passive_mode = bool(seed_round % 2)
@@ -169,7 +171,7 @@ def test_pbt_repeat_guard_state_machine_and_forced_reply_tool_filtering(
             elif passive_mode:
                 assert limited == []
             else:
-                assert [d["name"] for d in limited] == ["reply", "wait"]
+                assert [_tool_definition_name(d) for d in limited] == ["reply", "wait"]
 
 
 def test_pbt_tool_discovery_ranking_limit_and_schema_isolation(

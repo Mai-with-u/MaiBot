@@ -37,7 +37,7 @@ from src.maisaka.chat_loop_service import MaisakaChatLoopService
 from src.maisaka.context.messages import LLMContextMessage, ModelOutputContextMessage, ToolResultMessage
 from src.maisaka.focus.group_runtime import FocusGroupRuntime
 from src.maisaka.focus.tools import FocusToolRouter
-from src.maisaka.reasoning_engine import MaisakaReasoningEngine
+from src.maisaka.reasoning_engine import MaisakaReasoningEngine, _tool_definition_name
 from src.maisaka.runtime import MaisakaHeartFlowChatting
 from src.maisaka.tool_discovery import TOOL_LOADED_INSTRUCTION
 from src.maisaka.tool_result_condenser import should_condense_tool_result
@@ -100,7 +100,7 @@ async def test_search_keeps_top_level_tools_and_directory_stable_across_rounds(m
     engine = MaisakaReasoningEngine(chat)
     engine._turn_passive_replyer = False
     before, directory = await engine._build_action_tool_definitions()
-    assert [tool["name"] for tool in before] == (["tool_search", "plugin_query"] if load_all else ["tool_search"])
+    assert [_tool_definition_name(tool) for tool in before] == (["tool_search", "plugin_query"] if load_all else ["tool_search"])
     assert ("plugin_query" in directory) is not load_all
     assert chat.is_action_tool_currently_available("plugin_query") is load_all
     result = await handle_tool(_tool_context(chat, engine), ToolInvocation(tool_name="tool_search", arguments={"query": "plugin_query"}))
@@ -201,11 +201,13 @@ async def test_focus_search_routes_target_and_keeps_definitions_stable(monkeypat
     router = FocusToolRouter(cast(FocusGroupRuntime, group))
     await router.refresh()
     before = deepcopy(router.definitions())
-    assert [tool["name"] for tool in before] == (["tool_search", "plugin_query"] if load_all else ["tool_search"])
+    assert [_tool_definition_name(tool) for tool in before] == (["tool_search", "plugin_query"] if load_all else ["tool_search"])
     notice = router.deferred_notice()
     assert ("plugin_query" in notice) is not load_all
     if load_all:
-        assert before[1]["parameters_schema"]["properties"]["session_id"]["enum"] == [chat.session_id]
+        discovered = before[1]
+        assert isinstance(discovered, dict)
+        assert discovered["parameters_schema"]["properties"]["session_id"]["enum"] == [chat.session_id]
     _, result, _, _ = await router.invoke("tool_search", {"query": "plugin_query", "session_id": chat.session_id}, "search", "")
     schema = json.loads(result.get_history_content())["tools"][0]["parameters"]
     assert schema["properties"]["session_id"]["enum"] == [chat.session_id]
@@ -234,7 +236,7 @@ async def test_tool_search_inject_top_level_includes_discovered_tools_in_definit
     engine = MaisakaReasoningEngine(chat)
     engine._turn_passive_replyer = False
     before, _ = await engine._build_action_tool_definitions()
-    assert "plugin_query" not in [tool["name"] for tool in before]
+    assert "plugin_query" not in [_tool_definition_name(tool) for tool in before]
 
     result = await handle_tool(
         _tool_context(chat, engine),
@@ -245,11 +247,11 @@ async def test_tool_search_inject_top_level_includes_discovered_tools_in_definit
     assert "无需等待顶层" not in payload["instruction"]
     append_search(chat, result)
     after, _ = await engine._build_action_tool_definitions()
-    assert "plugin_query" in [tool["name"] for tool in after]
+    assert "plugin_query" in [_tool_definition_name(tool) for tool in after]
 
     monkeypatch.setattr(global_config.capabilities, "tool_search_inject_top_level", False)
     hidden, _ = await engine._build_action_tool_definitions()
-    assert "plugin_query" not in [tool["name"] for tool in hidden]
+    assert "plugin_query" not in [_tool_definition_name(tool) for tool in hidden]
 
 
 @pytest.mark.asyncio
@@ -271,14 +273,14 @@ async def test_focus_tool_router_injects_discovered_tools_when_enabled(monkeypat
     group = SimpleNamespace(members={chat.session_id: chat}, is_member_valid=lambda member: member is chat, scope_id="scope")
     router = FocusToolRouter(cast(FocusGroupRuntime, group))
     await router.refresh()
-    assert "plugin_query" not in [tool["name"] for tool in router.definitions()]
+    assert "plugin_query" not in [_tool_definition_name(tool) for tool in router.definitions()]
     _, result, _, _ = await router.invoke(
         "tool_search", {"query": "plugin_query", "session_id": chat.session_id}, "search", "",
     )
     assert result.success
-    assert "plugin_query" in [tool["name"] for tool in router.definitions()]
+    assert "plugin_query" in [_tool_definition_name(tool) for tool in router.definitions()]
     monkeypatch.setattr(global_config.capabilities, "tool_search_inject_top_level", False)
-    assert "plugin_query" not in [tool["name"] for tool in router.definitions()]
+    assert "plugin_query" not in [_tool_definition_name(tool) for tool in router.definitions()]
 
 
 def test_old_native_search_history_is_only_replayed_as_plain_function():
