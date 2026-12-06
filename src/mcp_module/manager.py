@@ -5,7 +5,7 @@ MaiSaka - MCP 管理器
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, FrozenSet, List, Optional, Tuple
 
 import asyncio
 
@@ -85,6 +85,9 @@ class MCPManager:
         self._prompt_to_server: dict[str, str] = {}
         self._resource_to_server: dict[str, str] = {}
         self._resource_template_to_server: dict[str, str] = {}
+        self._cached_tool_specs: Optional[Tuple[ToolSpec, ...]] = None
+        self._cached_tool_names: Optional[FrozenSet[str]] = None
+        self._cached_tool_token: Optional[Tuple[Tuple[str, Tuple[int, ...]], ...]] = None
 
     @classmethod
     async def from_app_config(
@@ -356,12 +359,27 @@ class MCPManager:
             output_schema.pop("$schema", None)
         return output_schema
 
+    def _tool_catalog_token(self) -> Tuple[Tuple[str, Tuple[int, ...]], ...]:
+        return tuple(
+            (server_name, tuple(id(tool) for tool in connection.tools))
+            for server_name, connection in self._connections.items()
+        )
+
+    def _invalidate_tool_cache(self) -> None:
+        self._cached_tool_specs = None
+        self._cached_tool_names = None
+        self._cached_tool_token = None
+
     def get_tool_specs(self) -> list[ToolSpec]:
         """获取全部已注册 MCP 工具的统一声明。
 
         Returns:
             list[ToolSpec]: MCP 工具声明列表。
         """
+
+        token = self._tool_catalog_token()
+        if self._cached_tool_specs is not None and self._cached_tool_token == token:
+            return list(self._cached_tool_specs)
 
         tool_specs: list[ToolSpec] = []
         for server_name, connection in self._connections.items():
@@ -372,18 +390,22 @@ class MCPManager:
                 tool_specs.append(
                     ToolSpec(
                         name=str(tool.name),
-                        title=str(getattr(tool, "title", "") or ""),
+                        title=str(tool.title or "") if hasattr(tool, "title") else "",
                         description=description,
                         parameters_schema=parameters_schema,
                         output_schema=output_schema,
                         provider_name="mcp",
                         provider_type="mcp",
-                        icons=[build_tool_icon(item) for item in getattr(tool, "icons", []) or []],
-                        annotation=build_tool_annotation(getattr(tool, "annotations", None)),
-                        metadata=(getattr(tool, "meta", {}) or {}) | {"server_name": server_name},
+                        icons=[build_tool_icon(item) for item in (tool.icons if hasattr(tool, "icons") and tool.icons else [])],
+                        annotation=build_tool_annotation(tool.annotations if hasattr(tool, "annotations") else None),
+                        metadata=(tool.meta if hasattr(tool, "meta") and tool.meta else {}) | {"server_name": server_name},
                     )
                 )
-        return tool_specs
+        cached = tuple(tool_specs)
+        self._cached_tool_specs = cached
+        self._cached_tool_names = frozenset(spec.name for spec in cached)
+        self._cached_tool_token = token
+        return list(cached)
 
     def get_prompt_specs(self) -> list[MCPPromptSpec]:
         """获取全部已注册 MCP Prompt 声明。
@@ -437,6 +459,8 @@ class MCPManager:
             list[dict[str, Any]]: OpenAI function tool 格式列表。
         """
 
+        tool_specs = self.get_tool_specs()
+        names = self._cached_tool_names or frozenset(spec.name for spec in tool_specs)
         return [
             {
                 "type": "function",
@@ -446,8 +470,9 @@ class MCPManager:
                     "parameters": tool_spec.parameters_schema or {"type": "object", "properties": {}},
                 },
             }
-            for tool_spec in self.get_tool_specs()
-            if tool_spec.name not in BUILTIN_TOOL_NAMES
+            for tool_spec in tool_specs
+            if tool_spec.name in names
+            and tool_spec.name not in BUILTIN_TOOL_NAMES
             and self._tool_to_server.get(tool_spec.name) == tool_spec.metadata["server_name"]
         ]
 
@@ -671,3 +696,4 @@ class MCPManager:
         self._prompt_to_server.clear()
         self._resource_to_server.clear()
         self._resource_template_to_server.clear()
+        self._invalidate_tool_cache()

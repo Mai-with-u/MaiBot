@@ -169,7 +169,12 @@ class AcpAgent:
                 ).build()]
             else:
                 return
-            await self.history.append(await self.record("step", items))
+            record = await self.record("step", items)
+            if content["type"] == "text":
+                message_key = f"{kind}:{update.get('messageId') or params['sessionId']}"
+                await self.history.append(record, stream_key=message_key)
+            else:
+                await self.history.append(record)
         elif kind in {"tool_call", "tool_call_update"}:
             status = update.get("status", "pending")
             self.state = "tool" if status in {"pending", "in_progress"} else "thinking" if self.pending else "idle"
@@ -265,16 +270,20 @@ class AcpAgent:
                 raise AgentTurnError(f"外接 Agent 未正常完成：{result['stopReason']}，已有输出已保留，原任务不会自动重发", batch)
         finally:
             self.state = "idle"
+            await self.history.flush()
 
     async def close(self) -> None:
-        connection, mcp = self.connection, self.mcp
-        session_id, self._connected_session_id = self._connected_session_id, None
-        self.connection, self.mcp = None, None
-        async with AsyncExitStack() as cleanup:
-            cleanup.push_async_callback(self.save)
-            if mcp is not None:
-                cleanup.push_async_callback(mcp.close)
-            if connection is not None:
-                cleanup.push_async_callback(connection.close, 1)
-                if connection.failure is None and session_id is not None and "close" in self.capabilities.get("sessionCapabilities", {}):
-                    await connection.request("session/close", {"sessionId": session_id}, min(self.config.acp_timeout, 2))
+        try:
+            await self.history.flush()
+        finally:
+            connection, mcp = self.connection, self.mcp
+            session_id, self._connected_session_id = self._connected_session_id, None
+            self.connection, self.mcp = None, None
+            async with AsyncExitStack() as cleanup:
+                cleanup.push_async_callback(self.save)
+                if mcp is not None:
+                    cleanup.push_async_callback(mcp.close)
+                if connection is not None:
+                    cleanup.push_async_callback(connection.close, 1)
+                    if connection.failure is None and session_id is not None and "close" in self.capabilities.get("sessionCapabilities", {}):
+                        await connection.request("session/close", {"sessionId": session_id}, min(self.config.acp_timeout, 2))

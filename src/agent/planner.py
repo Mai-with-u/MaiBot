@@ -1,6 +1,5 @@
 """实验性 ACP Planner：外部决策，原聊天运行时执行工具。"""
 
-from collections import Counter
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -20,7 +19,7 @@ from src.common.paths import get_instance_root
 from src.core.tooling import (
     ToolAvailabilityContext, ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec,
 )
-from src.llm_models.payload_content.context_item import ContextItem, SystemMessageItem
+from src.llm_models.payload_content.context_item import ContextItem
 from src.llm_models.payload_content.tool_option import ToolCall, ToolDefinitionInput
 from src.plugin_runtime.hook_payloads import serialize_prompt_items, serialize_tool_definitions
 
@@ -152,15 +151,10 @@ async def _generate_planner_response(
         identity["env_hash"] = hashlib.sha256(json.dumps(config.acp_env, sort_keys=True).encode()).hexdigest()
     if state.data.get("identity", identity) != identity:
         raise ValueError("外接 Planner 连接归属已改变，请恢复原连接配置，或清空聊天后建立新会话")
-    delta, seen = await asyncio.to_thread(
+    delta, seen, system_keys, transient = await asyncio.to_thread(
         select_delta, items, state.data["seen"], state.data.get("system", []), history_item_ids,
         state.data.get("transient"),
     )
-    system_keys = await asyncio.to_thread(content_keys, [item for item in items if isinstance(item, SystemMessageItem)])
-    stable_ids = set(history_item_ids)
-    transient = dict(Counter(await asyncio.to_thread(
-        content_keys, [item for item in items if item.meta.item_id not in stable_ids],
-    )))
     policy_key = hashlib.sha256(policy.encode()).hexdigest()
     async with AsyncExitStack() as cleanup:
         cleanup.push_async_callback(mcp.close)

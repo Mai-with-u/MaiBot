@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Callable, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, Set, cast
 
 import asyncio
 import httpx
@@ -551,15 +551,10 @@ class MCPConnection:
         if self.session is None:
             return []
 
-        tools: list[Any] = []
-        cursor: Optional[str] = None
-        while True:
-            result = await self.session.list_tools(cursor=cursor)
-            tools.extend(list(getattr(result, "tools", []) or []))
-            cursor = getattr(result, "nextCursor", None)
-            if not cursor:
-                break
-        return tools
+        async def fetch(cursor: Optional[str]) -> Any:
+            return await self.session.list_tools(cursor=cursor)
+
+        return await self._collect_pages(fetch, lambda result: list(getattr(result, "tools", []) or []))
 
     async def _list_prompts(self) -> list[Any]:
         """分页加载服务端暴露的全部 Prompt。
@@ -571,15 +566,10 @@ class MCPConnection:
         if self.session is None:
             return []
 
-        prompts: list[Any] = []
-        cursor: Optional[str] = None
-        while True:
-            result = await self.session.list_prompts(cursor=cursor)
-            prompts.extend(list(getattr(result, "prompts", []) or []))
-            cursor = getattr(result, "nextCursor", None)
-            if not cursor:
-                break
-        return prompts
+        async def fetch(cursor: Optional[str]) -> Any:
+            return await self.session.list_prompts(cursor=cursor)
+
+        return await self._collect_pages(fetch, lambda result: list(getattr(result, "prompts", []) or []))
 
     async def _list_resources(self) -> list[Any]:
         """分页加载服务端暴露的全部 Resource。
@@ -591,15 +581,10 @@ class MCPConnection:
         if self.session is None:
             return []
 
-        resources: list[Any] = []
-        cursor: Optional[str] = None
-        while True:
-            result = await self.session.list_resources(cursor=cursor)
-            resources.extend(list(getattr(result, "resources", []) or []))
-            cursor = getattr(result, "nextCursor", None)
-            if not cursor:
-                break
-        return resources
+        async def fetch(cursor: Optional[str]) -> Any:
+            return await self.session.list_resources(cursor=cursor)
+
+        return await self._collect_pages(fetch, lambda result: list(getattr(result, "resources", []) or []))
 
     async def _list_resource_templates(self) -> list[Any]:
         """分页加载服务端暴露的全部 Resource Template。
@@ -611,15 +596,31 @@ class MCPConnection:
         if self.session is None:
             return []
 
-        resource_templates: list[Any] = []
+        async def fetch(cursor: Optional[str]) -> Any:
+            return await self.session.list_resource_templates(cursor=cursor)
+
+        return await self._collect_pages(
+            fetch, lambda result: list(getattr(result, "resourceTemplates", []) or [])
+        )
+
+    async def _collect_pages(self, fetch: Callable[[Optional[str]], Any], extract: Callable[[Any], list[Any]]) -> list[Any]:
+        """分页拉取，重复游标或超过页数上限时立刻失败，避免坏服务端死循环。"""
+
+        from .service import MAX_MCP_PAGES, note_mcp_cursor
+
+        collected: list[Any] = []
         cursor: Optional[str] = None
-        while True:
-            result = await self.session.list_resource_templates(cursor=cursor)
-            resource_templates.extend(list(getattr(result, "resourceTemplates", []) or []))
-            cursor = getattr(result, "nextCursor", None)
-            if not cursor:
-                break
-        return resource_templates
+        seen_cursors: Set[str] = set()
+        for page in range(MAX_MCP_PAGES):
+            cursor = note_mcp_cursor(cursor, seen_cursors, page, self.config.name)
+            result = await fetch(cursor)
+            collected.extend(extract(result))
+            next_cursor = getattr(result, "nextCursor", None)
+            if not next_cursor:
+                return collected
+            cursor = str(next_cursor)
+        note_mcp_cursor(cursor, seen_cursors, MAX_MCP_PAGES, self.config.name)
+        return collected
 
     async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> ToolExecutionResult:
         """调用 MCP 工具并返回统一执行结果。

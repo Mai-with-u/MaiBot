@@ -36,6 +36,7 @@ class ToolMCPServer:
         self._bind_port = port
         self.server: Optional[uvicorn.Server] = None
         self.task: Optional[asyncio.Task[None]] = None
+        self._sock: Optional[socket.socket] = None
 
     async def start(self) -> Dict[str, Any]:
         provider = self.registry
@@ -57,10 +58,11 @@ class ToolMCPServer:
             return types.CallToolResult(content=content, isError=not result.success)
 
         sock = socket.socket()
+        self._sock = sock
         try:
             sock.bind(("127.0.0.1", self._bind_port))
         except BaseException:
-            sock.close()
+            await self.close()
             raise
         port = sock.getsockname()[1]
         self.port = port
@@ -101,21 +103,26 @@ class ToolMCPServer:
             await asyncio.wait_for(ready(), self.timeout)
         except BaseException:
             await self.close()
-            sock.close()
             raise
         return {"type": "http", "name": "maibot-agent", "url": self.url,
                 "headers": [{"name": "Authorization", "value": "Bearer " + self.token}]}
 
     async def close(self) -> None:
-        if self.server is not None:
-            self.server.should_exit = True
-        if self.task is not None:
-            try:
-                await asyncio.wait_for(asyncio.shield(self.task), min(self.timeout, 1))
-            except asyncio.TimeoutError:
-                self.task.cancel()
+        try:
+            if self.server is not None:
+                self.server.should_exit = True
+            if self.task is not None:
                 try:
-                    await self.task
-                except asyncio.CancelledError:
-                    pass
-            self.task = None
+                    await asyncio.wait_for(asyncio.shield(self.task), min(self.timeout, 1))
+                except asyncio.TimeoutError:
+                    self.task.cancel()
+                    try:
+                        await self.task
+                    except asyncio.CancelledError:
+                        pass
+                self.task = None
+        finally:
+            sock = self._sock
+            self._sock = None
+            if sock is not None:
+                sock.close()

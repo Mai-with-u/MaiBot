@@ -169,4 +169,7 @@ class WebSearchToolProvider:
             return ToolExecutionResult(tool_name=invocation.tool_name, success=False, error_message=str(exc))
 
     async def close(self) -> None:
-        """HTTP 客户端按调用释放；MCP 连接由进程级共享服务持有。"""
+        """关闭按事件循环复用的 HTTP 客户端；MCP 连接由进程级共享服务持有。"""
+        from .adapters.http import aclose_shared_clients
+
+        await aclose_shared_clients()

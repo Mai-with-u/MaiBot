@@ -8,6 +8,7 @@ from html import escape
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set, Tuple
 
 import asyncio
+import contextlib
 import time
 import uuid
 
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     from src.maisaka.runtime import MaisakaHeartFlowChatting
 
 logger = get_logger("maisaka_focus")
+_CHECKPOINT_DEBOUNCE_SECONDS = 2.0
 MAX_SEEN_MESSAGES = 20000
 
 
@@ -93,6 +95,7 @@ class FocusGroupRuntime:
         self._checkpoint_lock = asyncio.Lock()
         self._checkpoint_task: Optional[asyncio.Task] = None
         self._checkpoint_dirty = False
+        self._checkpoint_force = asyncio.Event()
 
     @property
     def monitor_id(self) -> str:
@@ -277,7 +280,7 @@ class FocusGroupRuntime:
             self._finish_wait(f"{runtime.session_name} 收到 @")
         # 所有成员输入统一进入下一次快照；@ 只负责提前结束整组等待。
         self._event.set()
-        await self.checkpoint()
+        self._schedule_checkpoint()
         self._ensure_worker()
 
     def _remember(self, session_id: str, message_id: str) -> bool:
@@ -361,9 +364,21 @@ class FocusGroupRuntime:
 
     async def _flush_callbacks(self) -> None:
         try:
-            while self._checkpoint_dirty:
-                self._checkpoint_dirty = False
+            while True:
+                if not self._checkpoint_dirty:
+                    return
+                while self._checkpoint_dirty:
+                    self._checkpoint_dirty = False
+                    try:
+                        await asyncio.wait_for(self._checkpoint_force.wait(), _CHECKPOINT_DEBOUNCE_SECONDS)
+                    except asyncio.TimeoutError:
+                        pass
+                    else:
+                        self._checkpoint_force.clear()
+                        break
                 await self.checkpoint()
+        except asyncio.CancelledError:
+            raise
         except Exception:
             self._state = "failed"
             self._generation += 1
@@ -718,6 +733,7 @@ class FocusGroupRuntime:
                 "card": result.metadata.get("monitor_card"),
                 "sub_cards": result.metadata.get("monitor_sub_cards"),
             }
+            self._schedule_checkpoint()
             if runtime is not None:
                 item.update(
                     runtime._reasoning_engine._build_tool_monitor_result(
@@ -732,7 +748,6 @@ class FocusGroupRuntime:
                 # 监控仍展示模型实际填写的路由参数，底层 Provider 使用的是剥离后的业务参数。
                 item["tool_args"] = dict(call.args)
             monitor.append(item)
-            await self.checkpoint()
             if result.success and (result.metadata.get("pause_execution") or result.stop_after_execution):
                 paused = True
             next_call = (
@@ -941,6 +956,10 @@ class FocusGroupRuntime:
         self._closed = True
         await self._cancel_worker()
         remove_stage_status(self.monitor_id)
-        if self._checkpoint_task is not None:
+        self._checkpoint_dirty = True
+        self._checkpoint_force.set()
+        if self._checkpoint_task is None or self._checkpoint_task.done():
+            self._checkpoint_task = asyncio.create_task(self._flush_callbacks())
+        with contextlib.suppress(asyncio.CancelledError):
             await self._checkpoint_task
         await self.checkpoint()

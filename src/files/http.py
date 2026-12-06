@@ -102,10 +102,11 @@ def download_transfer(token: str, request: Request):
         headers["Content-Range"] = f"bytes {start}-{end}/{asset.size}"
     if request.method == "HEAD":
         return Response(media_type="application/octet-stream", headers=headers)
-    if not service.acquire_read():
-        raise HTTPException(429, "文件读取并发数已满")
 
     async def chunks():
+        # 未开始迭代响应时不能占用读槽位；客户端在首字节前断开不得泄漏名额。
+        if not service.acquire_read():
+            raise HTTPException(429, "文件读取并发数已满")
         reader = service.store.reader(asset.file_ref)
         opened = False
         try:
