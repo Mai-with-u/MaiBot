@@ -60,6 +60,16 @@ class SupplementNode(BaseModel):
 class ReplyNode(SupplementNode):
     type: Literal["reply"]
 
+    @model_validator(mode="before")
+    @classmethod
+    def strip_extra_fields(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("type") == "reply":
+            extra_keys = [key for key in value if key != "type"]
+            if extra_keys:
+                logger.info(f"回复补充器 reply 占位符包含多余字段，已忽略: {extra_keys}")
+                return {"type": "reply"}
+        return value
+
 
 class AtNode(SupplementNode):
     type: Literal["at"]

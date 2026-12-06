@@ -375,5 +375,107 @@ def test_reply_supplement_prompts_keep_placeholders_and_prefer_semantic_emoji(lo
     template = load_prompt_template("reply_supplement", locale=locale, include_custom=False).template
     assert {"guidance", "resources", "schema"} <= extract_prompt_placeholders(template)
     rendered = template.format(guidance="g", resources="r", schema="s")
+    assert '{"type":"reply"}' in rendered
     assert '{"type":"emoji","emotion":"...","content":"..."}' in rendered
     assert source_limit in rendered
+
+
+@pytest.mark.asyncio
+async def test_execute_reply_preserves_text_when_supplement_fails_during_resolve_reply_target(monkeypatch):
+    warnings: list[str] = []
+    runner_calls = 0
+    fallback_target = SimpleNamespace(
+        message_id="m-fallback",
+        timestamp=datetime(2026, 1, 1, 12),
+        platform=CLI_PLATFORM_NAME,
+        session_id="session",
+        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="user", user_nickname="用户", user_cardname="")),
+    )
+    resolved_targets: list[object] = []
+
+    def warning(message: str, *args: object, **kwargs: object) -> None:
+        del kwargs
+        warnings.append(message % args if args else message)
+
+    async def generate_reply_with_context(**kwargs):
+        resolve_reply_target = kwargs["resolve_reply_target"]
+        assert resolve_reply_target is not None
+        resolved_targets.append(await resolve_reply_target())
+        return True, ReplyGenerationResult(
+            success=True, completion=LLMCompletionResult(response_text="正文照常发出"),
+        )
+
+    async def post_process(reply_text: str, attachments=None, **kwargs):
+        del attachments, kwargs
+        return [PostProcessedReplyMessage(MessageSequence([TextComponent(reply_text)]))]
+
+    async def supplement_runner():
+        nonlocal runner_calls
+        runner_calls += 1
+        raise ValueError("ValidationError: parts.0.reply.content Extra inputs are not permitted")
+
+    monkeypatch.setattr(reply_module, "get_reply_extensions", lambda context=None: {})
+    monkeypatch.setattr(reply_module, "render_cli_message", lambda segment: None)
+    monkeypatch.setattr(
+        reply_module, "_invoke_before_post_process_hook",
+        AsyncMock(side_effect=lambda tool_ctx, reply_text, target_message_id, reply_tool_args: (
+            reply_text, {"skip_post_process": True, "enable_splitter": False, "enable_chinese_typo": False},
+        )),
+    )
+    monkeypatch.setattr(reply_module.logger, "warning", warning)
+    monkeypatch.setattr(
+        reply_module.replyer_manager, "get_replyer",
+        lambda **kwargs: SimpleNamespace(generate_reply_with_context=generate_reply_with_context),
+    )
+
+    runtime = SimpleNamespace(
+        session_id="session", log_prefix="[test]", _chat_history=[],
+        _update_stage_status=lambda *args: None, record_planner_reply=lambda: None,
+        build_reply_history=AsyncMock(),
+        chat_stream=SimpleNamespace(
+            platform=CLI_PLATFORM_NAME, is_group_session=False, group_id="", user_id="user", account_id="bot",
+        ),
+    )
+    tool_ctx = SimpleNamespace(
+        runtime=runtime, post_process_reply_message_items_async=post_process,
+        append_guided_reply_to_chat_history=lambda text: None,
+        build_success_result=BuiltinToolRuntimeContext.build_success_result,
+        build_failure_result=BuiltinToolRuntimeContext.build_failure_result,
+    )
+    result = await reply_module._execute_reply(
+        tool_ctx, {"msg_id": "m-fallback", "chat_anlyze": "对方在等回复"}, call_id="call-2", bot_user_id="bot",
+        target_message=fallback_target,
+        start_attachment_resolution=lambda attachments: (_ for _ in ()).throw(AssertionError(attachments)),
+        supplement_runner=supplement_runner,
+    )
+
+    assert result.success
+    assert resolved_targets == [fallback_target]
+    assert runner_calls == 1
+    assert result.structured_content["reply_text"] == "正文照常发出"
+    assert result.structured_content["send_results"][0]["success"] is True
+    assert len([item for item in warnings if "回复补充器执行失败" in item]) == 1
+
+
+def test_reply_node_strips_extra_fields_while_keeping_strict_schema():
+    schema = ReplySupplementPlan.model_json_schema()
+    assert schema["$defs"]["ReplyNode"]["additionalProperties"] is False
+
+    plan = ReplySupplementPlan.model_validate({
+        "msg_id": None,
+        "parts": [
+            {"type": "reply", "content": "模型误塞正文", "description": "误塞描述", "index": 0},
+            {"type": "emoji", "emotion": "开心", "content": "点头"},
+        ],
+    })
+    assert [part.type for part in plan.parts] == ["reply", "emoji"]
+    assert plan.parts[0].model_dump() == {"type": "reply"}
+
+    with pytest.raises(Exception):
+        ReplySupplementPlan.model_validate({
+            "msg_id": None,
+            "parts": [
+                {"type": "reply"},
+                {"type": "pic", "source": "m1", "index": 0, "unexpected": "x"},
+            ],
+        })

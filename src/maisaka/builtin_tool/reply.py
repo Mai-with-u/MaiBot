@@ -606,17 +606,26 @@ async def _execute_reply(
         if supplement_runner is not None and target.entry.generation_prompt
     )
     supplement: Optional["ReplySupplement"] = None
+    supplement_failed = False
     extension_execution = ReplyExtensionExecution(context=context, reply_message_id=target_message_id, call_id=call_id)
     preparation_metadata: Dict[str, Any] = {"reply_id": extension_execution.reply_id, "reply_schedule": schedule}
 
     async def collect_supplement() -> Optional[SessionMessage]:
-        nonlocal supplement, target_message, target_message_id
+        nonlocal supplement, supplement_failed, target_message, target_message_id
+        if supplement_failed:
+            return target_message
         if supplement_runner is not None and supplement is None:
             try:
                 supplement = await supplement_runner()
             except Exception as exc:
+                supplement_failed = True
                 preparation_metadata["reply_supplement"] = {"status": "failed", "error": str(exc)}
-                raise
+                logger.warning(
+                    "%s 回复补充器执行失败，跳过补充附件并保留已生成回复正文: %s",
+                    tool_ctx.runtime.log_prefix,
+                    exc,
+                )
+                return target_message
             if supplement.target_message is not None:
                 target_message = supplement.target_message
                 target_message_id = target_message.message_id
@@ -704,16 +713,15 @@ async def _execute_reply(
         )
         success, reply_result = await generation
         if supplement_runner is not None:
-            try:
-                await collect_supplement()
-            except Exception as exc:
-                logger.warning("回复补充器执行失败，跳过补充附件并保留已生成回复正文: %s", exc)
+            await collect_supplement()
             await prepare_extensions()
             if extension_execution.extra_prompt:
                 raise ValueError("平行补充器模式下请通过 generation_prompt 声明正文要求，prepare 不能在正文生成后追加要求")
             reply_result.metrics.extra["reply_schedule"] = schedule
         if supplement is not None:
             reply_result.metrics.extra["reply_supplement"] = {**supplement.metadata, "status": "completed"}
+        elif supplement_failed and "reply_supplement" in preparation_metadata:
+            reply_result.metrics.extra["reply_supplement"] = preparation_metadata["reply_supplement"]
     except Exception as exc:
         logger.exception(
             f"{tool_ctx.runtime.log_prefix} 回复生成器执行异常: 目标消息编号={target_message_id} 异常={exc}"
