@@ -582,11 +582,13 @@ describe('KnowledgeGraphPage 搜索', () => {
     await renderLoadedPage()
 
     const input = await screen.findByPlaceholderText('搜索实体、关系、hash（后端全库）')
+    const graphLoads = vi.mocked(memoryApi.getMemoryGraph).mock.calls.length
     await user.type(input, 'missing{Enter}')
 
     await waitFor(() => {
       expect(memoryApi.getMemoryGraphSearch).toHaveBeenCalledWith('missing', 50)
     })
+    expect(vi.mocked(memoryApi.getMemoryGraph).mock.calls.length).toBe(graphLoads)
     expect(await screen.findByText('未命中实体或关系。')).toBeInTheDocument()
     expect(toastMock).toHaveBeenCalledWith({
       title: '全库检索完成',

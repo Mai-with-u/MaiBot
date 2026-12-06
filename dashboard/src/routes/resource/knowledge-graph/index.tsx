@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import type { Edge, Node } from 'reactflow'
 
@@ -273,13 +273,20 @@ export function KnowledgeGraphPage({ embedded = false, initialParagraphHash = ''
     setSelectedParagraphMetadata(null)
   }, [])
 
+  const appliedSearchQueryRef = useRef(appliedSearchQuery)
+  const searchFallbackModeRef = useRef(searchFallbackMode)
+  appliedSearchQueryRef.current = appliedSearchQuery
+  searchFallbackModeRef.current = searchFallbackMode
+
   const loadGraph = useCallback(async (options?: { silent?: boolean; keepSelection?: boolean }) => {
     try {
       setLoading(true)
       const payload = await getMemoryGraph(Number(nodeLimit))
       const nextGraph = toEntityGraphData(payload)
-      const visibleGraph = searchFallbackMode && appliedSearchQuery
-        ? filterGraphData(nextGraph, appliedSearchQuery)
+      // 检索状态走 ref：搜索不能改变 loadGraph 身份，否则会重拉整图并卸载画布。
+      const query = appliedSearchQueryRef.current
+      const visibleGraph = searchFallbackModeRef.current && query
+        ? filterGraphData(nextGraph, query)
         : nextGraph
       setGraphMeta(payload)
       setFullGraph(nextGraph)
@@ -303,7 +310,7 @@ export function KnowledgeGraphPage({ embedded = false, initialParagraphHash = ''
     } finally {
       setLoading(false)
     }
-  }, [appliedSearchQuery, nodeLimit, resetDetailSelections, searchFallbackMode, toast])
+  }, [nodeLimit, resetDetailSelections, toast])
 
   useEffect(() => {
     void loadGraph({ silent: true, keepSelection: Boolean(initialParagraphHash.trim()) })

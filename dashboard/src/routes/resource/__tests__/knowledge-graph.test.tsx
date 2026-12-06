@@ -325,6 +325,7 @@ describe('KnowledgeGraphPage', () => {
     await waitFor(() => {
       expect(memoryApi.getMemoryGraphSearch).toHaveBeenCalledWith('missing', 50)
     })
+    expect(memoryApi.getMemoryGraph).toHaveBeenCalledTimes(1)
     expect(await screen.findByText('未命中实体或关系。')).toBeInTheDocument()
   })
 

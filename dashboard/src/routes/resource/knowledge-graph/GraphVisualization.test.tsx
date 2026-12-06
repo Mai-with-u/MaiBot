@@ -26,6 +26,7 @@ vi.mock('reactflow', () => ({
     nodeTypes = {},
     onNodeClick,
     onEdgeClick,
+    onlyRenderVisibleElements,
     children,
   }: {
     nodes?: Array<{
@@ -47,9 +48,10 @@ vi.mock('reactflow', () => ({
     >
     onNodeClick?: (event: React.MouseEvent, node: { id: string }) => void
     onEdgeClick?: (event: React.MouseEvent, edge: { source: string; target: string }) => void
+    onlyRenderVisibleElements?: boolean
     children?: React.ReactNode
   }) => (
-    <div data-testid="react-flow">
+    <div data-testid="react-flow" data-only-visible={onlyRenderVisibleElements ? '1' : '0'}>
       <div data-testid="react-flow-counts">{`nodes:${nodes.length},edges:${edges.length}`}</div>
       {children}
       {nodes.map((node) => {
@@ -226,6 +228,7 @@ describe('GraphVisualization', () => {
     expect(screen.getByRole('img', { name: '知识图谱可视化，共 0 个节点，0 条关系' })).toBeInTheDocument()
     expect(screen.getByText('知识图谱包含 0 个节点和 0 条关系。')).toBeInTheDocument()
     expect(screen.getByTestId('react-flow-counts')).toHaveTextContent('nodes:0,edges:0')
+    expect(screen.getByTestId('react-flow')).toHaveAttribute('data-only-visible', '1')
     expect(screen.getByTestId('react-flow-background')).toBeInTheDocument()
     expect(screen.getByTestId('react-flow-controls')).toBeInTheDocument()
   })
@@ -310,6 +313,9 @@ describe('GraphVisualization', () => {
       ],
     })
 
+    expect(screen.getByTestId('flow-node-rel-a').innerHTML).not.toContain('backdrop-blur')
+    expect(screen.getByTestId('flow-node-para-1').innerHTML).not.toContain('backdrop-blur')
+    expect(screen.getByTestId('flow-node-ent-1').innerHTML).not.toContain('backdrop-blur')
     expect(screen.getByTestId('flow-node-rel-a')).toHaveAttribute('data-layout', 'evidence')
     expect(screen.getByTestId('flow-node-para-1')).toHaveAttribute('data-node-type', 'paragraph')
     expect(screen.getByTestId('flow-node-ent-1')).toHaveAttribute('data-node-type', 'entity')
@@ -367,6 +373,52 @@ describe('GraphVisualization', () => {
 
     expect(screen.getByTestId('react-flow-counts')).toHaveTextContent('nodes:6,edges:5')
     expect(screen.getByTestId('flow-node-e-4')).toHaveTextContent('E4')
+  })
+
+  it('同时带动画的边最多 30 条', () => {
+    const count = 40
+    renderGraph({
+      nodes: Array.from({ length: count }, (_, index) => ({
+        id: `n-${index}`,
+        type: 'entity' as const,
+        content: `N${index}`,
+      })),
+      edges: Array.from({ length: count - 1 }, (_, index) => ({
+        source: `n-${index}`,
+        target: `n-${index + 1}`,
+        weight: 12,
+      })),
+    })
+
+    const animated = Array.from({ length: count - 1 }, (_, index) =>
+      screen.getByTestId(`flow-edge-edge-${index}`).getAttribute('data-animated'),
+    )
+    expect(animated.filter((value) => value === '1')).toHaveLength(30)
+    expect(animated.filter((value) => value === '0')).toHaveLength(count - 1 - 30)
+  })
+
+  it('证据图同时带动画的边最多 30 条', () => {
+    renderGraph({
+      nodes: [
+        { id: 'p', type: 'paragraph', content: 'P' },
+        ...Array.from({ length: 40 }, (_, index) => ({
+          id: `e-${index}`,
+          type: 'entity' as const,
+          content: `E${index}`,
+        })),
+      ],
+      edges: Array.from({ length: 40 }, (_, index) => ({
+        source: 'p',
+        target: `e-${index}`,
+        weight: 1,
+        kind: 'mentions' as const,
+      })),
+    })
+
+    const animated = Array.from({ length: 40 }, (_, index) =>
+      screen.getByTestId(`flow-edge-edge-${index}`).getAttribute('data-animated'),
+    )
+    expect(animated.filter((value) => value === '1')).toHaveLength(30)
   })
 })
 

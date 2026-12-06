@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Globe, MessageCircle, UsersRound } from 'lucide-react'
 
 import { Button } from './button'
@@ -23,77 +23,79 @@ export interface RelationshipEdge {
   color?: string
 }
 
-/** 分栏关系图：节点支持键盘操作，选中节点突出直接关联；独立曲线连接错开的端口，支持滚轮缩放和拖动平移。 */
-export function RelationshipGraph({
-  nodes,
-  edges,
-  columns,
-  selectedId,
-  layout = 'columns',
-  toolbarActions,
-  onSelect,
-}: {
-  nodes: RelationshipNode[]
-  edges: RelationshipEdge[]
-  columns: string[]
-  layout?: 'columns' | 'overview'
-  toolbarActions?: ReactNode
-  selectedId?: string
-  onSelect: (id: string) => void
-}) {
-  const [mergeShared, setMergeShared] = useState(false)
-  const [focusedId, setFocusedId] = useState<string | null>(null)
-  const viewport = useRef<HTMLDivElement>(null)
-  const drag = useRef<{ x: number; y: number } | null>(null)
-  const [view, setView] = useState({ x: 0, y: 0, scale: 1 })
-  const [viewportWidth, setViewportWidth] = useState(1080)
-  const [dragging, setDragging] = useState(false)
-  useEffect(() => {
-    const element = viewport.current!
-    const observer = new ResizeObserver(() => setViewportWidth(element.clientWidth))
-    observer.observe(element)
-    const wheel = (event: WheelEvent) => {
-      event.preventDefault()
-      const rect = element.getBoundingClientRect()
-      const x = event.clientX - rect.left
-      const y = event.clientY - rect.top
-      const delta =
-        event.deltaY *
-        (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1)
-      setView((current) => {
-        const scale = Math.max(0.2, Math.min(2.5, current.scale * Math.exp(-delta * 0.0015)))
-        const ratio = scale / current.scale
-        return { scale, x: x - (x - current.x) * ratio, y: y - (y - current.y) * ratio }
-      })
-    }
-    element.addEventListener('wheel', wheel, { passive: false })
-    return () => {
-      observer.disconnect()
-      element.removeEventListener('wheel', wheel)
-    }
-  }, [])
-  const activeId = focusedId ?? selectedId
+type Camera = { x: number; y: number; scale: number }
+type ColumnEdgePath = { edge: RelationshipEdge; d: string }
+
+type RelationshipLayout = {
+  width: number
+  height: number
+  positions: Map<string, { x: number; y: number }>
+  groupNodes: RelationshipNode[]
+  membersByGroup: RelationshipNode[][]
+  sharedMembers: RelationshipNode[]
+  sharedColumns: number
+  sharedTop: number
+  regionHeight: number
+  mergedRegions: Map<string, RegionRect[]>
+  groupsWithOutgoing: Set<string>
+  columnEdgePaths: ColumnEdgePath[]
+}
+
+const SECTION_STARTS = [60, 150]
+const EMPTY_COLUMN_EDGE_PATHS: ColumnEdgePath[] = []
+
+function formatTransform(camera: Camera) {
+  return `translate3d(${camera.x}px, ${camera.y}px, 0) scale(${camera.scale})`
+}
+
+function pushGroup<K, V>(map: Map<K, V[]>, key: K, value: V) {
+  const list = map.get(key)
+  if (list) {
+    list.push(value)
+    return
+  }
+  map.set(key, [value])
+}
+
+/** 邻接表只建一次：端口排序 O(E log E)，拖拽缩放不再重算布局。 */
+function buildRelationshipLayout(
+  nodes: RelationshipNode[],
+  edges: RelationshipEdge[],
+  columns: string[],
+  layout: 'columns' | 'overview',
+  mergeShared: boolean,
+  viewportWidth: number,
+): RelationshipLayout {
   const columnNodes = columns.map((_, index) => nodes.filter((node) => node.column === index))
   const overview = layout === 'overview'
   const groupColumn = overview ? 0 : 1
-  const groupOrder = new Map(columnNodes[groupColumn]?.map((node, index) => [node.id, index]))
-  const memberRank = (id: string) => {
-    const ranks = edges
-      .filter((edge) => edge.to === id)
-      .map((edge) => groupOrder.get(edge.from) ?? 0)
-    return ranks.length ? ranks.reduce((sum, rank) => sum + rank, 0) / ranks.length : 0
+  const incomingByTo = new Map<string, RelationshipEdge[]>()
+  const outgoingByFrom = new Map<string, RelationshipEdge[]>()
+  const groupsWithOutgoing = new Set<string>()
+  for (const edge of edges) {
+    pushGroup(incomingByTo, edge.to, edge)
+    pushGroup(outgoingByFrom, edge.from, edge)
+    groupsWithOutgoing.add(edge.from)
   }
-  columnNodes[groupColumn + 1]?.sort((a, b) => memberRank(a.id) - memberRank(b.id))
-  const groupNodes = columnNodes[0] ?? []
-  const sharedMembers = (columnNodes[1] ?? []).filter(
-    (node) => edges.filter((edge) => edge.to === node.id).length > 1
+  const groupOrder = new Map(columnNodes[groupColumn]?.map((node, index) => [node.id, index]))
+  const memberRank = new Map<string, number>()
+  for (const [id, incoming] of incomingByTo) {
+    let sum = 0
+    for (const edge of incoming) sum += groupOrder.get(edge.from) ?? 0
+    memberRank.set(id, incoming.length ? sum / incoming.length : 0)
+  }
+  columnNodes[groupColumn + 1]?.sort(
+    (a, b) => (memberRank.get(a.id) ?? 0) - (memberRank.get(b.id) ?? 0),
   )
+  const groupNodes = columnNodes[0] ?? []
+  const columnOne = columnNodes[1] ?? []
+  const sharedMembers = columnOne.filter((node) => (incomingByTo.get(node.id)?.length ?? 0) > 1)
   // 只合并归属完全相同的成员，避免把 A∩B 与 B∩C 画成三组共有。
   const overlapMap = new Map<string, { groups: RelationshipNode[]; members: RelationshipNode[] }>()
   for (const member of sharedMembers) {
-    const owners = groupNodes.filter((group) =>
-      edges.some((edge) => edge.from === group.id && edge.to === member.id)
-    )
+    const ownerIds = incomingByTo.get(member.id)
+    const ownerSet = ownerIds ? new Set(ownerIds.map((edge) => edge.from)) : undefined
+    const owners = groupNodes.filter((group) => ownerSet?.has(group.id))
     const key = JSON.stringify(owners.map((group) => group.id))
     const region = overlapMap.get(key) ?? { groups: owners, members: [] }
     region.members.push(member)
@@ -102,12 +104,11 @@ export function RelationshipGraph({
   const overlaps = [...overlapMap.values()]
   const sharedIds = new Set(sharedMembers.map((node) => node.id))
   const membersByGroup = groupNodes.map((group) =>
-    (columnNodes[1] ?? []).filter(
-      (node) =>
-        !sharedIds.has(node.id) && edges.find((edge) => edge.to === node.id)?.from === group.id
-    )
+    columnOne.filter((node) => {
+      if (sharedIds.has(node.id)) return false
+      return incomingByTo.get(node.id)?.[0]?.from === group.id
+    }),
   )
-  const sectionStarts = [60, 150]
   const regionHeight = Math.max(220, ...membersByGroup.map((items) => items.length * 88 + 120))
   const sharedTop = regionHeight + 80
   const sharedColumns = Math.max(1, groupNodes.length)
@@ -168,7 +169,7 @@ export function RelationshipGraph({
     groupNodes.forEach((group, index) => {
       positions.set(group.id, { x: index * 280 + 32, y: 60 })
       membersByGroup[index].forEach((node, row) =>
-        positions.set(node.id, { x: index * 280 + 32, y: 150 + row * 88 })
+        positions.set(node.id, { x: index * 280 + 32, y: 150 + row * 88 }),
       )
     })
     if (mergeShared) {
@@ -178,38 +179,241 @@ export function RelationshipGraph({
           positions.set(node.id, {
             x: bandX + 12 + (index % bandColumns) * 260,
             y: band.y + 16 + Math.floor(index / bandColumns) * 88,
-          })
-        )
+          }),
+        ),
       )
     } else {
       sharedMembers.forEach((node, index) =>
         positions.set(node.id, {
           x: (index % sharedColumns) * 280 + 32,
           y: sharedTop + 56 + Math.floor(index / sharedColumns) * 88,
-        })
+        }),
       )
     }
   } else {
     columnNodes.forEach((items, column) =>
       items.forEach((node, row) =>
-        positions.set(node.id, { x: column * 430 + 24, y: row * 88 + 60 })
-      )
+        positions.set(node.id, { x: column * 430 + 24, y: row * 88 + 60 }),
+      ),
     )
   }
+
+  let columnEdgePaths = EMPTY_COLUMN_EDGE_PATHS
+  if (!overview) {
+    const outgoingSorted = new Map<string, RelationshipEdge[]>()
+    for (const [from, list] of outgoingByFrom) {
+      outgoingSorted.set(
+        from,
+        [...list].sort((a, b) => positions.get(a.to)!.y - positions.get(b.to)!.y),
+      )
+    }
+    const incomingSorted = new Map<string, RelationshipEdge[]>()
+    for (const [to, list] of incomingByTo) {
+      incomingSorted.set(
+        to,
+        [...list].sort((a, b) => positions.get(a.from)!.y - positions.get(b.from)!.y),
+      )
+    }
+    const outgoingIndex = new Map<RelationshipEdge, number>()
+    const outgoingCount = new Map<RelationshipEdge, number>()
+    for (const list of outgoingSorted.values()) {
+      list.forEach((edge, index) => {
+        outgoingIndex.set(edge, index)
+        outgoingCount.set(edge, list.length)
+      })
+    }
+    const incomingIndex = new Map<RelationshipEdge, number>()
+    const incomingCount = new Map<RelationshipEdge, number>()
+    for (const list of incomingSorted.values()) {
+      list.forEach((edge, index) => {
+        incomingIndex.set(edge, index)
+        incomingCount.set(edge, list.length)
+      })
+    }
+    columnEdgePaths = edges.map((edge) => {
+      const from = positions.get(edge.from)!
+      const to = positions.get(edge.to)!
+      const outIndex = outgoingIndex.get(edge) ?? 0
+      const outCount = outgoingCount.get(edge) ?? 1
+      const inIndex = incomingIndex.get(edge) ?? 0
+      const inCount = incomingCount.get(edge) ?? 1
+      const fromY = from.y + 10 + (40 * (outIndex + 1)) / (outCount + 1)
+      const toY = to.y + 10 + (40 * (inIndex + 1)) / (inCount + 1)
+      return {
+        edge,
+        d: `M ${from.x + 230} ${fromY} C ${from.x + 330} ${fromY}, ${to.x - 100} ${toY}, ${to.x} ${toY}`,
+      }
+    })
+  }
+
+  return {
+    width,
+    height,
+    positions,
+    groupNodes,
+    membersByGroup,
+    sharedMembers,
+    sharedColumns,
+    sharedTop,
+    regionHeight,
+    mergedRegions,
+    groupsWithOutgoing,
+    columnEdgePaths,
+  }
+}
+
+/** 分栏关系图：节点支持键盘操作，选中节点突出直接关联；独立曲线连接错开的端口，支持滚轮缩放和拖动平移。 */
+export function RelationshipGraph({
+  nodes,
+  edges,
+  columns,
+  selectedId,
+  layout = 'columns',
+  toolbarActions,
+  onSelect,
+}: {
+  nodes: RelationshipNode[]
+  edges: RelationshipEdge[]
+  columns: string[]
+  layout?: 'columns' | 'overview'
+  toolbarActions?: ReactNode
+  selectedId?: string
+  onSelect: (id: string) => void
+}) {
+  const [mergeShared, setMergeShared] = useState(false)
+  const [focusedId, setFocusedId] = useState<string | null>(null)
+  const viewport = useRef<HTMLDivElement>(null)
+  const canvasRef = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ x: number; y: number } | null>(null)
+  const viewRef = useRef<Camera>({ x: 0, y: 0, scale: 1 })
+  const rafRef = useRef<number | null>(null)
+  const commitTimerRef = useRef<number | null>(null)
+  const interactingRef = useRef(false)
+  const [view, setView] = useState<Camera>({ x: 0, y: 0, scale: 1 })
+  const [viewportWidth, setViewportWidth] = useState(1080)
+  const [dragging, setDragging] = useState(false)
+
+  const paintView = useCallback((next: Camera) => {
+    const node = canvasRef.current
+    if (node) node.style.transform = formatTransform(next)
+  }, [])
+
+  const scheduleView = useCallback(
+    (next: Camera) => {
+      interactingRef.current = true
+      viewRef.current = next
+      if (rafRef.current !== null) return
+      let invoked = false
+      const id = requestAnimationFrame(() => {
+        invoked = true
+        if (rafRef.current === id) rafRef.current = null
+        paintView(viewRef.current)
+      })
+      rafRef.current = invoked ? null : id
+    },
+    [paintView],
+  )
+
+  const commitView = useCallback(
+    (next: Camera) => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = null
+      }
+      if (commitTimerRef.current !== null) {
+        window.clearTimeout(commitTimerRef.current)
+        commitTimerRef.current = null
+      }
+      interactingRef.current = false
+      viewRef.current = next
+      paintView(next)
+      setView(next)
+    },
+    [paintView],
+  )
+
+  const scheduleCommit = useCallback(() => {
+    if (commitTimerRef.current !== null) window.clearTimeout(commitTimerRef.current)
+    commitTimerRef.current = window.setTimeout(() => {
+      commitTimerRef.current = null
+      interactingRef.current = false
+      setView(viewRef.current)
+    }, 160)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (interactingRef.current) return
+    viewRef.current = view
+    paintView(view)
+  }, [paintView, view])
+
+  useEffect(() => {
+    const element = viewport.current!
+    const observer = new ResizeObserver(() => setViewportWidth(element.clientWidth))
+    observer.observe(element)
+    const wheel = (event: WheelEvent) => {
+      event.preventDefault()
+      if (drag.current) return
+      const rect = element.getBoundingClientRect()
+      const x = event.clientX - rect.left
+      const y = event.clientY - rect.top
+      const delta =
+        event.deltaY *
+        (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1)
+      const current = viewRef.current
+      const scale = Math.max(0.2, Math.min(2.5, current.scale * Math.exp(-delta * 0.0015)))
+      const ratio = scale / current.scale
+      scheduleView({
+        scale,
+        x: x - (x - current.x) * ratio,
+        y: y - (y - current.y) * ratio,
+      })
+      scheduleCommit()
+    }
+    element.addEventListener('wheel', wheel, { passive: false })
+    return () => {
+      observer.disconnect()
+      element.removeEventListener('wheel', wheel)
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+      if (commitTimerRef.current !== null) window.clearTimeout(commitTimerRef.current)
+    }
+  }, [scheduleCommit, scheduleView])
+
+  const overview = layout === 'overview'
+  const activeId = focusedId ?? selectedId
+  const model = useMemo(
+    () => buildRelationshipLayout(nodes, edges, columns, layout, mergeShared, viewportWidth),
+    [columns, edges, layout, mergeShared, nodes, viewportWidth],
+  )
+  const orderedColumnEdges = useMemo(() => {
+    if (!activeId || model.columnEdgePaths.length === 0) return model.columnEdgePaths
+    const resting: ColumnEdgePath[] = []
+    const active: ColumnEdgePath[] = []
+    for (const item of model.columnEdgePaths) {
+      if (item.edge.from === activeId || item.edge.to === activeId) active.push(item)
+      else resting.push(item)
+    }
+    return resting.concat(active)
+  }, [activeId, model.columnEdgePaths])
+  const linked = useMemo(() => {
+    const next = new Set<string | undefined>([activeId])
+    if (!activeId) return next
+    for (const edge of edges) {
+      if (edge.from === activeId) next.add(edge.to)
+      else if (edge.to === activeId) next.add(edge.from)
+    }
+    return next
+  }, [activeId, edges])
+
   const fit = () => {
     const element = viewport.current!
     const scale = Math.max(
       0.2,
-      Math.min(1, (element.clientWidth - 32) / width, (element.clientHeight - 64) / height)
+      Math.min(1, (element.clientWidth - 32) / model.width, (element.clientHeight - 64) / model.height),
     )
-    setView({ scale, x: (element.clientWidth - width * scale) / 2, y: 48 })
+    commitView({ scale, x: (element.clientWidth - model.width * scale) / 2, y: 48 })
   }
-  const linked = new Set([
-    activeId,
-    ...edges.flatMap((edge) =>
-      edge.from === activeId ? [edge.to] : edge.to === activeId ? [edge.from] : []
-    ),
-  ])
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-3 pb-3">
@@ -219,7 +423,7 @@ export function RelationshipGraph({
               checked={mergeShared}
               onCheckedChange={(checked) => {
                 setMergeShared(checked)
-                setView({ x: 0, y: 0, scale: 1 })
+                commitView({ x: 0, y: 0, scale: 1 })
               }}
               aria-label="合并共同区"
             />
@@ -232,7 +436,7 @@ export function RelationshipGraph({
         <Button size="xs" variant="outline" onClick={fit}>
           适应全图
         </Button>
-        <Button size="xs" variant="outline" onClick={() => setView({ x: 0, y: 0, scale: 1 })}>
+        <Button size="xs" variant="outline" onClick={() => commitView({ x: 0, y: 0, scale: 1 })}>
           重置
         </Button>
         {toolbarActions && <div className="ml-auto flex flex-wrap items-center gap-3">{toolbarActions}</div>}
@@ -254,6 +458,7 @@ export function RelationshipGraph({
             if (event.button !== 0 && event.button !== 1) return
             if (event.button === 0 && (event.target as HTMLElement).closest('button')) return
             event.preventDefault()
+            interactingRef.current = true
             drag.current = { x: event.clientX, y: event.clientY }
             setDragging(true)
             event.currentTarget.setPointerCapture(event.pointerId)
@@ -269,19 +474,23 @@ export function RelationshipGraph({
             const dx = event.clientX - drag.current.x
             const dy = event.clientY - drag.current.y
             drag.current = { x: event.clientX, y: event.clientY }
-            setView((current) => ({ ...current, x: current.x + dx, y: current.y + dy }))
+            const current = viewRef.current
+            scheduleView({ ...current, x: current.x + dx, y: current.y + dy })
           }}
           onPointerUp={() => {
             drag.current = null
             setDragging(false)
+            commitView(viewRef.current)
           }}
           onPointerCancel={() => {
             drag.current = null
             setDragging(false)
+            commitView(viewRef.current)
           }}
           onLostPointerCapture={() => {
             drag.current = null
             setDragging(false)
+            commitView(viewRef.current)
           }}
           onKeyDown={(event) => {
             if (event.target !== event.currentTarget) return
@@ -294,30 +503,31 @@ export function RelationshipGraph({
             const move = moves[event.key]
             if (move) {
               event.preventDefault()
-              setView((current) => ({ ...current, x: current.x + move[0], y: current.y + move[1] }))
+              const current = viewRef.current
+              commitView({ ...current, x: current.x + move[0], y: current.y + move[1] })
             }
           }}
         >
         <div
+          ref={canvasRef}
           className="relative origin-top-left select-none"
           style={{
-            width,
-            height,
-            transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
+            width: model.width,
+            height: model.height,
           }}
         >
           {overview && mergeShared && (
             <svg
               aria-hidden="true"
               className="pointer-events-none absolute inset-0"
-              width={width}
-              height={height}
+              width={model.width}
+              height={model.height}
             >
-              {groupNodes.map((group) => (
+              {model.groupNodes.map((group) => (
                 <path
                   key={group.id}
                   data-group-region={group.id}
-                  d={regionOutline(mergedRegions.get(group.id)!)}
+                  d={regionOutline(model.mergedRegions.get(group.id)!)}
                   fill={group.colors?.[0] ?? '#888888'}
                   fillOpacity={0.12 * (group.opacity ?? 1)}
                   stroke={group.colors?.[0] ?? '#888888'}
@@ -328,7 +538,7 @@ export function RelationshipGraph({
             </svg>
           )}
           {overview &&
-            groupNodes.map((group, index) => (
+            model.groupNodes.map((group, index) => (
               <section
                 key={`region:${group.id}`}
                 aria-label={`${group.label}相通组`}
@@ -337,7 +547,7 @@ export function RelationshipGraph({
                   left: mergeShared ? 20 : index * 280 + 20,
                   top: mergeShared ? 60 + index * 104 : 48,
                   width: mergeShared ? 244 : 254,
-                  height: mergeShared || group.isGlobal ? 72 : regionHeight,
+                  height: mergeShared || group.isGlobal ? 72 : model.regionHeight,
                   borderColor: group.colors?.[0],
                   backgroundColor: mergeShared
                     ? 'transparent'
@@ -369,9 +579,9 @@ export function RelationshipGraph({
                     </span>
                   </span>
                 </button>
-                {!mergeShared && !group.isGlobal && membersByGroup[index].length === 0 && (
+                {!mergeShared && !group.isGlobal && model.membersByGroup[index].length === 0 && (
                   <p className="text-muted-foreground px-3 pt-8 text-xs">
-                    {edges.some((edge) => edge.from === group.id)
+                    {model.groupsWithOutgoing.has(group.id)
                       ? mergeShared
                         ? '成员位于下方交叠区域'
                         : '成员均位于下方共同成员区'
@@ -380,15 +590,15 @@ export function RelationshipGraph({
                 )}
               </section>
             ))}
-          {overview && !mergeShared && sharedMembers.length > 0 && (
+          {overview && !mergeShared && model.sharedMembers.length > 0 && (
             <section
               aria-label="共同成员"
               className="absolute border-2 border-dashed"
               style={{
                 left: 20,
-                top: sharedTop,
-                width: sharedColumns * 280 - 26,
-                height: Math.ceil(sharedMembers.length / sharedColumns) * 88 + 72,
+                top: model.sharedTop,
+                width: model.sharedColumns * 280 - 26,
+                height: Math.ceil(model.sharedMembers.length / model.sharedColumns) * 88 + 72,
               }}
             >
               <h3 className="px-3 py-3 text-sm font-semibold">
@@ -405,7 +615,7 @@ export function RelationshipGraph({
               className="text-muted-foreground absolute text-xs font-semibold"
               style={{
                 left: overview ? 32 : index * 430 + 24,
-                top: overview ? sectionStarts[index] - 36 : 20,
+                top: overview ? SECTION_STARTS[index] - 36 : 20,
               }}
             >
               {label}
@@ -417,50 +627,24 @@ export function RelationshipGraph({
             width="100%"
             height="100%"
           >
-            {[...edges]
-              .filter(() => !overview)
-              .sort(
-                (a, b) =>
-                  Number(a.from === activeId || a.to === activeId) -
-                  Number(b.from === activeId || b.to === activeId)
+            {orderedColumnEdges.map(({ edge, d }) => {
+              const active = edge.from === activeId || edge.to === activeId
+              return (
+                <path
+                  key={`${edge.from}:${edge.to}`}
+                  d={d}
+                  fill="none"
+                  stroke={edge.color ?? 'currentColor'}
+                  strokeWidth={active ? 4 : 3}
+                  opacity={(edge.opacity ?? 1) * (active ? 1 : activeId ? 0.12 : 0.65)}
+                />
               )
-              .map((edge) => {
-                const from = positions.get(edge.from)!
-                const to = positions.get(edge.to)!
-                const active = edge.from === activeId || edge.to === activeId
-                const outgoing = edges
-                  .filter((item) => item.from === edge.from)
-                  .sort((a, b) => positions.get(a.to)!.y - positions.get(b.to)!.y)
-                const incoming = edges
-                  .filter((item) => item.to === edge.to)
-                  .sort((a, b) => positions.get(a.from)!.y - positions.get(b.from)!.y)
-                const fromY =
-                  from.y + 10 + (40 * (outgoing.indexOf(edge) + 1)) / (outgoing.length + 1)
-                const toY = to.y + 10 + (40 * (incoming.indexOf(edge) + 1)) / (incoming.length + 1)
-                const sourceX =
-                  from.x + 16 + (198 * (outgoing.indexOf(edge) + 1)) / (outgoing.length + 1)
-                // 连线沿网格间隙走，避免穿过上排成员卡片。
-                const laneX = to.x - 12 - incoming.indexOf(edge) * 4
-                const bendY = sectionStarts[1] - 58 + (outgoing.indexOf(edge) % 5) * 5
-                const path = overview
-                  ? `M ${sourceX} ${from.y + 60} C ${sourceX} ${bendY}, ${laneX} ${bendY - 24}, ${laneX} ${bendY} V ${toY} H ${to.x}`
-                  : `M ${from.x + 230} ${fromY} C ${from.x + 330} ${fromY}, ${to.x - 100} ${toY}, ${to.x} ${toY}`
-                return (
-                  <path
-                    key={`${edge.from}:${edge.to}`}
-                    d={path}
-                    fill="none"
-                    stroke={edge.color ?? 'currentColor'}
-                    strokeWidth={active ? 4 : 3}
-                    opacity={(edge.opacity ?? 1) * (active ? 1 : activeId ? 0.12 : 0.65)}
-                  />
-                )
-              })}
+            })}
           </svg>
           {nodes
             .filter((node) => !overview || node.column !== 0)
             .map((node) => {
-              const position = positions.get(node.id)!
+              const position = model.positions.get(node.id)!
               return (
                 <Button
                   key={node.id}
