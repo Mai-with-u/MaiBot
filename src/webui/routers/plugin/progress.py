@@ -130,16 +130,19 @@ async def websocket_plugin_progress(websocket: WebSocket) -> None:
                 data = await websocket.receive_text()
                 if data == "ping":
                     await websocket.send_text("pong")
+            except WebSocketDisconnect:
+                raise
             except Exception as exc:
                 logger.error(f"处理客户端消息时出错: {exc}")
                 break
 
     except WebSocketDisconnect:
-        active_connections.discard(websocket)
-        logger.info(f"📡 插件进度 WebSocket 客户端已断开，当前连接数: {len(active_connections)}")
+        logger.info("📡 插件进度 WebSocket 客户端已断开")
     except Exception as exc:
         logger.error(f"❌ WebSocket 错误: {exc}")
+    finally:
         active_connections.discard(websocket)
+        logger.info(f"📡 插件进度 WebSocket 当前连接数: {len(active_connections)}")
 
 
 def get_progress_router() -> APIRouter:

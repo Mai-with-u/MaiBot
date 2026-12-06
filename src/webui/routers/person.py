@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, text
+from sqlalchemy.orm import joinedload
 from sqlmodel import col, delete, select
 
 import json
@@ -175,7 +176,11 @@ def get_person_list(
     """
     try:
         # 构建查询
-        statement = select(PersonInfo).join(Individual, PersonInfo.individual_id == Individual.individual_id)
+        statement = (
+            select(PersonInfo)
+            .join(Individual, PersonInfo.individual_id == Individual.individual_id)
+            .options(joinedload(PersonInfo.individual))
+        )
 
         # 搜索过滤
         if search:
@@ -209,10 +214,12 @@ def get_person_list(
         statement = statement.offset(offset).limit(page_size)
 
         with get_db_session() as session:
-            persons = session.exec(statement).all()
+            persons = list(session.exec(statement).unique().all())
 
-            count_statement = select(PersonInfo.id).join(
-                Individual, PersonInfo.individual_id == Individual.individual_id
+            count_statement = (
+                select(func.count())
+                .select_from(PersonInfo)
+                .join(Individual, PersonInfo.individual_id == Individual.individual_id)
             )
             if search:
                 count_statement = count_statement.where(
@@ -228,7 +235,7 @@ def get_person_list(
                 count_statement = count_statement.where(col(PersonInfo.user_id) == user_id)
             if exclude_numeric_user_ids:
                 count_statement = count_statement.where(col(PersonInfo.user_id).op("GLOB")("*[^0-9]*"))
-            total = len(session.exec(count_statement).all())
+            total = int(session.exec(count_statement).one())
             data = [person_to_response(person) for person in persons]
 
         return PersonListResponse(success=True, total=total, page=page, page_size=page_size, data=data)

@@ -1538,7 +1538,7 @@ async def activate_model_config_version(version_id: str, request: ModelConfigVer
     """切换当前启用的模型配置文件副本。"""
     active_version = await asyncio.to_thread(_activate_model_config_version, version_id, request)
     if _active_model_config_path() == config_manager.model_config_path.resolve():
-        await config_manager.reload_config(changed_scopes=["model"])
+        await run_on_main_loop(config_manager.reload_config(changed_scopes=["model"]))
     return ModelConfigVersionResponse(version=active_version, message="模型配置副本已切换")
 
 

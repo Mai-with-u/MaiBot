@@ -59,17 +59,22 @@ def get_configured_platform_accounts() -> set[tuple[str, str]]:
     return get_all_bot_account_pairs()
 
 
-def is_current_account_session(chat_session: Optional[ChatSession]) -> bool:
+def is_current_account_session(
+    chat_session: Optional[ChatSession],
+    accounts: Optional[set[tuple[str, str]]] = None,
+) -> bool:
     """判断聊天流是否属于当前配置中的平台账号。"""
 
     if not chat_session:
         return False
     platform = str(chat_session.platform or "").strip()
     account_id = str(chat_session.account_id or "").strip()
-    return bool(platform and account_id and (platform, account_id) in get_configured_platform_accounts())
+    if accounts is None:
+        accounts = get_configured_platform_accounts()
+    return bool(platform and account_id and (platform, account_id) in accounts)
 
 
-def decode_expression_session_id(expression_id: int, raw_session_id: Any) -> Optional[str]:
+def decode_expression_session_id(expression_id: Optional[int], raw_session_id: Any) -> Optional[str]:
     """严格解码表达方式归属聊天流 ID，定位数据库中的坏编码记录。"""
 
     if raw_session_id is None:
@@ -80,8 +85,9 @@ def decode_expression_session_id(expression_id: int, raw_session_id: Any) -> Opt
         try:
             session_id = raw_session_id.decode("utf-8")
         except UnicodeDecodeError as exc:
-            if expression_id not in LOGGED_INVALID_EXPRESSION_SESSION_IDS:
-                LOGGED_INVALID_EXPRESSION_SESSION_IDS.add(expression_id)
+            log_key = expression_id if expression_id is not None else hash(raw_session_id)
+            if log_key not in LOGGED_INVALID_EXPRESSION_SESSION_IDS:
+                LOGGED_INVALID_EXPRESSION_SESSION_IDS.add(log_key)
                 logger.error(
                     "表达方式记录 session_id 非 UTF-8，已从 WebUI 表达列表排除: "
                     f"id={expression_id}, session_id_hex={raw_session_id.hex().upper()}, error={exc}"
@@ -99,11 +105,11 @@ def get_expression_session_ids(db_session: Any) -> set[str]:
     """读取表达方式中可安全展示的聊天流 ID。"""
 
     rows = db_session.connection().exec_driver_sql(
-        "SELECT id, CAST(session_id AS BLOB) FROM expressions WHERE session_id IS NOT NULL"
+        "SELECT DISTINCT CAST(session_id AS BLOB) FROM expressions WHERE session_id IS NOT NULL"
     )
     chat_ids: set[str] = set()
-    for expression_id, raw_session_id in rows:
-        session_id = decode_expression_session_id(expression_id, raw_session_id)
+    for (raw_session_id,) in rows:
+        session_id = decode_expression_session_id(None, raw_session_id)
         if session_id:
             chat_ids.add(session_id)
     return chat_ids
@@ -130,8 +136,9 @@ def get_visible_expression_chat_ids(db_session: Any, include_legacy: bool) -> se
         return set()
 
     visible_ids: set[str] = set()
+    accounts = get_configured_platform_accounts()
     for chat_session in db_session.exec(select(ChatSession).where(col(ChatSession.session_id).in_(chat_ids))).all():
-        if is_current_account_session(chat_session):
+        if is_current_account_session(chat_session, accounts):
             visible_ids.add(chat_session.session_id)
     return visible_ids
 
@@ -385,7 +392,75 @@ def get_chat_name(chat_id: str, db_session: Optional[Any] = None) -> str:
         return chat_id
 
 
-def expression_to_response(expression: Expression, db_session: Optional[Any] = None) -> ExpressionResponse:
+def resolve_chat_display_names(chat_ids: List[str], db_session: Optional[Any] = None) -> Dict[str, str]:
+    """一次解析一批聊天流显示名，避免逐条查最近消息。"""
+
+    unique_ids = list(dict.fromkeys(chat_id for chat_id in chat_ids if chat_id))
+    resolved: Dict[str, str] = {}
+    pending: List[str] = []
+    for chat_id in unique_ids:
+        try:
+            name = _chat_manager.get_session_name(chat_id)
+        except Exception:
+            resolved[chat_id] = chat_id
+            continue
+        if name:
+            resolved[chat_id] = name
+        else:
+            pending.append(chat_id)
+
+    if pending and db_session is not None:
+        latest = (
+            select(Messages.session_id, func.max(Messages.timestamp).label("latest_timestamp"))
+            .where(col(Messages.session_id).in_(pending))
+            .group_by(Messages.session_id)
+            .subquery()
+        )
+        statement = select(Messages).join(
+            latest,
+            (col(Messages.session_id) == latest.c.session_id) & (col(Messages.timestamp) == latest.c.latest_timestamp),
+        )
+        still_pending: List[str] = []
+        named: set[str] = set()
+        for message in db_session.exec(statement).all():
+            if message.session_id in named:
+                continue
+            if message.group_id:
+                resolved[message.session_id] = message.group_name or f"群聊{message.group_id}"
+                named.add(message.session_id)
+            else:
+                private_name = message.user_cardname or message.user_nickname or (
+                    f"用户{message.user_id}" if message.user_id else None
+                )
+                if private_name:
+                    resolved[message.session_id] = f"{private_name}的私聊"
+                    named.add(message.session_id)
+        for chat_id in pending:
+            if chat_id not in named:
+                still_pending.append(chat_id)
+        pending = still_pending
+
+    for chat_id in pending:
+        try:
+            session = _chat_manager.get_session_by_session_id(chat_id)
+            if session is None:
+                resolved[chat_id] = chat_id
+            elif session.group_id:
+                resolved[chat_id] = f"群聊{session.group_id}"
+            elif session.user_id:
+                resolved[chat_id] = f"用户{session.user_id}"
+            else:
+                resolved[chat_id] = chat_id
+        except Exception:
+            resolved[chat_id] = chat_id
+    return resolved
+
+
+def expression_to_response(
+    expression: Expression,
+    db_session: Optional[Any] = None,
+    chat_names: Optional[Dict[str, str]] = None,
+) -> ExpressionResponse:
     """将表达方式模型转换为响应对象。
 
     Args:
@@ -397,13 +472,19 @@ def expression_to_response(expression: Expression, db_session: Optional[Any] = N
     last_active_time = expression.last_active_time.timestamp() if expression.last_active_time else 0.0
     create_date = expression.create_time.timestamp() if expression.create_time else None
     chat_id = expression.session_id or ""
+    if not chat_id:
+        chat_name = "全局（所有聊天）"
+    elif chat_names is not None and chat_id in chat_names:
+        chat_name = chat_names[chat_id]
+    else:
+        chat_name = get_chat_name(chat_id, db_session)
     return ExpressionResponse(
         id=expression.id if expression.id is not None else 0,
         situation=expression.situation,
         style=expression.style,
         last_active_time=last_active_time,
         chat_id=chat_id,
-        chat_name=get_chat_name(chat_id, db_session) if chat_id else "全局（所有聊天）",
+        chat_name=chat_name,
         create_date=create_date,
         checked=expression.checked,
         modified_by=expression.modified_by.value.lower() if expression.modified_by else None,
@@ -521,13 +602,11 @@ def get_chat_names_batch(chat_ids: List[str]) -> Dict[str, str]:
     Returns:
         Dict[str, str]: 以聊天 ID 为键、显示名称为值的映射。
     """
-    result = {cid: cid for cid in chat_ids}  # 默认值为原始ID
     try:
-        for chat_id in chat_ids:
-            result[chat_id] = get_chat_name(chat_id)
+        return {**{cid: cid for cid in chat_ids}, **resolve_chat_display_names(chat_ids)}
     except Exception as e:
         logger.warning(f"批量获取聊天名称失败: {e}")
-    return result
+        return {cid: cid for cid in chat_ids}
 
 
 class ChatInfo(BaseModel):
@@ -700,8 +779,9 @@ def get_chat_targets(
     try:
         chat_by_id: Dict[str, ChatInfo] = {}
         with get_db_session() as session:
+            accounts = get_configured_platform_accounts()
             for chat_session in session.exec(select(ChatSession)).all():
-                if not include_legacy and not is_current_account_session(chat_session):
+                if not include_legacy and not is_current_account_session(chat_session, accounts):
                     continue
                 chat_by_id[chat_session.session_id] = build_chat_info(
                     chat_session.session_id,
@@ -1010,7 +1090,8 @@ def get_expression_list(
                 count_statement = apply_valid_expression_session_scope(count_statement, valid_expression_chat_ids)
             count_statement = apply_expression_list_review_filter(count_statement, review_filter)
             total = count_expressions(session, count_statement)
-            data = [expression_to_response(expr, session) for expr in expressions]
+            chat_names = resolve_chat_display_names([expr.session_id or "" for expr in expressions], session)
+            data = [expression_to_response(expr, session, chat_names) for expr in expressions]
 
         return ExpressionListResponse(success=True, total=total, page=page, page_size=page_size, data=data)
 
@@ -1603,7 +1684,8 @@ def get_review_list(
             statement = statement.offset(offset).limit(page_size)
 
             expressions = session.exec(statement).all()
-            data = [expression_to_response(expr, session) for expr in expressions]
+            chat_names = resolve_chat_display_names([expr.session_id or "" for expr in expressions], session)
+            data = [expression_to_response(expr, session, chat_names) for expr in expressions]
 
         return ReviewListResponse(
             success=True,

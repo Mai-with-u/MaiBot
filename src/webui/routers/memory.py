@@ -1064,14 +1064,14 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
     if unresolved:
         for chunk in _iter_token_chunks(sorted(unresolved)):
             placeholders = ",".join("?" for _ in chunk)
-            like_clauses = " OR ".join("payload_json LIKE ?" for _ in chunk)
+            like_clauses = " OR ".join("payload_json LIKE ? ESCAPE '\\'" for _ in chunk)
             rows = _query_memory_rows(
                 f"""
                 SELECT payload_json, operation_id, created_at, id
                 FROM delete_operation_items
                 WHERE {like_clauses}
                 """,
-                tuple(chunk),
+                tuple(_memory_like_pattern(token) for token in chunk),
             )
             for row in rows:
                 payload = row.get("payload_json")
@@ -3065,7 +3065,8 @@ async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: 
     token = str(paragraph_hash or "").strip()
     if not token:
         raise HTTPException(status_code=400, detail="paragraph_hash 不能为空")
-    rows = _query_memory_rows(
+    rows = await asyncio.to_thread(
+        _query_memory_rows,
         """
         SELECT hash, content, source, created_at, updated_at, metadata, is_deleted, deleted_at
         FROM paragraphs
@@ -3083,7 +3084,8 @@ async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: 
 
     entity_rows = [
         dict(row)
-        for row in _query_memory_rows(
+        for row in await asyncio.to_thread(
+            _query_memory_rows,
             """
             SELECT e.hash, e.name, pe.mention_count
             FROM paragraph_entities pe
@@ -3096,7 +3098,8 @@ async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: 
     ]
     relation_rows = [
         dict(row)
-        for row in _query_memory_rows(
+        for row in await asyncio.to_thread(
+            _query_memory_rows,
             """
             SELECT r.hash, r.subject, r.predicate, r.object, r.confidence
             FROM paragraph_relations pr
@@ -3300,13 +3303,17 @@ async def _episode_list(
     time_start: float | None,
     time_end: float | None,
 ) -> dict:
-    clean_person_id = str(person_id or "").strip()
-    if not clean_person_id and str(platform or "").strip() and str(user_id or "").strip():
-        clean_person_id = resolve_person_id_for_memory(
-            platform=str(platform or "").strip(),
-            user_id=str(user_id or "").strip(),
-            strict_known=False,
-        )
+    def resolve_person() -> str:
+        resolved_person_id = str(person_id or "").strip()
+        if not resolved_person_id and str(platform or "").strip() and str(user_id or "").strip():
+            resolved_person_id = resolve_person_id_for_memory(
+                platform=str(platform or "").strip(),
+                user_id=str(user_id or "").strip(),
+                strict_known=False,
+            )
+        return resolved_person_id
+
+    clean_person_id = await asyncio.to_thread(resolve_person)
 
     payload = await memory_service.episode_admin(
         action="list",
@@ -3320,12 +3327,14 @@ async def _episode_list(
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return payload
 
+    person_ids = [_episode_person_id(item) for item in payload["items"] if isinstance(item, dict)]
+    identities = await asyncio.to_thread(_get_person_identities, person_ids)
     items = []
     for item in payload["items"]:
         if not isinstance(item, dict):
             items.append(item)
             continue
-        items.append(_enrich_episode_person_name(item))
+        items.append(_enrich_episode_person_name(item, identities))
 
     payload = dict(payload)
     payload["items"] = items
@@ -3336,7 +3345,7 @@ async def _episode_get(episode_id: str) -> dict:
     payload = await memory_service.episode_admin(action="get", episode_id=episode_id)
     if isinstance(payload, dict) and isinstance(payload.get("episode"), dict):
         payload = dict(payload)
-        payload["episode"] = _enrich_episode_person_name(payload["episode"])
+        payload["episode"] = await asyncio.to_thread(_enrich_episode_person_name, payload["episode"])
     return payload
 
 
@@ -3376,10 +3385,12 @@ async def _profile_query(
 ) -> dict:
     clean_person_id = str(person_id or "").strip()
     if not clean_person_id and str(platform or "").strip() and str(user_id or "").strip():
-        clean_person_id = resolve_person_id_for_memory(
-            platform=str(platform or "").strip(),
-            user_id=str(user_id or "").strip(),
-            strict_known=False,
+        clean_person_id = await asyncio.to_thread(
+            lambda: resolve_person_id_for_memory(
+                platform=str(platform or "").strip(),
+                user_id=str(user_id or "").strip(),
+                strict_known=False,
+            )
         )
     return await memory_service.profile_admin(
         action="query",
@@ -3428,6 +3439,22 @@ def _get_person_identities(person_ids: list[str]) -> dict[str, dict[str, Any]]:
     return identities
 
 
+def _episode_person_id(item: dict) -> str:
+    item_person_id = str(item.get("person_id", "") or "").strip()
+    if item_person_id:
+        return item_person_id
+    participants = item.get("participants")
+    if isinstance(participants, list):
+        for participant in participants:
+            if isinstance(participant, dict):
+                candidate = str(participant.get("person_id", "") or participant.get("id", "") or "").strip()
+            else:
+                candidate = str(participant or "").strip()
+            if candidate:
+                return candidate
+    return ""
+
+
 def _get_person_name_for_person_id(person_id: str) -> str:
     clean_person_id = str(person_id or "").strip()
     if not clean_person_id:
@@ -3435,23 +3462,16 @@ def _get_person_name_for_person_id(person_id: str) -> str:
     return _get_person_identities([clean_person_id]).get(clean_person_id, {}).get("person_name", "")
 
 
-def _enrich_episode_person_name(item: dict) -> dict:
+def _enrich_episode_person_name(
+    item: dict, identities: Optional[dict[str, dict[str, Any]]] = None,
+) -> dict:
     enriched = dict(item)
-    item_person_id = str(enriched.get("person_id", "") or "").strip()
-
-    participants = enriched.get("participants")
-    if not item_person_id and isinstance(participants, list):
-        for participant in participants:
-            if isinstance(participant, dict):
-                candidate = str(participant.get("person_id", "") or participant.get("id", "") or "").strip()
-            else:
-                candidate = str(participant or "").strip()
-            if candidate:
-                item_person_id = candidate
-                break
-
+    item_person_id = _episode_person_id(enriched)
     enriched["person_id"] = item_person_id
-    enriched["person_name"] = _get_person_name_for_person_id(item_person_id)
+    if identities is not None and item_person_id in identities:
+        enriched["person_name"] = str(identities[item_person_id].get("person_name") or "")
+    else:
+        enriched["person_name"] = _get_person_name_for_person_id(item_person_id)
     return enriched
 
 
@@ -3466,7 +3486,7 @@ async def _profile_list(limit: int) -> dict:
         for item in payload["items"]
         if isinstance(item, dict)
     ]
-    identities = _get_person_identities(profile_person_ids)
+    identities = await asyncio.to_thread(_get_person_identities, profile_person_ids)
 
     items = []
     for item in payload["items"]:
@@ -4042,24 +4062,30 @@ async def _tuning_report(task_id: str, fmt: str) -> dict:
 
 
 async def _stage_upload_files(files: list[UploadFile]) -> tuple[Path, list[dict[str, Any]]]:
-    staging_root = _upload_staging_root()
-    staging_root.mkdir(parents=True, exist_ok=True)
-    staging_dir = staging_root / uuid.uuid4().hex
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    staged_files: list[dict[str, Any]] = []
+    payloads: list[tuple[str, bytes]] = []
     for index, upload in enumerate(files):
         filename = Path(upload.filename or f"upload_{index}.txt").name
-        target = staging_dir / f"{index:03d}_{filename}"
-        content = await upload.read()
-        target.write_bytes(content)
-        staged_files.append(
-            {
-                "filename": filename,
-                "staged_path": str(target.resolve()),
-                "size": len(content),
-            }
-        )
-    return staging_dir, staged_files
+        payloads.append((filename, await upload.read()))
+
+    def write_payloads() -> tuple[Path, list[dict[str, Any]]]:
+        staging_root = _upload_staging_root()
+        staging_root.mkdir(parents=True, exist_ok=True)
+        staging_dir = staging_root / uuid.uuid4().hex
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staged_files: list[dict[str, Any]] = []
+        for index, (filename, content) in enumerate(payloads):
+            target = staging_dir / f"{index:03d}_{filename}"
+            target.write_bytes(content)
+            staged_files.append(
+                {
+                    "filename": filename,
+                    "staged_path": str(target.resolve()),
+                    "size": len(content),
+                }
+            )
+        return staging_dir, staged_files
+
+    return await asyncio.to_thread(write_payloads)
 
 
 @router.get("/records/search")
@@ -4943,6 +4969,21 @@ async def reindex_image_memories():
     return await memory_service.image_memory(action="process_jobs", timeout_ms=600000)
 
 
+def _load_backfill_message_records(
+    limit: int, before_id: Optional[int], upper_id: Optional[int],
+) -> list[Any]:
+    """在工作线程读取回填分页，避免同步 SQLite 占住 WebUI 事件循环。"""
+
+    statement = select(Messages)
+    if before_id is not None:
+        statement = statement.where(col(Messages.id) < before_id)
+    if upper_id is not None:
+        statement = statement.where(col(Messages.id) <= upper_id)
+    statement = statement.order_by(col(Messages.id).desc()).limit(limit)
+    with get_db_session(auto_commit=False) as session:
+        return list(session.exec(statement).all())
+
+
 @router.post("/images/backfill")
 async def backfill_image_memories(
     limit: int = Query(500, ge=1, le=5000),
@@ -4953,14 +4994,7 @@ async def backfill_image_memories(
     """按固定消息上界分页检查，预览不写入，执行时重新校验每张图片。"""
 
     # 旧消息的 is_picture 标志不一定覆盖嵌套转发，必须按持久化组件树逐条识别。
-    statement = select(Messages)
-    if before_id is not None:
-        statement = statement.where(col(Messages.id) < before_id)
-    if upper_id is not None:
-        statement = statement.where(col(Messages.id) <= upper_id)
-    statement = statement.order_by(col(Messages.id).desc()).limit(limit)
-    with get_db_session(auto_commit=False) as session:
-        records = list(session.exec(statement).all())
+    records = await asyncio.to_thread(_load_backfill_message_records, limit, before_id, upper_id)
     kernel = get_runtime_kernel()
     if kernel is None or kernel.image_memory_runtime is None:
         raise HTTPException(status_code=503, detail="图片记忆未启用")
@@ -4978,15 +5012,20 @@ async def backfill_image_memories(
             failed_ids.add(record.id)
             continue
         for component_path, component in iter_message_image_components(message.raw_message.components):
-            session = _find_real_chat_session(str(message.session_id))
+            chat_session = await asyncio.to_thread(_find_real_chat_session, str(message.session_id))
+            chat_name = (
+                await asyncio.to_thread(_get_chat_name, chat_session, {})
+                if chat_session
+                else "来源聊天流无法解析"
+            )
             item = {"record_id": record.id, "message_id": message.message_id, "component_path": component_path,
-                    "chat_name": _get_chat_name(session, {}) if session else "来源聊天流无法解析"}
+                    "chat_name": chat_name}
             category = "ready"
             try:
                 if not message.message_id:
                     category = "missing_source"
                     raise ValueError("缺少来源消息ID")
-                if session is None:
+                if chat_session is None:
                     category = "missing_chat"
                     raise ValueError("无法解析已注册的真实聊天流")
                 category = "missing_file"
@@ -4994,7 +5033,7 @@ async def backfill_image_memories(
                 if not component.binary_data:
                     raise FileNotFoundError("图片缓存不存在或无法读取")
                 category = "invalid_image"
-                inspected = runtime.asset_store.inspect(bytes(component.binary_data))
+                inspected = await asyncio.to_thread(runtime.asset_store.inspect, bytes(component.binary_data))
                 if inspected.frame_count > 1:
                     raise ValueError("仅支持静态图片")
                 category = "ready"

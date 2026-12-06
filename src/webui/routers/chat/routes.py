@@ -752,7 +752,7 @@ async def _save_chat_talk_frequency_rule(
     """写入当前聊天流的精确查看频率规则，并热重载配置。"""
 
     await asyncio.to_thread(_write_chat_talk_frequency_rule, chat_session, request)
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -812,7 +812,7 @@ async def _delete_chat_talk_frequency_rule(
     """删除当前聊天流的一条精确查看频率规则，并热重载配置。"""
 
     await asyncio.to_thread(_remove_chat_talk_frequency_rule, chat_session, rule_time, active_group)
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -905,7 +905,7 @@ async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request
     config_section[field_name] = rules
     save_toml_with_format(config_data, str(config_path))
 
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=[section_name]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=[section_name])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -962,7 +962,7 @@ async def _save_chat_prompt_rule(
     reply_style_config["chat_prompts"] = prompts
     save_toml_with_format(config_data, str(config_path))
 
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -998,7 +998,7 @@ async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int)
     reply_style_config["chat_prompts"] = prompts
     save_toml_with_format(config_data, str(config_path))
 
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -1572,7 +1572,7 @@ async def update_private_reply_pause(
     """切换当前私聊的暂停回复开关，或恢复跟随全局。"""
     chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await asyncio.to_thread(_write_private_reply_pause, chat_session, request.paused)
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
     return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 

@@ -749,14 +749,52 @@ def _get_files_stats(files: list[Path]) -> tuple[int, int, float]:
     return file_count, total_size, modified_time
 
 
+def _accumulate_walk_file(file_path: Path) -> tuple[int, int, float]:
+    try:
+        file_stat = file_path.stat()
+    except FileNotFoundError:
+        return 0, 0, 0.0
+    except OSError as exc:
+        logger.warning(f"读取缓存文件信息失败: {file_path}, error={exc}")
+        return 0, 0, 0.0
+    return 1, file_stat.st_size, file_stat.st_mtime
+
+
 def _build_log_directory_items() -> list[LocalCacheLogDirectoryItem]:
     if not _LOG_DIR.exists() or not _LOG_DIR.is_dir():
         return []
 
     root_path = _LOG_DIR.resolve()
+    directory_stats: dict[Path, tuple[int, int, float]] = {}
+    root_direct = (0, 0, 0.0)
+    try:
+        walker = os.walk(root_path, topdown=False, followlinks=False)
+    except (OSError, RuntimeError) as exc:
+        logger.warning(f"遍历日志目录失败: {root_path}, error={exc}")
+        return []
+
+    for dirpath, dirnames, filenames in walker:
+        directory = Path(dirpath)
+        file_count = 0
+        total_size = 0
+        modified_time = 0.0
+        for filename in filenames:
+            count, size, modified = _accumulate_walk_file(directory / filename)
+            file_count += count
+            total_size += size
+            modified_time = max(modified_time, modified)
+        direct_count, direct_size, direct_modified = file_count, total_size, modified_time
+        for dirname in dirnames:
+            child_count, child_size, child_modified = directory_stats.get(directory / dirname, (0, 0, 0.0))
+            file_count += child_count
+            total_size += child_size
+            modified_time = max(modified_time, child_modified)
+        directory_stats[directory] = (file_count, total_size, modified_time)
+        if directory == root_path:
+            root_direct = (direct_count, direct_size, direct_modified)
+
     items: list[LocalCacheLogDirectoryItem] = []
-    root_files = [path for path in _LOG_DIR.iterdir() if path.is_file()]
-    root_file_count, root_total_size, root_modified_time = _get_files_stats(root_files)
+    root_file_count, root_total_size, root_modified_time = root_direct
     if root_file_count > 0:
         items.append(
             LocalCacheLogDirectoryItem(
@@ -771,15 +809,15 @@ def _build_log_directory_items() -> list[LocalCacheLogDirectoryItem]:
             )
         )
 
-    for directory in sorted((path for path in _LOG_DIR.rglob("*") if path.is_dir()), key=lambda path: path.as_posix()):
+    for directory, (file_count, total_size, modified_time) in directory_stats.items():
+        if directory == root_path:
+            continue
         try:
             resolved_path = directory.resolve()
             relative_path = resolved_path.relative_to(root_path).as_posix()
         except (OSError, RuntimeError, ValueError) as exc:
             logger.warning(f"读取日志目录信息失败: {directory}, error={exc}")
             continue
-
-        file_count, total_size, modified_time = _get_files_stats(_iter_files(directory))
         items.append(
             LocalCacheLogDirectoryItem(
                 relative_path=relative_path,
@@ -1374,16 +1412,42 @@ def _remove_emoji_hashes_from_memory(image_hashes: set[str]) -> None:
         logger.warning(f"同步移除内存表情包失败: {exc}")
 
 
-def _delete_image_records_for_file(image_type: ImageType, file_path: Path) -> tuple[int, set[str]]:
+def _normalized_path_keys(file_path: Path) -> set[str]:
+    keys = {str(file_path)}
+    try:
+        keys.add(str(file_path.resolve()))
+    except (OSError, RuntimeError):
+        pass
+    return keys
+
+
+def _record_matches_deleted_files(full_path: str, targets: set[str], file_paths: list[Path]) -> bool:
+    try:
+        record_path = resolve_stored_image_path(full_path)
+    except (OSError, RuntimeError, StoredImagePathError):
+        record_path = None
+    if record_path is not None and _normalized_path_keys(record_path) & targets:
+        return True
+    return any(_paths_equal(full_path, file_path) for file_path in file_paths)
+
+
+def _delete_image_records_for_paths(image_type: ImageType, file_paths: list[Path]) -> tuple[int, set[str]]:
+    """一次查询、一次事务删除这些文件对应的图片记录，并只更新一次内存表情列表。"""
+
     removed_records = 0
     removed_hashes: set[str] = set()
+    if not file_paths:
+        return removed_records, removed_hashes
+
+    targets: set[str] = set()
+    for file_path in file_paths:
+        targets.update(_normalized_path_keys(file_path))
 
     with get_db_session() as session:
         statement = select(Images).where(col(Images.image_type) == image_type)
         for record in session.exec(statement).all():
-            if not _paths_equal(record.full_path, file_path):
+            if not _record_matches_deleted_files(record.full_path, targets, file_paths):
                 continue
-
             if record.image_hash:
                 removed_hashes.add(record.image_hash)
             session.delete(record)
@@ -1392,6 +1456,10 @@ def _delete_image_records_for_file(image_type: ImageType, file_path: Path) -> tu
     if image_type == ImageType.EMOJI:
         _remove_emoji_hashes_from_memory(removed_hashes)
     return removed_records, removed_hashes
+
+
+def _delete_image_records_for_file(image_type: ImageType, file_path: Path) -> tuple[int, set[str]]:
+    return _delete_image_records_for_paths(image_type, [file_path])
 
 
 def _delete_cache_image_file(target: CacheImageTarget, relative_path: str) -> tuple[int, int, int]:
@@ -1415,22 +1483,41 @@ def _delete_cache_image_file(target: CacheImageTarget, relative_path: str) -> tu
     return 1 + thumbnail_files, file_size + thumbnail_bytes, removed_records
 
 
+def _unlink_cache_image_file(target: CacheImageTarget, relative_path: str) -> tuple[Path, int]:
+    _root_dir, _image_type, label = _get_cache_image_target(target)
+    file_path = _resolve_cache_image_file(target, relative_path)
+    try:
+        file_size = file_path.stat().st_size
+        file_path.unlink()
+    except OSError as exc:
+        logger.warning(f"删除{label}缓存文件失败: {file_path}, error={exc}")
+        raise HTTPException(status_code=500, detail=f"删除{label}缓存文件失败") from exc
+    return file_path, file_size
+
+
 def _delete_cache_image_items(target: CacheImageTarget, items: list[LocalCacheImageItem]) -> tuple[int, int, int]:
+    root_dir, image_type, _label = _get_cache_image_target(target)
     removed_files = 0
     removed_bytes = 0
-    removed_records = 0
+    deleted_paths: list[Path] = []
     for item in items:
         try:
-            item_removed_files, item_removed_bytes, item_removed_records = _delete_cache_image_file(
-                target, item.relative_path
-            )
+            file_path, file_size = _unlink_cache_image_file(target, item.relative_path)
         except HTTPException as exc:
             if exc.status_code == 404:
                 continue
             raise
-        removed_files += item_removed_files
-        removed_bytes += item_removed_bytes
-        removed_records += item_removed_records
+        removed_files += 1
+        removed_bytes += file_size
+        deleted_paths.append(file_path)
+
+    removed_records, removed_hashes = _delete_image_records_for_paths(image_type, deleted_paths)
+    if image_type == ImageType.EMOJI:
+        thumbnail_files, thumbnail_bytes = _delete_emoji_thumbnail_files(removed_hashes)
+        removed_files += thumbnail_files
+        removed_bytes += thumbnail_bytes
+    for file_path in deleted_paths:
+        _remove_empty_parent_dirs(file_path.parent, root_dir)
     return removed_files, removed_bytes, removed_records
 
 
