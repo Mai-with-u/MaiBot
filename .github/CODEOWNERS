@@ -16,10 +16,11 @@
 /src/plugin_market/             @DrSmoothl @SengokuCola
 
 # 记忆系统（A_Memorix 同步与接入层）
-/src/A_memorix/                 @A-Dawn @DrSmoothl
-/src/services/memory_service.py @A-Dawn @DrSmoothl
-/src/webui/routers/memory.py    @A-Dawn @DrSmoothl
-/pytests/A_memorix_test/        @A-Dawn @DrSmoothl
+/src/A_memorix/                     @A-Dawn @DrSmoothl
+/src/services/memory_service.py     @A-Dawn @DrSmoothl
+/src/services/memory_flow_service.py @A-Dawn @DrSmoothl
+/src/webui/routers/memory.py        @A-Dawn @DrSmoothl
+/pytests/A_memorix_test/            @A-Dawn @DrSmoothl
 
 # WebUI 前端与后端
 /dashboard/                     @DrSmoothl @SengokuCola

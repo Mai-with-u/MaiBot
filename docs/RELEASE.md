@@ -10,7 +10,10 @@
 
 1. **主程序版本号**：[pyproject.toml](../pyproject.toml) 中的 `[project].version` 已更新为目标正式版 `x.y.z`（例如 `1.4.10`）。
 2. **WebUI 正式版本号**：[dashboard/package.json](../dashboard/package.json) 中的 `version` 已更新为对应正式版本（如 `1.10.10`，不能带预发布后缀）。
-3. **更新日志**：[changelogs/changelog.md](../changelogs/changelog.md) 顶部已写好 `# [x.y.z] - YYYY-MM-DD` 章节（分为“主要功能”和“细节与修复”两部分）。
+3. **更新日志**：[changelogs/changelog.md](../changelogs/changelog.md) 顶部已写好 `# [x.y.z] - YYYY-MM-DD` 章节（分为“主要功能”和“细节与修复”两部分）。可先运行脚本自动生成草稿再人工润色：
+   ```bash
+   uv run python .github/scripts/generate_changelog_draft.py --version 1.4.10
+   ```
 4. **依赖同步与测试全绿**：`dev` 最新提交的 `Python CI`（依赖同步、Ruff、Pyright、全量 `pytest`）与 `Check WebUI` 均为绿灯。
 
 ---
@@ -33,25 +36,42 @@
    - **人工审批**：在 `maibot` Environment 处等待审批（4 名仓库管理员中任意 1 人点 **Approve and deploy** 即放行）。
    - **上传 PyPI**：通过 Trusted Publishing 上传已验证字节一致的 wheel 与 sdist，并轮询 PyPI 校验 SHA256。
    - **推送多架构 Docker 镜像**：PyPI 验证通过后调用 [docker-image-main.yml](../.github/workflows/docker-image-main.yml)，单次构建 AMD64 + ARM64 镜像并原子更新 `vX.Y.Z`、`X.Y.Z`、`X.Y`、`X`、`main` 与 `latest` 标签。
-   - **创建 GitHub Release & 同步 CNB**：自动创建正式 Tag 与 Release、清理已合并的 `release/x.y.z` 分支，并由 `Sync Releases to CNB` 同步镜像与附件。
+   - **创建 GitHub Release & 同步 CNB**：自动创建正式 Tag 与 Release、清理已合并的 `release/x.y.z` 分支、自动触发桌宠客户端构建与附件挂载，并在流程完成后由 `Sync Releases to CNB` 同步镜像与附件。
 
 ---
 
-## 4. 桌宠客户端附件（可选）
+## 4. 桌宠客户端附件（自动触发 / 手动补跑）
 
-若本次版本包含桌宠更新：
-1. 在正式 GitHub Release 创建完成后，手动触发 **Build Pet Clients (Manual)**（[.github/workflows/publish-pet-clients.yml](../.github/workflows/publish-pet-clients.yml)）。
-2. 构建完成后会自动将 Windows 安装包与已签名 Android APK 挂载到最新 Release 并触发 CNB 附件同步。
-
----
-
-## 5. 发版后收尾与 `main -> dev` 对齐
-
-- 若在 `release/x.y.z` 分支上追加了仅针对发布的紧急修复（Hotfix），发版完成后需通过 cherry-pick 或 PR 将该热修同步回 `dev`，避免下次发版丢失修复。
+- **正式发版自动执行**：`Publish MaiBot` 创建正式 Release 后会自动调用 [publish-pet-clients.yml](../.github/workflows/publish-pet-clients.yml)，构建 Windows 安装包与已签名 Android APK，校验 SHA256 后挂载到对应 Release（且不会覆盖已有同名附件）。
+- **人工发布 Release / 失败补跑**：若在 GitHub 页面手工发布了非预发布 Release，也会自动触发构建；若单平台构建失败需要单独重试，可在 Actions 页面手动触发 **Build Pet Clients (Manual)**（支持仅验证 Android APK 不挂载）。
 
 ---
 
-## 6. 失败重试与应急回滚
+## 5. 预发布版本（Alpha / Beta / RC）流程
+
+如需在正式发版前发布候选版本（例如 `1.5.0rc1` 或 `1.5.0b1`）供测试：
+
+1. 在目标分支（如 `dev` 或临时预发分支）将 `pyproject.toml` 的 `version` 更新为符合 PEP 440 的预发布号（`x.y.z(a|b|rc)N`），并在 `changelogs/changelog.md` 顶部补充对应 `# [1.5.0rc1]` 章节（预发布允许依赖已上 PyPI 的 `maibot-dashboard` dev/预发布版本，但仍需使用 `==` 固定）。
+2. 在 GitHub Actions 页面打开 **Publish MaiBot**，选择 **Use workflow from: `main`**（`maibot` 发布环境仅允许受保护分支上的工作流部署）：
+   - `version`：填写目标预发布号（如 `1.5.0rc1`）；
+   - `ref`：填写目标分支名或提交 SHA（如 `dev`）；
+   - `prerelease`：勾选 `true`；
+   - `publish`：首次建议先 `false` 仅做构建与 `maibot init` 烟雾验证，确认绿灯后再勾选 `true` 审批发布。
+3. 预发布隔离保护：
+   - PyPI 正常发布 `1.5.0rc1`（`pip` / `uv` 默认不安装预发布版）；
+   - Docker 仅推送 `v1.5.0rc1` 与 `1.5.0rc1` 标签，**绝不覆盖** `latest`、`main`、`X.Y`、`X`；
+   - GitHub Release 自动标记为 **Pre-release**，**不会**自动触发桌宠正式附件构建。
+
+---
+
+## 6. 发版后收尾与 `main -> dev` 对齐
+
+- 每次 `main` 发生变更时，**Main-to-Dev Sync Check**（[.github/workflows/main-dev-sync-check.yml](../.github/workflows/main-dev-sync-check.yml)）会自动检查是否存在未同步回 `dev` 的直接热修提交或 `release/*` 分支上的额外代码热修；若检测到未回流热修，会自动创建/更新带 `triage` 标签的提醒 Issue。
+- 请及时通过 `git cherry-pick` 或向 `dev` 提 PR 同步热修，同步后在 Actions 手动跑一次该检查即可自动关闭提醒 Issue。
+
+---
+
+## 7. 失败重试与应急回滚
 
 ### 场景 A：PyPI 上传后、Docker 或 GitHub Release 阶段失败
 - **禁止重新构建覆盖同版本号产物！**

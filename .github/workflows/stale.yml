@@ -9,6 +9,10 @@ permissions:
   issues: write
   pull-requests: write
 
+concurrency:
+  group: stale-cleanup
+  cancel-in-progress: false
+
 jobs:
   stale-needs-info:
     name: Close unanswered needs-info issues

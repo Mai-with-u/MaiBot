@@ -42,6 +42,10 @@ on:
         description: '上传 PyPI、推送 Docker 版本镜像并创建 GitHub Release（关闭时只构建验证）'
         default: false
         type: boolean
+      prerelease:
+        description: '允许发布 PEP 440 预发布版本（如 1.5.0rc1 / 1.5.0b1）；仅用于手动预发测试，不会更新 Docker latest/main'
+        default: false
+        type: boolean
       resume_run_id:
         description: '复用此前运行的原产物；上传后失败时填写原 Actions run ID，不重新构建'
         required: false
@@ -73,6 +77,7 @@ jobs:
       version: ${{ steps.manifest.outputs.version }}
       tag: ${{ steps.manifest.outputs.tag }}
       commit: ${{ steps.manifest.outputs.commit }}
+      prerelease: ${{ steps.manifest.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,6 +87,7 @@ jobs:
         id: identity
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          ALLOW_PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
           RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           set -euo pipefail
@@ -89,9 +95,13 @@ jobs:
           if [ -z "$VERSION" ]; then
             VERSION="${RELEASE_BRANCH#release/}"
           fi
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [ "$ALLOW_PRERELEASE" = 'true' ]; then
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]]
+          else
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
       - name: Find validated artifact from this run
@@ -99,10 +109,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.identity.outputs.version }}
+          ALLOW_PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
           RESUME_RUN_ID: ${{ inputs.resume_run_id }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [ "$ALLOW_PRERELEASE" = 'true' ]; then
+            [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]]
+          else
+            [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
           find_artifact() {
             gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$1/artifacts" \
               --jq ".artifacts[] | select(.name == \"maibot-$RELEASE_VERSION\" and .expired == false) | .id"
@@ -144,7 +159,13 @@ jobs:
         if: steps.recovery.outputs.reuse != 'true'
         env:
           RELEASE_VERSION: ${{ steps.identity.outputs.version }}
-        run: uv run --no-project --with packaging python .github/scripts/maibot_release.py prepare --version "$RELEASE_VERSION"
+          ALLOW_PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
+        run: |
+          ARGS=(prepare --version "$RELEASE_VERSION")
+          if [ "$ALLOW_PRERELEASE" = 'true' ]; then
+            ARGS+=(--allow-prerelease)
+          fi
+          uv run --no-project --with packaging python .github/scripts/maibot_release.py "${ARGS[@]}"
       - name: Build wheel and sdist from the fixed source commit
         if: steps.recovery.outputs.reuse != 'true'
         working-directory: source
@@ -192,7 +213,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
       - uses: actions/download-artifact@v4
@@ -217,7 +238,8 @@ jobs:
     with:
       source_ref: ${{ needs.build-and-check.outputs.commit }}
       version: ${{ needs.build-and-check.outputs.version }}
-      update_latest: ${{ github.event_name == 'pull_request' && github.event.pull_request.merged == true }}
+      update_latest: ${{ github.event_name == 'pull_request' && github.event.pull_request.merged == true && needs.build-and-check.outputs.prerelease != 'true' }}
+      is_prerelease: ${{ needs.build-and-check.outputs.prerelease == 'true' }}
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -232,7 +254,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
       - uses: actions/download-artifact@v4
@@ -246,6 +268,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.build-and-check.outputs.tag }}
           SOURCE_COMMIT: ${{ needs.build-and-check.outputs.commit }}
+          IS_PRERELEASE: ${{ needs.build-and-check.outputs.prerelease }}
         run: |
           set -euo pipefail
           if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
@@ -253,11 +276,18 @@ jobs:
           fi
           RELEASES=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
           if printf '%s\n' "$RELEASES" | grep -Fxq "$RELEASE_TAG"; then
-            test "$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '.isDraft == false and .isPrerelease == false')" = 'true'
+            if [ "$IS_PRERELEASE" = 'true' ]; then
+              test "$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '.isDraft == false and .isPrerelease == true')" = 'true'
+            else
+              test "$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '.isDraft == false and .isPrerelease == false')" = 'true'
+            fi
             echo "Release $RELEASE_TAG 已存在，保留原内容"
           else
-            gh release create "$RELEASE_TAG" --target "$SOURCE_COMMIT" \
-              --title "$RELEASE_TAG" --notes-file release-dist/notes.md
+            CREATE_ARGS=(release create "$RELEASE_TAG" --target "$SOURCE_COMMIT" --title "$RELEASE_TAG" --notes-file release-dist/notes.md)
+            if [ "$IS_PRERELEASE" = 'true' ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh "${CREATE_ARGS[@]}"
           fi
 
   report-validation:
@@ -284,7 +314,7 @@ jobs:
 
   cleanup-release-branch:
     needs: [build-and-check, create-release]
-    if: needs.create-release.result == 'success'
+    if: needs.create-release.result == 'success' && needs.build-and-check.outputs.prerelease != 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -333,3 +363,14 @@ jobs:
             }
             await github.rest.git.deleteRef({ owner, repo, ref: `heads/${branch}` });
             core.info(`已清理 ${branch}`);
+
+  publish-pet-clients:
+    needs: [build-and-check, create-release]
+    if: needs.create-release.result == 'success' && needs.build-and-check.outputs.prerelease != 'true'
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/publish-pet-clients.yml
+    with:
+      release_tag: ${{ needs.build-and-check.outputs.tag }}
+    secrets: inherit

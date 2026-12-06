@@ -106,7 +106,7 @@ test('accepts complete bug report and marks triage', () => {
   });
   assert.equal(result.action, 'allow');
   assert.deepEqual(result.addLabels, ['triage']);
-  assert.deepEqual(result.removeLabels, ['需要更多信息']);
+  assert.deepEqual(result.removeLabels, ['需要更多信息', 'stale']);
   assert.equal(result.shouldComment, false);
 });
 
@@ -152,4 +152,46 @@ test('accepts complete feature request and flags empty feature request', () => {
   assert.equal(empty.action, 'needs_info');
   assert.ok(empty.addLabels.includes('需要更多信息'));
   assert.equal(empty.shouldComment, true);
+});
+
+test('ignores ### headings inside fenced code blocks and strips trailing punctuation in placeholders', () => {
+  const bugWithCodeFenceHeading = makeBugBody({
+    logs: '```text\n### 系统环境\nTraceback: simulated heading inside log\n```',
+  });
+  const okResult = evaluateIssue({
+    authorAssociation: 'NONE',
+    labels: ['BUG'],
+    body: bugWithCodeFenceHeading,
+    owner: 'Mai-with-u',
+    repo: 'MaiBot',
+  });
+  assert.equal(okResult.action, 'allow');
+  assert.ok(okResult.removeLabels.includes('需要更多信息'));
+  assert.ok(okResult.removeLabels.includes('stale'));
+
+  const punctuated = evaluateIssue({
+    authorAssociation: 'NONE',
+    labels: ['BUG'],
+    body: makeBugBody({ version: 'latest.', repro: '略。' }),
+    owner: 'Mai-with-u',
+    repo: 'MaiBot',
+  });
+  assert.equal(punctuated.action, 'needs_info');
+  assert.ok(punctuated.missingFields.some((f) => f.includes('版本号')));
+  assert.ok(punctuated.missingFields.some((f) => f.includes('重现')));
+});
+
+test('does not get trapped in code fence on single-line inline triple-backticks', () => {
+  const body = makeBugBody({
+    problem: '```ValueError``` 在启动时抛出异常',
+  });
+  const result = evaluateIssue({
+    authorAssociation: 'NONE',
+    labels: ['BUG'],
+    body,
+    owner: 'Mai-with-u',
+    repo: 'MaiBot',
+  });
+  assert.equal(result.action, 'allow');
+  assert.deepEqual(result.missingFields, []);
 });

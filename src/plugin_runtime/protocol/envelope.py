@@ -84,9 +84,13 @@ class Envelope(BaseModel):
     """RPC 方法名"""
     plugin_id: str = Field(default="", description="目标插件 ID")
     """目标插件 ID"""
-    timestamp_ms: int = Field(default_factory=lambda: int(time.time() * 1000), description="发送时间戳 (ms)")
+    timestamp_ms: int = Field(
+        default_factory=lambda: int(time.time() * 1000),
+        strict=True,
+        description="发送时间戳 (ms)",
+    )
     """发送时间戳 (ms)"""
-    timeout_ms: int = Field(default=30000, description="相对超时 (ms)")
+    timeout_ms: int = Field(default=30000, strict=True, description="相对超时 (ms)")
     """相对超时 (ms)"""
     payload: Dict[str, Any] = Field(default_factory=dict, description="业务数据")
     """业务数据"""

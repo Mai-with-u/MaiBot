@@ -47,22 +47,38 @@ def release_notes(changelog: str, version: str) -> str:
     return match["body"].strip() + "\n"
 
 
-def prepare(source: Path, destination: Path, version: str) -> None:
+STABLE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+PRERELEASE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?$")
+
+
+def prepare(source: Path, destination: Path, version: str, *, allow_prerelease: bool = False) -> None:
     parsed = Version(version)
-    if re.fullmatch(r"\d+\.\d+\.\d+", version) is None or str(parsed) != version:
+    if allow_prerelease:
+        if PRERELEASE_VERSION_RE.fullmatch(version) is None or str(parsed) != version:
+            raise ValueError("预发布版本号必须符合 PEP 440（如 1.5.0a1、1.5.0b1、1.5.0rc1）或正式版本号 x.y.z")
+    elif STABLE_VERSION_RE.fullmatch(version) is None or str(parsed) != version:
         raise ValueError("此流程只发布规范的正式版本号")
+    is_prerelease = parsed.is_prerelease
     project = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     if project["name"].lower() != "maibot" or project["version"] != version:
         raise ValueError("输入版本号必须与主程序 pyproject.toml 一致")
     dashboard = next(Requirement(item) for item in project["dependencies"] if Requirement(item).name == "maibot-dashboard")
     specs = list(dashboard.specifier)
-    if len(specs) != 1 or specs[0].operator != "==" or Version(specs[0].version).is_prerelease:
+    if len(specs) != 1 or specs[0].operator != "==":
+        raise ValueError("主程序依赖必须使用 == 固定已发布的 Dashboard 版本")
+    if not is_prerelease and Version(specs[0].version).is_prerelease:
         raise ValueError("请先运行 Prepare Main Release，固定已发布的 Dashboard 正式版本")
     if not pypi_files("maibot-dashboard", specs[0].version):
-        raise ValueError("主程序依赖的 Dashboard 正式版本尚未发布到 PyPI")
+        raise ValueError("主程序依赖的 Dashboard 版本尚未发布到 PyPI")
     commit = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     destination.mkdir(parents=True, exist_ok=True)
-    manifest = {"version": version, "tag": f"v{version}", "commit": commit, "files": {}}
+    manifest = {
+        "version": version,
+        "tag": f"v{version}",
+        "commit": commit,
+        "prerelease": is_prerelease,
+        "files": {},
+    }
     (destination / "release.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     notes = release_notes((source / "changelogs/changelog.md").read_text(encoding="utf-8"), version)
     (destination / "notes.md").write_text(notes, encoding="utf-8")
@@ -186,7 +202,8 @@ def check_pypi(directory: Path, complete: bool) -> None:
 
 
 def smoke(directory: Path) -> None:
-    verify(directory)
+    manifest = verify(directory)
+    is_prerelease = bool(manifest.get("prerelease", Version(manifest["version"]).is_prerelease))
     work = Path(os.environ["RUNNER_TEMP"]) / "maibot-smoke"
     work.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -204,7 +221,7 @@ def smoke(directory: Path) -> None:
     requirements = [Requirement(item) for item in metadata.get_all("Requires-Dist", [])]
     dashboard = next(item for item in requirements if canonicalize_name(item.name) == "maibot-dashboard")
     specs = list(dashboard.specifier)
-    if len(specs) != 1 or specs[0].operator != "==" or Version(specs[0].version).is_prerelease:
+    if len(specs) != 1 or specs[0].operator != "==" or (not is_prerelease and Version(specs[0].version).is_prerelease):
         raise ValueError("发布 wheel 必须固定 Dashboard 正式版本")
     run_with_published_package(
         ["uv", "tool", "install", "--python", "3.13", str(wheel)],
@@ -233,11 +250,12 @@ def main() -> None:
     parser.add_argument("--source", type=Path, default=Path("source"))
     parser.add_argument("--directory", type=Path, default=Path("release-dist"))
     parser.add_argument("--version")
+    parser.add_argument("--allow-prerelease", action="store_true")
     args = parser.parse_args()
     if args.command == "prepare":
         if not args.version:
             parser.error("prepare 需要 --version")
-        prepare(args.source, args.directory, args.version)
+        prepare(args.source, args.directory, args.version, allow_prerelease=args.allow_prerelease)
     elif args.command == "audit":
         audit(args.directory, args.source)
     elif args.command == "smoke":
@@ -249,9 +267,11 @@ def main() -> None:
         if args.version and manifest["version"] != args.version:
             raise ValueError("复用产物的版本与本次输入不一致")
         if os.environ.get("GITHUB_OUTPUT"):
+            is_prerelease = bool(manifest.get("prerelease", Version(manifest["version"]).is_prerelease))
             with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
                 for key in ("version", "tag", "commit"):
                     output.write(f"{key}={manifest[key]}\n")
+                output.write(f"prerelease={'true' if is_prerelease else 'false'}\n")
 
 
 if __name__ == "__main__":

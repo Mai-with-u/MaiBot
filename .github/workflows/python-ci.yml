@@ -32,13 +32,16 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
+          persist-credentials: false
 
       - name: Check changed paths
         id: filter
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "python=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -124,7 +127,7 @@ jobs:
         run: uv sync --group dev
 
       - name: Run full pytest suite
-        run: uv run pytest -q pytests/ .github/scripts/test_check_dependencies_sync.py .github/scripts/test_pet_client_release.py
+        run: uv run pytest -q pytests/ .github/scripts/
 
   python-ci:
     name: Python CI

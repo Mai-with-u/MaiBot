@@ -22,6 +22,8 @@ jobs:
   preflight:
     name: Release Preflight Checks
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - name: Check out dev
         uses: actions/checkout@v4
@@ -67,7 +69,10 @@ jobs:
           version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
           if re.fullmatch(r"\d+\.\d+\.\d+", version) is None:
               raise ValueError(f"主程序版本号必须是 x.y.z 正式版本，当前为: {version}")
-          dashboard_version = Version(str(json.loads(Path("dashboard/package.json").read_text(encoding="utf-8"))["version"]))
+          raw_dashboard_version = str(json.loads(Path("dashboard/package.json").read_text(encoding="utf-8"))["version"])
+          if re.fullmatch(r"\d+\.\d+\.\d+", raw_dashboard_version) is None:
+              raise ValueError(f"dashboard/package.json 版本号必须是 x.y.z 正式版本，当前为: {raw_dashboard_version}")
+          dashboard_version = Version(raw_dashboard_version)
           if dashboard_version.is_prerelease:
               raise ValueError(f"dashboard/package.json 版本号不是正式版本: {dashboard_version}")
           release_notes(Path("changelogs/changelog.md").read_text(encoding="utf-8"), version)
@@ -88,7 +93,7 @@ jobs:
         run: npx --yes pyright@1.1.410
 
       - name: Run full pytest suite
-        run: uv run pytest -q pytests/ .github/scripts/test_check_dependencies_sync.py .github/scripts/test_pet_client_release.py
+        run: uv run pytest -q pytests/ .github/scripts/
 
       - name: Run WebUI checks and build
         working-directory: dashboard
@@ -145,7 +150,7 @@ jobs:
           python-version: "3.13"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
 

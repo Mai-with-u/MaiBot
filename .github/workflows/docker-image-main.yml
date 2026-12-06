@@ -26,6 +26,11 @@ on:
         required: false
         default: false
         type: boolean
+      is_prerelease:
+        description: '是否为预发布版本（仅打 vX.Y.ZrcN 与 X.Y.ZrcN 标签，不覆盖 major/minor/main/latest）'
+        required: false
+        default: false
+        type: boolean
     secrets:
       DOCKERHUB_USERNAME:
         required: true
@@ -39,6 +44,9 @@ on:
         default: 'main'
 
 # Workflow's jobs
+permissions:
+  contents: read
+
 jobs:
   should-build:
     name: Check Release Build Deduplication
@@ -216,20 +224,27 @@ jobs:
             type=ref,event=branch,enable=${{ inputs.version == '' }}
             type=ref,event=tag,enable=${{ inputs.version == '' }}
             type=raw,value=v${{ inputs.version }},enable=${{ inputs.version != '' }}
-            type=raw,value=main,enable=${{ inputs.version != '' && inputs.update_latest }}
-            type=raw,value=latest,enable=${{ (inputs.version != '' && inputs.update_latest) || (inputs.version == '' && github.ref == 'refs/heads/main') }}
-            type=semver,pattern={{version}},value=${{ inputs.version || github.ref_name }},enable=${{ inputs.version != '' || github.ref_type == 'tag' }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version || github.ref_name }},enable=${{ inputs.version != '' || github.ref_type == 'tag' }}
-            type=semver,pattern={{major}},value=${{ inputs.version || github.ref_name }},enable=${{ inputs.version != '' || github.ref_type == 'tag' }}
+            type=raw,value=${{ inputs.version }},enable=${{ inputs.version != '' && inputs.is_prerelease }}
+            type=raw,value=main,enable=${{ inputs.version != '' && inputs.update_latest && !inputs.is_prerelease }}
+            type=raw,value=latest,enable=${{ (inputs.version != '' && inputs.update_latest && !inputs.is_prerelease) || (inputs.version == '' && github.ref == 'refs/heads/main') }}
+            type=semver,pattern={{version}},value=${{ inputs.version || github.ref_name }},enable=${{ (inputs.version != '' && !inputs.is_prerelease) || (inputs.version == '' && github.ref_type == 'tag' && !contains(github.ref_name, 'a') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc')) }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version || github.ref_name }},enable=${{ (inputs.version != '' && !inputs.is_prerelease) || (inputs.version == '' && github.ref_type == 'tag' && !contains(github.ref_name, 'a') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc')) }}
+            type=semver,pattern={{major}},value=${{ inputs.version || github.ref_name }},enable=${{ (inputs.version != '' && !inputs.is_prerelease) || (inputs.version == '' && github.ref_type == 'tag' && !contains(github.ref_name, 'a') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc')) }}
             type=sha,prefix=${{ github.ref_name }}-,enable=${{ inputs.version == '' && github.ref_type == 'branch' }}
 
       - name: Create and Push Manifest
+        env:
+          DOCKER_TAGS: ${{ steps.meta.outputs.tags }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.build-arm64.outputs.digest }}
         run: |
           set -euo pipefail
           # 为每个标签创建多架构镜像
-          for tag in $(echo "${{ steps.meta.outputs.tags }}" | tr '\n' ' '); do
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
             echo "Creating manifest for $tag"
-            docker buildx imagetools create -t $tag \
-              ${{ secrets.DOCKERHUB_USERNAME }}/maibot@${{ needs.build-amd64.outputs.digest }} \
-              ${{ secrets.DOCKERHUB_USERNAME }}/maibot@${{ needs.build-arm64.outputs.digest }}
-          done
+            docker buildx imagetools create -t "$tag" \
+              "${DOCKERHUB_USERNAME}/maibot@${AMD64_DIGEST}" \
+              "${DOCKERHUB_USERNAME}/maibot@${ARM64_DIGEST}"
+          done <<< "$DOCKER_TAGS"

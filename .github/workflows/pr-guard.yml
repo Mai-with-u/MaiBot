@@ -34,7 +34,12 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const { COMMENT_MARKER, evaluatePullRequest } = require('./.github/scripts/pr_guard.cjs');
+            const {
+              COMMENT_MARKER,
+              NEEDS_VERIFICATION_LABEL,
+              isTrustedAutomatedPr,
+              evaluatePullRequest,
+            } = require('./.github/scripts/pr_guard.cjs');
             const pr = context.payload.pull_request;
             const { owner, repo } = context.repo;
             const headSha = pr.head.sha;
@@ -42,19 +47,9 @@ jobs:
             const authorLogin = pr.user?.login || '';
             const authorAssociation = pr.author_association || 'NONE';
             const isBot = pr.user?.type === 'Bot';
+            const isPrivileged = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(authorAssociation);
 
-            let openPrCountByAuthor = 1;
-            if (!isBot && ['FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR', 'NONE'].includes(authorAssociation)) {
-              const openPulls = await github.paginate(github.rest.pulls.list, {
-                owner,
-                repo,
-                state: 'open',
-                per_page: 100,
-              });
-              openPrCountByAuthor = openPulls.filter((item) => item.user?.login === authorLogin).length;
-            }
-
-            const result = evaluatePullRequest({
+            const baseInput = {
               baseRef: pr.base?.ref || '',
               headRef: pr.head?.ref || '',
               headRepoFullName: pr.head?.repo?.full_name || '',
@@ -65,7 +60,40 @@ jobs:
               authorAssociation,
               authorLogin,
               isBot,
+            };
+            const isTrusted = isTrustedAutomatedPr(baseInput);
+
+            let openPrCountByAuthor = 1;
+            if (!isTrusted && ['FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR', 'NONE'].includes(authorAssociation)) {
+              const openPulls = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                per_page: 100,
+              });
+              openPrCountByAuthor = openPulls.filter((item) => item.user?.login === authorLogin).length;
+            }
+
+            let files = [];
+            if (!isTrusted && !isPrivileged) {
+              const rawFiles = await github.paginate(github.rest.pulls.listFiles, {
+                owner,
+                repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              files = rawFiles.map((file) => ({
+                filename: file.filename,
+                previous_filename: file.previous_filename || '',
+                additions: file.additions,
+                deletions: file.deletions,
+              }));
+            }
+
+            const result = evaluatePullRequest({
+              ...baseInput,
               openPrCountByAuthor,
+              files,
             });
 
             const comments = await github.paginate(github.rest.issues.listComments, {
@@ -80,6 +108,35 @@ jobs:
                 typeof comment.body === 'string' &&
                 comment.body.includes(COMMENT_MARKER),
             );
+            const hadBotAdvisory = Boolean(
+              existingComment && existingComment.body.includes('人工核验'),
+            );
+
+            const existingLabels = new Set((pr.labels || []).map((label) => label.name));
+            const labelsToAdd = (result.addLabels || []).filter((label) => !existingLabels.has(label));
+            if (labelsToAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: pr.number,
+                labels: labelsToAdd,
+              });
+            }
+            for (const label of result.removeLabels || []) {
+              if (!existingLabels.has(label)) continue;
+              // 仅移除由守卫自身触发过人工核验标记的标签，避免误删维护者手工贴上的标签
+              if (label === NEEDS_VERIFICATION_LABEL && !hadBotAdvisory) continue;
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  name: label,
+                });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+            }
 
             if (result.shouldComment) {
               if (existingComment) {
@@ -99,7 +156,7 @@ jobs:
                   body: result.commentBody,
                 });
               }
-            } else if (existingComment && !existingComment.body.includes('PR 守卫检查已通过')) {
+            } else if (existingComment && existingComment.body !== result.resolvedCommentBody) {
               await github.rest.issues.updateComment({
                 owner,
                 repo,

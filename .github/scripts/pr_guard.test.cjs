@@ -325,3 +325,173 @@ test('supports asterisk bullets, rejects trailing-punctuation placeholders, and 
   assert.equal(hexResult.action, 'fail');
   assert.ok(hexResult.reasons.some((r) => r.includes('Issue')));
 });
+
+test('Layer 2: fails external PR touching frozen legacy_migration.py', () => {
+  const result = evaluatePullRequest(
+    makePr({
+      files: [{ filename: 'src/config/legacy_migration.py', additions: 5, deletions: 2 }],
+    }),
+  );
+  assert.equal(result.action, 'fail');
+  assert.equal(result.status, 'failure');
+  assert.ok(result.reasons.some((r) => r.includes('legacy_migration.py')));
+});
+
+test('Layer 2: requires MODIFICATION_POLICY checkbox when external PR touches src/A_memorix/', () => {
+  const missingCheckbox = evaluatePullRequest(
+    makePr({
+      files: [{ filename: 'src/A_memorix/runtime.py', additions: 10, deletions: 2 }],
+    }),
+  );
+  assert.equal(missingCheckbox.action, 'fail');
+  assert.ok(missingCheckbox.reasons.some((r) => r.includes('MODIFICATION_POLICY.md')));
+
+  const bodyWithPolicy = makeValidBody().replace(
+    '## 2. 更新类型（单选）',
+    '- [x] （若涉及 `src/A_memorix`）我已阅读并遵守 `src/A_memorix/MODIFICATION_POLICY.md`\n\n## 2. 更新类型（单选）',
+  );
+  const withCheckbox = evaluatePullRequest(
+    makePr({
+      body: bodyWithPolicy,
+      files: [{ filename: 'src/A_memorix/runtime.py', additions: 10, deletions: 2 }],
+    }),
+  );
+  assert.equal(withCheckbox.action, 'pass');
+});
+
+test('Layer 2: blocks direct edits to Crowdin-managed non-source locales for external PRs', () => {
+  for (const filename of [
+    'locales/en-US/core.json',
+    'locales/ja-JP/startup.json',
+    'dashboard/src/i18n/locales/en.json',
+    'dashboard/src/i18n/locales/ja.json',
+    'dashboard/src/i18n/locales/ko.json',
+  ]) {
+    const result = evaluatePullRequest(
+      makePr({ files: [{ filename, additions: 3, deletions: 1 }] }),
+    );
+    assert.equal(result.action, 'fail', `expected fail for ${filename}`);
+    assert.ok(result.reasons.some((r) => r.includes('Crowdin')));
+  }
+
+  // zh-CN 和 dashboard zh.json 以及 prompts/* 允许正常编辑
+  for (const filename of [
+    'locales/zh-CN/core.json',
+    'dashboard/src/i18n/locales/zh.json',
+    'prompts/en-US/replyer.prompt',
+  ]) {
+    const result = evaluatePullRequest(
+      makePr({ files: [{ filename, additions: 3, deletions: 1 }] }),
+    );
+    assert.equal(result.action, 'pass', `expected pass for ${filename}`);
+  }
+});
+
+test('Layer 2 heuristic: labels large untested external PR without concrete verification', () => {
+  const bodyWithoutVerify = makeValidBody().replace(
+    '- **本地测试 / 验证方式与结果**：uv run pytest -q pytests/webui/test_plugin_management_routes.py 全部通过',
+    '- **本地测试 / 验证方式与结果**：无',
+  );
+  const flagged = evaluatePullRequest(
+    makePr({
+      body: bodyWithoutVerify,
+      files: [{ filename: 'src/maisaka/runtime.py', additions: 260, deletions: 20 }],
+    }),
+  );
+  assert.equal(flagged.action, 'pass');
+  assert.equal(flagged.status, 'success');
+  assert.deepEqual(flagged.addLabels, ['needs-human-verification']);
+  assert.equal(flagged.shouldComment, true);
+  assert.ok(flagged.commentBody.includes('人工核验'));
+
+  // 补充了测试文件后自动消除标记
+  const withTests = evaluatePullRequest(
+    makePr({
+      body: bodyWithoutVerify,
+      files: [
+        { filename: 'src/maisaka/runtime.py', additions: 260, deletions: 20 },
+        { filename: 'pytests/maisaka/test_runtime.py', additions: 40, deletions: 0 },
+      ],
+    }),
+  );
+  assert.equal(withTests.action, 'pass');
+  assert.deepEqual(withTests.addLabels, []);
+  assert.deepEqual(withTests.removeLabels, ['needs-human-verification']);
+  assert.equal(withTests.shouldComment, false);
+});
+
+test('Layer 2 heuristic: labels first-time external PR touching >= 5 src subsystems', () => {
+  const result = evaluatePullRequest(
+    makePr({
+      authorAssociation: 'FIRST_TIME_CONTRIBUTOR',
+      files: [
+        { filename: 'src/maisaka/a.py', additions: 5, deletions: 1 },
+        { filename: 'src/webui/b.py', additions: 5, deletions: 1 },
+        { filename: 'src/config/c.py', additions: 5, deletions: 1 },
+        { filename: 'src/services/d.py', additions: 5, deletions: 1 },
+        { filename: 'src/llm_models/e.py', additions: 5, deletions: 1 },
+      ],
+    }),
+  );
+  assert.equal(result.action, 'pass');
+  assert.equal(result.status, 'success');
+  assert.deepEqual(result.addLabels, ['needs-human-verification']);
+  assert.ok(result.advisoryReasons.some((r) => r.includes('5 个')));
+});
+
+test('Layer 2: stops field extraction at asterisk bold bullets', () => {
+  const body = makeValidBody({ aiChoice: 'assisted', aiNote: '' }).replace(
+    '- **AI 工具与核验说明**（如勾选“AI 辅助”或“AI 主导”，请填写使用的工具及人工核验/实测方式）：',
+    '- **AI 工具与核验说明**：\n* **相邻字段**：不该被误吸收进 AI 说明',
+  );
+  const result = evaluatePullRequest(makePr({ body }));
+  assert.equal(result.action, 'fail');
+  assert.ok(result.reasons.some((r) => r.includes('AI 工具与核验说明')));
+});
+
+test('Layer 2: catches protected-path bypass via file rename (previous_filename)', () => {
+  const renamedMigration = evaluatePullRequest(
+    makePr({
+      files: [
+        {
+          filename: 'src/config/moved_migration.py',
+          previous_filename: 'src/config/legacy_migration.py',
+          additions: 1,
+          deletions: 1,
+        },
+      ],
+    }),
+  );
+  assert.equal(renamedMigration.action, 'fail');
+  assert.ok(renamedMigration.reasons.some((r) => r.includes('legacy_migration.py')));
+
+  const renamedMemorix = evaluatePullRequest(
+    makePr({
+      files: [
+        {
+          filename: 'src/services/extracted.py',
+          previous_filename: 'src/A_memorix/runtime.py',
+          additions: 1,
+          deletions: 1,
+        },
+      ],
+    }),
+  );
+  assert.equal(renamedMemorix.action, 'fail');
+  assert.ok(renamedMemorix.reasons.some((r) => r.includes('MODIFICATION_POLICY.md')));
+
+  const renamedLocale = evaluatePullRequest(
+    makePr({
+      files: [
+        {
+          filename: 'locales/zh-CN/moved.json',
+          previous_filename: 'locales/en-US/core.json',
+          additions: 1,
+          deletions: 1,
+        },
+      ],
+    }),
+  );
+  assert.equal(renamedLocale.action, 'fail');
+  assert.ok(renamedLocale.reasons.some((r) => r.includes('Crowdin')));
+});

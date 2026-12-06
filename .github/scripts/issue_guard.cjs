@@ -40,6 +40,8 @@ function parseIssueSections(body) {
   const lines = normalizeText(body).split('\n');
   let currentHeading = null;
   let buffer = [];
+  let activeFenceChar = '';
+  let activeFenceLength = 0;
 
   const flush = () => {
     if (currentHeading !== null) {
@@ -48,12 +50,41 @@ function parseIssueSections(body) {
   };
 
   for (const line of lines) {
-    const match = line.match(/^###\s+(.+?)\s*$/);
-    if (match) {
-      flush();
-      currentHeading = match[1].trim();
-      buffer = [];
-    } else if (currentHeading !== null) {
+    const trimmed = line.trim();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const char = marker[0];
+      const rest = trimmed.slice(marker.length);
+      if (!activeFenceChar) {
+        const isInlineSpan =
+          (char === '`' && rest.includes('`')) ||
+          (char === '~' && rest.includes(marker));
+        if (!isInlineSpan) {
+          activeFenceChar = char;
+          activeFenceLength = marker.length;
+        }
+      } else if (char === activeFenceChar && marker.length >= activeFenceLength && trimmed === marker) {
+        activeFenceChar = '';
+        activeFenceLength = 0;
+      }
+      if (currentHeading !== null) {
+        buffer.push(line);
+      }
+      continue;
+    }
+
+    if (!activeFenceChar) {
+      const match = line.match(/^###\s+(.+?)\s*$/);
+      if (match) {
+        flush();
+        currentHeading = match[1].trim();
+        buffer = [];
+        continue;
+      }
+    }
+
+    if (currentHeading !== null) {
       buffer.push(line);
     }
   }
@@ -63,8 +94,9 @@ function parseIssueSections(body) {
 
 function isSubstantive(raw) {
   const cleaned = String(raw || '')
-    .replace(/^```[^\n]*\n?|\n?```$/g, '')
-    .replace(/^[`"'*_:\-：\s]+|[`"'*_:\-：\s]+$/g, '')
+    .trim()
+    .replace(/^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n?\1$/, '$2')
+    .replace(/^[`"'*_:\-：\s。\.]+|[`"'*_:\-：\s。\.]+$/g, '')
     .trim();
   if (!cleaned) {
     return false;
@@ -183,7 +215,7 @@ function evaluateIssue({ authorAssociation, labels, body, owner, repo }) {
   return {
     action: 'allow',
     addLabels: [TRIAGE_LABEL],
-    removeLabels: [NEEDS_INFO_LABEL],
+    removeLabels: [NEEDS_INFO_LABEL, 'stale'],
     missingFields: [],
     shouldComment: false,
     commentBody: '',

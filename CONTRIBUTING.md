@@ -78,9 +78,11 @@ uv run ruff format --check .
 # 依赖同步校验（修改 pyproject.toml 后须同步 requirements.txt）
 uv run python .github/scripts/check_dependencies_sync.py
 
-# 静态类型检查
-pyright
+# 静态类型检查（与 CI 保持同一 Pyright 版本）
+npx --yes pyright@1.1.410
 ```
+
+> **关于 `uv.lock`**：由于 `Publish WebUI Dist` 会在每次前端更新后自动回写 `dev` 的 `maibot-dashboard` dev 依赖版本，仓库有意将 `uv.lock` 保留在 `.gitignore` 中以避免频繁锁文件冲突；依赖一致性与安全版本下限由 `pyproject.toml`、`requirements.txt` 以及 CI 中的 `check_dependencies_sync.py` 强制校验。
 
 ### 前端（Dashboard）常用命令
 

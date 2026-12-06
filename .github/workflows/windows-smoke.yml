@@ -1,0 +1,89 @@
+name: Windows Smoke CI
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+    paths:
+      - "src/host/**"
+      - "src/desktop_pet/**"
+      - "src/plugin_runtime/**"
+      - "src/services/statistics_cache_files.py"
+      - "src/config/**"
+      - "src/common/paths.py"
+      - "src/cli/**"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - "pytests/test_host_windows_job_and_archive.py"
+      - "pytests/plugin_runtime/test_desktop_pet_clipboard.py"
+      - "pytests/webui/test_plugin_webui_extensions.py"
+      - "pytests/webui/test_statistics_cache_files.py"
+      - "pytests/config_test/**"
+      - "pytests/platform_io/**"
+      - ".github/workflows/windows-smoke.yml"
+  push:
+    branches:
+      - dev
+      - main
+    paths:
+      - "src/host/**"
+      - "src/desktop_pet/**"
+      - "src/plugin_runtime/**"
+      - "src/services/statistics_cache_files.py"
+      - "src/config/**"
+      - "src/common/paths.py"
+      - "src/cli/**"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - ".github/workflows/windows-smoke.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: windows-smoke-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  UV_INDEX: https://pypi.org/simple
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  windows-smoke:
+    name: Windows Unit & CLI Smoke
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install project and dev dependencies
+        run: uv sync --group dev
+
+      - name: Run Windows-sensitive test suite
+        run: |
+          uv run pytest -q `
+            pytests/test_host_windows_job_and_archive.py `
+            pytests/plugin_runtime/test_desktop_pet_clipboard.py `
+            pytests/webui/test_plugin_webui_extensions.py `
+            pytests/webui/test_statistics_cache_files.py `
+            pytests/config_test `
+            pytests/platform_io
+
+      - name: Verify CLI entrypoint on Windows
+        run: |
+          uv run maibot --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run maibot --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
