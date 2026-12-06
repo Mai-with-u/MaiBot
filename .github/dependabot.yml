@@ -10,9 +10,11 @@ updates:
       prefix: "build"
       include: "scope"
     ignore:
-      # Keep Python on 3.13 while allowing patch and digest updates.
+      # Keep Python on 3.13 and Bun on 1.2.x (aligned with CI) while allowing patch and digest updates.
       - dependency-name: python
         versions: [">=3.14"]
+      - dependency-name: oven/bun
+        versions: [">=1.3"]
     groups:
       docker-base-images:
         patterns:

@@ -9,7 +9,7 @@
 在触发自动发版工作流前，请在 `dev` 上确认以下四项已更新并推送：
 
 1. **主程序版本号**：[pyproject.toml](../pyproject.toml) 中的 `[project].version` 已更新为目标正式版 `x.y.z`（例如 `1.4.10`）。
-2. **WebUI 正式版本号**：[dashboard/package.json](../dashboard/package.json) 中的 `version` 已更新为对应正式版本（如 `1.10.10`，不能带预发布后缀）。
+2. **WebUI 正式版本号**：确认 [dashboard/package.json](../dashboard/package.json) 中的 `version` 为本次要发布的正式版本（例如 `1.10.10`，不能带预发布后缀）。
 3. **更新日志**：[changelogs/changelog.md](../changelogs/changelog.md) 顶部已写好 `# [x.y.z] - YYYY-MM-DD` 章节（分为“主要功能”和“细节与修复”两部分）。可先运行脚本自动生成草稿再人工润色：
    ```bash
    uv run python .github/scripts/generate_changelog_draft.py --version 1.4.10
@@ -66,7 +66,8 @@
 
 ## 6. 发版后收尾与 `main -> dev` 对齐
 
-- 每次 `main` 发生变更时，**Main-to-Dev Sync Check**（[.github/workflows/main-dev-sync-check.yml](../.github/workflows/main-dev-sync-check.yml)）会自动检查是否存在未同步回 `dev` 的直接热修提交或 `release/*` 分支上的额外代码热修；若检测到未回流热修，会自动创建/更新带 `triage` 标签的提醒 Issue。
+- **推进 `dev` 下一轮 WebUI 开发版本号（必做）**：在 **Prepare Main Release** 将本次正式版 `maibot-dashboard==1.10.x` 上传到 PyPI 后（建议立即在 `dev` 上执行，不必等到 PR 合入完成），请将 `dev` 分支上的 [dashboard/package.json](../dashboard/package.json) `version` 推进到下一个未发布版本号（如 `1.10.11`）。`Publish WebUI Dist` 会在发布前自动校验目标版本号严格高于 PyPI 上所有已发布的正式版，并仅上传 `1.10.11.dev*` 开发包而**不再向 `dev` 回写任何机器人提交**；`dev` 依赖保持 `maibot-dashboard>=...dev0` 浮动下界即可自动解析到最新开发包，Docker 镜像则直接在多阶段构建中从当前提交的 `dashboard/` 源码编译并离线打入 `.venv`。
+- **热修回流检查**：每次 `main` 发生变更时，**Main-to-Dev Sync Check**（[.github/workflows/main-dev-sync-check.yml](../.github/workflows/main-dev-sync-check.yml)）会自动检查是否存在未同步回 `dev` 的直接热修提交或 `release/*` 分支上的额外代码热修；若检测到未回流热修，会自动创建/更新带 `triage` 标签的提醒 Issue。
 - 请及时通过 `git cherry-pick` 或向 `dev` 提 PR 同步热修，同步后在 Actions 手动跑一次该检查即可自动关闭提醒 Issue。
 
 ---

@@ -68,6 +68,9 @@ git config --global rebase.autoStash true
 # 安装运行与开发依赖
 uv sync --group dev
 
+# 仅拉取最新 dev 版 WebUI 静态资源包（非 Docker 源码运行 dev 分支时；若国内镜像尚未同步可加 --default-index https://pypi.org/simple）
+uv sync --upgrade-package maibot-dashboard
+
 # 运行 Python 单测（可指定具体测试文件加快反馈）
 uv run pytest -q pytests/
 
@@ -82,7 +85,7 @@ uv run python .github/scripts/check_dependencies_sync.py
 npx --yes pyright@1.1.410
 ```
 
-> **关于 `uv.lock`**：由于 `Publish WebUI Dist` 会在每次前端更新后自动回写 `dev` 的 `maibot-dashboard` dev 依赖版本，仓库有意将 `uv.lock` 保留在 `.gitignore` 中以避免频繁锁文件冲突；依赖一致性与安全版本下限由 `pyproject.toml`、`requirements.txt` 以及 CI 中的 `check_dependencies_sync.py` 强制校验。
+> **关于 `uv.lock` 与 `maibot-dashboard`**：`dev` 分支通过 PEP 440 浮动下界（`maibot-dashboard>=...dev0`）自动解析最新前端开发包（CI 仅发布 PyPI 包，不向 `dev` 回写机器人提交），Docker 镜像则直接在构建阶段从 `dashboard/` 源码编译前端；`uv.lock` 保留在 `.gitignore` 中，依赖一致性与安全版本下限由 `pyproject.toml`、`requirements.txt` 以及 CI 中的 `check_dependencies_sync.py` 强制校验。
 
 ### 前端（Dashboard）常用命令
 

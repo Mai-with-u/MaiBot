@@ -13,6 +13,9 @@ on:
         default: 'dev'
 
 # Workflow's jobs
+permissions:
+  contents: read
+
 jobs:
   build-amd64:
     name: Build AMD64 Image
@@ -23,8 +26,9 @@ jobs:
       - name: Check out git repository
         uses: actions/checkout@v4
         with:
-          ref: dev
+          ref: ${{ inputs.branch || 'dev' }}
           fetch-depth: 0
+          persist-credentials: false
 
       # Clone required dependencies
       # - name: Clone maim_message
@@ -64,6 +68,7 @@ jobs:
           build-args: |
             BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
             VCS_REF=${{ github.sha }}
+            USE_OFFICIAL_NPM_REGISTRY=1
 
   build-arm64:
     name: Build ARM64 Image
@@ -74,8 +79,9 @@ jobs:
       - name: Check out git repository
         uses: actions/checkout@v4
         with:
-          ref: dev
+          ref: ${{ inputs.branch || 'dev' }}
           fetch-depth: 0
+          persist-credentials: false
 
       # Clone required dependencies
       # - name: Clone maim_message
@@ -115,6 +121,7 @@ jobs:
           build-args: |
             BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
             VCS_REF=${{ github.sha }}
+            USE_OFFICIAL_NPM_REGISTRY=1
 
   create-manifest:
     name: Create Multi-Arch Manifest
@@ -144,11 +151,18 @@ jobs:
             type=schedule,pattern=dev-{{date 'YYMMDD'}}
 
       - name: Create and Push Manifest
+        env:
+          DOCKER_TAGS: ${{ steps.meta.outputs.tags }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.build-arm64.outputs.digest }}
         run: |
+          set -euo pipefail
           # 为每个标签创建多架构镜像
-          for tag in $(echo "${{ steps.meta.outputs.tags }}" | tr '\n' ' '); do
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
             echo "Creating manifest for $tag"
-            docker buildx imagetools create -t $tag \
-              ${{ secrets.DOCKERHUB_USERNAME }}/maibot@${{ needs.build-amd64.outputs.digest }} \
-              ${{ secrets.DOCKERHUB_USERNAME }}/maibot@${{ needs.build-arm64.outputs.digest }}
-          done
+            docker buildx imagetools create -t "$tag" \
+              "${DOCKERHUB_USERNAME}/maibot@${AMD64_DIGEST}" \
+              "${DOCKERHUB_USERNAME}/maibot@${ARM64_DIGEST}"
+          done <<< "$DOCKER_TAGS"

@@ -98,6 +98,7 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       # Clone required dependencies
       # - name: Clone maim_message
@@ -139,6 +140,7 @@ jobs:
           build-args: |
             BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
             VCS_REF=${{ inputs.source_ref || github.sha }}
+            USE_OFFICIAL_NPM_REGISTRY=1
 
   build-arm64:
     name: Build ARM64 Image
@@ -153,6 +155,7 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       # Clone required dependencies
       # - name: Clone maim_message
@@ -194,6 +197,7 @@ jobs:
           build-args: |
             BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
             VCS_REF=${{ inputs.source_ref || github.sha }}
+            USE_OFFICIAL_NPM_REGISTRY=1
 
   create-manifest:
     name: Create Multi-Arch Manifest
