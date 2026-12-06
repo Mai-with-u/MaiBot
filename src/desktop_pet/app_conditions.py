@@ -1,7 +1,7 @@
 """应用条件的确定性检测。Windows 上枚举可见窗口，不启动子进程。"""
 
 from ctypes import wintypes
-from typing import Any, Dict, List, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import ctypes
 import sys
@@ -10,18 +10,33 @@ import unicodedata
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
+def _windll(name: str) -> Any:
+    if not TYPE_CHECKING or sys.platform == "win32":
+        return ctypes.WinDLL(name, use_last_error=True)
+    raise AttributeError(name)
+
+
+def _win_error(code: Optional[int] = None) -> OSError:
+    if not TYPE_CHECKING or sys.platform == "win32":
+        return ctypes.WinError() if code is None else ctypes.WinError(code)
+    raise OSError(code or 0)
+
+
 def _window_enum_proc() -> Any:
     # stdcall 只在 Windows 的 ctypes 里提供；其它平台的单测用 cdecl 包装同一回调。
     try:
-        factory = ctypes.WINFUNCTYPE
+        if not TYPE_CHECKING or sys.platform == "win32":
+            factory = ctypes.WINFUNCTYPE
+        else:
+            raise AttributeError
     except AttributeError:
         factory = ctypes.CFUNCTYPE
     return factory(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 
 def _load_win32() -> Tuple[Any, Any]:
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32 = _windll("user32")
+    kernel32 = _windll("kernel32")
     user32.EnumWindows.argtypes = [_window_enum_proc(), wintypes.LPARAM]
     user32.EnumWindows.restype = wintypes.BOOL
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -85,7 +100,7 @@ def _collect_visible_applications(user32: Any, kernel32: Any) -> List[Dict[str, 
 
     callback = _window_enum_proc()(_enum)
     if not user32.EnumWindows(callback, 0):
-        raise ctypes.WinError()
+        raise _win_error()
     return found
 
 

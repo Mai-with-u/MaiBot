@@ -1,7 +1,7 @@
 """提供 Platform IO 层的中心 Broker 管理器。"""
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, List, Optional, Set
 
 import asyncio
 
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 logger = get_logger("platform_io.manager")
 
-InboundDispatcher = Callable[[InboundMessageEnvelope], Awaitable[None]]
+InboundDispatcher = Callable[[InboundMessageEnvelope], Coroutine[Any, Any, None]]
 
 
 class PlatformIOManager:

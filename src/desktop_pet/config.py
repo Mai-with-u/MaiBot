@@ -8,18 +8,18 @@ WebUI 的排布完全由字段元数据声明：
 """
 
 from pydantic import field_validator
-from typing import Literal
+from typing import Any, Dict, Literal
 
 from src.config.config_base import ConfigBase, Field
 
 from .chat_hotkey import parse_chat_hotkey
 
 
-def _switch(label: str, **extra: object) -> dict[str, object]:
+def _switch(label: str, **extra: Any) -> Dict[str, Any]:
     return {"x-widget": "switch", "x-layout": "inline-right", "label": {"zh_CN": label}, **extra}
 
 
-def _number(label: str, **extra: object) -> dict[str, object]:
+def _number(label: str, **extra: Any) -> Dict[str, Any]:
     return {
         "x-widget": "input",
         "x-layout": "inline-right",

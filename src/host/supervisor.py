@@ -504,7 +504,9 @@ class BotSupervisor:
                 return None
 
         results = await asyncio.gather(*(stop_runtime(item) for item in self._runtimes.values()), return_exceptions=True)
-        watchers = [item.watcher for item in self._runtimes.values() if item.watcher is not None]
+        watchers: List[asyncio.Task[Any]] = [
+            item.watcher for item in self._runtimes.values() if item.watcher is not None
+        ]
         if self._resume_task is not None:
             # 维护后的恢复在关闭标记下会停止启动新的 Bot。
             watchers.append(self._resume_task)

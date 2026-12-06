@@ -189,12 +189,13 @@ class AvatarService:
             client = self._client
             if client is None or client.is_closed:
                 # 当前环境没有 h2，不能打开 HTTP/2；长连接客户端仍然复用。
-                self._client = AsyncClient(
+                client = AsyncClient(
                     verify=await get_shared_ssl_context_async(),
                     timeout=10,
                     follow_redirects=False,
                 )
-            return self._client
+                self._client = client
+            return client
 
     async def aclose(self) -> None:
         async with self._client_lock:
@@ -254,7 +255,8 @@ class AvatarService:
     @staticmethod
     def _image_suffix(image_bytes: bytes) -> str:
         with Image.open(BytesIO(image_bytes)) as image:
-            suffix = SUPPORTED_FORMATS.get(image.format)
+            image_format = image.format
+            suffix = SUPPORTED_FORMATS.get(image_format) if isinstance(image_format, str) else None
             if suffix is None:
                 raise ValueError("头像仅支持 JPG、PNG、WebP、GIF 或 BMP")
             image.verify()

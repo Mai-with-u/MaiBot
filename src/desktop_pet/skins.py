@@ -2,7 +2,7 @@
 
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Protocol, Tuple, cast
 from PIL import Image
 import base64
 import hashlib
@@ -18,6 +18,12 @@ BUNDLED_SKIN_ROOT = Path(__file__).with_name("presets")
 STATES = ("idle", "thinking", "talking", "dragging")
 EVENTS = ("click", "happy", "error", "greeting")
 MOTIONS = {"none", "bob", "sway", "hop", "shake", "pulse"}
+
+
+class _AnimatedImage(Protocol):
+    is_animated: bool
+
+
 BUILTIN = {
     "schema_version": 1, "id": "builtin", "name": "麦麦（内置）", "version": "1",
     "canvas": {"width": 150, "height": 107, "anchor": [75, 107], "bubble_anchor": [75, 0], "hitbox": [0, 0, 150, 107]},
@@ -97,7 +103,7 @@ def load_skin(path: Path, *, assets: bool = True, asset_blobs: SkinAssets | None
         with Image.open(BytesIO(raw)) as image:
             if image.width * image.height > 16_000_000 or image.format not in {"PNG", "WEBP"}:
                 raise ValueError("图片格式或尺寸不支持")
-            if image.is_animated:
+            if cast(_AnimatedImage, image).is_animated:
                 raise ValueError("请使用静态图片帧或精灵图，不支持动图文件")
             dimensions[filename] = image.size
             mime = Image.MIME[image.format]

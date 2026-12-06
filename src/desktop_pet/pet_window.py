@@ -28,7 +28,7 @@ from .chat_hotkey import ChatHotkey
 from .sounds import MESSAGE_SOUNDS, SOUND_DIRECTORY
 
 if TYPE_CHECKING:
-    import webview
+    import webview  # type: ignore[reportMissingImports]
 
     from .todo_proxy import TodoProxy
 
@@ -60,9 +60,9 @@ DWMSBT_NONE = 1
 # 独立 DLL 包装器隔离 argtypes；不能修改 pywebview 共用的 ctypes.windll 缓存。
 # 特别是 DWM 的 MARGINS，pywebview 创建普通窗口时会传入它自己的结构体类型。
 # WinDLL 只在窗口进程启动时加载，导入本模块不会触碰系统库。
-user32 = None
-gdi32 = None
-dwmapi = None
+user32: Any = None
+gdi32: Any = None
+dwmapi: Any = None
 RGNDATAHEADER_SIZE = 32
 RDH_RECTANGLES = 1
 
@@ -76,11 +76,23 @@ class MARGINS(ctypes.Structure):
     ]
 
 
+def _windll(name: str) -> Any:
+    if not TYPE_CHECKING or sys.platform == "win32":
+        return ctypes.WinDLL(name, use_last_error=True)
+    raise AttributeError(name)
+
+
+def _win_error(code: Optional[int] = None) -> OSError:
+    if not TYPE_CHECKING or sys.platform == "win32":
+        return ctypes.WinError() if code is None else ctypes.WinError(code)
+    raise OSError(code or 0)
+
+
 def _load_native_libraries() -> None:
     global user32, gdi32, dwmapi
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-    dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    user32 = _windll("user32")
+    gdi32 = _windll("gdi32")
+    dwmapi = _windll("dwmapi")
 
 
 def _bind_win32() -> None:
@@ -148,7 +160,7 @@ def pack_rgndata(rects: List[Tuple[int, int, int, int]]) -> bytes:
 
 def _win32_error() -> OSError:
     try:
-        return ctypes.WinError()
+        return _win_error()
     except AttributeError:
         return OSError("Win32 调用失败")
 
@@ -219,14 +231,14 @@ def clear_gdi_layer(hwnd: int) -> None:
     """
     hdc = user32.GetDCEx(hwnd, None, DCX_WINDOW | DCX_CACHE)
     if not hdc:
-        raise ctypes.WinError()
+        raise _win_error()
     try:
         rect = wintypes.RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            raise ctypes.WinError()
+            raise _win_error()
         layer = wintypes.RECT(0, 0, rect.right - rect.left, rect.bottom - rect.top)
         if not user32.FillRect(hdc, ctypes.byref(layer), gdi32.GetStockObject(BLACK_BRUSH)):
-            raise ctypes.WinError()
+            raise _win_error()
     finally:
         user32.ReleaseDC(hwnd, hdc)
 
@@ -234,7 +246,7 @@ def clear_gdi_layer(hwnd: int) -> None:
 def cursor_pos() -> Tuple[int, int]:
     point = wintypes.POINT()
     if not user32.GetCursorPos(ctypes.byref(point)):
-        raise ctypes.WinError()
+        raise _win_error()
     return point.x, point.y
 
 
@@ -242,7 +254,7 @@ def default_anchor(scale: float) -> Tuple[int, int]:
     """主屏工作区右下角，返回桌宠站立点（窗口底边中点，物理像素）。"""
     work_area = wintypes.RECT()
     if not user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(work_area), 0):
-        raise ctypes.WinError()
+        raise _win_error()
     return work_area.right - round((PAGE_WIDTH / 2 + EDGE_MARGIN) * scale), work_area.bottom
 
 
@@ -310,7 +322,10 @@ class PetApi:
 
     def _play_message_sound(self, sound: str) -> None:
         """异步播放轻柔的啵叮提示音，连续分段回复在一秒内只响一次。"""
-        import winsound
+        if not TYPE_CHECKING or sys.platform == "win32":
+            import winsound
+        else:
+            return
 
         if sound == "off":
             return
@@ -319,10 +334,13 @@ class PetApi:
         if now - self._last_message_sound < 1:
             return
         self._last_message_sound = now
-        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        if not TYPE_CHECKING or sys.platform == "win32":
+            winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
 
     def _attach(self, window: "webview.Window") -> None:
         """在窗口首次显示前（GUI 线程）调整样式与位置。"""
+        if sys.platform != "win32":
+            raise RuntimeError("桌宠窗口目前仅支持 Windows")
         # pythonnet 由 pywebview 的 WinForms 后端加载，只能在窗口创建后导入。
         from Microsoft.Win32 import SystemEvents
         from System.Drawing import Color
@@ -333,7 +351,7 @@ class PetApi:
         # Mica，将整个透明客户区填成实色；取消订阅，避免系统主题变化时再次开启。
         SystemEvents.UserPreferenceChanged -= window.native.on_system_theme_changed
         # 系统背景属性从 Windows 11 22H2 起可用，旧系统没有这一层背景。
-        if sys.getwindowsversion().build >= 22621:
+        if (sys.getwindowsversion().build if not TYPE_CHECKING or sys.platform == "win32" else 0) >= 22621:
             backdrop = ctypes.c_int(DWMSBT_NONE)
             result = dwmapi.DwmSetWindowAttribute(
                 self._hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ctypes.byref(backdrop), ctypes.sizeof(backdrop),
@@ -359,7 +377,10 @@ class PetApi:
 
     def _place(self) -> None:
         width, height = self._size
-        anchor_x, anchor_y = self._anchor
+        anchor = self._anchor
+        if anchor is None:
+            raise RuntimeError("桌宠窗口位置尚未确定")
+        anchor_x, anchor_y = anchor
         resized = self._size != self._placed_size
         flags = SWP_NOZORDER | SWP_NOACTIVATE
         if not resized:
@@ -368,7 +389,7 @@ class PetApi:
             # 带着窗口区域改尺寸会在区域内残留白底，先撤掉区域，由页面在 fit() 之后重新上报。
             user32.SetWindowRgn(self._hwnd, None, True)
         if not user32.SetWindowPos(self._hwnd, None, anchor_x - width // 2, anchor_y - height, width, height, flags):
-            raise ctypes.WinError()
+            raise _win_error()
         self._placed_size = self._size
         if resized:
             clear_gdi_layer(self._hwnd)
@@ -382,7 +403,10 @@ class PetApi:
         self._chat_hotkey.configure("")
         if self._exploration_window is not None:
             self._exploration_window.destroy()
-        self._window.destroy()
+        window = self._window
+        if window is None:
+            raise RuntimeError("桌宠窗口尚未创建")
+        window.destroy()
 
     def fit(self, scale: float, height: float = PAGE_HEIGHT) -> None:
         """按页面实际缩放调整窗口尺寸，保持桌宠站立点不动。"""
@@ -415,7 +439,7 @@ class PetApi:
 
     def open_exploration_records(self) -> None:
         """复用普通可缩放窗口；记录仍由主进程按真实主人会话读取。"""
-        import webview
+        import webview  # type: ignore[reportMissingImports]
 
         with self._exploration_window_lock:
             if self._closing:
@@ -467,7 +491,10 @@ class PetApi:
 
     def drag_begin(self) -> None:
         with self._drag_lock:
-            self._drag_start = (*cursor_pos(), *self._anchor)
+            anchor = self._anchor
+            if anchor is None:
+                raise RuntimeError("桌宠窗口位置尚未确定")
+            self._drag_start = (*cursor_pos(), *anchor)
             self._drag_id = uuid4().hex
             self._dragging = False
 
@@ -500,7 +527,10 @@ class PetApi:
             if not dragging:
                 return
             self._placed_by_user = True
-            anchor_x, anchor_y = self._anchor
+            anchor = self._anchor
+            if anchor is None:
+                raise RuntimeError("桌宠窗口位置尚未确定")
+            anchor_x, anchor_y = anchor
             write_json(self._state_path, {"anchor_x": anchor_x, "anchor_y": anchor_y})
             self._outbox.emit({"type": "drag_ended", "gesture_id": gesture_id})
 
@@ -556,6 +586,8 @@ class ExplorationRecordsApi:
         self._pet.exploration_tasks(task_id, "records:" + request_id)
 
     def window_control(self, action: str) -> bool:
+        if sys.platform != "win32":
+            raise RuntimeError("桌宠窗口目前仅支持 Windows")
         from System import Action
         from System.Windows.Forms import FormWindowState, Screen
 
@@ -586,6 +618,8 @@ class ExplorationRecordsApi:
         return result[0]
 
     def window_gesture(self, edge: str) -> None:
+        if sys.platform != "win32":
+            raise RuntimeError("桌宠窗口目前仅支持 Windows")
         from System import Action
         from System.Windows.Forms import FormWindowState
 
