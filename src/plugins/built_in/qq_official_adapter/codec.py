@@ -257,7 +257,7 @@ def _rewrite_mention_tokens(
     user_map: Mapping[str, str],
     *,
     bot_user_id: str,
-) -> Tuple[str, List[Dict[str, Any]], List[str]]:
+) -> Tuple[str, List[Dict[str, Any]], str]:
     """将 content 里的 <@id> 协议标记转写为标准 at 段，保留提及对象的身份。
 
     @ 机器人由 is_at 字段表达，标记删除并生成机器人的 at 段；

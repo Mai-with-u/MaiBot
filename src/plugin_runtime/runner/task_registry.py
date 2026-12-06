@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Callable, Coroutine, Dict, Iterable, Iterator, Optional
+from typing import Any, Callable, Coroutine, Dict, Iterable, Iterator, Optional, cast
 
 import asyncio
 
@@ -94,7 +94,7 @@ class PluginTaskRegistry:
             if previous_factory is None:
                 task = asyncio.Task(coroutine, loop=target_loop, **kwargs)
             else:
-                task = previous_factory(target_loop, coroutine, **kwargs)
+                task = cast(asyncio.Task[Any], previous_factory(target_loop, coroutine, **kwargs))
             if scope is not None:
                 generation = scope.generation
                 record = self._record_task(generation, task)

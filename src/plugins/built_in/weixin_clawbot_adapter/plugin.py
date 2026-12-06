@@ -1,7 +1,6 @@
 from contextlib import suppress
-from typing import Any, Dict
-
-from maibot_sdk import API, ConfigWidget, ConfigWidgetState, MaiBotPlugin, MessageGateway
+from maibot_sdk import API, ConfigWidget, ConfigWidgetState, MaiBotPlugin, MessageGateway, PluginConfigBase
+from typing import Any, ClassVar, Dict
 
 import asyncio
 
@@ -20,8 +19,15 @@ def gateway_name(slot: int) -> str:
 
 
 class WeixinClawbotPlugin(MaiBotPlugin):
-    config_model = Settings
+    config_model: ClassVar[type[PluginConfigBase] | None] = Settings
     config_widgets = [ConfigWidget(id="status", kind="status", label="微信账号")]
+
+    @property
+    def config(self) -> Settings:
+        settings = super().config
+        if not isinstance(settings, Settings):
+            raise TypeError("微信适配器配置类型不正确")
+        return settings
 
     def __init__(self) -> None:
         super().__init__()
@@ -176,9 +182,8 @@ def make_gateway(slot: int):
 
 
 # 动态构造带标准 SDK 装饰器的方法，由 Runner 正常收集和注册。
-WeixinClawbotPlugin = type("WeixinClawbotPlugin", (WeixinClawbotPlugin,), {
-    f"send_account_{slot}": make_gateway(slot) for slot in range(MAX_ACCOUNTS)
-})
+for _slot in range(MAX_ACCOUNTS):
+    setattr(WeixinClawbotPlugin, f"send_account_{_slot}", make_gateway(_slot))
 
 
 def create_plugin() -> WeixinClawbotPlugin:

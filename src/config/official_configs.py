@@ -1,52 +1,53 @@
+from pydantic.config import JsonDict
 from typing import Any, Dict, List, Literal, Optional
 
 import re
 
 from .config_base import ConfigBase, Field
 
-RULE_TYPE_OPTION_DESCRIPTIONS = {
+RULE_TYPE_OPTION_DESCRIPTIONS: JsonDict = {
     "group": "群聊聊天流，item_id 填群号或群聊 ID",
     "private": "私聊聊天流，item_id 填用户 ID",
 }
 
-OVERSIZED_IMAGE_HANDLE_METHOD_DESCRIPTIONS = {
+OVERSIZED_IMAGE_HANDLE_METHOD_DESCRIPTIONS: JsonDict = {
     "compress": "压缩图片并继续处理",
     "discard": "丢弃超过最大大小的图片组件",
 }
 
-ATTENTION_DRIFT_LEVEL_OPTION_LABELS = {
+ATTENTION_DRIFT_LEVEL_OPTION_LABELS: JsonDict = {
     "subtle": "轻微漂移",
     "active": "活跃联想",
     "scattered": "明显发散",
     "wild": "强烈跳跃",
 }
 
-ATTENTION_DRIFT_LEVEL_OPTION_DESCRIPTIONS = {
+ATTENTION_DRIFT_LEVEL_OPTION_DESCRIPTIONS: JsonDict = {
     "subtle": "只在很自然的触发点上轻轻联想一句，整体仍跟随当前话题。",
     "active": "允许更主动地抓有趣支线，但回复仍应保持清楚、短促、可追溯。",
     "scattered": "会更明显地抓支线和突然联想，回复里可以出现可理解的拐弯。",
     "wild": "强实验档位；可以有更强的跳跃、插话和突然联想，但必须能从最近消息找到触发点。",
 }
 
-ATTENTION_DRIFT_ANCHOR_OPTION_LABELS = {
+ATTENTION_DRIFT_ANCHOR_OPTION_LABELS: JsonDict = {
     "strict": "严格回钩",
     "balanced": "自然回钩",
     "loose": "宽松关联",
 }
 
-ATTENTION_DRIFT_ANCHOR_OPTION_DESCRIPTIONS = {
+ATTENTION_DRIFT_ANCHOR_OPTION_DESCRIPTIONS: JsonDict = {
     "strict": "每次联想后都要快速拉回当前话题，适合技术群或严肃场景。",
     "balanced": "可以短暂支线联想，但通常要让回复和最近消息保持明显关系。",
     "loose": "允许更自由的相关联想，但仍必须能从最近消息找到触发点。",
 }
 
-ATTENTION_DRIFT_REACTION_OPTION_LABELS = {
+ATTENTION_DRIFT_REACTION_OPTION_LABELS: JsonDict = {
     "reserved": "少量短反应",
     "natural": "自然短反应",
     "lively": "活泼短反应",
 }
 
-ATTENTION_DRIFT_REACTION_OPTION_DESCRIPTIONS = {
+ATTENTION_DRIFT_REACTION_OPTION_DESCRIPTIONS: JsonDict = {
     "reserved": "短反应很少出现，只在特别好接的话题上使用。",
     "natural": "偶尔先用短句、吐槽或语气词接住话题，再继续回复。",
     "lively": "更容易先用短促反应开头，但不能把回复拆得太碎。",
@@ -446,7 +447,7 @@ def is_global_talk_rule_target(platform: str, item_id: str) -> bool:
 
 
 class TalkRulesItem(ConfigBase):
-    def model_post_init(self, context: Any) -> None:
+    def model_post_init(self, context: Any = None) -> None:
         super().model_post_init(context)
         if self.rule_type == "group" and is_global_talk_rule_target(self.platform, self.item_id):
             raise ValueError("动态查看频率规则必须指定平台或群聊 ID；所有群的默认频率请使用总体查看频率")
@@ -561,7 +562,7 @@ class TalkRuleGroup(ConfigBase):
 
 
 class TalkRuleGroups(ConfigBase):
-    def model_post_init(self, context: Any) -> None:
+    def model_post_init(self, context: Any = None) -> None:
         super().model_post_init(context)
         names = [group.name for group in self.groups]
         if any(not name.strip() or name != name.strip() for name in names) or len(names) != len(set(names)):

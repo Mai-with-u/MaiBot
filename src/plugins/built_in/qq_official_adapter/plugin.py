@@ -7,7 +7,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from hashlib import md5, sha1, sha256
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Mapping, Optional, Set, Tuple, Type
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Set, Tuple, Type, cast
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -79,6 +79,13 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
     """使用 QQ 开放平台的 WebSocket 事件和 OpenAPI 接入 MaiBot。"""
 
     config_model: ClassVar[Optional[Type[PluginConfigBase]]] = AdapterSettings
+
+    @property
+    def config(self) -> AdapterSettings:
+        settings = super().config
+        if not isinstance(settings, AdapterSettings):
+            raise TypeError("QQ 官方适配器配置类型不正确")
+        return settings
 
     @classmethod
     def build_config_schema(cls, **kwargs: str) -> Dict[str, Any]:
@@ -1560,10 +1567,10 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         config = source["message_info"]["additional_config"] or {}
         group_openid = config.get("qq_official_group_openid")
         author_openid = config.get("qq_official_user_openid")
-        if not group_openid or not author_openid:
+        if not isinstance(group_openid, str) or not isinstance(author_openid, str) or not group_openid or not author_openid:
             return {"success": False, "error": "目标消息缺少 QQ 官方群或发言人 OpenID"}
         union = config.get("qq_official_author_union_openid") or self._group_union_map(group_openid).get(author_openid)
-        recipient = self._union_identities.reverse_map(self.config.qq_official.app_id.strip()).get(union, author_openid)
+        recipient = self._union_identities.reverse_map(self.config.qq_official.app_id.strip()).get(cast(str, union), author_openid)
         fields = await self._claim_passive_fields("group", group_openid, msg_id)
         if not fields:
             return {"success": False, "error": "目标群消息的被动回复凭证不存在、已过期或次数已耗尽"}

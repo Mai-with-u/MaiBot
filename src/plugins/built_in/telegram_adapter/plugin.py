@@ -34,7 +34,10 @@ MAX_GATEWAY_MESSAGE_BYTES = 16 * 1024 * 1024 - 64 * 1024
 
 def validate_message_size(message: Dict[str, Any]) -> None:
     # 宿主 IPC 每帧上限 16 MB，预留信封空间，避免大媒体让传输连接直接断开。
-    size = len(msgpack.packb(message, use_bin_type=True))
+    packed = msgpack.packb(message, use_bin_type=True)
+    if not isinstance(packed, (bytes, bytearray)):
+        raise TypeError("消息打包结果不是字节串")
+    size = len(packed)
     if size > MAX_GATEWAY_MESSAGE_BYTES:
         raise ValueError(
             f"消息 {message.get('message_id', '<未知>')} 转换后超过 MaiBot 网关的 16 MB 帧限制: {size} bytes"
@@ -43,6 +46,13 @@ def validate_message_size(message: Dict[str, Any]) -> None:
 
 class TelegramAdapterPlugin(MaiBotPlugin):
     config_model: ClassVar[Optional[Type[PluginConfigBase]]] = AdapterSettings
+
+    @property
+    def config(self) -> AdapterSettings:
+        settings = super().config
+        if not isinstance(settings, AdapterSettings):
+            raise TypeError("Telegram 适配器配置类型不正确")
+        return settings
 
     config_widgets: ClassVar[List[ConfigWidget]] = [
         ConfigWidget(id="connection", kind="status", label="Telegram 连接状态"),
@@ -333,13 +343,17 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         session_id = str(message.get("session_id") or "")
         if not session_id or message.get("platform") != PLATFORM:
             return
-        info = message.get("message_info") if isinstance(message.get("message_info"), dict) else {}
-        group = info.get("group_info") if isinstance(info.get("group_info"), dict) else None
-        config = info.get("additional_config") if isinstance(info.get("additional_config"), dict) else {}
+        message_info = message.get("message_info")
+        info = message_info if isinstance(message_info, dict) else {}
+        group_info = info.get("group_info")
+        group = group_info if isinstance(group_info, dict) else None
+        additional_config = info.get("additional_config")
+        config = additional_config if isinstance(additional_config, dict) else {}
         is_group = group is not None
         user_id = str(config.get("platform_io_target_user_id") or "")
         if not is_group and not user_id:
-            user = info.get("user_info") if isinstance(info.get("user_info"), dict) else {}
+            user_info = info.get("user_info")
+            user = user_info if isinstance(user_info, dict) else {}
             user_id = str(user.get("user_id") or "")
         self._telegram_session_ids.add(session_id)
         self._telegram_streams[session_id] = {

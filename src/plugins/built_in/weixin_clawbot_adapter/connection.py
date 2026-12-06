@@ -1,4 +1,5 @@
 from contextlib import suppress
+from qrcode.image.pil import PilImage
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import asyncio
@@ -20,7 +21,9 @@ if TYPE_CHECKING:
 
 def qr_image(content: str) -> str:
     output = io.BytesIO()
-    qrcode.make(content).save(output, format="PNG")
+    code = qrcode.QRCode()
+    code.add_data(content)
+    code.make_image(image_factory=PilImage).save(output, format="PNG")
     return "data:image/png;base64," + base64.b64encode(output.getvalue()).decode()
 
 

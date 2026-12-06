@@ -1,11 +1,22 @@
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar, cast
 
 from src.web_search.config import WebConfig
 
 from .config_base import ConfigBase
 from .model_configs import APIProvider, ModelInfo, ModelTaskConfig, OpenAICompatibleAuthType, TaskConfig
 
-T = TypeVar("T", bound=ConfigBase)
+T = TypeVar("T", bound=ConfigBase, covariant=True)
+
+
+class _ModelConfigConstructor(Protocol[T]):
+    def __call__(
+        self,
+        *,
+        web: WebConfig,
+        models: list[ModelInfo],
+        model_task_config: ModelTaskConfig,
+        api_providers: list[APIProvider],
+    ) -> T: ...
 
 DEFAULT_PROVIDER_TEMPLATES: list[dict[str, Any]] = [
     {
@@ -128,7 +139,8 @@ def create_default_model_config(config_class: type[T]) -> T:
         task_template = DEFAULT_TASK_CONFIG_TEMPLATES.get(field_name, {})
         task_config_fields[field_name] = TaskConfig(**task_template)
 
-    return config_class(
+    constructor = cast(_ModelConfigConstructor[T], config_class)
+    return constructor(
         web=WebConfig(),
         models=[ModelInfo(**model_template) for model_template in build_default_model_templates()],
         model_task_config=ModelTaskConfig(**task_config_fields),

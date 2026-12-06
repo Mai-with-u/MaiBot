@@ -3,11 +3,11 @@
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import List, Tuple
+from typing import List, Protocol, Tuple, cast
 
 from PIL import Image, ImageOps
 from imageio_ffmpeg import get_ffmpeg_exe
-from rlottie_python import LottieAnimation
+from rlottie_python.rlottie_wrapper import LottieAnimation
 
 import gzip
 import json
@@ -15,6 +15,11 @@ import subprocess
 import sys
 
 MAX_CONVERTED_BYTES = 50 * 1024 * 1024
+
+
+class _AnimatedImage(Protocol):
+    is_animated: bool
+    n_frames: int
 
 
 def _save_image(image: Image.Image, fmt: str, **kwargs: object) -> bytes:
@@ -126,14 +131,15 @@ def prepare_image(binary: bytes, sticker: bool) -> Tuple[str, str, bytes, str, s
     if sticker and binary.startswith(b"\x1aE\xdf\xa3"):
         return "sendSticker", "sticker", binary, "sticker.webm", "video/webm"
     with Image.open(BytesIO(binary)) as source:
-        if source.format in {"GIF", "PNG", "WEBP"} and source.is_animated:
+        animated = cast(_AnimatedImage, source)
+        if source.format in {"GIF", "PNG", "WEBP"} and animated.is_animated:
             if source.format == "GIF":
                 return "sendAnimation", "animation", binary, "animation.gif", "image/gif"
             frames = []
             durations = []
-            if source.n_frames > 200:
+            if animated.n_frames > 200:
                 raise ValueError("动画帧数超过 200")
-            for index in range(source.n_frames):
+            for index in range(animated.n_frames):
                 source.seek(index)
                 frames.append(source.convert("RGBA"))
                 durations.append(source.info.get("duration", 100))

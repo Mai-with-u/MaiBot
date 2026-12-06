@@ -419,7 +419,10 @@ class PluginRuntimeManager(
         from src.platform_io import get_platform_io_manager
         from src.common.data_models.message_component_data_model import FileComponent
 
-        descriptor = get_platform_io_manager().driver_registry.get(envelope.driver_id).descriptor
+        driver = get_platform_io_manager().driver_registry.get(envelope.driver_id)
+        if driver is None:
+            raise RuntimeError(f"未登记的入站驱动: {envelope.driver_id}")
+        descriptor = driver.descriptor
         group = session_message.message_info.group_info
         session_message.file_source = {
             "driver_id": envelope.driver_id, "plugin_id": descriptor.plugin_id or "",
@@ -1224,9 +1227,7 @@ class PluginRuntimeManager(
 
         reasons: Dict[str, str] = dict(self._blocked_plugin_reasons)
         for supervisor in self.supervisors:
-            get_reasons = getattr(supervisor, "get_plugin_load_failure_reasons", None)
-            if callable(get_reasons):
-                reasons.update(get_reasons())
+            reasons.update(supervisor.get_plugin_load_failure_reasons())
         return reasons
 
     def get_plugin_circuit_statuses(self) -> Dict[str, Dict[str, Any]]:

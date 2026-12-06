@@ -1,6 +1,7 @@
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence, TypeVar, cast
+from tomlkit.exceptions import ParseError
+from typing import Any, Callable, Mapping, Protocol, Sequence, TypeVar, cast
 
 import asyncio
 import copy
@@ -739,7 +740,7 @@ def load_config_from_file(
     with open(config_path, "r", encoding="utf-8") as f:
         try:
             config_data = tomlkit.load(f)
-        except (UnicodeError, tomlkit.exceptions.ParseError) as exc:
+        except (UnicodeError, ParseError) as exc:
             raise ValueError(f"配置文件无法解析：{config_path}") from exc
     inner_table = config_data.get("inner")
     if not isinstance(inner_table, Mapping):
@@ -819,11 +820,14 @@ def load_config_from_file(
             output_config = target_config
             if config_class is ModelConfig:
                 # 升级只写本 Bot 的条目；共享密钥与模型不能被物化进实例文件。
-                output_config = target_config.model_copy(deep=True)
+                output_model_config = cast(ModelConfig, target_config.model_copy(deep=True))
                 local_models = {item["name"] for item in original_data.get("models", [])}
                 local_providers = {item["name"] for item in original_data.get("api_providers", [])}
-                output_config.models = [item for item in output_config.models if item.name in local_models]
-                output_config.api_providers = [item for item in output_config.api_providers if item.name in local_providers]
+                output_model_config.models = [item for item in output_model_config.models if item.name in local_models]
+                output_model_config.api_providers = [
+                    item for item in output_model_config.api_providers if item.name in local_providers
+                ]
+                output_config = output_model_config
             write_config_to_file(output_config, config_path, new_ver, override_repr)
             if env_migration_applied:
                 remove_legacy_env_file(LEGACY_ENV_PATH)
@@ -905,6 +909,10 @@ def write_config_to_file(
     write_private(config_path, content)
 
 
+class _IndexedConfig(Protocol):
+    def __getitem__(self, key: str) -> Any: ...
+
+
 class _ConfigProxy:
     """稳定配置代理，确保热重载后旧导入也能读取最新配置。"""
 
@@ -915,7 +923,7 @@ class _ConfigProxy:
         return getattr(self._getter(), name)
 
     def __getitem__(self, key: str) -> Any:
-        return self._getter()[key]
+        return cast(_IndexedConfig, self._getter())[key]
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "_getter":
