@@ -2,7 +2,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Deque, Dict, Literal, Optional, Set
+from typing import Any, Deque, Dict, Iterable, Literal, Optional, Sequence, Set
 
 import asyncio
 import hashlib
@@ -837,11 +837,30 @@ class EmojiManager:
             return None
         return emoji
 
+    def publish_registered_emojis(self, emojis: Sequence[MaiEmoji]) -> None:
+        """在主循环中批量更新刚提交的可发送表情并刷新哈希目录。"""
+        incoming_by_hash: Dict[str, MaiEmoji] = {}
+        for emoji in emojis:
+            if not emoji or not emoji.file_hash:
+                continue
+            emoji.image_bytes = None
+            incoming_by_hash[emoji.file_hash] = emoji
+        if not incoming_by_hash:
+            return
+        self.emojis = [item for item in self.emojis if item.file_hash not in incoming_by_hash]
+        self.emojis.extend(incoming_by_hash.values())
+        self._sync_emoji_catalog()
+
     def publish_registered_emoji(self, emoji: MaiEmoji) -> None:
         """在主循环中更新刚提交的可发送表情。"""
-        emoji.image_bytes = None
-        self.emojis = [item for item in self.emojis if item.file_hash != emoji.file_hash]
-        self.emojis.append(emoji)
+        self.publish_registered_emojis([emoji])
+
+    def remove_emojis_by_hash(self, emoji_hashes: Iterable[str]) -> None:
+        """在主循环中按哈希批量移除可发送表情并同步哈希索引。"""
+        targets = {str(h).strip() for h in emoji_hashes if str(h).strip()}
+        if not targets:
+            return
+        self.emojis = [item for item in self.emojis if item.file_hash not in targets]
         self._sync_emoji_catalog()
 
     def get_emoji_by_hash_from_db(self, emoji_hash: str) -> Optional[MaiEmoji]:
