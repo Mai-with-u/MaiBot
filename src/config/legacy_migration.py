@@ -40,7 +40,7 @@ def is_legacy_config_migration_completed() -> bool:
     from src.common.database.database import get_db_session
 
     with get_db_session() as session:
-        row = session.execute(
+        row = session.exec(
             text(
                 """
                 SELECT status
@@ -75,7 +75,7 @@ def mark_legacy_config_migration_completed(*, migrated: bool, reason: str) -> No
         separators=(",", ":"),
     )
     with get_db_session() as session:
-        session.execute(
+        session.exec(
             text(
                 """
                 INSERT INTO one_time_maintenance_tasks (
