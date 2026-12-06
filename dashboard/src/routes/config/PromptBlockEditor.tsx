@@ -58,18 +58,38 @@ export function PromptBlockEditor({
   const targetName = selected ? (templateBlocks[selected.name] ?? `${selected.name}.prompt`) : ''
   const target = files.find((file) => file.name === targetName)
   const dynamic = selected ? dynamicBlocks[selected.name] : undefined
+  const [seenPrompt, setSeenPrompt] = useState({ promptLanguage, promptFilename })
+  const [seenRequest, setSeenRequest] = useState({
+    selected,
+    promptLanguage,
+    promptFilename,
+    target,
+  })
+  const promptChanged =
+    seenPrompt.promptLanguage !== promptLanguage || seenPrompt.promptFilename !== promptFilename
+  if (promptChanged) {
+    setSeenPrompt({ promptLanguage, promptFilename })
+    setSelected(null)
+  }
+  if (
+    !promptChanged &&
+    selected &&
+    (seenRequest.selected !== selected ||
+      seenRequest.promptLanguage !== promptLanguage ||
+      seenRequest.promptFilename !== promptFilename ||
+      seenRequest.target !== target)
+  ) {
+    setSeenRequest({ selected, promptLanguage, promptFilename, target })
+    setPreview([])
+    setError('')
+    setLoading(Boolean(target || selected.name === 'reply_guidance'))
+  }
 
   useEffect(() => {
     if (!selected) return
-    let cancelled = false
-    setPreview([])
-    setError('')
     const shortInstruction = selected.name === 'reply_guidance'
-    if (!target && !shortInstruction) {
-      setLoading(false)
-      return
-    }
-    setLoading(true)
+    if (!target && !shortInstruction) return
+    let cancelled = false
     const request = target
       ? getPromptFile(promptLanguage, target.name).then((result) => [
           { label: target.display_name, content: result.content },
@@ -91,10 +111,6 @@ export function PromptBlockEditor({
       cancelled = true
     }
   }, [selected, promptLanguage, promptFilename, target])
-
-  useEffect(() => {
-    setSelected(null)
-  }, [promptLanguage, promptFilename])
 
   return (
     <>

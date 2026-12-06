@@ -2,7 +2,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, RefreshCw } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 
-import { MigrationValue, conflictTitle } from './MigrationValue'
+import { conflictTitle } from './migration-display'
+import { MigrationValue } from './MigrationValue'
 
 import { DataPagination } from '@/components/ui/data-pagination'
 import { Button } from '@/components/ui/button'
