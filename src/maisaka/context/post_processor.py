@@ -152,6 +152,7 @@ def _trim_history_to_context_target(
     for turn_id, indexes in turn_indexes.items():
         start = min(indexes[0], anchors.get(turn_id, indexes[0]))
         spans.append((start, indexes[-1] + 1))
+    blocked_cuts = _strict_span_interior(spans, len(chat_history))
     # user 消息触发的工具调用不能在裁切点两侧拆开，否则剩余历史会从
     # function call 开始，违反部分模型的消息顺序要求。
     for index, message in enumerate(chat_history):
@@ -166,7 +167,7 @@ def _trim_history_to_context_target(
         message = chat_history[candidate - 1]
         if not isinstance(message, ContextSummaryMessage):
             remaining_count -= message.count_in_context
-        if any(start < candidate < end for start, end in spans):
+        if candidate in blocked_cuts:
             continue
         boundary = candidate
         if remaining_count <= target_context_count:
@@ -175,6 +176,24 @@ def _trim_history_to_context_target(
     removed_messages = [message for message in chat_history[:boundary] if not isinstance(message, ContextSummaryMessage)]
     chat_history[:boundary] = [message for message in chat_history[:boundary] if isinstance(message, ContextSummaryMessage)]
     return removed_messages
+
+
+def _strict_span_interior(spans: List[Tuple[int, int]], length: int) -> set[int]:
+    """标出落在工具轮次开区间内的裁切点，避免对每个候选再扫描全部区间。"""
+
+    coverage = [0] * (length + 1)
+    for start, end in spans:
+        interior_start = start + 1
+        if interior_start < end:
+            coverage[interior_start] += 1
+            coverage[end] -= 1
+    blocked: set[int] = set()
+    running = 0
+    for index in range(length):
+        running += coverage[index]
+        if running > 0:
+            blocked.add(index)
+    return blocked
 
 
 def _get_logical_turn_id(message: LLMContextMessage) -> str | None:

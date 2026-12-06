@@ -539,6 +539,11 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
     async def _stop_runtime(self) -> None:
         """在入站边界完成归属撤销，再停止会话自身的后台服务。"""
+        from src.maisaka.memory.heuristic_injector import heuristic_memory_injector
+        from src.maisaka.visual.chat_history_refresher import unregister_monitor_image_refreshes
+
+        unregister_monitor_image_refreshes(self.session_id)
+        heuristic_memory_injector.evict(self.session_id)
         if not self._running:
             return
 
@@ -963,6 +968,11 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             build_source_content=self._build_monitor_message_content,
         )
 
+    def refresh_monitor_image_placeholder(self, message: SessionMessage, image_hash: str) -> None:
+        """图片识别完成后刷新监控面板里的对应消息。"""
+
+        self._schedule_monitor_visual_placeholder_refresh(message, (message.message_id, image_hash))
+
     def _register_monitor_visual_placeholder_refresh(self, message: SessionMessage) -> None:
         """登记监控面板中待识别图片的后续刷新。"""
 
@@ -981,9 +991,10 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             self._monitor_visual_refresh_keys.add(refresh_key)
             register_monitor_image_placeholder_refresh(
                 image.binary_hash,
-                lambda _image_hash, tracked_message=message, key=refresh_key: (
-                    self._schedule_monitor_visual_placeholder_refresh(tracked_message, key)
-                ),
+                self,
+                message.message_id,
+                session_id=self.session_id,
+                message=message,
             )
 
     def _schedule_monitor_visual_placeholder_refresh(
@@ -1383,18 +1394,21 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         """运行一个可选继承父上下文的临时子代理，并在完成后立即销毁。"""
 
         sub_agent_history: list[LLMContextMessage] = []
+        selection_reason = ""
+        selected_parent_context = False
         if include_parent_context:
-            selected_history, _ = MaisakaChatLoopService.select_llm_context_messages(
+            sub_agent_history, selection_reason = MaisakaChatLoopService.select_llm_context_messages(
                 self._chat_history,
                 request_kind=request_kind,
                 max_context_size=context_message_limit,
                 is_group_chat=self.chat_stream.is_group_session,
             )
             sub_agent_history = self._drop_head_context_messages(
-                selected_history,
+                sub_agent_history,
                 drop_head_context_count,
                 trim_threshold_context_count=context_message_limit,
             )
+            selected_parent_context = True
         if extra_messages:
             sub_agent_history.extend(list(extra_messages))
 
@@ -1411,6 +1425,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             response_format=response_format,
             tool_definitions=[] if tool_definitions is None else tool_definitions,
             max_context_size=context_message_limit,
+            preselected_history=(sub_agent_history, selection_reason) if selected_parent_context else None,
         )
 
     @staticmethod

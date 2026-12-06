@@ -82,16 +82,16 @@ class HeuristicMemoryInjector:
 
     async def _refresh_session_reference(self, session: BotChatSession, state: HeuristicMemoryRecallState) -> str:
         config = global_config.a_memorix.integration
+        now = time()
+        cache_ttl = config.heuristic_memory_recall_cache_ttl_seconds
+        if state.cached_reference and cache_ttl > 0 and now < state.cache_expires_at:
+            return state.cached_reference
+
         window_size = config.heuristic_memory_recall_window_size
         total_message_count = await asyncio.to_thread(count_messages, session_id=session.session_id)
         if total_message_count < window_size:
             self.clear_session_reference(session.session_id)
             return ""
-
-        now = time()
-        cache_ttl = config.heuristic_memory_recall_cache_ttl_seconds
-        if state.cached_reference and cache_ttl > 0 and now < state.cache_expires_at:
-            return state.cached_reference
 
         if not self._can_trigger(
             state=state,
@@ -171,6 +171,14 @@ class HeuristicMemoryInjector:
             return
         state.cached_reference = ""
         state.cache_expires_at = 0.0
+
+    def evict(self, session_id: str) -> None:
+        """移除会话的启发式记忆运行时状态。"""
+
+        normalized_session_id = str(session_id or "").strip()
+        if not normalized_session_id:
+            return
+        self._states.pop(normalized_session_id, None)
 
     @staticmethod
     def _can_trigger(

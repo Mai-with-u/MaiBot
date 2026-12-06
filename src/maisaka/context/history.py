@@ -162,17 +162,19 @@ def collect_tool_turn_anchor_indices(
     """定位每个工具轮次之前最近的 user 上下文索引。"""
 
     first_turn_index_by_id: dict[str, int] = {}
+    nearest_user_before: list[int | None] = []
+    nearest_user_index: int | None = None
     for index, message in enumerate(chat_history):
+        nearest_user_before.append(nearest_user_index)
         logical_turn_id = _get_logical_turn_id(message)
         if logical_turn_id in logical_turn_ids and logical_turn_id not in first_turn_index_by_id:
             first_turn_index_by_id[logical_turn_id] = index
+        if message.role == RoleType.User.value:
+            nearest_user_index = index
 
     anchor_index_by_turn_id: dict[str, int] = {}
     for logical_turn_id, first_turn_index in first_turn_index_by_id.items():
-        anchor_index = next(
-            (index for index in range(first_turn_index - 1, -1, -1) if chat_history[index].role == RoleType.User.value),
-            None,
-        )
+        anchor_index = nearest_user_before[first_turn_index]
         if anchor_index is not None:
             anchor_index_by_turn_id[logical_turn_id] = anchor_index
     return anchor_index_by_turn_id
@@ -299,13 +301,21 @@ def normalize_tool_result_order(
     consumed_indexes: set[int] = set()
     normalized_history: list[LLMContextMessage] = []
     moved_count = 0
-
+    result_indexes: dict[str, list[int]] = {}
     for index, message in enumerate(chat_history):
+        if isinstance(message, ToolResultMessage) and message.tool_call_id:
+            result_indexes.setdefault(message.tool_call_id, []).append(index)
+
+    index = 0
+    while index < len(chat_history):
         if index in consumed_indexes:
+            index += 1
             continue
 
+        message = chat_history[index]
         if not isinstance(message, ModelOutputContextMessage):
             normalized_history.append(message)
+            index += 1
             continue
 
         output_indexes: list[int] = []
@@ -331,11 +341,13 @@ def normalize_tool_result_order(
             if not tool_call_id:
                 continue
 
-            matching_index = _find_tool_result_index(
-                chat_history,
-                tool_call_id=tool_call_id,
-                start_index=output_indexes[0] + 1,
-                consumed_indexes=consumed_indexes,
+            matching_index = next(
+                (
+                    candidate
+                    for candidate in result_indexes.get(tool_call_id, [])
+                    if candidate >= output_indexes[0] + 1 and candidate not in consumed_indexes
+                ),
+                None,
             )
             if matching_index is None:
                 continue
@@ -346,27 +358,8 @@ def normalize_tool_result_order(
             if matching_index != expected_index:
                 moved_count += 1
             appended_tool_result_count += 1
+        index = cursor
 
     if moved_count <= 0:
         return chat_history, 0
     return normalized_history, moved_count
-
-
-def _find_tool_result_index(
-    chat_history: list[LLMContextMessage],
-    *,
-    tool_call_id: str,
-    start_index: int,
-    consumed_indexes: set[int],
-) -> int | None:
-    """查找指定 tool_call_id 对应的 tool 结果消息位置。"""
-
-    for index in range(start_index, len(chat_history)):
-        if index in consumed_indexes:
-            continue
-        message = chat_history[index]
-        if not isinstance(message, ToolResultMessage):
-            continue
-        if message.tool_call_id == tool_call_id:
-            return index
-    return None

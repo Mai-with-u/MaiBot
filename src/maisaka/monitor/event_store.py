@@ -66,12 +66,13 @@ def record_monitor_event(event_type: str, payload: dict[str, Any]) -> dict[str, 
             # 媒体处理完成可能很晚，账本按最初接收时刻索引；payload 的源时间仍原样保留。
             timestamp = _coerce_float(cleaned_payload.get("received_at"), default=timestamp)
         session_id = str(cleaned_payload.get("session_id") or "")
+        cleaned_payload["schema_version"] = MONITOR_EVENT_SCHEMA_VERSION
         record = MaisakaMonitorEventRecord(
             event_type=event_type,
             session_id=session_id,
             timestamp=timestamp,
             schema_version=MONITOR_EVENT_SCHEMA_VERSION,
-            payload_json="{}",
+            payload_json=json.dumps(cleaned_payload, ensure_ascii=False, separators=(",", ":")),
             created_at=datetime.now(),
         )
         session.add(record)
@@ -81,9 +82,6 @@ def record_monitor_event(event_type: str, payload: dict[str, Any]) -> dict[str, 
             raise RuntimeError("麦麦观察事件写入后未获得 event_id")
 
         cleaned_payload["event_id"] = record.event_id
-        cleaned_payload["schema_version"] = MONITOR_EVENT_SCHEMA_VERSION
-        record.payload_json = json.dumps(cleaned_payload, ensure_ascii=False, separators=(",", ":"))
-        session.add(record)
 
         if _should_cleanup_monitor_events():
             cleanup_monitor_events(session)
@@ -240,11 +238,11 @@ def cleanup_monitor_events(session: Optional[Session] = None) -> int:
         text(
             """
             DELETE FROM maisaka_monitor_events
-            WHERE event_id NOT IN (
+            WHERE event_id <= (
                 SELECT event_id
                 FROM maisaka_monitor_events
                 ORDER BY event_id DESC
-                LIMIT :max_records
+                LIMIT 1 OFFSET :max_records
             )
             """
         ),
