@@ -1,4 +1,4 @@
-from collections import Counter
+from collections import Counter, OrderedDict
 from datetime import datetime
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
@@ -6,6 +6,7 @@ import asyncio
 import threading
 
 from rich.traceback import install
+from sqlalchemy import or_
 from sqlmodel import select
 
 from src.common.data_models.chat_session_data_model import MaiChatSession
@@ -21,6 +22,22 @@ if TYPE_CHECKING:
 install(extra_lines=3)
 
 logger = get_logger("chat_manager")
+
+MAX_LAST_MESSAGES = 512
+_PERSISTED_SESSION_FIELDS = frozenset(
+    {
+        "account_id",
+        "created_timestamp",
+        "group_id",
+        "group_name",
+        "last_active_timestamp",
+        "platform",
+        "scope",
+        "user_cardname",
+        "user_id",
+        "user_nickname",
+    }
+)
 
 
 class SessionContext:
@@ -79,6 +96,21 @@ class BotChatSession(MaiChatSession):
         """设置会话上下文"""
         self.context = SessionContext(message=message)
 
+    def __setattr__(self, name: str, value: object) -> None:
+        """已注册会话的落盘字段变化记入脏集合，构造和加载阶段不标脏。"""
+
+        object.__setattr__(self, name, value)
+        if name not in _PERSISTED_SESSION_FIELDS:
+            return
+        session_id = self.__dict__.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return
+        if session_id not in chat_manager.sessions or chat_manager.sessions[session_id] is not self:
+            return
+        with chat_manager._session_creation_lock:
+            if chat_manager.sessions.get(session_id) is self:
+                chat_manager._dirty_session_ids.add(session_id)
+
 
 class ChatManager:
     """聊天管理器，负责管理所有聊天会话"""
@@ -86,7 +118,8 @@ class ChatManager:
     def __init__(self) -> None:
         self.sessions: Dict[str, BotChatSession] = {}  # session_id -> BotChatSession
         self._session_creation_lock = threading.RLock()
-        self.last_messages: Dict[str, "SessionMessage"] = {}  # session_id -> SessionMessage
+        self.last_messages: OrderedDict[str, "SessionMessage"] = OrderedDict()  # session_id -> SessionMessage
+        self._dirty_session_ids: Set[str] = set()
 
     async def initialize(self):
         """初始化聊天管理器"""
@@ -222,8 +255,8 @@ class ChatManager:
             route_metadata_changed = self._apply_route_metadata(session, account_id=account_id, scope=scope)
             session.update_active_time()
             identity_changed = False
-            if session_id in self.last_messages:
-                identity_changed = self._update_session_identity(session, self.last_messages[session_id])
+            if last_message := self._get_last_message(session_id):
+                identity_changed = self._update_session_identity(session, last_message)
             if route_metadata_changed or identity_changed:
                 self._save_session(session)
             return session
@@ -236,9 +269,9 @@ class ChatManager:
                     session = BotChatSession.from_db_instance(result)
                     route_metadata_changed = self._apply_route_metadata(session, account_id=account_id, scope=scope)
                     identity_changed = False
-                    if session.session_id in self.last_messages:
-                        session.set_context(self.last_messages[session.session_id])
-                        identity_changed = self._update_session_identity(session, self.last_messages[session.session_id])
+                    if last_message := self._get_last_message(session.session_id):
+                        session.set_context(last_message)
+                        identity_changed = self._update_session_identity(session, last_message)
                     if route_metadata_changed or identity_changed:
                         result.account_id = session.account_id
                         result.scope = session.scope
@@ -264,9 +297,9 @@ class ChatManager:
             scope=scope,
         )
         self.sessions[new_session.session_id] = new_session
-        if new_session.session_id in self.last_messages:
-            new_session.set_context(self.last_messages[new_session.session_id])
-            self._update_session_identity(new_session, self.last_messages[new_session.session_id])
+        if last_message := self._get_last_message(new_session.session_id):
+            new_session.set_context(last_message)
+            self._update_session_identity(new_session, last_message)
         self._save_session(new_session)
         return new_session
 
@@ -286,7 +319,7 @@ class ChatManager:
             scope=scope,
         )
         message.session_id = session_id  # 确保消息的session_id正确设置
-        self.last_messages[session_id] = message
+        self._remember_last_message(session_id, message)
         session = self.sessions.get(session_id)
         if session is not None and self._update_session_identity(session, message):
             self._save_session(session)
@@ -352,12 +385,28 @@ class ChatManager:
                 logger.error(f"定期保存会话记录时发生错误: {e}")
 
     def save_all_sessions(self):
-        """将内存中的全部会话记录保存到数据库"""
+        """在单次事务中保存脏会话；持锁期间只复制快照。"""
+        with self._session_creation_lock:
+            dirty_ids = list(self._dirty_session_ids)
+            snapshots: List[ChatSession] = []
+            saved_ids: List[str] = []
+            for session_id in dirty_ids:
+                session = self.sessions.get(session_id)
+                if session is None:
+                    self._dirty_session_ids.discard(session_id)
+                    continue
+                self._dirty_session_ids.discard(session_id)
+                snapshots.append(session.to_db_instance())
+                saved_ids.append(session_id)
+        if not snapshots:
+            logger.debug("没有脏会话需要保存")
+            return
         try:
-            for session in self.sessions.values():
-                self._save_session(session)
-            logger.debug(f"共 {len(self.sessions)} 个会话已经保存到数据库中")
+            self._save_session_snapshots(snapshots)
+            logger.debug(f"共 {len(snapshots)} 个脏会话已经保存到数据库中")
         except Exception as e:
+            with self._session_creation_lock:
+                self._dirty_session_ids.update(saved_ids)
             logger.error(f"保存会话记录到数据库时发生错误: {e}")
             raise e
 
@@ -478,30 +527,37 @@ class ChatManager:
             return []
 
         matched_sessions: Dict[str, BotChatSession] = {}
-        for session in self.sessions.values():
-            if self._session_matches_target(
-                session,
-                platform=normalized_platform,
-                target_attr=target_attr,
-                target_id=normalized_target_id,
-            ):
-                matched_sessions[session.session_id] = session
-
         try:
             with get_db_session() as db_session:
-                statement = select(ChatSession).filter_by(platform=normalized_platform)
+                statement = select(ChatSession).where(
+                    ChatSession.platform == normalized_platform,
+                    or_(
+                        ChatSession.group_id == normalized_target_id,
+                        ChatSession.user_id == normalized_target_id,
+                    ),
+                )
                 for db_instance in db_session.exec(statement).all():
-                    if (normalized_chat_type == "group") != bool(db_instance.group_id):
+                    if not self._db_row_matches_chat_type(
+                        db_instance,
+                        chat_type=normalized_chat_type,
+                        target_id=normalized_target_id,
+                    ):
                         continue
-                    target_value = db_instance.group_id if normalized_chat_type == "group" else db_instance.user_id
-                    if str(target_value or "").strip() != normalized_target_id:
-                        continue
-                    if db_instance.session_id in matched_sessions:
+                    existing = self.sessions.get(db_instance.session_id)
+                    if existing is not None:
+                        if self._session_matches_target(
+                            existing,
+                            platform=normalized_platform,
+                            target_attr=target_attr,
+                            target_id=normalized_target_id,
+                        ):
+                            matched_sessions[existing.session_id] = existing
                         continue
                     session = BotChatSession.from_db_instance(db_instance)
                     self.sessions[session.session_id] = session
-                    if session.session_id in self.last_messages:
-                        session.set_context(self.last_messages[session.session_id])
+                    if last_message := self._get_last_message(session.session_id):
+                        session.set_context(last_message)
+                    self._dirty_session_ids.discard(session.session_id)
                     matched_sessions[session.session_id] = session
         except Exception as e:
             logger.error(
@@ -529,6 +585,16 @@ class ChatManager:
                 chat_type=chat_type,
             )
         }
+
+    @staticmethod
+    def _db_row_matches_chat_type(db_instance: ChatSession, *, chat_type: str, target_id: str) -> bool:
+        if chat_type == "group":
+            return str(db_instance.group_id or "").strip() == target_id
+        if chat_type == "private":
+            if db_instance.group_id:
+                return False
+            return str(db_instance.user_id or "").strip() == target_id
+        return False
 
     @staticmethod
     def _session_matches_target(
@@ -580,8 +646,8 @@ class ChatManager:
             Optional[BotChatSession]: 会话对象，如果不存在则返回None
         """
         session = self.sessions.get(session_id)
-        if session and session_id in self.last_messages:
-            session.set_context(self.last_messages[session_id])
+        if session and (last_message := self._get_last_message(session_id)):
+            session.set_context(last_message)
         return session
 
     def get_existing_session_by_session_id(self, session_id: str) -> Optional[BotChatSession]:
@@ -602,8 +668,9 @@ class ChatManager:
                     return None
                 session = BotChatSession.from_db_instance(db_instance)
                 self.sessions[session.session_id] = session
-                if session.session_id in self.last_messages:
-                    session.set_context(self.last_messages[session.session_id])
+                if last_message := self._get_last_message(session.session_id):
+                    session.set_context(last_message)
+                self._dirty_session_ids.discard(session.session_id)
                 return session
         except Exception as e:
             logger.error(f"从数据库获取已有会话失败: session_id={normalized_session_id} error={e}")
@@ -616,27 +683,63 @@ class ChatManager:
             for model_instance in session.exec(statements).all():
                 bot_chat_session = BotChatSession.from_db_instance(model_instance)
                 self.sessions[bot_chat_session.session_id] = bot_chat_session
-                if bot_chat_session.session_id in self.last_messages:
-                    bot_chat_session.set_context(self.last_messages[bot_chat_session.session_id])
+                if last_message := self._get_last_message(bot_chat_session.session_id):
+                    bot_chat_session.set_context(last_message)
+        self._dirty_session_ids.clear()
+
+    def _remember_last_message(self, session_id: str, message: "SessionMessage") -> None:
+        self.last_messages[session_id] = message
+        self.last_messages.move_to_end(session_id)
+        while len(self.last_messages) > MAX_LAST_MESSAGES:
+            self.last_messages.popitem(last=False)
+
+    def _get_last_message(self, session_id: str) -> Optional["SessionMessage"]:
+        message = self.last_messages.get(session_id)
+        if message is None:
+            return None
+        self.last_messages.move_to_end(session_id)
+        return message
+
+    def evict_last_message(self, session_id: str) -> None:
+        """删除一个会话的最近消息缓存。"""
+
+        self.last_messages.pop(session_id, None)
 
     def _save_session(self, session: BotChatSession):
         """将会话记录保存到数据库"""
+        with self._session_creation_lock:
+            self._dirty_session_ids.discard(session.session_id)
+            snapshot = session.to_db_instance()
+        try:
+            self._save_session_snapshots([snapshot])
+        except Exception:
+            with self._session_creation_lock:
+                self._dirty_session_ids.add(session.session_id)
+            raise
+
+    def _save_session_snapshots(self, snapshots: List[ChatSession]) -> None:
+        """用一次数据库事务写入多份会话快照。"""
+
         with get_db_session() as db_session:
-            db_instance = session.to_db_instance()
-            statement = select(ChatSession).filter_by(session_id=db_instance.session_id).limit(1)
-            if result := db_session.exec(statement).first():
-                result.created_timestamp = db_instance.created_timestamp
-                result.last_active_timestamp = db_instance.last_active_timestamp
-                result.user_id = db_instance.user_id
-                result.user_nickname = db_instance.user_nickname
-                result.user_cardname = db_instance.user_cardname
-                result.group_id = db_instance.group_id
-                result.group_name = db_instance.group_name
-                result.account_id = db_instance.account_id
-                result.scope = db_instance.scope
-                db_session.add(result)
-            else:
-                db_session.add(db_instance)
+            for snapshot in snapshots:
+                statement = select(ChatSession).filter_by(session_id=snapshot.session_id).limit(1)
+                if result := db_session.exec(statement).first():
+                    self._copy_session_columns(result, snapshot)
+                    db_session.add(result)
+                else:
+                    db_session.add(snapshot)
+
+    @staticmethod
+    def _copy_session_columns(result: ChatSession, snapshot: ChatSession) -> None:
+        result.created_timestamp = snapshot.created_timestamp
+        result.last_active_timestamp = snapshot.last_active_timestamp
+        result.user_id = snapshot.user_id
+        result.user_nickname = snapshot.user_nickname
+        result.user_cardname = snapshot.user_cardname
+        result.group_id = snapshot.group_id
+        result.group_name = snapshot.group_name
+        result.account_id = snapshot.account_id
+        result.scope = snapshot.scope
 
 
 chat_manager = ChatManager()
