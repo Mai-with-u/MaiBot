@@ -61,13 +61,7 @@ vi.mock('@/lib/reasoning-process-api', () => ({
 }))
 
 vi.mock('@/components/CodeEditor', () => ({
-  CodeEditor: ({
-    value,
-    onChange,
-  }: {
-    value: string
-    onChange?: (next: string) => void
-  }) => (
+  CodeEditor: ({ value, onChange }: { value: string; onChange?: (next: string) => void }) => (
     <textarea
       aria-label="可编辑编辑器"
       data-testid="replay-json-editor"
@@ -457,9 +451,10 @@ function installDefaultApiMocks() {
     }
     return makeListResponse({
       items,
-      total: params.pageSize === 50 && stage === 'planner' && !params.search && !params.action
-        ? items.length
-        : items.length,
+      total:
+        params.pageSize === 50 && stage === 'planner' && !params.search && !params.action
+          ? items.length
+          : items.length,
       page: params.page ?? 1,
       selected_session: params.session === 'auto' ? 'auto' : (params.session ?? 'auto'),
     })
@@ -646,11 +641,13 @@ describe('ReasoningProcessPage 类型列表', () => {
 
 describe('ReasoningProcessPage 浏览筛选与分页', () => {
   it('关联步骤标记当前记录，并能跳到同轮次回复器', async () => {
-    vi.mocked(reasoningApi.listRelatedReasoningRecords).mockResolvedValue({ records: [
-      { call_id: '', stage: 'planner', session: plannerItem.session_id, stem: plannerItem.stem },
-      { call_id: '', stage: 'replyer', session: replyerItem.session_id, stem: replyerItem.stem },
-      { call_id: '', stage: 'memory_heuristic', session: plannerItem.session_id, stem: '100' },
-    ] })
+    vi.mocked(reasoningApi.listRelatedReasoningRecords).mockResolvedValue({
+      records: [
+        { call_id: '', stage: 'planner', session: plannerItem.session_id, stem: plannerItem.stem },
+        { call_id: '', stage: 'replyer', session: replyerItem.session_id, stem: replyerItem.stem },
+        { call_id: '', stage: 'memory_heuristic', session: plannerItem.session_id, stem: '100' },
+      ],
+    })
     const user = userEvent.setup()
     renderPage()
     await enterStage(user, 'planner')
@@ -660,9 +657,13 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     expect(within(card).getByRole('button', { name: /记忆拉取/ })).toBeInTheDocument()
     await user.click(within(card).getByRole('button', { name: /回复器/ }))
     await waitFor(() => {
-      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledWith(expect.objectContaining({
-        stage: 'replyer', session: replyerItem.session_id, targetStem: replyerItem.stem,
-      }))
+      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stage: 'replyer',
+          session: replyerItem.session_id,
+          targetStem: replyerItem.stem,
+        })
+      )
     })
   })
 
@@ -754,9 +755,9 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     await user.click(screen.getByRole('button', { name: '下一页' }))
     await waitFor(() => {
       expect(
-        vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.some(
-          ([params]) => params.page === 2
-        )
+        vi
+          .mocked(reasoningApi.listReasoningPromptFiles)
+          .mock.calls.some(([params]) => params.page === 2)
       ).toBe(true)
     })
     // 后端把 page=2 纠正回 1 后，页面展示与后续请求都回到第 1 页
@@ -802,7 +803,9 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     const callsBefore = vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.length
     await user.click(screen.getByRole('button', { name: '刷新' }))
     await waitFor(() => {
-      expect(vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.length).toBeGreaterThan(callsBefore)
+      expect(vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.length).toBeGreaterThan(
+        callsBefore
+      )
     })
     expect(screen.getAllByText(/规划器\/测试群\/晚饭计划/).length).toBeGreaterThan(0)
   })
@@ -1131,9 +1134,7 @@ describe('ReasoningProcessPage 清空类型', () => {
     expect(screen.getByRole('button', { name: '取消' })).toBeDisabled()
     resolveClear?.({ stage: 'planner', deleted_files: 1 })
     await waitFor(() => {
-      expect(toastMock).toHaveBeenCalledWith(
-        expect.objectContaining({ title: '已清空推理过程' })
-      )
+      expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '已清空推理过程' }))
     })
   })
 })

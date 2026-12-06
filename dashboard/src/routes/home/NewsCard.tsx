@@ -44,7 +44,8 @@ function formatRelativeTime(value: string, locale: string): string {
   const formatter = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' })
   if (absoluteSeconds < 60) return formatter.format(diffSeconds, 'second')
   if (absoluteSeconds < 60 * 60) return formatter.format(Math.round(diffSeconds / 60), 'minute')
-  if (absoluteSeconds < 24 * 60 * 60) return formatter.format(Math.round(diffSeconds / 3600), 'hour')
+  if (absoluteSeconds < 24 * 60 * 60)
+    return formatter.format(Math.round(diffSeconds / 3600), 'hour')
   return formatter.format(Math.round(diffSeconds / 86400), 'day')
 }
 
@@ -114,22 +115,24 @@ function NewsRow({
           >
             <Package className="h-3.5 w-3.5" />
           </Link>
-        ) : hasLink && (
-          <a
-            href={item.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            title={openLabel}
-            aria-label={openLabel}
-            className="text-muted-foreground hover:text-foreground shrink-0"
-            onClick={(event) => {
-              event.stopPropagation()
-              onRead()
-            }}
-            onKeyDown={(event) => event.stopPropagation()}
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-          </a>
+        ) : (
+          hasLink && (
+            <a
+              href={item.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={openLabel}
+              aria-label={openLabel}
+              className="text-muted-foreground hover:text-foreground shrink-0"
+              onClick={(event) => {
+                event.stopPropagation()
+                onRead()
+              }}
+              onKeyDown={(event) => event.stopPropagation()}
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          )
         )}
       </div>
       {item.summary && (
@@ -147,7 +150,11 @@ function NewsRow({
   )
 }
 
-export function NewsCard({ newsState, readState, onOpen }: {
+export function NewsCard({
+  newsState,
+  readState,
+  onOpen,
+}: {
   newsState: ReturnType<typeof useNews>
   readState: ReturnType<typeof useNewsReadState>
   onOpen: (item: NewsItem) => void
@@ -159,77 +166,83 @@ export function NewsCard({ newsState, readState, onOpen }: {
   const unreadCount = news?.filter(isUnread).length || 0
 
   return (
-      <Card className="flex h-full min-h-0 flex-col">
-        <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
-          <CardTitle className="flex items-center gap-2 text-sm font-medium">
-            <Newspaper className="h-4 w-4" />
-            {t('home.news.title')}
-            {unreadCount > 0 && (
-              <Badge className="shrink-0 px-1.5 py-0 text-[10px] leading-4 tabular-nums">
-                {t('home.news.unreadCount', { count: unreadCount })}
-              </Badge>
-            )}
-          </CardTitle>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7"
-            aria-label={t('home.news.refresh')}
-            title={t('home.news.refresh')}
-            disabled={isNewsLoading}
-            onClick={() => void fetchNews(true)}
-          >
-            <RefreshCw className={cn('h-3.5 w-3.5', isNewsLoading && 'animate-spin')} />
-          </Button>
-        </CardHeader>
-        <CardContent className="flex min-h-0 flex-1 flex-col">
-          {isNewsLoading && !news ? (
-            <div className="flex min-h-0 flex-1 flex-col justify-center space-y-2">
-              {[0, 1].map((index) => (
-                <div key={index} className="rounded-md border p-2.5">
-                  <Skeleton className="h-4 w-3/4" />
-                  <Skeleton className="mt-1.5 h-3 w-full" />
-                </div>
+    <Card className="flex h-full min-h-0 flex-col">
+      <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+        <CardTitle className="flex items-center gap-2 text-sm font-medium">
+          <Newspaper className="h-4 w-4" />
+          {t('home.news.title')}
+          {unreadCount > 0 && (
+            <Badge className="shrink-0 px-1.5 py-0 text-[10px] leading-4 tabular-nums">
+              {t('home.news.unreadCount', { count: unreadCount })}
+            </Badge>
+          )}
+        </CardTitle>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-7 w-7"
+          aria-label={t('home.news.refresh')}
+          title={t('home.news.refresh')}
+          disabled={isNewsLoading}
+          onClick={() => void fetchNews(true)}
+        >
+          <RefreshCw className={cn('h-3.5 w-3.5', isNewsLoading && 'animate-spin')} />
+        </Button>
+      </CardHeader>
+      <CardContent className="flex min-h-0 flex-1 flex-col">
+        {isNewsLoading && !news ? (
+          <div className="flex min-h-0 flex-1 flex-col justify-center space-y-2">
+            {[0, 1].map((index) => (
+              <div key={index} className="rounded-md border p-2.5">
+                <Skeleton className="h-4 w-3/4" />
+                <Skeleton className="mt-1.5 h-3 w-full" />
+              </div>
+            ))}
+          </div>
+        ) : newsError && !news ? (
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-sm">
+            <span className="text-destructive">{newsError}</span>
+            <Button variant="outline" size="sm" onClick={() => void fetchNews(true)}>
+              <RefreshCw className="mr-2 h-4 w-4" />
+              {t('home.news.retry')}
+            </Button>
+          </div>
+        ) : news && news.length > 0 ? (
+          <ScrollArea className="h-full pr-3">
+            <div className="space-y-2">
+              {news.map((item, index) => (
+                <NewsRow
+                  key={`${item.id || item.published_at}-${index}`}
+                  item={item}
+                  locale={locale}
+                  openLabel={t('home.news.open')}
+                  pinnedLabel={t('home.news.pinned')}
+                  pluginLabel={t('home.news.openPlugin')}
+                  unreadLabel={t('home.news.unread')}
+                  unread={isUnread(item)}
+                  onRead={() => markRead(item)}
+                  onOpen={() => onOpen(item)}
+                />
               ))}
             </div>
-          ) : newsError && !news ? (
-            <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-sm">
-              <span className="text-destructive">{newsError}</span>
-              <Button variant="outline" size="sm" onClick={() => void fetchNews(true)}>
-                <RefreshCw className="mr-2 h-4 w-4" />
-                {t('home.news.retry')}
-              </Button>
-            </div>
-          ) : news && news.length > 0 ? (
-            <ScrollArea className="h-full pr-3">
-              <div className="space-y-2">
-                {news.map((item, index) => (
-                  <NewsRow
-                    key={`${item.id || item.published_at}-${index}`}
-                    item={item}
-                    locale={locale}
-                    openLabel={t('home.news.open')}
-                    pinnedLabel={t('home.news.pinned')}
-                    pluginLabel={t('home.news.openPlugin')}
-                    unreadLabel={t('home.news.unread')}
-                    unread={isUnread(item)}
-                    onRead={() => markRead(item)}
-                    onOpen={() => onOpen(item)}
-                  />
-                ))}
-              </div>
-            </ScrollArea>
-          ) : (
-            <div className="text-muted-foreground flex min-h-0 flex-1 items-center justify-center text-sm">
-              {t('home.news.empty')}
-            </div>
-          )}
-        </CardContent>
-      </Card>
+          </ScrollArea>
+        ) : (
+          <div className="text-muted-foreground flex min-h-0 flex-1 items-center justify-center text-sm">
+            {t('home.news.empty')}
+          </div>
+        )}
+      </CardContent>
+    </Card>
   )
 }
 
-export function NewsDialog({ selectedNews, onClose }: { selectedNews: NewsItem | null; onClose: () => void }) {
+export function NewsDialog({
+  selectedNews,
+  onClose,
+}: {
+  selectedNews: NewsItem | null
+  onClose: () => void
+}) {
   const { t, i18n } = useTranslation()
   const locale = i18n.resolvedLanguage || i18n.language
   const selectedPluginId = selectedNews ? getNewsPluginId(selectedNews.url) : null
@@ -242,7 +255,11 @@ export function NewsDialog({ selectedNews, onClose }: { selectedNews: NewsItem |
             <DialogHeader>
               <DialogTitle className="pr-6">{selectedNews.title}</DialogTitle>
               <DialogDescription>
-                {[selectedNews.pinned ? t('home.news.pinned') : '', selectedNews.source, formatRelativeTime(selectedNews.published_at, locale)]
+                {[
+                  selectedNews.pinned ? t('home.news.pinned') : '',
+                  selectedNews.source,
+                  formatRelativeTime(selectedNews.published_at, locale),
+                ]
                   .filter(Boolean)
                   .join(' · ')}
               </DialogDescription>
@@ -254,11 +271,7 @@ export function NewsDialog({ selectedNews, onClose }: { selectedNews: NewsItem |
               <div className="flex justify-end">
                 <Button asChild variant="outline" size="sm">
                   {selectedPluginId ? (
-                    <Link
-                      to="/plugins"
-                      search={{ pluginId: selectedPluginId }}
-                      onClick={onClose}
-                    >
+                    <Link to="/plugins" search={{ pluginId: selectedPluginId }} onClick={onClose}>
                       <Package className="mr-2 h-4 w-4" />
                       {t('home.news.openPlugin')}
                     </Link>

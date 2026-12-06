@@ -27,7 +27,8 @@ export function useNewsReadState() {
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key === STORAGE_KEY || event.key === null) setReadKeys(readStoredKeys())
-      if (event.key === STRIP_DISMISSED_KEY || event.key === null) setDismissedKeys(readStoredKeys(STRIP_DISMISSED_KEY))
+      if (event.key === STRIP_DISMISSED_KEY || event.key === null)
+        setDismissedKeys(readStoredKeys(STRIP_DISMISSED_KEY))
     }
     const onReset = () => {
       setReadKeys(readStoredKeys())

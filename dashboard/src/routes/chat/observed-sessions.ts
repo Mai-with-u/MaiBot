@@ -9,14 +9,16 @@ export function isFocusFlowId(sessionId: string): boolean {
 export function buildObservedSessions(
   chats: ChatStream[],
   observed: Map<string, SessionInfo>,
-  statuses: Map<string, StageStatusInfo>,
+  statuses: Map<string, StageStatusInfo>
 ) {
   const focusFlows = Array.from(observed.values()).filter(
     (session) => isFocusFlowId(session.sessionId) && statuses.has(session.sessionId)
   )
-  const focusFlowByMember = new Map(focusFlows.flatMap(
-    (flow) => (flow.focusSessionIds ?? []).map((id) => [id, flow.sessionId] as const)
-  ))
+  const focusFlowByMember = new Map(
+    focusFlows.flatMap((flow) =>
+      (flow.focusSessionIds ?? []).map((id) => [id, flow.sessionId] as const)
+    )
+  )
   const sessions = new Map<string, SessionInfo>()
   for (const chat of chats) {
     if (focusFlowByMember.has(chat.session_id)) continue

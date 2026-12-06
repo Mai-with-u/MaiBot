@@ -17,14 +17,18 @@ import 'reactflow/dist/style.css'
 import type { FlowEdge, FlowNode, FlowNodeData, GraphEdge, GraphNode } from './types'
 
 const EntityNode = memo(({ data }: { data: FlowNodeData }) => {
-  const evidenceClassName = data.layout === 'evidence'
-    ? 'min-h-14 w-[13rem] rounded-2xl px-4 py-2.5'
-    : 'min-h-12 min-w-12 max-w-[11rem] rounded-full px-4 py-2'
-  const textClassName = data.layout === 'evidence'
-    ? 'line-clamp-2 max-w-[11.5rem] whitespace-normal break-words text-xs font-semibold leading-snug text-white'
-    : 'max-w-[9rem] truncate text-xs font-semibold leading-tight text-white'
+  const evidenceClassName =
+    data.layout === 'evidence'
+      ? 'min-h-14 w-[13rem] rounded-2xl px-4 py-2.5'
+      : 'min-h-12 min-w-12 max-w-[11rem] rounded-full px-4 py-2'
+  const textClassName =
+    data.layout === 'evidence'
+      ? 'line-clamp-2 max-w-[11.5rem] whitespace-normal break-words text-xs font-semibold leading-snug text-white'
+      : 'max-w-[9rem] truncate text-xs font-semibold leading-tight text-white'
   return (
-    <div className={`flex cursor-grab items-center justify-center border border-blue-300/70 bg-blue-600/95 text-center shadow-[0_0_22px_rgba(37,99,235,0.26)] active:cursor-grabbing ${evidenceClassName}`}>
+    <div
+      className={`flex cursor-grab items-center justify-center border border-blue-300/70 bg-blue-600/95 text-center shadow-[0_0_22px_rgba(37,99,235,0.26)] active:cursor-grabbing ${evidenceClassName}`}
+    >
       <Handle className="opacity-0" type="target" position={Position.Top} />
       <div className={textClassName} title={data.content}>
         {data.label}
@@ -37,14 +41,18 @@ const EntityNode = memo(({ data }: { data: FlowNodeData }) => {
 EntityNode.displayName = 'EntityNode'
 
 const ParagraphNode = memo(({ data }: { data: FlowNodeData }) => {
-  const evidenceClassName = data.layout === 'evidence'
-    ? 'min-h-14 w-[13rem] rounded-2xl px-4 py-2.5'
-    : 'min-h-10 min-w-10 max-w-[10rem] rounded-full px-3 py-2'
-  const textClassName = data.layout === 'evidence'
-    ? 'line-clamp-2 max-w-[11.5rem] whitespace-normal break-words text-xs font-medium leading-snug text-white'
-    : 'max-w-[8rem] truncate text-xs font-medium leading-tight text-white'
+  const evidenceClassName =
+    data.layout === 'evidence'
+      ? 'min-h-14 w-[13rem] rounded-2xl px-4 py-2.5'
+      : 'min-h-10 min-w-10 max-w-[10rem] rounded-full px-3 py-2'
+  const textClassName =
+    data.layout === 'evidence'
+      ? 'line-clamp-2 max-w-[11.5rem] whitespace-normal break-words text-xs font-medium leading-snug text-white'
+      : 'max-w-[8rem] truncate text-xs font-medium leading-tight text-white'
   return (
-    <div className={`flex cursor-grab items-center justify-center border border-emerald-300/70 bg-emerald-600/95 text-center shadow-[0_0_18px_rgba(16,185,129,0.22)] active:cursor-grabbing ${evidenceClassName}`}>
+    <div
+      className={`flex cursor-grab items-center justify-center border border-emerald-300/70 bg-emerald-600/95 text-center shadow-[0_0_18px_rgba(16,185,129,0.22)] active:cursor-grabbing ${evidenceClassName}`}
+    >
       <Handle className="opacity-0" type="target" position={Position.Top} />
       <div className={textClassName} title={data.content}>
         {data.label}
@@ -57,14 +65,18 @@ const ParagraphNode = memo(({ data }: { data: FlowNodeData }) => {
 ParagraphNode.displayName = 'ParagraphNode'
 
 const RelationNode = memo(({ data }: { data: FlowNodeData }) => {
-  const evidenceClassName = data.layout === 'evidence'
-    ? 'min-h-14 w-[13rem] rounded-2xl px-4 py-2.5'
-    : 'min-h-11 min-w-11 max-w-[11rem] rounded-full px-3 py-2'
-  const textClassName = data.layout === 'evidence'
-    ? 'line-clamp-2 max-w-[11.5rem] whitespace-normal break-words text-xs font-medium leading-snug text-white'
-    : 'max-w-[9rem] truncate text-xs font-medium leading-tight text-white'
+  const evidenceClassName =
+    data.layout === 'evidence'
+      ? 'min-h-14 w-[13rem] rounded-2xl px-4 py-2.5'
+      : 'min-h-11 min-w-11 max-w-[11rem] rounded-full px-3 py-2'
+  const textClassName =
+    data.layout === 'evidence'
+      ? 'line-clamp-2 max-w-[11.5rem] whitespace-normal break-words text-xs font-medium leading-snug text-white'
+      : 'max-w-[9rem] truncate text-xs font-medium leading-tight text-white'
   return (
-    <div className={`flex cursor-grab items-center justify-center border border-orange-300/70 bg-orange-600/95 text-center shadow-[0_0_18px_rgba(249,115,22,0.24)] active:cursor-grabbing ${evidenceClassName}`}>
+    <div
+      className={`flex cursor-grab items-center justify-center border border-orange-300/70 bg-orange-600/95 text-center shadow-[0_0_18px_rgba(249,115,22,0.24)] active:cursor-grabbing ${evidenceClassName}`}
+    >
       <Handle className="opacity-0" type="target" position={Position.Top} />
       <div className={textClassName} title={data.content}>
         {data.label}
@@ -113,7 +125,10 @@ function hashString(input: string): number {
 }
 
 function isEvidenceGraph(nodes: GraphNode[], edges: GraphEdge[]): boolean {
-  return nodes.some((node) => node.type === 'paragraph') || edges.some((edge) => edge.kind && edge.kind !== 'relation')
+  return (
+    nodes.some((node) => node.type === 'paragraph') ||
+    edges.some((edge) => edge.kind && edge.kind !== 'relation')
+  )
 }
 
 function average(values: number[], fallback: number): number {
@@ -135,7 +150,7 @@ function fallbackAnchor(id: string, index: number, total: number, spacing: numbe
 function createFlowNode(
   node: GraphNode,
   position: { x: number; y: number },
-  labelLimit = 12,
+  labelLimit = 12
 ): FlowNode {
   return {
     id: node.id,
@@ -153,7 +168,10 @@ function createFlowNode(
   }
 }
 
-function calculateEvidenceLayout(nodes: GraphNode[], edges: GraphEdge[]): { nodes: FlowNode[]; edges: FlowEdge[] } {
+function calculateEvidenceLayout(
+  nodes: GraphNode[],
+  edges: GraphEdge[]
+): { nodes: FlowNode[]; edges: FlowEdge[] } {
   const flowNodes: FlowNode[] = []
   const flowEdges: FlowEdge[] = []
   const nodeById = new Map(nodes.map((node) => [node.id, node]))
@@ -212,11 +230,16 @@ function calculateEvidenceLayout(nodes: GraphNode[], edges: GraphEdge[]): { node
   const anchoredX = (nodeId: string, fallbackIndex: number, fallbackTotal: number) => {
     return average(
       linkedRelationXs.get(nodeId) ?? [],
-      fallbackAnchor(nodeId, fallbackIndex, fallbackTotal, relationSpacing),
+      fallbackAnchor(nodeId, fallbackIndex, fallbackTotal, relationSpacing)
     )
   }
 
-  const placeAnchoredLayer = (layerNodes: GraphNode[], baseY: number, spread: number, labelLimit: number) => {
+  const placeAnchoredLayer = (
+    layerNodes: GraphNode[],
+    baseY: number,
+    spread: number,
+    labelLimit: number
+  ) => {
     const buckets = new Map<number, GraphNode[]>()
     layerNodes.forEach((node, index) => {
       const anchor = Math.round(anchoredX(node.id, index, layerNodes.length) / 40) * 40
@@ -234,10 +257,14 @@ function calculateEvidenceLayout(nodes: GraphNode[], edges: GraphEdge[]): { node
         bucket.sort(sortByImportance).forEach((node, index) => {
           const centeredIndex = index - (bucket.length - 1) / 2
           const rowOffset = bucket.length > 4 ? ((index % 3) - 1) * 78 : 0
-          placeNode(node, {
-            x: anchor + centeredIndex * spread,
-            y: baseY + rowOffset,
-          }, labelLimit)
+          placeNode(
+            node,
+            {
+              x: anchor + centeredIndex * spread,
+              y: baseY + rowOffset,
+            },
+            labelLimit
+          )
         })
       })
   }
@@ -306,7 +333,10 @@ function calculateEvidenceLayout(nodes: GraphNode[], edges: GraphEdge[]): { node
   return { nodes: flowNodes, edges: flowEdges }
 }
 
-function calculateLayout(nodes: GraphNode[], edges: GraphEdge[]): { nodes: FlowNode[]; edges: FlowEdge[] } {
+function calculateLayout(
+  nodes: GraphNode[],
+  edges: GraphEdge[]
+): { nodes: FlowNode[]; edges: FlowEdge[] } {
   if (isEvidenceGraph(nodes, edges)) {
     const laidOut = calculateEvidenceLayout(nodes, edges)
     return { nodes: laidOut.nodes, edges: capAnimatedEdges(laidOut.edges) }
@@ -404,10 +434,15 @@ interface GraphVisualizationProps {
   loading?: boolean
 }
 
-export function GraphVisualization({ graphData, onNodeClick, onEdgeClick, loading = false }: GraphVisualizationProps) {
+export function GraphVisualization({
+  graphData,
+  onNodeClick,
+  onEdgeClick,
+  loading = false,
+}: GraphVisualizationProps) {
   const { nodes: flowNodes, edges: flowEdges } = useMemo(
     () => calculateLayout(graphData.nodes, graphData.edges),
-    [graphData.edges, graphData.nodes],
+    [graphData.edges, graphData.nodes]
   )
   const [nodes, setNodes, onNodesChange] = useNodesState(flowNodes)
   const nodeCount = nodes.length
@@ -425,7 +460,7 @@ export function GraphVisualization({ graphData, onNodeClick, onEdgeClick, loadin
       style={{ touchAction: 'none' }}
       role="img"
       aria-label={`知识图谱可视化，共 ${nodeCount} 个节点，${flowEdges.length} 条关系`}
-      className="w-full h-full"
+      className="h-full w-full"
     >
       <span className="sr-only">
         {`知识图谱包含 ${nodeCount} 个节点和 ${flowEdges.length} 条关系。`}

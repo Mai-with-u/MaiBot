@@ -44,7 +44,11 @@ export function ChatConversationHeader({
       }
       actions={
         <>
-          {onObserve && <Button variant="outline" size="sm" onClick={onObserve}>观察</Button>}
+          {onObserve && (
+            <Button variant="outline" size="sm" onClick={onObserve}>
+              观察
+            </Button>
+          )}
           <Popover>
             <PopoverTrigger asChild>
               <Button variant="outline" size="icon-sm" aria-label="会话信息">

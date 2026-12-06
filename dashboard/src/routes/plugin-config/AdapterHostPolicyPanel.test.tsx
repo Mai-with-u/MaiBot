@@ -122,10 +122,12 @@ function createDeferred<T>() {
   return { promise, reject, resolve }
 }
 
-function makePolicy(overrides: Partial<{
-  group: Partial<AdapterHostPolicy['group']>
-  private: Partial<AdapterHostPolicy['private']>
-}> = {}): AdapterHostPolicy {
+function makePolicy(
+  overrides: Partial<{
+    group: Partial<AdapterHostPolicy['group']>
+    private: Partial<AdapterHostPolicy['private']>
+  }> = {}
+): AdapterHostPolicy {
   return {
     group: {
       default_action: 'inherit',
@@ -162,7 +164,10 @@ function makeResponse(
     },
     has_entry: true,
     account_entries: [],
-    global_defaults: overrides.global_defaults ?? { group: 'allow' as const, private: 'block' as const },
+    global_defaults: overrides.global_defaults ?? {
+      group: 'allow' as const,
+      private: 'block' as const,
+    },
     policy: overrides.policy ?? makePolicy(),
   }
 }
@@ -206,7 +211,8 @@ describe('AdapterHostPolicyPanel', () => {
   it('复制包含未保存编辑，切换保留其他组，删除仅移除非当前组', async () => {
     const user = userEvent.setup()
     vi.mocked(updateAdapterHostPolicy).mockImplementation(async (pluginId, policy) =>
-      makeResponse(pluginId, { policy }))
+      makeResponse(pluginId, { policy })
+    )
     await renderReadyPanel()
 
     await user.click(screen.getByRole('button', { name: '添加:输入接收消息的用户 ID' }))
@@ -225,7 +231,9 @@ describe('AdapterHostPolicyPanel', () => {
     )
     await user.click(screen.getByRole('button', { name: '测试组' }))
     await waitFor(() => expect(updateAdapterHostPolicy).toHaveBeenCalledTimes(2))
-    expect(vi.mocked(updateAdapterHostPolicy).mock.calls[1][1].active_group).toBe(copied.policy_groups?.[1].id)
+    expect(vi.mocked(updateAdapterHostPolicy).mock.calls[1][1].active_group).toBe(
+      copied.policy_groups?.[1].id
+    )
     await waitFor(() =>
       expect(screen.getByTestId('host-policy-save-status')).toHaveTextContent('已保存')
     )
@@ -268,7 +276,9 @@ describe('AdapterHostPolicyPanel', () => {
   it('成功渲染群聊/私聊规则、全局默认和生效中的名单占位符', async () => {
     await renderReadyPanel()
 
-    expect(screen.queryByText('这是 MaiBot 主程序侧规则，与适配器自身名单相互独立。')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('这是 MaiBot 主程序侧规则，与适配器自身名单相互独立。')
+    ).not.toBeInTheDocument()
     expect(screen.queryByText(/适配器自身的白名单仍在/)).not.toBeInTheDocument()
     expect(screen.getByText('群聊规则')).toBeInTheDocument()
     expect(screen.getByText('私聊规则')).toBeInTheDocument()
@@ -284,8 +294,12 @@ describe('AdapterHostPolicyPanel', () => {
     expect(screen.queryByTestId('deny-section:private')).not.toBeInTheDocument()
     expect(screen.getByTestId('list-field:输入不接收消息的群号')).toBeInTheDocument()
     expect(screen.getByTestId('list-field:输入接收消息的用户 ID')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '与全局设置一致（接收所有消息）' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '与全局设置一致（默认不接收消息）' })).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: '与全局设置一致（接收所有消息）' })
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: '与全局设置一致（默认不接收消息）' })
+    ).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: '默认不接收消息' })).toHaveLength(2)
     expect(screen.getAllByRole('button', { name: '接收所有消息' })).toHaveLength(2)
   })
@@ -339,7 +353,9 @@ describe('AdapterHostPolicyPanel', () => {
   it('修改群聊默认规则后停止编辑即自动保存并展示保存时间', async () => {
     const user = userEvent.setup()
     vi.mocked(updateAdapterHostPolicy).mockResolvedValue(
-      makeResponse('adapter.qq', { policy: makePolicy({ group: { default_action: 'allow' } }) }) as never
+      makeResponse('adapter.qq', {
+        policy: makePolicy({ group: { default_action: 'allow' } }),
+      }) as never
     )
     await renderReadyPanel()
 
@@ -397,10 +413,7 @@ describe('AdapterHostPolicyPanel', () => {
     expect(screen.getByTestId('list-value:输入接收消息的群号')).toHaveTextContent(
       JSON.stringify(['g1', 'mutated-in-place'])
     )
-    await waitFor(
-      () => expect(updateAdapterHostPolicy).toHaveBeenCalled(),
-      { timeout: 6000 }
-    )
+    await waitFor(() => expect(updateAdapterHostPolicy).toHaveBeenCalled(), { timeout: 6000 })
   })
 
   it('自动保存成功后写入 query cache、失效聊天流详情，并保留编辑草稿', async () => {
@@ -475,9 +488,11 @@ describe('AdapterHostPolicyPanel', () => {
       { timeout: 6000 }
     )
 
-    deferred.resolve(makeResponse('adapter.qq', {
-      policy: makePolicy({ private: { default_action: 'allow' } }),
-    }))
+    deferred.resolve(
+      makeResponse('adapter.qq', {
+        policy: makePolicy({ private: { default_action: 'allow' } }),
+      })
+    )
     await waitFor(
       () => expect(screen.getByTestId('host-policy-save-status')).toHaveTextContent('已保存'),
       { timeout: 6000 }
@@ -489,7 +504,10 @@ describe('AdapterHostPolicyPanel', () => {
     vi.mocked(getAdapterHostPolicy).mockImplementation(async (pluginId: string) => {
       return makeResponse(pluginId, {
         policy: makePolicy({
-          group: { default_action: 'block', allow_ids: pluginId === 'adapter.telegram' ? ['tg'] : ['qq'] },
+          group: {
+            default_action: 'block',
+            allow_ids: pluginId === 'adapter.telegram' ? ['tg'] : ['qq'],
+          },
         }),
       }) as never
     })
@@ -504,9 +522,7 @@ describe('AdapterHostPolicyPanel', () => {
       </QueryClientProvider>
     )
 
-    await waitFor(() =>
-      expect(getAdapterHostPolicy).toHaveBeenCalledWith('adapter.telegram')
-    )
+    await waitFor(() => expect(getAdapterHostPolicy).toHaveBeenCalledWith('adapter.telegram'))
     expect(await screen.findByTestId('list-value:输入接收消息的群号')).toHaveTextContent(
       JSON.stringify(['tg'])
     )
@@ -515,63 +531,61 @@ describe('AdapterHostPolicyPanel', () => {
 
 describe('适配器账号身份展示', () => {
   it('显示当前激活账号 ID，并在换号后提示历史账号条目不再生效', async () => {
-    vi.mocked(getAdapterHostPolicy).mockResolvedValue(
-      {
-        ...makeResponse('adapter.qq'),
-        active_identity: {
+    vi.mocked(getAdapterHostPolicy).mockResolvedValue({
+      ...makeResponse('adapter.qq'),
+      active_identity: {
+        adapter_id: 'gateway:adapter.qq:gw',
+        plugin_id: 'adapter.qq',
+        gateway_name: 'gw',
+        platform: 'qq',
+        account_id: '9999999999',
+        scope: null,
+      },
+      has_entry: false,
+      account_entries: [
+        {
           adapter_id: 'gateway:adapter.qq:gw',
-          plugin_id: 'adapter.qq',
-          gateway_name: 'gw',
+          account_id: '2814567326',
           platform: 'qq',
-          account_id: '9999999999',
-          scope: null,
+          gateway_name: 'gw',
+          scope: '',
+          rules: { group: { default_action: 'block', allow_ids: ['10001'], deny_ids: [] } },
         },
-        has_entry: false,
-        account_entries: [
-          {
-            adapter_id: 'gateway:adapter.qq:gw',
-            account_id: '2814567326',
-            platform: 'qq',
-            gateway_name: 'gw',
-            scope: '',
-            rules: { group: { default_action: 'block', allow_ids: ['10001'], deny_ids: [] } },
-          },
-        ],
-      } as never
-    )
+      ],
+    } as never)
 
     renderPanel('adapter.qq')
 
-    expect(await screen.findByTestId('active-account-badge')).toHaveTextContent('当前账号 ID：9999999999')
+    expect(await screen.findByTestId('active-account-badge')).toHaveTextContent(
+      '当前账号 ID：9999999999'
+    )
     expect(await screen.findByText(/2814567326 的规则保留在配置中/)).toBeInTheDocument()
     expect(screen.getByText('无专属规则，按全局默认生效')).toBeInTheDocument()
   })
 
   it('已有专属规则的账号不显示换号提示', async () => {
-    vi.mocked(getAdapterHostPolicy).mockResolvedValue(
-      {
-        ...makeResponse('adapter.qq'),
-        active_identity: {
+    vi.mocked(getAdapterHostPolicy).mockResolvedValue({
+      ...makeResponse('adapter.qq'),
+      active_identity: {
+        adapter_id: 'gateway:adapter.qq:gw',
+        plugin_id: 'adapter.qq',
+        gateway_name: 'gw',
+        platform: 'qq',
+        account_id: '2814567326',
+        scope: null,
+      },
+      has_entry: true,
+      account_entries: [
+        {
           adapter_id: 'gateway:adapter.qq:gw',
-          plugin_id: 'adapter.qq',
-          gateway_name: 'gw',
-          platform: 'qq',
           account_id: '2814567326',
-          scope: null,
+          platform: 'qq',
+          gateway_name: 'gw',
+          scope: '',
+          rules: {},
         },
-        has_entry: true,
-        account_entries: [
-          {
-            adapter_id: 'gateway:adapter.qq:gw',
-            account_id: '2814567326',
-            platform: 'qq',
-            gateway_name: 'gw',
-            scope: '',
-            rules: {},
-          },
-        ],
-      } as never
-    )
+      ],
+    } as never)
 
     renderPanel('adapter.qq')
 
@@ -591,24 +605,22 @@ describe('历史账号条目去重', () => {
       scope: '',
       rules: {},
     }
-    vi.mocked(getAdapterHostPolicy).mockResolvedValue(
-      {
-        ...makeResponse('adapter.qq'),
-        active_identity: {
-          adapter_id: 'gateway:adapter.qq:gw',
-          plugin_id: 'adapter.qq',
-          gateway_name: 'gw',
-          platform: 'qq',
-          account_id: '9999999999',
-          scope: null,
-        },
-        has_entry: false,
-        account_entries: [
-          staleEntry,
-          { ...staleEntry, adapter_id: 'gateway:adapter.qq:gw2', gateway_name: 'gw2' },
-        ],
-      } as never
-    )
+    vi.mocked(getAdapterHostPolicy).mockResolvedValue({
+      ...makeResponse('adapter.qq'),
+      active_identity: {
+        adapter_id: 'gateway:adapter.qq:gw',
+        plugin_id: 'adapter.qq',
+        gateway_name: 'gw',
+        platform: 'qq',
+        account_id: '9999999999',
+        scope: null,
+      },
+      has_entry: false,
+      account_entries: [
+        staleEntry,
+        { ...staleEntry, adapter_id: 'gateway:adapter.qq:gw2', gateway_name: 'gw2' },
+      ],
+    } as never)
 
     renderPanel('adapter.qq')
 

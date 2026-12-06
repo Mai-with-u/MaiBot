@@ -261,7 +261,7 @@ export function ExpressionReviewLogPanel({ onRescued }: ExpressionReviewLogPanel
         </Table>
       </div>
 
-      <div className="min-h-0 flex-1 divide-y divide-border/60 overflow-y-auto md:hidden">
+      <div className="divide-border/60 min-h-0 flex-1 divide-y overflow-y-auto md:hidden">
         {loading ? (
           <div className="text-muted-foreground px-4 py-8 text-center">
             <ThinkingIllustration size="sm" className="mx-auto" />

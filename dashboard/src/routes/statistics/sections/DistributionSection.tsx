@@ -39,7 +39,12 @@ function buildPies(period: DetailedStatisticsPeriod, metric: DistributionMetric)
     value: metric === 'costs' ? row.total_cost : row.total_tokens,
   }))
   return [
-    { key: 'module', code: 'MODULE', dimension: 'modules', entries: distributions[`module_${metric}`] },
+    {
+      key: 'module',
+      code: 'MODULE',
+      dimension: 'modules',
+      entries: distributions[`module_${metric}`],
+    },
     { key: 'taskGroup', code: 'TASK', dimension: 'taskGroups', entries: taskEntries },
     {
       key: 'requestType',
@@ -70,7 +75,9 @@ export function DistributionSection({
   const formatValue = (value: number) =>
     metric === 'costs' ? formatCurrency(value, locale) : formatNumber(value, locale)
   const dimensionLabel = (key: DistributionKey) =>
-    t(`statisticsPage.distributions.titles.${key}`, { metric: '' }).replace(/\s{2,}/g, ' ').trim()
+    t(`statisticsPage.distributions.titles.${key}`, { metric: '' })
+      .replace(/\s{2,}/g, ' ')
+      .trim()
 
   return (
     <>
@@ -144,7 +151,9 @@ function PieModule({
   const setActiveIndex = (index: number | null) =>
     setHovered(index === null ? null : { key: transitionKey, index })
   const label = (index: number) =>
-    ranked.items[index].other ? t('statisticsPage.other', { count: ranked.otherCount }) : ranked.items[index].name
+    ranked.items[index].other
+      ? t('statisticsPage.other', { count: ranked.otherCount })
+      : ranked.items[index].name
   const single = ranked.items.length === 1 && !ranked.items[0].other
   const chartConfig = Object.fromEntries(
     ranked.items.map((item, index) => [
@@ -162,7 +171,9 @@ function PieModule({
       tone={0}
       actions={
         pie.entries.length > 1 ? (
-          <span data-board-label="true">{t('statisticsPage.distributions.itemCount', { count: pie.entries.length })}</span>
+          <span data-board-label="true">
+            {t('statisticsPage.distributions.itemCount', { count: pie.entries.length })}
+          </span>
         ) : undefined
       }
     >
@@ -207,7 +218,10 @@ function PieModule({
                     }}
                   />
                   <Pie
-                    data={ranked.items.map((item, index) => ({ name: label(index), value: item.value }))}
+                    data={ranked.items.map((item, index) => ({
+                      name: label(index),
+                      value: item.value,
+                    }))}
                     dataKey="value"
                     nameKey="name"
                     innerRadius="58%"
@@ -228,7 +242,9 @@ function PieModule({
               </ChartContainer>
               <div data-stats-pie-center="true">
                 <span>{totalLabel}</span>
-                <strong className="whitespace-nowrap tabular-nums">{formatValue(ranked.total)}</strong>
+                <strong className="whitespace-nowrap tabular-nums">
+                  {formatValue(ranked.total)}
+                </strong>
               </div>
             </div>
             <div data-stats-pie-legend="true" data-chart-legend="true">
@@ -242,7 +258,10 @@ function PieModule({
                     <span data-board-number="true" className="whitespace-nowrap tabular-nums">
                       {formatValue(item.value)}
                     </span>
-                    <span data-board-label="true" className="w-12 shrink-0 whitespace-nowrap text-right tabular-nums">
+                    <span
+                      data-board-label="true"
+                      className="w-12 shrink-0 text-right whitespace-nowrap tabular-nums"
+                    >
                       {formatPercent(item.value / ranked.total)}
                     </span>
                   </>

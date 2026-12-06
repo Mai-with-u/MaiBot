@@ -1,7 +1,17 @@
 import { motion } from 'motion/react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Bar, BarChart, CartesianGrid, Line, LineChart, ReferenceLine, Tooltip, XAxis, YAxis } from 'recharts'
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Line,
+  LineChart,
+  ReferenceLine,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
 
 import { BoardGrid, BoardModule, BoardRule, BoardScreen } from '@/components/ui/board'
 import { ChartContainer, type ChartConfig } from '@/components/ui/chart'
@@ -15,13 +25,23 @@ import {
   formatPercent,
   formatSeconds,
 } from '../statistics-model'
-import type { DetailedReliabilityData, DetailedReliabilityItem, DetailedStatisticsPeriod } from '../types'
+import type {
+  DetailedReliabilityData,
+  DetailedReliabilityItem,
+  DetailedStatisticsPeriod,
+} from '../types'
 import { ChartTooltipBox, EmptyState, OptionSwitch } from './shared'
 
 type ReliabilityDimension = 'model' | 'provider' | 'task'
 type FailureTrendMetric = 'rate' | 'failures'
 
-export function ReliabilitySection({ period, locale }: { period: DetailedStatisticsPeriod; locale: string }) {
+export function ReliabilitySection({
+  period,
+  locale,
+}: {
+  period: DetailedStatisticsPeriod
+  locale: string
+}) {
   const { t } = useTranslation()
   const { reliability } = period
   return (
@@ -46,7 +66,13 @@ export function ReliabilitySection({ period, locale }: { period: DetailedStatist
   )
 }
 
-function FailureRankModule({ reliability, locale }: { reliability: DetailedReliabilityData; locale: string }) {
+function FailureRankModule({
+  reliability,
+  locale,
+}: {
+  reliability: DetailedReliabilityData
+  locale: string
+}) {
   const { t } = useTranslation()
   const { enabled, transitions } = useMotion()
   const [dimension, setDimension] = useState<ReliabilityDimension>('model')
@@ -122,7 +148,9 @@ function FailureRankModule({ reliability, locale }: { reliability: DetailedRelia
               })}
             </motion.div>
             <p data-board-label="true" className="pt-2">
-              {t('statisticsPage.reliability.hint', { threshold: formatPercent(FAILURE_RATE_ALERT, 0) })}
+              {t('statisticsPage.reliability.hint', {
+                threshold: formatPercent(FAILURE_RATE_ALERT, 0),
+              })}
             </p>
           </>
         )}
@@ -131,7 +159,13 @@ function FailureRankModule({ reliability, locale }: { reliability: DetailedRelia
   )
 }
 
-function FailureTrendModule({ period, locale }: { period: DetailedStatisticsPeriod; locale: string }) {
+function FailureTrendModule({
+  period,
+  locale,
+}: {
+  period: DetailedStatisticsPeriod
+  locale: string
+}) {
   const { t } = useTranslation()
   const { enabled, transitions } = useMotion()
   const [chartMetric, setChartMetric] = useState<FailureTrendMetric>('rate')
@@ -143,10 +177,28 @@ function FailureTrendModule({ period, locale }: { period: DetailedStatisticsPeri
   })
   const hasAttempts = data.some((row) => row.attempts > 0)
   const summary = [
-    { key: 'attempts', label: t('statisticsPage.reliability.attempts'), value: formatNumber(reliability.attempt_count, locale) },
-    { key: 'failures', label: t('statisticsPage.reliability.failures'), value: formatNumber(reliability.failure_count, locale), alert: true },
-    { key: 'rate', label: t('statisticsPage.reliability.failureRate'), value: formatPercent(reliability.failure_rate), alert: true },
-    { key: 'duration', label: t('statisticsPage.reliability.avgSuccessDuration'), value: formatSeconds(reliability.avg_success_duration) },
+    {
+      key: 'attempts',
+      label: t('statisticsPage.reliability.attempts'),
+      value: formatNumber(reliability.attempt_count, locale),
+    },
+    {
+      key: 'failures',
+      label: t('statisticsPage.reliability.failures'),
+      value: formatNumber(reliability.failure_count, locale),
+      alert: true,
+    },
+    {
+      key: 'rate',
+      label: t('statisticsPage.reliability.failureRate'),
+      value: formatPercent(reliability.failure_rate),
+      alert: true,
+    },
+    {
+      key: 'duration',
+      label: t('statisticsPage.reliability.avgSuccessDuration'),
+      value: formatSeconds(reliability.avg_success_duration),
+    },
   ]
   const chartConfig = {
     rate: { label: t('statisticsPage.reliability.failureRate'), color: 'var(--stats-alert)' },
@@ -166,7 +218,10 @@ function FailureTrendModule({ period, locale }: { period: DetailedStatisticsPeri
             {[
               [t('statisticsPage.reliability.attempts'), formatNumber(row.attempts, locale)],
               [t('statisticsPage.reliability.failures'), formatNumber(row.failures, locale)],
-              [t('statisticsPage.reliability.failureRate'), formatPercent(row.attempts > 0 ? row.rate : null)],
+              [
+                t('statisticsPage.reliability.failureRate'),
+                formatPercent(row.attempts > 0 ? row.rate : null),
+              ],
             ].map(([name, value]) => (
               <div key={name} className="flex justify-between gap-3 leading-6">
                 <span>{name}</span>
@@ -206,7 +261,9 @@ function FailureTrendModule({ period, locale }: { period: DetailedStatisticsPeri
                 <span className="text-xs opacity-80">{item.label}</span>
                 <strong
                   className="whitespace-nowrap tabular-nums"
-                  data-stats-alert-text={item.alert && reliability.failure_count > 0 ? 'true' : undefined}
+                  data-stats-alert-text={
+                    item.alert && reliability.failure_count > 0 ? 'true' : undefined
+                  }
                 >
                   {item.value}
                 </strong>
@@ -227,7 +284,13 @@ function FailureTrendModule({ period, locale }: { period: DetailedStatisticsPeri
                 {chartMetric === 'rate' ? (
                   <LineChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                     <CartesianGrid vertical={false} strokeDasharray="2 4" />
-                    <XAxis dataKey="label" tickLine={false} axisLine={false} minTickGap={28} tick={axisTick} />
+                    <XAxis
+                      dataKey="label"
+                      tickLine={false}
+                      axisLine={false}
+                      minTickGap={28}
+                      tick={axisTick}
+                    />
                     <YAxis
                       tickLine={false}
                       axisLine={false}
@@ -251,9 +314,19 @@ function FailureTrendModule({ period, locale }: { period: DetailedStatisticsPeri
                     />
                   </LineChart>
                 ) : (
-                  <BarChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barCategoryGap="18%">
+                  <BarChart
+                    data={data}
+                    margin={{ top: 8, right: 8, left: 0, bottom: 0 }}
+                    barCategoryGap="18%"
+                  >
                     <CartesianGrid vertical={false} strokeDasharray="2 4" />
-                    <XAxis dataKey="label" tickLine={false} axisLine={false} minTickGap={28} tick={axisTick} />
+                    <XAxis
+                      dataKey="label"
+                      tickLine={false}
+                      axisLine={false}
+                      minTickGap={28}
+                      tick={axisTick}
+                    />
                     <YAxis
                       tickLine={false}
                       axisLine={false}

@@ -47,7 +47,8 @@ export function ComponentGalleryCanvas({
 
   const writeTransform = useCallback((next: Camera) => {
     const board = content.current
-    if (board) board.style.transform = `translate3d(${next.x}px, ${next.y}px, 0) scale(${next.scale})`
+    if (board)
+      board.style.transform = `translate3d(${next.x}px, ${next.y}px, 0) scale(${next.scale})`
   }, [])
 
   const commitCamera = useCallback(
@@ -65,7 +66,7 @@ export function ComponentGalleryCanvas({
       writeTransform(next)
       setView(next)
     },
-    [writeTransform],
+    [writeTransform]
   )
 
   const scheduleCamera = useCallback(
@@ -81,7 +82,7 @@ export function ComponentGalleryCanvas({
       })
       rafId.current = invoked ? null : id
     },
-    [writeTransform],
+    [writeTransform]
   )
 
   const scheduleCommit = useCallback(() => {
@@ -145,7 +146,7 @@ export function ComponentGalleryCanvas({
       }
       commitCamera(next)
     },
-    [commitCamera, scheduleCamera, scheduleCommit],
+    [commitCamera, scheduleCamera, scheduleCommit]
   )
 
   function zoomCenter(factor: number) {

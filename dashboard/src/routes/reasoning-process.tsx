@@ -120,7 +120,10 @@ function SessionAvatar({ sessionInfo }: { sessionInfo?: ReasoningPromptSessionIn
     <img
       src={avatarUrl}
       alt=""
-      className={cn('h-6 w-6 shrink-0 rounded-full object-cover', loadedUrl !== avatarUrl && 'hidden')}
+      className={cn(
+        'h-6 w-6 shrink-0 rounded-full object-cover',
+        loadedUrl !== avatarUrl && 'hidden'
+      )}
       onLoad={() => setLoadedUrl(avatarUrl)}
       onError={() => setLoadedUrl(undefined)}
     />
@@ -411,7 +414,9 @@ function nicknameEraserFor(nameMap: Map<string, string>): NicknameEraser | null 
   if (cached !== undefined) return cached
   const entries = Array.from(nameMap.entries())
     .filter(([name]) => name.length > 0)
-    .sort(([left], [right]) => right.length - left.length || (left < right ? -1 : left > right ? 1 : 0))
+    .sort(
+      ([left], [right]) => right.length - left.length || (left < right ? -1 : left > right ? 1 : 0)
+    )
   if (entries.length === 0) {
     nicknameEraserCache.set(nameMap, null)
     return null
@@ -636,11 +641,23 @@ export function ReasoningProcessPage({
     setRelatedLoading(false)
     if (!selectedSessionId || !selectedStage || !selectedStem || !selectedJsonPath) return
     setRelatedLoading(true)
-    listRelatedReasoningRecords({ session: selectedSessionId, stage: selectedStage, stem: selectedStem })
-      .then((data) => { if (!ignore) setRelatedRecords(data.records) })
-      .catch((err) => { if (!ignore) setRelatedError(err instanceof Error ? err.message : '加载关联步骤失败') })
-      .finally(() => { if (!ignore) setRelatedLoading(false) })
-    return () => { ignore = true }
+    listRelatedReasoningRecords({
+      session: selectedSessionId,
+      stage: selectedStage,
+      stem: selectedStem,
+    })
+      .then((data) => {
+        if (!ignore) setRelatedRecords(data.records)
+      })
+      .catch((err) => {
+        if (!ignore) setRelatedError(err instanceof Error ? err.message : '加载关联步骤失败')
+      })
+      .finally(() => {
+        if (!ignore) setRelatedLoading(false)
+      })
+    return () => {
+      ignore = true
+    }
   }, [selectedSessionId, selectedStage, selectedStem, selectedJsonPath, refreshKey])
 
   useEffect(() => {
@@ -1032,7 +1049,11 @@ export function ReasoningProcessPage({
       setRefreshKey((current) => current + 1)
       toast({ title: '已导入推理记录' })
     } catch (err) {
-      toast({ title: '导入失败', description: err instanceof Error ? err.message : '请检查 JSON 文件', variant: 'destructive' })
+      toast({
+        title: '导入失败',
+        description: err instanceof Error ? err.message : '请检查 JSON 文件',
+        variant: 'destructive',
+      })
     } finally {
       setImporting(false)
       if (importInputRef.current) importInputRef.current.value = ''
@@ -1040,7 +1061,12 @@ export function ReasoningProcessPage({
   }
 
   const renderImportButton = () => (
-    <Button variant="outline" size="sm" disabled={importing} onClick={() => importInputRef.current?.click()}>
+    <Button
+      variant="outline"
+      size="sm"
+      disabled={importing}
+      onClick={() => importInputRef.current?.click()}
+    >
       {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
       导入推理
     </Button>
@@ -1169,7 +1195,9 @@ export function ReasoningProcessPage({
                   <div className="min-w-0">
                     <div className="truncate">{sessionDisplayName}</div>
                     {sessionSubtitle && (
-                      <div className="text-muted-foreground truncate text-xs">{sessionSubtitle}</div>
+                      <div className="text-muted-foreground truncate text-xs">
+                        {sessionSubtitle}
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1227,7 +1255,9 @@ export function ReasoningProcessPage({
     count: row.items.length,
   }))
   const selectedStageGroups = new Set(
-    stageGroupOptions.filter((option) => !collapsedStageRows.has(option.id)).map((option) => option.id)
+    stageGroupOptions
+      .filter((option) => !collapsedStageRows.has(option.id))
+      .map((option) => option.id)
   )
   const normalizedStageSearch = stageSearch.trim().toLowerCase()
   const visibleStageRows = stageCategoryRows
@@ -1286,7 +1316,9 @@ export function ReasoningProcessPage({
           selected={selectedStageGroups}
           onToggle={toggleStageGroup}
           onSelectAll={() => setCollapsedStageRows(new Set())}
-          onSelectNone={() => setCollapsedStageRows(new Set(stageGroupOptions.map((option) => option.id)))}
+          onSelectNone={() =>
+            setCollapsedStageRows(new Set(stageGroupOptions.map((option) => option.id)))
+          }
         />
       )}
     </div>
@@ -1306,7 +1338,10 @@ export function ReasoningProcessPage({
   const statusPortal =
     embedded && toolbarVisible && statusRoot && !browsingStage
       ? createPortal(
-          <span data-reasoning-status="true" className="flex items-center gap-2 text-xs whitespace-nowrap">
+          <span
+            data-reasoning-status="true"
+            className="flex items-center gap-2 text-xs whitespace-nowrap"
+          >
             <StatusLight status={recentStageNames.size > 0 ? 'on' : 'off'} decorative />
             一小时内有请求
             <span className="text-muted-foreground tabular-nums">
@@ -1328,16 +1363,24 @@ export function ReasoningProcessPage({
       <div role="row" data-rows-head="true" className={STAGE_TABLE_GRID}>
         <span role="columnheader" aria-label="状态" />
         <span role="columnheader">模块</span>
-        <span role="columnheader" className="text-right max-sm:hidden">会话</span>
-        <span role="columnheader" className="max-sm:hidden">最近一次</span>
-        <span role="columnheader" className="sr-only">操作</span>
+        <span role="columnheader" className="text-right max-sm:hidden">
+          会话
+        </span>
+        <span role="columnheader" className="max-sm:hidden">
+          最近一次
+        </span>
+        <span role="columnheader" className="sr-only">
+          操作
+        </span>
       </div>
       {visibleStageRows.map((row) => (
         <Fragment key={row.key}>
           <div role="row" data-rows-group="true">
             <span role="cell">
               <span>{row.label}</span>
-              <span className="text-muted-foreground ml-2 font-normal tabular-nums">{row.items.length} 个模块</span>
+              <span className="text-muted-foreground ml-2 font-normal tabular-nums">
+                {row.items.length} 个模块
+              </span>
             </span>
           </div>
           {row.items.map((item) => {
@@ -1365,16 +1408,24 @@ export function ReasoningProcessPage({
                     onClick={() => enterStage(item.name)}
                     className="focus-visible:ring-ring flex max-w-full min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 text-left after:absolute after:inset-0 after:content-[''] focus-visible:ring-2 focus-visible:outline-none"
                   >
-                    <span className="text-primary font-mono text-[13px] tracking-wide break-all">{item.name}</span>
-                    {' '}
-                    {stageLabel !== item.name && <span className="font-semibold">{stageLabel}</span>}
+                    <span className="text-primary font-mono text-[13px] tracking-wide break-all">
+                      {item.name}
+                    </span>{' '}
+                    {stageLabel !== item.name && (
+                      <span className="font-semibold">{stageLabel}</span>
+                    )}
                   </button>
                   <span className="text-muted-foreground block text-xs sm:hidden">
                     {item.session_count} 个会话
                   </span>
                 </span>
-                <span role="cell" className="text-right tabular-nums max-sm:hidden">{item.session_count}</span>
-                <span role="cell" className="text-muted-foreground text-xs tabular-nums max-sm:hidden">
+                <span role="cell" className="text-right tabular-nums max-sm:hidden">
+                  {item.session_count}
+                </span>
+                <span
+                  role="cell"
+                  className="text-muted-foreground text-xs tabular-nums max-sm:hidden"
+                >
                   {item.latest_modified_at > 0 ? formatTime(null, item.latest_modified_at) : '—'}
                 </span>
                 <span role="cell" className="relative z-10 flex justify-end">
@@ -1428,7 +1479,10 @@ export function ReasoningProcessPage({
             aria-label="导出推理过程"
             onClick={handleDownloadReasoningJson}
             data-mobile-header-icon-button="true"
-            className={cn('flex h-11 w-11 items-center justify-center rounded-full', MOBILE_GLASS_CLASS)}
+            className={cn(
+              'flex h-11 w-11 items-center justify-center rounded-full',
+              MOBILE_GLASS_CLASS
+            )}
           >
             <Download className="h-5 w-5" strokeWidth={1.7} />
           </button>
@@ -1436,7 +1490,13 @@ export function ReasoningProcessPage({
       )}
       {toolbarPortal}
       {statusPortal}
-      <input ref={importInputRef} type="file" accept=".json,application/json" className="hidden" onChange={(event) => void handleImportReasoning(event.target.files?.[0])} />
+      <input
+        ref={importInputRef}
+        type="file"
+        accept=".json,application/json"
+        className="hidden"
+        onChange={(event) => void handleImportReasoning(event.target.files?.[0])}
+      />
       <AlertDialog
         open={Boolean(pendingClearStage)}
         onOpenChange={(open) => {
@@ -1498,7 +1558,7 @@ export function ReasoningProcessPage({
         <div
           className={cn(
             // 移动端各面板按内容高度排列且不收缩，避免列表溢出后与详情重叠；桌面端各栏各自滚动
-            'flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto transition-[gap,grid-template-columns] duration-300 ease-out max-lg:[&>div]:shrink-0 lg:grid lg:overflow-visible',
+            'flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto transition-[gap,grid-template-columns] duration-300 ease-out lg:grid lg:overflow-visible max-lg:[&>div]:shrink-0',
             replayPanelOpen
               ? 'lg:grid-cols-[320px_minmax(0,1fr)_420px] xl:grid-cols-[360px_minmax(0,1fr)_460px]'
               : 'lg:grid-cols-[340px_minmax(0,1fr)] xl:grid-cols-[380px_minmax(0,1fr)]'
@@ -1537,9 +1597,7 @@ export function ReasoningProcessPage({
                   const durationText = formatDurationMs(item.duration_ms)
                   const metadataText = getReasoningMetadataText(item)
                   const rawPreviewText =
-                    item.display_title ||
-                    item.output_preview ||
-                    item.action_preview
+                    item.display_title || item.output_preview || item.action_preview
                   // 规划器没有调用任何工具时，这一轮就是不回复；用次要颜色标出，不和有动作的记录抢视线
                   const noReply = !rawPreviewText && item.stage === 'planner'
                   const previewText = rawPreviewText
@@ -1844,8 +1902,13 @@ export function ReasoningProcessPage({
                       </div>
 
                       {selected?.json_path && (
-                        <RelatedStepsCard records={relatedRecords} current={selected} loading={relatedLoading}
-                          error={relatedError} onSelect={openReasoningRecord} />
+                        <RelatedStepsCard
+                          records={relatedRecords}
+                          current={selected}
+                          loading={relatedLoading}
+                          error={relatedError}
+                          onSelect={openReasoningRecord}
+                        />
                       )}
                       <TabsContent value="structured" className="m-0">
                         {contentLoading ? (
@@ -1878,7 +1941,8 @@ export function ReasoningProcessPage({
                                   ) : (
                                     <div className="text-muted-foreground">
                                       {selected.selected_expressions
-                                        ? '未选择表达' : '无法从记录还原已选表达'}
+                                        ? '未选择表达'
+                                        : '无法从记录还原已选表达'}
                                     </div>
                                   )}
                                 </div>

@@ -844,7 +844,8 @@ export function PromptManagementPage() {
               variant={showAdvancedPrompts ? 'default' : 'outline'}
               size="sm"
               onClick={() => {
-                if (sideBySideOpen || canLeaveEditor()) setShowAdvancedPrompts((current) => !current)
+                if (sideBySideOpen || canLeaveEditor())
+                  setShowAdvancedPrompts((current) => !current)
               }}
               aria-pressed={showAdvancedPrompts}
               aria-label={showAdvancedPrompts ? '隐藏高级' : '显示高级'}
@@ -1083,11 +1084,7 @@ export function PromptManagementPage() {
                     variant="default"
                     size="sm"
                     status={
-                      applyingVersion
-                        ? 'loading'
-                        : selectedVersionIsApplied
-                          ? 'success'
-                          : 'idle'
+                      applyingVersion ? 'loading' : selectedVersionIsApplied ? 'success' : 'idle'
                     }
                     idleLabel="应用此版本"
                     loadingLabel="应用中"
@@ -1102,7 +1099,12 @@ export function PromptManagementPage() {
                   />
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
-                      <Button variant="outline" size="sm" className="h-7 gap-1 px-2" disabled={!filename}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 gap-1 px-2"
+                        disabled={!filename}
+                      >
                         <MoreHorizontal className="size-3.5" />
                         版本操作
                       </Button>
@@ -1156,10 +1158,7 @@ export function PromptManagementPage() {
                     className="h-7 gap-1 px-2 text-xs"
                   >
                     <GitCompareArrows
-                      className={cn(
-                        'size-3.5',
-                        loadingDiffDefault && 'animate-pulse'
-                      )}
+                      className={cn('size-3.5', loadingDiffDefault && 'animate-pulse')}
                     />
                     {diffMode ? '退出对比' : '对比默认'}
                   </Button>
@@ -1179,11 +1178,11 @@ export function PromptManagementPage() {
               </div>
 
               {editingDefaultPrompt && (
-                <details className="rounded-md border border-border bg-muted/30 px-2 py-1 text-xs">
-                  <summary className="cursor-pointer text-muted-foreground">
+                <details className="border-border bg-muted/30 rounded-md border px-2 py-1 text-xs">
+                  <summary className="text-muted-foreground cursor-pointer">
                     {t('settings.other.editDefaultPrompt')}
                   </summary>
-                  <p className="pt-1 leading-relaxed text-muted-foreground">
+                  <p className="text-muted-foreground pt-1 leading-relaxed">
                     {t('settings.other.editingDefaultPromptDesc')}
                   </p>
                 </details>

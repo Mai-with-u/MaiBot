@@ -31,9 +31,7 @@ vi.mock('@/lib/memory-api', () => ({
 
 import * as memoryApi from '@/lib/memory-api'
 
-function makeFile(
-  overrides: Partial<MemoryImportFilePayload> = {},
-): MemoryImportFilePayload {
+function makeFile(overrides: Partial<MemoryImportFilePayload> = {}): MemoryImportFilePayload {
   return {
     file_id: 'file-1',
     name: 'alpha.txt',
@@ -54,9 +52,7 @@ function makeFile(
   }
 }
 
-function makeChunk(
-  overrides: Partial<MemoryImportChunkPayload> = {},
-): MemoryImportChunkPayload {
+function makeChunk(overrides: Partial<MemoryImportChunkPayload> = {}): MemoryImportChunkPayload {
   return {
     chunk_id: 'chunk-1',
     index: 0,
@@ -73,9 +69,7 @@ function makeChunk(
   }
 }
 
-function makeTask(
-  overrides: Partial<MemoryImportTaskPayload> = {},
-): MemoryImportTaskPayload {
+function makeTask(overrides: Partial<MemoryImportTaskPayload> = {}): MemoryImportTaskPayload {
   return {
     task_id: 'task-1',
     source: 'webui',
@@ -117,16 +111,14 @@ function renderQueue(options: Partial<UseImportQueueOptions> = {}) {
 function getTasksRefetchInterval(queryClient: QueryClient) {
   const query = queryClient.getQueryCache().find({ queryKey: ['memory-import', 'tasks'] })
   const observers = (
-    query as
-      | { observers?: Array<{ options: { refetchInterval?: unknown } }> }
-      | undefined
+    query as { observers?: Array<{ options: { refetchInterval?: unknown } }> } | undefined
   )?.observers
   return observers?.[0]?.options.refetchInterval
 }
 
 async function waitForSelectedTask(
   result: { current: { selectedImportTaskId: string } },
-  taskId: string,
+  taskId: string
 ) {
   await waitFor(() => expect(result.current.selectedImportTaskId).toBe(taskId))
 }
@@ -201,7 +193,7 @@ describe('useImportQueue 任务列表', () => {
         'task-1',
         'file-1',
         0,
-        IMPORT_CHUNK_PAGE_SIZE,
+        IMPORT_CHUNK_PAGE_SIZE
       )
     })
     expect(result.current.selectedImportFileId).toBe('file-1')
@@ -288,7 +280,7 @@ describe('useImportQueue 取消与重试', () => {
       expect.objectContaining({
         title: '已请求取消任务',
         description: '任务 task-1234567 正在取消',
-      }),
+      })
     )
   })
 
@@ -310,7 +302,7 @@ describe('useImportQueue 取消与重试', () => {
         title: '取消导入任务失败',
         description: '任务已结束',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -370,7 +362,7 @@ describe('useImportQueue 取消与重试', () => {
       expect.objectContaining({
         title: '重试任务已创建',
         description: '重试任务 retry-task-1 已进入队列',
-      }),
+      })
     )
   })
 
@@ -390,7 +382,7 @@ describe('useImportQueue 取消与重试', () => {
       expect.objectContaining({
         title: '重试任务已创建',
         description: '失败项已提交重试',
-      }),
+      })
     )
 
     vi.mocked(memoryApi.retryMemoryImportTask).mockResolvedValueOnce({
@@ -406,7 +398,7 @@ describe('useImportQueue 取消与重试', () => {
         title: '重试失败项失败',
         description: '重试失败项失败',
         variant: 'destructive',
-      }),
+      })
     )
   })
 

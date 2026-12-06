@@ -35,7 +35,10 @@ const importOptions: {
 ]
 
 /** 生产页面和设计预览使用同一棵展示组件，数据来源由外部提供。 */
-export function DataTransferWorkspace({ viewModel: model, headerActions }: {
+export function DataTransferWorkspace({
+  viewModel: model,
+  headerActions,
+}: {
   viewModel: DataTransferViewModel
   headerActions?: ReactNode
 }) {

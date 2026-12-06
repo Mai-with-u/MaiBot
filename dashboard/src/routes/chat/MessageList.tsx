@@ -209,9 +209,7 @@ export const MessageList = memo(function MessageList({
   const highlightedElementRef = useRef<HTMLDivElement | null>(null)
   const scrollAnchorsRef = useRef<ScrollAnchor[]>([])
   const scrollFrameRef = useRef<number | null>(null)
-  const [playingMessageIds, setPlayingMessageIds] = useState<Set<string>>(
-    () => new Set()
-  )
+  const [playingMessageIds, setPlayingMessageIds] = useState<Set<string>>(() => new Set())
 
   const captureScrollAnchors = useCallback(() => {
     const viewport = viewportRef.current
@@ -251,10 +249,12 @@ export const MessageList = memo(function MessageList({
       scrollAnchorsRef.current = []
       return
     }
-    scrollAnchorsRef.current = [{
-      messageId: mounted[found].messageId,
-      offsetTop: foundRect.top - viewportRect.top,
-    }]
+    scrollAnchorsRef.current = [
+      {
+        messageId: mounted[found].messageId,
+        offsetTop: foundRect.top - viewportRect.top,
+      },
+    ]
   }, [])
 
   useEffect(() => {
@@ -267,7 +267,8 @@ export const MessageList = memo(function MessageList({
       if (scrollFrameRef.current !== null) return
       scrollFrameRef.current = window.requestAnimationFrame(() => {
         scrollFrameRef.current = null
-        const distanceFromBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
+        const distanceFromBottom =
+          viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
         isNearBottomRef.current = distanceFromBottom <= 80
         captureScrollAnchors()
       })
@@ -454,113 +455,121 @@ export const MessageList = memo(function MessageList({
 
   return (
     <ImageGalleryProvider images={galleryImages}>
-    <DataPanel padding="none" data-conversation-screen="true">
-      <ScrollArea
-        className="h-full w-full"
-        contentClassName="!block w-full min-w-0"
-        scrollbars="vertical"
-        viewportRef={viewportRef}
-        viewportClassName="[&>div]:!block [&>div]:!min-w-0 [&>div]:w-full"
-      >
-        <ChatScrollContext.Provider value={scrollContextValue}>
-          <div data-conversation-messages="true" className="flex min-w-0 flex-col gap-1">
-            <div
-              className="relative w-full"
-              style={{ height: `${virtualListSize}px` }}
-            >
-              {rowVirtualizer.getVirtualItems().map((virtualRow) => {
-                const index = virtualRow.index
-                const message = messages[index]
-                if (!message) {
-                  return null
-                }
+      <DataPanel padding="none" data-conversation-screen="true">
+        <ScrollArea
+          className="h-full w-full"
+          contentClassName="!block w-full min-w-0"
+          scrollbars="vertical"
+          viewportRef={viewportRef}
+          viewportClassName="[&>div]:!block [&>div]:!min-w-0 [&>div]:w-full"
+        >
+          <ChatScrollContext.Provider value={scrollContextValue}>
+            <div data-conversation-messages="true" className="flex min-w-0 flex-col gap-1">
+              <div className="relative w-full" style={{ height: `${virtualListSize}px` }}>
+                {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                  const index = virtualRow.index
+                  const message = messages[index]
+                  if (!message) {
+                    return null
+                  }
 
-                const previous = messages[index - 1]
-                const sameGroup = Boolean(
-                  previous &&
-                  previous.type === message.type &&
-                  (previous.sender?.user_id ?? previous.sender?.name) ===
-                    (message.sender?.user_id ?? message.sender?.name)
-                )
-                let rowContent: ReactNode
-                let spacingClass = 'py-2'
-
-                // 系统消息：作为分隔条
-                if (message.type === 'system') {
-                  rowContent = (
-                    <MessageNotice>{message.content}</MessageNotice>
+                  const previous = messages[index - 1]
+                  const sameGroup = Boolean(
+                    previous &&
+                    previous.type === message.type &&
+                    (previous.sender?.user_id ?? previous.sender?.name) ===
+                      (message.sender?.user_id ?? message.sender?.name)
                   )
-                } else if (message.type === 'error') {
-                  // 错误消息
-                  rowContent = (
-                    <div className="flex justify-center">
-                      <div className="bg-destructive/10 text-destructive border-destructive/30 rounded-full border px-3 py-1 text-xs">
-                        {message.content}
+                  let rowContent: ReactNode
+                  let spacingClass = 'py-2'
+
+                  // 系统消息：作为分隔条
+                  if (message.type === 'system') {
+                    rowContent = <MessageNotice>{message.content}</MessageNotice>
+                  } else if (message.type === 'error') {
+                    // 错误消息
+                    rowContent = (
+                      <div className="flex justify-center">
+                        <div className="bg-destructive/10 text-destructive border-destructive/30 rounded-full border px-3 py-1 text-xs">
+                          {message.content}
+                        </div>
                       </div>
+                    )
+                  } else {
+                    const isUser = message.type === 'user'
+                    const bubbleType: 'user' | 'bot' = isUser ? 'user' : 'bot'
+                    const senderName = message.sender?.name || (isUser ? userName : botDisplayName)
+                    spacingClass = index === 0 ? 'pb-0.5' : sameGroup ? 'py-0.5' : 'pt-3 pb-0.5'
+                    rowContent = (
+                      <MessageBubble
+                        name={senderName}
+                        time={formatTime(message.timestamp)}
+                        outgoing={isUser}
+                        showMeta={!sameGroup}
+                        avatar={
+                          !sameGroup && (
+                            <ConversationAvatar
+                              name={senderName}
+                              bot={!isUser}
+                              src={bubbleType === 'bot' ? botAvatarUrl : userAvatarUrl}
+                            />
+                          )
+                        }
+                      >
+                        <RenderMessageContent message={message} />
+                      </MessageBubble>
+                    )
+                  }
+
+                  return (
+                    <div
+                      key={message.id}
+                      ref={(node) => {
+                        if (node) {
+                          rowVirtualizer.measureElement(node)
+                          messageRefs.current.set(message.id, node)
+                        } else {
+                          messageRefs.current.delete(message.id)
+                        }
+                      }}
+                      data-index={virtualRow.index}
+                      data-message-id={message.id}
+                      className={cn('absolute top-0 left-0 w-full', spacingClass)}
+                      style={{ transform: `translateY(${virtualRow.start}px)` }}
+                      onPlayCapture={() => {
+                        setPlayingMessageIds((current) => {
+                          if (current.has(message.id)) return current
+                          const next = new Set(current)
+                          next.add(message.id)
+                          return next
+                        })
+                      }}
+                      onPauseCapture={() => {
+                        setPlayingMessageIds((current) => {
+                          if (!current.has(message.id)) return current
+                          const next = new Set(current)
+                          next.delete(message.id)
+                          return next
+                        })
+                      }}
+                    >
+                      {rowContent}
                     </div>
                   )
-                } else {
-                  const isUser = message.type === 'user'
-                  const bubbleType: 'user' | 'bot' = isUser ? 'user' : 'bot'
-                  const senderName = message.sender?.name || (isUser ? userName : botDisplayName)
-                  spacingClass = index === 0 ? 'pb-0.5' : sameGroup ? 'py-0.5' : 'pt-3 pb-0.5'
-                  rowContent = (
-                    <MessageBubble name={senderName} time={formatTime(message.timestamp)} outgoing={isUser} showMeta={!sameGroup}
-                      avatar={!sameGroup && <ConversationAvatar name={senderName} bot={!isUser} src={bubbleType === 'bot' ? botAvatarUrl : userAvatarUrl} />}>
-                      <RenderMessageContent message={message} />
-                    </MessageBubble>
-                  )
-                }
-
-                return (
-                  <div
-                    key={message.id}
-                    ref={(node) => {
-                      if (node) {
-                        rowVirtualizer.measureElement(node)
-                        messageRefs.current.set(message.id, node)
-                      } else {
-                        messageRefs.current.delete(message.id)
-                      }
-                    }}
-                    data-index={virtualRow.index}
-                    data-message-id={message.id}
-                    className={cn('absolute top-0 left-0 w-full', spacingClass)}
-                    style={{ transform: `translateY(${virtualRow.start}px)` }}
-                    onPlayCapture={() => {
-                      setPlayingMessageIds((current) => {
-                        if (current.has(message.id)) return current
-                        const next = new Set(current)
-                        next.add(message.id)
-                        return next
-                      })
-                    }}
-                    onPauseCapture={() => {
-                      setPlayingMessageIds((current) => {
-                        if (!current.has(message.id)) return current
-                        const next = new Set(current)
-                        next.delete(message.id)
-                        return next
-                      })
-                    }}
-                  >
-                    {rowContent}
-                  </div>
-                )
-              })}
+                })}
+              </div>
+              {runtimeStatus && (
+                <RuntimeStatusIndicator botDisplayName={botDisplayName} status={runtimeStatus} />
+              )}
+              <div ref={endRef} />
+              {/* 用于读屏 / 避免悬空 */}
+              <span className="sr-only" aria-live="polite">
+                {messages.length > 0 ? t('chat.sidebar.subtitle', { count: messages.length }) : ''}
+              </span>
             </div>
-            {runtimeStatus && (
-              <RuntimeStatusIndicator botDisplayName={botDisplayName} status={runtimeStatus} />
-            )}
-            <div ref={endRef} />
-            {/* 用于读屏 / 避免悬空 */}
-            <span className="sr-only" aria-live="polite">
-              {messages.length > 0 ? t('chat.sidebar.subtitle', { count: messages.length }) : ''}
-            </span>
-          </div>
-        </ChatScrollContext.Provider>
-      </ScrollArea>
-    </DataPanel>
+          </ChatScrollContext.Provider>
+        </ScrollArea>
+      </DataPanel>
     </ImageGalleryProvider>
   )
 })

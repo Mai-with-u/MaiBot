@@ -199,9 +199,7 @@ describe('ImagesTab 图片详情请求顺序', () => {
   })
 
   it('按聊天筛选重置页码并携带 chat_id 请求', async () => {
-    api.getChats.mockResolvedValue([
-      { chat_id: 'chat-1', chat_name: '测试读书会', asset_count: 3 },
-    ])
+    api.getChats.mockResolvedValue([{ chat_id: 'chat-1', chat_name: '测试读书会', asset_count: 3 }])
     renderTab()
 
     const trigger = await screen.findByRole('combobox', { name: '按聊天筛选' })

@@ -1,5 +1,10 @@
 import { TimeRangeTrack, TimeRangeTicks } from '@/components/ui/time-range-track'
-import { formatTalkTimeRange, getTimelineSegments, parseTalkTimeRange, type TimelineRange } from '@/lib/time-range'
+import {
+  formatTalkTimeRange,
+  getTimelineSegments,
+  parseTalkTimeRange,
+  type TimelineRange,
+} from '@/lib/time-range'
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 
 import {
@@ -18,7 +23,14 @@ import {
 
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
 import { Button } from '@/components/ui/button'
 import {
   Command,
@@ -51,7 +63,12 @@ import { Slider } from '@/components/ui/slider'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { fieldTitleClassName } from '@/components/dynamic-form/fieldStyle'
-import { getChatStreams, resolveChatTargets, type ChatStream, type ChatTargetResolveRequest } from '@/lib/chat-management-api'
+import {
+  getChatStreams,
+  resolveChatTargets,
+  type ChatStream,
+  type ChatTargetResolveRequest,
+} from '@/lib/chat-management-api'
 import { formatChatDisplayName } from '@/lib/chat-display'
 import { getBotConfigCached } from '@/lib/config-api'
 import {
@@ -321,7 +338,7 @@ const buildDefinedPlatformOptions = (config: Record<string, unknown>): PlatformS
 
 const withCurrentPlatformOption = (
   options: PlatformSelectOption[],
-  currentPlatform: string,
+  currentPlatform: string
 ): PlatformSelectOption[] => {
   const normalizedPlatform = currentPlatform.trim()
   if (!normalizedPlatform || options.some((option) => option.value === normalizedPlatform)) {
@@ -403,7 +420,7 @@ const resolveLearningScopeKind = (item: Record<string, unknown>): LearningScopeK
 
 const resolveLearningPlatformValue = (
   item: Record<string, unknown>,
-  platformOptions: PlatformSelectOption[],
+  platformOptions: PlatformSelectOption[]
 ) => {
   const platform = normalizeSpecialTextValue(item.platform)
   if (platform && platform !== '*') {
@@ -415,7 +432,7 @@ const resolveLearningPlatformValue = (
 const buildLearningRulePatch = (
   scopeKind: LearningScopeKind,
   item: Record<string, unknown>,
-  platformOptions: PlatformSelectOption[],
+  platformOptions: PlatformSelectOption[]
 ) => {
   const platform = resolveLearningPlatformValue(item, platformOptions)
   const itemId = normalizeSpecialTextValue(item.item_id)
@@ -469,7 +486,9 @@ const chatStreamTargetId = (chat: ChatStream) => {
 
 const chatStreamOptionKey = (chat: ChatStream) => {
   const targetId = chatStreamTargetId(chat)
-  return [chat.platform, targetId, chat.chat_type].map((value) => encodeURIComponent(value)).join('::')
+  return [chat.platform, targetId, chat.chat_type]
+    .map((value) => encodeURIComponent(value))
+    .join('::')
 }
 
 const expressionTargetOptionKey = (target: ExpressionGroupTarget) => {
@@ -477,7 +496,9 @@ const expressionTargetOptionKey = (target: ExpressionGroupTarget) => {
     normalizeSpecialTextValue(target.platform),
     normalizeSpecialTextValue(target.item_id),
     target.rule_type,
-  ].map((value) => encodeURIComponent(value)).join('::')
+  ]
+    .map((value) => encodeURIComponent(value))
+    .join('::')
 }
 
 const chatStreamTypeLabel = (chatType: string) => {
@@ -486,7 +507,10 @@ const chatStreamTypeLabel = (chatType: string) => {
 
 const chatStreamSelectLabel = (chat: ChatStream) => {
   const targetId = chatStreamTargetId(chat)
-  const name = formatChatDisplayName(chat.display_name || targetId || chat.session_id, chat.account_id)
+  const name = formatChatDisplayName(
+    chat.display_name || targetId || chat.session_id,
+    chat.account_id
+  )
   return `${name} · ${chatStreamTypeLabel(chat.chat_type)} · ${chat.platform}:${targetId}`
 }
 
@@ -518,7 +542,7 @@ const normalizeSharedMemoryChatStreams = (chats: ChatStream[]) => {
 
 const resolveGroupPlatformValue = (
   target: ExpressionGroupTarget,
-  platformOptions: PlatformSelectOption[],
+  platformOptions: PlatformSelectOption[]
 ) => {
   const platform = normalizeSpecialTextValue(target.platform)
   if (platform && platform !== '*') {
@@ -530,7 +554,7 @@ const resolveGroupPlatformValue = (
 const buildGroupTargetPatch = (
   scopeKind: GroupScopeKind,
   target: ExpressionGroupTarget,
-  platformOptions: PlatformSelectOption[],
+  platformOptions: PlatformSelectOption[]
 ) => {
   const platform = resolveGroupPlatformValue(target, platformOptions)
   const itemId = normalizeSpecialTextValue(target.item_id)
@@ -570,12 +594,10 @@ function LearningPlatformControl({
 
   if (usePlatformSelect) {
     return (
-      <Select
-        disabled={choices.length === 0}
-        value={value}
-        onValueChange={onChange}
-      >
-        <SelectTrigger className={`h-8 min-w-0 ${invalid ? 'border-destructive focus:ring-destructive' : ''}`}>
+      <Select disabled={choices.length === 0} value={value} onValueChange={onChange}>
+        <SelectTrigger
+          className={`h-8 min-w-0 ${invalid ? 'border-destructive focus:ring-destructive' : ''}`}
+        >
           <SelectValue placeholder={choices.length > 0 ? '选择平台' : '未定义平台'} />
         </SelectTrigger>
         <SelectContent>
@@ -612,14 +634,22 @@ let chatTargetResolutionQueue: Array<{
 }> = []
 let chatTargetResolutionTimer: number | null = null
 
-const chatTargetResolutionKey = (platform: string, itemId: string, ruleType: ExpressionRuleType) => {
+const chatTargetResolutionKey = (
+  platform: string,
+  itemId: string,
+  ruleType: ExpressionRuleType
+) => {
   return `${platform}\u0000${itemId}\u0000${ruleType}`
 }
 
 function enqueueChatTargetResolution(
-  request: ChatTargetResolveRequest,
+  request: ChatTargetResolveRequest
 ): Promise<ChatTargetResolutionState> {
-  const key = chatTargetResolutionKey(request.platform, request.item_id, request.rule_type as ExpressionRuleType)
+  const key = chatTargetResolutionKey(
+    request.platform,
+    request.item_id,
+    request.rule_type as ExpressionRuleType
+  )
   const cachedState = CHAT_TARGET_RESOLUTION_CACHE.get(key)
   if (cachedState) {
     return Promise.resolve(cachedState)
@@ -669,7 +699,7 @@ function useExactChatTargetResolution(
   platform: string,
   itemId: string,
   ruleType: ExpressionRuleType,
-  enabled: boolean,
+  enabled: boolean
 ): ChatTargetResolutionState {
   const [state, setState] = useState<ChatTargetResolutionState>({ status: 'idle' })
 
@@ -711,22 +741,18 @@ function useExactChatTargetResolution(
   return state
 }
 
-function ChatTargetResolutionPreview({
-  state,
-}: {
-  state: ChatTargetResolutionState
-}) {
+function ChatTargetResolutionPreview({ state }: { state: ChatTargetResolutionState }) {
   if (state.status === 'idle') {
     return null
   }
 
   if (state.status === 'loading') {
-    return <div className="text-xs text-muted-foreground">正在验证聊天流...</div>
+    return <div className="text-muted-foreground text-xs">正在验证聊天流...</div>
   }
 
   if (state.status === 'missing') {
     return (
-      <div className="flex items-center gap-1.5 text-xs text-destructive">
+      <div className="text-destructive flex items-center gap-1.5 text-xs">
         <AlertCircle className="h-3.5 w-3.5" />
         无效的聊天流
       </div>
@@ -735,7 +761,7 @@ function ChatTargetResolutionPreview({
 
   if (state.status === 'error') {
     return (
-      <div className="flex items-center gap-1.5 text-xs text-destructive">
+      <div className="text-destructive flex items-center gap-1.5 text-xs">
         <AlertCircle className="h-3.5 w-3.5" />
         聊天流验证失败
       </div>
@@ -750,20 +776,25 @@ function ChatTargetResolutionPreview({
 }
 
 function ResolvedChatTargetInfo({ chat }: { chat: ChatStream }) {
-  const targetId = chat.chat_type === 'group' ? chat.group_id || chat.target_id : chat.user_id || chat.target_id
-  const avatarUrl = useResolvedAvatarUrl(chat.platform, targetId, chat.chat_type === 'group' ? 'group' : 'user')
+  const targetId =
+    chat.chat_type === 'group' ? chat.group_id || chat.target_id : chat.user_id || chat.target_id
+  const avatarUrl = useResolvedAvatarUrl(
+    chat.platform,
+    targetId,
+    chat.chat_type === 'group' ? 'group' : 'user'
+  )
   const fallbackText = (chat.display_name || targetId || chat.platform || '?').slice(0, 1)
 
   return (
-    <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+    <div className="text-muted-foreground flex min-w-0 items-center gap-2 text-xs">
       <Avatar className="h-5 w-5">
         {avatarUrl && <AvatarImage src={avatarUrl} alt={`${chat.display_name} 的头像`} />}
         <AvatarFallback className="text-xs">{fallbackText}</AvatarFallback>
       </Avatar>
-      <span className="min-w-0 truncate text-foreground">
+      <span className="text-foreground min-w-0 truncate">
         {formatChatDisplayName(chat.display_name, chat.account_id)}
       </span>
-      <span className="shrink-0 font-mono text-xs text-muted-foreground">
+      <span className="text-muted-foreground shrink-0 font-mono text-xs">
         {chat.platform}:{chat.target_id}
       </span>
     </div>
@@ -787,8 +818,9 @@ function LearningScopeFields({
 }) {
   const platform = normalizeSpecialTextValue(item.platform)
   const itemId = normalizeSpecialTextValue(item.item_id)
-  const platformValue = platform && platform !== '*' ? platform : platformOptions[0]?.value ?? ''
-  const invalidChatTarget = chatTargetState.status === 'missing' || chatTargetState.status === 'error'
+  const platformValue = platform && platform !== '*' ? platform : (platformOptions[0]?.value ?? '')
+  const invalidChatTarget =
+    chatTargetState.status === 'missing' || chatTargetState.status === 'error'
 
   if (scopeKind === 'default' || scopeKind === 'global') {
     return null
@@ -797,7 +829,9 @@ function LearningScopeFields({
   if (scopeKind === 'target') {
     return (
       <div className="flex min-w-0 items-center gap-2">
-        <Label className="shrink-0 whitespace-nowrap text-xs leading-none text-muted-foreground">聊天流 ID</Label>
+        <Label className="text-muted-foreground shrink-0 text-xs leading-none whitespace-nowrap">
+          聊天流 ID
+        </Label>
         <Input
           className="h-8 w-40 min-w-0 font-mono"
           value={itemId === '*' ? '' : itemId}
@@ -812,7 +846,15 @@ function LearningScopeFields({
     <div className="min-w-0 space-y-1.5">
       <div className="flex min-w-0 flex-wrap items-center gap-3">
         <div className="flex min-w-0 items-center gap-2">
-          <Label className={scopeKind === 'chat' ? 'shrink-0 whitespace-nowrap text-xs leading-none text-muted-foreground' : 'sr-only'}>平台</Label>
+          <Label
+            className={
+              scopeKind === 'chat'
+                ? 'text-muted-foreground shrink-0 text-xs leading-none whitespace-nowrap'
+                : 'sr-only'
+            }
+          >
+            平台
+          </Label>
           <div className="w-28 min-w-0">
             <LearningPlatformControl
               invalid={invalidChatTarget}
@@ -825,7 +867,9 @@ function LearningScopeFields({
         </div>
         {scopeKind === 'chat' && (
           <div className="flex min-w-0 items-center gap-2">
-            <Label className="shrink-0 whitespace-nowrap text-xs leading-none text-muted-foreground">聊天流 ID</Label>
+            <Label className="text-muted-foreground shrink-0 text-xs leading-none whitespace-nowrap">
+              聊天流 ID
+            </Label>
             <Input
               className={`h-8 w-40 min-w-0 font-mono ${invalidChatTarget ? 'border-destructive focus-visible:ring-destructive' : ''}`}
               value={itemId === '*' ? '' : itemId}
@@ -856,8 +900,10 @@ function GroupScopeFields({
 }) {
   const platform = normalizeSpecialTextValue(target.platform)
   const itemId = normalizeSpecialTextValue(target.item_id)
-  const platformValue = platform && platform !== '*' ? platform : platformOptions[0]?.value ?? 'qq'
-  const invalidChatTarget = chatTargetState.status === 'missing' || chatTargetState.status === 'error'
+  const platformValue =
+    platform && platform !== '*' ? platform : (platformOptions[0]?.value ?? 'qq')
+  const invalidChatTarget =
+    chatTargetState.status === 'missing' || chatTargetState.status === 'error'
 
   if (scopeKind === 'global') {
     return null
@@ -866,7 +912,9 @@ function GroupScopeFields({
   if (scopeKind === 'target') {
     return (
       <div className="flex min-w-0 items-center gap-2">
-        <Label className="shrink-0 whitespace-nowrap text-xs leading-none text-muted-foreground">聊天流 ID</Label>
+        <Label className="text-muted-foreground shrink-0 text-xs leading-none whitespace-nowrap">
+          聊天流 ID
+        </Label>
         <Input
           className="h-8 w-40 min-w-0 font-mono"
           value={itemId === '*' ? '' : itemId}
@@ -881,7 +929,9 @@ function GroupScopeFields({
     <div className="min-w-0 space-y-1.5">
       <div className="flex min-w-0 flex-wrap items-center gap-3">
         <div className="flex min-w-0 items-center gap-2">
-          <Label className="shrink-0 whitespace-nowrap text-xs leading-none text-muted-foreground">平台</Label>
+          <Label className="text-muted-foreground shrink-0 text-xs leading-none whitespace-nowrap">
+            平台
+          </Label>
           <div className="w-28 min-w-0">
             <LearningPlatformControl
               invalid={invalidChatTarget}
@@ -894,7 +944,9 @@ function GroupScopeFields({
         </div>
         {scopeKind === 'chat' && (
           <div className="flex min-w-0 items-center gap-2">
-            <Label className="shrink-0 whitespace-nowrap text-xs leading-none text-muted-foreground">聊天流 ID</Label>
+            <Label className="text-muted-foreground shrink-0 text-xs leading-none whitespace-nowrap">
+              聊天流 ID
+            </Label>
             <Input
               className={`h-8 w-40 min-w-0 font-mono ${invalidChatTarget ? 'border-destructive focus-visible:ring-destructive' : ''}`}
               value={itemId === '*' ? '' : itemId}
@@ -944,10 +996,13 @@ function SharedMemoryChatStreamSelect({
   const allPrivateChats = matchedChats.filter((chat) => chat.chat_type === 'private')
   const groups = allGroups.slice(0, resultLimit)
   const privateChats = allPrivateChats.slice(0, resultLimit)
-  const isResultLimited = groups.length < allGroups.length || privateChats.length < allPrivateChats.length
+  const isResultLimited =
+    groups.length < allGroups.length || privateChats.length < allPrivateChats.length
 
   const renderOption = (chat: ChatStream) => {
-    const selected = selectedChat ? chatStreamOptionKey(selectedChat) === chatStreamOptionKey(chat) : false
+    const selected = selectedChat
+      ? chatStreamOptionKey(selectedChat) === chatStreamOptionKey(chat)
+      : false
     return (
       <CommandItem
         key={chatStreamOptionKey(chat)}
@@ -970,7 +1025,7 @@ function SharedMemoryChatStreamSelect({
 
   return (
     <div className="flex min-w-0 items-center gap-2">
-      <Label className="shrink-0 whitespace-nowrap text-xs leading-none text-muted-foreground">
+      <Label className="text-muted-foreground shrink-0 text-xs leading-none whitespace-nowrap">
         选择群聊/私聊
       </Label>
       <Popover open={open} onOpenChange={setOpen}>
@@ -986,11 +1041,14 @@ function SharedMemoryChatStreamSelect({
             {selectedChat ? (
               <span className="min-w-0 truncate">{chatStreamSelectLabel(selectedChat)}</span>
             ) : (
-              <span className="min-w-0 truncate text-muted-foreground">
+              <span className="text-muted-foreground min-w-0 truncate">
                 {chats.length > 0 ? '搜索或选择已知聊天流' : '暂无已知聊天流'}
               </span>
             )}
-            <ChevronsUpDown strokeWidth={1.75} className="size-3.5 shrink-0 text-muted-foreground/70" />
+            <ChevronsUpDown
+              strokeWidth={1.75}
+              className="text-muted-foreground/70 size-3.5 shrink-0"
+            />
           </Button>
         </PopoverTrigger>
         <PopoverContent
@@ -1007,17 +1065,13 @@ function SharedMemoryChatStreamSelect({
             <CommandList className="max-h-[280px]">
               <CommandEmpty>未找到匹配的聊天流</CommandEmpty>
               {groups.length > 0 && (
-                <CommandGroup heading="群聊">
-                  {groups.map(renderOption)}
-                </CommandGroup>
+                <CommandGroup heading="群聊">{groups.map(renderOption)}</CommandGroup>
               )}
               {privateChats.length > 0 && (
-                <CommandGroup heading="私聊">
-                  {privateChats.map(renderOption)}
-                </CommandGroup>
+                <CommandGroup heading="私聊">{privateChats.map(renderOption)}</CommandGroup>
               )}
               {isResultLimited && (
-                <div className="border-t px-3 py-2 text-xs text-muted-foreground">
+                <div className="text-muted-foreground border-t px-3 py-2 text-xs">
                   群聊和私聊各最多显示 {resultLimit} 个匹配项，请输入关键词缩小范围。
                 </div>
               )}
@@ -1040,10 +1094,10 @@ function ChatTargetFields({
   const itemId = normalizeSpecialTextValue(target.item_id)
 
   return (
-    <div className="rounded-md border bg-muted/20 p-2.5">
+    <div className="bg-muted/20 rounded-md border p-2.5">
       <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(8rem,0.8fr)_minmax(10rem,1fr)_minmax(8rem,0.7fr)]">
         <div className="min-w-0 space-y-1">
-          <Label className="text-xs leading-none text-muted-foreground">平台</Label>
+          <Label className="text-muted-foreground text-xs leading-none">平台</Label>
           <Input
             className="h-8 min-w-0"
             value={platform}
@@ -1052,7 +1106,7 @@ function ChatTargetFields({
           />
         </div>
         <div className="min-w-0 space-y-1">
-          <Label className="text-xs leading-none text-muted-foreground">群号或用户 ID</Label>
+          <Label className="text-muted-foreground text-xs leading-none">群号或用户 ID</Label>
           <Input
             className="h-8 min-w-0 font-mono"
             value={itemId === '*' ? '' : itemId}
@@ -1061,7 +1115,7 @@ function ChatTargetFields({
           />
         </div>
         <div className="min-w-0 space-y-1">
-          <Label className="text-xs leading-none text-muted-foreground">聊天类型</Label>
+          <Label className="text-muted-foreground text-xs leading-none">聊天类型</Label>
           <Select
             value={target.rule_type}
             onValueChange={(value) => onChange({ rule_type: normalizeExpressionRuleType(value) })}
@@ -1103,11 +1157,14 @@ function AddTargetScopeDialog<TScopeKind extends string>({
 }) {
   const [selectedScope, setSelectedScope] = useState<TScopeKind>(defaultScope)
   const [ruleType, setRuleType] = useState<ExpressionRuleType>('group')
-  const fallbackScope = scopeOptions.find((option) => option.kind === defaultScope)?.kind ?? scopeOptions[0]?.kind
+  const fallbackScope =
+    scopeOptions.find((option) => option.kind === defaultScope)?.kind ?? scopeOptions[0]?.kind
   if (fallbackScope === undefined) {
     throw new Error('聊天流范围选择器至少需要一个可选范围')
   }
-  const activeScope = scopeOptions.some((option) => option.kind === selectedScope) ? selectedScope : fallbackScope
+  const activeScope = scopeOptions.some((option) => option.kind === selectedScope)
+    ? selectedScope
+    : fallbackScope
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -1122,7 +1179,7 @@ function AddTargetScopeDialog<TScopeKind extends string>({
               <button
                 key={option.kind}
                 type="button"
-                className={`rounded-md border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`focus-visible:ring-ring rounded-md border p-3 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none ${
                   activeScope === option.kind
                     ? 'border-primary bg-primary text-primary-foreground'
                     : 'bg-muted/20 hover:bg-muted/40'
@@ -1130,13 +1187,20 @@ function AddTargetScopeDialog<TScopeKind extends string>({
                 onClick={() => setSelectedScope(option.kind)}
               >
                 <span className="block text-sm font-semibold">{option.title}</span>
-                <span className="mt-1 block text-xs leading-5 opacity-75">{option.description}</span>
+                <span className="mt-1 block text-xs leading-5 opacity-75">
+                  {option.description}
+                </span>
               </button>
             ))}
           </div>
           <div className="max-w-40 space-y-1">
-            <Label className="text-xs leading-none text-muted-foreground">聊天类型</Label>
-            <Select value={ruleType} onValueChange={(nextRuleType) => setRuleType(normalizeExpressionRuleType(nextRuleType))}>
+            <Label className="text-muted-foreground text-xs leading-none">聊天类型</Label>
+            <Select
+              value={ruleType}
+              onValueChange={(nextRuleType) =>
+                setRuleType(normalizeExpressionRuleType(nextRuleType))
+              }
+            >
               <SelectTrigger className="h-8">
                 <SelectValue />
               </SelectTrigger>
@@ -1239,8 +1303,13 @@ function LearningRuleItem({
     scopeKindOverride === 'chat'
       ? `${platform || '留空'}:${itemId && itemId !== '*' ? itemId : '待填写聊天流'}`
       : learningScopeLabel(item)
-  const platformValue = platform && platform !== '*' ? platform : platformOptions[0]?.value ?? ''
-  const chatTargetState = useExactChatTargetResolution(platformValue, itemId, ruleType, scopeKind === 'chat')
+  const platformValue = platform && platform !== '*' ? platform : (platformOptions[0]?.value ?? '')
+  const chatTargetState = useExactChatTargetResolution(
+    platformValue,
+    itemId,
+    ruleType,
+    scopeKind === 'chat'
+  )
   const updateScopeField = (fieldName: string, fieldValue: unknown) => {
     onItemFieldChange(index, fieldName, fieldValue)
   }
@@ -1287,7 +1356,7 @@ function LearningRuleItem({
           type="button"
           size="icon"
           variant="ghost"
-          className="h-7 w-7 text-destructive hover:text-destructive"
+          className="text-destructive hover:text-destructive h-7 w-7"
           aria-label={`删除学习规则 ${index + 1}`}
           title="删除"
           onClick={() => onRemoveItem(index)}
@@ -1309,7 +1378,9 @@ function LearningRuleEditor({
 }: LearningRuleEditorProps) {
   const [definedPlatformOptions, setDefinedPlatformOptions] = useState<PlatformSelectOption[]>([])
   const [showAddDialog, setShowAddDialog] = useState(false)
-  const [scopeKindOverrides, setScopeKindOverrides] = useState<Record<number, LearningScopeKind>>({})
+  const [scopeKindOverrides, setScopeKindOverrides] = useState<Record<number, LearningScopeKind>>(
+    {}
+  )
 
   useEffect(() => {
     if (!usePlatformSelect) {
@@ -1333,10 +1404,7 @@ function LearningRuleEditor({
   }, [usePlatformSelect])
 
   const getPlatformOptions = (platform: unknown) =>
-    withCurrentPlatformOption(
-      definedPlatformOptions,
-      typeof platform === 'string' ? platform : '',
-    )
+    withCurrentPlatformOption(definedPlatformOptions, typeof platform === 'string' ? platform : '')
   const createLearningRule = (scopeKind: LearningScopeKind, ruleType: ExpressionRuleType) => {
     const baseRule = {
       type: ruleType,
@@ -1376,7 +1444,7 @@ function LearningRuleEditor({
   return (
     <div className="space-y-2">
       {items.length === 0 ? (
-        <div className="rounded-md border border-dashed bg-muted/30 px-4 py-5 text-center text-sm text-muted-foreground">
+        <div className="bg-muted/30 text-muted-foreground rounded-md border border-dashed px-4 py-5 text-center text-sm">
           {emptyText}
         </div>
       ) : (
@@ -1388,7 +1456,9 @@ function LearningRuleEditor({
               <TableHead className="w-[22rem]">平台</TableHead>
               <TableHead className="w-24">使用</TableHead>
               <TableHead className="w-24">学习</TableHead>
-              <TableHead className="w-14"><span className="sr-only">操作</span></TableHead>
+              <TableHead className="w-14">
+                <span className="sr-only">操作</span>
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -1418,11 +1488,7 @@ function LearningRuleEditor({
         <Plus className="mr-1 h-4 w-4" />
         添加学习规则
       </Button>
-      <AddLearningRuleDialog
-        open={showAddDialog}
-        onAdd={addRule}
-        onOpenChange={setShowAddDialog}
-      />
+      <AddLearningRuleDialog open={showAddDialog} onAdd={addRule} onOpenChange={setShowAddDialog} />
     </div>
   )
 }
@@ -1447,20 +1513,37 @@ function ExpressionGroupMemberItem({
   member: ExpressionGroupTarget
   memberIndex: number
   onRemoveMember: (groupIndex: number, memberIndex: number) => void
-  onUpdateMember: (groupIndex: number, memberIndex: number, patch: Partial<ExpressionGroupTarget>) => void
+  onUpdateMember: (
+    groupIndex: number,
+    memberIndex: number,
+    patch: Partial<ExpressionGroupTarget>
+  ) => void
   platformOptions: PlatformSelectOption[]
   scopeKind: GroupScopeKind
   usePlatformSelect: boolean
 }) {
   const platform = normalizeSpecialTextValue(member.platform)
   const itemId = normalizeSpecialTextValue(member.item_id)
-  const platformValue = platform && platform !== '*' ? platform : platformOptions[0]?.value ?? 'qq'
-  const chatTargetState = useExactChatTargetResolution(platformValue, itemId, member.rule_type, scopeKind === 'chat')
-  const sharedMemoryChat = isSharedMemoryGroup ? findSharedMemoryChatStream(chatStreamOptions, member) : undefined
+  const platformValue =
+    platform && platform !== '*' ? platform : (platformOptions[0]?.value ?? 'qq')
+  const chatTargetState = useExactChatTargetResolution(
+    platformValue,
+    itemId,
+    member.rule_type,
+    scopeKind === 'chat'
+  )
+  const sharedMemoryChat = isSharedMemoryGroup
+    ? findSharedMemoryChatStream(chatStreamOptions, member)
+    : undefined
   const hasSharedMemoryTarget = isSharedMemoryGroup && Boolean(platform && itemId)
-  const unmatchedSharedMemoryTarget = isSharedMemoryGroup && hasSharedMemoryTarget && !sharedMemoryChat
-  const unmatchedSharedMemoryTargetKey = unmatchedSharedMemoryTarget ? expressionTargetOptionKey(member) : ''
-  const [openedUnmatchedTargetKey, setOpenedUnmatchedTargetKey] = useState(unmatchedSharedMemoryTargetKey)
+  const unmatchedSharedMemoryTarget =
+    isSharedMemoryGroup && hasSharedMemoryTarget && !sharedMemoryChat
+  const unmatchedSharedMemoryTargetKey = unmatchedSharedMemoryTarget
+    ? expressionTargetOptionKey(member)
+    : ''
+  const [openedUnmatchedTargetKey, setOpenedUnmatchedTargetKey] = useState(
+    unmatchedSharedMemoryTargetKey
+  )
   const [manualEditing, setManualEditing] = useState(unmatchedSharedMemoryTarget)
   const showSharedMemoryManualFields = isSharedMemoryGroup && manualEditing
 
@@ -1479,9 +1562,7 @@ function ExpressionGroupMemberItem({
   const updateScopeField = (patch: Partial<ExpressionGroupTarget>) => {
     onUpdateMember(groupIndex, memberIndex, {
       ...patch,
-      ...(patch.platform !== undefined && scopeKind === 'platform'
-        ? { item_id: '*' }
-        : {}),
+      ...(patch.platform !== undefined && scopeKind === 'platform' ? { item_id: '*' } : {}),
       ...(patch.item_id !== undefined &&
       scopeKind === 'chat' &&
       (!normalizeSpecialTextValue(member.platform) || member.platform === '*')
@@ -1491,7 +1572,7 @@ function ExpressionGroupMemberItem({
   }
 
   return (
-    <div className="space-y-2 rounded-md bg-background/80 px-2.5 py-2">
+    <div className="bg-background/80 space-y-2 rounded-md px-2.5 py-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {isSharedMemoryGroup ? (
@@ -1503,13 +1584,13 @@ function ExpressionGroupMemberItem({
                 <Badge variant="secondary" className="px-1.5 py-0 text-xs">
                   {chatStreamTypeLabel(sharedMemoryChat.chat_type)}
                 </Badge>
-                <span className="max-w-[18rem] truncate font-mono text-xs text-muted-foreground">
+                <span className="text-muted-foreground max-w-[18rem] truncate font-mono text-xs">
                   {sharedMemoryChat.platform}:{chatStreamTargetId(sharedMemoryChat)}
                 </span>
               </>
             ) : (
               <>
-                <span className="truncate text-sm font-semibold text-muted-foreground">
+                <span className="text-muted-foreground truncate text-sm font-semibold">
                   {hasSharedMemoryTarget ? `${platform}:${itemId}` : '未选择聊天流'}
                 </span>
                 <Badge variant="secondary" className="px-1.5 py-0 text-xs">
@@ -1519,9 +1600,7 @@ function ExpressionGroupMemberItem({
             )
           ) : (
             <>
-              <span className="truncate text-sm font-semibold">
-                {groupScopeLabel(member)}
-              </span>
+              <span className="truncate text-sm font-semibold">{groupScopeLabel(member)}</span>
               <Badge variant="secondary" className="px-1.5 py-0 text-xs">
                 {ruleTypeLabel(member.rule_type)}
               </Badge>
@@ -1533,7 +1612,7 @@ function ExpressionGroupMemberItem({
           type="button"
           size="icon"
           variant="ghost"
-          className="h-7 w-7 text-destructive hover:text-destructive"
+          className="text-destructive hover:text-destructive h-7 w-7"
           aria-label={`删除${groupLabel} ${groupIndex + 1} 的成员 ${memberIndex + 1}`}
           title="删除成员"
           onClick={() => onRemoveMember(groupIndex, memberIndex)}
@@ -1566,14 +1645,11 @@ function ExpressionGroupMemberItem({
             </Button>
           </div>
           {showSharedMemoryManualFields && (
-            <SharedMemoryManualFields
-              target={member}
-              onChange={updateScopeField}
-            />
+            <SharedMemoryManualFields target={member} onChange={updateScopeField} />
           )}
         </div>
       ) : scopeKind === 'global' ? (
-        <div className="rounded-md border bg-background/70 px-2.5 py-2 text-xs text-muted-foreground">
+        <div className="bg-background/70 text-muted-foreground rounded-md border px-2.5 py-2 text-xs">
           当前范围不需要填写平台或聊天流 ID。
         </div>
       ) : (
@@ -1592,7 +1668,9 @@ function ExpressionGroupMemberItem({
 
 const fullDaySegment = (): TimelineSegment => ({ left: 0, width: 100 })
 
-const parseTalkTimeSegments = (time: string): { invalid: boolean; label: string; segments: TimelineSegment[] } => {
+const parseTalkTimeSegments = (
+  time: string
+): { invalid: boolean; label: string; segments: TimelineSegment[] } => {
   const normalizedTime = time.trim()
   if (!normalizedTime) {
     return { invalid: false, label: '兜底', segments: [fullDaySegment()] }
@@ -1703,7 +1781,7 @@ const groupTalkTimelineItems = (items: TalkRuleTimelineItem[]): TalkRuleTimeline
 
 const createTalkRuleForGroup = (
   group: Pick<TalkRuleTimelineGroup, 'itemId' | 'platform' | 'ruleType'>,
-  time: string,
+  time: string
 ) => ({
   platform: group.platform,
   item_id: group.itemId,
@@ -1714,7 +1792,7 @@ const createTalkRuleForGroup = (
 
 const normalizeTalkRuleItems = (
   items: Record<string, unknown>[],
-  context?: { addedIndex?: number; changedIndex?: number; changedField?: string },
+  context?: { addedIndex?: number; changedIndex?: number; changedField?: string }
 ) => {
   if (context?.changedField === 'enabled') return items
   const preferredIndex = context?.changedIndex ?? context?.addedIndex
@@ -1753,7 +1831,7 @@ const normalizeTalkRuleItems = (
           ...item,
           time: '00:00-23:59',
         }
-      : item,
+      : item
   )
 }
 
@@ -1771,11 +1849,17 @@ const moveTalkRuleItem = (items: Record<string, unknown>[], fromIndex: number, t
   return nextItems
 }
 
-const TALK_TRACK_GRID_CLASS = 'grid grid-cols-[7.5rem_minmax(14rem,1fr)_8.5rem_auto] items-center gap-3'
+const TALK_TRACK_GRID_CLASS =
+  'grid grid-cols-[7.5rem_minmax(14rem,1fr)_8.5rem_auto] items-center gap-3'
 
 function TalkGroupTargetLabel({ group }: { group: TalkRuleTimelineGroup }) {
   const target = platformLabel({ platform: group.platform, item_id: group.itemId })
-  const { session } = useExactChatTargetResolution(group.platform, group.itemId, 'group', group.scopeLabel === '精确')
+  const { session } = useExactChatTargetResolution(
+    group.platform,
+    group.itemId,
+    'group',
+    group.scopeLabel === '精确'
+  )
   return (
     <span className="min-w-0 truncate text-sm font-semibold" title={target}>
       {session ? formatChatDisplayName(session.display_name, session.account_id) : target}
@@ -1785,7 +1869,7 @@ function TalkGroupTargetLabel({ group }: { group: TalkRuleTimelineGroup }) {
 
 function TalkEmptyState({ text }: { text: string }) {
   return (
-    <div className="rounded-md border border-dashed border-muted-foreground/25 p-6 text-center text-sm text-muted-foreground">
+    <div className="border-muted-foreground/25 text-muted-foreground rounded-md border border-dashed p-6 text-center text-sm">
       {text}
     </div>
   )
@@ -1805,7 +1889,7 @@ function TalkValueTimelineOverview({
   onItemFieldChange: (index: number, fieldName: string, fieldValue: unknown) => void
   onItemsChange: (
     items: Record<string, unknown>[],
-    context?: { addedIndex?: number; changedIndex?: number },
+    context?: { addedIndex?: number; changedIndex?: number }
   ) => void
   onRemoveItem: (index: number) => void
 }) {
@@ -1832,7 +1916,7 @@ function TalkValueTimelineOverview({
   return (
     <div className="overflow-x-auto">
       <div className="min-w-[600px]">
-        <div className={`${TALK_TRACK_GRID_CLASS} pb-1.5 text-xs text-muted-foreground`}>
+        <div className={`${TALK_TRACK_GRID_CLASS} text-muted-foreground pb-1.5 text-xs`}>
           <div>时段</div>
           <TimeRangeTicks />
           <div>频率</div>
@@ -1843,7 +1927,7 @@ function TalkValueTimelineOverview({
             <section key={group.key} className="py-2.5" aria-label={group.label}>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pb-1">
                 <TalkGroupTargetLabel group={group} />
-                <span className="text-xs text-muted-foreground">{group.scopeLabel}</span>
+                <span className="text-muted-foreground text-xs">{group.scopeLabel}</span>
                 <div className="ml-auto flex gap-1">
                   <Button
                     type="button"
@@ -1897,7 +1981,7 @@ function TalkValueTimelineOverview({
                       type="button"
                       draggable={Boolean(item.range)}
                       disabled={!item.range}
-                      className="inline-flex h-6 w-4 shrink-0 items-center justify-center text-muted-foreground transition-colors hover:text-foreground disabled:cursor-default disabled:opacity-0"
+                      className="text-muted-foreground hover:text-foreground inline-flex h-6 w-4 shrink-0 items-center justify-center transition-colors disabled:cursor-default disabled:opacity-0"
                       aria-label={`拖动${group.label}轨道 ${trackIndex + 1} 调整顺序`}
                       onDragEnd={() => {
                         draggingTrackRef.current = null
@@ -1918,15 +2002,25 @@ function TalkValueTimelineOverview({
                     </button>
                     <span
                       className={`truncate font-mono text-xs ${item.invalidTime ? 'text-destructive' : 'text-muted-foreground'}`}
-                      title={item.range && item.range.start > item.range.end ? `${item.timeLabel}（跨夜）` : item.timeLabel}
+                      title={
+                        item.range && item.range.start > item.range.end
+                          ? `${item.timeLabel}（跨夜）`
+                          : item.timeLabel
+                      }
                     >
                       {item.timeLabel}
                     </span>
                   </div>
-                  <TimeRangeTrack range={item.range} segments={item.segments}
-                    disabled={item.invalidTime} label={`${group.label}轨道 ${trackIndex + 1} `}
+                  <TimeRangeTrack
+                    range={item.range}
+                    segments={item.segments}
+                    disabled={item.invalidTime}
+                    label={`${group.label}轨道 ${trackIndex + 1} `}
                     colorClassName={`${talkValueColor(item.value)} ${item.invalidTime || !item.enabled ? 'opacity-35' : 'opacity-85'}`}
-                    onChange={(next) => onItemFieldChange(item.index, 'time', formatTalkTimeRange(next))} />
+                    onChange={(next) =>
+                      onItemFieldChange(item.index, 'time', formatTalkTimeRange(next))
+                    }
+                  />
                   <Slider
                     value={[item.value]}
                     min={0}
@@ -1940,13 +2034,15 @@ function TalkValueTimelineOverview({
                     <Switch
                       checked={item.enabled}
                       aria-label={`启用${group.label}轨道 ${trackIndex + 1}`}
-                      onCheckedChange={(enabled) => onItemFieldChange(item.index, 'enabled', enabled)}
+                      onCheckedChange={(enabled) =>
+                        onItemFieldChange(item.index, 'enabled', enabled)
+                      }
                     />
                     <Button
                       type="button"
                       size="icon"
                       variant="ghost"
-                      className="h-7 w-7 text-destructive hover:text-destructive"
+                      className="text-destructive hover:text-destructive h-7 w-7"
                       aria-label={`删除${group.label} 轨道 ${trackIndex + 1}`}
                       onClick={() => onRemoveItem(item.index)}
                     >
@@ -1975,7 +2071,7 @@ function TalkValueGroupedRuleEditor({
   onItemFieldChange: (index: number, fieldName: string, fieldValue: unknown) => void
   onItemsChange: (
     items: Record<string, unknown>[],
-    context?: { addedIndex?: number; changedIndex?: number },
+    context?: { addedIndex?: number; changedIndex?: number }
   ) => void
   onRemoveItem: (index: number) => void
 }) {
@@ -1987,7 +2083,7 @@ function TalkValueGroupedRuleEditor({
   const updateGroupField = (
     group: TalkRuleTimelineGroup,
     fieldName: 'item_id' | 'platform' | 'rule_type',
-    fieldValue: string,
+    fieldValue: string
   ) => {
     const groupIndexes = new Set(group.items.map((item) => item.index))
     const nextItems = items.map((item, index) => {
@@ -2008,7 +2104,7 @@ function TalkValueGroupedRuleEditor({
         <section key={group.items[0]?.index} className="space-y-3 py-4" aria-label={group.label}>
           <div className="flex flex-wrap items-baseline gap-x-2">
             <TalkGroupTargetLabel group={group} />
-            <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+            <span className="text-muted-foreground inline-flex items-center gap-2 text-xs">
               <span>{group.scopeLabel}</span>
               <span className="tabular-nums">{group.items.length} 条轨道</span>
             </span>
@@ -2057,11 +2153,13 @@ function TalkValueGroupedRuleEditor({
                   className="grid gap-3 py-3 lg:grid-cols-[4rem_minmax(16rem,1fr)_14rem_2.5rem]"
                 >
                   <div className="flex items-center gap-2 lg:flex-col lg:items-start">
-                    <span className="text-xs text-muted-foreground">轨道 {trackIndex + 1}</span>
+                    <span className="text-muted-foreground text-xs">轨道 {trackIndex + 1}</span>
                     <Switch
                       checked={item.enabled}
                       aria-label={`启用${group.label}轨道 ${trackIndex + 1}`}
-                      onCheckedChange={(enabled) => onItemFieldChange(item.index, 'enabled', enabled)}
+                      onCheckedChange={(enabled) =>
+                        onItemFieldChange(item.index, 'enabled', enabled)
+                      }
                     />
                   </div>
                   <div className="space-y-2">
@@ -2083,7 +2181,7 @@ function TalkValueGroupedRuleEditor({
                           onItemFieldChange(
                             item.index,
                             'time',
-                            !isFallback && !isWildcard ? item.rawTime : '00:00-23:59',
+                            !isFallback && !isWildcard ? item.rawTime : '00:00-23:59'
                           )
                         }
                       >
@@ -2104,7 +2202,9 @@ function TalkValueGroupedRuleEditor({
                       value={!isFallback && !isWildcard ? item.rawTime : ''}
                       disabled={isFallback || isWildcard}
                       placeholder="HH:MM-HH:MM"
-                      onChange={(event) => onItemFieldChange(item.index, 'time', event.target.value)}
+                      onChange={(event) =>
+                        onItemFieldChange(item.index, 'time', event.target.value)
+                      }
                     />
                   </div>
                   <div className="space-y-2">
@@ -2115,7 +2215,9 @@ function TalkValueGroupedRuleEditor({
                         min={0}
                         max={1}
                         step={0.01}
-                        onValueChange={(values) => onItemFieldChange(item.index, 'value', values[0])}
+                        onValueChange={(values) =>
+                          onItemFieldChange(item.index, 'value', values[0])
+                        }
                         variant="value"
                         valueFormat="fixed-2"
                       />
@@ -2128,7 +2230,11 @@ function TalkValueGroupedRuleEditor({
                         onChange={(event) => {
                           const nextValue = Number(event.target.value)
                           if (Number.isFinite(nextValue)) {
-                            onItemFieldChange(item.index, 'value', Math.max(0, Math.min(1, nextValue)))
+                            onItemFieldChange(
+                              item.index,
+                              'value',
+                              Math.max(0, Math.min(1, nextValue))
+                            )
                           }
                         }}
                         className="h-8 w-20 text-right"
@@ -2173,7 +2279,7 @@ function TalkValueRuleEditor({
   onItemFieldChange: (index: number, fieldName: string, fieldValue: unknown) => void
   onItemsChange: (
     items: Record<string, unknown>[],
-    context?: { addedIndex?: number; changedIndex?: number },
+    context?: { addedIndex?: number; changedIndex?: number }
   ) => void
   onRemoveItem: (index: number) => void
 }) {
@@ -2215,7 +2321,7 @@ function TalkValueRuleEditor({
           添加规则
         </Button>
         {items.length > 0 && (
-          <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+          <span className="text-muted-foreground inline-flex items-center gap-2 text-xs">
             <span className="tabular-nums">{groupCount} 个聊天</span>
             <span className="tabular-nums">{items.length} 条轨道</span>
           </span>
@@ -2235,21 +2341,36 @@ function TalkValueRuleEditor({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>添加查看频率规则</DialogTitle>
-            <DialogDescription>至少指定平台或群聊 ID。留空表示默认范围，* 表示通配。</DialogDescription>
+            <DialogDescription>
+              至少指定平台或群聊 ID。留空表示默认范围，* 表示通配。
+            </DialogDescription>
           </DialogHeader>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-2">
               <Label htmlFor="talk-rule-platform">平台</Label>
-              <Input id="talk-rule-platform" placeholder="qq" value={draftPlatform} onChange={(event) => setDraftPlatform(event.target.value)} />
+              <Input
+                id="talk-rule-platform"
+                placeholder="qq"
+                value={draftPlatform}
+                onChange={(event) => setDraftPlatform(event.target.value)}
+              />
             </div>
             <div className="space-y-2">
               <Label htmlFor="talk-rule-item-id">群聊 ID</Label>
-              <Input id="talk-rule-item-id" value={draftItemId} onChange={(event) => setDraftItemId(event.target.value)} />
+              <Input
+                id="talk-rule-item-id"
+                value={draftItemId}
+                onChange={(event) => setDraftItemId(event.target.value)}
+              />
             </div>
           </div>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setAddDialogOpen(false)}>取消</Button>
-            <Button type="button" disabled={!validTarget} onClick={handleAddRule}>添加</Button>
+            <Button type="button" variant="outline" onClick={() => setAddDialogOpen(false)}>
+              取消
+            </Button>
+            <Button type="button" disabled={!validTarget} onClick={handleAddRule}>
+              添加
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -2280,15 +2401,10 @@ const normalizeExpressionRuleType = (value: unknown): ExpressionRuleType => {
 }
 
 const normalizeExpressionTarget = (value: unknown): ExpressionGroupTarget => {
-  const source =
-    value && typeof value === 'object'
-      ? (value as Record<string, unknown>)
-      : {}
+  const source = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
   return {
-    platform:
-      typeof source.platform === 'string' ? source.platform.trim() : 'qq',
-    item_id:
-      typeof source.item_id === 'string' ? source.item_id.trim() : '',
+    platform: typeof source.platform === 'string' ? source.platform.trim() : 'qq',
+    item_id: typeof source.item_id === 'string' ? source.item_id.trim() : '',
     rule_type: normalizeExpressionRuleType(source.rule_type ?? source.type),
   }
 }
@@ -2296,10 +2412,7 @@ const normalizeExpressionTarget = (value: unknown): ExpressionGroupTarget => {
 const normalizeExpressionGroups = (value: unknown): ExpressionGroupValue[] => {
   if (!Array.isArray(value)) return []
   return value.map((item) => {
-    const source =
-      item && typeof item === 'object'
-        ? (item as Record<string, unknown>)
-        : {}
+    const source = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
     let rawMembers: unknown[] = []
     if (Array.isArray(source.targets)) {
       rawMembers = source.targets
@@ -2316,7 +2429,7 @@ const normalizeExpressionGroups = (value: unknown): ExpressionGroupValue[] => {
 const createExpressionTarget = (
   scopeKind: GroupScopeKind,
   platformOptions: PlatformSelectOption[],
-  ruleType: ExpressionRuleType = 'group',
+  ruleType: ExpressionRuleType = 'group'
 ): ExpressionGroupTarget => {
   const baseTarget: ExpressionGroupTarget = {
     platform: platformOptions[0]?.value ?? 'qq',
@@ -2376,7 +2489,7 @@ const ManualAccountCard = ({
   onEdit,
   onDelete,
 }: ManualAccountCardProps) => (
-  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/20 p-3">
+  <div className="bg-muted/20 flex flex-wrap items-center justify-between gap-3 rounded-md border p-3">
     <div className="flex min-w-0 flex-wrap items-center gap-2">
       <span className="font-medium">{platform}</span>
       <span className="font-mono text-sm">{account}</span>
@@ -2451,7 +2564,7 @@ function createStringListHook(options: StringListHookOptions): FieldHookComponen
         </div>
 
         {items.length === 0 ? (
-          <div className="rounded-md border border-dashed bg-muted/30 px-4 py-5 text-center text-sm text-muted-foreground">
+          <div className="bg-muted/30 text-muted-foreground rounded-md border border-dashed px-4 py-5 text-center text-sm">
             {options.emptyText}
           </div>
         ) : (
@@ -2459,7 +2572,7 @@ function createStringListHook(options: StringListHookOptions): FieldHookComponen
             {items.map((item, itemIndex) => (
               <div
                 key={itemIndex}
-                className={`grid grid-cols-[minmax(0,1fr)_2.5rem] items-start gap-2${options.borderless ? '' : ' rounded-md border bg-muted/20 p-3'}`}
+                className={`grid grid-cols-[minmax(0,1fr)_2.5rem] items-start gap-2${options.borderless ? '' : 'bg-muted/20 rounded-md border p-3'}`}
               >
                 <InputComponent
                   value={item}
@@ -2535,7 +2648,8 @@ export const MultipleReplyStyleHook = createStringListHook({
 const GroupTalkValueRulesHook = createListItemEditorHook({
   addLabel: '添加查看频率规则',
   addButtonPlacement: 'none',
-  helperText: '仅对群聊生效，须指定平台或群聊 ID。时间留空表示该范围内兜底，* 表示强制全天。没有规则命中时使用总体查看频率。',
+  helperText:
+    '仅对群聊生效，须指定平台或群聊 ID。时间留空表示该范围内兜底，* 表示强制全天。没有规则命中时使用总体查看频率。',
   emptyText: '尚未配置任何规则，将使用总体查看频率。',
   collapseButtonDisplay: 'icon',
   fieldRows: [
@@ -2563,21 +2677,19 @@ const GroupTalkValueRulesHook = createListItemEditorHook({
   itemTitle: (item) => {
     const rawTime = typeof item.time === 'string' ? item.time.trim() : ''
     const time = rawTime === '' ? '兜底' : rawTime === '*' ? '强制全天' : rawTime
-    const value =
-      typeof item.value === 'number' ? item.value.toFixed(2) : '—'
+    const value = typeof item.value === 'number' ? item.value.toFixed(2) : '—'
     return `${platformLabel(item)}（${ruleTypeLabel(item.rule_type)}）${time} 频率 ${value}`
   },
   renderItemTitle: (item) => {
     const rawTime = typeof item.time === 'string' ? item.time.trim() : ''
     const time = rawTime === '' ? '兜底' : rawTime === '*' ? '强制全天' : rawTime
-    const value =
-      typeof item.value === 'number' ? item.value.toFixed(2) : '—'
+    const value = typeof item.value === 'number' ? item.value.toFixed(2) : '—'
     return (
       <span className="flex flex-wrap items-center gap-x-2">
         <span>{platformLabel(item)}</span>
-        <span className="font-normal text-muted-foreground">{ruleTypeLabel(item.rule_type)}</span>
-        <span className="font-mono text-xs font-normal text-muted-foreground">{time}</span>
-        <span className="font-normal text-muted-foreground tabular-nums">频率 {value}</span>
+        <span className="text-muted-foreground font-normal">{ruleTypeLabel(item.rule_type)}</span>
+        <span className="text-muted-foreground font-mono text-xs font-normal">{time}</span>
+        <span className="text-muted-foreground font-normal tabular-nums">频率 {value}</span>
       </span>
     )
   },
@@ -2597,24 +2709,33 @@ export const ChatTalkRuleGroupsHook: FieldHookComponent = (props) => {
   const [nameEditor, setNameEditor] = useState<'create' | 'rename' | null>(null)
   const [name, setName] = useState('')
   const config = props.value as Partial<TalkRuleGroupsConfig> | undefined
-  const defaultName = props.nestedSchema?.fields.find((field) => field.name === 'active_group')?.default as string
+  const defaultName = props.nestedSchema?.fields.find((field) => field.name === 'active_group')
+    ?.default as string
   const activeName = config?.active_group ?? defaultName
   const groups = config?.groups ?? [{ name: defaultName, rules: [] }]
   const activeGroup = groups.find((group) => group.name === activeName)
-  if (!activeGroup) return <p role="alert" className="text-sm text-destructive">找不到启用的查看频率规则组。</p>
+  if (!activeGroup)
+    return (
+      <p role="alert" className="text-destructive text-sm">
+        找不到启用的查看频率规则组。
+      </p>
+    )
 
   const rules = activeGroup.rules ?? []
   const privateRules = rules.filter((rule) => rule.rule_type === 'private')
   const nextName = name.trim()
-  const duplicateName = groups.some((group) => group.name === nextName && (nameEditor === 'create' || group !== activeGroup))
+  const duplicateName = groups.some(
+    (group) => group.name === nextName && (nameEditor === 'create' || group !== activeGroup)
+  )
   const saveName = () => {
     if (!nextName || duplicateName) return
     const nextGroup = { name: nextName, rules }
     props.onChange?.({
       active_group: nextName,
-      groups: nameEditor === 'create'
-        ? [...groups, nextGroup]
-        : groups.map((group) => group === activeGroup ? nextGroup : group),
+      groups:
+        nameEditor === 'create'
+          ? [...groups, nextGroup]
+          : groups.map((group) => (group === activeGroup ? nextGroup : group)),
     })
     setNameEditor(null)
   }
@@ -2623,41 +2744,85 @@ export const ChatTalkRuleGroupsHook: FieldHookComponent = (props) => {
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
         <Label htmlFor="talk-rule-group">当前规则组</Label>
-        <Select value={activeName} onValueChange={(active_group) => {
-          setNameEditor(null)
-          props.onChange?.({ active_group, groups })
-        }}>
-          <SelectTrigger id="talk-rule-group" className="min-w-32 max-w-64 flex-1">
+        <Select
+          value={activeName}
+          onValueChange={(active_group) => {
+            setNameEditor(null)
+            props.onChange?.({ active_group, groups })
+          }}
+        >
+          <SelectTrigger id="talk-rule-group" className="max-w-64 min-w-32 flex-1">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {groups.map((group) => <SelectItem key={group.name} value={group.name}>{group.name}</SelectItem>)}
+            {groups.map((group) => (
+              <SelectItem key={group.name} value={group.name}>
+                {group.name}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
-        <Button type="button" size="sm" variant="outline" onClick={() => { setName(''); setNameEditor('create') }}>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            setName('')
+            setNameEditor('create')
+          }}
+        >
           <Plus className="mr-1 h-4 w-4" /> 新建组
         </Button>
-        <Button type="button" size="sm" variant="outline" onClick={() => { setName(activeName); setNameEditor('rename') }}>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            setName(activeName)
+            setNameEditor('rename')
+          }}
+        >
           <Pencil className="mr-1 h-4 w-4" /> 重命名
         </Button>
       </div>
       {nameEditor && (
         <div className="space-y-2 rounded-md border p-3">
-          <Label htmlFor="talk-rule-group-name">{nameEditor === 'create' ? '新规则组名称' : '规则组名称'}</Label>
+          <Label htmlFor="talk-rule-group-name">
+            {nameEditor === 'create' ? '新规则组名称' : '规则组名称'}
+          </Label>
           <div className="flex flex-wrap gap-2">
-            <Input id="talk-rule-group-name" className="min-w-32 flex-1" value={name}
+            <Input
+              id="talk-rule-group-name"
+              className="min-w-32 flex-1"
+              value={name}
               onChange={(event) => setName(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter') {
                   event.preventDefault()
                   saveName()
                 }
-              }} />
-            <Button type="button" size="sm" disabled={!nextName || duplicateName} onClick={saveName}>保存</Button>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setNameEditor(null)}>取消</Button>
+              }}
+            />
+            <Button
+              type="button"
+              size="sm"
+              disabled={!nextName || duplicateName}
+              onClick={saveName}
+            >
+              保存
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setNameEditor(null)}>
+              取消
+            </Button>
           </div>
-          {duplicateName && <p role="alert" className="text-sm text-destructive">该规则组名称已存在。</p>}
-          {nameEditor === 'create' && <p className="text-xs text-muted-foreground">新组复制当前规则，保存后切换到新组。</p>}
+          {duplicateName && (
+            <p role="alert" className="text-destructive text-sm">
+              该规则组名称已存在。
+            </p>
+          )}
+          {nameEditor === 'create' && (
+            <p className="text-muted-foreground text-xs">新组复制当前规则，保存后切换到新组。</p>
+          )}
         </div>
       )}
       <GroupTalkValueRulesHook
@@ -2670,7 +2835,9 @@ export const ChatTalkRuleGroupsHook: FieldHookComponent = (props) => {
           const nextRules = [...privateRules, ...(value as Record<string, unknown>[])]
           props.onChange?.({
             active_group: activeName,
-            groups: groups.map((group) => group === activeGroup ? { ...group, rules: nextRules } : group),
+            groups: groups.map((group) =>
+              group === activeGroup ? { ...group, rules: nextRules } : group
+            ),
           })
         }}
       />
@@ -2680,15 +2847,18 @@ export const ChatTalkRuleGroupsHook: FieldHookComponent = (props) => {
 
 export const PrivateReplyPauseRulesHook = createListItemEditorHook({
   addLabel: '添加私聊暂停规则',
-  helperText: '填写具体平台和用户 ID。开启开关暂停该私聊，关闭开关允许回复；删除规则后跟随全局私聊设置。也可直接在聊天流设置中切换。',
+  helperText:
+    '填写具体平台和用户 ID。开启开关暂停该私聊，关闭开关允许回复；删除规则后跟随全局私聊设置。也可直接在聊天流设置中切换。',
   emptyText: '所有私聊都跟随全局暂停开关。',
   fieldRows: [['platform', 'item_id', 'paused']],
-  itemTitle: (item) => `${String(item.platform || '平台')} · ${String(item.item_id || '用户')} · ${item.paused ? '暂停回复' : '正常回复'}`,
+  itemTitle: (item) =>
+    `${String(item.platform || '平台')} · ${String(item.item_id || '用户')} · ${item.paused ? '暂停回复' : '正常回复'}`,
 })
 
 export const ChatPromptsHook = createListItemEditorHook({
   addLabel: '添加额外 Prompt',
-  helperText: '为指定平台和聊天流添加额外提示。platform、item_id 和 prompt 同时留空时表示空条目；填写任意一项后这三项都需要填写。',
+  helperText:
+    '为指定平台和聊天流添加额外提示。platform、item_id 和 prompt 同时留空时表示空条目；填写任意一项后这三项都需要填写。',
   emptyText: '尚未配置任何聊天额外 Prompt。',
   addButtonPlacement: 'top',
   fieldRows: [['platform', 'item_id', 'rule_type']],
@@ -2718,16 +2888,11 @@ export const ChatPromptsHook = createListItemEditorHook({
 export const ExpressionLearningListHook = createListItemEditorHook({
   addLabel: '添加学习规则',
   addButtonPlacement: 'none',
-  infoText: '可以单独为每个聊天开启学习和使用；平台和聊天流 ID 都留空表示全局默认，只填平台表示平台默认；越具体的规则越优先，* 与留空等价。',
+  infoText:
+    '可以单独为每个聊天开启学习和使用；平台和聊天流 ID 都留空表示全局默认，只填平台表示平台默认；越具体的规则越优先，* 与留空等价。',
   emptyText: '尚未配置任何学习规则。',
   fallbackNestedSchema: LEARNING_ITEM_FALLBACK_SCHEMA,
-  renderItems: ({
-    emptyText,
-    items,
-    onAddItem,
-    onItemFieldChange,
-    onRemoveItem,
-  }) => (
+  renderItems: ({ emptyText, items, onAddItem, onItemFieldChange, onRemoveItem }) => (
     <LearningRuleEditor
       emptyText={emptyText}
       items={items}
@@ -2744,16 +2909,11 @@ export const ExpressionLearningListHook = createListItemEditorHook({
 export const JargonLearningListHook = createListItemEditorHook({
   addLabel: '添加黑话学习规则',
   addButtonPlacement: 'none',
-  infoText: '可以单独为每个聊天开启黑话学习和使用；平台和聊天流 ID 都留空表示全局默认，只填平台表示平台默认；越具体的规则越优先，* 与留空等价。平台下拉来自基础设置中已定义的平台。',
+  infoText:
+    '可以单独为每个聊天开启黑话学习和使用；平台和聊天流 ID 都留空表示全局默认，只填平台表示平台默认；越具体的规则越优先，* 与留空等价。平台下拉来自基础设置中已定义的平台。',
   emptyText: '尚未配置任何黑话学习规则。',
   fallbackNestedSchema: LEARNING_ITEM_FALLBACK_SCHEMA,
-  renderItems: ({
-    emptyText,
-    items,
-    onAddItem,
-    onItemFieldChange,
-    onRemoveItem,
-  }) => (
+  renderItems: ({ emptyText, items, onAddItem, onItemFieldChange, onRemoveItem }) => (
     <LearningRuleEditor
       emptyText={emptyText}
       items={items}
@@ -2770,7 +2930,8 @@ export const JargonLearningListHook = createListItemEditorHook({
 
 export const FocusWhitelistHook = createListItemEditorHook({
   addLabel: '添加 Focus 白名单',
-  infoText: '配置后只有命中的聊天流会进入 Focus；留空表示所有符合聊天类型开关的聊天都可进入 Focus。',
+  infoText:
+    '配置后只有命中的聊天流会进入 Focus；留空表示所有符合聊天类型开关的聊天都可进入 Focus。',
   emptyText: '尚未配置 Focus 白名单。',
   fallbackNestedSchema: LEARNING_ITEM_FALLBACK_SCHEMA,
   fieldRows: [['platform', 'item_id', 'type']],
@@ -2855,7 +3016,7 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
     try {
       const updated = await setDiscoveredBotAccountDisabled(account.id, !account.disabled)
       setDiscoveredAccounts((current) =>
-        current.map((item) => (item.id === updated.id ? updated : item)),
+        current.map((item) => (item.id === updated.id ? updated : item))
       )
     } catch (error) {
       setAccountsError(error instanceof Error ? error.message : '更新适配器账号失败')
@@ -2885,17 +3046,17 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
   return (
     <div className="space-y-3">
       <div className="space-y-2">
-        <Label className="text-[15px] font-semibold leading-6">适配器已发现账号</Label>
+        <Label className="text-[15px] leading-6 font-semibold">适配器已发现账号</Label>
         {accountsLoading ? (
-          <p className="text-sm text-muted-foreground">正在读取适配器账号…</p>
+          <p className="text-muted-foreground text-sm">正在读取适配器账号…</p>
         ) : activeDiscoveredAccounts.length === 0 ? (
-          <p className="text-sm text-muted-foreground">尚未收到适配器上报的账号。</p>
+          <p className="text-muted-foreground text-sm">尚未收到适配器上报的账号。</p>
         ) : (
           <div className="space-y-2">
             {activeDiscoveredAccounts.map((account) => (
               <div
                 key={account.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/20 p-3"
+                className="bg-muted/20 flex flex-wrap items-center justify-between gap-3 rounded-md border p-3"
               >
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -2905,7 +3066,7 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
                       {account.online ? '在线' : '离线'}
                     </Badge>
                   </div>
-                  <p className="text-xs text-muted-foreground">
+                  <p className="text-muted-foreground text-xs">
                     最近通过 {account.last_source === 'ready' ? '就绪状态' : '入站消息'}上报于{' '}
                     {new Date(account.last_seen_at).toLocaleString()}
                   </p>
@@ -2942,14 +3103,14 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
                 {disabledDiscoveredAccounts.map((account) => (
                   <div
                     key={account.id}
-                    className="flex items-center justify-between gap-3 rounded-md border bg-muted/20 p-3 opacity-70"
+                    className="bg-muted/20 flex items-center justify-between gap-3 rounded-md border p-3 opacity-70"
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium">{account.platform}</span>
                         <span className="font-mono text-sm">{account.account_id}</span>
                       </div>
-                      <p className="text-xs text-muted-foreground">
+                      <p className="text-muted-foreground text-xs">
                         最后上报于 {new Date(account.last_seen_at).toLocaleString()}
                       </p>
                     </div>
@@ -2970,7 +3131,7 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
           </div>
         )}
         {accountsError && (
-          <p className="flex items-center gap-1 text-xs text-destructive">
+          <p className="text-destructive flex items-center gap-1 text-xs">
             <AlertCircle className="h-3.5 w-3.5" />
             {accountsError}
           </p>
@@ -2987,7 +3148,7 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
           <ChevronDown
             className={`h-4 w-4 shrink-0 transition-transform ${fallbackAccountsOpen ? 'rotate-180' : ''}`}
           />
-          <span className="text-[15px] font-semibold leading-6">备用平台账号</span>
+          <span className="text-[15px] leading-6 font-semibold">备用平台账号</span>
         </button>
         {fallbackAccountsOpen && (
           <Button
@@ -3027,7 +3188,7 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
                 />
               </div>
               <div className="flex shrink-0 items-end justify-end gap-1">
-                <span className="rounded-md bg-primary/10 px-2 py-1 text-xs font-medium text-primary">
+                <span className="bg-primary/10 text-primary rounded-md px-2 py-1 text-xs font-medium">
                   主
                 </span>
                 {renderEditorConfirmButton(primaryAccountComplete)}
@@ -3037,7 +3198,7 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
             <ManualAccountCard
               account={qqAccount}
               badge={
-                <span className="rounded-md bg-primary/10 px-2 py-1 text-xs font-medium text-primary">
+                <span className="bg-primary/10 text-primary rounded-md px-2 py-1 text-xs font-medium">
                   主
                 </span>
               }
@@ -3109,7 +3270,14 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
   )
 }
 
-export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, onParentChange, parentValues, schema, value }) => {
+export const ExpressionGroupsHook: FieldHookComponent = ({
+  fieldPath,
+  onChange,
+  onParentChange,
+  parentValues,
+  schema,
+  value,
+}) => {
   const groups = normalizeExpressionGroups(value)
   const isJargonGroup = fieldPath?.includes('jargon') ?? false
   const isSharedMemoryGroup = fieldPath?.includes('shared_memory_groups') ?? false
@@ -3128,14 +3296,18 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
         : '表达共享组'
   const learnedContentLabel = isJargonGroup ? '黑话' : '表达方式'
   const supportsWildcardTargets = !isSharedMemoryGroup
-  const groupScopeOptions = supportsWildcardTargets ? GROUP_SCOPE_OPTIONS : EXACT_GROUP_SCOPE_OPTIONS
+  const groupScopeOptions = supportsWildcardTargets
+    ? GROUP_SCOPE_OPTIONS
+    : EXACT_GROUP_SCOPE_OPTIONS
   const helperText = isSharedMemoryGroup
     ? '把几个群聊或私聊放进同一组后，麦麦在其中任意一个聊天里回忆长期记忆时，会一起参考同组聊天的记忆；新产生的内容仍记在原来的聊天里。'
     : isFocusGroup
       ? '配置后只有同组聊天流共享 Focus，不同组可以分别进入 Focus。'
-    : `每个共享组内的聊天流会共享已学习的${learnedContentLabel}。`
+      : `每个共享组内的聊天流会共享已学习的${learnedContentLabel}。`
   const [collapsedGroups, setCollapsedGroups] = useState<Set<number>>(() =>
-    isSharedMemoryGroup ? new Set(Array.from({ length: groups.length }, (_, index) => index)) : new Set()
+    isSharedMemoryGroup
+      ? new Set(Array.from({ length: groups.length }, (_, index) => index))
+      : new Set()
   )
   const [definedPlatformOptions, setDefinedPlatformOptions] = useState<PlatformSelectOption[]>([])
   const [chatStreamOptions, setChatStreamOptions] = useState<ChatStream[]>([])
@@ -3239,7 +3411,10 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
   const addGroup = (scopeKind: GroupScopeKind, ruleType: ExpressionRuleType) => {
     if (globalMemorySharingEnabled) return
 
-    updateGroups([...groups, { targets: [createExpressionTarget(scopeKind, definedPlatformOptions, ruleType)] }])
+    updateGroups([
+      ...groups,
+      { targets: [createExpressionTarget(scopeKind, definedPlatformOptions, ruleType)] },
+    ])
     setShowAddGroupPanel(false)
   }
 
@@ -3261,7 +3436,11 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
     updateGroups(groups.filter((_, index) => index !== groupIndex))
   }
 
-  const addMember = (groupIndex: number, scopeKind: GroupScopeKind, ruleType: ExpressionRuleType) => {
+  const addMember = (
+    groupIndex: number,
+    scopeKind: GroupScopeKind,
+    ruleType: ExpressionRuleType
+  ) => {
     if (globalMemorySharingEnabled) return
 
     updateGroups(
@@ -3302,11 +3481,8 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
       groups.map((group, index) =>
         index === groupIndex
           ? {
-              targets: group.targets.map(
-                (member, currentMemberIndex) =>
-                  currentMemberIndex === memberIndex
-                    ? { ...member, ...patch }
-                    : member
+              targets: group.targets.map((member, currentMemberIndex) =>
+                currentMemberIndex === memberIndex ? { ...member, ...patch } : member
               ),
             }
           : group
@@ -3318,28 +3494,30 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
     withCurrentPlatformOption(definedPlatformOptions, platform)
 
   return (
-    <div className={displaysAsSection ? 'space-y-3' : 'space-y-3 rounded-lg border bg-card p-4 sm:p-5'}>
+    <div
+      className={displaysAsSection ? 'space-y-3' : 'bg-card space-y-3 rounded-lg border p-4 sm:p-5'}
+    >
       {isSharedMemoryGroup && (
-        <div className="flex flex-col gap-3 rounded-md border bg-muted/20 px-3 py-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="bg-muted/20 flex flex-col gap-3 rounded-md border px-3 py-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="space-y-1">
             <Label className="text-sm font-medium">全局共享记忆</Label>
-            <p className="text-xs text-muted-foreground">
+            <p className="text-muted-foreground text-xs">
               开启后普通记忆查询会在所有聊天流范围内检索。
             </p>
           </div>
           <Switch
             aria-label="全局共享记忆"
             checked={globalMemorySharingEnabled}
-            onCheckedChange={(checked) => onParentChange?.('global_memory_sharing_enabled', checked)}
+            onCheckedChange={(checked) =>
+              onParentChange?.('global_memory_sharing_enabled', checked)
+            }
           />
         </div>
       )}
       <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
         <div className="space-y-1">
           {!displaysAsSection && <h3 className="text-base font-semibold">{groupLabel}</h3>}
-          <p className="text-sm text-muted-foreground">
-            {helperText}
-          </p>
+          <p className="text-muted-foreground text-sm">{helperText}</p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
           {isSharedMemoryGroup && (
@@ -3355,7 +3533,9 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
             size="icon"
             variant="outline"
             aria-label={`添加${groupLabel}`}
-            title={globalMemorySharingEnabled ? '全局共享开启时不需要配置共享组' : `添加${groupLabel}`}
+            title={
+              globalMemorySharingEnabled ? '全局共享开启时不需要配置共享组' : `添加${groupLabel}`
+            }
             disabled={globalMemorySharingEnabled}
             onClick={() => {
               setShowAddGroupPanel(true)
@@ -3381,7 +3561,7 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
       />
 
       {groups.length === 0 ? (
-        <div className="rounded-md border border-dashed bg-muted/30 px-4 py-8 text-center text-sm text-muted-foreground">
+        <div className="bg-muted/30 text-muted-foreground rounded-md border border-dashed px-4 py-8 text-center text-sm">
           {globalMemorySharingEnabled
             ? '全局共享已开启，暂不需要配置共享记忆组。'
             : isSharedMemoryGroup
@@ -3396,16 +3576,14 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
             return (
               <div
                 key={groupIndex}
-                className="space-y-2 rounded-md border bg-muted/20 p-2.5 sm:p-3"
+                className="bg-muted/20 space-y-2 rounded-md border p-2.5 sm:p-3"
               >
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-medium">
                       {groupLabel} {groupIndex + 1}
                     </span>
-                    <Badge variant="secondary">
-                      {group.targets.length} 个成员
-                    </Badge>
+                    <Badge variant="secondary">{group.targets.length} 个成员</Badge>
                   </div>
                   <div className="flex gap-2">
                     <Button
@@ -3418,7 +3596,7 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
                       disabled={globalMemorySharingEnabled}
                       onClick={() =>
                         setAddingMemberGroupIndex((currentGroupIndex) =>
-                          currentGroupIndex === groupIndex ? null : groupIndex,
+                          currentGroupIndex === groupIndex ? null : groupIndex
                         )
                       }
                     >
@@ -3429,8 +3607,18 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
                       size="icon"
                       variant="ghost"
                       className="h-8 w-8"
-                      aria-label={isCollapsed ? `展开${groupLabel} ${groupIndex + 1}` : `折叠${groupLabel} ${groupIndex + 1}`}
-                      title={globalMemorySharingEnabled ? '全局共享开启时共享组已折叠' : isCollapsed ? '展开' : '折叠'}
+                      aria-label={
+                        isCollapsed
+                          ? `展开${groupLabel} ${groupIndex + 1}`
+                          : `折叠${groupLabel} ${groupIndex + 1}`
+                      }
+                      title={
+                        globalMemorySharingEnabled
+                          ? '全局共享开启时共享组已折叠'
+                          : isCollapsed
+                            ? '展开'
+                            : '折叠'
+                      }
                       disabled={globalMemorySharingEnabled}
                       onClick={() => toggleGroupCollapsed(groupIndex)}
                     >
@@ -3446,7 +3634,11 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
                       variant="ghost"
                       className="h-8 w-8"
                       aria-label={`删除${groupLabel} ${groupIndex + 1}`}
-                      title={globalMemorySharingEnabled ? '全局共享开启时共享组已折叠' : `删除${groupLabel} ${groupIndex + 1}`}
+                      title={
+                        globalMemorySharingEnabled
+                          ? '全局共享开启时共享组已折叠'
+                          : `删除${groupLabel} ${groupIndex + 1}`
+                      }
                       disabled={globalMemorySharingEnabled}
                       onClick={() => removeGroup(groupIndex)}
                     >
@@ -3455,35 +3647,38 @@ export const ExpressionGroupsHook: FieldHookComponent = ({ fieldPath, onChange, 
                   </div>
                 </div>
 
-                {!isCollapsed && (group.targets.length === 0 ? (
-                  <div className="rounded-md bg-background/70 px-3 py-4 text-sm text-muted-foreground">
-                    这个{groupLabel}还没有成员。
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {group.targets.map((member, memberIndex) => {
-                      const scopeKind = supportsWildcardTargets ? resolveGroupScopeKind(member) : 'chat'
-                      const platformOptions = getPlatformOptions(member.platform)
+                {!isCollapsed &&
+                  (group.targets.length === 0 ? (
+                    <div className="bg-background/70 text-muted-foreground rounded-md px-3 py-4 text-sm">
+                      这个{groupLabel}还没有成员。
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {group.targets.map((member, memberIndex) => {
+                        const scopeKind = supportsWildcardTargets
+                          ? resolveGroupScopeKind(member)
+                          : 'chat'
+                        const platformOptions = getPlatformOptions(member.platform)
 
-                      return (
-                        <ExpressionGroupMemberItem
-                          chatStreamOptions={chatStreamOptions}
-                          key={`${groupIndex}-${memberIndex}`}
-                          groupIndex={groupIndex}
-                          groupLabel={groupLabel}
-                          isSharedMemoryGroup={isSharedMemoryGroup}
-                          member={member}
-                          memberIndex={memberIndex}
-                          onRemoveMember={removeMember}
-                          onUpdateMember={updateMember}
-                          platformOptions={platformOptions}
-                          scopeKind={scopeKind}
-                          usePlatformSelect={isJargonGroup}
-                        />
-                      )
-                    })}
-                  </div>
-                ))}
+                        return (
+                          <ExpressionGroupMemberItem
+                            chatStreamOptions={chatStreamOptions}
+                            key={`${groupIndex}-${memberIndex}`}
+                            groupIndex={groupIndex}
+                            groupLabel={groupLabel}
+                            isSharedMemoryGroup={isSharedMemoryGroup}
+                            member={member}
+                            memberIndex={memberIndex}
+                            onRemoveMember={removeMember}
+                            onUpdateMember={updateMember}
+                            platformOptions={platformOptions}
+                            scopeKind={scopeKind}
+                            usePlatformSelect={isJargonGroup}
+                          />
+                        )
+                      })}
+                    </div>
+                  ))}
               </div>
             )
           })}
@@ -3514,13 +3709,15 @@ export const AMemorixSharedMemoryGroupsHook = ExpressionGroupsHook
 export const MCPRootItemsHook = createJsonFieldHook({
   emptyValue: [],
   helperText: 'MCP Roots 条目为对象数组，使用 JSON 编辑。',
-  placeholder: '[\n  {\n    "enabled": true,\n    "uri": "file:///Users/example/project",\n    "name": "project-root"\n  }\n]',
+  placeholder:
+    '[\n  {\n    "enabled": true,\n    "uri": "file:///Users/example/project",\n    "name": "project-root"\n  }\n]',
 })
 
 export const MCPServersHook = createJsonFieldHook({
   emptyValue: [],
   helperText: 'MCP 服务器配置结构较复杂，使用 JSON 编辑。',
-  placeholder: '[\n  {\n    "name": "example-server",\n    "enabled": true,\n    "transport": "stdio",\n    "command": "uvx",\n    "args": ["example-server"],\n    "env": {},\n    "url": "",\n    "headers": {},\n    "http_timeout_seconds": 30.0,\n    "read_timeout_seconds": 300.0,\n    "authorization": {\n      "mode": "none",\n      "bearer_token": ""\n    }\n  }\n]',
+  placeholder:
+    '[\n  {\n    "name": "example-server",\n    "enabled": true,\n    "transport": "stdio",\n    "command": "uvx",\n    "args": ["example-server"],\n    "env": {},\n    "url": "",\n    "headers": {},\n    "http_timeout_seconds": 30.0,\n    "read_timeout_seconds": 300.0,\n    "authorization": {\n      "mode": "none",\n      "bearer_token": ""\n    }\n  }\n]',
 })
 
 export const FocusGroupsHook = ExpressionGroupsHook

@@ -40,10 +40,7 @@ const availableModels: ModelListItem[] = [
   { id: 'llama-3', name: 'Llama' },
 ]
 
-const existingModels = [
-  makeModel('gpt-4o', 'openai'),
-  makeModel('deepseek-chat', 'deepseek'),
-]
+const existingModels = [makeModel('gpt-4o', 'openai'), makeModel('deepseek-chat', 'deepseek')]
 
 type DialogProps = ComponentProps<typeof BatchAddModelsDialog>
 
@@ -108,10 +105,13 @@ describe('BatchAddModelsDialog', () => {
     const user = userEvent.setup()
     let resolveConfirm: (value: { added: number; skipped: number }) => void = () => {}
     let rejectConfirm: (reason?: unknown) => void = () => {}
-    const onConfirm = vi.fn(() => new Promise<{ added: number; skipped: number }>((resolve, reject) => {
-      resolveConfirm = resolve
-      rejectConfirm = reject
-    }))
+    const onConfirm = vi.fn(
+      () =>
+        new Promise<{ added: number; skipped: number }>((resolve, reject) => {
+          resolveConfirm = resolve
+          rejectConfirm = reject
+        })
+    )
     const onOpenChange = vi.fn()
     renderDialog({ onConfirm, onOpenChange })
 

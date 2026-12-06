@@ -45,7 +45,11 @@ vi.mock('@/components/ui/multi-select', () => ({
     <div data-empty-text={emptyText} data-testid="command-chats">
       <span>{selected.length === 0 ? placeholder : selected.join(',')}</span>
       {options.map((option) => (
-        <button key={option.value} type="button" onClick={() => onChange([...selected, option.value])}>
+        <button
+          key={option.value}
+          type="button"
+          onClick={() => onChange([...selected, option.value])}
+        >
           {option.label}
         </button>
       ))}
@@ -100,10 +104,7 @@ beforeEach(() => {
   })
 })
 
-function renderPermissions(
-  pluginSection: Record<string, unknown> | null = {},
-  onChange = vi.fn()
-) {
+function renderPermissions(pluginSection: Record<string, unknown> | null = {}, onChange = vi.fn()) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })

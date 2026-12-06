@@ -127,27 +127,35 @@ export function JargonList({
   const selectedCount = jargons.filter((jargon) => selectedIds.has(jargon.id)).length
 
   const [expandedTerms, setExpandedTerms] = useState(() => new Set<string>())
-  const expanding = jargons.filter(row => expandedTerms.has(row.content) && !row.scope_versions?.length && (row.scope_ids?.length ?? 0) > 1)
-  const queries = useQueries({ queries: expanding.map(row => ({
-    queryKey: ['jargon', 'versions', row.content, false],
-    queryFn: () => getJargonVersions(row.content, false),
-  })) })
+  const expanding = jargons.filter(
+    (row) =>
+      expandedTerms.has(row.content) &&
+      !row.scope_versions?.length &&
+      (row.scope_ids?.length ?? 0) > 1
+  )
+  const queries = useQueries({
+    queries: expanding.map((row) => ({
+      queryKey: ['jargon', 'versions', row.content, false],
+      queryFn: () => getJargonVersions(row.content, false),
+    })),
+  })
   const expandedQueries = new Map(expanding.map((row, i) => [row.content, queries[i]]))
   const entries = jargons.map((jargon) => {
     const term = jargon.content
     const query = expandedQueries.get(term)
-    const available = new Map(query?.data?.map(row => [row.id, row]))
-    const loaded = jargon.scope_ids?.flatMap(id => available.get(id) ?? [])
+    const available = new Map(query?.data?.map((row) => [row.id, row]))
+    const loaded = jargon.scope_ids?.flatMap((id) => available.get(id) ?? [])
     const versions = loaded?.length ? loaded : scopeVersions(jargon)
     const versionCount = jargon.scope_ids?.length || versions.length
     const expanded = expandedTerms.has(term)
     const label = `${expanded ? '收起' : '展开'}「${jargon.content}」的 ${versionCount} 个作用域`
-    const toggleExpanded = () => setExpandedTerms((previous) => {
-      const next = new Set(previous)
-      if (next.has(term)) next.delete(term)
-      else next.add(term)
-      return next
-    })
+    const toggleExpanded = () =>
+      setExpandedTerms((previous) => {
+        const next = new Set(previous)
+        if (next.has(term)) next.delete(term)
+        else next.add(term)
+        return next
+      })
     const toggle = versionCount > 1 && (
       <Button
         type="button"
@@ -253,7 +261,11 @@ export function JargonList({
                       className="cursor-pointer hover:bg-transparent"
                       onClick={(event) => {
                         const target = event.target
-                        if (!(target instanceof Element) || target.closest('button, input, [role="checkbox"]')) return
+                        if (
+                          !(target instanceof Element) ||
+                          target.closest('button, input, [role="checkbox"]')
+                        )
+                          return
                         if (target.closest('[data-term-cell]')) {
                           toggleExpanded()
                           return
@@ -263,7 +275,11 @@ export function JargonList({
                       }}
                     >
                       {first && (
-                        <TableCell data-term-cell={versionCount > 1 || undefined} rowSpan={visibleVersions.length} className={visibleVersions.length > 1 ? 'align-top' : undefined}>
+                        <TableCell
+                          data-term-cell={versionCount > 1 || undefined}
+                          rowSpan={visibleVersions.length}
+                          className={visibleVersions.length > 1 ? 'align-top' : undefined}
+                        >
                           <Checkbox
                             size="sm"
                             aria-label={`选择黑话：${jargon.content}`}
@@ -273,7 +289,11 @@ export function JargonList({
                         </TableCell>
                       )}
                       {first && (
-                        <TableCell data-term-cell={versionCount > 1 || undefined} rowSpan={visibleVersions.length} className={visibleVersions.length > 1 ? 'align-top' : undefined}>
+                        <TableCell
+                          data-term-cell={versionCount > 1 || undefined}
+                          rowSpan={visibleVersions.length}
+                          className={visibleVersions.length > 1 ? 'align-top' : undefined}
+                        >
                           <div className="flex items-center gap-1.5">
                             {versionCount === 1 && renderUpdateMarker(jargon.allow_update)}
                             {versionCount === 1 && jargon.is_global && (
@@ -320,7 +340,11 @@ export function JargonList({
                       </TableCell>
                       <TableCell className="text-center">{version.count}</TableCell>
                       {first && (
-                        <TableCell data-shared-actions={visibleVersions.length > 1 || undefined} rowSpan={visibleVersions.length} className={cn('text-right', visibleVersions.length > 1 && 'align-top')}>
+                        <TableCell
+                          data-shared-actions={visibleVersions.length > 1 || undefined}
+                          rowSpan={visibleVersions.length}
+                          className={cn('text-right', visibleVersions.length > 1 && 'align-top')}
+                        >
                           <div className="flex justify-end gap-1">
                             <Button
                               variant="ghost"
@@ -386,10 +410,7 @@ export function JargonList({
                     {toggle}
                   </div>
                   {visibleVersions.map((version) => (
-                    <div
-                      key={version.id}
-                      className="bg-muted/30 space-y-1 rounded-md px-2.5 py-2"
-                    >
+                    <div key={version.id} className="bg-muted/30 space-y-1 rounded-md px-2.5 py-2">
                       <p className="line-clamp-3 text-sm break-words">
                         {version.meaning || '暂无释义'}
                       </p>

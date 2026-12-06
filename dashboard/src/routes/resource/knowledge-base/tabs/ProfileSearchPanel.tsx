@@ -107,7 +107,9 @@ export function ProfileSearchPanel({ profile, searchModeTabs }: ProfileSearchPan
                   <>
                     {/* 平台 + 账号两个定位条件；匹配到的人物直接看下方结果列表 */}
                     <div className="min-w-0 flex-1">
-                      <Label htmlFor="profile-platform" className="sr-only">平台</Label>
+                      <Label htmlFor="profile-platform" className="sr-only">
+                        平台
+                      </Label>
                       <Input
                         id="profile-platform"
                         className="h-9"
@@ -117,7 +119,9 @@ export function ProfileSearchPanel({ profile, searchModeTabs }: ProfileSearchPan
                       />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <Label htmlFor="profile-user-id" className="sr-only">用户账号</Label>
+                      <Label htmlFor="profile-user-id" className="sr-only">
+                        用户账号
+                      </Label>
                       <Input
                         id="profile-user-id"
                         className="h-9"
@@ -130,7 +134,9 @@ export function ProfileSearchPanel({ profile, searchModeTabs }: ProfileSearchPan
                 ) : (
                   <div className="relative min-w-0 flex-1">
                     {/* 关键词由后端解析：姓名、平台昵称、群名片与 person_id 都走这一个入口 */}
-                    <Label htmlFor="profile-keyword" className="sr-only">人物关键词</Label>
+                    <Label htmlFor="profile-keyword" className="sr-only">
+                      人物关键词
+                    </Label>
                     <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2" />
                     <Input
                       id="profile-keyword"
@@ -164,7 +170,15 @@ export function ProfileSearchPanel({ profile, searchModeTabs }: ProfileSearchPan
               <Search className="mr-2 h-4 w-4" />
               查询
             </Button>
-            <Button type="button" size="icon" className="h-9 w-9" title="查看画像库" aria-label="查看画像库" onClick={() => void loadProfiles()} disabled={loading}>
+            <Button
+              type="button"
+              size="icon"
+              className="h-9 w-9"
+              title="查看画像库"
+              aria-label="查看画像库"
+              onClick={() => void loadProfiles()}
+              disabled={loading}
+            >
               <RefreshCw className={cn('h-4 w-4', loading && 'animate-spin')} />
             </Button>
           </div>
@@ -210,7 +224,9 @@ export function ProfileSearchPanel({ profile, searchModeTabs }: ProfileSearchPan
                       <span className="bg-muted flex h-7 w-7 items-center justify-center rounded-md">
                         <UserRound className="h-3.5 w-3.5" />
                       </span>
-                      <span className="text-muted-foreground text-xs font-medium whitespace-nowrap">画像</span>
+                      <span className="text-muted-foreground text-xs font-medium whitespace-nowrap">
+                        画像
+                      </span>
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="block text-sm font-medium break-words">
@@ -224,7 +240,9 @@ export function ProfileSearchPanel({ profile, searchModeTabs }: ProfileSearchPan
                       <span className="text-muted-foreground mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                         <span>版本 {Number(item.profile_version ?? 0)}</span>
                         <span>{formatMemoryTime(item.updated_at)}</span>
-                        {item.has_manual_override ? <Badge variant="secondary">画像覆写</Badge> : null}
+                        {item.has_manual_override ? (
+                          <Badge variant="secondary">画像覆写</Badge>
+                        ) : null}
                         {item.source_note && !item.source_note.startsWith('sdk_memory_kernel.') ? (
                           <Badge variant="outline">{item.source_note}</Badge>
                         ) : null}

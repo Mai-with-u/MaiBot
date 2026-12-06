@@ -282,7 +282,6 @@ describe('ProfileConsole 画像库加载', () => {
 })
 
 describe('ProfileConsole 查询流程', () => {
-
   it('没有任何查询条件时提交只弹提示，不发起请求', async () => {
     await renderManager()
     fireEvent.click(screen.getByRole('button', { name: '切换为精确查询' }))
@@ -498,7 +497,7 @@ describe('ProfileConsole 查询流程', () => {
       })
     })
     expect(memoryApi.getMemoryProfileEvidence).not.toHaveBeenCalledWith(
-      expect.objectContaining({ personId: 'p1' }),
+      expect.objectContaining({ personId: 'p1' })
     )
   })
 })
@@ -591,7 +590,9 @@ describe('ProfileConsole 画像覆写', () => {
     await renderManager()
     // 空库时列表给出空态；覆写卡提示需先选人
     expect(screen.getByText('还没有人物画像快照')).toBeInTheDocument()
-    expect(screen.getByText('请先在「记忆查询 → 人物画像」中选择或查询一个 person_id。')).toBeInTheDocument()
+    expect(
+      screen.getByText('请先在「记忆查询 → 人物画像」中选择或查询一个 person_id。')
+    ).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /保存画像覆写/ }))
     await waitFor(() => {
@@ -665,7 +666,8 @@ describe('ProfileConsole 画像覆写', () => {
 describe('ProfileConsole 别名维护', () => {
   it('切换人物后忽略前一个人物延迟返回的别名', async () => {
     let resolveFirstAliases:
-      ((value: Awaited<ReturnType<typeof memoryApi.getMemoryProfileAliases>>) => void) | undefined
+      | ((value: Awaited<ReturnType<typeof memoryApi.getMemoryProfileAliases>>) => void)
+      | undefined
     const firstAliases = new Promise<Awaited<ReturnType<typeof memoryApi.getMemoryProfileAliases>>>(
       (resolve) => {
         resolveFirstAliases = resolve

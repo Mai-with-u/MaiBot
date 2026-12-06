@@ -128,8 +128,12 @@ export function DesktopPetCardBody({
         : ''
 
   return (
-    <BoardScreen className="flex flex-col !p-0" >
-      <div data-desktop-pet-stage="true" data-state={state} className="relative min-h-0 flex-1 overflow-hidden">
+    <BoardScreen className="flex flex-col !p-0">
+      <div
+        data-desktop-pet-stage="true"
+        data-state={state}
+        className="relative min-h-0 flex-1 overflow-hidden"
+      >
         {showFigure && (
           <div data-desktop-pet-figure="true" data-ghost={state === 'hidden' ? 'true' : 'false'}>
             <DesktopPetPreview
@@ -146,12 +150,18 @@ export function DesktopPetCardBody({
         {center && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-4 text-center">
             <span
-              className={state === 'error' ? 'text-destructive text-sm font-semibold' : 'text-sm font-semibold'}
+              className={
+                state === 'error'
+                  ? 'text-destructive text-sm font-semibold'
+                  : 'text-sm font-semibold'
+              }
             >
               {center.title}
             </span>
             {center.hint && (
-              <span className="text-muted-foreground text-xs leading-relaxed break-words">{center.hint}</span>
+              <span className="text-muted-foreground text-xs leading-relaxed break-words">
+                {center.hint}
+              </span>
             )}
           </div>
         )}
@@ -160,20 +170,35 @@ export function DesktopPetCardBody({
       <div data-desktop-pet-footer="true" className="flex shrink-0 flex-col gap-2 px-3 pt-2 pb-3">
         <div className="flex min-w-0 items-center gap-2 text-xs">
           <StatusLight status={LIGHTS[state]} decorative />
-          <span className="font-semibold whitespace-nowrap">{t(`observation.pet.state.${state}`)}</span>
+          <span className="font-semibold whitespace-nowrap">
+            {t(`observation.pet.state.${state}`)}
+          </span>
           <span className="text-muted-foreground min-w-0 truncate">
             {meta || t(`observation.pet.mode.${status.mode}`)}
           </span>
           <span className="flex-1" />
           {status.mode === 'local' && (
-            <Button type="button" variant="outline" size="xs" title={t('observation.pet.reloadHint')}
-              disabled={(status.running && !status.ready) || reloading} onClick={() => void reload()}>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              title={t('observation.pet.reloadHint')}
+              disabled={(status.running && !status.ready) || reloading}
+              onClick={() => void reload()}
+            >
               <RotateCw className={reloading ? 'animate-spin' : undefined} />
               {t('observation.pet.reload')}
             </Button>
           )}
           {state === 'hidden' && (
-            <Button type="button" variant="outline" size="xs" aria-pressed={!showing} disabled={showing} onClick={() => void show()}>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              aria-pressed={!showing}
+              disabled={showing}
+              onClick={() => void show()}
+            >
               {showing && <Loader2 className="animate-spin" />}
               {t('observation.pet.show')}
             </Button>
@@ -219,11 +244,16 @@ export function DesktopPetCardBody({
                   {t('observation.pet.todos')} · {status.todos.pending}
                 </div>
                 {status.todos.items.length === 0 ? (
-                  <p className="text-muted-foreground px-3 py-4 text-xs">{t('observation.pet.todosEmpty')}</p>
+                  <p className="text-muted-foreground px-3 py-4 text-xs">
+                    {t('observation.pet.todosEmpty')}
+                  </p>
                 ) : (
                   <ul className="max-h-64 overflow-y-auto text-sm">
                     {status.todos.items.map((item) => (
-                      <li key={item.id} className="border-b border-dashed px-3 py-2 break-words last:border-b-0">
+                      <li
+                        key={item.id}
+                        className="border-b border-dashed px-3 py-2 break-words last:border-b-0"
+                      >
                         {item.text}
                         {item.due_at && (
                           <span className="text-muted-foreground mt-0.5 block font-mono text-[11px]">
@@ -236,7 +266,9 @@ export function DesktopPetCardBody({
                 )}
                 {status.todos.pending > status.todos.items.length && (
                   <p className="text-muted-foreground border-t px-3 py-2 text-[11px]">
-                    {t('observation.pet.todosMore', { count: status.todos.pending - status.todos.items.length })}
+                    {t('observation.pet.todosMore', {
+                      count: status.todos.pending - status.todos.items.length,
+                    })}
                   </p>
                 )}
               </PopoverContent>

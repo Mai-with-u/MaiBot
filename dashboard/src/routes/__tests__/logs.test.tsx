@@ -538,7 +538,9 @@ describe('LogViewerPage 页签与提示', () => {
     const tabs = screen.getByRole('tablist', { name: '日志视图' })
     expect(tabs.closest('[data-dashboard-folder-tabs="true"]')).not.toBeNull()
     expect(within(tabs).getByRole('tab', { name: '终端' })).toHaveAttribute('data-state', 'active')
-    expect(screen.getByText('暂无日志数据').closest('[data-dashboard-folder-panel="true"]')).not.toBeNull()
+    expect(
+      screen.getByText('暂无日志数据').closest('[data-dashboard-folder-panel="true"]')
+    ).not.toBeNull()
 
     const status = document.getElementById('log-viewer-status') as HTMLElement
     await waitFor(() => expect(within(status).getByText('未连接')).toBeInTheDocument())

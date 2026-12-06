@@ -68,7 +68,9 @@ describe('loadSetupStatus', () => {
   })
 
   it('后端失败时向上抛出 ApiError', async () => {
-    authGetMock.mockRejectedValue(new ApiError(i18n.t('setupPage.errors.loadStatus'), { status: 503 }))
+    authGetMock.mockRejectedValue(
+      new ApiError(i18n.t('setupPage.errors.loadStatus'), { status: 503 })
+    )
 
     await expect(loadSetupStatus()).rejects.toMatchObject({ status: 503 })
   })
@@ -176,7 +178,9 @@ describe('loadPersonalityConfig', () => {
   })
 
   it('读取人格配置失败时向上抛出', async () => {
-    getMock.mockRejectedValue(new ApiError(i18n.t('setupPage.errors.loadPersonality'), { status: 503 }))
+    getMock.mockRejectedValue(
+      new ApiError(i18n.t('setupPage.errors.loadPersonality'), { status: 503 })
+    )
     await expect(loadPersonalityConfig()).rejects.toMatchObject({ status: 503 })
   })
 })
@@ -577,7 +581,11 @@ describe('saveModelSetupConfig', () => {
     })
     expect(body.models[0].extra_params).not.toHaveProperty('enable_thinking')
     // replyer 模型作为新模型追加
-    expect(body.models[1]).toMatchObject({ name: 'glm-5', model_type: 'llm', api_provider: 'DeepSeek' })
+    expect(body.models[1]).toMatchObject({
+      name: 'glm-5',
+      model_type: 'llm',
+      api_provider: 'DeepSeek',
+    })
     // 任务配置：planner 保留既有字段并更新模型列表，vlm 等其他任务保持原样
     expect(body.model_task_config).toEqual({
       planner: { model_list: ['deepseek-v4'], temperature: 0.3 },
@@ -607,7 +615,9 @@ describe('completeSetup', () => {
   })
 
   it('标记完成失败时向上抛出', async () => {
-    authPostMock.mockRejectedValue(new ApiError(i18n.t('setupPage.errors.complete'), { status: 500 }))
+    authPostMock.mockRejectedValue(
+      new ApiError(i18n.t('setupPage.errors.complete'), { status: 500 })
+    )
     await expect(completeSetup()).rejects.toMatchObject({ status: 500 })
   })
 })
@@ -625,7 +635,9 @@ describe('updateAccessToken', () => {
   })
 
   it('Token 不合法时向上抛出 ApiError', async () => {
-    authPostMock.mockRejectedValue(new ApiError(i18n.t('setupPage.errors.updateToken'), { status: 400 }))
+    authPostMock.mockRejectedValue(
+      new ApiError(i18n.t('setupPage.errors.updateToken'), { status: 400 })
+    )
 
     await expect(updateAccessToken('bad')).rejects.toMatchObject({ status: 400 })
   })

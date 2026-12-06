@@ -318,7 +318,11 @@ function RelatedRecordsList({
   )
 }
 
-export function MemoryRecordsTab({ onAction, onCorrectionPlan, searchModeTabs }: MemoryRecordsTabProps) {
+export function MemoryRecordsTab({
+  onAction,
+  onCorrectionPlan,
+  searchModeTabs,
+}: MemoryRecordsTabProps) {
   const { toast } = useToast()
   const queryClient = useQueryClient()
   const [draftQuery, setDraftQuery] = useState('')

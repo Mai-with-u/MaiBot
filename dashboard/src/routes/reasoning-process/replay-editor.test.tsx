@@ -39,13 +39,7 @@ vi.mock('@/lib/reasoning-process-api', () => ({
 }))
 
 vi.mock('@/components/CodeEditor', () => ({
-  CodeEditor: ({
-    value,
-    onChange,
-  }: {
-    value: string
-    onChange?: (next: string) => void
-  }) => (
+  CodeEditor: ({ value, onChange }: { value: string; onChange?: (next: string) => void }) => (
     <textarea
       aria-label="可编辑编辑器"
       data-testid="replay-json-editor"
@@ -156,7 +150,9 @@ function EditorColumnHarness({
       selectedTitle="群聊记录"
       items={items}
       updateItem={(id, patch) => {
-        setItems((current) => current.map((item) => (item.id === id ? { ...item, ...patch } : item)))
+        setItems((current) =>
+          current.map((item) => (item.id === id ? { ...item, ...patch } : item))
+        )
       }}
       addItem={() => {
         setItems((current) => [...current, createBlankReplayItem()])
@@ -169,9 +165,7 @@ function EditorColumnHarness({
   )
 }
 
-function renderPanel(
-  props: Partial<ComponentProps<typeof ReasoningReplayPanel>> = {}
-) {
+function renderPanel(props: Partial<ComponentProps<typeof ReasoningReplayPanel>> = {}) {
   const onClose = vi.fn()
   const view = render(
     <ReasoningReplayPanel
@@ -369,7 +363,9 @@ describe('ReplayResultItem', () => {
     )
     expect(screen.getByText('#1 完成')).toBeInTheDocument()
     expect(screen.getByText('gpt-test')).toBeInTheDocument()
-    expect(screen.getByText(/输入 10 · 输出 4 · 总计 14 · 缓存命中 3 · 耗时 1.50 s/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/输入 10 · 输出 4 · 总计 14 · 缓存命中 3 · 耗时 1.50 s/)
+    ).toBeInTheDocument()
     expect(screen.getByText('重放输出')).toBeInTheDocument()
     expect(screen.getByText('重放回答')).toBeInTheDocument()
     cleanup()
@@ -396,7 +392,10 @@ describe('ReplayResultItem', () => {
 describe('ReasoningReplayPanel', () => {
   it('关闭时隐藏边栏且不请求模型配置', () => {
     renderPanel({ open: false })
-    expect(screen.getByRole('complementary', { hidden: true })).toHaveAttribute('aria-hidden', 'true')
+    expect(screen.getByRole('complementary', { hidden: true })).toHaveAttribute(
+      'aria-hidden',
+      'true'
+    )
     expect(getModelConfig).not.toHaveBeenCalled()
   })
 
@@ -529,9 +528,7 @@ describe('ReasoningReplayPanel', () => {
 
     fireEvent.change(screen.getByLabelText('次数'), { target: { value: '21' } })
     await user.click(screen.getByRole('button', { name: '执行重放' }))
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '重放次数无效' })
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '重放次数无效' }))
 
     fireEvent.change(screen.getByLabelText('次数'), { target: { value: '1.5' } })
     await user.click(screen.getByRole('button', { name: '执行重放' }))

@@ -17,9 +17,7 @@ const openaiProvider: ProviderConfig = {
   client_type: 'openai',
 }
 
-function renderFetcher(
-  getProviderConfig: (providerName: string) => ProviderConfig | undefined
-) {
+function renderFetcher(getProviderConfig: (providerName: string) => ProviderConfig | undefined) {
   return renderHook(() => useModelFetcher({ getProviderConfig }))
 }
 
@@ -34,9 +32,7 @@ describe('useModelFetcher', () => {
   })
 
   it('自定义 OpenAI 兼容端点会尝试自动获取模型列表', async () => {
-    vi.mocked(fetchProviderModels).mockResolvedValue([
-      { id: 'custom-model', name: 'custom-model' },
-    ])
+    vi.mocked(fetchProviderModels).mockResolvedValue([{ id: 'custom-model', name: 'custom-model' }])
 
     const { result } = renderFetcher(() => ({
       name: 'custom',

@@ -28,7 +28,7 @@ function setupCanvas() {
 
 function readCamera(board: HTMLElement) {
   const values = board.style.transform.match(
-    /translate3d\(([-\d.]+)px, ([-\d.]+)px, 0(?:px)?\) scale\(([-\d.]+)\)/,
+    /translate3d\(([-\d.]+)px, ([-\d.]+)px, 0(?:px)?\) scale\(([-\d.]+)\)/
   )
   if (!values) throw new Error(`unexpected transform: ${board.style.transform}`)
   return { x: Number(values[1]), y: Number(values[2]), scale: Number(values[3]) }

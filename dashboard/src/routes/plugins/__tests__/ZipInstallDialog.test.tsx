@@ -16,7 +16,9 @@ vi.mock('@/lib/plugin-api', () => ({
 }))
 
 function renderDialog() {
-  render(<ZipInstallDialog open onOpenChange={vi.fn()} onInstalled={vi.fn(async () => undefined)} />)
+  render(
+    <ZipInstallDialog open onOpenChange={vi.fn()} onInstalled={vi.fn(async () => undefined)} />
+  )
 }
 
 async function selectZip(user: ReturnType<typeof userEvent.setup>) {

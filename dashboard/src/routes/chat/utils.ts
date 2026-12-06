@@ -12,10 +12,14 @@ export const INTERNAL_CHAT_USER_ID = 'owner'
 export function isChatRuntimeEventCurrent(
   messages: ChatMessage[],
   timestamp: number,
-  replayed = false,
+  replayed = false
 ): boolean {
-  return !replayed && !messages.some((message) =>
-    (message.type === 'user' || message.type === 'bot') && message.timestamp > timestamp
+  return (
+    !replayed &&
+    !messages.some(
+      (message) =>
+        (message.type === 'user' || message.type === 'bot') && message.timestamp > timestamp
+    )
   )
 }
 

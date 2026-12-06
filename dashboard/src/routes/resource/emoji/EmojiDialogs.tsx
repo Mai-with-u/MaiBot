@@ -25,12 +25,8 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 
 import { useToast } from '@/hooks/use-toast'
-import {
-  getEmojiOriginalUrl,
-  updateEmoji,
-} from '@/lib/emoji-api'
+import { getEmojiOriginalUrl, updateEmoji } from '@/lib/emoji-api'
 import type { Emoji, EmojiStatus, EmojiUpdateRequest } from '@/types/emoji'
-
 
 const emojiStatusLabel: Record<EmojiStatus, string> = {
   known: '认识',
@@ -42,7 +38,7 @@ const emojiStatusLabel: Record<EmojiStatus, string> = {
 function getEmojiStatusVariant(status: EmojiStatus) {
   if (status === 'discarded') return 'destructive' as const
   if (status === 'unknown') return 'secondary' as const
-  return status === 'adopted' ? 'default' as const : 'outline' as const
+  return status === 'adopted' ? ('default' as const) : ('outline' as const)
 }
 
 // ============================
@@ -74,7 +70,7 @@ export function EmojiDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl max-h-[90vh]">
+      <DialogContent className="max-h-[90vh] max-w-2xl">
         <DialogHeader>
           <DialogTitle>表情包详情</DialogTitle>
         </DialogHeader>
@@ -82,11 +78,11 @@ export function EmojiDetailDialog({
           <div className="space-y-4">
             {/* 表情包预览图 - 使用原图 */}
             <div className="flex justify-center">
-              <div className="w-32 h-32 bg-muted rounded-lg flex items-center justify-center overflow-hidden">
+              <div className="bg-muted flex h-32 w-32 items-center justify-center overflow-hidden rounded-lg">
                 <img
                   src={getEmojiOriginalUrl(emoji.id)}
                   alt={emoji.description || '表情包'}
-                  className="w-full h-full object-cover"
+                  className="h-full w-full object-cover"
                   onError={(e) => {
                     const target = e.target as HTMLImageElement
                     target.style.display = 'none'
@@ -115,14 +111,14 @@ export function EmojiDetailDialog({
 
             <div>
               <Label className="text-muted-foreground">文件路径</Label>
-              <div className="mt-1 font-mono text-sm break-all bg-muted p-2 rounded">
+              <div className="bg-muted mt-1 rounded p-2 font-mono text-sm break-all">
                 {emoji.full_path}
               </div>
             </div>
 
             <div>
               <Label className="text-muted-foreground">哈希值</Label>
-              <div className="mt-1 font-mono text-sm break-all bg-muted p-2 rounded">
+              <div className="bg-muted mt-1 rounded p-2 font-mono text-sm break-all">
                 {emoji.emoji_hash}
               </div>
             </div>
@@ -130,11 +126,11 @@ export function EmojiDetailDialog({
             <div>
               <Label className="text-muted-foreground">描述</Label>
               {emoji.description ? (
-                <div className="mt-1 rounded-lg border bg-muted/50 p-3">
+                <div className="bg-muted/50 mt-1 rounded-lg border p-3">
                   <Markdown className="prose-sm">{emoji.description}</Markdown>
                 </div>
               ) : (
-                <div className="mt-1 text-sm text-muted-foreground">-</div>
+                <div className="text-muted-foreground mt-1 text-sm">-</div>
               )}
             </div>
 
@@ -144,7 +140,7 @@ export function EmojiDetailDialog({
                 {displayedEmotion ? (
                   <span className="text-sm">{displayedEmotion}</span>
                 ) : (
-                  <span className="text-sm text-muted-foreground">-</span>
+                  <span className="text-muted-foreground text-sm">-</span>
                 )}
               </div>
             </div>
@@ -168,32 +164,24 @@ export function EmojiDetailDialog({
               </div>
               <div>
                 <Label className="text-muted-foreground">使用次数</Label>
-                <div className="mt-1 font-mono text-lg">
-                  {emoji.usage_count}
-                </div>
+                <div className="mt-1 font-mono text-lg">{emoji.usage_count}</div>
               </div>
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <Label className="text-muted-foreground">记录时间</Label>
-                <div className="mt-1 text-sm">
-                  {formatTime(emoji.record_time)}
-                </div>
+                <div className="mt-1 text-sm">{formatTime(emoji.record_time)}</div>
               </div>
               <div>
                 <Label className="text-muted-foreground">注册时间</Label>
-                <div className="mt-1 text-sm">
-                  {formatTime(emoji.register_time)}
-                </div>
+                <div className="mt-1 text-sm">{formatTime(emoji.register_time)}</div>
               </div>
             </div>
 
             <div>
               <Label className="text-muted-foreground">最后使用</Label>
-              <div className="mt-1 text-sm">
-                {formatTime(emoji.last_used_time)}
-              </div>
+              <div className="mt-1 text-sm">{formatTime(emoji.last_used_time)}</div>
             </div>
           </div>
         </DialogBody>
@@ -247,7 +235,10 @@ export function EmojiEditDialog({
 
       const changes: EmojiUpdateRequest = {}
       if (locked !== emoji.is_locked) changes.is_locked = locked
-      const onlyLockChanged = locked !== emoji.is_locked && status === emoji.status && emotionInput === (emoji.emotion || '')
+      const onlyLockChanged =
+        locked !== emoji.is_locked &&
+        status === emoji.status &&
+        emotionInput === (emoji.emotion || '')
       if (!onlyLockChanged) {
         changes.emotion = finalEmotion
         changes.is_registered = status === 'adopted'
@@ -283,40 +274,38 @@ export function EmojiEditDialog({
           <DialogDescription>修改表情包的情绪和状态信息</DialogDescription>
         </DialogHeader>
         <DialogBody>
-        <div className="space-y-4">
-          <div>
-            <Label>情绪</Label>
-            <Textarea
-              value={emotionInput}
-              onChange={(e) => setEmotionInput(e.target.value)}
-              placeholder="输入情绪描述..."
-              rows={2}
-              className="mt-1"
-            />
-            <p className="text-xs text-muted-foreground mt-1">
-              输入情绪相关的文本描述
-            </p>
-          </div>
+          <div className="space-y-4">
+            <div>
+              <Label>情绪</Label>
+              <Textarea
+                value={emotionInput}
+                onChange={(e) => setEmotionInput(e.target.value)}
+                placeholder="输入情绪描述..."
+                rows={2}
+                className="mt-1"
+              />
+              <p className="text-muted-foreground mt-1 text-xs">输入情绪相关的文本描述</p>
+            </div>
 
-          <div className="space-y-2">
-            <Label>表情包状态</Label>
-            <Select value={status} onValueChange={(value) => setStatus(value as EmojiStatus)}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="known">认识</SelectItem>
-                <SelectItem value="unknown">不认识</SelectItem>
-                <SelectItem value="adopted">据为己用</SelectItem>
-                <SelectItem value="discarded">丢弃</SelectItem>
-              </SelectContent>
-            </Select>
+            <div className="space-y-2">
+              <Label>表情包状态</Label>
+              <Select value={status} onValueChange={(value) => setStatus(value as EmojiStatus)}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="known">认识</SelectItem>
+                  <SelectItem value="unknown">不认识</SelectItem>
+                  <SelectItem value="adopted">据为己用</SelectItem>
+                  <SelectItem value="discarded">丢弃</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <Label className="flex items-center gap-2">
+              <Checkbox checked={locked} onCheckedChange={(value) => setLocked(value === true)} />
+              锁定表情包，防止自动替换
+            </Label>
           </div>
-          <Label className="flex items-center gap-2">
-            <Checkbox checked={locked} onCheckedChange={(value) => setLocked(value === true)} />
-            锁定表情包，防止自动替换
-          </Label>
-        </div>
         </DialogBody>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>

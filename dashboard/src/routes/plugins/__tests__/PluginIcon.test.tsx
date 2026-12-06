@@ -30,7 +30,7 @@ describe('PluginIcon 图标回退', () => {
         manifest={{
           display: { icon: { type: 'emoji', value: '🎯', background: '#ff00aa' } },
         }}
-      />,
+      />
     )
 
     expect(screen.getByText('🎯')).toHaveAttribute('aria-hidden', 'true')
@@ -43,7 +43,7 @@ describe('PluginIcon 图标回退', () => {
         pluginId="lucide-bot"
         manifest={{ display: { icon: { type: 'lucide', value: '  BoT  ' } } }}
         iconClassName="icon-size"
-      />,
+      />
     )
     expect(container.querySelector('svg.lucide-bot')).toHaveClass('h-5', 'w-5', 'icon-size')
 
@@ -51,7 +51,7 @@ describe('PluginIcon 图标回退', () => {
       <PluginIcon
         pluginId="lucide-alias"
         manifest={{ display: { icon: { type: 'lucide', value: 'bar-chart-3' } } }}
-      />,
+      />
     )
     // lucide-react 0.556 把 BarChart3 重导出为 ChartColumn
     expect(container.querySelector('svg.lucide-chart-column')).not.toBeNull()
@@ -60,7 +60,7 @@ describe('PluginIcon 图标回退', () => {
       <PluginIcon
         pluginId="lucide-underscore-alias"
         manifest={{ display: { icon: { type: 'lucide', value: 'bar_chart_3' } } }}
-      />,
+      />
     )
     expect(container.querySelector('svg.lucide-chart-column')).not.toBeNull()
 
@@ -71,7 +71,7 @@ describe('PluginIcon 图标回退', () => {
           plugin_type: 'game',
           display: { icon: { type: 'lucide', value: 'not-an-icon', fallback: 'shield' } },
         }}
-      />,
+      />
     )
     expect(container.querySelector('svg.lucide-shield')).not.toBeNull()
 
@@ -82,7 +82,7 @@ describe('PluginIcon 图标回退', () => {
           plugin_type: 'chat',
           display: { icon: { type: 'lucide', value: '   ', fallback: 'search' } },
         }}
-      />,
+      />
     )
     expect(container.querySelector('svg.lucide-search')).not.toBeNull()
 
@@ -93,14 +93,14 @@ describe('PluginIcon 图标回退', () => {
           plugin_type: 'game',
           display: { icon: { type: 'lucide', value: 'missing-icon' } },
         }}
-      />,
+      />
     )
     expect(container.querySelector('svg.lucide-gamepad-2')).not.toBeNull()
   })
 
   it('无图标时按插件类型回退，空白类型用扩展，未知类型用其他', () => {
     const { rerender, container } = render(
-      <PluginIcon pluginId="adapter" manifest={{ plugin_type: 'adapter' }} />,
+      <PluginIcon pluginId="adapter" manifest={{ plugin_type: 'adapter' }} />
     )
     expect(container.querySelector('svg.lucide-plug')).not.toBeNull()
 
@@ -124,11 +124,14 @@ describe('PluginIcon 图标回退', () => {
           plugin_type: 'chat',
           display: { icon: { type: 'local', value: 'icon.png', fallback: 'search' } },
         }}
-      />,
+      />
     )
 
     const image = container.querySelector('img')
-    expect(image).toHaveAttribute('src', '/api/webui/plugins/icon/hello%2Fworld?version=&icon=icon.png')
+    expect(image).toHaveAttribute(
+      'src',
+      '/api/webui/plugins/icon/hello%2Fworld?version=&icon=icon.png'
+    )
     expect(image).toHaveAttribute('alt', '')
     expect(container.firstElementChild).toHaveClass('custom-wrap')
 
@@ -145,12 +148,12 @@ describe('PluginIcon 图标回退', () => {
           plugin_type: 'chat',
           display: { icon: { type: 'local', value: 'icon.png' } },
         }}
-      />,
+      />
     )
     const typeFallbackImage = container.querySelector('img')
     expect(typeFallbackImage).toHaveAttribute(
       'src',
-      '/api/webui/plugins/icon/local-type-fallback?version=1.2.3&icon=icon.png',
+      '/api/webui/plugins/icon/local-type-fallback?version=1.2.3&icon=icon.png'
     )
     fireEvent.error(typeFallbackImage!)
     expect(container.querySelector('svg.lucide-bot')).not.toBeNull()
@@ -165,11 +168,12 @@ describe('PluginIcon 图标回退', () => {
           plugin_type: 'search',
           display: { icon: { type: 'local', value: 'icon.png' } },
         }}
-      />,
+      />
     )
     expect(container.querySelector('img')).toHaveAttribute('src', 'https://cdn.example/icon.png')
 
-    const cnbIconUrl = 'https://cnb.cool/Mai-with-u/plugin-repo/-/git/raw/main/plugins/demo/icon.png'
+    const cnbIconUrl =
+      'https://cnb.cool/Mai-with-u/plugin-repo/-/git/raw/main/plugins/demo/icon.png'
     rerender(
       <PluginIcon
         pluginId="cnb-market-icon"
@@ -178,11 +182,11 @@ describe('PluginIcon 图标回退', () => {
           plugin_type: 'integration',
           display: { icon: { type: 'local', value: 'icon.png' } },
         }}
-      />,
+      />
     )
     expect(container.querySelector('img')).toHaveAttribute(
       'src',
-      `/api/webui/plugins/market-icon?url=${encodeURIComponent(cnbIconUrl)}`,
+      `/api/webui/plugins/market-icon?url=${encodeURIComponent(cnbIconUrl)}`
     )
 
     rerender(
@@ -193,7 +197,7 @@ describe('PluginIcon 图标回退', () => {
           plugin_type: 'search',
           display: { icon: { type: 'local', value: 'icon.png', fallback: 'cloud' } },
         }}
-      />,
+      />
     )
     expect(container.querySelector('img')).toBeNull()
     expect(container.querySelector('svg.lucide-cloud')).not.toBeNull()
@@ -205,7 +209,7 @@ describe('PluginIcon 图标回退', () => {
           plugin_type: 'search',
           display: { icon: { type: 'local', value: 'icon.png' } },
         }}
-      />,
+      />
     )
     // 历史 plugin_type "search" 现统一映射到 integration（默认图标 Plug）
     expect(container.querySelector('img')).toBeNull()

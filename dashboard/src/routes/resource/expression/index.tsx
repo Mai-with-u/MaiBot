@@ -149,9 +149,12 @@ export function ExpressionManagementPage({
     window.matchMedia('(max-width: 1023.98px)').matches ? 'quick' : 'list'
   )
   const expressionListAbortRef = useRef<AbortController | null>(null)
-  useEffect(() => () => {
-    expressionListAbortRef.current?.abort()
-  }, [])
+  useEffect(
+    () => () => {
+      expressionListAbortRef.current?.abort()
+    },
+    []
+  )
 
   // 兄弟读：聊天流 / 共享组 / 统计 / 审核统计统一以 'expression' 前缀分层，
   // list.invalidate() 失效 ['expression'] 前缀时一并刷新（读失败局部呈现，不弹全局 toast）
@@ -793,11 +796,7 @@ export function ExpressionManagementPage({
           <StarOff className="h-3 w-3" />
           取消精选
         </Button>
-        <Button
-          variant="destructive"
-          size="xs"
-          onClick={() => setIsBatchDeleteDialogOpen(true)}
-        >
+        <Button variant="destructive" size="xs" onClick={() => setIsBatchDeleteDialogOpen(true)}>
           <Trash2 className="h-3 w-3" />
           批量删除
         </Button>

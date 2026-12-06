@@ -26,7 +26,7 @@ function emptyEvidenceGraph() {
 }
 
 function makeRelation(
-  overrides: Partial<MemoryGraphRelationDetailPayload> = {},
+  overrides: Partial<MemoryGraphRelationDetailPayload> = {}
 ): MemoryGraphRelationDetailPayload {
   return {
     hash: 'rel-1',
@@ -43,7 +43,7 @@ function makeRelation(
 }
 
 function makeParagraph(
-  overrides: Partial<MemoryGraphParagraphDetailPayload> = {},
+  overrides: Partial<MemoryGraphParagraphDetailPayload> = {}
 ): MemoryGraphParagraphDetailPayload {
   return {
     hash: 'p-1',
@@ -69,7 +69,7 @@ function makeNode(overrides: Partial<GraphNode> = {}): GraphNode {
 }
 
 function makeNodeDetail(
-  overrides: Partial<MemoryGraphNodeDetailPayload> = {},
+  overrides: Partial<MemoryGraphNodeDetailPayload> = {}
 ): MemoryGraphNodeDetailPayload {
   return {
     success: true,
@@ -106,7 +106,7 @@ function makeSelectedEdge(overrides: Partial<SelectedEdgeData> = {}): SelectedEd
 }
 
 function makeEdgeDetail(
-  overrides: Partial<MemoryGraphEdgeDetailPayload> = {},
+  overrides: Partial<MemoryGraphEdgeDetailPayload> = {}
 ): MemoryGraphEdgeDetailPayload {
   return {
     success: true,
@@ -135,7 +135,7 @@ describe('NodeDetailDialog', () => {
         onOpenChange={vi.fn()}
         selectedNodeData={makeNode()}
         nodeDetail={makeNodeDetail()}
-      />,
+      />
     )
 
     expect(screen.queryByRole('dialog', { name: '实体详情' })).not.toBeInTheDocument()
@@ -143,7 +143,7 @@ describe('NodeDetailDialog', () => {
 
   it('打开但未选中实体时展示空态', () => {
     render(
-      <NodeDetailDialog open onOpenChange={vi.fn()} selectedNodeData={null} nodeDetail={null} />,
+      <NodeDetailDialog open onOpenChange={vi.fn()} selectedNodeData={null} nodeDetail={null} />
     )
 
     expect(screen.getByRole('dialog', { name: '实体详情' })).toHaveTextContent('尚未选中实体。')
@@ -158,7 +158,7 @@ describe('NodeDetailDialog', () => {
         onOpenChange={onOpenChange}
         selectedNodeData={makeNode()}
         nodeDetail={null}
-      />,
+      />
     )
 
     await user.keyboard('{Escape}')
@@ -182,7 +182,7 @@ describe('NodeDetailDialog', () => {
           relations: [],
           paragraphs: [],
         })}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '实体详情' })
@@ -204,7 +204,7 @@ describe('NodeDetailDialog', () => {
         selectedNodeData={makeNode({ id: 'rel-1', type: 'relation', content: '关联节点' })}
         nodeDetail={null}
         loading
-      />,
+      />
     )
 
     expect(screen.getByRole('status', { name: '加载中' })).toBeInTheDocument()
@@ -272,7 +272,10 @@ describe('NodeDetailDialog', () => {
 
     view.rerender(<NodeDetailDialog open={false} onOpenChange={onOpenChange} {...props} />)
     view.rerender(<NodeDetailDialog open onOpenChange={onOpenChange} {...props} />)
-    expect(screen.getByLabelText('删除该实体相关证据段落')).toHaveAttribute('data-state', 'unchecked')
+    expect(screen.getByLabelText('删除该实体相关证据段落')).toHaveAttribute(
+      'data-state',
+      'unchecked'
+    )
     await user.click(screen.getByRole('button', { name: '删除实体' }))
     expect(onDeleteEntity).toHaveBeenLastCalledWith({ includeParagraphs: false })
   })
@@ -286,7 +289,7 @@ describe('EdgeDetailDialog', () => {
         onOpenChange={vi.fn()}
         selectedEdgeData={makeSelectedEdge()}
         edgeDetail={makeEdgeDetail()}
-      />,
+      />
     )
 
     expect(screen.queryByRole('dialog', { name: '关系详情' })).not.toBeInTheDocument()
@@ -294,7 +297,7 @@ describe('EdgeDetailDialog', () => {
 
   it('打开但未选中关系时展示空态', () => {
     render(
-      <EdgeDetailDialog open onOpenChange={vi.fn()} selectedEdgeData={null} edgeDetail={null} />,
+      <EdgeDetailDialog open onOpenChange={vi.fn()} selectedEdgeData={null} edgeDetail={null} />
     )
 
     expect(screen.getByRole('dialog', { name: '关系详情' })).toHaveTextContent('尚未选中关系。')
@@ -309,7 +312,7 @@ describe('EdgeDetailDialog', () => {
         onOpenChange={onOpenChange}
         selectedEdgeData={makeSelectedEdge()}
         edgeDetail={null}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '关系详情' })
@@ -331,7 +334,7 @@ describe('EdgeDetailDialog', () => {
         onOpenChange={vi.fn()}
         selectedEdgeData={null}
         edgeDetail={makeEdgeDetail()}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '关系详情' })
@@ -359,7 +362,15 @@ describe('EdgeDetailDialog', () => {
     }
 
     const view = render(
-      <EdgeDetailDialog open onOpenChange={vi.fn()} selectedEdgeData={makeSelectedEdge()} edgeDetail={null} loading onOpenEvidence={onOpenEvidence} onDeleteEdgeGroup={onDeleteEdgeGroup} />,
+      <EdgeDetailDialog
+        open
+        onOpenChange={vi.fn()}
+        selectedEdgeData={makeSelectedEdge()}
+        edgeDetail={null}
+        loading
+        onOpenEvidence={onOpenEvidence}
+        onDeleteEdgeGroup={onDeleteEdgeGroup}
+      />
     )
     expect(screen.getByRole('status', { name: '加载中' })).toBeInTheDocument()
     expect(screen.queryByText('关系语义')).not.toBeInTheDocument()
@@ -392,9 +403,7 @@ describe('RelationDetailDialog', () => {
   })
 
   it('关闭时即使有 relation 也不展示对话框', () => {
-    render(
-      <RelationDetailDialog open={false} onOpenChange={vi.fn()} relation={makeRelation()} />,
-    )
+    render(<RelationDetailDialog open={false} onOpenChange={vi.fn()} relation={makeRelation()} />)
     expect(screen.queryByRole('dialog', { name: '关系明细' })).not.toBeInTheDocument()
   })
 
@@ -404,7 +413,7 @@ describe('RelationDetailDialog', () => {
         open
         onOpenChange={vi.fn()}
         relation={makeRelation({ predicate: '' })}
-      />,
+      />
     )
 
     expect(screen.getByRole('dialog', { name: '关系明细' })).toHaveTextContent('未命名谓词')
@@ -435,7 +444,7 @@ describe('RelationDetailDialog', () => {
     await user.click(screen.getByRole('button', { name: '删除这条关系' }))
     expect(onDeleteRelation).toHaveBeenLastCalledWith(
       expect.objectContaining({ hash: 'rel-1' }),
-      true,
+      true
     )
 
     await user.click(within(dialog).getByRole('button', { name: '关闭' }))
@@ -445,7 +454,7 @@ describe('RelationDetailDialog', () => {
     view.rerender(<RelationDetailDialog open onOpenChange={onOpenChange} {...props} />)
     expect(screen.getByLabelText('同时删除支撑该关系的段落')).toHaveAttribute(
       'data-state',
-      'unchecked',
+      'unchecked'
     )
   })
 })
@@ -458,7 +467,7 @@ describe('ParagraphDetailDialog', () => {
 
   it('关闭时即使有 paragraph 也不展示对话框', () => {
     render(
-      <ParagraphDetailDialog open={false} onOpenChange={vi.fn()} paragraph={makeParagraph()} />,
+      <ParagraphDetailDialog open={false} onOpenChange={vi.fn()} paragraph={makeParagraph()} />
     )
     expect(screen.queryByRole('dialog', { name: '段落明细' })).not.toBeInTheDocument()
   })
@@ -479,7 +488,7 @@ describe('ParagraphDetailDialog', () => {
         })}
         metadata={{ source: 'memo', updated_at: 1_710_000_000 }}
         onDeleteParagraph={onDeleteParagraph}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '段落明细' })
@@ -506,7 +515,7 @@ describe('ParagraphDetailDialog', () => {
           updated_at: Number.POSITIVE_INFINITY,
           entities: [],
         })}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '段落明细' })

@@ -15,7 +15,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function readVisualMode(botConfig: Record<string, unknown> | null, taskName: SummaryTaskName) {
   const visual = isRecord(botConfig?.visual) ? botConfig.visual : {}
   const value = visual[`${taskName}_mode`]
-  return value === 'text' || value === 'multimodal' || value === 'auto' ? (value as VisualMode) : 'auto'
+  return value === 'text' || value === 'multimodal' || value === 'auto'
+    ? (value as VisualMode)
+    : 'auto'
 }
 
 /** 从模型 extra_params 推断思考开关；未写入相关参数时视为跟随服务商默认 */
@@ -30,9 +32,10 @@ function readThinkingState(extraParams: Record<string, unknown> | undefined): Th
   if (typeof params.thinking_budget === 'number') {
     return params.thinking_budget === 0 ? 'off' : 'on'
   }
-  const effort = isRecord(params.reasoning) && typeof params.reasoning.effort === 'string'
-    ? params.reasoning.effort
-    : params.reasoning_effort
+  const effort =
+    isRecord(params.reasoning) && typeof params.reasoning.effort === 'string'
+      ? params.reasoning.effort
+      : params.reasoning_effort
   if (typeof effort === 'string') {
     return effort === 'none' || effort === 'off' ? 'off' : 'on'
   }
@@ -92,7 +95,10 @@ export function TaskRuntimeSummary({
     .filter((model): model is ModelInfo => Boolean(model))
 
   const rows = [
-    { label: '模式', value: describeVisualMode(readVisualMode(botConfig, taskName), taskName, taskModels) },
+    {
+      label: '模式',
+      value: describeVisualMode(readVisualMode(botConfig, taskName), taskName, taskModels),
+    },
     { label: '思考', value: describeThinking(taskModels) },
   ]
 

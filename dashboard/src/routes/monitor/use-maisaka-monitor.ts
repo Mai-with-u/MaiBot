@@ -589,7 +589,12 @@ function updateStageStatus(event: MaisakaMonitorEvent) {
       const status = toStageStatusInfo(rawEntry as Record<string, unknown>)
       if (status) {
         applyStatusIfFresh(next, status)
-        updateSessionInfo({ type: 'stage.status', data: rawEntry }, status.sessionId, status.updatedAt, false)
+        updateSessionInfo(
+          { type: 'stage.status', data: rawEntry },
+          status.sessionId,
+          status.updatedAt,
+          false
+        )
       }
     }
     return
@@ -945,14 +950,16 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
   }
 
   if (
-    event.type === 'planner.progress' || event.type === 'planner.finalized' ||
+    event.type === 'planner.progress' ||
+    event.type === 'planner.finalized' ||
     (event.type === 'flow.step' && dataRecord.step === 'context.trimmed')
   ) {
     const cycleId = dataRecord.cycle_id
     const runId = dataRecord.run_id
-    const key = event.type === 'flow.step'
-      ? [sessionId, runId, cycleId, 'context.trimmed']
-      : [sessionId, runId, cycleId]
+    const key =
+      event.type === 'flow.step'
+        ? [sessionId, runId, cycleId, 'context.trimmed']
+        : [sessionId, runId, cycleId]
     const entryId = mutableEntryIds.get(JSON.stringify(key))
     const existing = entryId ? entriesById.get(entryId) : undefined
     if (existing) {

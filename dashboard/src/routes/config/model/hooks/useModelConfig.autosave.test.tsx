@@ -94,18 +94,31 @@ afterEach(() => {
 
 describe('useModelConfig provider 自动保存', () => {
   it('公共模型保存后使用返回的版本继续编辑', async () => {
-    getModelConfigCachedMock.mockResolvedValue({ ...modelConfig(), _shared_catalog: { revision: 'revision-1' } })
-    updateModelConfigSectionMock.mockResolvedValueOnce({ catalog_revision: 'revision-2' })
+    getModelConfigCachedMock.mockResolvedValue({
+      ...modelConfig(),
+      _shared_catalog: { revision: 'revision-1' },
+    })
+    updateModelConfigSectionMock
+      .mockResolvedValueOnce({ catalog_revision: 'revision-2' })
       .mockResolvedValueOnce({ catalog_revision: 'revision-3' })
     const { result, unmount } = renderHook(() => useModelConfig())
     await waitFor(() => expect(result.current.loading).toBe(false))
     await act(async () => {
-      await result.current.handleSaveProviderEdit({ ...result.current.apiProviders[0], api_key: 'first-key' }, 0)
+      await result.current.handleSaveProviderEdit(
+        { ...result.current.apiProviders[0], api_key: 'first-key' },
+        0
+      )
     })
     await act(async () => {
-      await result.current.handleSaveProviderEdit({ ...result.current.apiProviders[0], api_key: 'second-key' }, 0)
+      await result.current.handleSaveProviderEdit(
+        { ...result.current.apiProviders[0], api_key: 'second-key' },
+        0
+      )
     })
-    expect(updateModelConfigSectionMock.mock.calls.map(call => call[2])).toEqual(['revision-1', 'revision-2'])
+    expect(updateModelConfigSectionMock.mock.calls.map((call) => call[2])).toEqual([
+      'revision-1',
+      'revision-2',
+    ])
     unmount()
   })
 
@@ -125,7 +138,10 @@ describe('useModelConfig provider 自动保存', () => {
     })
     expect(result.current.hasUnsavedChanges).toBe(true)
     await act(async () => {
-      await result.current.handleSaveProviderEdit({ ...result.current.apiProviders[0], api_key: 'rotated' }, 0)
+      await result.current.handleSaveProviderEdit(
+        { ...result.current.apiProviders[0], api_key: 'rotated' },
+        0
+      )
     })
     expect(updateModelConfigMock).not.toHaveBeenCalled()
     expect(updateModelConfigSectionMock).toHaveBeenCalledTimes(1)
@@ -151,9 +167,13 @@ describe('useModelConfig provider 自动保存', () => {
     await waitFor(() => expect(result.current.loading).toBe(false))
     vi.useFakeTimers()
 
-    let pending: ReturnType<typeof result.current.handleSaveProviderEdit> = Promise.resolve(undefined)
+    let pending: ReturnType<typeof result.current.handleSaveProviderEdit> =
+      Promise.resolve(undefined)
     await act(async () => {
-      pending = result.current.handleSaveProviderEdit({ ...result.current.apiProviders[0], api_key: 'rotated' }, 0)
+      pending = result.current.handleSaveProviderEdit(
+        { ...result.current.apiProviders[0], api_key: 'rotated' },
+        0
+      )
     })
     expect(updateModelConfigSectionMock).toHaveBeenCalledTimes(1)
     act(() => result.current.openProviderDeleteDialog(1))
@@ -193,10 +213,7 @@ describe('useModelConfig provider 自动保存', () => {
     await act(async () => {
       await result.current.handleConfirmProviderDelete()
     })
-    expect(result.current.apiProviders.map(({ name }) => name)).toEqual([
-      'main',
-      'spare-b',
-    ])
+    expect(result.current.apiProviders.map(({ name }) => name)).toEqual(['main', 'spare-b'])
 
     await act(async () => {
       vi.advanceTimersByTime(2000)
@@ -227,10 +244,9 @@ describe('useModelConfig provider 自动保存', () => {
 
     expect(result.current.apiProviders.map(({ name }) => name)).toEqual(['main'])
     expect(updateModelConfigSectionMock).toHaveBeenCalledTimes(2)
-    expect(updateModelConfigSectionMock).toHaveBeenLastCalledWith(
-      'api_providers',
-      [expect.objectContaining({ name: 'main' })]
-    )
+    expect(updateModelConfigSectionMock).toHaveBeenLastCalledWith('api_providers', [
+      expect.objectContaining({ name: 'main' }),
+    ])
 
     await act(async () => {
       secondSave.resolve({})

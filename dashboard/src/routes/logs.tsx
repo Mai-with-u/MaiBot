@@ -507,7 +507,15 @@ function LogTerminalPane({
       ? new Date(dateFrom.getFullYear(), dateFrom.getMonth(), dateFrom.getDate()).getTime()
       : null
     const toTs = dateTo
-      ? new Date(dateTo.getFullYear(), dateTo.getMonth(), dateTo.getDate(), 23, 59, 59, 999).getTime()
+      ? new Date(
+          dateTo.getFullYear(),
+          dateTo.getMonth(),
+          dateTo.getDate(),
+          23,
+          59,
+          59,
+          999
+        ).getTime()
       : null
     return logs.filter((log) => {
       const matchesSearch =
@@ -611,7 +619,7 @@ function LogTerminalPane({
   const filterFields = (
     <div
       data-log-filter-bar="true"
-      className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/70 bg-muted/35 p-2"
+      className="border-border/70 bg-muted/35 flex flex-wrap items-center gap-1.5 rounded-lg border p-2"
     >
       {/* 级别筛选 */}
       <Select
@@ -620,7 +628,7 @@ function LogTerminalPane({
       >
         <SelectTrigger controlSize="sm" className="w-full text-xs sm:w-32">
           <div className="flex min-w-0 items-center gap-1.5 truncate">
-            <Filter className="size-3.5 shrink-0 text-muted-foreground" />
+            <Filter className="text-muted-foreground size-3.5 shrink-0" />
             <SelectValue placeholder="最低级别" />
           </div>
         </SelectTrigger>
@@ -634,7 +642,7 @@ function LogTerminalPane({
         </SelectContent>
       </Select>
 
-      <span aria-hidden="true" className="hidden h-4 w-px bg-border/70 lg:block" />
+      <span aria-hidden="true" className="bg-border/70 hidden h-4 w-px lg:block" />
 
       {/* 时间范围筛选 */}
       <div className="flex w-full flex-wrap items-center gap-1 sm:w-auto">
@@ -665,7 +673,7 @@ function LogTerminalPane({
           </PopoverContent>
         </Popover>
 
-        <span aria-hidden="true" className="hidden text-xs text-muted-foreground/70 sm:inline">
+        <span aria-hidden="true" className="text-muted-foreground/70 hidden text-xs sm:inline">
           –
         </span>
 
@@ -701,7 +709,7 @@ function LogTerminalPane({
             variant="ghost"
             size="sm"
             onClick={clearDateFilter}
-            className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            className="text-muted-foreground hover:text-foreground h-8 gap-1 px-2 text-xs"
           >
             <X className="size-3.5" />
             <span>清除</span>
@@ -709,12 +717,12 @@ function LogTerminalPane({
         )}
       </div>
 
-      <span aria-hidden="true" className="hidden h-4 w-px bg-border/70 lg:block" />
+      <span aria-hidden="true" className="bg-border/70 hidden h-4 w-px lg:block" />
 
       {/* 字号与排版紧凑控制 */}
       <div className="flex flex-wrap items-center gap-1.5">
         <div className="inline-flex items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground whitespace-nowrap">
+          <span className="text-muted-foreground inline-flex items-center gap-1 text-xs whitespace-nowrap">
             <Type className="size-3.5" aria-hidden="true" />
             <span>字号</span>
           </span>
@@ -755,7 +763,7 @@ function LogTerminalPane({
         variant="ghost"
         size="sm"
         onClick={resetFilters}
-        className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground sm:ml-auto"
+        className="text-muted-foreground hover:text-foreground h-8 gap-1 px-2 text-xs sm:ml-auto"
         title="重置筛选"
       >
         <RotateCcw className="size-3.5" />
@@ -828,7 +836,7 @@ function LogTerminalPane({
               >
                 <Filter className="size-3.5" />
                 筛选
-                <span aria-hidden="true" className="font-normal text-muted-foreground">
+                <span aria-hidden="true" className="text-muted-foreground font-normal">
                   {levelFilter === 'all' ? '全部级别' : `${levelFilter}+`}
                 </span>
                 {filtersOpen ? (
@@ -929,19 +937,19 @@ function LogTerminalPane({
       ? createPortal(
           <span
             data-log-status="true"
-            className="inline-flex items-center gap-2 rounded-full border border-border/70 bg-muted/45 px-2.5 py-1 text-xs whitespace-nowrap"
+            className="border-border/70 bg-muted/45 inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs whitespace-nowrap"
           >
-            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+            <span className="text-foreground inline-flex items-center gap-1.5 font-medium">
               <StatusLight status={connected ? 'on' : 'error'} decorative />
               <span>{connected ? '已连接' : '未连接'}</span>
             </span>
-            <span aria-hidden="true" className="h-3 w-px bg-border/80" />
-            <span className="inline-flex items-center gap-1 text-muted-foreground tabular-nums">
+            <span aria-hidden="true" className="bg-border/80 h-3 w-px" />
+            <span className="text-muted-foreground inline-flex items-center gap-1 tabular-nums">
               <span className="sr-only">
                 {filteredLogs.length} / {logs.length}
               </span>
               <span aria-hidden="true" className="inline-flex items-center gap-0.5">
-                <MotionNumber value={filteredLogs.length} className="font-medium text-foreground" />
+                <MotionNumber value={filteredLogs.length} className="text-foreground font-medium" />
                 <span className="opacity-60">/</span>
                 <MotionNumber value={logs.length} />
               </span>
@@ -967,13 +975,13 @@ function LogTerminalPane({
           <div ref={parentRef} data-log-viewport="true" className="h-full overflow-auto">
             <div className={cn('min-h-full pt-2 pb-4 font-mono', fontSizeConfig[fontSize].class)}>
               {filteredLogs.length === 0 ? (
-                <div className="flex min-h-[220px] flex-col items-center justify-center gap-2 px-4 py-12 text-center text-muted-foreground">
-                  <div className="flex size-10 items-center justify-center rounded-full border border-border/70 bg-muted/40">
+                <div className="text-muted-foreground flex min-h-[220px] flex-col items-center justify-center gap-2 px-4 py-12 text-center">
+                  <div className="border-border/70 bg-muted/40 flex size-10 items-center justify-center rounded-full border">
                     <Terminal className="size-4 opacity-70" aria-hidden="true" />
                   </div>
                   <p className="text-xs font-medium sm:text-sm">暂无日志数据</p>
                   {logs.length > 0 && (
-                    <p className="text-xs text-muted-foreground/75">
+                    <p className="text-muted-foreground/75 text-xs">
                       当前筛选条件隐藏了 {logs.length} 条日志
                     </p>
                   )}
@@ -1009,102 +1017,110 @@ function LogTerminalPane({
                         }}
                       >
                         {isWideLogRow ? (
-                        <div className={cn('flex items-start', logColumnLayout.gapClass)}>
-                          <span
-                            data-log-timestamp="true"
-                            title={log.timestamp}
-                            className="shrink-0 pt-0.5 leading-snug whitespace-nowrap tabular-nums"
-                            style={{ width: timestampWidth }}
-                          >
-                            {timestampText}
-                          </span>
-                          <div
-                            className="flex shrink-0 items-center pt-0.5"
-                            style={{ width: levelWidth }}
-                          >
-                            <span
-                              className={cn(
-                                'inline-flex items-center justify-center rounded px-1.5 py-0.5 font-mono text-xs leading-none font-medium whitespace-nowrap',
-                                getLevelColor(log.level)
-                              )}
-                            >
-                              [{levelText}]
-                            </span>
-                          </div>
-                          <div
-                            className="flex shrink-0 items-center overflow-hidden pt-0.5"
-                            style={{ width: moduleWidth }}
-                          >
-                            <span
-                              data-log-module="true"
-                              data-log-module-default={!moduleTextStyle ? 'true' : undefined}
-                              title={`${moduleDisplayName}（${log.module}）`}
-                              className="inline-block max-w-full truncate rounded px-1.5 py-0.5 text-xs leading-tight"
-                              style={moduleTextStyle}
-                            >
-                              {moduleDisplayName}
-                            </span>
-                          </div>
-                          <span
-                            data-log-message="true"
-                            className="min-w-0 flex-1 leading-relaxed break-words whitespace-pre-wrap text-foreground/90"
-                          >
-                            {log.message}
-                          </span>
-                          <button
-                            type="button"
-                            aria-label="复制该条日志"
-                            title="复制该条日志"
-                            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
-                            onClick={() => {
-                              void navigator.clipboard.writeText(formatLogCopyText(log)).then(() => {
-                                setCopiedLogId(log.id)
-                                window.setTimeout(() => {
-                                  setCopiedLogId((current) => (current === log.id ? null : current))
-                                }, 1200)
-                              })
-                            }}
-                          >
-                            {copiedLogId === log.id ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                          </button>
-                        </div>
-                        ) : (
-                        <div className="flex flex-col gap-1">
-                          <div className="flex items-center gap-2">
+                          <div className={cn('flex items-start', logColumnLayout.gapClass)}>
                             <span
                               data-log-timestamp="true"
                               title={log.timestamp}
-                              className="shrink-0 text-xs whitespace-nowrap tabular-nums"
+                              className="shrink-0 pt-0.5 leading-snug whitespace-nowrap tabular-nums"
+                              style={{ width: timestampWidth }}
                             >
                               {timestampText}
                             </span>
+                            <div
+                              className="flex shrink-0 items-center pt-0.5"
+                              style={{ width: levelWidth }}
+                            >
+                              <span
+                                className={cn(
+                                  'inline-flex items-center justify-center rounded px-1.5 py-0.5 font-mono text-xs leading-none font-medium whitespace-nowrap',
+                                  getLevelColor(log.level)
+                                )}
+                              >
+                                [{levelText}]
+                              </span>
+                            </div>
+                            <div
+                              className="flex shrink-0 items-center overflow-hidden pt-0.5"
+                              style={{ width: moduleWidth }}
+                            >
+                              <span
+                                data-log-module="true"
+                                data-log-module-default={!moduleTextStyle ? 'true' : undefined}
+                                title={`${moduleDisplayName}（${log.module}）`}
+                                className="inline-block max-w-full truncate rounded px-1.5 py-0.5 text-xs leading-tight"
+                                style={moduleTextStyle}
+                              >
+                                {moduleDisplayName}
+                              </span>
+                            </div>
                             <span
-                              className={cn(
-                                'inline-flex items-center justify-center rounded px-1.5 py-0.5 font-mono text-xs leading-none font-medium whitespace-nowrap',
-                                getLevelColor(log.level)
+                              data-log-message="true"
+                              className="text-foreground/90 min-w-0 flex-1 leading-relaxed break-words whitespace-pre-wrap"
+                            >
+                              {log.message}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="复制该条日志"
+                              title="复制该条日志"
+                              className="text-muted-foreground inline-flex size-6 shrink-0 items-center justify-center rounded-md opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+                              onClick={() => {
+                                void navigator.clipboard
+                                  .writeText(formatLogCopyText(log))
+                                  .then(() => {
+                                    setCopiedLogId(log.id)
+                                    window.setTimeout(() => {
+                                      setCopiedLogId((current) =>
+                                        current === log.id ? null : current
+                                      )
+                                    }, 1200)
+                                  })
+                              }}
+                            >
+                              {copiedLogId === log.id ? (
+                                <Check className="size-3.5" />
+                              ) : (
+                                <Copy className="size-3.5" />
                               )}
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center gap-2">
+                              <span
+                                data-log-timestamp="true"
+                                title={log.timestamp}
+                                className="shrink-0 text-xs whitespace-nowrap tabular-nums"
+                              >
+                                {timestampText}
+                              </span>
+                              <span
+                                className={cn(
+                                  'inline-flex items-center justify-center rounded px-1.5 py-0.5 font-mono text-xs leading-none font-medium whitespace-nowrap',
+                                  getLevelColor(log.level)
+                                )}
+                              >
+                                [{levelText}]
+                              </span>
+                            </div>
+                            <div className="flex items-center">
+                              <span
+                                data-log-module="true"
+                                data-log-module-default={!moduleTextStyle ? 'true' : undefined}
+                                title={`${moduleDisplayName}（${log.module}）`}
+                                className="inline-block max-w-full truncate rounded px-1.5 py-0.5 text-xs leading-tight"
+                                style={moduleTextStyle}
+                              >
+                                {moduleDisplayName}
+                              </span>
+                            </div>
+                            <div
+                              data-log-message="true"
+                              className="text-foreground/90 text-xs leading-relaxed break-words whitespace-pre-wrap"
                             >
-                              [{levelText}]
-                            </span>
+                              {log.message}
+                            </div>
                           </div>
-                          <div className="flex items-center">
-                            <span
-                              data-log-module="true"
-                              data-log-module-default={!moduleTextStyle ? 'true' : undefined}
-                              title={`${moduleDisplayName}（${log.module}）`}
-                              className="inline-block max-w-full truncate rounded px-1.5 py-0.5 text-xs leading-tight"
-                              style={moduleTextStyle}
-                            >
-                              {moduleDisplayName}
-                            </span>
-                          </div>
-                          <div
-                            data-log-message="true"
-                            className="text-xs leading-relaxed break-words whitespace-pre-wrap text-foreground/90"
-                          >
-                            {log.message}
-                          </div>
-                        </div>
                         )}
                       </div>
                     )

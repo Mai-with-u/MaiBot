@@ -34,13 +34,7 @@ const i18nMock = vi.hoisted(() => {
 })
 
 vi.mock('@tanstack/react-virtual', () => ({
-  defaultRangeExtractor: ({
-    startIndex,
-    endIndex,
-  }: {
-    startIndex: number
-    endIndex: number
-  }) =>
+  defaultRangeExtractor: ({ startIndex, endIndex }: { startIndex: number; endIndex: number }) =>
     Array.from(
       { length: Math.max(0, endIndex - startIndex + 1) },
       (_, offset) => startIndex + offset
@@ -305,9 +299,7 @@ describe('MessageList', () => {
 
     expect(viewport.scrollTop).toBe(75)
     expect(
-      view.container
-        .querySelector('[data-message-id="message-2"]')
-        ?.getBoundingClientRect().top
+      view.container.querySelector('[data-message-id="message-2"]')?.getBoundingClientRect().top
     ).toBe(-25)
   })
 
@@ -332,13 +324,15 @@ describe('MessageList', () => {
       frame = callback
       return 1
     })
-    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
-      this: HTMLElement
-    ) {
-      if (this === viewport) return createRect(0, 100)
-      const index = Number(this.dataset.index)
-      return Number.isFinite(index) ? createRect(index * 50 - viewport.scrollTop, 50) : createRect(0, 0)
-    })
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this === viewport) return createRect(0, 100)
+        const index = Number(this.dataset.index)
+        return Number.isFinite(index)
+          ? createRect(index * 50 - viewport.scrollTop, 50)
+          : createRect(0, 0)
+      })
     rectSpy.mockClear()
     fireEvent.scroll(viewport)
     fireEvent.scroll(viewport)

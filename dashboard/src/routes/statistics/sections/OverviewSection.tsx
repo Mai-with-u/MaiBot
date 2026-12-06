@@ -55,7 +55,10 @@ function UsageModule({ period, locale, compare }: Omit<OverviewProps, 'onShowMod
       delta: summaryDelta(summary, previous, 'total_cost', true),
       details: [
         [t('statisticsPage.summary.costPerHour'), formatCurrency(summary.cost_per_hour, locale)],
-        [t('statisticsPage.summary.costPerMessages'), formatCurrency(summary.cost_per_100_messages, locale, 4)],
+        [
+          t('statisticsPage.summary.costPerMessages'),
+          formatCurrency(summary.cost_per_100_messages, locale, 4),
+        ],
       ],
       spark: recent(trend.costs),
     },
@@ -67,7 +70,9 @@ function UsageModule({ period, locale, compare }: Omit<OverviewProps, 'onShowMod
       details: [
         [
           t('statisticsPage.summary.callsPerReply'),
-          summary.total_replies > 0 ? (summary.total_requests / summary.total_replies).toFixed(1) : 'N/A',
+          summary.total_replies > 0
+            ? (summary.total_requests / summary.total_replies).toFixed(1)
+            : 'N/A',
         ],
         [t('statisticsPage.summary.failureRate'), formatPercent(reliability.failure_rate)],
       ],
@@ -93,7 +98,9 @@ function UsageModule({ period, locale, compare }: Omit<OverviewProps, 'onShowMod
         [t('statisticsPage.summary.replies'), formatNumber(summary.total_replies, locale)],
         [
           t('statisticsPage.summary.replyRate'),
-          formatPercent(summary.total_messages > 0 ? summary.total_replies / summary.total_messages : null),
+          formatPercent(
+            summary.total_messages > 0 ? summary.total_replies / summary.total_messages : null
+          ),
         ],
       ],
       spark: recent(trend.messages),
@@ -119,7 +126,7 @@ function UsageModule({ period, locale, compare }: Omit<OverviewProps, 'onShowMod
             <div
               key={kpi.key}
               data-stats-kpi="true"
-              className="rounded-lg transition-colors duration-150 hover:bg-muted/35"
+              className="hover:bg-muted/35 rounded-lg transition-colors duration-150"
             >
               <div className="flex flex-wrap items-center gap-1.5">
                 <span data-board-label="true" className="whitespace-nowrap">
@@ -140,7 +147,10 @@ function UsageModule({ period, locale, compare }: Omit<OverviewProps, 'onShowMod
                   <span className="shrink-0 whitespace-nowrap tabular-nums">{value}</span>
                 </div>
               ))}
-              <SparkBars values={kpi.spark} label={t('statisticsPage.summary.sparkLabel', { name: kpi.label })} />
+              <SparkBars
+                values={kpi.spark}
+                label={t('statisticsPage.summary.sparkLabel', { name: kpi.label })}
+              />
             </div>
           ))}
         </div>
@@ -155,16 +165,28 @@ function CacheModule({ period, locale }: { period: DetailedStatisticsPeriod; loc
   // 只列缓存 Token 最多的四个模型，命中率按缓存 Token 计算
   const models = period.models
     .filter((row) => row.cache_hit_rate !== null)
-    .sort((a, b) => b.cache_hit_tokens + b.cache_miss_tokens - (a.cache_hit_tokens + a.cache_miss_tokens))
+    .sort(
+      (a, b) =>
+        b.cache_hit_tokens + b.cache_miss_tokens - (a.cache_hit_tokens + a.cache_miss_tokens)
+    )
     .slice(0, 4)
-  const uncachedInput = Math.max(0, summary.input_tokens - summary.cache_hit_tokens - summary.cache_miss_tokens)
+  const uncachedInput = Math.max(
+    0,
+    summary.input_tokens - summary.cache_hit_tokens - summary.cache_miss_tokens
+  )
   const rows = [
     { name: t('statisticsPage.cache.all'), rate: summary.cache_hit_rate, primary: true },
     ...models.map((row) => ({ name: row.name, rate: row.cache_hit_rate, primary: false })),
   ]
 
   return (
-    <BoardModule code="CACHE" title={t('statisticsPage.modules.cache')} span={3} spanNarrow={6} tone={0}>
+    <BoardModule
+      code="CACHE"
+      title={t('statisticsPage.modules.cache')}
+      span={3}
+      spanNarrow={6}
+      tone={0}
+    >
       <BoardScreen className="flex flex-col gap-2.5">
         {rows.map((row) => (
           <div key={row.name} className="flex flex-col gap-1">
@@ -174,7 +196,11 @@ function CacheModule({ period, locale }: { period: DetailedStatisticsPeriod; loc
               </span>
               <strong
                 data-board-number="true"
-                className={row.primary ? 'whitespace-nowrap text-2xl tabular-nums' : 'whitespace-nowrap text-sm tabular-nums'}
+                className={
+                  row.primary
+                    ? 'text-2xl whitespace-nowrap tabular-nums'
+                    : 'text-sm whitespace-nowrap tabular-nums'
+                }
               >
                 {formatPercent(row.rate)}
               </strong>
@@ -186,7 +212,8 @@ function CacheModule({ period, locale }: { period: DetailedStatisticsPeriod; loc
                 {
                   label: row.name,
                   value: row.rate === null ? 0 : row.rate * 100,
-                  className: row.rate !== null && row.rate < 0.3 ? 'bg-[var(--stats-alert)]' : 'bg-primary',
+                  className:
+                    row.rate !== null && row.rate < 0.3 ? 'bg-[var(--stats-alert)]' : 'bg-primary',
                 },
               ]}
               className={row.primary ? 'h-2' : 'h-1.5'}
@@ -195,7 +222,9 @@ function CacheModule({ period, locale }: { period: DetailedStatisticsPeriod; loc
         ))}
         {uncachedInput > 0 && (
           <p data-board-label="true" className="mt-auto">
-            {t('statisticsPage.cache.uncachedHint', { tokens: formatNumber(uncachedInput, locale) })}
+            {t('statisticsPage.cache.uncachedHint', {
+              tokens: formatNumber(uncachedInput, locale),
+            })}
           </p>
         )}
       </BoardScreen>
@@ -269,12 +298,35 @@ function ModelCostModule({
 function TokenFlowModule({ period, locale }: { period: DetailedStatisticsPeriod; locale: string }) {
   const { t } = useTranslation()
   const { summary } = period
-  const uncachedInput = Math.max(0, summary.input_tokens - summary.cache_hit_tokens - summary.cache_miss_tokens)
+  const uncachedInput = Math.max(
+    0,
+    summary.input_tokens - summary.cache_hit_tokens - summary.cache_miss_tokens
+  )
   const segments = [
-    { key: 'hit', label: t('statisticsPage.flow.cacheHit'), value: summary.cache_hit_tokens, color: 'var(--stats-series-0)' },
-    { key: 'miss', label: t('statisticsPage.flow.cacheMiss'), value: summary.cache_miss_tokens, color: 'var(--stats-series-2)' },
-    { key: 'none', label: t('statisticsPage.flow.noCacheInfo'), value: uncachedInput, color: 'var(--stats-series-4)' },
-    { key: 'output', label: t('statisticsPage.flow.output'), value: summary.output_tokens, color: 'var(--stats-series-1)' },
+    {
+      key: 'hit',
+      label: t('statisticsPage.flow.cacheHit'),
+      value: summary.cache_hit_tokens,
+      color: 'var(--stats-series-0)',
+    },
+    {
+      key: 'miss',
+      label: t('statisticsPage.flow.cacheMiss'),
+      value: summary.cache_miss_tokens,
+      color: 'var(--stats-series-2)',
+    },
+    {
+      key: 'none',
+      label: t('statisticsPage.flow.noCacheInfo'),
+      value: uncachedInput,
+      color: 'var(--stats-series-4)',
+    },
+    {
+      key: 'output',
+      label: t('statisticsPage.flow.output'),
+      value: summary.output_tokens,
+      color: 'var(--stats-series-1)',
+    },
   ]
   const total = summary.total_tokens
 
@@ -285,14 +337,23 @@ function TokenFlowModule({ period, locale }: { period: DetailedStatisticsPeriod;
       span={6}
       spanNarrow={12}
       tone={0}
-      actions={<span data-board-label="true">{t('statisticsPage.flow.total', { tokens: formatNumber(total, locale) })}</span>}
+      actions={
+        <span data-board-label="true">
+          {t('statisticsPage.flow.total', { tokens: formatNumber(total, locale) })}
+        </span>
+      }
     >
       <BoardScreen className="flex flex-col gap-3">
         {total === 0 ? (
           <EmptyState />
         ) : (
           <>
-            <div data-stats-stack="true" data-size="large" role="img" aria-label={t('statisticsPage.modules.flow')}>
+            <div
+              data-stats-stack="true"
+              data-size="large"
+              role="img"
+              aria-label={t('statisticsPage.modules.flow')}
+            >
               {segments.map((segment) => (
                 <span
                   key={segment.key}
@@ -314,7 +375,10 @@ function TokenFlowModule({ period, locale }: { period: DetailedStatisticsPeriod;
                   <span data-board-number="true" className="whitespace-nowrap tabular-nums">
                     {formatNumber(segment.value, locale)}
                   </span>
-                  <span data-board-label="true" className="w-12 shrink-0 whitespace-nowrap text-right tabular-nums">
+                  <span
+                    data-board-label="true"
+                    className="w-12 shrink-0 text-right whitespace-nowrap tabular-nums"
+                  >
                     {formatPercent(segment.value / total)}
                   </span>
                 </div>
@@ -322,7 +386,9 @@ function TokenFlowModule({ period, locale }: { period: DetailedStatisticsPeriod;
               <div data-stats-row="true">
                 <span data-stats-row-name="true">{t('statisticsPage.flow.ioRatio')}</span>
                 <span data-board-number="true" className="whitespace-nowrap tabular-nums">
-                  {summary.output_tokens > 0 ? `${(summary.input_tokens / summary.output_tokens).toFixed(1)} : 1` : 'N/A'}
+                  {summary.output_tokens > 0
+                    ? `${(summary.input_tokens / summary.output_tokens).toFixed(1)} : 1`
+                    : 'N/A'}
                 </span>
               </div>
             </div>
@@ -386,7 +452,9 @@ function UnitCostModule({ period, locale, compare }: Omit<OverviewProps, 'onShow
       spanNarrow={12}
       tone={1}
       actions={
-        previous ? <span data-board-label="true">{t('statisticsPage.delta.vsPrevious')}</span> : undefined
+        previous ? (
+          <span data-board-label="true">{t('statisticsPage.delta.vsPrevious')}</span>
+        ) : undefined
       }
     >
       <BoardScreen>

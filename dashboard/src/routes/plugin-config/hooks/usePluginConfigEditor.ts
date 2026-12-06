@@ -241,11 +241,7 @@ export function usePluginConfigEditor(options: UsePluginConfigEditorOptions) {
     (nextTab: string) => {
       setActiveConfigTab(nextTab)
       const params = new URLSearchParams({ plugin: plugin.id, tab: nextTab })
-      window.history.replaceState(
-        null,
-        '',
-        `${getPluginConfigRoutePath()}?${params.toString()}`
-      )
+      window.history.replaceState(null, '', `${getPluginConfigRoutePath()}?${params.toString()}`)
     },
     [plugin.id]
   )

@@ -93,8 +93,9 @@ export function BatchAddModelsDialog({
   const filteredModels = useMemo(() => {
     const keyword = query.trim().toLowerCase()
     if (!keyword) return availableModels
-    return availableModels.filter((model) =>
-      model.id.toLowerCase().includes(keyword) || model.name.toLowerCase().includes(keyword)
+    return availableModels.filter(
+      (model) =>
+        model.id.toLowerCase().includes(keyword) || model.name.toLowerCase().includes(keyword)
     )
   }, [availableModels, query])
 
@@ -195,7 +196,9 @@ export function BatchAddModelsDialog({
             </SelectTrigger>
             <SelectContent>
               {MODEL_TYPE_OPTIONS.map((option) => (
-                <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
               ))}
             </SelectContent>
           </Select>
@@ -239,7 +242,10 @@ export function BatchAddModelsDialog({
               {filteredModels.map((model) => {
                 const exists = existingIds.has(model.id)
                 return (
-                  <div key={model.id} className="flex items-center gap-3 border-b px-3 py-2 last:border-b-0">
+                  <div
+                    key={model.id}
+                    className="flex items-center gap-3 border-b px-3 py-2 last:border-b-0"
+                  >
                     <Checkbox
                       aria-label={model.id}
                       checked={!exists && selected.has(model.id)}
@@ -261,14 +267,16 @@ export function BatchAddModelsDialog({
         </ScrollArea>
 
         {error && availableModels.length > 0 && (
-          <p role="alert" className="text-destructive text-sm">{error}</p>
+          <p role="alert" className="text-destructive text-sm">
+            {error}
+          </p>
         )}
         {submitError && (
-          <p role="alert" className="text-destructive text-sm">{submitError}</p>
+          <p role="alert" className="text-destructive text-sm">
+            {submitError}
+          </p>
         )}
-        {successMessage && (
-          <p className="text-sm">{successMessage}</p>
-        )}
+        {successMessage && <p className="text-sm">{successMessage}</p>}
 
         <DialogFooter className="flex-row items-center justify-between gap-2 sm:justify-between">
           <span className="text-muted-foreground text-sm">已选 {selected.size} 个</span>

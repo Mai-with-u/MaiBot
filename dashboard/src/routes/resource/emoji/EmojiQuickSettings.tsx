@@ -40,33 +40,59 @@ export function EmojiQuickSettings({ maxCount, autoRegister, replaceWhenFull, on
   })
 
   return (
-    <form aria-label="表情包快速设置" className="space-y-2 border-t pt-3" onSubmit={(event) => {
-      event.preventDefault()
-      if (dirty && valid && !save.isPending) save.mutate()
-    }}>
+    <form
+      aria-label="表情包快速设置"
+      className="space-y-2 border-t pt-3"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (dirty && valid && !save.isPending) save.mutate()
+      }}
+    >
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-xs text-muted-foreground">快速设置</h3>
-        {dirty && <Button type="submit" size="xs" variant="outline" disabled={!valid || save.isPending}>
-          {save.isPending ? '保存中…' : '保存'}
-        </Button>}
+        <h3 className="text-muted-foreground text-xs">快速设置</h3>
+        {dirty && (
+          <Button type="submit" size="xs" variant="outline" disabled={!valid || save.isPending}>
+            {save.isPending ? '保存中…' : '保存'}
+          </Button>
+        )}
       </div>
       <fieldset disabled={save.isPending} className="min-w-0 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <Label htmlFor="emoji-max-registered">最大注册数量</Label>
-          <Input id="emoji-max-registered" controlSize="sm" type="number" min={0} step={1}
-            className="w-20" value={limit ?? maxCount} onChange={(event) => setLimit(event.target.value)} />
+          <Input
+            id="emoji-max-registered"
+            controlSize="sm"
+            type="number"
+            min={0}
+            step={1}
+            className="w-20"
+            value={limit ?? maxCount}
+            onChange={(event) => setLimit(event.target.value)}
+          />
         </div>
         <div className="flex items-center justify-between gap-2">
           <Label htmlFor="emoji-auto-register">自动注册</Label>
-          <Switch id="emoji-auto-register" checked={register ?? autoRegister} onCheckedChange={setRegister} />
+          <Switch
+            id="emoji-auto-register"
+            checked={register ?? autoRegister}
+            onCheckedChange={setRegister}
+          />
         </div>
         <div className="flex items-center justify-between gap-2">
           <Label htmlFor="emoji-replace-when-full">满额后替换旧表情</Label>
-          <Switch id="emoji-replace-when-full" checked={replace ?? replaceWhenFull} onCheckedChange={setReplace} />
+          <Switch
+            id="emoji-replace-when-full"
+            checked={replace ?? replaceWhenFull}
+            onCheckedChange={setReplace}
+          />
         </div>
       </fieldset>
-      {!valid && <p className="text-xs text-destructive">请输入非负整数</p>}
-      {save.error && <p role="alert" className="text-xs text-destructive">{save.error.message}</p>}
+      {!valid && <p className="text-destructive text-xs">请输入非负整数</p>}
+      {save.error && (
+        <p role="alert" className="text-destructive text-xs">
+          {save.error.message}
+        </p>
+      )}
     </form>
   )
 }

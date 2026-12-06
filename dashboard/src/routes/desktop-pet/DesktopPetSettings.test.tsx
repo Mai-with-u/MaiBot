@@ -13,7 +13,11 @@ vi.mock('@/lib/http', () => ({
 
 vi.mock('@/components/DesktopPetSkinField', () => ({
   DesktopPetSkinField: ({ value, onChange }: FieldHookComponentProps) => (
-    <select aria-label="当前皮肤" value={String(value)} onChange={(event) => onChange?.(event.target.value)}>
+    <select
+      aria-label="当前皮肤"
+      value={String(value)}
+      onChange={(event) => onChange?.(event.target.value)}
+    >
       <option value="builtin">内置麦麦</option>
       <option value="orange-sprout">橙芽</option>
     </select>
@@ -23,7 +27,12 @@ vi.mock('@/components/DesktopPetSkinField', () => ({
 it('切换皮肤立即保存全部草稿，其他字段停止编辑后自动保存', async () => {
   vi.mocked(backendApi.get).mockImplementation(async (path) => {
     if (path === '/api/webui/config/bot') {
-      return { success: true, config: { desktop_pet: { enabled: true, skin_id: 'builtin', proactive_wake_interval_minutes: 30 } } }
+      return {
+        success: true,
+        config: {
+          desktop_pet: { enabled: true, skin_id: 'builtin', proactive_wake_interval_minutes: 30 },
+        },
+      }
     }
     if (path === '/api/webui/config/schema/bot') {
       return {
@@ -36,20 +45,23 @@ it('切换皮肤立即保存全部草稿，其他字段停止编辑后自动保�
             desktop_pet: {
               className: 'DesktopPetConfig',
               classDoc: '',
-              fields: [{
-                name: 'skin_id',
-                type: 'string',
-                label: '当前皮肤',
-                description: '',
-                required: true,
-              }, {
-                name: 'proactive_wake_interval_minutes',
-                type: 'integer',
-                label: '主动思考间隔',
-                description: '',
-                required: true,
-                'x-widget': 'input',
-              }],
+              fields: [
+                {
+                  name: 'skin_id',
+                  type: 'string',
+                  label: '当前皮肤',
+                  description: '',
+                  required: true,
+                },
+                {
+                  name: 'proactive_wake_interval_minutes',
+                  type: 'integer',
+                  label: '主动思考间隔',
+                  description: '',
+                  required: true,
+                  'x-widget': 'input',
+                },
+              ],
             },
           },
         },
@@ -69,12 +81,16 @@ it('切换皮肤立即保存全部草稿，其他字段停止编辑后自动保�
   const interval = await screen.findByRole('spinbutton')
   fireEvent.change(interval, { target: { value: '45' } })
   expect(backendApi.post).not.toHaveBeenCalled()
-  fireEvent.change(screen.getByRole('combobox', { name: '当前皮肤' }), { target: { value: 'orange-sprout' } })
+  fireEvent.change(screen.getByRole('combobox', { name: '当前皮肤' }), {
+    target: { value: 'orange-sprout' },
+  })
 
   await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
   expect(backendApi.post).toHaveBeenCalledExactlyOnceWith(
     '/api/webui/config/bot/section/desktop_pet',
-    expect.objectContaining({ body: { skin_id: 'orange-sprout', proactive_wake_interval_minutes: 45 } })
+    expect.objectContaining({
+      body: { skin_id: 'orange-sprout', proactive_wake_interval_minutes: 45 },
+    })
   )
   expect(interval).toHaveValue(45)
   fireEvent.change(interval, { target: { value: '46' } })

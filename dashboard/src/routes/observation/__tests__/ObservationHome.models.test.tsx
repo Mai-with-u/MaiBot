@@ -95,7 +95,10 @@ describe('ObservationHome 模型花费分布', () => {
     localStorage.removeItem('maibot-observation-home-layout')
     await i18n.changeLanguage('zh')
     vi.mocked(backendApi.get).mockRejectedValue(new Error('offline'))
-    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new Error('offline'))))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.reject(new Error('offline')))
+    )
   })
 
   afterEach(() => {
@@ -123,7 +126,8 @@ describe('ObservationHome 模型花费分布', () => {
     renderHome()
     await waitFor(() => expect(fetchDashboardDataMock).toHaveBeenCalledTimes(1))
     const statusCalls = () =>
-      vi.mocked(backendApi.get).mock.calls.filter((call) => call[0] === '/api/webui/system/status').length
+      vi.mocked(backendApi.get).mock.calls.filter((call) => call[0] === '/api/webui/system/status')
+        .length
     const statusCount = statusCalls()
 
     await user.click(screen.getByRole('radio', { name: '7D' }))

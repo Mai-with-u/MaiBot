@@ -243,7 +243,10 @@ describe('schema helpers and remaining payload branches', () => {
 
     expect(
       migrateLegacyMessageToItems(
-        { role: 'function_call', tool_calls: [{ id: 't1', function: { name: 'n', arguments: {} } }] },
+        {
+          role: 'function_call',
+          tool_calls: [{ id: 't1', function: { name: 'n', arguments: {} } }],
+        },
         0,
         'req'
       )[0].item_type
@@ -264,7 +267,9 @@ describe('schema helpers and remaining payload branches', () => {
       output: 'out',
       tool_name: 'lookup',
     })
-    expect(migrateLegacyMessageToItems({ role: 'tool', content: 'out' }, 0, 'req')[0]).toMatchObject({
+    expect(
+      migrateLegacyMessageToItems({ role: 'tool', content: 'out' }, 0, 'req')[0]
+    ).toMatchObject({
       item_type: 'FunctionCallOutputItem',
       call_id: 'req-1-call',
     })
@@ -288,7 +293,11 @@ describe('schema helpers and remaining payload branches', () => {
       status: 'ok',
     })
     expect(
-      migrateLegacyMessageToItems({ item_type: 'ProviderOpaqueItem', content: 'opaque' }, 0, 'req')[0]
+      migrateLegacyMessageToItems(
+        { item_type: 'ProviderOpaqueItem', content: 'opaque' },
+        0,
+        'req'
+      )[0]
     ).toMatchObject({ item_type: 'ProviderOpaqueItem', display_summary: 'opaque' })
     expect(
       migrateLegacyMessageToItems({ item_type: 'ProviderActivityItem' }, 0, 'req')[0]
@@ -299,9 +308,9 @@ describe('schema helpers and remaining payload branches', () => {
       status: '',
     })
 
-    expect(migrateLegacyMessageToItems({ role: 'system', content: 'sys' }, 0, 'req')[0].item_type).toBe(
-      'SystemMessageItem'
-    )
+    expect(
+      migrateLegacyMessageToItems({ role: 'system', content: 'sys' }, 0, 'req')[0].item_type
+    ).toBe('SystemMessageItem')
 
     const grouped = migrateLegacyMessageToItems(
       {
@@ -329,7 +338,12 @@ describe('schema helpers and remaining payload branches', () => {
     expect(toolsOnly.map((item) => item.item_type)).toEqual(['FunctionCallItem'])
 
     const typedAssistant = migrateLegacyMessageToItems(
-      { role: 'assistant', item_type: 'AssistantMessageItem', content: 'x', tool_calls: [{ id: 'n' }] },
+      {
+        role: 'assistant',
+        item_type: 'AssistantMessageItem',
+        content: 'x',
+        tool_calls: [{ id: 'n' }],
+      },
       0,
       'output'
     )

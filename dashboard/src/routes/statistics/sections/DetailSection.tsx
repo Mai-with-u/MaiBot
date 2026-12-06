@@ -6,7 +6,14 @@ import { MotionCollapse } from '@/components/motion'
 import { BoardGrid, BoardModule, BoardRule, BoardScreen } from '@/components/ui/board'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
 import { cn } from '@/lib/utils'
 
 import {
@@ -154,7 +161,7 @@ export function DetailSection({
         <label
           htmlFor="stats-hide-embedding"
           data-stats-toggle-pill="true"
-          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg border border-border/70 bg-muted/45 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted/75"
+          className="border-border/70 bg-muted/45 text-foreground hover:bg-muted/75 inline-flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-colors"
         >
           <Checkbox
             id="stats-hide-embedding"
@@ -217,7 +224,11 @@ function DetailTable({
   // 收到新的筛选请求时在渲染期同步状态，避免先渲染旧筛选再闪一下
   if (filterRequest && filterRequest.seq !== handledSeq) {
     setHandledSeq(filterRequest.seq)
-    setState((current) => ({ ...current, dimension: filterRequest.dimension, query: filterRequest.name }))
+    setState((current) => ({
+      ...current,
+      dimension: filterRequest.dimension,
+      query: filterRequest.name,
+    }))
     setExpanded(new Set())
   }
 
@@ -225,7 +236,9 @@ function DetailTable({
   const rows = useMemo(() => {
     const keyword = state.query.trim().toLowerCase()
     const filtered = allRows.filter(
-      (row) => (!hideEmbedding || !row.is_embedding) && (!keyword || row.name.toLowerCase().includes(keyword))
+      (row) =>
+        (!hideEmbedding || !row.is_embedding) &&
+        (!keyword || row.name.toLowerCase().includes(keyword))
     )
     return [...filtered].sort((left, right) => {
       const a = sortValue(left, state.sortKey)
@@ -294,7 +307,10 @@ function DetailTable({
               setState((current) => ({ ...current, dimension }))
               setExpanded(new Set())
             }}
-            options={DIMENSIONS.map((value) => ({ value, label: t(`statisticsPage.breakdowns.${value}`) }))}
+            options={DIMENSIONS.map((value) => ({
+              value,
+              label: t(`statisticsPage.breakdowns.${value}`),
+            }))}
           />
           <Input
             value={state.query}
@@ -320,9 +336,13 @@ function DetailTable({
                         key={column.key}
                         data-sticky-name={column.key === 'name' ? 'true' : undefined}
                         aria-sort={active ? (state.ascending ? 'ascending' : 'descending') : 'none'}
-                        className="whitespace-nowrap px-3"
+                        className="px-3 whitespace-nowrap"
                       >
-                        <button type="button" className="inline-flex cursor-pointer items-center gap-1" onClick={() => sortBy(column.key)}>
+                        <button
+                          type="button"
+                          className="inline-flex cursor-pointer items-center gap-1"
+                          onClick={() => sortBy(column.key)}
+                        >
                           {t(`statisticsPage.columns.${column.key}`)}
                           {active && <span aria-hidden="true">{state.ascending ? '▲' : '▼'}</span>}
                         </button>
@@ -363,7 +383,7 @@ function DetailTable({
                     <TableCell
                       key={column.key}
                       data-sticky-name={column.key === 'name' ? 'true' : undefined}
-                      className="whitespace-nowrap px-3 font-semibold tabular-nums"
+                      className="px-3 font-semibold whitespace-nowrap tabular-nums"
                     >
                       {footerCell(column.key, totals, rows.length, locale, t)}
                     </TableCell>
@@ -380,7 +400,15 @@ function DetailTable({
 
 function footerCell(
   key: SortKey,
-  totals: { requests: number; tokens: number; cost: number; hit: number; miss: number; attempts: number; failures: number },
+  totals: {
+    requests: number
+    tokens: number
+    cost: number
+    hit: number
+    miss: number
+    attempts: number
+    failures: number
+  },
   count: number,
   locale: string,
   t: (key: string, options?: Record<string, unknown>) => string
@@ -393,7 +421,9 @@ function footerCell(
     case 'tokens':
       return formatNumber(totals.tokens, locale)
     case 'cacheRate':
-      return totals.hit + totals.miss > 0 ? formatPercent(totals.hit / (totals.hit + totals.miss)) : 'N/A'
+      return totals.hit + totals.miss > 0
+        ? formatPercent(totals.hit / (totals.hit + totals.miss))
+        : 'N/A'
     case 'cost':
       return formatCurrency(totals.cost, locale)
     case 'failureRate':
@@ -403,7 +433,9 @@ function footerCell(
       return unit === null ? 'N/A' : formatCurrency(unit, locale)
     }
     case 'costPerCall':
-      return totals.requests > 0 ? formatCurrency((totals.cost / totals.requests) * 1000, locale) : 'N/A'
+      return totals.requests > 0
+        ? formatCurrency((totals.cost / totals.requests) * 1000, locale)
+        : 'N/A'
     default:
       return ''
   }
@@ -445,17 +477,23 @@ function DetailRow({
         <ChevronRight
           aria-hidden="true"
           className={cn(
-            'size-3.5 shrink-0 text-muted-foreground/70 transition-transform duration-150',
-            open && 'rotate-90 text-foreground'
+            'text-muted-foreground/70 size-3.5 shrink-0 transition-transform duration-150',
+            open && 'text-foreground rotate-90'
           )}
         />
         <Swatch color={seriesColor(index)} />
         <span className="max-w-48 truncate font-medium xl:max-w-60" title={row.name}>
           {row.name}
         </span>
-        {row.is_embedding && <span className="text-muted-foreground text-xs">{t('statisticsPage.detail.embeddingTag')}</span>}
+        {row.is_embedding && (
+          <span className="text-muted-foreground text-xs">
+            {t('statisticsPage.detail.embeddingTag')}
+          </span>
+        )}
         {!row.is_embedding && row.total_cost === 0 && row.request_count > 0 && (
-          <span className="text-muted-foreground text-xs">{t('statisticsPage.detail.freeTag')}</span>
+          <span className="text-muted-foreground text-xs">
+            {t('statisticsPage.detail.freeTag')}
+          </span>
         )}
       </span>
     ),
@@ -484,7 +522,9 @@ function DetailRow({
         <span className="text-muted-foreground tabular-nums">{formatCurrency(0, locale)}</span>
       ) : (
         <>
-          <span className="font-semibold tabular-nums">{formatCurrency(row.total_cost, locale)}</span>
+          <span className="font-semibold tabular-nums">
+            {formatCurrency(row.total_cost, locale)}
+          </span>
           <span className="text-muted-foreground ml-1.5 text-xs tabular-nums">
             {formatPercent(totalCost > 0 ? row.total_cost / totalCost : null)}
           </span>
@@ -503,7 +543,9 @@ function DetailRow({
             {formatPercent(rate)}
           </span>
           <div className="text-muted-foreground text-xs tabular-nums">
-            {t('statisticsPage.detail.failureCount', { value: formatNumber(row.failure_count ?? 0, locale) })}
+            {t('statisticsPage.detail.failureCount', {
+              value: formatNumber(row.failure_count ?? 0, locale),
+            })}
           </div>
         </>
       ),
@@ -512,10 +554,14 @@ function DetailRow({
         {row.avg_time_cost.toFixed(1)}s ± {row.std_time_cost.toFixed(1)}
       </span>
     ),
-    unitCost: <span className="tabular-nums">{unit === null ? 'N/A' : formatCurrency(unit, locale)}</span>,
+    unitCost: (
+      <span className="tabular-nums">{unit === null ? 'N/A' : formatCurrency(unit, locale)}</span>
+    ),
     costPerCall: (
       <span className="tabular-nums">
-        {row.request_count > 0 ? formatCurrency((row.total_cost / row.request_count) * 1000, locale) : 'N/A'}
+        {row.request_count > 0
+          ? formatCurrency((row.total_cost / row.request_count) * 1000, locale)
+          : 'N/A'}
       </span>
     ),
     callsPerReply: (
@@ -537,7 +583,7 @@ function DetailRow({
           <TableCell
             key={column.key}
             data-sticky-name={column.key === 'name' ? 'true' : undefined}
-            className="whitespace-nowrap px-3"
+            className="px-3 whitespace-nowrap"
           >
             {column.generationOnly && row.is_embedding ? (
               <span className="text-muted-foreground">—</span>
@@ -547,7 +593,10 @@ function DetailRow({
           </TableCell>
         ))}
       </TableRow>
-      <tr aria-hidden={!open} className={open ? 'border-b border-border/60 bg-muted/20' : 'border-0'}>
+      <tr
+        aria-hidden={!open}
+        className={open ? 'border-border/60 bg-muted/20 border-b' : 'border-0'}
+      >
         <td colSpan={columns.length} className="p-0">
           <MotionCollapse open={open}>
             <div className="px-4 py-3">
@@ -555,11 +604,19 @@ function DetailRow({
                 {[
                   [t('statisticsPage.table.inputTokens'), formatNumber(row.input_tokens, locale)],
                   [t('statisticsPage.table.outputTokens'), formatNumber(row.output_tokens, locale)],
-                  [t('statisticsPage.table.cacheHitTokens'), formatNumber(row.cache_hit_tokens, locale)],
-                  [t('statisticsPage.table.cacheMissTokens'), formatNumber(row.cache_miss_tokens, locale)],
+                  [
+                    t('statisticsPage.table.cacheHitTokens'),
+                    formatNumber(row.cache_hit_tokens, locale),
+                  ],
+                  [
+                    t('statisticsPage.table.cacheMissTokens'),
+                    formatNumber(row.cache_miss_tokens, locale),
+                  ],
                   [
                     t('statisticsPage.table.tokensPerCall'),
-                    row.avg_tokens_per_call === null ? 'N/A' : formatNumber(row.avg_tokens_per_call, locale),
+                    row.avg_tokens_per_call === null
+                      ? 'N/A'
+                      : formatNumber(row.avg_tokens_per_call, locale),
                   ],
                   [
                     t('statisticsPage.detail.attemptsFailures'),
@@ -570,7 +627,9 @@ function DetailRow({
                 ].map(([label, value]) => (
                   <div key={label}>
                     <dt className="text-muted-foreground">{label}</dt>
-                    <dd className="mt-0.5 whitespace-nowrap text-sm font-medium tabular-nums">{value}</dd>
+                    <dd className="mt-0.5 text-sm font-medium whitespace-nowrap tabular-nums">
+                      {value}
+                    </dd>
                   </div>
                 ))}
               </dl>
@@ -582,13 +641,7 @@ function DetailRow({
   )
 }
 
-function ChatRows({
-  chats,
-  locale,
-}: {
-  chats: DetailedStatisticsPeriod['chats']
-  locale: string
-}) {
+function ChatRows({ chats, locale }: { chats: DetailedStatisticsPeriod['chats']; locale: string }) {
   const { t } = useTranslation()
   if (chats.length === 0) return <EmptyState />
   return (
@@ -603,8 +656,12 @@ function ChatRows({
         <TableBody>
           {chats.map((chat) => (
             <TableRow key={chat.name}>
-              <TableCell className="break-words font-medium [overflow-wrap:anywhere]">{chat.name}</TableCell>
-              <TableCell className="text-right tabular-nums">{formatNumber(chat.message_count, locale)}</TableCell>
+              <TableCell className="font-medium [overflow-wrap:anywhere] break-words">
+                {chat.name}
+              </TableCell>
+              <TableCell className="text-right tabular-nums">
+                {formatNumber(chat.message_count, locale)}
+              </TableCell>
             </TableRow>
           ))}
         </TableBody>

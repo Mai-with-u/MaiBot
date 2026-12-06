@@ -48,9 +48,7 @@ describe('RenderMessageSegment', () => {
 
   it('图片段渲染缩略图，点击后打开放大预览对话框', async () => {
     const user = userEvent.setup()
-    render(
-      <RenderMessageSegment segment={{ type: 'image', data: 'https://example.com/a.png' }} />
-    )
+    render(<RenderMessageSegment segment={{ type: 'image', data: 'https://example.com/a.png' }} />)
 
     const thumbnail = screen.getByRole('img', { name: 'chat.media.image' })
     expect(thumbnail).toHaveAttribute('src', 'https://example.com/a.png')
@@ -61,9 +59,7 @@ describe('RenderMessageSegment', () => {
       screen.getByRole('button', { name: 'chat.media.openPreview:chat.media.image' })
     )
     const dialog = screen.getByRole('dialog')
-    expect(
-      within(dialog).getByText('chat.media.previewTitle:chat.media.image')
-    ).toBeInTheDocument()
+    expect(within(dialog).getByText('chat.media.previewTitle:chat.media.image')).toBeInTheDocument()
     expect(within(dialog).getByRole('img', { name: 'chat.media.image' })).toHaveAttribute(
       'src',
       'https://example.com/a.png'

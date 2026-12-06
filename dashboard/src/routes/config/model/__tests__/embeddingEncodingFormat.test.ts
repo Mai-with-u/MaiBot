@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import {
-  getEmbeddingEncodingFormat,
-  setEmbeddingEncodingFormat,
-} from '../embeddingEncodingFormat'
+import { getEmbeddingEncodingFormat, setEmbeddingEncodingFormat } from '../embeddingEncodingFormat'
 
 describe('embeddingEncodingFormat', () => {
   it('未设置时为 default，float 与 base64 原样返回', () => {
@@ -21,21 +18,35 @@ describe('embeddingEncodingFormat', () => {
   })
 
   it('图片嵌入优先读取 image_embedding_body 中的格式', () => {
-    expect(getEmbeddingEncodingFormat({
-      encoding_format: 'float',
-      image_embedding_body: { encoding_format: 'omit' },
-    }, true)).toBe('omit')
-    expect(getEmbeddingEncodingFormat({
-      image_embedding_body: { body: { encoding_format: 'base64' } },
-    }, true)).toBe('base64')
+    expect(
+      getEmbeddingEncodingFormat(
+        {
+          encoding_format: 'float',
+          image_embedding_body: { encoding_format: 'omit' },
+        },
+        true
+      )
+    ).toBe('omit')
+    expect(
+      getEmbeddingEncodingFormat(
+        {
+          image_embedding_body: { body: { encoding_format: 'base64' } },
+        },
+        true
+      )
+    ).toBe('base64')
   })
 
   it('default 删除顶层和 body 中的 encoding_format', () => {
-    const next = setEmbeddingEncodingFormat({
-      encoding_format: 'base64',
-      body: { encoding_format: 'float', model: 'keep' },
-      temperature: 0,
-    }, 'default', false)
+    const next = setEmbeddingEncodingFormat(
+      {
+        encoding_format: 'base64',
+        body: { encoding_format: 'float', model: 'keep' },
+        temperature: 0,
+      },
+      'default',
+      false
+    )
 
     expect(next).not.toHaveProperty('encoding_format')
     expect(next.body).toEqual({ model: 'keep' })
@@ -44,9 +55,13 @@ describe('embeddingEncodingFormat', () => {
   })
 
   it.each(['float', 'base64', 'omit'] as const)('写入 %s 并清掉 body.encoding_format', (value) => {
-    const next = setEmbeddingEncodingFormat({
-      body: { encoding_format: 'float', model: 'keep' },
-    }, value, false)
+    const next = setEmbeddingEncodingFormat(
+      {
+        body: { encoding_format: 'float', model: 'keep' },
+      },
+      value,
+      false
+    )
 
     expect(next.encoding_format).toBe(value)
     expect(next.body).toEqual({ model: 'keep' })
@@ -54,13 +69,17 @@ describe('embeddingEncodingFormat', () => {
   })
 
   it('图片嵌入写入 omit 时同时清掉请求模板里的 encoding_format', () => {
-    const next = setEmbeddingEncodingFormat({
-      encoding_format: 'float',
-      image_embedding_body: {
-        encoding_format: 'base64',
-        body: { encoding_format: 'float', input: 'image' },
+    const next = setEmbeddingEncodingFormat(
+      {
+        encoding_format: 'float',
+        image_embedding_body: {
+          encoding_format: 'base64',
+          body: { encoding_format: 'float', input: 'image' },
+        },
       },
-    }, 'omit', true)
+      'omit',
+      true
+    )
 
     expect(next.encoding_format).toBe('omit')
     expect(next.image_embedding_body).toEqual({ body: { input: 'image' } })

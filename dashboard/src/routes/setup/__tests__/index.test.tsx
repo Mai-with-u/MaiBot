@@ -510,7 +510,9 @@ describe('SetupPage 自定义 Token 步骤', () => {
       title: 'setupPage.toast.customTokenSuccessTitle',
       description: 'setupPage.toast.customTokenSuccessDescription',
     })
-    expect(await screen.findByRole('button', { name: 'setupPage.actions.next' })).toBeInTheDocument()
+    expect(
+      await screen.findByRole('button', { name: 'setupPage.actions.next' })
+    ).toBeInTheDocument()
     expect(mocks.navigate).not.toHaveBeenCalled()
   })
 
@@ -553,7 +555,6 @@ describe('SetupPage 语言切换', () => {
 })
 
 describe('SetupPage 错误态与空态', () => {
-
   it('配置未返回前显示加载态，不渲染表单', () => {
     mocks.loadSetupStatus.mockImplementation(() => new Promise(() => {}))
     render(<SetupPage />)
@@ -628,9 +629,14 @@ describe('SetupPage 错误态与空态', () => {
     render(<SetupPage />)
     await waitLoadingDone()
     await advanceTo('personality', 'defineModel', 'replyer', 'planner')
-    fireEvent.change(screen.getByRole('textbox', { name: /setupPage\.forms\.modelSetup\.planner\.identifier\.label/ }), {
-      target: { value: '   ' },
-    })
+    fireEvent.change(
+      screen.getByRole('textbox', {
+        name: /setupPage\.forms\.modelSetup\.planner\.identifier\.label/,
+      }),
+      {
+        target: { value: '   ' },
+      }
+    )
 
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.next' }))
 
@@ -696,8 +702,6 @@ describe('SetupPage 错误态与空态', () => {
   })
 })
 
-
-
 async function advanceTo(...steps: string[]) {
   for (const step of steps) {
     const template = screen.queryByRole('button', { name: 'setupPage.steps.personality.template' })
@@ -724,7 +728,8 @@ it('刷新后恢复模型草稿，重新输入 API Key 后接续原步骤', asyn
   const apiKey = () => screen.getByLabelText('setupPage.forms.apiProvider.apiKey.label')
   fireEvent.change(apiKey(), { target: { value: 'draft-secret' } })
   await advanceTo('replyer', 'planner')
-  const modelInput = () => screen.getByPlaceholderText('setupPage.forms.modelSetup.identifierPlaceholder')
+  const modelInput = () =>
+    screen.getByPlaceholderText('setupPage.forms.modelSetup.identifierPlaceholder')
   fireEvent.change(modelInput(), { target: { value: 'my-planner' } })
   unmount()
 
@@ -747,12 +752,14 @@ it('先选择人设路径，返回切换时保留各自的草稿', async () => {
       name: `setupPage.steps.personality.${mode === 'manual' ? 'editTitle' : 'templateTitle'}`,
     })
   }
-  const field = () => screen.getByRole('textbox', { name: 'setupPage.forms.personality.personality.label' })
+  const field = () =>
+    screen.getByRole('textbox', { name: 'setupPage.forms.personality.personality.label' })
   const back = async (title: string) => {
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.previous' }))
     await screen.findByRole('heading', { name: `setupPage.steps.personality.${title}` })
   }
-  const preset = () => screen.queryByRole('combobox', { name: 'setupPage.forms.personality.presets.label' })
+  const preset = () =>
+    screen.queryByRole('combobox', { name: 'setupPage.forms.personality.presets.label' })
   const editTemplate = async () => {
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.next' }))
     await screen.findByRole('heading', { name: 'setupPage.steps.personality.editTitle' })
@@ -769,7 +776,9 @@ it('先选择人设路径，返回切换时保留各自的草稿', async () => {
   await choose('template')
   expect(screen.getByText('setupPage.defaults.personality.personality')).toBeInTheDocument()
   expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
-  expect(screen.queryByRole('button', { name: /setupPage\.forms\.personality\.expand/ })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: /setupPage\.forms\.personality\.expand/ })
+  ).not.toBeInTheDocument()
   expect(preset()).toBeInTheDocument()
   await editTemplate()
   fireEvent.change(field(), { target: { value: '模板草稿' } })
@@ -783,7 +792,9 @@ it('先选择人设路径，返回切换时保留各自的草稿', async () => {
   await editTemplate()
   expect(field()).toHaveValue('模板草稿')
   await advanceTo('defineModel')
-  expect(mocks.savePersonalityConfig).toHaveBeenCalledWith(expect.objectContaining({ personality: '模板草稿' }))
+  expect(mocks.savePersonalityConfig).toHaveBeenCalledWith(
+    expect.objectContaining({ personality: '模板草稿' })
+  )
 })
 
 it('展开当前阶段，保存基础设置后进入带试聊引导的聊天页', async () => {
@@ -791,17 +802,29 @@ it('展开当前阶段，保存基础设置后进入带试聊引导的聊天页'
   await waitLoadingDone()
   expect(screen.getByRole('list', { name: 'setupPage.steps.botProfile.title' })).toBeInTheDocument()
   await advanceTo('personality', 'defineModel')
-  expect(screen.queryByRole('list', { name: 'setupPage.steps.botProfile.title' })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('list', { name: 'setupPage.steps.botProfile.title' })
+  ).not.toBeInTheDocument()
   expect(screen.getByRole('list', { name: 'setupPage.steps.modelSetup.title' })).toBeInTheDocument()
   await advanceTo('replyer', 'planner', 'groupReplies')
-  expect(screen.queryByRole('list', { name: 'setupPage.steps.modelSetup.title' })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('list', { name: 'setupPage.steps.modelSetup.title' })
+  ).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('switch', { name: 'setupPage.steps.groupReplies.label' }))
   await advanceTo('desktopPet')
   fireEvent.click(screen.getByRole('switch', { name: 'setupPage.steps.desktopPet.label' }))
-  expect(screen.queryByRole('button', { name: /settings\.appearance\.dashboardStyles/ })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: /settings\.appearance\.dashboardStyles/ })
+  ).not.toBeInTheDocument()
   await advanceTo('dashboardAppearance')
-  expect(screen.queryByRole('switch', { name: 'setupPage.steps.desktopPet.label' })).not.toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: /settings\.appearance\.dashboardStyles\.future-retro\.label/ }))
+  expect(
+    screen.queryByRole('switch', { name: 'setupPage.steps.desktopPet.label' })
+  ).not.toBeInTheDocument()
+  fireEvent.click(
+    screen.getByRole('button', {
+      name: /settings\.appearance\.dashboardStyles\.future-retro\.label/,
+    })
+  )
   await advanceTo('chatPlatform')
   fireEvent.click(screen.getByRole('button', { name: 'setupPage.platform.startChat' }))
   await waitFor(() => {
@@ -821,7 +844,9 @@ describe('SetupPage 模型列表拉取', () => {
     await waitLoadingDone()
     await advanceTo('personality', 'defineModel')
 
-    expect(screen.queryByPlaceholderText('setupPage.forms.modelSetup.identifierPlaceholder')).not.toBeInTheDocument()
+    expect(
+      screen.queryByPlaceholderText('setupPage.forms.modelSetup.identifierPlaceholder')
+    ).not.toBeInTheDocument()
     await advanceTo('replyer')
     await vi.advanceTimersByTimeAsync(600 + 1000 + 2000)
     await waitFor(() => expect(mocks.fetchSetupModels).toHaveBeenCalledTimes(3))
@@ -862,7 +887,11 @@ describe('SetupPage 连通性测试', () => {
 
     expect(await screen.findByText('401 invalid key')).toBeInTheDocument()
     expect(mocks.saveApiProviderSetupConfig).toHaveBeenCalledWith(customProvider)
-    expect(mocks.saveModelSetupConfig).toHaveBeenCalledWith(defaultModelSetup, 'MyProvider', 'replyer')
+    expect(mocks.saveModelSetupConfig).toHaveBeenCalledWith(
+      defaultModelSetup,
+      'MyProvider',
+      'replyer'
+    )
     expect(mocks.testSetupModel).toHaveBeenCalledExactlyOnceWith('glm-5')
     expect(screen.getByText('setupPage.connectionTest.canContinue')).toBeInTheDocument()
     // 测试失败只作参考，仍可继续。
@@ -871,7 +900,11 @@ describe('SetupPage 连通性测试', () => {
     expect(screen.queryByText('401 invalid key')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.connectionTest.button' }))
     expect(await screen.findByText('setupPage.connectionTest.roles.planner')).toBeInTheDocument()
-    expect(mocks.saveModelSetupConfig).toHaveBeenLastCalledWith(defaultModelSetup, 'MyProvider', 'planner')
+    expect(mocks.saveModelSetupConfig).toHaveBeenLastCalledWith(
+      defaultModelSetup,
+      'MyProvider',
+      'planner'
+    )
     expect(mocks.testSetupModel).toHaveBeenNthCalledWith(2, 'deepseek-v4')
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.previous' }))
     expect(screen.getByText('401 invalid key')).toBeInTheDocument()

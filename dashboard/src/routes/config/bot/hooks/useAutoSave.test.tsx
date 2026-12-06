@@ -126,9 +126,7 @@ describe('useAutoSave', () => {
     updateBotConfigSectionMock
       .mockImplementationOnce(() => firstSave.promise)
       .mockImplementationOnce(() => secondSave.promise)
-    const { result } = renderHook(() =>
-      useAutoSave(false, vi.fn(), vi.fn(), { debounceMs: 100 })
-    )
+    const { result } = renderHook(() => useAutoSave(false, vi.fn(), vi.fn(), { debounceMs: 100 }))
 
     act(() => {
       result.current.triggerAutoSave('bot', { nickname: 'old' })

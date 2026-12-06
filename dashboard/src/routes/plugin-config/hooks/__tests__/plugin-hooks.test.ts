@@ -144,10 +144,7 @@ function makePlugin(
   }
 }
 
-function makeMarketPlugin(
-  id: string,
-  manifest: Partial<PluginInfo['manifest']> = {}
-): PluginInfo {
+function makeMarketPlugin(id: string, manifest: Partial<PluginInfo['manifest']> = {}): PluginInfo {
   return {
     id,
     manifest: {
@@ -244,10 +241,12 @@ async function renderEditor(
 beforeEach(() => {
   progressClient.listener = null
   progressClient.cleanup.mockClear()
-  progressClient.subscribe.mockImplementation(async (callback: (progress: PluginLoadProgress) => void) => {
-    progressClient.listener = callback
-    return progressClient.cleanup
-  })
+  progressClient.subscribe.mockImplementation(
+    async (callback: (progress: PluginLoadProgress) => void) => {
+      progressClient.listener = callback
+      return progressClient.cleanup
+    }
+  )
   blockerState.status = 'unblocked'
   blockerState.lastOptions = undefined
   blockerState.reset.mockImplementation(() => {
@@ -460,40 +459,43 @@ describe('usePluginList', () => {
     })
   })
 
-  it.each(['/plugin-config', '/adapter-management'])('%s 共用市场更新检查并按 manifest.id 匹配', async (path) => {
-    window.history.replaceState(null, '', path)
-    const plugin = makePlugin('local.weather', {
-      manifest: {
-        id: 'market.weather',
-        plugin_type: 'adapter',
-        name: 'Weather',
-        version: '1.0.0',
-      },
-    })
-    vi.mocked(getInstalledPlugins).mockResolvedValue([plugin])
-    vi.mocked(fetchPluginList).mockResolvedValue([
-      makeMarketPlugin('repo.weather', {
-        id: 'market.weather',
-        version: '2.0.0',
-        repository_url: 'https://example.com/weather.git',
-      }),
-    ])
-    vi.mocked(getMaimaiVersion).mockResolvedValue({
-      ...defaultMaimaiVersion,
-      version: '0.0.0',
-    })
-    const { result } = await renderPluginList()
-    await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
+  it.each(['/plugin-config', '/adapter-management'])(
+    '%s 共用市场更新检查并按 manifest.id 匹配',
+    async (path) => {
+      window.history.replaceState(null, '', path)
+      const plugin = makePlugin('local.weather', {
+        manifest: {
+          id: 'market.weather',
+          plugin_type: 'adapter',
+          name: 'Weather',
+          version: '1.0.0',
+        },
+      })
+      vi.mocked(getInstalledPlugins).mockResolvedValue([plugin])
+      vi.mocked(fetchPluginList).mockResolvedValue([
+        makeMarketPlugin('repo.weather', {
+          id: 'market.weather',
+          version: '2.0.0',
+          repository_url: 'https://example.com/weather.git',
+        }),
+      ])
+      vi.mocked(getMaimaiVersion).mockResolvedValue({
+        ...defaultMaimaiVersion,
+        version: '0.0.0',
+      })
+      const { result } = await renderPluginList()
+      await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
 
-    // 版本被置空后不再做兼容性拦截，只要市场版本更新即可升级
-    expect(result.current.getPluginUpdateState(plugin)).toMatchObject({
-      canUpdate: true,
-      hasUpdate: true,
-      latestVersion: '2.0.0',
-      title: '发现新版本 v2.0.0',
-    })
-    expect(result.current.getPluginRepositoryUrl(plugin)).toBe('https://example.com/weather.git')
-  })
+      // 版本被置空后不再做兼容性拦截，只要市场版本更新即可升级
+      expect(result.current.getPluginUpdateState(plugin)).toMatchObject({
+        canUpdate: true,
+        hasUpdate: true,
+        latestVersion: '2.0.0',
+        title: '发现新版本 v2.0.0',
+      })
+      expect(result.current.getPluginRepositoryUrl(plugin)).toBe('https://example.com/weather.git')
+    }
+  )
 
   it('获取麦麦版本失败时仍写入市场信息，并打出警告', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -569,7 +571,11 @@ describe('usePluginList', () => {
       manifest: { name: '可更新', version: '1.0.0', repository_url: 'https://example.com/up.git' },
     })
     const latest = makePlugin('latest.plugin', {
-      manifest: { name: '已最新', version: '3.0.0', repository_url: 'https://example.com/latest.git' },
+      manifest: {
+        name: '已最新',
+        version: '3.0.0',
+        repository_url: 'https://example.com/latest.git',
+      },
     })
     vi.mocked(getInstalledPlugins).mockResolvedValue([updatable, latest])
     vi.mocked(fetchPluginList).mockResolvedValue([
@@ -667,7 +673,9 @@ describe('usePluginList', () => {
     const { result } = await renderPluginList()
 
     expect(result.current.getPluginStatusBarClassName(disabled)).toBe('bg-muted-foreground/45')
-    expect(result.current.getPluginStatusBarClassName(flaggedDisabled)).toBe('bg-muted-foreground/45')
+    expect(result.current.getPluginStatusBarClassName(flaggedDisabled)).toBe(
+      'bg-muted-foreground/45'
+    )
     expect(result.current.getPluginStatusBarClassName(circuitOpen)).toBe('bg-orange-500')
     expect(result.current.getPluginStatusBarClassName(halfOpen)).toBe('bg-yellow-500')
     expect(result.current.getPluginStatusBarClassName(loadingPlugin)).toBe('bg-sky-500')
@@ -847,7 +855,9 @@ describe('usePluginList', () => {
     expect(result.current.getPluginUpdateState(noRepo).title).toBe(
       '插件清单中没有仓库地址，无法更新/升级'
     )
-    expect(result.current.getPluginRepositoryUrl(fromUrls)).toBe('https://example.com/from-urls.git')
+    expect(result.current.getPluginRepositoryUrl(fromUrls)).toBe(
+      'https://example.com/from-urls.git'
+    )
     expect(result.current.getPluginUpdateState(fromUrls).title).toBe('当前已是最新版本')
     expect(result.current.getPluginUpdateState(currentNewer).title).toBe('当前已是最新版本')
     expect(result.current.getPluginUpdateState(incompatibleMarket)).toEqual({
@@ -1054,10 +1064,20 @@ describe('usePluginLifecycle', () => {
     // 未开始操作前收到的历史回放事件应被忽略，避免覆盖确认弹窗
     act(() => {
       progressClient.emit(
-        makeProgress({ operation: 'update', stage: 'loading', plugin_id: 'test.emoji', progress: 15 })
+        makeProgress({
+          operation: 'update',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 15,
+        })
       )
       progressClient.emit(
-        makeProgress({ operation: 'uninstall', stage: 'loading', plugin_id: 'test.emoji', progress: 25 })
+        makeProgress({
+          operation: 'uninstall',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 25,
+        })
       )
     })
     expect(result.current.updateProgress).toBeNull()
@@ -1079,7 +1099,12 @@ describe('usePluginLifecycle', () => {
 
     act(() => {
       progressClient.emit(
-        makeProgress({ operation: 'update', stage: 'loading', plugin_id: 'test.emoji', progress: 40 })
+        makeProgress({
+          operation: 'update',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 40,
+        })
       )
       progressClient.emit(
         makeProgress({
@@ -1093,7 +1118,12 @@ describe('usePluginLifecycle', () => {
         makeProgress({ operation: 'update', stage: 'loading', plugin_id: other.id, progress: 99 })
       )
       progressClient.emit(
-        makeProgress({ operation: 'install', stage: 'loading', plugin_id: 'test.emoji', progress: 80 })
+        makeProgress({
+          operation: 'install',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 80,
+        })
       )
     })
 

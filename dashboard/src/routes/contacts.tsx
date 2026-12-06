@@ -2,7 +2,11 @@ import { useNavigate, useRouterState } from '@tanstack/react-router'
 import { Network, Users } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
-import { DashboardFolderPanel, DashboardFolderTab, DashboardFolderTabBar } from '@/components/ui/dashboard-tabs'
+import {
+  DashboardFolderPanel,
+  DashboardFolderTab,
+  DashboardFolderTabBar,
+} from '@/components/ui/dashboard-tabs'
 import { Tabs, TabsContent } from '@/components/ui/tabs'
 
 import { ChatManagementPage } from './chat-management'

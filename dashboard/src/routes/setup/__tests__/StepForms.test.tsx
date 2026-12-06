@@ -303,10 +303,9 @@ describe('ModelSetupForm', () => {
     render(<ModelSetupForm config={config} onChange={onChange} />)
 
     // "gpt-4.1-mini" 不含 deepseek-v4-pro，思考开关被推断为关闭
-    fireEvent.change(
-      screen.getByLabelText('setupPage.forms.modelSetup.planner.identifier.label'),
-      { target: { value: 'gpt-4.1-mini' } }
-    )
+    fireEvent.change(screen.getByLabelText('setupPage.forms.modelSetup.planner.identifier.label'), {
+      target: { value: 'gpt-4.1-mini' },
+    })
 
     expect(onChange).toHaveBeenCalledWith({
       ...config,
@@ -320,10 +319,9 @@ describe('ModelSetupForm', () => {
     const onChange = vi.fn()
     render(<ModelSetupForm config={config} onChange={onChange} />)
 
-    fireEvent.change(
-      screen.getByLabelText('setupPage.forms.modelSetup.replyer.identifier.label'),
-      { target: { value: ' Deepseek-V4-Pro ' } }
-    )
+    fireEvent.change(screen.getByLabelText('setupPage.forms.modelSetup.replyer.identifier.label'), {
+      target: { value: ' Deepseek-V4-Pro ' },
+    })
 
     expect(onChange).toHaveBeenCalledWith({
       ...config,
@@ -427,4 +425,3 @@ describe('ModelSetupForm', () => {
     expect(onChange).toHaveBeenLastCalledWith({ ...config, replyer_thinking: true })
   })
 })
-

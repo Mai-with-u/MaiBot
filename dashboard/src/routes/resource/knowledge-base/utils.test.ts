@@ -552,7 +552,9 @@ describe('getDeleteOperationItemPreview', () => {
         })
       )
     ).toBe('关系快照')
-    expect(getDeleteOperationItemPreview(makeDeleteItem({ item_type: 'relation' }))).toBe('关系快照')
+    expect(getDeleteOperationItemPreview(makeDeleteItem({ item_type: 'relation' }))).toBe(
+      '关系快照'
+    )
   })
 
   it('段落预览折叠正文；其他类型返回空串', () => {
@@ -698,9 +700,7 @@ describe('pickFeedbackRelationTriplet / formatFeedbackRelationTriplet', () => {
     expect(pickFeedbackRelationTriplet('Alice')).toBeNull()
     expect(pickFeedbackRelationTriplet(12)).toBeNull()
     expect(pickFeedbackRelationTriplet({ subject: 'A', predicate: 'p' })).toBeNull()
-    expect(
-      pickFeedbackRelationTriplet({ subject: 'A', predicate: '  ', object: 'B' })
-    ).toBeNull()
+    expect(pickFeedbackRelationTriplet({ subject: 'A', predicate: '  ', object: 'B' })).toBeNull()
     expect(formatFeedbackRelationTriplet(null)).toBe('')
     expect(formatFeedbackRelationTriplet({ subject: 'A' })).toBe('')
   })
@@ -774,9 +774,7 @@ describe('getFeedbackCorrectionPreview', () => {
 
   it('两边都不可读时回退 query_text，再回退固定文案', () => {
     expect(
-      getFeedbackCorrectionPreview(
-        makeFeedbackSummary({ query_text: '用户说记错了' })
-      )
+      getFeedbackCorrectionPreview(makeFeedbackSummary({ query_text: '用户说记错了' }))
     ).toEqual({
       headline: '用户说记错了',
       oldRelation: '',
@@ -927,14 +925,18 @@ describe('describeFeedbackActionLog', () => {
       '旧段落已标记为待复核，后续检索会更谨慎地使用它'
     )
     expect(
-      describeFeedbackActionLog(makeActionLog({ action_type: 'rollback_delete_correction_paragraph' }))
+      describeFeedbackActionLog(
+        makeActionLog({ action_type: 'rollback_delete_correction_paragraph' })
+      )
     ).toBe('已隐藏这次纠错写入的段落')
     expect(
-      describeFeedbackActionLog(makeActionLog({ action_type: 'rollback_revert_corrected_relation' }))
+      describeFeedbackActionLog(
+        makeActionLog({ action_type: 'rollback_revert_corrected_relation' })
+      )
     ).toBe('已撤销纠错阶段新增的关系')
-    expect(describeFeedbackActionLog(makeActionLog({ action_type: 'rollback_clear_stale_mark' }))).toBe(
-      '已清除旧段落的待复核标记'
-    )
+    expect(
+      describeFeedbackActionLog(makeActionLog({ action_type: 'rollback_clear_stale_mark' }))
+    ).toBe('已清除旧段落的待复核标记')
     expect(
       describeFeedbackActionLog(makeActionLog({ action_type: 'rollback_enqueue_episode_rebuild' }))
     ).toBe('已重新加入 Episode 修复队列')
@@ -945,7 +947,9 @@ describe('describeFeedbackActionLog', () => {
 
   it('error / skip / rollback_error 优先使用 reason', () => {
     expect(
-      describeFeedbackActionLog(makeActionLog({ action_type: 'rollback_error', reason: '回退超时' }))
+      describeFeedbackActionLog(
+        makeActionLog({ action_type: 'rollback_error', reason: '回退超时' })
+      )
     ).toBe('回退超时')
     expect(describeFeedbackActionLog(makeActionLog({ action_type: 'rollback_error' }))).toBe(
       '这次回退执行失败'
