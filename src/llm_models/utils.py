@@ -30,6 +30,10 @@ def compress_messages(items: list[ContextItem], img_target_size: int = 1 * 1024 
     :return: 压缩后的消息列表
     """
 
+    def is_animated_image(image: Image.Image) -> bool:
+        """安全判断 Pillow 图像是否为动图（JPEG/BMP 等子类不定义 is_animated 属性）。"""
+        return bool(getattr(image, "is_animated", False))
+
     def reformat_static_image(image_data: bytes) -> tuple[bytes, str | None]:
         """
         将静态图片转换为JPEG格式
@@ -37,20 +41,19 @@ def compress_messages(items: list[ContextItem], img_target_size: int = 1 * 1024 
         :return: 转换后的图片数据，以及成功转成 JPEG 时的格式名
         """
         try:
-            image = Image.open(io.BytesIO(image_data))
-
-            # 仅在非动图时进行格式转换
-            if (
-                not image.is_animated
-                and image.format
-                and (image.format.upper() in ["JPEG", "JPG", "PNG", "WEBP"])
-            ):
-                reformated_image_data = io.BytesIO()
-                img_to_save = image
-                if img_to_save.mode in ("RGBA", "LA", "P"):
-                    img_to_save = img_to_save.convert("RGB")
-                img_to_save.save(reformated_image_data, format="JPEG", quality=95, optimize=True)
-                return reformated_image_data.getvalue(), "jpeg"
+            with Image.open(io.BytesIO(image_data)) as image:
+                # 仅在非动图时进行格式转换
+                if (
+                    not is_animated_image(image)
+                    and image.format
+                    and (image.format.upper() in ["JPEG", "JPG", "PNG", "WEBP", "BMP"])
+                ):
+                    reformated_image_data = io.BytesIO()
+                    img_to_save = image
+                    if img_to_save.mode in ("RGBA", "LA", "P"):
+                        img_to_save = img_to_save.convert("RGB")
+                    img_to_save.save(reformated_image_data, format="JPEG", quality=95, optimize=True)
+                    return reformated_image_data.getvalue(), "jpeg"
 
             return image_data, None
         except Exception as e:
@@ -68,29 +71,28 @@ def compress_messages(items: list[ContextItem], img_target_size: int = 1 * 1024 
         :return: 缩放后的图片数据、原始尺寸、新尺寸和输出格式
         """
         try:
-            image = Image.open(io.BytesIO(image_data))
+            with Image.open(io.BytesIO(image_data)) as image:
+                # 原始尺寸
+                original_size = (image.width, image.height)
 
-            # 原始尺寸
-            original_size = (image.width, image.height)
+                # 计算新的尺寸，防止为0
+                new_w = max(1, int(original_size[0] * scale))
+                new_h = max(1, int(original_size[1] * scale))
+                new_size = (new_w, new_h)
 
-            # 计算新的尺寸，防止为0
-            new_w = max(1, int(original_size[0] * scale))
-            new_h = max(1, int(original_size[1] * scale))
-            new_size = (new_w, new_h)
+                output_buffer = io.BytesIO()
 
-            output_buffer = io.BytesIO()
-
-            if image.is_animated:
-                # GIF 只取首帧静态图，避免逐帧缩放占住调用线程。
-                image.seek(0)
-                resized_image = image.copy().convert("RGB")
-                resized_image = resized_image.resize(new_size, Image.Resampling.LANCZOS)
-            else:
-                # 静态图片，直接缩放保存
-                resized_image = image.resize(new_size, Image.Resampling.LANCZOS)
-                if resized_image.mode in ("RGBA", "LA", "P"):
-                    resized_image = resized_image.convert("RGB")
-            resized_image.save(output_buffer, format="JPEG", quality=95, optimize=True)
+                if is_animated_image(image):
+                    # GIF 只取首帧静态图，避免逐帧缩放占住调用线程。
+                    image.seek(0)
+                    resized_image = image.copy().convert("RGB")
+                    resized_image = resized_image.resize(new_size, Image.Resampling.LANCZOS)
+                else:
+                    # 静态图片，直接缩放保存
+                    resized_image = image.resize(new_size, Image.Resampling.LANCZOS)
+                    if resized_image.mode in ("RGBA", "LA", "P"):
+                        resized_image = resized_image.convert("RGB")
+                resized_image.save(output_buffer, format="JPEG", quality=95, optimize=True)
 
             return output_buffer.getvalue(), original_size, new_size, "jpeg"
 

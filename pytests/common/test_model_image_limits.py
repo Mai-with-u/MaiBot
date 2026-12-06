@@ -15,6 +15,7 @@ from src.llm_models.payload_content.context_item import (
     ProviderScope,
     UserMessageItem,
 )
+from src.llm_models.utils import compress_messages
 
 
 def picture(size: Tuple[int, int], color: str = "red") -> ContextImagePart:
@@ -79,3 +80,101 @@ def test_one_pixel_maximum_terminates_splitting() -> None:
 def test_invalid_limits_are_exposed() -> None:
     with pytest.raises(ValueError):
         normalize_context_images([], max_side=100, min_side=101)
+
+
+def _jpeg_with_exif(size: Tuple[int, int], *, exif_padding: int = 0) -> ContextImagePart:
+    output = BytesIO()
+    save_kwargs = {"format": "JPEG", "quality": 90}
+    if exif_padding > 0:
+        # 写入足够大的 EXIF 块，确保 JPEG 跳过头部快速探测而走 PIL 打开路径。
+        exif = Image.Exif()
+        exif[0x010E] = "X" * exif_padding
+        save_kwargs["exif"] = exif.tobytes()
+    Image.new("RGB", size, "orange").save(output, **save_kwargs)
+    return ContextImagePart("jpeg", base64.b64encode(output.getvalue()).decode("ascii"))
+
+
+def _bmp_as_png_part(size: Tuple[int, int]) -> ContextImagePart:
+    output = BytesIO()
+    Image.new("RGB", size, "purple").save(output, format="BMP")
+    return ContextImagePart("png", base64.b64encode(output.getvalue()).decode("ascii"))
+
+
+def test_jpeg_and_bmp_normalize_without_is_animated_attribute_error() -> None:
+    jpeg_small = _jpeg_with_exif((64, 48))
+    jpeg_with_large_exif = _jpeg_with_exif((64, 48), exif_padding=1024)
+    jpeg_oversized = _jpeg_with_exif((240, 160), exif_padding=1024)
+    bmp_part = _bmp_as_png_part((64, 48))
+
+    assert normalize_image_part(jpeg_small, max_side=100, min_side=32) == [jpeg_small]
+    assert normalize_image_part(jpeg_with_large_exif, max_side=100, min_side=32) == [jpeg_with_large_exif]
+
+    resized_jpeg = normalize_image_part(jpeg_oversized, max_side=100, min_side=32)
+    assert len(resized_jpeg) == 1
+    assert resized_jpeg[0].normalized_image_format == "jpeg"
+    with Image.open(BytesIO(base64.b64decode(resized_jpeg[0].image_base64))) as image:
+        assert max(image.size) <= 100
+
+    converted_bmp = normalize_image_part(bmp_part, max_side=100, min_side=32)
+    assert len(converted_bmp) == 1
+    assert converted_bmp[0].normalized_image_format == "png"
+    with Image.open(BytesIO(base64.b64decode(converted_bmp[0].image_base64))) as image:
+        assert image.format == "PNG"
+
+
+def test_mislabeled_jpeg_corrects_image_format_without_reencoding() -> None:
+    jpeg_part = _jpeg_with_exif((64, 48), exif_padding=1024)
+    mislabeled = ContextImagePart("gif", jpeg_part.image_base64)
+
+    result = normalize_image_part(mislabeled, max_side=100, min_side=32)
+    assert len(result) == 1
+    assert result[0].normalized_image_format == "jpeg"
+    assert result[0].image_base64 == jpeg_part.image_base64
+
+
+def test_animated_webp_and_apng_convert_to_static_first_frame() -> None:
+    frames = [Image.new("RGBA", (40, 40), color) for color in ("red", "blue")]
+
+    webp_buf = BytesIO()
+    frames[0].save(webp_buf, format="WEBP", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    webp_part = ContextImagePart("webp", base64.b64encode(webp_buf.getvalue()).decode("ascii"))
+    webp_out = normalize_image_part(webp_part, max_side=100, min_side=1)
+    assert len(webp_out) == 1
+    assert webp_out[0].normalized_image_format == "png"
+    with Image.open(BytesIO(base64.b64decode(webp_out[0].image_base64))) as image:
+        assert not getattr(image, "is_animated", False)
+
+    apng_buf = BytesIO()
+    frames[0].save(apng_buf, format="PNG", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    apng_part = ContextImagePart("png", base64.b64encode(apng_buf.getvalue()).decode("ascii"))
+    apng_out = normalize_image_part(apng_part, max_side=100, min_side=1)
+    assert len(apng_out) == 1
+    assert apng_out[0].normalized_image_format == "png"
+    with Image.open(BytesIO(base64.b64decode(apng_out[0].image_base64))) as image:
+        assert not getattr(image, "is_animated", False)
+
+
+def test_compress_messages_handles_jpeg_and_bmp_without_is_animated_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    errors: List[str] = []
+    monkeypatch.setattr("src.llm_models.utils.logger.error", lambda msg, *args, **kwargs: errors.append(str(msg)))
+
+    # 构造多色高熵 JPEG，确保同时触发 reformat_static_image 与 rescale_image 两条路径。
+    gradient = Image.new("RGB", (200, 200))
+    gradient.putdata([((x * 13) % 256, (y * 17) % 256, ((x + y) * 7) % 256) for y in range(200) for x in range(200)])
+    jpeg_buf = BytesIO()
+    gradient.save(jpeg_buf, format="JPEG", quality=95)
+    jpeg_part = ContextImagePart("jpeg", base64.b64encode(jpeg_buf.getvalue()).decode("ascii"))
+    bmp_part = _bmp_as_png_part((120, 120))
+    item = UserMessageItem(ContextItemMeta.create(), (jpeg_part, bmp_part))
+
+    compressed = compress_messages([item], img_target_size=2048)
+    assert errors == []
+    assert len(compressed) == 1
+    parts = [part for part in compressed[0].parts if isinstance(part, ContextImagePart)]
+    assert len(parts) == 2
+    for part in parts:
+        assert part.normalized_image_format == "jpeg"
+        with Image.open(BytesIO(base64.b64decode(part.image_base64))) as image:
+            assert image.format == "JPEG"
+    assert len(parts[0].image_base64) < len(jpeg_part.image_base64)
+    assert len(parts[1].image_base64) < len(bmp_part.image_base64)

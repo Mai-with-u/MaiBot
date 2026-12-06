@@ -29,11 +29,11 @@ MODEL_IMAGE_MAX_SIDE = 8000
 MODEL_IMAGE_SPLIT_RATIO = 3
 MODEL_IMAGE_OVERLAP = 24
 MODEL_IMAGE_MAX_SEGMENTS = 16
-_IMAGE_HEADER_B64_CHARS = 48
+_IMAGE_HEADER_B64_CHARS = 512
 _IMAGE_PART_CACHE_MAX = 128
 _IMAGE_OMITTED_TEXT = "[图片因模型数量限制已省略]"
 _PASSTHROUGH_FORMATS = {"jpeg", "png", "webp"}
-_ImageCacheKey = Tuple[str, int, int]
+_ImageCacheKey = Tuple[str, str, int, int]
 _image_part_cache: "OrderedDict[_ImageCacheKey, Tuple[ContextImagePart, ...]]" = OrderedDict()
 _image_part_cache_lock = Lock()
 logger = get_logger("model_image_normalizer")
@@ -111,13 +111,34 @@ def _jpeg_size(header: bytes) -> Tuple[int, int] | None:
     return None
 
 
+def _is_animated_image(image: Image.Image) -> bool:
+    """安全判断 Pillow 图像是否为动图（JPEG/BMP 等子类不定义 is_animated 属性）。"""
+    return bool(getattr(image, "is_animated", False))
+
+
+def _passthrough_part(part: ContextImagePart, detected_format: str) -> ContextImagePart:
+    if part.normalized_image_format == detected_format:
+        return part
+    return ContextImagePart(detected_format, part.image_base64)
+
+
 def _png_size(header: bytes) -> Tuple[int, int] | None:
-    if len(header) < 24 or not header.startswith(b"\x89PNG\r\n\x1a\n") or header[12:16] != b"IHDR":
+    if len(header) < 33 or not header.startswith(b"\x89PNG\r\n\x1a\n") or header[12:16] != b"IHDR":
         return None
     width, height = struct.unpack(">II", header[16:24])
     if width <= 0 or height <= 0:
         return None
-    return width, height
+    # APNG 规范要求 acTL 必须出现在首个 IDAT 之前；未见到 IDAT 时保守交给 PIL 检查。
+    offset = 8
+    while offset + 8 <= len(header):
+        chunk_len = struct.unpack(">I", header[offset : offset + 4])[0]
+        chunk_type = header[offset + 4 : offset + 8]
+        if chunk_type == b"acTL":
+            return None
+        if chunk_type == b"IDAT":
+            return width, height
+        offset += 12 + chunk_len
+    return None
 
 
 def _webp_size(header: bytes) -> Tuple[int, int] | None:
@@ -125,6 +146,9 @@ def _webp_size(header: bytes) -> Tuple[int, int] | None:
         return None
     chunk = header[12:16]
     if chunk == b"VP8X":
+        # VP8X 第 20 字节的 0x02 位表示动图 WebP，必须交给 PIL 抽取首帧。
+        if header[20] & 0x02:
+            return None
         width = 1 + int.from_bytes(header[24:27], "little")
         height = 1 + int.from_bytes(header[27:30], "little")
     elif chunk == b"VP8 " and header[23:26] == b"\x9d\x01\x2a":
@@ -142,7 +166,7 @@ def _webp_size(header: bytes) -> Tuple[int, int] | None:
 
 
 def _peek_image_header(image_base64: str) -> Tuple[str, int, int] | None:
-    """只解码前 48 个 base64 字符，识别未超尺寸的 JPEG/PNG/WebP。"""
+    """只解码头部少量 base64 字符，识别未超尺寸的静态 JPEG/PNG/WebP。"""
     header = _decode_header_bytes(image_base64)
     if header is None:
         return None
@@ -179,14 +203,14 @@ def normalize_image_part(
 
     超限动图使用首帧，PNG 等图片保留透明通道。尺寸合规的图片保持原始数据。
     """
-    cache_key = (_fast_digest(part.image_base64), max_side, min_side)
+    cache_key = (_fast_digest(part.image_base64), part.normalized_image_format, max_side, min_side)
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
     header = _peek_image_header(part.image_base64)
     if header is not None and header[0] in _PASSTHROUGH_FORMATS and _within_limits(header[1], header[2], max_side, min_side):
-        return _cache_put(cache_key, [part])
+        return _cache_put(cache_key, [_passthrough_part(part, header[0])])
 
     try:
         image_bytes = base64.b64decode(part.image_base64, validate=True)
@@ -198,14 +222,14 @@ def normalize_image_part(
     with image:
         detected = (image.format or "").upper()
         long_side, short_side = max(image.size), min(image.size)
-        if detected == "GIF" or image.is_animated:
+        if detected == "GIF" or _is_animated_image(image):
             image.seek(0)
             frame = image.copy()
             if _within_limits(frame.width, frame.height, max_side, min_side):
                 return _cache_put(cache_key, [_png_part_from_frame(frame)])
 
         if detected in {"JPEG", "PNG", "WEBP"} and _within_limits(long_side, short_side, max_side, min_side):
-            return _cache_put(cache_key, [part])
+            return _cache_put(cache_key, [_passthrough_part(part, detected.lower())])
 
         image.seek(0)
         frame = image.copy()
