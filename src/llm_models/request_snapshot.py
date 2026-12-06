@@ -966,7 +966,15 @@ def mark_request_succeeded(request: ClientRequest, response: APIResponse) -> Non
                 if trace_context.generation_attempts else [],
         }
         if isinstance(request, ResponseRequest):
-            event["request_items"] = serialize_context_items_snapshot(request.context_items)
+            from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
+
+            event["request_items"] = [
+                PromptCLIVisualizer.sanitize_structured_context_item_snapshot(
+                    serialize_context_item_snapshot(item),
+                    keep_base64=False,
+                )
+                for item in request.context_items
+            ]
         _append_snapshot_event(snapshot_path, event, image_assets)
 
 

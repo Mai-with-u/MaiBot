@@ -1108,7 +1108,8 @@ class LLMOrchestrator:
                     request=active_request,
                     response=response,
                 )
-                await asyncio.to_thread(mark_request_succeeded, active_request, response)
+                if active_request.trace_context is not None and active_request.trace_context.snapshot_path:
+                    await asyncio.to_thread(mark_request_succeeded, active_request, response)
                 if isinstance(active_request, ResponseRequest) and self.request_type in {
                     "maisaka.planner", "maisaka.context_compaction",
                 }:
@@ -1230,9 +1231,10 @@ class LLMOrchestrator:
                         f"任务 '{task_display}' 的模型 '{model_info.name}' 返回 data URI 图片过大错误，"
                         f"检测到单项上限 {data_uri_limit_bytes} 字节，尝试压缩图片后重试..."
                     )
-                    compressed_messages = compress_messages(
+                    compressed_messages = await asyncio.to_thread(
+                        compress_messages,
                         active_request.context_items,
-                        img_target_size=target_size,
+                        target_size,
                     )
                     active_request = active_request.copy_with(context_items=compressed_messages)
                     await asyncio.to_thread(update_failed_request_attempt, e, status="retrying")
@@ -1243,7 +1245,10 @@ class LLMOrchestrator:
                         f"任务 '{task_display}' 的模型 '{model_info.name}' 返回413请求体过大，尝试压缩后重试..."
                     )
                     # 压缩消息本身不消耗重试次数
-                    compressed_messages = compress_messages(active_request.context_items)
+                    compressed_messages = await asyncio.to_thread(
+                        compress_messages,
+                        active_request.context_items,
+                    )
                     active_request = active_request.copy_with(context_items=compressed_messages)
                     await asyncio.to_thread(update_failed_request_attempt, e, status="retrying")
                     continue

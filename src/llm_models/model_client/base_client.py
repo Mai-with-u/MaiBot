@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import time
 import uuid
+import weakref
 
 from src.common.logger import get_logger
 from src.common.startup_diagnostics import diagnostic_stage
@@ -311,10 +312,17 @@ class ResponseRequest:
 
     def detached_snapshot(self) -> "ResponseRequest":
         """冻结输入和模型设置，解除中断、回调及诊断上下文的生命周期。"""
-        return copy.deepcopy(self.copy_with(
-            stream_response_handler=None, async_response_parser=None,
-            interrupt_flag=None, trace_context=None,
-        ))
+        snapshot = copy.deepcopy(
+            self.copy_with(
+                context_items=[],
+                stream_response_handler=None,
+                async_response_parser=None,
+                interrupt_flag=None,
+                trace_context=None,
+            )
+        )
+        snapshot.context_items = list(self.context_items)
+        return snapshot
 
 
 @dataclass(slots=True)
@@ -384,6 +392,10 @@ class BaseClient(ABC):
 
         此阶段不得发起异步请求或绑定事件循环。网络连接仍由调用方循环首次使用。
         """
+        return None
+
+    async def aclose(self) -> None:
+        """释放客户端持有的连接。默认无连接可关。"""
         return None
 
     @abstractmethod
@@ -476,8 +488,15 @@ class ClientRegistry:
         """初始化注册表并绑定配置重载回调。"""
         self.client_registry: Dict[str, ClientProviderRegistration] = {}
         """APIProvider.client_type -> Provider 注册信息映射表。"""
-        self.client_instance_cache: Dict[Tuple[asyncio.AbstractEventLoop | None, str], BaseClient] = {}
-        """(事件循环, APIProvider.name) -> BaseClient 的映射表。"""
+        self.client_instance_cache: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, BaseClient]] = (
+            weakref.WeakKeyDictionary()
+        )
+        """事件循环 -> (APIProvider.name -> BaseClient)。循环被回收后条目自动消失。"""
+        self._sync_client_cache: Dict[str, BaseClient] = {}
+        """没有运行中事件循环时创建的客户端，按 APIProvider.name 复用。"""
+        self._loop_close_finalizers: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = (
+            weakref.WeakKeyDictionary()
+        )
         self._owner_client_types: Dict[str, Set[str]] = {}
         """插件 ID -> 该插件拥有的 client_type 集合。"""
         self._cache_generation = 0
@@ -651,6 +670,111 @@ class ClientRegistry:
             removed_count += 1
         return removed_count
 
+    def _running_loop(self) -> asyncio.AbstractEventLoop | None:
+        """返回当前运行中的事件循环；同步调用方没有循环。"""
+        try:
+            return asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+    def _lookup_cached_client(self, provider_name: str) -> BaseClient | None:
+        loop = self._running_loop()
+        if loop is None:
+            return self._sync_client_cache.get(provider_name)
+        bucket = self.client_instance_cache.get(loop)
+        if bucket is None:
+            return None
+        return bucket.get(provider_name)
+
+    def _store_cached_client(self, provider_name: str, client: BaseClient) -> None:
+        loop = self._running_loop()
+        if loop is None:
+            self._sync_client_cache[provider_name] = client
+            return
+        bucket = self.client_instance_cache.get(loop)
+        if bucket is None:
+            bucket = {}
+            self.client_instance_cache[loop] = bucket
+            self._ensure_loop_close_finalizer(loop, bucket)
+        bucket[provider_name] = client
+
+    def _ensure_loop_close_finalizer(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        bucket: Dict[str, BaseClient],
+    ) -> None:
+        if loop in self._loop_close_finalizers:
+            return
+        loop_ref = weakref.ref(loop)
+
+        def _close_cached_clients(
+            loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] = loop_ref,
+            bucket: Dict[str, BaseClient] = bucket,
+        ) -> None:
+            live_loop = loop_ref()
+            clients = list(bucket.values())
+            bucket.clear()
+            if live_loop is None:
+                return
+            running = live_loop.is_running()
+            closed = live_loop.is_closed()
+            if not running or closed:
+                return
+            for client in clients:
+                live_loop.call_soon_threadsafe(live_loop.create_task, client.aclose())
+
+        self._loop_close_finalizers[loop] = weakref.finalize(loop, _close_cached_clients)
+
+    def _detach_loop_finalizer(self, loop: asyncio.AbstractEventLoop) -> None:
+        finalizer = self._loop_close_finalizers.pop(loop, None)
+        if finalizer is not None:
+            finalizer.detach()
+
+    def _schedule_client_aclose(self, loop: asyncio.AbstractEventLoop | None, client: BaseClient) -> None:
+        """只在循环仍在运行且未关闭时调度 aclose，避免 Event loop is closed。"""
+        if loop is None:
+            return
+        running = loop.is_running()
+        closed = loop.is_closed()
+        if not running or closed:
+            return
+        loop.call_soon_threadsafe(loop.create_task, client.aclose())
+
+    def _take_cached_clients(
+        self,
+        predicate: Callable[[BaseClient], bool] | None = None,
+    ) -> List[Tuple[asyncio.AbstractEventLoop | None, BaseClient]]:
+        removed: List[Tuple[asyncio.AbstractEventLoop | None, BaseClient]] = []
+        empty_loops: List[asyncio.AbstractEventLoop] = []
+        for loop, bucket in list(self.client_instance_cache.items()):
+            stale_names = [
+                provider_name
+                for provider_name, client in bucket.items()
+                if predicate is None or predicate(client)
+            ]
+            for provider_name in stale_names:
+                removed.append((loop, bucket.pop(provider_name)))
+            if not bucket:
+                empty_loops.append(loop)
+        for loop in empty_loops:
+            self._detach_loop_finalizer(loop)
+            self.client_instance_cache.pop(loop, None)
+        stale_sync_names = [
+            provider_name
+            for provider_name, client in self._sync_client_cache.items()
+            if predicate is None or predicate(client)
+        ]
+        for provider_name in stale_sync_names:
+            removed.append((None, self._sync_client_cache.pop(provider_name)))
+        return removed
+
+    def _release_cached_clients(
+        self,
+        clients: List[Tuple[asyncio.AbstractEventLoop | None, BaseClient]],
+    ) -> None:
+        for loop, client in clients:
+            self._schedule_client_aclose(loop, client)
+
     def clear_client_instance_cache_by_client_type(self, client_type: str) -> None:
         """清理指定客户端类型对应的客户端实例缓存。
 
@@ -661,22 +785,10 @@ class ClientRegistry:
         if not normalized_client_type:
             return
 
-        stale_cache_keys = [
-            cache_key
-            for cache_key, client in self.client_instance_cache.items()
-            if client.api_provider.client_type == normalized_client_type
-        ]
-        for cache_key in stale_cache_keys:
-            self.client_instance_cache.pop(cache_key, None)
-
-    @staticmethod
-    def _get_client_cache_key(api_provider: APIProvider) -> Tuple[asyncio.AbstractEventLoop | None, str]:
-        """生成按事件循环隔离的客户端缓存键。"""
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        return loop, api_provider.name
+        removed = self._take_cached_clients(
+            lambda client: client.api_provider.client_type == normalized_client_type
+        )
+        self._release_cached_clients(removed)
 
     def get_client_class_instance(self, api_provider: APIProvider, force_new: bool = False) -> BaseClient:
         """获取注册的 API 客户端实例。
@@ -702,19 +814,21 @@ class ClientRegistry:
             raise KeyError(f"'{api_provider.client_type}' 类型的 Client 未注册")
 
         # 异步 HTTP 连接在实际请求时绑定循环，同一调用方循环内按 Provider 复用。
-        cache_key = self._get_client_cache_key(api_provider)
-        if cache_key not in self.client_instance_cache:
-            if registration := self.client_registry.get(api_provider.client_type):
-                self.client_instance_cache[cache_key] = self._build_prepared_client(api_provider, registration)
-            else:
-                raise KeyError(f"'{api_provider.client_type}' 类型的 Client 未注册")
-        return self.client_instance_cache[cache_key]
+        cached = self._lookup_cached_client(api_provider.name)
+        if cached is not None:
+            return cached
+        if registration := self.client_registry.get(api_provider.client_type):
+            client = self._build_prepared_client(api_provider, registration)
+            self._store_cached_client(api_provider.name, client)
+            return client
+        raise KeyError(f"'{api_provider.client_type}' 类型的 Client 未注册")
 
     def clear_client_instance_cache(self) -> None:
         """清空客户端实例缓存。"""
         # 正在初始化的旧配置实例仍可服务原请求，但不能重新填入新配置缓存。
         self._cache_generation += 1
-        self.client_instance_cache.clear()
+        removed = self._take_cached_clients()
+        self._release_cached_clients(removed)
         logger.info("检测到配置重载，已清空LLM客户端实例缓存")
 
     @staticmethod
@@ -731,8 +845,7 @@ class ClientRegistry:
 
         validate_provider_for_request(api_provider)
         loop = asyncio.get_running_loop()
-        cache_key = (loop, api_provider.name)
-        if cached := self.client_instance_cache.get(cache_key):
+        if cached := self._lookup_cached_client(api_provider.name):
             return cached
 
         # 新增供应商或配置热重载可能首次导入 SDK，不能在事件循环中导入。
@@ -741,7 +854,7 @@ class ClientRegistry:
         registration = self.client_registry.get(api_provider.client_type)
         if registration is None:
             raise KeyError(f"'{api_provider.client_type}' 类型的 Client 未注册")
-        if generation == self._cache_generation and (cached := self.client_instance_cache.get(cache_key)):
+        if generation == self._cache_generation and (cached := self._lookup_cached_client(api_provider.name)):
             return cached
 
         initialization_key = (loop, api_provider.name, id(registration), generation)
@@ -758,7 +871,7 @@ class ClientRegistry:
                     generation == self._cache_generation
                     and self.client_registry.get(api_provider.client_type) is registration
                 ):
-                    self.client_instance_cache[cache_key] = client
+                    self._store_cached_client(api_provider.name, client)
                 return client
 
             task = asyncio.create_task(initialize(), name=f"llm.client_initialize:{api_provider.client_type}")

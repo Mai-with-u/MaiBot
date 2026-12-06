@@ -5,7 +5,8 @@ import json
 
 import httpx
 
-from src.common.http_client import get_shared_ssl_context_async
+from src.common.http_client import get_shared_ssl_context
+from src.common.logger import get_logger
 from src.config.model_configs import APIProvider
 from src.llm_models.exceptions import (
     EmptyResponseException,
@@ -50,6 +51,7 @@ from .base_client import (
     client_registry,
 )
 
+logger = get_logger("anthropic_client")
 WireObject = Dict[str, Any]
 IMAGE_FORMATS = ("jpeg", "png", "gif", "webp")
 NATIVE_PARAMS = (
@@ -280,9 +282,15 @@ async def _stream_events(response: httpx.Response) -> AsyncIterator[WireObject]:
             data.clear()
 
 
+def _append_buffered_text(block: WireObject, buffers: Dict[str, List[str]]) -> None:
+    for field, chunks in buffers.items():
+        block[field] = block.get(field, "") + "".join(chunks)
+
+
 async def _collect_stream(events: AsyncIterator[WireObject]) -> WireObject:
     message: WireObject = {}
     blocks: Dict[int, WireObject] = {}
+    text_buffers: Dict[int, Dict[str, List[str]]] = {}
     tool_inputs: Dict[int, List[str]] = {}
     async for event in events:
         kind = event["type"]
@@ -292,20 +300,27 @@ async def _collect_stream(events: AsyncIterator[WireObject]) -> WireObject:
             blocks[event["index"]] = event["content_block"]
         elif kind == "content_block_delta":
             index, delta = event["index"], event["delta"]
-            block = blocks[index]
+            buffers = text_buffers.setdefault(index, {})
             for field in ("text", "thinking", "signature"):
                 if field in delta:
-                    block[field] = block.get(field, "") + delta[field]
+                    buffers.setdefault(field, []).append(delta[field])
             if delta["type"] == "input_json_delta":
                 tool_inputs.setdefault(index, []).append(delta["partial_json"])
         elif kind == "content_block_stop":
             index = event["index"]
+            block = blocks[index]
+            _append_buffered_text(block, text_buffers.pop(index, {}))
             if index in tool_inputs:
-                blocks[index]["input"] = json.loads("".join(tool_inputs.pop(index)))
+                block["input"] = json.loads("".join(tool_inputs.pop(index)))
         elif kind == "message_delta":
             message.update(event["delta"])
             message["usage"].update(event["usage"])
         elif kind == "message_stop":
+            for index, buffers in text_buffers.items():
+                _append_buffered_text(blocks[index], buffers)
+            for index, chunks in tool_inputs.items():
+                if "input" not in blocks[index]:
+                    blocks[index]["input"] = json.loads("".join(chunks))
             message["content"] = [blocks[index] for index in sorted(blocks)]
             return message
         elif kind == "error":
@@ -318,6 +333,25 @@ async def _collect_stream(events: AsyncIterator[WireObject]) -> WireObject:
 @client_registry.register_client_class("anthropic")
 class AnthropicClient(AdapterClient[AsyncIterator[WireObject], WireObject]):
     """通过 Anthropic Messages API 请求 Claude 或兼容服务。"""
+
+    def __init__(self, api_provider: APIProvider) -> None:
+        super().__init__(api_provider)
+        try:
+            self._http_client = httpx.AsyncClient(
+                verify=get_shared_ssl_context(),
+                http2=True,
+                timeout=api_provider.timeout,
+            )
+        except ImportError:
+            logger.warning("未安装 h2，Anthropic 连接池使用 HTTP/1.1")
+            self._http_client = httpx.AsyncClient(
+                verify=get_shared_ssl_context(),
+                http2=False,
+                timeout=api_provider.timeout,
+            )
+
+    async def aclose(self) -> None:
+        await self._http_client.aclose()
 
     def _scope(self, request: ResponseRequest) -> ProviderScope:
         provider = self.api_provider
@@ -366,17 +400,16 @@ class AnthropicClient(AdapterClient[AsyncIterator[WireObject], WireObject]):
         url = build_anthropic_endpoint(provider.base_url, "/messages")
 
         async def execute() -> Tuple[APIResponse, UsageTuple | None]:
-            async with httpx.AsyncClient(
-                verify=await get_shared_ssl_context_async(), timeout=provider.timeout
-            ) as client:
-                async with client.stream("POST", url, headers=headers, params=query, json=payload) as response:
-                    if not response.is_success:
-                        await response.aread()
-                        raise RespNotOkException(response.status_code, response.text)
-                    if streaming:
-                        return await stream_response_handler(_stream_events(response), request.interrupt_flag)
+            async with self._http_client.stream(
+                "POST", url, headers=headers, params=query, json=payload
+            ) as response:
+                if not response.is_success:
                     await response.aread()
-                    return response_parser(response.json())
+                    raise RespNotOkException(response.status_code, response.text)
+                if streaming:
+                    return await stream_response_handler(_stream_events(response), request.interrupt_flag)
+                await response.aread()
+                return response_parser(response.json())
 
         try:
             response, usage = await await_task_with_interrupt(asyncio.create_task(execute()), request.interrupt_flag)
@@ -388,7 +421,6 @@ class AnthropicClient(AdapterClient[AsyncIterator[WireObject], WireObject]):
             raise RespParseException(message=f"Anthropic Messages 响应格式错误: {error}") from error
         response.wire_protocol = "anthropic_messages"
         response.request_wire_payload = payload
-        response.request_snapshot = request.detached_snapshot()
         return response, usage
 
     async def _execute_embedding_request(self, request: EmbeddingRequest) -> Tuple[APIResponse, UsageTuple | None]:
