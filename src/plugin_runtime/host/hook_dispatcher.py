@@ -41,6 +41,19 @@ if TYPE_CHECKING:
 logger = get_logger("plugin_runtime.host.hook_dispatcher")
 
 
+def query_runtime_hook_handlers(runtime_manager: Any, hook_name: str) -> bool:
+    """查询运行时是否有启用的 Hook。
+
+    未实现 ``has_hook_handlers`` 的历史替身按「可能有处理器」处理，继续走原来的调用路径。
+    """
+
+    try:
+        query = runtime_manager.has_hook_handlers
+    except AttributeError:
+        return True
+    return bool(query(hook_name))
+
+
 @dataclass(slots=True)
 class HookHandlerExecutionResult:
     """单个 HookHandler 的执行结果。

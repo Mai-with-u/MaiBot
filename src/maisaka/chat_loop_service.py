@@ -54,6 +54,7 @@ from src.plugin_runtime.hook_payloads import (
     serialize_tool_definitions,
 )
 from src.plugin_runtime.hook_schema_utils import build_object_schema
+from src.plugin_runtime.host.hook_dispatcher import query_runtime_hook_handlers
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.plugin_runtime.host.reply_extensions import build_reply_extension_capabilities
 from src.services.llm_service import LLMServiceClient
@@ -1292,7 +1293,7 @@ class MaisakaChatLoopService:
         }
 
         runtime_manager = self._get_runtime_manager()
-        if runtime_manager.has_hook_handlers("maisaka.planner.before_request"):
+        if query_runtime_hook_handlers(runtime_manager, "maisaka.planner.before_request"):
             serialized_items = serialize_prompt_items(built_messages)
             before_request_result = await runtime_manager.invoke_hook(
                 "maisaka.planner.before_request",

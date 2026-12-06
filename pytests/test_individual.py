@@ -385,7 +385,8 @@ def test_group_registration_reports_success_only_after_persistence(engine, monke
     from src.person_info import identity, person_info as runtime
 
     @contextmanager
-    def isolated_session():
+    def isolated_session(auto_commit: bool = True):
+        del auto_commit
         with Session(engine) as session, session.begin():
             yield session
 

@@ -42,7 +42,11 @@ from src.platform_io import DeliveryBatch, DriverKind, get_platform_io_manager
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.plugin_runtime.hook_payloads import deserialize_session_message, serialize_session_message
 from src.plugin_runtime.hook_schema_utils import build_object_schema
-from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispatchResult
+from src.plugin_runtime.host.hook_dispatcher import (
+    HookAbortedError,
+    HookDispatchResult,
+    query_runtime_hook_handlers,
+)
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 
 logger = get_logger("send_service")
@@ -233,7 +237,7 @@ async def _invoke_send_hook(
     """
 
     runtime_manager = _get_runtime_manager()
-    has_handlers = runtime_manager.has_hook_handlers(hook_name)
+    has_handlers = query_runtime_hook_handlers(runtime_manager, hook_name)
     needs_pet_push = hook_name == "send_service.after_send" and bool(kwargs.get("sent"))
     if not has_handlers and not needs_pet_push:
         return HookDispatchResult(hook_name=hook_name), message
@@ -254,7 +258,11 @@ async def _invoke_send_hook(
     )
     mutated_message = message
     raw_message = hook_result.kwargs.get("message")
-    if hook_result.modified and hook_name != "send_service.after_send" and raw_message is not None:
+    try:
+        modified = bool(hook_result.modified)
+    except AttributeError:
+        modified = False
+    if modified and hook_name != "send_service.after_send" and raw_message is not None:
         try:
             mutated_message = deserialize_session_message(raw_message)
         except Exception as exc:

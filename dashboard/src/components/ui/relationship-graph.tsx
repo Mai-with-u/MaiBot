@@ -363,11 +363,13 @@ export function RelationshipGraph({
       const current = viewRef.current
       const scale = Math.max(0.2, Math.min(2.5, current.scale * Math.exp(-delta * 0.0015)))
       const ratio = scale / current.scale
-      scheduleView({
+      const next = {
         scale,
         x: x - (x - current.x) * ratio,
         y: y - (y - current.y) * ratio,
-      })
+      }
+      scheduleView(next)
+      setView(next)
       scheduleCommit()
     }
     element.addEventListener('wheel', wheel, { passive: false })

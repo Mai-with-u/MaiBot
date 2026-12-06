@@ -34,7 +34,11 @@ from src.plugin_runtime.component_query import component_query_service
 from src.plugin_runtime.hook_payloads import deserialize_session_message, serialize_session_message
 from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.hook_schema_utils import build_object_schema
-from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispatchResult
+from src.plugin_runtime.host.hook_dispatcher import (
+    HookAbortedError,
+    HookDispatchResult,
+    query_runtime_hook_handlers,
+)
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.maisaka.context.clear_context import (
     CLEAR_CONTEXT_COMMAND,
@@ -272,7 +276,7 @@ class ChatBot:
         """
 
         runtime_manager = self._get_runtime_manager()
-        if not runtime_manager.has_hook_handlers(hook_name):
+        if not query_runtime_hook_handlers(runtime_manager, hook_name):
             return HookDispatchResult(hook_name=hook_name), message
 
         received_at = message.received_at
@@ -289,7 +293,11 @@ class ChatBot:
         )
         mutated_message = message
         raw_message = hook_result.kwargs.get("message")
-        if hook_result.modified and raw_message is not None:
+        try:
+            modified = bool(hook_result.modified)
+        except AttributeError:
+            modified = False
+        if modified and raw_message is not None:
             try:
                 mutated_message = deserialize_session_message(raw_message)
             except Exception as exc:
