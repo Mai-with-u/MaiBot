@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import asyncio
 import logging
@@ -90,8 +90,11 @@ def test_recent_chat_memory_reuses_retriever_and_trims_window() -> None:
     searcher = RecentChatMemorySearch()
 
     async def _run() -> None:
+        from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
+
+        kernel_for_search = cast(SDKMemoryKernel, kernel)
         await searcher.search(
-            kernel,
+            kernel_for_search,
             messages=messages,
             chat_id="chat",
             group_id="group",
@@ -100,7 +103,7 @@ def test_recent_chat_memory_reuses_retriever_and_trims_window() -> None:
             limit=3,
         )
         await searcher.search(
-            kernel,
+            kernel_for_search,
             messages=messages,
             chat_id="chat",
             group_id="group",

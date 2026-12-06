@@ -32,8 +32,12 @@ def _module_level_win32_loads(module_path: Path) -> List[str]:
 
 def test_app_conditions_import_on_non_windows_and_win32_path_skips_powershell(monkeypatch: pytest.MonkeyPatch) -> None:
     for module in (app_conditions, pet_window):
-        assert _module_level_win32_loads(Path(module.__file__)) == []
-    assert "powershell" not in Path(app_conditions.__file__).read_text(encoding="utf-8")
+        module_file = module.__file__
+        assert module_file is not None
+        assert _module_level_win32_loads(Path(module_file)) == []
+    app_file = app_conditions.__file__
+    assert app_file is not None
+    assert "powershell" not in Path(app_file).read_text(encoding="utf-8")
 
     spawned = []
 
@@ -125,7 +129,7 @@ def test_ext_create_region_packs_rgndata_and_releases_hrgn_on_failure() -> None:
         def SetWindowRgn(self, hwnd: int, region: int, redraw: bool) -> int:
             return 1
 
-    css = [[1, 2, 3, 4, 0], [0, 10, 10, 6, 0]]
+    css: List[List[float]] = [[1.0, 2.0, 3.0, 4.0, 0.0], [0.0, 10.0, 10.0, 6.0, 0.0]]
     expected = pet_window.pack_rgndata([(1, 2, 4, 6), (0, 10, 10, 16)])
     rejected = Gdi()
     with pytest.raises(OSError, match="region rejected"):
@@ -134,12 +138,13 @@ def test_ext_create_region_packs_rgndata_and_releases_hrgn_on_failure() -> None:
     assert rejected.blob == expected
 
     failed = Gdi()
+    single: List[List[float]] = [[1.0, 2.0, 3.0, 4.0, 0.0]]
     with pytest.raises(OSError):
-        pet_window.apply_region(5, [[1, 2, 3, 4, 0]], 1, native_user32=Fail(), native_gdi32=failed)
+        pet_window.apply_region(5, single, 1, native_user32=Fail(), native_gdi32=failed)
     assert failed.deleted == [77]
 
     kept = Gdi()
-    pet_window.apply_region(5, [[1, 2, 3, 4, 0]], 1, native_user32=Ok(), native_gdi32=kept)
+    pet_window.apply_region(5, single, 1, native_user32=Ok(), native_gdi32=kept)
     assert kept.deleted == []
 
 

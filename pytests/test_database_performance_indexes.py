@@ -4,6 +4,7 @@ from pathlib import Path
 
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
+from sqlalchemy.pool import QueuePool
 
 import pytest
 
@@ -94,6 +95,7 @@ def _index_sql(engine: Engine, name: str) -> str:
 
 def test_connection_pool_and_pragmas_shrink_cache(tmp_path: Path) -> None:
     pool = database_module.engine.pool
+    assert isinstance(pool, QueuePool)
     assert pool.size() == 4
     assert pool._max_overflow == 4
     assert pool._pre_ping is False

@@ -295,5 +295,7 @@ def test_gif_2_static_image_keeps_distinct_frames_at_target_height():
         assert image.size == (800, 200)
         left = image.crop((0, 0, 400, 200)).resize((1, 1)).getpixel((0, 0))
         right = image.crop((400, 0, 800, 200)).resize((1, 1)).getpixel((0, 0))
+    assert isinstance(left, tuple)
+    assert isinstance(right, tuple)
     assert left[0] > left[2]
     assert right[2] > right[0]

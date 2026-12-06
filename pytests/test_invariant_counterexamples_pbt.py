@@ -8,25 +8,27 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import asyncio
+import importlib
 import json
 import os
 import random
 import sqlite3
 import threading
-import time
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import Table, inspect as sa_inspect
 from sqlmodel import Session, SQLModel, create_engine, select
 from starlette.websockets import WebSocketState
 
 from src.chat.heart_flow import heartflow_manager as hf_module
 from src.chat.heart_flow.heartflow_manager import HeartflowManager
-from src.chat.message_receive import chat_manager as cm_module
 from src.chat.message_receive.chat_manager import BotChatSession, ChatManager
 from src.chat.utils import statistic as stat_module
 from src.common.database.database_model import ChatSession, OnlineTime
-from src.files.store import FileStore
+from src.files.config import FilesConfig
+from src.files.models import FileAsset, FileBinding, FileParse
+from src.files.store import FileBusyError, FileStore
 from src.maisaka.tool_result_store import ToolResultStore
 from src.person_info import identity
 from src.person_info.person_info import (
@@ -41,6 +43,12 @@ from src.plugin_runtime.protocol.codec import MsgPackCodec
 from src.plugin_runtime.protocol.envelope import Envelope, MessageType
 from src.services import statistics_aggregation_service as agg_service
 from src.webui.routers.websocket.manager import UnifiedWebSocketManager, _is_droppable_frame
+
+
+def _model_table(model: type) -> Table:
+    table = sa_inspect(model).local_table
+    assert isinstance(table, Table)
+    return table
 
 
 # ============================================================================
@@ -110,6 +118,7 @@ async def _run_heartflow_seed(seed: int, monkeypatch: pytest.MonkeyPatch) -> Non
                 action = local_rng.randrange(4)
                 if action in (0, 1):
                     chat = await manager.get_or_create_heartflow_chat(sid)
+                    assert isinstance(chat, _FakeHeartflowChat)
                     assert chat.started
                 elif action == 2:
                     await manager._evict_chat(sid, reason="hard_limit")
@@ -123,6 +132,7 @@ async def _run_heartflow_seed(seed: int, monkeypatch: pytest.MonkeyPatch) -> Non
         assert manager._chat_lock_refs == {}
         assert set(manager._chat_create_locks.keys()) == set(manager.heartflow_chat_list.keys())
         for active_sid, active_chat in manager.heartflow_chat_list.items():
+            assert isinstance(active_chat, _FakeHeartflowChat)
             assert not active_chat.stopped
             assert active_sid in live_tool_cache
             assert active_sid in live_replyer_cache
@@ -467,12 +477,12 @@ def test_pbt_chat_manager_monotonic_revision_and_batch_in_save(
     """旧快照延迟落盘或异常回滚绝不覆盖更新版本，且批量保存仅触发一次 SELECT IN 查询。"""
 
     engine = create_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
-    SQLModel.metadata.create_all(engine, tables=[ChatSession.__table__])
+    SQLModel.metadata.create_all(engine, tables=[_model_table(ChatSession)])
     select_queries: List[str] = []
 
     @contextmanager
     def fake_db_session(*_args: Any, **_kwargs: Any):
-        raw_session = Session(engine)
+        raw_session = Session(engine, expire_on_commit=False)
         orig_exec = raw_session.exec
 
         def counting_exec(statement: Any, *a: Any, **kw: Any) -> Any:
@@ -491,10 +501,12 @@ def test_pbt_chat_manager_monotonic_revision_and_batch_in_save(
         finally:
             raw_session.close()
 
-    monkeypatch.setattr(cm_module, "get_db_session", fake_db_session)
+    # 包 __init__ 把同名实例挂到包属性上，import 得到的是实例而不是模块。
+    chat_manager_module = importlib.import_module("src.chat.message_receive.chat_manager")
+    monkeypatch.setattr(chat_manager_module, "get_db_session", fake_db_session)
 
     manager = ChatManager()
-    now_ts = time.time()
+    created_at = datetime(2026, 1, 1)
     for idx in range(6):
         sid = f"sess_{idx}"
         chat_session = BotChatSession(
@@ -502,8 +514,8 @@ def test_pbt_chat_manager_monotonic_revision_and_batch_in_save(
             platform="qq",
             user_id=f"u_{idx}",
             group_id=None,
-            created_at=now_ts,
-            last_active_at=now_ts + idx,
+            created_timestamp=created_at,
+            last_active_timestamp=created_at + timedelta(seconds=idx),
         )
         manager.sessions[sid] = chat_session
         manager._mark_dirty_locked(sid)
@@ -515,14 +527,15 @@ def test_pbt_chat_manager_monotonic_revision_and_batch_in_save(
     # 构造并发乱序交错：线程 A 已捕获旧版本快照 (rev_old)，但在获取 _db_save_lock 前，
     # 线程 B 修改并成功调用 _save_session 写入新版本 (rev_new > rev_old)。
     target = manager.sessions["sess_0"]
-    target.last_active_at = 1000.0
+    target.last_active_timestamp = datetime(2020, 1, 1)
     manager._mark_dirty_locked("sess_0")
     with manager._session_creation_lock:
         stale_rev = manager._next_revision_locked("sess_0")
         manager._dirty_session_ids.discard("sess_0")
         stale_snapshot = target.to_db_instance()
 
-    target.last_active_at = 9999.0
+    fresh_active = datetime(2026, 6, 1)
+    target.last_active_timestamp = fresh_active
     manager._save_session(target)
 
     # 此时延迟到达的旧快照尝试落盘，必须被跳过
@@ -531,7 +544,7 @@ def test_pbt_chat_manager_monotonic_revision_and_batch_in_save(
 
     with Session(engine) as verify_session:
         row = verify_session.exec(select(ChatSession).where(ChatSession.session_id == "sess_0")).one()
-        assert row.last_active_at == 9999.0
+        assert row.last_active_timestamp == fresh_active
 
 
 # ============================================================================
@@ -545,9 +558,16 @@ def test_pbt_filestore_read_bytes_open_readers_blocks_concurrent_cleanup(
 ) -> None:
     """并发 remove + cleanup 在 read_bytes 磁盘读取与哈希校验期间不能删掉底层 .blob 原件。"""
 
-    store = FileStore(root=tmp_path / "files")
+    engine = create_engine(f"sqlite:///{tmp_path / 'files.sqlite'}")
+    SQLModel.metadata.create_all(
+        engine,
+        tables=[_model_table(FileAsset), _model_table(FileBinding), _model_table(FileParse)],
+    )
+    store = FileStore(tmp_path / "files", engine, FilesConfig())
     payload = b"maibot-filestore-concurrency-lease-" * 256
-    asset = store.store_bytes(payload, filename="doc.bin", mime="application/octet-stream", session_id="s1")
+    started = store.begin_upload("s1", "doc.bin", "application/octet-stream")
+    store.append(started.file_ref, started.transfer_id, payload)
+    asset = store.finish(started.file_ref, started.transfer_id)
 
     entered_disk_read = threading.Event()
     allow_finish_read = threading.Event()
@@ -579,8 +599,9 @@ def test_pbt_filestore_read_bytes_open_readers_blocks_concurrent_cleanup(
     reader_thread.start()
     assert entered_disk_read.wait(timeout=3.0)
 
-    # 读租约持有期间执行 remove + cleanup：底层文件绝不能被 unlink
-    assert store.remove(asset.file_ref, "s1") is True
+    # 读租约持有期间 remove 必须失败，cleanup 也不能删掉底层原件。
+    with pytest.raises(FileBusyError):
+        store.remove(asset.file_ref)
     store.cleanup()
     assert real_path_method(asset.file_ref).exists()
 
@@ -590,8 +611,9 @@ def test_pbt_filestore_read_bytes_open_readers_blocks_concurrent_cleanup(
     assert "error" not in read_result
     assert read_result["data"] == payload
 
-    # 读租约释放后，再次 cleanup 应回收已标记 deleted 的底层文件
     store.cleanup()
+    assert real_path_method(asset.file_ref).exists()
+    store.remove(asset.file_ref)
     assert not real_path_method(asset.file_ref).exists()
 
 
@@ -610,7 +632,7 @@ async def test_online_time_record_task_runs_db_off_event_loop(
     import src.common.database.database as db_mod
 
     engine = create_engine(f"sqlite:///{tmp_path / 'online.db'}")
-    SQLModel.metadata.create_all(engine, tables=[OnlineTime.__table__])
+    SQLModel.metadata.create_all(engine, tables=[_model_table(OnlineTime)])
     observed_threads: List[int] = []
 
     @contextmanager

@@ -26,7 +26,7 @@ class _Kernel:
     def OpenProcess(self, _access: int, _inherit: bool, _pid: int) -> int:
         return self.open_result
 
-    def IsProcessInJob(self, _process: int, _job: int, result: object) -> bool:
+    def IsProcessInJob(self, _process: int, _job: int, result: ctypes._CArgObject) -> bool:
         from ctypes import wintypes
 
         ctypes.cast(result, ctypes.POINTER(wintypes.BOOL))[0] = self.in_job
@@ -52,11 +52,14 @@ def _make_job(kernel: _Kernel) -> WindowsJob:
 
 
 def _patch_last_error(monkeypatch: pytest.MonkeyPatch, kernel: _Kernel) -> None:
-    monkeypatch.setattr(ctypes, "get_last_error", lambda: kernel.last_error, raising=False)
+    def get_last_error() -> int:
+        return kernel.last_error
+
+    monkeypatch.setattr(ctypes, "get_last_error", get_last_error, raising=False)
     if not hasattr(ctypes, "WinError"):
-        def win_error(code=None, descr=None):
+        def win_error(code: int | None = None, descr: str | None = None) -> OSError:
             if code is None:
-                code = ctypes.get_last_error()
+                code = get_last_error()
             return OSError(code or 0, descr or f"Windows error {code}")
 
         monkeypatch.setattr(ctypes, "WinError", win_error, raising=False)

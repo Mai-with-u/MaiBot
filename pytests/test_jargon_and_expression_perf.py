@@ -273,10 +273,13 @@ async def test_vector_snapshot_read_ignores_update_lock(tmp_path: Path, monkeypa
                 api_provider="test",
             )
 
-    module = ModuleType("src.services.embedding_service")
+    class _EmbeddingModule(ModuleType):
+        EmbeddingServiceClient: Any
+
+    module = _EmbeddingModule("src.services.embedding_service")
     module.EmbeddingServiceClient = _EmbeddingClient
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    service.get_current_embedding_profile = profile_for_query
+    monkeypatch.setattr(service, "get_current_embedding_profile", profile_for_query)
 
     await service._update_lock.acquire()
     try:

@@ -5,15 +5,17 @@ from __future__ import annotations
 from datetime import datetime
 from ipaddress import IPv4Address
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 import json
 import random
 
+from openai.types.chat.chat_completion import ChatCompletion
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from pydantic import ValidationError
 import pytest
 
+from src.chat.message_receive.message import SessionMessage
 from src.common import network_security
 from src.common.data_models.message_component_data_model import (
     EmojiComponent,
@@ -24,6 +26,7 @@ from src.config.config import global_config
 from src.config.model_configs import ReasoningParseMode, ToolArgumentParseMode
 from src.core.tooling import ToolInvocation, ToolSpec
 from src.emoji_system.emoji_manager import emoji_manager
+from src.llm_models.model_client.base_client import ResponseRequest
 from src.llm_models.model_client.openai_client import (
     _OpenAIStreamAccumulator,
     _default_normal_response_parser,
@@ -337,7 +340,7 @@ def test_pbt_supplement_resources_capture_excludes_bot_self_guided_reply_and_rec
                 message_info=SimpleNamespace(user_info=SimpleNamespace(user_id=sender_id)),
             )
             backed = SessionBackedMessage.from_session_message(
-                original,
+                cast(SessionMessage, original),
                 raw_message=MessageSequence(components),
                 visible_text=msg_id,
                 source_kind=source_kind,
@@ -353,7 +356,7 @@ def test_pbt_supplement_resources_capture_excludes_bot_self_guided_reply_and_rec
             if allowed:
                 expected_emojis[msg_id] = allowed
 
-        snapshot = PlannerRequestSnapshot(request=SimpleNamespace(), history=tuple(history))
+        snapshot = PlannerRequestSnapshot(request=cast(ResponseRequest, SimpleNamespace()), history=tuple(history))
         captured = SupplementResources.capture(snapshot, "sess_main", is_group=True)
 
         assert set(captured.messages.keys()) == expected_messages
@@ -654,7 +657,7 @@ def test_pbt_mistral_interleaved_thinking_and_text_blocks_across_normal_and_stre
                 usage=None,
             )
             normal_parsed, _ = _default_normal_response_parser(
-                raw_resp,
+                cast(ChatCompletion, raw_resp),
                 reasoning_parse_mode=mode,
                 tool_argument_parse_mode=ToolArgumentParseMode.AUTO,
                 reasoning_key="reasoning_content",

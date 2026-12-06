@@ -4,9 +4,10 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Dict, Iterator, List
 
-from sqlalchemy import create_engine
+from sqlalchemy import Table, create_engine, inspect as sa_inspect
 from sqlmodel import SQLModel
 from starlette.requests import Request
+from starlette.responses import StreamingResponse
 
 import base64
 import hashlib
@@ -14,6 +15,7 @@ import json
 import os
 import signal
 import sys
+import types
 
 import anyio
 import pytest
@@ -31,11 +33,17 @@ from src.maisaka.focus.context import FocusCheckpointStore, FocusContextEntry
 from src.mcp_module import stdio_filter
 
 
+def _model_table(model: type) -> Table:
+    table = sa_inspect(model).local_table
+    assert isinstance(table, Table)
+    return table
+
+
 def _engine(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'files.sqlite'}")
     SQLModel.metadata.create_all(
         engine,
-        tables=[FileAsset.__table__, FileBinding.__table__, FileParse.__table__],
+        tables=[_model_table(FileAsset), _model_table(FileBinding), _model_table(FileParse)],
     )
     return engine
 
@@ -77,7 +85,7 @@ def test_filestore_streams_without_per_chunk_commit_and_download_slot_stays_free
         with original() as session:
             yield session
 
-    store.transaction = counting
+    monkeypatch.setattr(store, "transaction", counting)
     payload = b"abcdefghij" * 20
     chunks = [payload[index:index + 10] for index in range(0, len(payload), 10)]
     assert len(chunks) == 20
@@ -119,7 +127,10 @@ def test_filestore_streams_without_per_chunk_commit_and_download_slot_stays_free
     response = download_transfer(token, Request(scope))
     assert response.status_code == 200
     assert service._active_readers == 0
-    assert not response.body_iterator.ag_running
+    assert isinstance(response, StreamingResponse)
+    body = response.body_iterator
+    assert isinstance(body, types.AsyncGeneratorType)
+    assert not body.ag_running
 
 
 @pytest.mark.asyncio

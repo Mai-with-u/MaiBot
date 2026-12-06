@@ -1,6 +1,6 @@
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Dict, List
+from typing import Dict, List, cast
 
 import asyncio
 import sys
@@ -11,6 +11,7 @@ import pytest
 
 from src.chat.heart_flow.heartflow_manager import HeartflowManager
 from src.chat.message_receive.chat_manager import MAX_LAST_MESSAGES, BotChatSession, ChatManager
+from src.chat.message_receive.message import SessionMessage
 from src.chat.message_receive.chat_manager import chat_manager as global_chat_manager
 from src.chat.replyer.replyer_manager import MAX_REPLIERS, ReplyerManager
 from src.chat.replyer.replyer_manager import replyer_manager as global_replyer_manager
@@ -88,7 +89,9 @@ def test_tool_result_store_enforces_global_bytes_item_cap_and_ttl() -> None:
     assert store.get("budget-a", first) is None
     assert store.get("budget-a", second) is not None
     assert store.get("budget-b", third) is not None
-    assert store.get("budget-a", second).content == "b" * 2000
+    stored = store.get("budget-a", second)
+    assert stored is not None
+    assert stored.content == "b" * 2000
 
     clock["now"] += TTL_SECONDS - 1
     assert store.get("budget-b", third) is not None
@@ -153,7 +156,10 @@ def test_chat_manager_saves_only_dirty_sessions_in_one_transaction_and_bounds_la
     assert {row.session_id for row in database.added[1:]} == {"dirty-session", "clean-session"}
 
     for index in range(MAX_LAST_MESSAGES + 10):
-        manager._remember_last_message(f"message-{index}", SimpleNamespace(session_id=f"message-{index}"))
+        manager._remember_last_message(
+            f"message-{index}",
+            cast(SessionMessage, SimpleNamespace(session_id=f"message-{index}")),
+        )
     assert len(manager.last_messages) == MAX_LAST_MESSAGES
     assert "message-0" not in manager.last_messages
     newest_id = f"message-{MAX_LAST_MESSAGES + 9}"
@@ -164,6 +170,7 @@ def test_chat_manager_saves_only_dirty_sessions_in_one_transaction_and_bounds_la
     group_row = ChatSession(
         session_id="db-group",
         platform="qq",
+        user_id=None,
         group_id="42",
         group_name="数据库群",
         created_timestamp=datetime.now(),

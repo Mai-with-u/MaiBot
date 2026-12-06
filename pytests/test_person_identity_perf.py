@@ -55,7 +55,9 @@ PersonInfo, identity, person_runtime, Person = _load_runtime()
 
 
 def test_sources_come_from_this_worktree() -> None:
-    assert Path(identity.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[1])
+    identity_file = identity.__file__
+    assert identity_file is not None
+    assert Path(identity_file).resolve().is_relative_to(Path(__file__).resolve().parents[1])
 
 
 def _alias_payload() -> str:
@@ -133,7 +135,7 @@ def test_unchanged_group_cardname_skips_sync(tmp_path: Path, monkeypatch: pytest
     sync_calls = {"n": 0}
     original_sync = Person.sync_to_database
 
-    def counting_sync(self: Person) -> None:
+    def counting_sync(self) -> None:
         sync_calls["n"] += 1
         original_sync(self)
 
@@ -147,7 +149,9 @@ def test_unchanged_group_cardname_skips_sync(tmp_path: Path, monkeypatch: pytest
     assert sync_calls["n"] == 1
     with Session(engine) as session:
         row = session.exec(select(PersonInfo).where(PersonInfo.person_id == person.person_id)).one()
-        assert json.loads(row.group_cardname) == [{"group_id": "group-1", "group_cardname": "新名片"}]
+        group_cards = row.group_cardname
+        assert group_cards is not None
+        assert json.loads(group_cards) == [{"group_id": "group-1", "group_cardname": "新名片"}]
     engine.dispose()
 
 
