@@ -238,7 +238,7 @@ function KeyTooltip({
       >
         {children}
       </TooltipTrigger>
-      <TooltipContent side={side} className="pointer-events-none">
+      <TooltipContent side={side} animated={false} data-observation-key-tooltip="true">
         {label}
       </TooltipContent>
     </Tooltip>

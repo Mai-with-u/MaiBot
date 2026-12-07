@@ -13,8 +13,8 @@ const TooltipTrigger = TooltipPrimitive.Trigger
 
 const TooltipContent = React.forwardRef<
   React.ElementRef<typeof TooltipPrimitive.Content>,
-  React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Content>
->(({ className, sideOffset = 4, ...props }, ref) => {
+  React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Content> & { animated?: boolean }
+>(({ animated = true, className, sideOffset = 4, ...props }, ref) => {
   const motion = useMotion()
   const motionRef = React.useRef(motion)
   React.useLayoutEffect(() => {
@@ -43,7 +43,7 @@ const TooltipContent = React.forwardRef<
           controlsRef.current?.stop()
           controlsRef.current = null
 
-          if (motionRef.current.enabled) {
+          if (animated && motionRef.current.enabled) {
             const { overlayScale, overlayY } = motionRef.current.profile.distances
             const offset = Math.max(2, Math.round(overlayY * 0.6))
             controlsRef.current = animate(
@@ -65,7 +65,7 @@ const TooltipContent = React.forwardRef<
         ref.current = node
       }
     },
-    [ref]
+    [animated, ref]
   )
 
   return (
@@ -76,7 +76,7 @@ const TooltipContent = React.forwardRef<
       <TooltipPrimitive.Content
         ref={composedRef}
         data-dashboard-floating-content="true"
-        data-motion-floating="tooltip"
+        data-motion-floating={animated ? 'tooltip' : undefined}
         sideOffset={sideOffset}
         className={cn(
           'bg-popover text-popover-foreground z-50 origin-[var(--radix-tooltip-content-transform-origin)] overflow-hidden rounded-md border px-3 py-1.5 text-xs shadow-lg',
