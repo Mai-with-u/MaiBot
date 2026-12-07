@@ -32,7 +32,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(inputs.platform == 'windows' && '[{"target":"windows","os":"windows-latest","script":"electron:dist:win"}]' || inputs.platform == 'macos' && '[{"target":"macos","os":"macos-latest","script":"electron:dist:mac"}]' || inputs.platform == 'linux' && '[{"target":"linux","os":"ubuntu-24.04","script":"electron:dist:linux"}]' || '[{"target":"windows","os":"windows-latest","script":"electron:dist:win"},{"target":"macos","os":"macos-latest","script":"electron:dist:mac"},{"target":"linux","os":"ubuntu-24.04","script":"electron:dist:linux"}]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
@@ -60,7 +60,7 @@ jobs:
           bun run electron:verify
 
       - name: Upload Electron distributables
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dashboard-electron-${{ matrix.target }}
           path: |

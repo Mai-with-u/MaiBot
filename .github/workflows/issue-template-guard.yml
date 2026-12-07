@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout trusted issue guard script
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -28,7 +28,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Evaluate issue template and triage labels
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const { COMMENT_MARKER, evaluateIssue } = require('./.github/scripts/issue_guard.cjs');

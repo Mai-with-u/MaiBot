@@ -25,7 +25,7 @@ jobs:
       statuses: write
     steps:
       - name: Checkout trusted guard script
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -34,7 +34,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Evaluate PR rules and report status
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const {
@@ -208,7 +208,7 @@ jobs:
     permissions:
       pull-requests: read
     steps:
-      - uses: amannn/action-semantic-pull-request@v5
+      - uses: amannn/action-semantic-pull-request@v6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -237,13 +237,13 @@ jobs:
       pull-requests: write
     steps:
       - name: Apply area labels from path rules
-        uses: actions/labeler@v5
+        uses: actions/labeler@v7
         with:
           configuration-path: .github/labeler.yml
           sync-labels: false
 
       - name: Sync PR size label and merge conflict label
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const { owner, repo } = context.repo;

@@ -18,7 +18,7 @@ jobs:
     name: Close unanswered needs-info issues
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/stale@v9
+      - uses: actions/stale@v11
         with:
           days-before-issue-stale: 7
           days-before-issue-close: 7
@@ -40,7 +40,7 @@ jobs:
     name: Mark and close long-inactive issues & PRs
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/stale@v9
+      - uses: actions/stale@v11
         with:
           days-before-issue-stale: 45
           days-before-issue-close: 14

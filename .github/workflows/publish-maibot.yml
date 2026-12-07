@@ -82,7 +82,7 @@ jobs:
     steps:
       - name: Resolve release trigger and target version
         id: plan
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_REF: ${{ inputs.ref }}
@@ -157,11 +157,11 @@ jobs:
       prerelease: ${{ steps.manifest.outputs.prerelease }}
       update_latest: ${{ steps.main-check.outputs.update_latest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
         with:
           version: '0.13.0'
           enable-cache: true
@@ -231,7 +231,7 @@ jobs:
           fi
       - name: Restore original validated artifact on retry
         if: steps.recovery.outputs.reuse == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: maibot-${{ steps.identity.outputs.version }}
           path: release-dist
@@ -239,7 +239,7 @@ jobs:
           github-token: ${{ github.token }}
       - name: Check out source to release
         if: steps.recovery.outputs.reuse != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-trigger.outputs.source_ref }}
           path: source
@@ -299,7 +299,7 @@ jobs:
           echo "update_latest=$UPDATE_LATEST" >> "$GITHUB_OUTPUT"
       - name: Save validated files and release notes for retry
         if: steps.recovery.outputs.reuse != 'true' || steps.recovery.outputs.run_id != github.run_id
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: maibot-${{ steps.identity.outputs.version }}
           path: release-dist/
@@ -315,15 +315,15 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
         with:
           version: '0.13.0'
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: maibot-${{ needs.build-and-check.outputs.version }}
           path: release-dist
@@ -360,16 +360,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
         with:
           version: '0.13.0'
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: maibot-${{ needs.build-and-check.outputs.version }}
           path: release-dist
@@ -433,7 +433,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Delete merged release branch after successful publishing
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           RELEASE_VERSION: ${{ needs.build-and-check.outputs.version }}
           SOURCE_COMMIT: ${{ needs.build-and-check.outputs.commit }}
