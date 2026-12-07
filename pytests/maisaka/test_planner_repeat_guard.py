@@ -17,7 +17,7 @@ from src.llm_models.payload_content.context_item import ContextToolCall, build_p
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine, TurnStartContext
-from src.maisaka.runtime import MaisakaHeartFlowChatting
+from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
 from src.maisaka.turn_trigger.scheduler import MessageTurnScheduler
 
 REPEAT_GUARD_TEXT = "本轮已连续使用相同参数调用 query_memory 超过上限，请勿重复查询；请立即根据现有信息回复用户，或调用 wait 结束本轮。"
@@ -85,6 +85,7 @@ async def _run_turn(monkeypatch: pytest.MonkeyPatch, planner) -> tuple[MaisakaHe
     chat.discovered_tool_names = set()
     chat._current_action_tool_names = set()
     chat._internal_turn_queue = asyncio.Queue()
+    chat._planner_interrupt = PlannerInterruptController()
     executed: List[Dict[str, Any]] = []
     seen_tools: List[List[str]] = []
 

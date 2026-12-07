@@ -12,7 +12,7 @@ from src.chat.message_receive.message import SessionMessage
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import CycleEnd, CycleRuntimeState, MaisakaReasoningEngine, TurnStartContext
-from src.maisaka.runtime import MaisakaHeartFlowChatting
+from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
 from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 from src.maisaka.turn_trigger.gates import WaitTimeoutTrigger
 from src.maisaka.turn_trigger.view_frequency import mean_message_interval, predict_message_interval
@@ -47,6 +47,7 @@ def make_scheduler() -> GroupTurnScheduler:
         message_cache=[SimpleNamespace(message_id="one", received_at=None)],
         _last_processed_index=0,
         log_prefix="test",
+        chat_stream=SimpleNamespace(is_group_session=True),
         _has_forced_turn_trigger=lambda: False,
         _fixed_message_debouncer=SimpleNamespace(consume=Mock()),
     )
@@ -135,6 +136,7 @@ def make_engine(monkeypatch: pytest.MonkeyPatch) -> MaisakaReasoningEngine:
     scheduler = make_scheduler()
     runtime = scheduler._runtime
     runtime._message_turn_scheduler = scheduler
+    runtime._planner_interrupt = PlannerInterruptController()
     runtime._max_internal_rounds = 100
     cast(_RuntimeOverrides, runtime)._max_context_size = 100
     runtime._chat_history = []
