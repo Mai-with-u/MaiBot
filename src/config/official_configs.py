@@ -1060,15 +1060,15 @@ class CapabilitiesConfig(ConfigBase):
         default=False,
         json_schema_extra={
             "label": {
-                "zh_CN": "tool_search 命中后注入顶层工具列表",
-                "en_US": "Inject tool_search hits into top-level tools",
-                "ja_JP": "tool_search ヒットをトップレベル tools に注入",
+                "zh_CN": "搜索后注入工具",
+                "en_US": "Inject tools after search",
+                "ja_JP": "検索後にツールを追加",
             },
             "x-widget": "switch",
             "advanced": True,
         },
     )
-    """开启后，tool_search 命中的延迟加载工具会并入后续轮次的顶层 tools 数组，兼容严格校验顶层 tools 枚举的网关/供应商"""
+    """搜索后立刻将工具强制注入tool列表，会破坏缓存"""
 
     tool_result_condense: bool = Field(
         default=False,

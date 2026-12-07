@@ -54,6 +54,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
+import { useTheme } from '@/components/use-theme'
 import { CodeEditor } from '@/components/CodeEditor'
 import { DynamicConfigForm } from '@/components/dynamic-form'
 import { ConfigSectionDialog } from '@/components/dynamic-form/ConfigSectionDialog'
@@ -141,6 +142,7 @@ export function BotConfigPage() {
 // 内部实现组件
 function BotConfigPageContent() {
   const navigate = useNavigate()
+  const { themeConfig } = useTheme()
   const { pinnedTabs, togglePin } = usePinnedConfigTabs()
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -630,6 +632,12 @@ function BotConfigPageContent() {
     if (!configSchema) return []
     return buildTabGroupsFromSchema(configSchema)
   }, [configSchema])
+  const visiblePinnedTabs =
+    editMode === 'detail'
+      ? pinnedTabs
+          .map((pinned) => tabGroups.find((tab) => tab.id === pinned.id))
+          .filter((tab): tab is TabGroup => tab !== undefined)
+      : []
 
   useEffect(() => {
     if (!searchFieldPath) {
@@ -770,35 +778,43 @@ function BotConfigPageContent() {
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
-            {editMode === 'detail' &&
-              (() => {
-                const resolvedPinnedTabs = pinnedTabs
-                  .map((pinned) => tabGroups.find((item) => item.id === pinned.id))
-                  .filter((tab): tab is TabGroup => Boolean(tab))
-                if (resolvedPinnedTabs.length === 0) return null
-                return (
-                  <div
-                    data-config-pinned-tabs-frame="true"
-                    className="min-w-0 flex-1 overflow-hidden"
+            {visiblePinnedTabs.length > 0 && (
+              <div data-config-pinned-tabs-frame="true" className="min-w-0 flex-1 overflow-hidden">
+                {themeConfig.dashboardStyle === 'millennium' ? (
+                  <nav
+                    aria-label="钉固的设置页面"
+                    className="flex items-center gap-2 overflow-x-auto px-2 py-1.5"
                   >
-                    <PillNav
-                      as="nav"
-                      variant="pill"
-                      size="sm"
-                      scrollable
-                      ariaLabel="钉固的设置页面"
-                      value={activeConfigTab}
-                      onChange={setActiveConfigTab}
-                      options={resolvedPinnedTabs.map((tab) => ({
-                        value: tab.id,
-                        label: tab.label,
-                      }))}
-                      className="max-w-full"
-                      itemClassName="text-sm font-semibold"
-                    />
-                  </div>
-                )
-              })()}
+                    {visiblePinnedTabs.map((tab) => (
+                      <Button
+                        key={tab.id}
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        aria-pressed={activeConfigTab === tab.id}
+                        className="shrink-0 text-sm font-semibold"
+                        onClick={() => setActiveConfigTab(tab.id)}
+                      >
+                        {tab.label}
+                      </Button>
+                    ))}
+                  </nav>
+                ) : (
+                  <PillNav
+                    as="nav"
+                    variant="pill"
+                    size="sm"
+                    scrollable
+                    ariaLabel="钉固的设置页面"
+                    value={activeConfigTab}
+                    onChange={setActiveConfigTab}
+                    options={visiblePinnedTabs.map((tab) => ({ value: tab.id, label: tab.label }))}
+                    className="max-w-full"
+                    itemClassName="text-sm font-semibold"
+                  />
+                )}
+              </div>
+            )}
           </div>
           {/* 模式页签与刷新、更多按钮保持同一行，桌面端靠右。 */}
           <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:justify-end lg:w-auto lg:shrink-0">

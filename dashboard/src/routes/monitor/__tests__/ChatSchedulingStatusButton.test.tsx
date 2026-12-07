@@ -42,14 +42,15 @@ function renderButton() {
 }
 
 describe('ChatSchedulingStatusButton', () => {
-  it('展开后展示生效频率平方对应的查看消息概率', async () => {
+  it('按钮显示查看概率，展开详情后显示查看频率设置', async () => {
     vi.mocked(getChatSchedulingStatus).mockResolvedValue(groupStatus)
     const user = userEvent.setup()
     renderButton()
 
-    await user.click(await screen.findByRole('button', { name: /查看回复详情/ }))
+    await user.click(await screen.findByRole('button', { name: '查看概率 25.0%，查看回复详情' }))
 
-    expect(screen.getByText('查看消息概率（生效频率²）')).toBeInTheDocument()
-    expect(screen.getByText('0.50² = 25.0%')).toBeInTheDocument()
+    expect(screen.getByText('查看频率设置')).toBeInTheDocument()
+    expect(screen.getByText('0.5')).toBeInTheDocument()
+    expect(screen.queryByText(/查看消息概率/)).not.toBeInTheDocument()
   })
 })

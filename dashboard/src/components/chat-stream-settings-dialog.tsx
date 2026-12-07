@@ -711,9 +711,6 @@ function TalkFrequencySection({ detail }: { detail: ChatStreamDetail }) {
           value={detail.talk_frequency.current_time}
         />
       </div>
-      <p className="text-muted-foreground text-sm">
-        群聊实际查看概率 = 生效频率²（如 0.50 → 25.0%，0.80 → 64.0%）
-      </p>
       <div className="space-y-2">
         {detail.talk_frequency.matched_rules.length === 0 ? (
           <div className="bg-muted text-muted-foreground rounded-md px-3 py-2 text-sm">
