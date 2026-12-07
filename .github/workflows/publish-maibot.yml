@@ -128,7 +128,7 @@ jobs:
           set -euo pipefail
           find_artifact() {
             gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$1/artifacts" \
-              --jq "[.[].artifacts[] | select(.name == \"maibot-$RELEASE_VERSION\" and .expired == false)] | .[0].id // empty"
+              | jq -r "[.[].artifacts[] | select(.name == \"maibot-$RELEASE_VERSION\" and .expired == false)] | .[0].id // empty"
           }
           RUN_ID="$GITHUB_RUN_ID"
           ID=$(find_artifact "$RUN_ID")
