@@ -22,6 +22,7 @@ FROM base AS deps
 COPY --from=uv /uv /bin/
 WORKDIR /MaiMBot
 COPY pyproject.toml ./
+COPY tools/release/pyproject.toml tools/release/pyproject.toml
 # Place uv cache in the cache mount.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --no-dev --no-install-project --link-mode=copy \
@@ -60,6 +61,7 @@ COPY --from=deps /MaiMBot/uv.lock ./uv.lock
 # maibot-dashboard is packaged offline below from the webui-builder stage so .venv metadata
 # stays complete for plugin dependency installation without pulling WebUI from PyPI.
 COPY pyproject.toml ./
+COPY tools/release/pyproject.toml tools/release/pyproject.toml
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project --link-mode=copy \
         --no-install-package maibot-dashboard

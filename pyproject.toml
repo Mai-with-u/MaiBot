@@ -83,11 +83,15 @@ namespaces = true
 
 [dependency-groups]
 dev = [
+    "maibot-release-cli",
     "pytest",
     "pytest-asyncio",
     "ruff>=0.12.2",
     "zstandard",
 ]
+
+[tool.uv.sources]
+maibot-release-cli = { path = "tools/release", editable = true }
 
 
 [tool.uv]

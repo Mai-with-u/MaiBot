@@ -22,6 +22,7 @@ import tomllib
 import zipfile
 
 from release_dependencies import run_with_published_package
+from release_version import parse_release_version
 
 
 def digest(path: Path) -> str:
@@ -47,22 +48,17 @@ def release_notes(changelog: str, version: str) -> str:
     return match["body"].strip() + "\n"
 
 
-STABLE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
-PRERELEASE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?$")
-
-
 def prepare(source: Path, destination: Path, version: str, *, allow_prerelease: bool = False) -> None:
-    parsed = Version(version)
-    if allow_prerelease:
-        if PRERELEASE_VERSION_RE.fullmatch(version) is None or str(parsed) != version:
-            raise ValueError("预发布版本号必须符合 PEP 440（如 1.5.0a1、1.5.0b1、1.5.0rc1）或正式版本号 x.y.z")
-    elif STABLE_VERSION_RE.fullmatch(version) is None or str(parsed) != version:
-        raise ValueError("此流程只发布规范的正式版本号")
+    parsed = parse_release_version(version, allow_prerelease=allow_prerelease)
+    if str(parsed) != version:
+        raise ValueError(f"输入版本号必须不带 v 前缀且符合规范格式: {version!r}")
     is_prerelease = parsed.is_prerelease
     project = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     if project["name"].lower() != "maibot" or project["version"] != version:
         raise ValueError("输入版本号必须与主程序 pyproject.toml 一致")
-    dashboard = next(Requirement(item) for item in project["dependencies"] if Requirement(item).name == "maibot-dashboard")
+    dashboard = next(
+        Requirement(item) for item in project["dependencies"] if Requirement(item).name == "maibot-dashboard"
+    )
     specs = list(dashboard.specifier)
     if len(specs) != 1 or specs[0].operator != "==":
         raise ValueError("主程序依赖必须使用 == 固定已发布的 Dashboard 版本")
@@ -93,8 +89,14 @@ def built_in_plugin_files(source: Path) -> Set[str]:
     for plugin_dir in plugin_dirs:
         required.add((plugin_dir / "_manifest.json").relative_to(source).as_posix())
         for path in plugin_dir.rglob("*"):
-            if (not path.is_file() or any(part.startswith(".") or part in {"tests", "__pycache__"} for part in path.relative_to(plugin_dir).parts)
-                    or path.name in {"config.toml", "pyproject.toml", "requirements.txt"}):
+            if (
+                not path.is_file()
+                or any(
+                    part.startswith(".") or part in {"tests", "__pycache__"}
+                    for part in path.relative_to(plugin_dir).parts
+                )
+                or path.name in {"config.toml", "pyproject.toml", "requirements.txt"}
+            ):
                 continue
             required.add(path.relative_to(source).as_posix())
     return required
@@ -108,7 +110,11 @@ def resource_files(source: Path) -> Dict[str, str]:
                 relative = path.relative_to(source).as_posix()
                 resources[relative] = f"src/_resources/{relative}"
     for path in (source / "src/desktop_pet").rglob("*"):
-        if path.is_file() and path.suffix != ".py" and not any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(source).parts):
+        if (
+            path.is_file()
+            and path.suffix != ".py"
+            and not any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(source).parts)
+        ):
             relative = path.relative_to(source).as_posix()
             resources[relative] = relative
     return resources
@@ -118,7 +124,11 @@ def audit_names(names: List[str], required: Set[str], prefix: str = "") -> None:
     paths = {name.removeprefix(prefix) for name in names}
     for name in paths:
         parts = Path(name).parts
-        if "__pycache__" in parts or ".." in parts or name.startswith(("config/", "data/", "logs/", "temp/", "plugins/", "src/data/")):
+        if (
+            "__pycache__" in parts
+            or ".." in parts
+            or name.startswith(("config/", "data/", "logs/", "temp/", "plugins/", "src/data/"))
+        ):
             raise ValueError(f"构建产物包含非发布文件: {name}")
     if not required.issubset(paths):
         raise ValueError(f"构建产物缺少运行资源: {sorted(required - paths)}")
@@ -138,36 +148,59 @@ def read_manifest(directory: Path) -> Dict[str, Any]:
 def distribution_files(directory: Path) -> List[Path]:
     files = list((directory / "dist").iterdir())
     # uv 生成 .gitignore；PyPA 上传时生成对应发行文件的签名证明，它们不属于包清单。
-    attestations = {
-        f"{path.name}.publish.attestation"
-        for path in files
-        if path.name.endswith((".whl", ".tar.gz"))
-    }
+    attestations = {f"{path.name}.publish.attestation" for path in files if path.name.endswith((".whl", ".tar.gz"))}
     return sorted(path for path in files if path.name != ".gitignore" and path.name not in attestations)
 
 
-def audit(directory: Path, source: Path) -> None:
-    manifest = read_manifest(directory)
+def audit_distributions(distributions: List[Path], source: Path, expected_version: str) -> Dict[str, str]:
+    """校验 wheel 与 sdist 的必需文件、禁止路径与版本元数据，返回文件名到 SHA256 的映射。"""
     plugin_files = built_in_plugin_files(source)
     resources = resource_files(source)
-    required = {"src/runtime.py", "src/cli/tool.py", "src/_resources/pyproject.toml", "src/_resources/EULA.md",
-                "src/_resources/PRIVACY.md", "src/A_memorix/config_schema.json"} | plugin_files | set(resources.values())
-    sdist_required = {"src/runtime.py", "src/cli/tool.py", "pyproject.toml", "EULA.md", "PRIVACY.md",
-                      "src/A_memorix/config_schema.json"} | plugin_files | set(resources)
-    distributions = distribution_files(directory)
+    required = (
+        {
+            "src/runtime.py",
+            "src/cli/tool.py",
+            "src/_resources/pyproject.toml",
+            "src/_resources/EULA.md",
+            "src/_resources/PRIVACY.md",
+            "src/A_memorix/config_schema.json",
+        }
+        | plugin_files
+        | set(resources.values())
+    )
+    sdist_required = (
+        {
+            "src/runtime.py",
+            "src/cli/tool.py",
+            "pyproject.toml",
+            "EULA.md",
+            "PRIVACY.md",
+            "src/A_memorix/config_schema.json",
+        }
+        | plugin_files
+        | set(resources)
+    )
     if len(distributions) != 2:
         raise ValueError("必须恰好包含一个 wheel 和一个源码包")
-    wheel = next(path for path in distributions if path.suffix == ".whl")
-    sdist = next(path for path in distributions if path.name.endswith(".tar.gz"))
+    wheel = next((path for path in distributions if path.suffix == ".whl"), None)
+    sdist = next((path for path in distributions if path.name.endswith(".tar.gz")), None)
+    if wheel is None or sdist is None:
+        raise ValueError("必须恰好包含一个 .whl 和一个 .tar.gz 构建产物")
     with zipfile.ZipFile(wheel) as archive:
         audit_names(archive.namelist(), required)
         metadata_path = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
         metadata = BytesParser().parsebytes(archive.read(metadata_path))
-        if metadata["Name"].lower() != "maibot" or metadata["Version"] != manifest["version"]:
+        if metadata["Name"].lower() != "maibot" or metadata["Version"] != expected_version:
             raise ValueError("wheel 版本与发布清单不一致")
     with tarfile.open(sdist) as archive:
         audit_names(archive.getnames(), sdist_required, prefix=archive.getnames()[0].split("/")[0] + "/")
-    manifest["files"] = {path.name: digest(path) for path in distributions}
+    return {path.name: digest(path) for path in distributions}
+
+
+def audit(directory: Path, source: Path) -> None:
+    manifest = read_manifest(directory)
+    distributions = distribution_files(directory)
+    manifest["files"] = audit_distributions(distributions, source, manifest["version"])
     (directory / "release.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
@@ -244,12 +277,55 @@ def smoke(directory: Path) -> None:
         raise ValueError("重复初始化修改了配置或创建了数据库")
 
 
+def find_recoverable_run_id(repo: str, version: str, *, expected_commit: str = "") -> str:
+    """若 PyPI 已存在该版本文件，从同仓库未过期 artifact 中筛选与目标提交匹配的最近一次构建 run ID。"""
+    remote = pypi_files("maibot", version)
+    if not remote:
+        return ""
+    artifact_name = f"maibot-{version}"
+    raw = subprocess.check_output(
+        [
+            "gh",
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo}/actions/artifacts?name={artifact_name}",
+        ],
+        text=True,
+    )
+    pages = json.loads(raw)
+    candidates: List[Dict[str, Any]] = []
+    for page in pages:
+        for item in page.get("artifacts", []):
+            if (
+                isinstance(item, dict)
+                and item.get("name") == artifact_name
+                and not item.get("expired", False)
+                and isinstance(item.get("workflow_run"), dict)
+                and item["workflow_run"].get("id") is not None
+            ):
+                candidates.append(item)
+    candidates.sort(key=lambda item: str(item.get("created_at", "")), reverse=True)
+
+    # 优先选择与当前目标提交一致的 artifact；若无提交匹配记录则仅返回最近一次构建 run，由后续 verify + pypi-check 做 SHA256 硬校验。
+    if expected_commit:
+        for item in candidates:
+            if item["workflow_run"].get("head_sha") == expected_commit:
+                return str(item["workflow_run"]["id"])
+    return str(candidates[0]["workflow_run"]["id"]) if candidates else ""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("prepare", "audit", "verify", "smoke", "pypi-check", "pypi-verify"))
+    parser.add_argument(
+        "command",
+        choices=("prepare", "audit", "verify", "smoke", "pypi-check", "pypi-verify", "find-recovery"),
+    )
     parser.add_argument("--source", type=Path, default=Path("source"))
     parser.add_argument("--directory", type=Path, default=Path("release-dist"))
     parser.add_argument("--version")
+    parser.add_argument("--repo", default="")
+    parser.add_argument("--expected-commit", default="")
     parser.add_argument("--allow-prerelease", action="store_true")
     args = parser.parse_args()
     if args.command == "prepare":
@@ -260,6 +336,12 @@ def main() -> None:
         audit(args.directory, args.source)
     elif args.command == "smoke":
         smoke(args.directory)
+    elif args.command == "find-recovery":
+        if not args.version or not args.repo:
+            parser.error("find-recovery 需要 --version 与 --repo")
+        run_id = find_recoverable_run_id(args.repo, args.version, expected_commit=args.expected_commit)
+        if run_id:
+            print(run_id)
     elif args.command.startswith("pypi-"):
         check_pypi(args.directory, complete=args.command == "pypi-verify")
     else:

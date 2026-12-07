@@ -1,4 +1,5 @@
 name: Publish MaiBot
+run-name: "Publish MaiBot ${{ inputs.version || github.event.pull_request.head.ref }} (${{ (inputs.publish || (github.event_name == 'pull_request' && github.event.action == 'closed')) && 'publish' || 'validate' }})"
 
 on:
   pull_request:
@@ -78,11 +79,17 @@ jobs:
       tag: ${{ steps.manifest.outputs.tag }}
       commit: ${{ steps.manifest.outputs.commit }}
       prerelease: ${{ steps.manifest.outputs.prerelease }}
+      update_latest: ${{ steps.main-check.outputs.update_latest }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.0'
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
       - name: Resolve release identity
         id: identity
         env:
@@ -91,38 +98,37 @@ jobs:
           RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           set -euo pipefail
-          VERSION="$INPUT_VERSION"
-          if [ -z "$VERSION" ]; then
-            VERSION="${RELEASE_BRANCH#release/}"
+          RAW_VERSION="$INPUT_VERSION"
+          if [ -z "$RAW_VERSION" ]; then
+            RAW_VERSION="${RELEASE_BRANCH#release/}"
           fi
-          if [ "$ALLOW_PRERELEASE" = 'true' ]; then
-            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]]
-          else
-            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          fi
+          VERSION=$(uv run --no-project --with packaging --with tomlkit python - "$RAW_VERSION" "$ALLOW_PRERELEASE" <<'PY'
+          import sys
+          sys.path.insert(0, ".github/scripts")
+          from release_version import parse_release_version
+
+          raw = sys.argv[1]
+          allow_pre = sys.argv[2] == "true"
+          parsed = parse_release_version(raw, allow_prerelease=allow_pre)
+          if str(parsed) != raw:
+              raise SystemExit(f"版本号必须不带 v 前缀且符合规范格式: {raw!r}")
+          print(parsed)
+          PY
+          )
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-      - uses: astral-sh/setup-uv@v6
-        with:
-          version: '0.13.0'
-          enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
       - name: Find validated artifact from this run
         id: recovery
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.identity.outputs.version }}
-          ALLOW_PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
           RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+          EXPECTED_REF: ${{ github.event_name == 'pull_request' && (github.event.pull_request.merge_commit_sha || github.event.pull_request.head.sha) || inputs.ref }}
+          IS_PUBLISH_RUN: ${{ (inputs.publish || (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true)) && 'true' || 'false' }}
         run: |
           set -euo pipefail
-          if [ "$ALLOW_PRERELEASE" = 'true' ]; then
-            [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]]
-          else
-            [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          fi
           find_artifact() {
-            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$1/artifacts" \
-              --jq ".artifacts[] | select(.name == \"maibot-$RELEASE_VERSION\" and .expired == false) | .id"
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$1/artifacts" \
+              --jq "[.[].artifacts[] | select(.name == \"maibot-$RELEASE_VERSION\" and .expired == false)] | .[0].id // empty"
           }
           RUN_ID="$GITHUB_RUN_ID"
           ID=$(find_artifact "$RUN_ID")
@@ -133,6 +139,17 @@ jobs:
             if [ -z "$ID" ]; then
               echo "原 run 中没有可用的对应版本产物，禁止重新构建已上传的版本" >&2
               exit 1
+            fi
+          fi
+          # 幂等自动续跑：若 PyPI 已存在该版本文件但未手填 resume_run_id，自动查找并复用原已校验产物（不吞掉网络错误）。
+          if [ -z "$ID" ] && [ "$IS_PUBLISH_RUN" = "true" ]; then
+            EXPECTED_COMMIT=$(git rev-parse --verify "${EXPECTED_REF}^{commit}" 2>/dev/null || echo "")
+            RECOVERED_RUN=$(uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py \
+              find-recovery --version "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --expected-commit "$EXPECTED_COMMIT")
+            if [ -n "$RECOVERED_RUN" ]; then
+              RUN_ID="$RECOVERED_RUN"
+              ID=$(find_artifact "$RUN_ID")
+              echo "检测到 PyPI 已存在 maibot==$RELEASE_VERSION，自动复用 run $RUN_ID 的原始已校验产物"
             fi
           fi
           echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
@@ -167,7 +184,7 @@ jobs:
           if [ "$ALLOW_PRERELEASE" = 'true' ]; then
             ARGS+=(--allow-prerelease)
           fi
-          uv run --no-project --with packaging python .github/scripts/maibot_release.py "${ARGS[@]}"
+          uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py "${ARGS[@]}"
       - name: Build wheel and sdist from the fixed source commit
         if: steps.recovery.outputs.reuse != 'true'
         working-directory: source
@@ -175,16 +192,16 @@ jobs:
       - name: Audit package resources and metadata
         if: steps.recovery.outputs.reuse != 'true'
         run: |
-          uv run --no-project --with packaging python .github/scripts/maibot_release.py audit
+          uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py audit
           uvx --from twine twine check --strict release-dist/dist/*
       - name: Verify clean uv tool installation and idempotent init
         if: steps.recovery.outputs.reuse != 'true'
-        run: uv run --no-project --with packaging python .github/scripts/maibot_release.py smoke
+        run: uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py smoke
       - name: Verify artifact and expose fixed release identity
         id: manifest
         env:
           RELEASE_VERSION: ${{ steps.identity.outputs.version }}
-        run: uv run --no-project --with packaging python .github/scripts/maibot_release.py verify --version "$RELEASE_VERSION"
+        run: uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py verify --version "$RELEASE_VERSION"
       - name: Ensure existing tag belongs to the same source commit
         env:
           RELEASE_TAG: ${{ steps.manifest.outputs.tag }}
@@ -194,6 +211,21 @@ jobs:
           if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
             test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$SOURCE_COMMIT"
           fi
+      - name: Determine whether to update Docker latest/main tags
+        id: main-check
+        env:
+          SOURCE_COMMIT: ${{ steps.manifest.outputs.commit }}
+          IS_PRERELEASE: ${{ steps.manifest.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          UPDATE_LATEST="false"
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            MAIN_HEAD=$(git rev-parse --verify origin/main^{commit} 2>/dev/null || echo "")
+            if [ -n "$MAIN_HEAD" ] && [ "$MAIN_HEAD" = "$SOURCE_COMMIT" ]; then
+              UPDATE_LATEST="true"
+            fi
+          fi
+          echo "update_latest=$UPDATE_LATEST" >> "$GITHUB_OUTPUT"
       - name: Save validated files and release notes for retry
         if: steps.recovery.outputs.reuse != 'true' || steps.recovery.outputs.run_id != github.run_id
         uses: actions/upload-artifact@v4
@@ -225,7 +257,7 @@ jobs:
           name: maibot-${{ needs.build-and-check.outputs.version }}
           path: release-dist
       - name: Reject conflicting PyPI files before upload
-        run: uv run --no-project --with packaging python .github/scripts/maibot_release.py pypi-check
+        run: uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py pypi-check
       - name: Upload the validated distributions using Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -233,16 +265,19 @@ jobs:
           # 预先验证同名文件的 SHA256；只跳过完全相同的文件，补齐部分上传。
           skip-existing: true
       - name: Verify all files on PyPI before creating a release
-        run: uv run --no-project --with packaging python .github/scripts/maibot_release.py pypi-verify
+        run: uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py pypi-verify
 
   # 镜像与 PyPI 使用同一份已验证的发布身份；推送失败时不创建 Release。
   publish-docker:
     needs: [build-and-check, publish-pypi]
+    permissions:
+      contents: read
+      pull-requests: read
     uses: ./.github/workflows/docker-image-main.yml
     with:
       source_ref: ${{ needs.build-and-check.outputs.commit }}
       version: ${{ needs.build-and-check.outputs.version }}
-      update_latest: ${{ github.event_name == 'pull_request' && github.event.pull_request.merged == true && needs.build-and-check.outputs.prerelease != 'true' }}
+      update_latest: ${{ needs.build-and-check.outputs.update_latest == 'true' }}
       is_prerelease: ${{ needs.build-and-check.outputs.prerelease == 'true' }}
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -268,7 +303,7 @@ jobs:
           name: maibot-${{ needs.build-and-check.outputs.version }}
           path: release-dist
       - name: Verify the original artifact again
-        run: uv run --no-project --with packaging python .github/scripts/maibot_release.py verify
+        run: uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py verify
       - name: Create release only after PyPI and Docker publishing succeed
         env:
           GH_TOKEN: ${{ github.token }}

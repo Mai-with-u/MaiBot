@@ -114,7 +114,43 @@ def select_latest_stable_tag(tags: Sequence[str]) -> str:
 
 
 def resolve_latest_tag(repo: Path) -> str:
-    """查找当前历史中最近一个正式版 vX.Y.Z 发布 tag（若无则回退至最近 v*.*.* tag）。"""
+    """查找当前历史中最近一个正式版基线引用（兼容 Squash 合并后 tag 不在 dev 祖先链的场景）。"""
+    all_tags_output = subprocess.check_output(
+        ["git", "-C", str(repo), "tag", "--sort=-v:refname", "--list", "v*.*.*"],
+        text=True,
+    )
+    all_tags = [line.strip() for line in all_tags_output.splitlines() if line.strip()]
+    if all_tags:
+        latest = select_latest_stable_tag(all_tags)
+        is_ancestor = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", latest, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if is_ancestor.returncode == 0:
+            return latest
+        # main 采用 Squash 合并时，vX.Y.Z tag 不在 dev 祖先链中；尝试定位 dev 上对应的发版准备提交作为切点。
+        prep_commit = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "log",
+                "-n",
+                "1",
+                "--fixed-strings",
+                f"--grep=准备发布 {latest}",
+                "--format=%H",
+                "HEAD",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if prep_commit.returncode == 0 and prep_commit.stdout.strip():
+            return prep_commit.stdout.strip()
+
     output = subprocess.check_output(
         ["git", "-C", str(repo), "tag", "--merged", "HEAD", "--sort=-creatordate", "--list", "v*.*.*"],
         text=True,
@@ -135,6 +171,63 @@ def read_commit_subjects(repo: Path, from_ref: str, to_ref: str) -> List[str]:
         text=True,
     )
     return [line for line in output.splitlines() if line.strip()]
+
+
+def has_changelog_section(changelog_text: str, version: str) -> bool:
+    """检查 changelog 中是否已存在指定版本的章节标题（# [version]）。"""
+    prefix = f"# [{version}]"
+    for line in changelog_text.splitlines():
+        stripped = line.strip()
+        if stripped == prefix or stripped.startswith(f"{prefix} "):
+            return True
+    return False
+
+
+def insert_changelog_section(changelog_text: str, draft: str) -> str:
+    """将新版本草稿幂等地插入到顶层标题（如 # 更新日志）之后、首个历史版本之前。"""
+    normalized_draft = draft.strip() + "\n"
+    lines = changelog_text.splitlines(keepends=True)
+    insert_at = 0
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("# ["):
+            insert_at = idx
+            break
+        if idx == 0 and stripped.startswith("# ") and not stripped.startswith("# ["):
+            insert_at = 1
+            while insert_at < len(lines) and not lines[insert_at].strip():
+                insert_at += 1
+            break
+
+    before = "".join(lines[:insert_at])
+    after = "".join(lines[insert_at:])
+    if before and not before.endswith("\n\n"):
+        before = before.rstrip("\r\n") + "\n\n"
+    if after:
+        return f"{before}{normalized_draft}\n{after.lstrip()}"
+    return f"{before}{normalized_draft}"
+
+
+def ensure_changelog_section(
+    changelog_path: Path,
+    *,
+    version: str,
+    repo: Path,
+    from_ref: str = "",
+    to_ref: str = "HEAD",
+    release_date: Optional[str] = None,
+) -> bool:
+    """若 changelog 尚无该版本章节则自动生成并插入；已有章节时保持原样（幂等）。"""
+    existing = changelog_path.read_text(encoding="utf-8")
+    if has_changelog_section(existing, version):
+        return False
+
+    resolved_from = from_ref or resolve_latest_tag(repo)
+    subjects = read_commit_subjects(repo, resolved_from, to_ref)
+    draft = build_changelog_draft(subjects, version=version, release_date=release_date)
+    updated = insert_changelog_section(existing, draft)
+    changelog_path.write_text(updated, encoding="utf-8")
+    return True
 
 
 def main() -> None:
