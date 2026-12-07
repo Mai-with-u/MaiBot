@@ -1,10 +1,12 @@
 name: Publish MaiBot
-run-name: "Publish MaiBot ${{ inputs.version || github.event.pull_request.head.ref }} (${{ (inputs.publish || (github.event_name == 'pull_request' && github.event.action == 'closed')) && 'publish' || 'validate' }})"
+run-name: "Publish MaiBot ${{ inputs.version || (github.event_name == 'push' && 'main') || github.event.pull_request.head.ref }} (${{ (inputs.publish || github.event_name == 'push') && 'publish' || 'validate' }})"
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, closed]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
     inputs:
       version:
@@ -59,7 +61,7 @@ env:
 
 # 防止两次正式发布同时创建同一个 tag 或向同一个项目上传。
 concurrency:
-  group: maibot-${{ (inputs.publish || (github.event_name == 'pull_request' && github.event.action == 'closed')) && 'publish' || format('validate-{0}', github.run_id) }}
+  group: maibot-${{ (inputs.publish || github.event_name == 'push') && 'publish' || format('validate-{0}', github.run_id) }}
   cancel-in-progress: false
 
 permissions:
@@ -67,12 +69,86 @@ permissions:
   actions: read
 
 jobs:
+  resolve-trigger:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      should_run: ${{ steps.plan.outputs.should_run }}
+      is_publish: ${{ steps.plan.outputs.is_publish }}
+      version: ${{ steps.plan.outputs.version }}
+      source_ref: ${{ steps.plan.outputs.source_ref }}
+    steps:
+      - name: Resolve release trigger and target version
+        id: plan
+        uses: actions/github-script@v7
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_PUBLISH: ${{ inputs.publish && 'true' || 'false' }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const eventName = context.eventName;
+
+            if (eventName === 'push') {
+              // 正式发布触发改在 refs/heads/main 上运行，以满足 maibot 环境的受保护分支策略（不触发 refs/pull/*/merge）。
+              const { data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner,
+                repo,
+                commit_sha: context.sha,
+              });
+              const releasePr = pulls.find(
+                (pr) =>
+                  pr.merged_at &&
+                  pr.base?.ref === 'main' &&
+                  pr.head?.repo?.full_name === `${owner}/${repo}` &&
+                  /^release\/\d+\.\d+\.\d+$/.test(pr.head?.ref || ''),
+              );
+              if (!releasePr) {
+                core.info('Commit on main does not originate from a merged release/* PR; skipping Publish MaiBot.');
+                core.setOutput('should_run', 'false');
+                core.setOutput('is_publish', 'false');
+                core.setOutput('version', '');
+                core.setOutput('source_ref', '');
+                return;
+              }
+              core.setOutput('should_run', 'true');
+              core.setOutput('is_publish', 'true');
+              core.setOutput('version', releasePr.head.ref.replace(/^release\//, ''));
+              core.setOutput('source_ref', context.sha);
+              return;
+            }
+
+            if (eventName === 'pull_request') {
+              const headRef = process.env.PR_HEAD_REF || '';
+              const sameRepo = process.env.PR_HEAD_REPO === `${owner}/${repo}`;
+              if (!sameRepo || !headRef.startsWith('release/')) {
+                core.setOutput('should_run', 'false');
+                core.setOutput('is_publish', 'false');
+                core.setOutput('version', '');
+                core.setOutput('source_ref', '');
+                return;
+              }
+              core.setOutput('should_run', 'true');
+              core.setOutput('is_publish', 'false');
+              core.setOutput('version', headRef.replace(/^release\//, ''));
+              core.setOutput('source_ref', process.env.PR_HEAD_SHA || context.sha);
+              return;
+            }
+
+            core.setOutput('should_run', 'true');
+            core.setOutput('is_publish', process.env.INPUT_PUBLISH === 'true' ? 'true' : 'false');
+            core.setOutput('version', process.env.INPUT_VERSION || '');
+            core.setOutput('source_ref', process.env.INPUT_REF || context.sha);
+
   build-and-check:
-    if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       startsWith(github.event.pull_request.head.ref, 'release/') &&
-       (github.event.action != 'closed' || github.event.pull_request.merged == true))
+    needs: resolve-trigger
+    if: needs.resolve-trigger.outputs.should_run == 'true'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.manifest.outputs.version }}
@@ -93,15 +169,10 @@ jobs:
       - name: Resolve release identity
         id: identity
         env:
-          INPUT_VERSION: ${{ inputs.version }}
+          RAW_VERSION: ${{ needs.resolve-trigger.outputs.version }}
           ALLOW_PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
-          RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           set -euo pipefail
-          RAW_VERSION="$INPUT_VERSION"
-          if [ -z "$RAW_VERSION" ]; then
-            RAW_VERSION="${RELEASE_BRANCH#release/}"
-          fi
           VERSION=$(uv run --no-project --with packaging --with tomlkit python - "$RAW_VERSION" "$ALLOW_PRERELEASE" <<'PY'
           import sys
           sys.path.insert(0, ".github/scripts")
@@ -122,8 +193,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.identity.outputs.version }}
           RESUME_RUN_ID: ${{ inputs.resume_run_id }}
-          EXPECTED_REF: ${{ github.event_name == 'pull_request' && (github.event.pull_request.merge_commit_sha || github.event.pull_request.head.sha) || inputs.ref }}
-          IS_PUBLISH_RUN: ${{ (inputs.publish || (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true)) && 'true' || 'false' }}
+          EXPECTED_REF: ${{ needs.resolve-trigger.outputs.source_ref }}
+          IS_PUBLISH_RUN: ${{ needs.resolve-trigger.outputs.is_publish }}
         run: |
           set -euo pipefail
           find_artifact() {
@@ -170,7 +241,7 @@ jobs:
         if: steps.recovery.outputs.reuse != 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request' && (github.event.pull_request.merge_commit_sha || github.event.pull_request.head.sha) || inputs.ref }}
+          ref: ${{ needs.resolve-trigger.outputs.source_ref }}
           path: source
           fetch-depth: 0
           persist-credentials: false
@@ -236,8 +307,8 @@ jobs:
           retention-days: 90
 
   publish-pypi:
-    needs: build-and-check
-    if: inputs.publish || (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true)
+    needs: [resolve-trigger, build-and-check]
+    if: needs.resolve-trigger.outputs.is_publish == 'true'
     runs-on: ubuntu-24.04
     environment: maibot
     permissions:

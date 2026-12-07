@@ -780,19 +780,17 @@ def _stage_merge_release_pr(ctx: ReleaseContext, pr: Dict[str, Any]) -> str:
 def _is_publish_run_for_version(run: Dict[str, Any], version: Version, merge_commit_sha: str) -> bool:
     """精确识别指定版本的正式/预发布 Publish MaiBot run（不匹配 validate-only 或子串版本）。"""
     title = str(run.get("display_title") or "")
+    if "(validate)" in title:
+        return False
     expected_titles = {
         f"Publish MaiBot {version} (publish)",
         f"Publish MaiBot release/{version} (publish)",
     }
     if title in expected_titles:
         return True
-    if run.get("event") == "pull_request" and run.get("head_branch") == f"release/{version}":
+    if run.get("event") == "push" and run.get("head_branch") == "main" and run.get("head_sha") == merge_commit_sha:
         return True
-    if (
-        run.get("event") == "workflow_dispatch"
-        and run.get("head_sha") == merge_commit_sha
-        and "(validate)" not in title
-    ):
+    if run.get("event") == "workflow_dispatch" and run.get("head_sha") == merge_commit_sha:
         return True
     return False
 
@@ -859,8 +857,8 @@ def _stage_publish_maibot(
 
     run_id: Optional[int] = None
     if just_merged:
-        # 刚 Squash 合并，等待 pull_request(closed) 拉起新的 Publish MaiBot（不隐藏快速失败，避免空等 90s）。
-        print("[等待] 等待合并触发 Publish MaiBot...", flush=True)
+        # 刚 Squash 合并到 main：等待 push(main) 自动拉起 Publish MaiBot（运行于 refs/heads/main，满足 maibot 环境保护规则）。
+        print("[等待] 等待 main 推送触发 Publish MaiBot...", flush=True)
         deadline = time.monotonic() + RUN_DISCOVERY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             runs = _list_workflow_runs(ctx.repo_root, ctx.repo_slug, "publish-maibot.yml", per_page=15)
@@ -870,8 +868,9 @@ def _stage_publish_maibot(
                     for r in runs
                     if isinstance(r.get("id"), int)
                     and int(r["id"]) not in known_before_merge
-                    and r.get("event") == "pull_request"
-                    and r.get("head_branch") == f"release/{version}"
+                    and r.get("event") == "push"
+                    and r.get("head_branch") == "main"
+                    and r.get("head_sha") == merge_commit_sha
                 ),
                 None,
             )
@@ -894,10 +893,9 @@ def _stage_publish_maibot(
                 and (
                     str(r.get("display_title") or "") in expected_active_titles
                     or (
-                        r.get("event") == "pull_request"
-                        and r.get("head_branch") == f"release/{version}"
-                        and isinstance(r.get("id"), int)
-                        and int(r["id"]) not in known_before_merge
+                        r.get("event") == "push"
+                        and r.get("head_branch") == "main"
+                        and r.get("head_sha") == merge_commit_sha
                     )
                 )
             ),
