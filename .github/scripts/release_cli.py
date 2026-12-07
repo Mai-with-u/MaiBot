@@ -39,6 +39,7 @@ from release_version import (
     read_pyproject_version,
     read_pyproject_version_at_ref,
     resolve_and_validate_webui_version,
+    resolve_auto_target_version,
     validate_attachments,
     validate_main_version_monotonicity,
     write_package_json_version,
@@ -57,7 +58,7 @@ WORKFLOW_WAIT_TIMEOUT_SECONDS = 3600
 class ReleaseOptions:
     """CLI 解析后的发版参数。"""
 
-    raw_version: str
+    raw_version: Optional[str] = None
     webui_version: Optional[str] = None
     pet_desktop_version: Optional[str] = None
     pet_android_version: Optional[str] = None
@@ -289,9 +290,16 @@ def _reserved_pet_asset_names(
 
 def build_release_context(repo_root: Path, options: ReleaseOptions) -> ReleaseContext:
     """运行全部前置护栏并构建发版上下文（零写入，完全只读）。"""
-    target_version = parse_release_version(options.raw_version, allow_prerelease=options.prerelease)
-    if options.prerelease and not target_version.is_prerelease:
-        raise ValueError(f"传入了 --prerelease，但 {target_version} 是正式版本号（如要发正式版请去掉 --prerelease）")
+    if options.raw_version is None and options.prerelease:
+        raise ValueError("预发布模式必须显式指定版本号（例如 uv run release v1.5.0rc1 --prerelease）")
+
+    explicit_version: Optional[Version] = None
+    if options.raw_version is not None:
+        explicit_version = parse_release_version(options.raw_version, allow_prerelease=options.prerelease)
+        if options.prerelease and not explicit_version.is_prerelease:
+            raise ValueError(
+                f"传入了 --prerelease，但 {explicit_version} 是正式版本号（如要发正式版请去掉 --prerelease）"
+            )
 
     read_only = options.dry_run or options.status_only
     repo_slug_detected, source_branch, source_head, main_head = _check_git_workspace(
@@ -305,8 +313,21 @@ def build_release_context(repo_root: Path, options: ReleaseOptions) -> ReleaseCo
     current_dev_version = read_pyproject_version(repo_root / "pyproject.toml")
     origin_main_version = read_pyproject_version_at_ref(repo_root, "origin/main")
     git_stable_tags = list_git_stable_tags(repo_root)
-    tag_exists = git_tag_exists(repo_root, f"v{target_version}")
     maibot_pypi = fetch_pypi_versions("maibot")
+
+    if explicit_version is not None:
+        target_version = explicit_version
+    else:
+        target_version, auto_reason = resolve_auto_target_version(
+            current_dev_version=current_dev_version,
+            origin_main_version=origin_main_version,
+            git_stable_tags=git_stable_tags,
+            pypi_index=maibot_pypi,
+            tag_exists_fn=lambda tag: git_tag_exists(repo_root, tag),
+        )
+        print(f"[自动版本] {auto_reason}", flush=True)
+
+    tag_exists = git_tag_exists(repo_root, f"v{target_version}")
 
     main_check = validate_main_version_monotonicity(
         target=target_version,
@@ -1119,7 +1140,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="uv run release",
         description="MaiBot 幂等全自动发版工具（结构化 bump + 护栏校验 + 云端 PyPI/Docker/Release/附件全链路）",
     )
-    parser.add_argument("version", help="目标版本号，例如 v1.4.10 或 1.4.10")
+    parser.add_argument(
+        "version",
+        nargs="?",
+        default=None,
+        help="可选目标版本号（如 v1.4.10 或 1.4.10）；省略时自动补全并递增小版本（重跑时自动沿用未完成版本保持幂等）",
+    )
     parser.add_argument(
         "--webui", dest="webui_version", default=None, help="显式指定 WebUI 正式版本号（默认自动校验/递增）"
     )

@@ -399,6 +399,46 @@ def read_pyproject_version_at_ref(repo_root: Path, ref: str) -> Optional[Version
     return parse_release_version(project["version"], allow_prerelease=True)
 
 
+def resolve_auto_target_version(
+    *,
+    current_dev_version: Version,
+    origin_main_version: Optional[Version],
+    git_stable_tags: Sequence[Version],
+    pypi_index: PyPIReleaseIndex,
+    tag_exists_fn: Callable[[str], bool],
+) -> Tuple[Version, str]:
+    """未显式指定版本号时自动推断目标正式版（小版本 patch + 1，且对中途重试保持严格幂等）。"""
+    published_candidates: List[Version] = []
+    if git_stable_tags:
+        published_candidates.append(max(git_stable_tags))
+    if pypi_index.latest_stable is not None:
+        published_candidates.append(pypi_index.latest_stable)
+    if origin_main_version is not None and not origin_main_version.is_prerelease:
+        published_candidates.append(origin_main_version)
+
+    max_known = max(published_candidates) if published_candidates else None
+
+    # 1. 若存在已合并到 main 或已部分上传但尚未完整完成（PyPI + Tag 不同时齐备）的最新版本，优先沿用续跑。
+    if max_known is not None:
+        is_fully_released = pypi_index.has_version(max_known) and tag_exists_fn(f"v{max_known}")
+        if not is_fully_released:
+            return max_known, f"检测到未完成的发版 v{max_known}（PyPI/Tag 尚未全部就绪），自动续跑该版本"
+
+    # 2. 若 dev 已经手动或在上一次发版准备中推进到严格高于已发布最新版的正式号，直接沿用（保证重跑幂等不跳号）。
+    if (
+        not current_dev_version.is_prerelease
+        and len(current_dev_version.release) == 3
+        and (max_known is None or current_dev_version > max_known)
+    ):
+        return current_dev_version, f"检测到 dev 已处于未发布正式版本 v{current_dev_version}，沿用该版本（幂等）"
+
+    # 3. 常规发版：基于已发布最新版本自动递增小版本（patch + 1）。
+    if max_known is None:
+        raise ValueError("无法自动推断下一个版本号（仓库与 PyPI 均无历史正式版），请显式传入版本号如 v0.1.0")
+    auto_next = next_patch_version(max_known)
+    return auto_next, f"基于已发布最新版本 {max_known} 自动递增小版本 -> v{auto_next}"
+
+
 def validate_main_version_monotonicity(
     *,
     target: Version,

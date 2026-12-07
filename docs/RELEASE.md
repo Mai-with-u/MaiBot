@@ -9,7 +9,8 @@
 在 `dev` 分支工作区干净且已通过 `gh auth login` 登录仓库管理员账号的前提下，直接运行：
 
 ```bash
-uv run release v1.4.10
+uv run release            # 自动补全并递增小版本（例如 1.4.9 -> v1.4.10；中途失败重跑自动沿用未完成版本）
+uv run release v1.4.10    # 或显式指定目标版本号
 ```
 
 > 常用可选参数：

@@ -334,3 +334,72 @@ def test_validate_attachments_guardrails(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="冲突"):
         rv.validate_attachments([valid], reserved_names=["extra.zip"])
+
+
+def test_resolve_auto_target_version_bumps_patch_and_stays_idempotent() -> None:
+    import release_version as rv
+
+    pypi_149 = rv.PyPIReleaseIndex("maibot", {Version("1.4.9")}, (Version("1.4.9"),))
+
+    # 1) 常规发版：main / dev / PyPI / Tag 均为 1.4.9 -> 自动补全小版本 1.4.10
+    ver, _ = rv.resolve_auto_target_version(
+        current_dev_version=Version("1.4.9"),
+        origin_main_version=Version("1.4.9"),
+        git_stable_tags=[Version("1.4.9")],
+        pypi_index=pypi_149,
+        tag_exists_fn=lambda tag: tag == "v1.4.9",
+    )
+    assert ver == Version("1.4.10")
+
+    # 2) 中途失败重跑（dev 已 bump 到 1.4.10，如修完 lint 后再次运行 uv run release）-> 沿用 1.4.10 不跳号
+    ver, _ = rv.resolve_auto_target_version(
+        current_dev_version=Version("1.4.10"),
+        origin_main_version=Version("1.4.9"),
+        git_stable_tags=[Version("1.4.9")],
+        pypi_index=pypi_149,
+        tag_exists_fn=lambda tag: tag == "v1.4.9",
+    )
+    assert ver == Version("1.4.10")
+
+    # 3) 已 Squash 合并到 main 但 PyPI/Tag 尚未完成 -> 自动续跑 1.4.10
+    ver, _ = rv.resolve_auto_target_version(
+        current_dev_version=Version("1.4.10"),
+        origin_main_version=Version("1.4.10"),
+        git_stable_tags=[Version("1.4.9")],
+        pypi_index=pypi_149,
+        tag_exists_fn=lambda tag: tag == "v1.4.9",
+    )
+    assert ver == Version("1.4.10")
+
+    # 4) PyPI 已传 1.4.10 但 Git Tag 还没建 -> 自动续跑 1.4.10
+    pypi_1410 = rv.PyPIReleaseIndex(
+        "maibot", {Version("1.4.9"), Version("1.4.10")}, (Version("1.4.9"), Version("1.4.10"))
+    )
+    ver, _ = rv.resolve_auto_target_version(
+        current_dev_version=Version("1.4.10"),
+        origin_main_version=Version("1.4.10"),
+        git_stable_tags=[Version("1.4.9")],
+        pypi_index=pypi_1410,
+        tag_exists_fn=lambda tag: tag == "v1.4.9",
+    )
+    assert ver == Version("1.4.10")
+
+    # 5) 1.4.10 已完整发布（PyPI + Tag 齐备）-> 下一轮自动递增至 1.4.11
+    ver, _ = rv.resolve_auto_target_version(
+        current_dev_version=Version("1.4.10"),
+        origin_main_version=Version("1.4.10"),
+        git_stable_tags=[Version("1.4.9"), Version("1.4.10")],
+        pypi_index=pypi_1410,
+        tag_exists_fn=lambda tag: tag in ("v1.4.9", "v1.4.10"),
+    )
+    assert ver == Version("1.4.11")
+
+    # 6) 用户手动在 dev 推进了中版本 1.5.0 -> 沿用 1.5.0
+    ver, _ = rv.resolve_auto_target_version(
+        current_dev_version=Version("1.5.0"),
+        origin_main_version=Version("1.4.9"),
+        git_stable_tags=[Version("1.4.9")],
+        pypi_index=pypi_149,
+        tag_exists_fn=lambda tag: tag == "v1.4.9",
+    )
+    assert ver == Version("1.5.0")
