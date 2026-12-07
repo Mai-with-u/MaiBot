@@ -32,7 +32,9 @@ beforeEach(() => {
   }
 })
 
-function makeChat(overrides: Partial<MemoryImportChatTargetPayload> = {}): MemoryImportChatTargetPayload {
+function makeChat(
+  overrides: Partial<MemoryImportChatTargetPayload> = {}
+): MemoryImportChatTargetPayload {
   return {
     chat_id: 'chat-1',
     chat_name: '测试群',
@@ -47,7 +49,7 @@ function makeChat(overrides: Partial<MemoryImportChatTargetPayload> = {}): Memor
 }
 
 function makeRelation(
-  overrides: Partial<MemoryCorrectionRelationCascadePayload> = {},
+  overrides: Partial<MemoryCorrectionRelationCascadePayload> = {}
 ): MemoryCorrectionRelationCascadePayload {
   return {
     paragraph_hash: 'para-1',
@@ -61,7 +63,9 @@ function makeRelation(
   }
 }
 
-function makePlan(overrides: Partial<MemoryCorrectionPlanPayload> = {}): MemoryCorrectionPlanPayload {
+function makePlan(
+  overrides: Partial<MemoryCorrectionPlanPayload> = {}
+): MemoryCorrectionPlanPayload {
   return {
     plan_id: 'plan-1',
     request_text: '把张三的常住城市改为杭州',
@@ -101,7 +105,9 @@ function makePlan(overrides: Partial<MemoryCorrectionPlanPayload> = {}): MemoryC
   }
 }
 
-function makeCorrection(overrides: Partial<UseMemoryCorrectionResult> = {}): UseMemoryCorrectionResult {
+function makeCorrection(
+  overrides: Partial<UseMemoryCorrectionResult> = {}
+): UseMemoryCorrectionResult {
   return {
     requestText: '',
     setRequestText: vi.fn(),
@@ -159,7 +165,7 @@ function renderCorrection(overrides: Partial<UseMemoryCorrectionResult> = {}) {
   const view = render(
     <Tabs defaultValue="correction">
       <CorrectionTab correction={correction} />
-    </Tabs>,
+    </Tabs>
   )
   return { ...view, correction }
 }
@@ -207,7 +213,7 @@ describe('CorrectionTab', () => {
     rerender(
       <Tabs defaultValue="correction">
         <CorrectionTab correction={makeCorrection({ chatTargets: chats, chatId: 'no-plat' })} />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText(/未知平台/)).toBeInTheDocument()
     expect(screen.getByText(/用户 ID u-null-plat/)).toBeInTheDocument()
@@ -216,7 +222,7 @@ describe('CorrectionTab', () => {
     rerender(
       <Tabs defaultValue="correction">
         <CorrectionTab correction={makeCorrection({ chatTargets: chats, chatId: 'u-empty' })} />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText('u-empty')).toBeInTheDocument()
     expect(screen.queryByText(/无名会话 ·/)).not.toBeInTheDocument()
@@ -375,7 +381,7 @@ describe('CorrectionTab', () => {
             pagedPlans: [keywordOnly],
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getAllByText('人物：关键词甲').length).toBeGreaterThan(0)
     expect(screen.getByText('原因：预览原因')).toBeInTheDocument()
@@ -404,7 +410,7 @@ describe('CorrectionTab', () => {
             pagedPlans: [planReason],
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText('原因：计划原因')).toBeInTheDocument()
   })
@@ -424,8 +430,13 @@ describe('CorrectionTab', () => {
     const executed = makePlan({ status: 'executed' })
     rerender(
       <Tabs defaultValue="correction">
-        <CorrectionTab correction={makeCorrection({ selectedPlan: executed, rollbackPlan: correction.rollbackPlan })} />
-      </Tabs>,
+        <CorrectionTab
+          correction={makeCorrection({
+            selectedPlan: executed,
+            rollbackPlan: correction.rollbackPlan,
+          })}
+        />
+      </Tabs>
     )
     await user.click(screen.getByRole('button', { name: '回滚计划' }))
     const rollbackDialog = await screen.findByRole('alertdialog')

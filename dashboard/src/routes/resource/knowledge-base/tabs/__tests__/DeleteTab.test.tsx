@@ -23,7 +23,7 @@ afterEach(() => {
 /** makeDelete 里 setter 实际是 vi.fn()，但对外类型是 React Dispatch */
 function pageUpdater(
   setter: UseMemoryDeleteResult['setOperationPage'],
-  callIndex: number,
+  callIndex: number
 ): (current: number) => number {
   return (setter as unknown as Mock).mock.calls[callIndex][0] as (current: number) => number
 }
@@ -51,7 +51,7 @@ function makeSource(overrides: Partial<MemorySourceItemPayload> = {}): MemorySou
 }
 
 function makeItem(
-  overrides: Partial<MemoryDeleteOperationItemPayload> = {},
+  overrides: Partial<MemoryDeleteOperationItemPayload> = {}
 ): MemoryDeleteOperationItemPayload {
   return {
     item_type: 'entity',
@@ -67,7 +67,7 @@ function makeItem(
 }
 
 function makeOperation(
-  overrides: Partial<MemoryDeleteOperationPayload> = {},
+  overrides: Partial<MemoryDeleteOperationPayload> = {}
 ): MemoryDeleteOperationPayload {
   return {
     operation_id: 'op-1',
@@ -148,7 +148,7 @@ function renderDelete(overrides: Partial<UseMemoryDeleteResult> = {}) {
   const view = render(
     <Tabs defaultValue="delete">
       <DeleteTab delete={memoryDelete} />
-    </Tabs>,
+    </Tabs>
   )
   return { ...view, memoryDelete }
 }
@@ -167,7 +167,7 @@ describe('DeleteTab', () => {
     expect(screen.getByRole('button', { name: '上一页' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '下一页' })).toBeDisabled()
     expect(
-      screen.getByText(`第 1 / 1 页，每页显示 ${DELETE_OPERATION_PAGE_SIZE} 条`),
+      screen.getByText(`第 1 / 1 页，每页显示 ${DELETE_OPERATION_PAGE_SIZE} 条`)
     ).toBeInTheDocument()
   })
 
@@ -225,12 +225,12 @@ describe('DeleteTab', () => {
             openSourceDeletePreview: memoryDelete.openSourceDeletePreview,
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText('3 个来源 · 已选 1')).toBeInTheDocument()
     // 删除原因已移到预览对话框填写，这里只负责发起预览
     expect(
-      screen.queryByPlaceholderText('例如：清理测试导入批次，会记录在删除历史里'),
+      screen.queryByPlaceholderText('例如：清理测试导入批次，会记录在删除历史里')
     ).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '预览删除' }))
     expect(memoryDelete.openSourceDeletePreview).toHaveBeenCalledWith()
@@ -311,10 +311,8 @@ describe('DeleteTab', () => {
     // 「其他」下类别不固定，仍保留徽章以便区分来源
     rerender(
       <Tabs defaultValue="delete">
-        <DeleteTab
-          delete={makeDelete({ sourceKindFilter: 'other', filteredSources: sources })}
-        />
-      </Tabs>,
+        <DeleteTab delete={makeDelete({ sourceKindFilter: 'other', filteredSources: sources })} />
+      </Tabs>
     )
     expect(screen.getByText('张三').closest('tr')).toHaveTextContent('人物事实')
   })
@@ -471,7 +469,11 @@ describe('DeleteTab', () => {
 
   it('已恢复或恢复中时禁用恢复按钮', async () => {
     const user = userEvent.setup()
-    const restored = makeOperation({ status: 'restored', restored_at: 1_710_000_100, requested_by: '' })
+    const restored = makeOperation({
+      status: 'restored',
+      restored_at: 1_710_000_100,
+      requested_by: '',
+    })
     const { memoryDelete, rerender } = renderDelete({
       selectedDeleteOperation: restored,
       selectedOperationId: restored.operation_id,
@@ -493,7 +495,7 @@ describe('DeleteTab', () => {
             restoreDeleteOperation: memoryDelete.restoreDeleteOperation,
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText('未填写删除原因')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '恢复这次删除' })).toBeDisabled()

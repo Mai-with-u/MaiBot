@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Optional, cast
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
@@ -8,6 +9,7 @@ import pytest
 from src.common import startup_diagnostics
 from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
 from src.plugin_runtime.runner import rpc_client, runner_main
+from src.plugin_runtime.runner.plugin_loader import PluginLoader, PluginMeta
 
 
 def test_handshake_timeout_keeps_failure_stage_and_exception(monkeypatch):
@@ -43,7 +45,7 @@ def test_runner_fatal_error_is_logged_and_still_raised(monkeypatch):
 def test_exited_runner_stderr_is_drained_before_cleanup(monkeypatch):
     async def scenario():
         supervisor = PluginRunnerSupervisor(plugin_dirs=[])
-        supervisor._runner_process = SimpleNamespace(pid=1234, returncode=1)
+        supervisor._runner_process = cast(Optional[asyncio.subprocess.Process], SimpleNamespace(pid=1234, returncode=1))
         warning = Mock()
         monkeypatch.setattr(supervisor._logger, "warning", warning)
         stream = asyncio.StreamReader()
@@ -67,14 +69,15 @@ def test_exited_runner_stderr_is_drained_before_cleanup(monkeypatch):
 @pytest.mark.parametrize("on_load_succeeded", [True, False])
 def test_plugin_activation_records_separate_stages(monkeypatch, on_load_succeeded):
     runner = runner_main.PluginRunner("unused", "test", [])
-    runner._loader = SimpleNamespace(set_loaded_plugin=Mock(), purge_plugin_modules=Mock())
+    set_loaded_plugin = Mock()
+    runner._loader = cast(PluginLoader, SimpleNamespace(set_loaded_plugin=set_loaded_plugin, purge_plugin_modules=Mock()))
     runner._bootstrap_plugin = AsyncMock(return_value=True)
     runner._register_plugin = AsyncMock(return_value=True)
     runner._invoke_plugin_on_load = AsyncMock(return_value=on_load_succeeded)
     runner._invoke_plugin_on_unload = AsyncMock()
     runner._unregister_plugin = AsyncMock()
     runner._deactivate_plugin = AsyncMock()
-    meta = SimpleNamespace(plugin_id="example.slow-plugin", config_error="", plugin_dir="unused")
+    meta = cast(PluginMeta, SimpleNamespace(plugin_id="example.slow-plugin", config_error="", plugin_dir="unused"))
     debug = Mock()
     monkeypatch.setattr(startup_diagnostics.logger, "debug", debug)
 
@@ -86,6 +89,6 @@ def test_plugin_activation_records_separate_stages(monkeypatch, on_load_succeede
     for stage in ("bootstrap", "register", "on_load"):
         assert any(f"stage=runner.plugin_{stage}:example.slow-plugin" in message for message in messages)
     if on_load_succeeded:
-        runner._loader.set_loaded_plugin.assert_called_once_with(meta)
+        set_loaded_plugin.assert_called_once_with(meta)
     else:
         runner._unregister_plugin.assert_awaited_once_with(meta.plugin_id, reason="on_load_failed")

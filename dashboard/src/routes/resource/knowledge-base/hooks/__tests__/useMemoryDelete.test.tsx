@@ -41,7 +41,7 @@ function renderDeleteHook(options: Partial<UseMemoryDeleteOptions> = {}) {
 }
 
 function makeOperation(
-  overrides: Partial<MemoryDeleteOperationPayload> = {},
+  overrides: Partial<MemoryDeleteOperationPayload> = {}
 ): MemoryDeleteOperationPayload {
   return {
     operation_id: 'op-1',
@@ -153,7 +153,7 @@ describe('useMemoryDelete 写入后刷新', () => {
 
 async function waitForOperations(
   result: { current: { deleteOperations: MemoryDeleteOperationPayload[] } },
-  count: number,
+  count: number
 ) {
   await waitFor(() => expect(result.current.deleteOperations).toHaveLength(count))
 }
@@ -184,7 +184,7 @@ describe('useMemoryDelete 预览失败', () => {
     await act(async () => {
       await result.current.openDeletePreview(
         { mode: 'paragraph', selector: { hashes: ['p-1'] } },
-        { title: '删除段落', description: '仅删除当前段落' },
+        { title: '删除段落', description: '仅删除当前段落' }
       )
     })
 
@@ -206,7 +206,7 @@ describe('useMemoryDelete 预览失败', () => {
         title: '请选择来源',
         description: '至少选择一个来源后再进行删除预览',
         variant: 'destructive',
-      }),
+      })
     )
     expect(memoryApi.previewMemoryDelete).not.toHaveBeenCalled()
     expect(result.current.deleteDialogOpen).toBe(false)
@@ -247,7 +247,7 @@ describe('useMemoryDelete 确认失败', () => {
         title: '删除失败',
         description: '执行超时',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -273,7 +273,7 @@ describe('useMemoryDelete 确认失败', () => {
         title: '删除失败',
         description: '未知错误',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -312,7 +312,7 @@ describe('useMemoryDelete 确认失败', () => {
         title: '删除失败',
         description: '目标已被删除',
         variant: 'destructive',
-      }),
+      })
     )
     expect(invalidateSpy).not.toHaveBeenCalled()
   })
@@ -349,7 +349,7 @@ describe('useMemoryDelete 确认失败', () => {
         title: '删除失败',
         description: '未能执行删除',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -368,7 +368,7 @@ describe('useMemoryDelete 确认失败', () => {
         title: '恢复失败',
         description: '禁止恢复',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -381,7 +381,7 @@ describe('useMemoryDelete 确认失败', () => {
         title: '恢复失败',
         description: '未能恢复删除操作',
         variant: 'destructive',
-      }),
+      })
     )
     expect(result.current.deleteRestoring).toBe(false)
   })
@@ -398,7 +398,7 @@ describe('useMemoryDelete 确认失败', () => {
         title: '恢复失败',
         description: '恢复超时',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -411,7 +411,7 @@ describe('useMemoryDelete 确认失败', () => {
         title: '恢复失败',
         description: '未知错误',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -436,7 +436,7 @@ describe('useMemoryDelete 确认失败', () => {
         expect.objectContaining({
           title: '删除已完成，但数据刷新失败',
           description: '未知错误',
-        }),
+        })
       )
     })
     expect(toastMock).not.toHaveBeenCalledWith(expect.objectContaining({ title: '删除失败' }))
@@ -516,7 +516,9 @@ describe('useMemoryDelete 空 counts', () => {
     const { result } = renderDeleteHook({ active: true })
 
     await waitForOperations(result, 1)
-    await waitFor(() => expect(result.current.selectedOperationItems).toHaveLength(detailItems.length))
+    await waitFor(() =>
+      expect(result.current.selectedOperationItems).toHaveLength(detailItems.length)
+    )
     expect(result.current.selectedOperationCounts).toEqual({
       entities: 1,
       relations: 0,
@@ -546,7 +548,7 @@ describe('useMemoryDelete 空 counts', () => {
     })
     const missing = renderDeleteHook({ active: true })
     await waitFor(() =>
-      expect(missing.result.current.selectedOperationDetailError).toBe('未能加载删除操作详情'),
+      expect(missing.result.current.selectedOperationDetailError).toBe('未能加载删除操作详情')
     )
     missing.unmount()
 
@@ -566,7 +568,7 @@ describe('useMemoryDelete 空 counts', () => {
     vi.mocked(memoryApi.getMemoryDeleteOperation).mockRejectedValue('bad')
     const fallback = renderDeleteHook({ active: true })
     await waitFor(() =>
-      expect(fallback.result.current.selectedOperationDetailError).toBe('未能加载删除操作详情'),
+      expect(fallback.result.current.selectedOperationDetailError).toBe('未能加载删除操作详情')
     )
   })
 
@@ -636,7 +638,7 @@ describe('useMemoryDelete 模式切换与校验', () => {
           operation_id: `op-page-${index}`,
           mode: 'paragraph',
           status: 'executed',
-        }),
+        })
       ),
     ]
     vi.mocked(memoryApi.getMemoryDeleteOperations).mockResolvedValue({
@@ -645,9 +647,11 @@ describe('useMemoryDelete 模式切换与校验', () => {
     })
     vi.mocked(memoryApi.getMemoryDeleteOperation).mockImplementation(async (operationId) => ({
       success: true,
-      operation: operations.find((item) => item.operation_id === operationId) ?? makeOperation({
-        operation_id: operationId,
-      }),
+      operation:
+        operations.find((item) => item.operation_id === operationId) ??
+        makeOperation({
+          operation_id: operationId,
+        }),
     }))
     const { result } = renderDeleteHook({ active: true })
 
@@ -890,7 +894,7 @@ describe('useMemoryDelete 模式切换与校验', () => {
     vi.mocked(memoryApi.getMemoryDeleteOperations).mockRejectedValue('bad')
     const fallbackView = renderDeleteHook({ active: true })
     await waitFor(() =>
-      expect(fallbackView.result.current.deleteErrorText).toBe('加载删除数据失败'),
+      expect(fallbackView.result.current.deleteErrorText).toBe('加载删除数据失败')
     )
   })
 
@@ -907,4 +911,3 @@ describe('useMemoryDelete 模式切换与校验', () => {
     expect(memoryApi.getMemoryDeleteOperations).not.toHaveBeenCalled()
   })
 })
-

@@ -3,7 +3,7 @@
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, List
 from unittest.mock import AsyncMock, Mock
 
 import base64
@@ -35,9 +35,19 @@ def sessions(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def add(repository: ScheduleRepository, session_id: str, **options: Any) -> Dict[str, Any]:
-    return repository.execute({"action": "add", "text": session_id + " 的事项", "options": {
-        "session_id": session_id, "session_name": "聊天 " + session_id, "kind": "bot", **options,
-    }}, session_id)["item"]
+    return repository.execute(
+        {
+            "action": "add",
+            "text": session_id + " 的事项",
+            "options": {
+                "session_id": session_id,
+                "session_name": "聊天 " + session_id,
+                "kind": "bot",
+                **options,
+            },
+        },
+        session_id,
+    )["item"]
 
 
 def test_only_changed_session_is_written_and_restart_keeps_items(tmp_path: Path) -> None:
@@ -59,7 +69,9 @@ def test_scoped_command_cannot_access_other_session(tmp_path: Path, action: str)
     repository = ScheduleRepository(tmp_path)
     item = add(repository, "group-a", condition="测试条件")
     with pytest.raises(ValueError, match="当前聊天中不存在"):
-        repository.execute({"action": action, "todo_id": item["id"], "revision": item["revision"], "evidence": "证据"}, "owner")
+        repository.execute(
+            {"action": action, "todo_id": item["id"], "revision": item["revision"], "evidence": "证据"}, "owner"
+        )
     assert repository.list(session_id="owner") == []
     assert repository.list(session_id="group-a")[0]["status"] == "pending"
 
@@ -89,13 +101,15 @@ def test_migration_preserves_ids_history_images_and_original_backup(tmp_path: Pa
     directory = tmp_path / "schedules"
     repository = ScheduleRepository(directory, legacy_path)
     assert not legacy_path.exists()
-    backup, = legacy_path.parent.glob("todos.json.migrated-*.bak")
+    (backup,) = legacy_path.parent.glob("todos.json.migrated-*.bak")
     assert backup.read_bytes() == original
     assert repository.list(session_id="owner")[0]["id"] == owner["id"]
     assert repository.list(session_id="owner")[0]["revision"] == owner["revision"]
     assert repository.list(True, "group-a")[0]["status"] == "completed"
     assert (directory / "todo_images" / image_id).read_bytes() == stream.getvalue()
-    assert repository.execute({"action": "image", "image_id": image_id}, None)["data_url"].startswith("data:image/png;base64,")
+    assert repository.execute({"action": "image", "image_id": image_id}, None)["data_url"].startswith(
+        "data:image/png;base64,"
+    )
     assert len(ScheduleRepository(directory, legacy_path).list(True)) == 2
 
 
@@ -165,19 +179,31 @@ async def test_schedule_records_senders_and_wakes_with_their_ids(tmp_path: Path,
     monkeypatch.setattr(schedule, "schedule_service", service)
     monkeypatch.setattr(schedule, "is_owner_chat", lambda _: False)
     users = [UserInfo("001", "小林", "林同学"), UserInfo("002", "小周")]
-    messages = {str(i): SimpleNamespace(session_id="group-a", message_info=MessageInfo(user))
-                for i, user in enumerate(users)}
+    messages = {
+        str(i): SimpleNamespace(session_id="group-a", message_info=MessageInfo(user)) for i, user in enumerate(users)
+    }
     runtime = Mock(session_id="group-a")
     runtime.find_source_message_by_id.side_effect = messages.get
     ctx = BuiltinToolRuntimeContext(Mock(), runtime)
-    result = await schedule.handle_tool(ctx, ToolInvocation("schedule", {
-        "action": "add", "text": "讨论作业", "delay_seconds": 60, "trigger_message_ids": ["0", "1", "0"],
-    }))
+    result = await schedule.handle_tool(
+        ctx,
+        ToolInvocation(
+            "schedule",
+            {
+                "action": "add",
+                "text": "讨论作业",
+                "delay_seconds": 60,
+                "trigger_message_ids": ["0", "1", "0"],
+            },
+        ),
+    )
     assert result.success, result.error_message
     expected = [{"name": "林同学", "user_id": "001"}, {"name": "小周", "user_id": "002"}]
     assert result.structured_content["item"]["trigger_people"] == expected
     service._store = ScheduleRepository(tmp_path)
-    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: result.structured_content["item"]["due_at"] + 1)
+    monkeypatch.setattr(
+        "src.services.schedules.store.time.time", lambda: result.structured_content["item"]["due_at"] + 1
+    )
     monkeypatch.setattr(heartflow_manager, "_is_session_allowed", AsyncMock(return_value=True))
     monkeypatch.setattr(heartflow_manager, "get_or_create_heartflow_chat", AsyncMock(return_value=runtime))
     monkeypatch.setattr("src.services.schedules.service.load_prompt", lambda _, schedule: schedule)
@@ -211,7 +237,9 @@ async def test_start_migrates_then_schedules_and_recovery_is_per_session(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_later_session_write_failure_does_not_strand_prior_delivery(tmp_path: Path, monkeypatch, sessions) -> None:
+async def test_later_session_write_failure_does_not_strand_prior_delivery(
+    tmp_path: Path, monkeypatch, sessions
+) -> None:
     repository = ScheduleRepository(tmp_path)
     add(repository, "group-a", due_at="2035-01-01T00:00:00+00:00")
     add(repository, "group-b", due_at="2035-01-01T00:00:00+00:00")
@@ -237,3 +265,122 @@ async def test_later_session_write_failure_does_not_strand_prior_delivery(tmp_pa
     assert repository.list(session_id="group-b")[0]["status"] == "pending"
     await service.tick()
     assert runtime.enqueue_internal_task.call_count == 2
+
+
+def _service(tmp_path: Path, repository: ScheduleRepository) -> ScheduleService:
+    service = ScheduleService(tmp_path)
+    service._store = repository
+    service._refresh_desktop = Mock()
+    return service
+
+
+@pytest.mark.asyncio
+async def test_user_reminder_empty_timeout_marks_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions
+) -> None:
+    repository = ScheduleRepository(tmp_path)
+    item = add(repository, "owner", due_at="2035-01-01T00:00:00+00:00", kind="user")
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: 2100000000.0)
+    service = _service(tmp_path, repository)
+    monkeypatch.setattr(desktop_pet_service, "status", lambda: {"ready": True})
+    monkeypatch.setattr(desktop_pet_service, "control", AsyncMock(return_value={"ready": True}))
+    monkeypatch.setattr(desktop_pet_service, "_command", AsyncMock(side_effect=TimeoutError()))
+    await service.tick()
+    stored = ScheduleRepository(tmp_path).list(True, "owner")[0]
+    assert stored["id"] == item["id"]
+    assert stored["status"] == "failed"
+    assert stored["error"] == "TimeoutError"
+
+
+@pytest.mark.asyncio
+async def test_dispatch_exception_with_message_preserves_error_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sessions,
+) -> None:
+    repository = ScheduleRepository(tmp_path)
+    item = add(repository, "owner", due_at="2035-01-01T00:00:00+00:00", kind="user")
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: 2100000000.0)
+    service = _service(tmp_path, repository)
+    monkeypatch.setattr(desktop_pet_service, "status", lambda: {"ready": True})
+    monkeypatch.setattr(desktop_pet_service, "control", AsyncMock(return_value={"ready": True}))
+    monkeypatch.setattr(desktop_pet_service, "_command", AsyncMock(side_effect=RuntimeError("连接断开")))
+    await service.tick()
+    stored = ScheduleRepository(tmp_path).list(True, "owner")[0]
+    assert stored["id"] == item["id"]
+    assert stored["status"] == "failed"
+    assert stored["error"] == "连接断开"
+
+
+def _count_dispatches(service: ScheduleService, monkeypatch: pytest.MonkeyPatch) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    original = service.dispatch
+
+    async def dispatch(item: Dict[str, Any]) -> None:
+        counts[item["id"]] = counts.get(item["id"], 0) + 1
+        await original(item)
+
+    monkeypatch.setattr(service, "dispatch", dispatch)
+    return counts
+
+
+def _fail_first_triggered_save(monkeypatch: pytest.MonkeyPatch, todo_id: str) -> None:
+    save = TodoStore._save
+    failed = {"once": False}
+
+    def fail_once(store: TodoStore, items: List[Dict[str, Any]]) -> None:
+        if not failed["once"] and any(item["id"] == todo_id and item["status"] == "triggered" for item in items):
+            failed["once"] = True
+            raise OSError("disk full")
+        return save(store, items)
+
+    monkeypatch.setattr(TodoStore, "_save", fail_once)
+
+
+@pytest.mark.asyncio
+async def test_finish_oserror_recovers_receipt_and_dispatches_remaining_items_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sessions,
+) -> None:
+    repository = ScheduleRepository(tmp_path)
+    first = add(repository, "group-a", due_at="2035-01-01T00:00:00+00:00")
+    second = add(repository, "group-a", due_at="2035-01-01T00:00:00+00:00")
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: 2100000000.0)
+    service = _service(tmp_path, repository)
+    runtime = SimpleNamespace(enqueue_internal_task=Mock())
+    monkeypatch.setattr(heartflow_manager, "_is_session_allowed", AsyncMock(return_value=True))
+    monkeypatch.setattr(heartflow_manager, "get_or_create_heartflow_chat", AsyncMock(return_value=runtime))
+    monkeypatch.setattr("src.services.schedules.service.load_prompt", lambda _, schedule: schedule)
+    counts = _count_dispatches(service, monkeypatch)
+    _fail_first_triggered_save(monkeypatch, first["id"])
+    await service.tick()
+    await service.tick()
+    stored = {item["id"]: item for item in ScheduleRepository(tmp_path).list(True, "group-a")}
+    assert stored[first["id"]]["status"] == "triggered"
+    assert stored[second["id"]]["status"] == "triggered"
+    assert counts[first["id"]] == 1
+    assert counts[second["id"]] == 1
+
+
+@pytest.mark.asyncio
+async def test_pending_receipt_respects_cancel_revision_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sessions,
+) -> None:
+    repository = ScheduleRepository(tmp_path)
+    first = add(repository, "group-a", due_at="2035-01-01T00:00:00+00:00")
+    add(repository, "group-a", due_at="2035-01-01T00:00:00+00:00")
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: 2100000000.0)
+    service = _service(tmp_path, repository)
+    runtime = SimpleNamespace(enqueue_internal_task=Mock())
+    monkeypatch.setattr(heartflow_manager, "_is_session_allowed", AsyncMock(return_value=True))
+    monkeypatch.setattr(heartflow_manager, "get_or_create_heartflow_chat", AsyncMock(return_value=runtime))
+    monkeypatch.setattr("src.services.schedules.service.load_prompt", lambda _, schedule: schedule)
+    _fail_first_triggered_save(monkeypatch, first["id"])
+    await service.tick()
+    await service.command({"action": "cancel", "todo_id": first["id"]}, session_id="group-a")
+    await service.tick()
+    stored = next(item for item in ScheduleRepository(tmp_path).list(True, "group-a") if item["id"] == first["id"])
+    assert stored["status"] == "cancelled"

@@ -1925,9 +1925,12 @@ export async function getMemoryEpisodeMigrationBackfill(): Promise<MemoryEpisode
 }
 
 export async function discardMemoryEpisodeMigrationBackfill(): Promise<MemoryEpisodeMigrationBackfillPayload> {
-  return requestJson<MemoryEpisodeMigrationBackfillPayload>('/episodes/migration-backfill/discard', {
-    method: 'POST',
-  })
+  return requestJson<MemoryEpisodeMigrationBackfillPayload>(
+    '/episodes/migration-backfill/discard',
+    {
+      method: 'POST',
+    }
+  )
 }
 
 export async function processMemoryEpisodePending(payload: {

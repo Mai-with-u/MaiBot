@@ -5,7 +5,7 @@ from sqlmodel import Field, SQLModel
 
 
 class FileAsset(SQLModel, table=True):
-    __tablename__ = "file_assets"
+    __tablename__ = "file_assets"  # type: ignore[reportAssignmentType]
 
     file_ref: str = Field(primary_key=True, max_length=64)
     name: str
@@ -27,7 +27,7 @@ class FileAsset(SQLModel, table=True):
 
 
 class FileBinding(SQLModel, table=True):
-    __tablename__ = "file_bindings"
+    __tablename__ = "file_bindings"  # type: ignore[reportAssignmentType]
     __table_args__ = (UniqueConstraint("file_ref", "session_id"),)
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -38,7 +38,7 @@ class FileBinding(SQLModel, table=True):
 
 
 class FileParse(SQLModel, table=True):
-    __tablename__ = "file_parses"
+    __tablename__ = "file_parses"  # type: ignore[reportAssignmentType]
 
     file_ref: str = Field(primary_key=True, foreign_key="file_assets.file_ref")
     parser_version: str = "text-v1"

@@ -2,7 +2,11 @@ import type { ThinkingProbeMode } from '@/lib/config-api'
 
 import { describe, expect, it } from 'vitest'
 
-import { applyThinkingProbeMode, isProbedThinkingEnabled, readThinkingProbeMode } from '../thinkingProbe'
+import {
+  applyThinkingProbeMode,
+  isProbedThinkingEnabled,
+  readThinkingProbeMode,
+} from '../thinkingProbe'
 
 const modes: ThinkingProbeMode[] = ['thinking_type', 'enable_thinking', 'reasoning_effort_nested']
 
@@ -46,9 +50,9 @@ describe('thinkingProbe 参数转换', () => {
     expect(isProbedThinkingEnabled(applied, mode)).toBe(false)
     expect(applied).toMatchObject({ headers: original.headers, query: original.query, top_p: 0.8 })
     expect(applied.body).toEqual({ frequency_penalty: 0.2, reasoning: { summary: 'detailed' } })
-    expect(applied.reasoning).toEqual(mode === 'reasoning_effort_nested'
-      ? { effort: 'none', summary: 'auto' }
-      : { summary: 'auto' })
+    expect(applied.reasoning).toEqual(
+      mode === 'reasoning_effort_nested' ? { effort: 'none', summary: 'auto' } : { summary: 'auto' }
+    )
     for (const key of ['reasoning_effort', 'thinking_budget', 'thinking_config']) {
       expect(applied).not.toHaveProperty(key)
     }
@@ -64,17 +68,29 @@ describe('thinkingProbe 参数转换', () => {
     expect(readThinkingProbeMode(params)).toBe('reasoning_effort_nested')
     expect(isProbedThinkingEnabled(params, 'reasoning_effort_nested')).toBe(false)
     expect(applyThinkingProbeMode(params, 'reasoning_effort_nested', true).reasoning).toEqual({
-      effort: 'high', summary: 'auto',
+      effort: 'high',
+      summary: 'auto',
     })
-    expect(readThinkingProbeMode({ body: { thinking: { type: 'enabled' } }, thinking: null })).toBeNull()
-    expect(isProbedThinkingEnabled({ body: { enable_thinking: true }, enable_thinking: false }, 'enable_thinking')).toBe(false)
+    expect(
+      readThinkingProbeMode({ body: { thinking: { type: 'enabled' } }, thinking: null })
+    ).toBeNull()
+    expect(
+      isProbedThinkingEnabled(
+        { body: { enable_thinking: true }, enable_thinking: false },
+        'enable_thinking'
+      )
+    ).toBe(false)
   })
 
   it.each(modes)('%s 应用结果不保留后端探测已清理的非法 reasoning 参数', (mode) => {
-    const applied = applyThinkingProbeMode({
-      reasoning: 'enabled',
-      body: { reasoning: ['high'], top_p: 0.8 },
-    }, mode, true)
+    const applied = applyThinkingProbeMode(
+      {
+        reasoning: 'enabled',
+        body: { reasoning: ['high'], top_p: 0.8 },
+      },
+      mode,
+      true
+    )
     expect(applied.body).toEqual({ top_p: 0.8 })
     if (mode === 'reasoning_effort_nested') expect(applied.reasoning).toEqual({ effort: 'high' })
     else expect(applied).not.toHaveProperty('reasoning')
@@ -83,7 +99,11 @@ describe('thinkingProbe 参数转换', () => {
 
   it('缺少、非法或冲突的格式不被认作唯一已配置格式', () => {
     expect(readThinkingProbeMode({})).toBeNull()
-    expect(readThinkingProbeMode({ thinking: null, enable_thinking: 'true', reasoning: [] })).toBeNull()
-    expect(readThinkingProbeMode({ thinking: { type: 'enabled' }, body: { enable_thinking: true } })).toBeNull()
+    expect(
+      readThinkingProbeMode({ thinking: null, enable_thinking: 'true', reasoning: [] })
+    ).toBeNull()
+    expect(
+      readThinkingProbeMode({ thinking: { type: 'enabled' }, body: { enable_thinking: true } })
+    ).toBeNull()
   })
 })

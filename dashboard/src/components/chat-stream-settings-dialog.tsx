@@ -1,5 +1,11 @@
 import { TimeRangeTrack, TimeRangeTicks } from '@/components/ui/time-range-track'
-import { DAY_MINUTES, formatTimelineMinute, formatTalkTimeRange, getTimelineSegments, parseTalkTimeRange } from '@/lib/time-range'
+import {
+  DAY_MINUTES,
+  formatTimelineMinute,
+  formatTalkTimeRange,
+  getTimelineSegments,
+  parseTalkTimeRange,
+} from '@/lib/time-range'
 /**
  * 麦麦聊天页的聊天流设置弹窗。
  *
@@ -7,16 +13,7 @@ import { DAY_MINUTES, formatTimelineMinute, formatTalkTimeRange, getTimelineSegm
  * 并提供删除聊天流的严肃确认入口。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  AlertTriangle,
-  Ban,
-  CheckCircle2,
-  Edit3,
-  Plus,
-  Save,
-  Trash2,
-  Undo2,
-} from 'lucide-react'
+import { AlertTriangle, Ban, CheckCircle2, Edit3, Plus, Save, Trash2, Undo2 } from 'lucide-react'
 import type { CSSProperties, ReactNode } from 'react'
 import { useEffect, useMemo, useState } from 'react'
 
@@ -291,7 +288,12 @@ function TalkFrequencyRuleEditor({
   })
 
   const deleteMutation = useMutation({
-    mutationFn: () => deleteChatStreamTalkFrequency(detail.session_id, rule.time, detail.talk_frequency.active_group),
+    mutationFn: () =>
+      deleteChatStreamTalkFrequency(
+        detail.session_id,
+        rule.time,
+        detail.talk_frequency.active_group
+      ),
     onSuccess: (updatedDetail) => {
       updateDetailCache(updatedDetail)
       toast({
@@ -367,7 +369,10 @@ function TalkFrequencyTimelineRule({
   const [time, setTime] = useState(rule.time)
   const [value, setValue] = useState(() => clampTalkFrequencyValue(rule.value))
   const [enabled, setEnabled] = useState(rule.enabled)
-  const range = !time.trim() || time.trim() === '*' ? { start: 0, end: DAY_MINUTES - 1 } : parseTalkTimeRange(time)
+  const range =
+    !time.trim() || time.trim() === '*'
+      ? { start: 0, end: DAY_MINUTES - 1 }
+      : parseTalkTimeRange(time)
   const draggableRange = range && time.trim() !== '' && time.trim() !== '*'
   const segments = range ? getTimelineSegments(range) : []
   const startLabelLeft = range ? (range.start / DAY_MINUTES) * 100 : 0
@@ -416,7 +421,12 @@ function TalkFrequencyTimelineRule({
   })
 
   const deleteMutation = useMutation({
-    mutationFn: () => deleteChatStreamTalkFrequency(detail.session_id, rule.time, detail.talk_frequency.active_group),
+    mutationFn: () =>
+      deleteChatStreamTalkFrequency(
+        detail.session_id,
+        rule.time,
+        detail.talk_frequency.active_group
+      ),
     onSuccess: (updatedDetail) => {
       updateDetailCache(updatedDetail)
       toast({
@@ -437,9 +447,13 @@ function TalkFrequencyTimelineRule({
     <div className="bg-muted/25 grid min-w-0 gap-3 rounded-md border p-3 xl:grid-cols-[minmax(12rem,1fr)_8rem_auto] xl:items-center">
       <div className="min-w-0">
         <TimeRangeTicks />
-        <TimeRangeTrack range={range} segments={segments} disabled={!draggableRange}
+        <TimeRangeTrack
+          range={range}
+          segments={segments}
+          disabled={!draggableRange}
           colorClassName={cn(talkValueColor(value), range && enabled ? 'opacity-85' : 'opacity-35')}
-          onChange={(next) => setTime(formatTalkTimeRange(next))} />
+          onChange={(next) => setTime(formatTalkTimeRange(next))}
+        />
         <div className="text-muted-foreground relative mt-1 h-4 text-[11px]">
           {range ? (
             <>
@@ -626,7 +640,8 @@ function PrivateReplyPauseSection({ detail }: { detail: ChatStreamDetail }) {
   const { toast } = useToast()
   const settings = detail.private_reply
   const mutation = useMutation({
-    mutationFn: (paused: boolean | null) => updateChatStreamPrivateReplyPause(detail.session_id, paused),
+    mutationFn: (paused: boolean | null) =>
+      updateChatStreamPrivateReplyPause(detail.session_id, paused),
     onSuccess: (nextDetail) => {
       queryClient.setQueryData(['chat-stream-detail', detail.session_id], nextDetail)
       toast({ title: '私聊暂停设置已保存' })
@@ -644,7 +659,9 @@ function PrivateReplyPauseSection({ detail }: { detail: ChatStreamDetail }) {
   return (
     <section className="space-y-3 rounded-md border p-3">
       <div className="flex items-center justify-between gap-3">
-        <Label htmlFor="private-reply-paused" className="font-medium">暂停回复</Label>
+        <Label htmlFor="private-reply-paused" className="font-medium">
+          暂停回复
+        </Label>
         <Switch
           id="private-reply-paused"
           checked={settings.paused}
@@ -661,7 +678,12 @@ function PrivateReplyPauseSection({ detail }: { detail: ChatStreamDetail }) {
           {`（全局${settings.global_paused ? '已暂停' : '正常回复'}）`}
         </span>
         {settings.has_override && (
-          <Button size="sm" variant="outline" disabled={mutation.isPending} onClick={() => mutation.mutate(null)}>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={mutation.isPending}
+            onClick={() => mutation.mutate(null)}
+          >
             恢复跟随全局
           </Button>
         )}
@@ -678,9 +700,9 @@ function TalkFrequencySection({ detail }: { detail: ChatStreamDetail }) {
         <Badge variant="outline">{detail.talk_frequency.active_group}</Badge>
       </div>
       <div className="grid gap-2 text-sm sm:grid-cols-3">
-        <FrequencySummaryItem label="默认查看概率" value={detail.talk_frequency.base_value_label} />
+        <FrequencySummaryItem label="默认查看频率" value={detail.talk_frequency.base_value_label} />
         <FrequencySummaryItem
-          label="外部查看概率"
+          label="当前生效频率"
           value={detail.talk_frequency.effective_value_label}
         />
         <FrequencySummaryItem
@@ -1073,7 +1095,9 @@ function ChatAdapterSection({ detail }: { detail: ChatStreamDetail }) {
                     size="sm"
                     variant={hasAdapterAllowOverride(adapter) ? 'default' : 'outline'}
                     className={
-                      hasAdapterAllowOverride(adapter) ? 'bg-green-600 hover:bg-green-700' : undefined
+                      hasAdapterAllowOverride(adapter)
+                        ? 'bg-green-600 hover:bg-green-700'
+                        : undefined
                     }
                     disabled={policyMutation.isPending}
                     onClick={() => saveAdapterPolicy(adapter, 'allow')}
@@ -1163,7 +1187,11 @@ function ChatDetailContent({
       </section>
 
       <ChatAdapterSection detail={detail} />
-      {detail.chat_type === 'private' ? <PrivateReplyPauseSection detail={detail} /> : <TalkFrequencySection detail={detail} />}
+      {detail.chat_type === 'private' ? (
+        <PrivateReplyPauseSection detail={detail} />
+      ) : (
+        <TalkFrequencySection detail={detail} />
+      )}
       <ChatPromptSection detail={detail} />
       <ConfigStatusRows detail={detail} />
     </div>

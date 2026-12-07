@@ -57,9 +57,7 @@ describe('NaturalLanguageText', () => {
   })
 
   it('混合前言和 message 标签，空消息体显示占位', () => {
-    render(
-      <NaturalLanguageText text={'前言文字 <message user="张三" time="12:00"></message>'} />
-    )
+    render(<NaturalLanguageText text={'前言文字 <message user="张三" time="12:00"></message>'} />)
 
     expect(screen.getByText('前言文字')).toBeInTheDocument()
     expect(screen.getByText('张三')).toBeInTheDocument()
@@ -212,9 +210,7 @@ describe('ContextItemCard', () => {
   it('空 FunctionCallItem 显示无可见文本提示，并可展开 Item JSON', async () => {
     const user = userEvent.setup()
     const item = createItem({ item_type: 'FunctionCallItem' })
-    render(
-      <ContextItemCard item={item} index={0} avatarMap={{}} botSelfNames={botSelfNames} />
-    )
+    render(<ContextItemCard item={item} index={0} avatarMap={{}} botSelfNames={botSelfNames} />)
 
     expect(screen.getByText('#1')).toBeInTheDocument()
     expect(screen.getByText('function call')).toBeInTheDocument()
@@ -345,7 +341,9 @@ describe('ContextItemCard', () => {
     )
 
     expect(screen.queryByText('call_id: tool-call-9')).not.toBeInTheDocument()
-    expect(screen.queryByText('此 Item 没有可见文本；完整字段见 Item JSON。')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('此 Item 没有可见文本；完整字段见 Item JSON。')
+    ).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '工具调用 · 1 个' }))
     expect(await screen.findByText('lookup')).toBeInTheDocument()
     expect(screen.queryByText('正文调用')).not.toBeInTheDocument()

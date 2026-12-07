@@ -10,12 +10,7 @@ import { scopeBotResourcePath } from '@/host/state'
 
 import { useChatScroll } from './ChatScrollContext'
 import { FileAttachment } from './FileAttachment'
-import type {
-  AtSegmentData,
-  ChatMessage,
-  MessageSegment,
-  ReplySegmentData,
-} from './types'
+import type { AtSegmentData, ChatMessage, MessageSegment, ReplySegmentData } from './types'
 
 interface MediaSegmentProps {
   segment: MessageSegment
@@ -59,34 +54,31 @@ function MediaSegmentBody({
   const source = galleryImage.src
 
   return (
-      <button
-        type="button"
-        className="focus:ring-ring inline-flex max-w-full cursor-zoom-in rounded-lg border-0 bg-transparent p-0 text-left align-bottom focus:ring-2 focus:ring-offset-2 focus:outline-none"
-        aria-label={t('chat.media.openPreview', {
-          type: mediaLabel,
-          defaultValue: `放大查看${mediaLabel}`,
-        })}
-        onClick={() => gallery?.open(galleryImage)}
-      >
-        <img
-          src={source}
-          alt={mediaLabel}
-          className={cn(
-            'max-w-full rounded-lg',
-            segment.type === 'emoji' ? 'max-h-32' : 'max-h-64'
-          )}
-          loading="lazy"
-          onError={(e) => {
-            // 图片加载失败时显示占位符
-            const target = e.target as HTMLImageElement
-            target.style.display = 'none'
-            const fallback = document.createElement('span')
-            fallback.className = 'text-muted-foreground text-xs'
-            fallback.textContent = t('chat.media.loadFailed', { type: mediaLabel })
-            target.parentElement?.appendChild(fallback)
-          }}
-        />
-      </button>
+    <button
+      type="button"
+      className="focus:ring-ring inline-flex max-w-full cursor-zoom-in rounded-lg border-0 bg-transparent p-0 text-left align-bottom focus:ring-2 focus:ring-offset-2 focus:outline-none"
+      aria-label={t('chat.media.openPreview', {
+        type: mediaLabel,
+        defaultValue: `放大查看${mediaLabel}`,
+      })}
+      onClick={() => gallery?.open(galleryImage)}
+    >
+      <img
+        src={source}
+        alt={mediaLabel}
+        className={cn('max-w-full rounded-lg', segment.type === 'emoji' ? 'max-h-32' : 'max-h-64')}
+        loading="lazy"
+        onError={(e) => {
+          // 图片加载失败时显示占位符
+          const target = e.target as HTMLImageElement
+          target.style.display = 'none'
+          const fallback = document.createElement('span')
+          fallback.className = 'text-muted-foreground text-xs'
+          fallback.textContent = t('chat.media.loadFailed', { type: mediaLabel })
+          target.parentElement?.appendChild(fallback)
+        }}
+      />
+    </button>
   )
 }
 
@@ -112,7 +104,11 @@ export function RenderMessageSegment({ segment }: { segment: MessageSegment }) {
 
     case 'video':
       return (
-        <video controls src={scopeBotResourcePath(String(segment.data))} className="max-h-64 max-w-full rounded-lg">
+        <video
+          controls
+          src={scopeBotResourcePath(String(segment.data))}
+          className="max-h-64 max-w-full rounded-lg"
+        >
           <track kind="captions" src="" label={t('chat.media.noCaptions')} default />
           {t('chat.media.videoUnsupported')}
         </video>
@@ -140,10 +136,7 @@ export function RenderMessageSegment({ segment }: { segment: MessageSegment }) {
     case 'at': {
       const atData = normalizeAtSegment(segment)
       const atLabel =
-        atData.target_user_cardname ||
-        atData.target_user_nickname ||
-        atData.target_user_id ||
-        ''
+        atData.target_user_cardname || atData.target_user_nickname || atData.target_user_id || ''
       return (
         <span
           className="text-primary bg-primary/10 mx-0.5 inline-flex items-center rounded px-1 text-[0.95em] font-medium"

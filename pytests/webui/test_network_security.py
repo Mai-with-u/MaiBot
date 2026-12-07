@@ -10,7 +10,7 @@ from src.common import network_security
 
 def _install_webui_url_check_config(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
     config_module = ModuleType("src.config.config")
-    config_module.global_config = SimpleNamespace(
+    config_module.__dict__["global_config"] = SimpleNamespace(
         webui=SimpleNamespace(enforce_public_outbound_url=enabled),
     )
     monkeypatch.setitem(sys.modules, "src.config.config", config_module)

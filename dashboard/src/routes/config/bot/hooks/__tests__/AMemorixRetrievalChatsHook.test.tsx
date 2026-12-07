@@ -11,26 +11,29 @@ import {
 import type { ChatStream } from '@/lib/chat-management-api'
 
 vi.mock('@/lib/chat-management-api', () => ({
-  getChatStreams: vi.fn(async () => [
-    {
-      session_id: 'session-group',
-      display_name: '测试群',
-      chat_type: 'group',
-      target_id: '10001',
-      platform: 'qq',
-      group_id: '10001',
-      user_id: null,
-    },
-    {
-      session_id: 'session-private',
-      display_name: '小明的私聊',
-      chat_type: 'private',
-      target_id: '20002',
-      platform: 'qq',
-      group_id: null,
-      user_id: '20002',
-    },
-  ] as ChatStream[]),
+  getChatStreams: vi.fn(
+    async () =>
+      [
+        {
+          session_id: 'session-group',
+          display_name: '测试群',
+          chat_type: 'group',
+          target_id: '10001',
+          platform: 'qq',
+          group_id: '10001',
+          user_id: null,
+        },
+        {
+          session_id: 'session-private',
+          display_name: '小明的私聊',
+          chat_type: 'private',
+          target_id: '20002',
+          platform: 'qq',
+          group_id: null,
+          user_id: '20002',
+        },
+      ] as ChatStream[]
+  ),
 }))
 
 describe('AMemorixRetrievalChatsHook', () => {
@@ -78,7 +81,7 @@ describe('AMemorixRetrievalChatsHook', () => {
           required: false,
         }}
         value={['group:legacy-group']}
-      />,
+      />
     )
 
     expect(screen.queryByLabelText('选择 stream:session-group')).not.toBeInTheDocument()
@@ -94,14 +97,16 @@ describe('AMemorixRetrievalChatsHook', () => {
   })
 
   it('uses distinct labels for each retrieval result type', () => {
-    expect(resolveAMemorixRetrievalChatsCopy('a_memorix.filter.chats').title)
-      .toBe('聊天过滤范围')
-    expect(resolveAMemorixRetrievalChatsCopy('a_memorix.filter.retrieval.chat_stream.chats').title)
-      .toBe('普通聊天流跨聊天流过滤范围')
-    expect(resolveAMemorixRetrievalChatsCopy('a_memorix.filter.retrieval.chat_summary.chats').title)
-      .toBe('聊天总结跨聊天流过滤范围')
-    expect(resolveAMemorixRetrievalChatsCopy('a_memorix.filter.retrieval.episode.chats').title)
-      .toBe('Episode 跨聊天流过滤范围')
+    expect(resolveAMemorixRetrievalChatsCopy('a_memorix.filter.chats').title).toBe('聊天过滤范围')
+    expect(
+      resolveAMemorixRetrievalChatsCopy('a_memorix.filter.retrieval.chat_stream.chats').title
+    ).toBe('普通聊天流跨聊天流过滤范围')
+    expect(
+      resolveAMemorixRetrievalChatsCopy('a_memorix.filter.retrieval.chat_summary.chats').title
+    ).toBe('聊天总结跨聊天流过滤范围')
+    expect(
+      resolveAMemorixRetrievalChatsCopy('a_memorix.filter.retrieval.episode.chats').title
+    ).toBe('Episode 跨聊天流过滤范围')
   })
 
   it('keeps the entry filter chat list inside the add dialog', async () => {
@@ -118,7 +123,7 @@ describe('AMemorixRetrievalChatsHook', () => {
           required: false,
         }}
         value={[]}
-      />,
+      />
     )
 
     expect(screen.getByText('聊天过滤范围')).toBeInTheDocument()
@@ -156,12 +161,14 @@ describe('AMemorixRetrievalChatsHook', () => {
         }}
       >
         <div>三个子配置</div>
-      </AMemorixRetrievalFilterGroupHook>,
+      </AMemorixRetrievalFilterGroupHook>
     )
 
     const summaryTitle = screen.getByText('跨聊天流检索结果过滤')
     const subtypeContent = screen.getByText('三个子配置')
-    expect(summaryTitle.compareDocumentPosition(subtypeContent) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(
+      summaryTitle.compareDocumentPosition(subtypeContent) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
     expect(screen.getByText('已启用，黑名单，1 个来源 token')).toBeInTheDocument()
     expect(screen.getByText('未启用，黑名单，0 个来源 token')).toBeInTheDocument()
     expect(screen.getByText('已启用，白名单，2 个来源 token')).toBeInTheDocument()

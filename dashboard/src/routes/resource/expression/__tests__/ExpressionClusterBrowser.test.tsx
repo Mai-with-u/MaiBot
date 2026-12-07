@@ -91,7 +91,11 @@ function renderBrowser(onOpenExpression = vi.fn()) {
 }
 
 beforeEach(() => {
-  vi.mocked(getExpressionVectorSpaces).mockResolvedValue({ success: true, items: [], state: 'empty' })
+  vi.mocked(getExpressionVectorSpaces).mockResolvedValue({
+    success: true,
+    items: [],
+    state: 'empty',
+  })
   vi.mocked(getExpressionClusters).mockResolvedValue(
     makeClustersResponse([makeCluster(1, [memberA, memberB]), makeCluster(2, [memberC])])
   )

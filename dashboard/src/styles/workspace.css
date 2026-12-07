@@ -94,7 +94,8 @@
 :root[data-dashboard-style='millennium'] [data-metric-strip='true'] .tabular-nums {
   font-family: var(--mil-font-pixel);
 }
-:root[data-dashboard-style='millennium'] [data-status-indicator='true'][data-status-variant='panel'] {
+:root[data-dashboard-style='millennium']
+  [data-status-indicator='true'][data-status-variant='panel'] {
   border-width: 2px;
   box-shadow: var(--mil-bevel);
 }
@@ -139,7 +140,10 @@
   [data-learning-create] > span {
     display: none;
   }
-  :root [data-dashboard-folder-tabs][data-size='large'] [data-learning-tabs] [data-dashboard-tabs-trigger='true'] {
+  :root
+    [data-dashboard-folder-tabs][data-size='large']
+    [data-learning-tabs]
+    [data-dashboard-tabs-trigger='true'] {
     min-width: max-content;
     column-gap: clamp(4px, 1cqi, 10px);
     padding-inline: clamp(4px, 1.5cqi, 16px) !important;

@@ -1,3 +1,4 @@
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -25,6 +26,12 @@ def _request(capability, args):
     )
 
 
+def _awaited(mock: AsyncMock) -> Any:
+    awaited = mock.await_args
+    assert awaited is not None
+    return awaited
+
+
 def _capabilities(granted):
     authorization = AuthorizationManager()
     authorization.register_plugin("author.pet", granted)
@@ -49,7 +56,7 @@ async def test_send_relays_as_owner_marks_plugin_and_syncs_web_chat(monkeypatch)
 
     result = await internal_chat.send("author.pet", "internal_chat.send", {"text": "  你好  "})
 
-    message_data = process.await_args.args[0]
+    message_data = _awaited(process).args[0]
     info = message_data["message_info"]
     assert result["result"]["message_id"] == info["message_id"]
     assert info["platform"] == "internal" and "group_info" not in info
@@ -57,8 +64,9 @@ async def test_send_relays_as_owner_marks_plugin_and_syncs_web_chat(monkeypatch)
     assert info["user_info"]["user_nickname"] == "人类"
     assert info["additional_config"]["relayed_by_plugin"] == "author.pet"
     assert message_data["message_segment"]["data"] == [{"type": "text", "data": "你好"}]
-    echo = broadcast.await_args.args[1]
-    assert broadcast.await_args.kwargs["user_id"] == "owner"
+    broadcast_call = _awaited(broadcast)
+    echo = broadcast_call.args[1]
+    assert broadcast_call.kwargs["user_id"] == "owner"
     assert echo["type"] == "user_message" and echo["origin"] == "plugin:author.pet"
     assert echo["message_id"] == info["message_id"] and echo["content"] == "你好"
 
@@ -91,7 +99,9 @@ async def test_send_requires_declared_capability(monkeypatch):
         _request("internal_chat.send", {"text": "hi"})
     )
 
-    assert denied.error["code"] == "E_CAPABILITY_DENIED"
+    denied_error = denied.error
+    assert denied_error is not None
+    assert denied_error["code"] == "E_CAPABILITY_DENIED"
     process.assert_not_awaited()
 
 
@@ -147,16 +157,19 @@ async def test_web_rename_reaches_other_windows_and_pet_without_changing_virtual
         virtual = chat_service.VirtualIdentityConfig(enabled=True, platform="qq", user_id="123", group_id="g") if index == 2 else None
         await manager.connect(str(index), str(index), "tab", "owner", "旧名字", virtual, None, sender)
     await chat_service.handle_nickname_update("0", {"user_name": "统一称呼"}, "旧名字")
-    assert manager.get_session("1").user_name == "统一称呼"
-    assert manager.get_session("2").user_name == "旧名字"
-    assert senders[1].await_args.args[0]["user_name"] == "统一称呼"
+    renamed = manager.get_session("1")
+    unchanged = manager.get_session("2")
+    assert renamed is not None and unchanged is not None
+    assert renamed.user_name == "统一称呼"
+    assert unchanged.user_name == "旧名字"
+    assert _awaited(senders[1]).args[0]["user_name"] == "统一称呼"
     senders[2].assert_not_awaited()
 
     await internal_chat.send("author.pet", "internal_chat.send", {"text": "桌宠发言"})
-    assert process.await_args.args[0]["message_info"]["user_info"]["user_nickname"] == "统一称呼"
+    assert _awaited(process).args[0]["message_info"]["user_info"]["user_nickname"] == "统一称呼"
     # 旧标签页发送携带过期昵称时不能改回共享昵称。
     await chat_service.handle_chat_message("1", {"content": "网页发言", "user_name": "过期昵称"}, "旧名字", "owner", None)
-    assert process.await_args.args[0]["message_info"]["user_info"]["user_nickname"] == "统一称呼"
+    assert _awaited(process).args[0]["message_info"]["user_info"]["user_nickname"] == "统一称呼"
 
 
 @pytest.mark.asyncio
@@ -166,8 +179,8 @@ async def test_desktop_image_and_text_share_message(monkeypatch):
     monkeypatch.setattr(chat_service.chat_manager, "broadcast_to_group", broadcast)
     images = [{"base64": "aW1hZ2U=", "mime_type": "image/png", "name": "clipboard.png"}]
     await chat_service.relay_plugin_chat_message("builtin.desktop_pet", "看这张", images=images)
-    data = process.await_args.args[0]
+    data = _awaited(process).args[0]
     assert data["message_segment"]["data"] == [
         {"type": "text", "data": "看这张"}, {"type": "image", "data": "aW1hZ2U="},
     ]
-    assert broadcast.await_args.args[1]["images"] == images
+    assert _awaited(broadcast).args[1]["images"] == images

@@ -41,10 +41,9 @@ export async function pluginPageFonts(family: string): Promise<PluginPageFont[]>
   const selected = FONT_FILES.filter(([name]) => family.includes(name))
   return Promise.all(
     selected.map(([name, file, extra]) => {
-      if (!fonts.has(file))
-        fonts.set(
-          file,
-          fetch(`/fonts/${file}`).then(async (response) => {
+      if (!fonts.has(file)) {
+        const pending = fetch(`/fonts/${file}`)
+          .then(async (response) => {
             if (!response.ok) throw new Error(`Theme font unavailable: ${file}`)
             const blob = await response.blob()
             if (blob.size > 2 * 1024 * 1024) throw new Error('Theme font exceeds 2 MiB')
@@ -59,7 +58,12 @@ export async function pluginPageFonts(family: string): Promise<PluginPageFont[]>
               reader.readAsDataURL(blob)
             })
           })
-        )
+          .catch((error: unknown) => {
+            fonts.delete(file)
+            throw error
+          })
+        fonts.set(file, pending)
+      }
       return fonts.get(file)!
     })
   )

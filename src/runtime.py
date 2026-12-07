@@ -96,8 +96,9 @@ def _set_active_main_task(task: asyncio.Task[None]) -> None:
 def _install_early_worker_signal_handlers() -> None:
     """允许慢速导入期间收到的停止请求在事件循环就绪后被消费。"""
     signals = [signal.SIGINT, signal.SIGTERM]
-    if hasattr(signal, "SIGBREAK"):
-        signals.append(signal.SIGBREAK)
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if isinstance(sigbreak, signal.Signals):
+        signals.append(sigbreak)
     for sig in signals:
         signal.signal(sig, _mark_shutdown_and_interrupt)
 

@@ -67,6 +67,8 @@ class PluginMessageUtils:
     def _message_sequence_to_dict(
         message_sequence: MessageSequence,
         include_binary_data: bool = True,
+        *,
+        reload_cleared_binary: bool = False,
     ) -> List[Dict[str, Any]]:
         """将消息组件序列转换为插件运行时使用的字典结构。
 
@@ -77,7 +79,11 @@ class PluginMessageUtils:
             List[Dict[str, Any]]: 供插件运行时协议使用的消息段字典列表。
         """
         return [
-            PluginMessageUtils._component_to_dict(component, include_binary_data=include_binary_data)
+            PluginMessageUtils._component_to_dict(
+                component,
+                include_binary_data=include_binary_data,
+                reload_cleared_binary=reload_cleared_binary,
+            )
             for component in message_sequence.components
         ]
 
@@ -85,6 +91,8 @@ class PluginMessageUtils:
     def _component_to_dict(
         component: StandardMessageComponents,
         include_binary_data: bool = True,
+        *,
+        reload_cleared_binary: bool = False,
     ) -> Dict[str, Any]:
         """将单个消息组件转换为插件运行时字典结构。
 
@@ -104,7 +112,11 @@ class PluginMessageUtils:
                 "hash": component.binary_hash,
             }
             if include_binary_data and (
-                binary_data_base64 := PluginMessageUtils._binary_component_to_base64(component, "image")
+                binary_data_base64 := PluginMessageUtils._binary_component_to_base64(
+                    component,
+                    "image",
+                    reload_cleared_binary=reload_cleared_binary,
+                )
             ):
                 serialized["binary_data_base64"] = binary_data_base64
             return serialized
@@ -116,7 +128,11 @@ class PluginMessageUtils:
                 "hash": component.binary_hash,
             }
             if include_binary_data and (
-                binary_data_base64 := PluginMessageUtils._binary_component_to_base64(component, "emoji")
+                binary_data_base64 := PluginMessageUtils._binary_component_to_base64(
+                    component,
+                    "emoji",
+                    reload_cleared_binary=reload_cleared_binary,
+                )
             ):
                 serialized["binary_data_base64"] = binary_data_base64
             return serialized
@@ -160,7 +176,11 @@ class PluginMessageUtils:
             return {
                 "type": "forward",
                 "data": [
-                    PluginMessageUtils._forward_component_to_dict(item, include_binary_data=include_binary_data)
+                    PluginMessageUtils._forward_component_to_dict(
+                        item,
+                        include_binary_data=include_binary_data,
+                        reload_cleared_binary=reload_cleared_binary,
+                    )
                     for item in component.forward_components
                 ],
             }
@@ -168,11 +188,18 @@ class PluginMessageUtils:
         return {"type": "dict", "data": component.data}
 
     @staticmethod
-    def _binary_component_to_base64(component: Any, image_type: str) -> str:
-        """将图片或表情组件转换为 Base64，必要时通过 hash 从图片库加载文件。"""
+    def _binary_component_to_base64(
+        component: Any,
+        image_type: str,
+        *,
+        reload_cleared_binary: bool = False,
+    ) -> Optional[str]:
+        """将图片或表情组件转换为 Base64。已清空的字节默认不再读盘回填。"""
 
         if component.binary_data:
             return base64.b64encode(component.binary_data).decode("utf-8")
+        if component.binary_data == b"" and not reload_cleared_binary:
+            return None
 
         binary_hash = str(component.binary_hash or "").strip()
         if not binary_hash:
@@ -204,6 +231,8 @@ class PluginMessageUtils:
     def _forward_component_to_dict(
         component: ForwardComponent,
         include_binary_data: bool = True,
+        *,
+        reload_cleared_binary: bool = False,
     ) -> Dict[str, Any]:
         """将单个转发节点组件转换为字典结构。
 
@@ -219,7 +248,11 @@ class PluginMessageUtils:
             "user_cardname": component.user_cardname,
             "message_id": component.message_id,
             "content": [
-                PluginMessageUtils._component_to_dict(item, include_binary_data=include_binary_data)
+                PluginMessageUtils._component_to_dict(
+                    item,
+                    include_binary_data=include_binary_data,
+                    reload_cleared_binary=reload_cleared_binary,
+                )
                 for item in component.content
             ],
         }
@@ -414,13 +447,17 @@ class PluginMessageUtils:
     @staticmethod
     def _session_message_to_dict(
         session_message: SessionMessage,
+        *,
         include_binary_data: bool = True,
+        reload_cleared_binary: bool = False,
     ) -> MessageDict:
         """
         将 SessionMessage 对象转换为字典格式（复用 MessageSequence.to_dict 方法）
 
         Args:
             session_message: SessionMessage 对象
+            include_binary_data: 是否附带二进制的 Base64。
+            reload_cleared_binary: 为 False 时，已清空的 binary_data 不再读盘回填。
 
         Returns:
             字典格式的消息
@@ -436,6 +473,7 @@ class PluginMessageUtils:
             raw_message=PluginMessageUtils._message_sequence_to_dict(
                 session_message.raw_message,
                 include_binary_data=include_binary_data,
+                reload_cleared_binary=reload_cleared_binary,
             ),
             is_mentioned=session_message.is_mentioned,
             is_at=session_message.is_at,

@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { applyDesktopEmbedding, isDesktopEmbedded, reportDesktopLayout, subscribeDesktopSidebar } from './desktop-host'
+import {
+  applyDesktopEmbedding,
+  isDesktopEmbedded,
+  reportDesktopLayout,
+  subscribeDesktopSidebar,
+} from './desktop-host'
 
 afterEach(() => {
   delete window.maibotDesktopHost
@@ -13,7 +18,9 @@ describe('desktop-host', () => {
     applyDesktopEmbedding()
     expect(isDesktopEmbedded()).toBe(false)
     expect(document.documentElement.dataset.desktopEmbedded).toBeUndefined()
-    expect(() => reportDesktopLayout({ sidebarWidth: 300, collapsed: false, homeLocked: false })).not.toThrow()
+    expect(() =>
+      reportDesktopLayout({ sidebarWidth: 300, collapsed: false, homeLocked: false })
+    ).not.toThrow()
   })
 
   it('旧版一键包只提供 openMessagePlatform 时照常显示', () => {
@@ -28,7 +35,11 @@ describe('desktop-host', () => {
     applyDesktopEmbedding()
     expect(document.documentElement.dataset.desktopEmbedded).toBe('true')
     reportDesktopLayout({ sidebarWidth: 312, collapsed: false, homeLocked: true })
-    expect(reportLayout).toHaveBeenCalledWith({ sidebarWidth: 312, collapsed: false, homeLocked: true })
+    expect(reportLayout).toHaveBeenCalledWith({
+      sidebarWidth: 312,
+      collapsed: false,
+      homeLocked: true,
+    })
   })
 
   it('外壳通道抛错时不影响 WebUI', () => {
@@ -39,7 +50,9 @@ describe('desktop-host', () => {
         throw new Error('closed')
       },
     }
-    expect(() => reportDesktopLayout({ sidebarWidth: 0, collapsed: true, homeLocked: true })).not.toThrow()
+    expect(() =>
+      reportDesktopLayout({ sidebarWidth: 0, collapsed: true, homeLocked: true })
+    ).not.toThrow()
   })
 
   it('外壳代管折叠键时收起铭牌行，并把折叠指令交给侧栏', () => {

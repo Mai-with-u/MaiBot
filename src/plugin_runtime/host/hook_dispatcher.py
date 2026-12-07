@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence,
 
 import asyncio
 import contextlib
+import heapq
 
 from src.common.logger import get_logger
 from src.common.exceptions import OperationAbortedError
@@ -38,6 +39,19 @@ if TYPE_CHECKING:
     from .supervisor import PluginRunnerSupervisor
 
 logger = get_logger("plugin_runtime.host.hook_dispatcher")
+
+
+def query_runtime_hook_handlers(runtime_manager: Any, hook_name: str) -> bool:
+    """查询运行时是否有启用的 Hook。
+
+    未实现 ``has_hook_handlers`` 的历史替身按「可能有处理器」处理，继续走原来的调用路径。
+    """
+
+    try:
+        query = runtime_manager.has_hook_handlers
+    except AttributeError:
+        return True
+    return bool(query(hook_name))
 
 
 @dataclass(slots=True)
@@ -70,6 +84,7 @@ class HookDispatchResult:
     Attributes:
         hook_name: 本次调用的 Hook 名称。
         kwargs: 经阻塞处理器串行处理后的最终参数字典。
+        modified: 是否有阻塞处理器实际改写了 kwargs。
         aborted: 是否被某个处理器中止。
         stopped_by: 若被中止，记录触发中止的完整处理器名称。
         abort_reason: 中止处理器通过 custom_result.reason 提供的原因。
@@ -79,6 +94,7 @@ class HookDispatchResult:
 
     hook_name: str
     kwargs: Dict[str, Any] = field(default_factory=dict)
+    modified: bool = False
     aborted: bool = False
     stopped_by: Optional[str] = None
     custom_results: List[Any] = field(default_factory=list)
@@ -229,6 +245,22 @@ class HookDispatcher:
 
         return self._hook_spec_registry.list_hook_specs()
 
+    def has_hook_handlers(self, hook_name: str) -> bool:
+        """返回是否至少有一个启用中的命名 Hook 处理器。
+
+        Args:
+            hook_name: 目标 Hook 名称。
+
+        Returns:
+            bool: 任一已绑定 Supervisor 存在启用处理器时为 True。
+        """
+
+        normalized_hook_name = self._normalize_hook_name(hook_name)
+        for supervisor in self._resolve_supervisors():
+            if supervisor.component_registry.has_enabled_hook_handler(normalized_hook_name):
+                return True
+        return False
+
     async def invoke_hook(
         self,
         hook_name: str,
@@ -329,20 +361,29 @@ class HookDispatcher:
             List[_HookInvocationTarget]: 已完成全局排序的处理器目标列表。
         """
 
-        invocation_targets: List[_HookInvocationTarget] = []
+        grouped_targets: List[List[_HookInvocationTarget]] = []
         for supervisor in supervisors:
             source_rank = self._get_supervisor_source_rank(supervisor)
-            for entry in supervisor.component_registry.get_hook_handlers(hook_name):
-                invocation_targets.append(
+            entries = supervisor.component_registry.get_hook_handlers(hook_name)
+            if not entries:
+                continue
+            grouped_targets.append(
+                [
                     _HookInvocationTarget(
                         supervisor=supervisor,
                         entry=entry,
                         source_rank=source_rank,
                     )
-                )
+                    for entry in entries
+                ]
+            )
 
-        invocation_targets.sort(key=self._build_sort_key)
-        return invocation_targets
+        if not grouped_targets:
+            return []
+        if len(grouped_targets) == 1:
+            return grouped_targets[0]
+        # 每个 Supervisor 内的处理器已按同一排序键预排序，source_rank 在组内恒定，线性归并即可。
+        return list(heapq.merge(*grouped_targets, key=self._build_sort_key))
 
     @staticmethod
     def _build_sort_key(target: _HookInvocationTarget) -> tuple[int, int, int, str, str]:
@@ -488,67 +529,70 @@ class HookDispatcher:
             )
 
         try:
-            response_envelope = await asyncio.wait_for(
-                target.supervisor.invoke_plugin(
-                    "plugin.invoke_hook",
-                    target.entry.plugin_id,
-                    target.entry.name,
-                    request_args,
-                    timeout_ms=timeout_ms,
-                ),
-                timeout=max(timeout_ms / 1000.0, 0.001),
-            )
-        except asyncio.TimeoutError:
-            get_plugin_circuit_breaker().record_failure(circuit_permit, f"HookHandler 超时 {timeout_ms}ms")
-            error_message = (
-                f"HookHandler {target.entry.full_name} 执行超时，已超过 {timeout_ms}ms"
-            )
-            logger.error(error_message)
-            return HookHandlerExecutionResult(
-                handler_name=target.entry.full_name,
-                plugin_id=target.entry.plugin_id,
-                success=False,
-                error_message=error_message,
-            )
-        except RPCError as exc:
-            if self._should_record_circuit_failure(exc):
-                get_plugin_circuit_breaker().record_failure(circuit_permit, str(exc))
-            error_message = f"HookHandler {target.entry.full_name} 执行失败: {exc}"
-            logger.error(error_message, exc_info=True)
-            return HookHandlerExecutionResult(
-                handler_name=target.entry.full_name,
-                plugin_id=target.entry.plugin_id,
-                success=False,
-                error_message=error_message,
-            )
-        except Exception as exc:
-            error_message = f"HookHandler {target.entry.full_name} 执行失败: {exc}"
-            logger.error(error_message, exc_info=True)
-            return HookHandlerExecutionResult(
-                handler_name=target.entry.full_name,
-                plugin_id=target.entry.plugin_id,
-                success=False,
-                error_message=error_message,
-            )
+            try:
+                response_envelope = await asyncio.wait_for(
+                    target.supervisor.invoke_plugin(
+                        "plugin.invoke_hook",
+                        target.entry.plugin_id,
+                        target.entry.name,
+                        request_args,
+                        timeout_ms=timeout_ms,
+                    ),
+                    timeout=max(timeout_ms / 1000.0, 0.001),
+                )
+            except asyncio.TimeoutError:
+                get_plugin_circuit_breaker().record_failure(circuit_permit, f"HookHandler 超时 {timeout_ms}ms")
+                error_message = (
+                    f"HookHandler {target.entry.full_name} 执行超时，已超过 {timeout_ms}ms"
+                )
+                logger.error(error_message)
+                return HookHandlerExecutionResult(
+                    handler_name=target.entry.full_name,
+                    plugin_id=target.entry.plugin_id,
+                    success=False,
+                    error_message=error_message,
+                )
+            except RPCError as exc:
+                if self._should_record_circuit_failure(exc):
+                    get_plugin_circuit_breaker().record_failure(circuit_permit, str(exc))
+                error_message = f"HookHandler {target.entry.full_name} 执行失败: {exc}"
+                logger.error(error_message, exc_info=True)
+                return HookHandlerExecutionResult(
+                    handler_name=target.entry.full_name,
+                    plugin_id=target.entry.plugin_id,
+                    success=False,
+                    error_message=error_message,
+                )
+            except Exception as exc:
+                error_message = f"HookHandler {target.entry.full_name} 执行失败: {exc}"
+                logger.error(error_message, exc_info=True)
+                return HookHandlerExecutionResult(
+                    handler_name=target.entry.full_name,
+                    plugin_id=target.entry.plugin_id,
+                    success=False,
+                    error_message=error_message,
+                )
 
-        get_plugin_circuit_breaker().record_success(circuit_permit)
-        response_payload = response_envelope.payload
-        if not isinstance(response_payload, dict):
+            get_plugin_circuit_breaker().record_success(circuit_permit)
+            response_payload = response_envelope.payload
+            if not isinstance(response_payload, dict):
+                return HookHandlerExecutionResult(
+                    handler_name=target.entry.full_name,
+                    plugin_id=target.entry.plugin_id,
+                    custom_result=response_payload,
+                )
+
             return HookHandlerExecutionResult(
                 handler_name=target.entry.full_name,
                 plugin_id=target.entry.plugin_id,
-                custom_result=response_payload,
+                success=bool(response_payload.get("success", True)),
+                action=self._normalize_action(response_payload.get("action", "continue")),
+                modified_kwargs=self._extract_modified_kwargs(response_payload.get("modified_kwargs")),
+                custom_result=response_payload.get("custom_result"),
+                error_message=str(response_payload.get("error_message", "") or ""),
             )
-
-        return HookHandlerExecutionResult(
-            handler_name=target.entry.full_name,
-            plugin_id=target.entry.plugin_id,
-            success=bool(response_payload.get("success", True)),
-            action=self._normalize_action(response_payload.get("action", "continue")),
-            modified_kwargs=self._extract_modified_kwargs(response_payload.get("modified_kwargs")),
-            custom_result=response_payload.get("custom_result"),
-            error_message=str(response_payload.get("error_message", "") or ""),
-        )
+        finally:
+            get_plugin_circuit_breaker().release_permit(circuit_permit)
 
     @staticmethod
     def _should_record_circuit_failure(exc: RPCError) -> bool:
@@ -618,7 +662,10 @@ class HookDispatcher:
 
         if execution_result.modified_kwargs is not None:
             if hook_spec.allow_kwargs_mutation:
-                dispatch_result.kwargs = dict(execution_result.modified_kwargs)
+                updated_kwargs = dict(execution_result.modified_kwargs)
+                if updated_kwargs != dispatch_result.kwargs:
+                    dispatch_result.kwargs = updated_kwargs
+                    dispatch_result.modified = True
             else:
                 error_message = (
                     f"Hook {dispatch_result.hook_name} 不允许修改 kwargs，"

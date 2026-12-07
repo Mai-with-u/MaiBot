@@ -14,14 +14,13 @@ import {
   formatDateTime,
   formatNumber,
   formatPercent,
-  OTHER_SERIES_COLOR,
-  seriesColor,
 } from '../statistics-model'
 import type { DetailedPeriodTrend, DetailedStatisticsPeriod } from '../types'
 import { ChartTooltipBox, EmptyState, OptionSwitch, Swatch } from './shared'
+import { buildTrendSeries, totalSeries, type TrendGroup, type TrendMetric } from './trend-series'
 
-export type TrendMetric = 'cost' | 'tokens' | 'requests' | 'messages'
-export type TrendGroup = 'total' | 'model' | 'module' | 'chat'
+export type { TrendGroup, TrendMetric }
+
 type TrendMode = 'stack' | 'line' | 'percent'
 
 /** 每个指标可用的分组；后端只按这些维度提供了时间序列 */
@@ -39,63 +38,6 @@ const METRIC_CODES: Record<TrendMetric, string> = {
   messages: 'MESSAGES',
 }
 
-/** 趋势图单独展示的系列数，其余合并为「其他」（最多 5 条系列） */
-const TREND_SERIES_LIMIT = 4
-
-interface TrendSeries {
-  key: string
-  name: string
-  color: string
-  values: number[]
-}
-
-function totalSeries(trend: DetailedPeriodTrend, metric: TrendMetric): number[] {
-  return { cost: trend.costs, tokens: trend.tokens, requests: trend.requests, messages: trend.messages }[metric]
-}
-
-function groupedSeries(trend: DetailedPeriodTrend, metric: TrendMetric, group: TrendGroup) {
-  if (group === 'model') {
-    return { cost: trend.cost_by_model, tokens: trend.tokens_by_model, requests: trend.requests_by_model }[
-      metric as 'cost' | 'tokens' | 'requests'
-    ]
-  }
-  if (group === 'module') return trend.cost_by_module
-  return trend.message_by_chat
-}
-
-export function buildTrendSeries(
-  trend: DetailedPeriodTrend,
-  metric: TrendMetric,
-  group: TrendGroup,
-  totalLabel: string,
-  otherLabel: (count: number) => string
-): TrendSeries[] {
-  if (group === 'total') {
-    return [{ key: 's0', name: totalLabel, color: seriesColor(0), values: totalSeries(trend, metric) }]
-  }
-  const entries = Object.entries(groupedSeries(trend, metric, group))
-    .map(([name, values]) => ({ name, values, sum: values.reduce((total, value) => total + value, 0) }))
-    .filter((entry) => entry.sum > 0)
-    .sort((a, b) => b.sum - a.sum)
-  const head = entries.slice(0, TREND_SERIES_LIMIT)
-  const rest = entries.slice(TREND_SERIES_LIMIT)
-  const series: TrendSeries[] = head.map((entry, index) => ({
-    key: `s${index}`,
-    name: entry.name,
-    color: seriesColor(index),
-    values: entry.values,
-  }))
-  if (rest.length > 0) {
-    series.push({
-      key: 'other',
-      name: otherLabel(rest.length),
-      color: OTHER_SERIES_COLOR,
-      values: trend.time_labels.map((_, index) => rest.reduce((sum, entry) => sum + (entry.values[index] ?? 0), 0)),
-    })
-  }
-  return series
-}
-
 interface TrendSectionProps {
   period: DetailedStatisticsPeriod
   locale: string
@@ -108,7 +50,7 @@ export function TrendSection({ period, locale }: TrendSectionProps) {
   const [mode, setMode] = useState<TrendMode>('stack')
   const [hidden, setHidden] = useState<Set<string>>(() => new Set())
   const availableGroups = GROUPS_BY_METRIC[metric]
-  const activeGroup = availableGroups.includes(group) ? group : availableGroups[1] ?? 'total'
+  const activeGroup = availableGroups.includes(group) ? group : (availableGroups[1] ?? 'total')
 
   const changeMetric = (next: TrendMetric) => {
     setMetric(next)
@@ -221,7 +163,10 @@ function TrendChartModule({
           <ChartTooltipBox className="min-w-44">
             <div className="mb-1 font-medium">{label}</div>
             {rows.map((item) => (
-              <div key={String(item.dataKey)} className="flex items-center justify-between gap-3 leading-6">
+              <div
+                key={String(item.dataKey)}
+                className="flex items-center justify-between gap-3 leading-6"
+              >
                 <span className="flex min-w-0 items-center gap-1.5">
                   <Swatch color={String(item.color)} />
                   <span className="truncate">{item.name}</span>
@@ -229,7 +174,9 @@ function TrendChartModule({
                 <span className="font-medium tabular-nums">
                   {formatValue(Number(item.value))}
                   {mode === 'percent' && total > 0 && (
-                    <span className="text-muted-foreground ml-1">{formatPercent(Number(item.value) / total)}</span>
+                    <span className="text-muted-foreground ml-1">
+                      {formatPercent(Number(item.value) / total)}
+                    </span>
                   )}
                 </span>
               </div>
@@ -308,7 +255,9 @@ function TrendChartModule({
         </div>
         {trend.truncated && (
           <p data-board-label="true">
-            {t('statisticsPage.trend.truncated', { start: formatDateTime(trend.start_time, locale) })}
+            {t('statisticsPage.trend.truncated', {
+              start: formatDateTime(trend.start_time, locale),
+            })}
           </p>
         )}
         {series.length === 0 || sum === 0 ? (
@@ -376,7 +325,7 @@ function TrendChartModule({
                       className={cn(
                         'inline-flex max-w-60 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-all duration-150',
                         off
-                          ? 'border-border/50 bg-transparent text-muted-foreground line-through opacity-50 hover:opacity-75'
+                          ? 'border-border/50 text-muted-foreground bg-transparent line-through opacity-50 hover:opacity-75'
                           : 'border-border/75 bg-muted/45 text-foreground hover:border-border hover:bg-muted/80'
                       )}
                     >
@@ -407,7 +356,9 @@ function InsightsModule({ period, locale }: TrendSectionProps) {
       tone={1}
       actions={
         alerts > 0 ? (
-          <span data-board-badge="true">{t('statisticsPage.insights.alertCount', { count: alerts })}</span>
+          <span data-board-badge="true">
+            {t('statisticsPage.insights.alertCount', { count: alerts })}
+          </span>
         ) : undefined
       }
     >

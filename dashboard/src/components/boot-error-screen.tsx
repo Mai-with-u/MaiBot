@@ -53,9 +53,7 @@ export function BootErrorScreen({ message }: { message: string }) {
         <CardHeader className="text-left">
           <div className="space-y-2">
             <CardTitle className="text-2xl font-bold">WebUI 暂时无法连接</CardTitle>
-            <CardDescription className="text-base">
-              麦麦的后端没有正常响应
-            </CardDescription>
+            <CardDescription className="text-base">麦麦的后端没有正常响应</CardDescription>
           </div>
         </CardHeader>
 
@@ -89,7 +87,7 @@ export function BootErrorScreen({ message }: { message: string }) {
               size="icon-sm"
               data-auth-theme-toggle="true"
               onClick={toggleTheme}
-              className="shrink-0 text-foreground"
+              className="text-foreground shrink-0"
               title={dark ? '切换到浅色模式' : '切换到深色模式'}
               aria-label={dark ? '切换到浅色模式' : '切换到深色模式'}
             >

@@ -66,9 +66,19 @@ const LUCIDE_ICONS: Record<string, LucideIcon> = {
 }
 
 const DEFAULT_TYPE_ICONS: Record<PluginType, LucideIcon> = {
-  adapter: Plug, tool: Wrench, provider: Cloud, management: Shield,
-  data: Database, media: ImageIcon, game: Gamepad2, integration: Plug,
-  other: Package, chat: Bot, creative: ImageIcon, automation: Settings, deskpet: Bot,
+  adapter: Plug,
+  tool: Wrench,
+  provider: Cloud,
+  management: Shield,
+  data: Database,
+  media: ImageIcon,
+  game: Gamepad2,
+  integration: Plug,
+  other: Package,
+  chat: Bot,
+  creative: ImageIcon,
+  automation: Settings,
+  deskpet: Bot,
 }
 
 function resolveLucideIcon(name: string | undefined): LucideIcon | undefined {
@@ -115,18 +125,29 @@ export function PluginIcon({
   installedVersion,
   marketplaceIconUrl,
   className,
-  iconClassName
+  iconClassName,
 }: PluginIconProps) {
   useHostRuntime()
   const icon = manifest?.display?.icon
   const [failedImageSource, setFailedImageSource] = useState<string | null>(null)
   const unscopedImageSource = useMemo(
-    () => icon ? getImageSource(pluginId, icon, installed, marketplaceIconUrl, installedVersion ?? manifest?.version) : null,
+    () =>
+      icon
+        ? getImageSource(
+            pluginId,
+            icon,
+            installed,
+            marketplaceIconUrl,
+            installedVersion ?? manifest?.version
+          )
+        : null,
     [icon, installed, installedVersion, manifest?.version, marketplaceIconUrl, pluginId]
   )
   const imageSource = unscopedImageSource ? scopeBotResourcePath(unscopedImageSource) : null
 
-  const style: CSSProperties | undefined = icon?.background ? { backgroundColor: icon.background } : undefined
+  const style: CSSProperties | undefined = icon?.background
+    ? { backgroundColor: icon.background }
+    : undefined
   const baseClassName = cn(
     'flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary overflow-hidden',
     className
@@ -135,7 +156,10 @@ export function PluginIcon({
   if (icon?.type === 'emoji') {
     return (
       <div className={baseClassName} style={style}>
-        <span className={cn('flex items-center justify-center text-xl leading-none', iconClassName)} aria-hidden="true">
+        <span
+          className={cn('flex items-center justify-center text-xl leading-none', iconClassName)}
+          aria-hidden="true"
+        >
           {icon.value}
         </span>
       </div>
@@ -156,9 +180,10 @@ export function PluginIcon({
     )
   }
 
-  const resolvedIcon = icon?.type === 'lucide'
-    ? resolveLucideIcon(icon.value) ?? getFallbackIcon(manifest, icon)
-    : getFallbackIcon(manifest, icon)
+  const resolvedIcon =
+    icon?.type === 'lucide'
+      ? (resolveLucideIcon(icon.value) ?? getFallbackIcon(manifest, icon))
+      : getFallbackIcon(manifest, icon)
 
   return (
     <div className={baseClassName} style={style}>

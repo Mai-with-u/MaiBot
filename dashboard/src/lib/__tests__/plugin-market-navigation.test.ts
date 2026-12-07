@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import { clearMarketInstall, publicMarketUrl, readMarketInstall, rememberMarketInstall, PLUGIN_MARKET_VIEW_STATE_KEY } from '../plugin-market-navigation'
+import {
+  clearMarketInstall,
+  publicMarketUrl,
+  readMarketInstall,
+  rememberMarketInstall,
+  PLUGIN_MARKET_VIEW_STATE_KEY,
+} from '../plugin-market-navigation'
 
 describe('plugin-market-navigation', () => {
   it('导出稳定的插件市场视图状态存储键', () => {
@@ -10,7 +16,11 @@ describe('plugin-market-navigation', () => {
     clearMarketInstall()
     rememberMarketInstall({ installPluginId: '../command', repository: 'https://evil.test' })
     expect(readMarketInstall()).toBeNull()
-    rememberMarketInstall({ installPluginId: 'owner.plugin', installVersion: '1.2.3', token: 'secret' })
+    rememberMarketInstall({
+      installPluginId: 'owner.plugin',
+      installVersion: '1.2.3',
+      token: 'secret',
+    })
     expect(readMarketInstall()).toEqual({ pluginId: 'owner.plugin', version: '1.2.3' })
     rememberMarketInstall({ installPluginId: '久远.chat_summary_plugin' })
     expect(readMarketInstall()).toEqual({ pluginId: '久远.chat_summary_plugin' })

@@ -1,10 +1,10 @@
 """按表达意图匹配已注册表情。"""
 
-from contextlib import closing
 from datetime import datetime
 from hashlib import sha256
 from math import exp, isfinite
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -13,6 +13,7 @@ import json
 import numpy as np
 import random
 import sqlite3
+import threading
 
 from src.common.data_models.embedding_service_data_models import EmbeddingResult
 from src.common.data_models.image_data_model import MaiEmoji
@@ -35,6 +36,8 @@ _BACKFILL_BATCH_SIZE = 4
 _COOLDOWN_SECONDS = 600.0
 _RECENT_USE_WEIGHT = 0.2
 _MATCH_SCORE_WINDOW = 0.1
+_COOLDOWN_EXPANSION_WINDOW = 0.18
+_COOLDOWN_EXPANSION_MIN_SCORE = 0.3
 _MATCH_TEMPERATURE = 0.05
 _MATCH_CANDIDATE_LIMIT = 10
 
@@ -46,6 +49,14 @@ def _select_match(
     ranked = sorted(scores, key=scores.__getitem__, reverse=True)[:_MATCH_CANDIDATE_LIMIT]
     best_score = scores[ranked[0]]
     candidates = [key for key in ranked if best_score - scores[key] <= _MATCH_SCORE_WINDOW]
+    # top-1 刚发过且常规窗口没有替代时，把仍足够接近的候选放回冷却抽样，避免约 0.11 的分差锁死同一张。
+    if len(candidates) == 1 and candidates[0] in recent_hashes:
+        candidates.extend(
+            key for key in ranked
+            if key not in candidates
+            and best_score - scores[key] <= _COOLDOWN_EXPANSION_WINDOW
+            and scores[key] > _COOLDOWN_EXPANSION_MIN_SCORE
+        )
     weights: List[float] = []
     # 从旧到新覆盖，同一表情以最后一次发送为准。
     sends_since_use = {key: len(recent_hashes) - index - 1 for index, key in enumerate(recent_hashes)}
@@ -121,24 +132,54 @@ def _model_key(result: EmbeddingResult) -> str:
     )["hash"]
 
 
-def _score_matches(query: List[float], candidates: List[Tuple[str, List[float]]]) -> Dict[str, float]:
-    if not candidates:
-        return {}
-    matrix = np.asarray([vector for _, vector in candidates], dtype=np.float64)
-    query_vector = np.asarray(query, dtype=np.float64)
-    query_norm = np.linalg.norm(query_vector)
-    norms = np.linalg.norm(matrix, axis=1)
-    valid = np.isfinite(matrix).all(axis=1) & np.isfinite(norms) & (norms > 0)
-    if not isfinite(query_norm) or query_norm == 0 or not valid.any():
-        raise ValueError("表情包语义匹配没有有效向量。")
-    scores = (matrix[valid] / norms[valid, None]) @ (query_vector / query_norm)
-    return {candidates[index][0]: float(score) for index, score in zip(np.flatnonzero(valid), scores, strict=True)}
+_db_lock = threading.Lock()
+_db_connection: Optional[sqlite3.Connection] = None
+_db_connection_path: Optional[Path] = None
+_TAGS_CACHE: Optional[Dict[str, EmojiTags]] = None
+_TAGS_CACHE_PATH: Optional[Path] = None
+_VECTOR_MATRIX_CACHE: Dict[Tuple[str, str], Tuple[List[str], Dict[str, int], np.ndarray]] = {}
+_VECTOR_LABELS_CACHE: Dict[str, Set[str]] = {}
+_active_raw_config_key: Optional[str] = None
 
 
-def _open_index() -> sqlite3.Connection:
-    _index_path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(_index_path)
+def _note_config_key(raw_key: Optional[str]) -> None:
+    """配置切换时丢掉旧嵌入空间的矩阵，避免继续占用内存。"""
+    global _active_raw_config_key
+    if not raw_key:
+        return
+    with _db_lock:
+        if _active_raw_config_key is None or _active_raw_config_key == raw_key:
+            _active_raw_config_key = raw_key
+            return
+        _VECTOR_MATRIX_CACHE.clear()
+        _VECTOR_LABELS_CACHE.clear()
+        _active_raw_config_key = raw_key
+
+
+def _reset_connection_locked() -> None:
+    global _active_raw_config_key, _db_connection, _db_connection_path, _TAGS_CACHE, _TAGS_CACHE_PATH
+    if _db_connection is not None:
+        _db_connection.close()
+    _db_connection = None
+    _db_connection_path = None
+    _TAGS_CACHE = None
+    _TAGS_CACHE_PATH = None
+    _VECTOR_MATRIX_CACHE.clear()
+    _VECTOR_LABELS_CACHE.clear()
+    _active_raw_config_key = None
+
+
+def _ensure_connection_locked() -> sqlite3.Connection:
+    global _db_connection, _db_connection_path
+    path = _index_path
+    if _db_connection is not None and _db_connection_path == path:
+        return _db_connection
+    _reset_connection_locked()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, check_same_thread=False)
     try:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS vectors ("
             "config TEXT, description TEXT, space TEXT, vector TEXT, "
@@ -147,42 +188,211 @@ def _open_index() -> sqlite3.Connection:
         connection.execute(
             "CREATE TABLE IF NOT EXISTS emoji_tags (image_hash TEXT PRIMARY KEY, tags TEXT NOT NULL)"
         )
+        connection.commit()
     except Exception:
         connection.close()
         raise
+    _db_connection = connection
+    _db_connection_path = path
     return connection
 
 
-def _read_index(config_key: str, space: Optional[str] = None) -> Dict[str, List[float]]:
-    if not _index_path.exists():
+def _connect_for_read_locked() -> Optional[sqlite3.Connection]:
+    path = _index_path
+    if _db_connection is not None and _db_connection_path == path:
+        return _db_connection
+    if _db_connection is not None:
+        _reset_connection_locked()
+    if not path.exists():
+        return None
+    return _ensure_connection_locked()
+
+
+def _unit_float32(vector: np.ndarray) -> np.ndarray:
+    array = np.asarray(vector, dtype=np.float32)
+    if array.ndim != 1 or array.size == 0 or not np.isfinite(array).all():
+        raise ValueError("表情包语义匹配没有有效向量。")
+    norm = float(np.linalg.norm(array))
+    if not isfinite(norm) or norm == 0.0:
+        raise ValueError("表情包语义匹配没有有效向量。")
+    return np.ascontiguousarray(array / np.float32(norm), dtype=np.float32)
+
+
+def _decode_stored_vector(raw: object) -> np.ndarray:
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        decoded = np.frombuffer(raw, dtype=np.float32).copy()
+        if decoded.size == 0 or not np.isfinite(decoded).all():
+            raise ValueError("表情包语义匹配没有有效向量。")
+        return decoded
+    if isinstance(raw, str):
+        return _unit_float32(np.asarray(json.loads(raw), dtype=np.float32))
+    raise TypeError(f"无法读取表情包语义向量: {type(raw).__name__}")
+
+
+def _remember_vector_locked(config_key: str, space: str, label: str, unit: np.ndarray) -> None:
+    labels = _VECTOR_LABELS_CACHE.get(config_key)
+    if labels is not None:
+        updated_labels = set(labels)
+        updated_labels.add(label)
+        _VECTOR_LABELS_CACHE[config_key] = updated_labels
+    cached = _VECTOR_MATRIX_CACHE.get((config_key, space))
+    if cached is None:
+        return
+    descriptions, desc_to_row, matrix = cached
+    if label in desc_to_row:
+        row = desc_to_row[label]
+        if matrix.shape[1] != unit.shape[0]:
+            raise ValueError("表情包语义向量维度不一致。")
+        updated_matrix = np.array(matrix, dtype=np.float32, copy=True)
+        updated_matrix[row] = unit
+        _VECTOR_MATRIX_CACHE[(config_key, space)] = (descriptions, desc_to_row, updated_matrix)
+        return
+    descriptions = [*descriptions, label]
+    desc_to_row = dict(desc_to_row)
+    desc_to_row[label] = len(descriptions) - 1
+    if matrix.size == 0:
+        updated_matrix = unit.reshape(1, -1)
+    else:
+        if matrix.shape[1] != unit.shape[0]:
+            raise ValueError("表情包语义向量维度不一致。")
+        updated_matrix = np.vstack((matrix, unit)).astype(np.float32, copy=False)
+    _VECTOR_MATRIX_CACHE[(config_key, space)] = (descriptions, desc_to_row, updated_matrix)
+
+
+def _matrix_locked(config_key: str, space: str) -> Tuple[List[str], Dict[str, int], np.ndarray]:
+    cached = _VECTOR_MATRIX_CACHE.get((config_key, space))
+    if cached is not None:
+        return cached
+    connection = _connect_for_read_locked()
+    rows = [] if connection is None else connection.execute(
+        "SELECT description, vector FROM vectors WHERE config = ? AND space = ?",
+        (config_key, space),
+    ).fetchall()
+    descriptions: List[str] = []
+    vectors: List[np.ndarray] = []
+    for label, raw in rows:
+        descriptions.append(label)
+        vectors.append(_decode_stored_vector(raw))
+    if vectors:
+        width = int(vectors[0].shape[0])
+        if any(vector.shape != (width,) for vector in vectors):
+            raise ValueError("表情包语义向量维度不一致。")
+        matrix = np.vstack(vectors).astype(np.float32, copy=False)
+    else:
+        matrix = np.zeros((0, 0), dtype=np.float32)
+    cached = (descriptions, {label: index for index, label in enumerate(descriptions)}, matrix)
+    _VECTOR_MATRIX_CACHE[(config_key, space)] = cached
+    return cached
+
+
+def _indexed_descriptions(config_key: str) -> Set[str]:
+    with _db_lock:
+        cached = _VECTOR_LABELS_CACHE.get(config_key)
+        if cached is not None:
+            return cached
+        connection = _connect_for_read_locked()
+        if connection is None:
+            labels: Set[str] = set()
+        else:
+            labels = {
+                row[0]
+                for row in connection.execute("SELECT description FROM vectors WHERE config = ?", (config_key,))
+            }
+        _VECTOR_LABELS_CACHE[config_key] = labels
+        return labels
+
+
+def _vector_label_exists(config_key: str, description: str) -> bool:
+    with _db_lock:
+        labels = _VECTOR_LABELS_CACHE.get(config_key)
+        if labels is not None:
+            return description in labels
+        for (cached_config, _space), (_descriptions, desc_to_row, _matrix) in _VECTOR_MATRIX_CACHE.items():
+            if cached_config == config_key and description in desc_to_row:
+                return True
+        connection = _connect_for_read_locked()
+        if connection is None:
+            return False
+        row = connection.execute(
+            "SELECT 1 FROM vectors WHERE config = ? AND description = ? LIMIT 1",
+            (config_key, description),
+        ).fetchone()
+        return row is not None
+
+
+def _score_matches(
+    query: List[float], config_key: str, space: str, candidates: List[Tuple[str, str]],
+) -> Dict[str, float]:
+    """用已归一化的 float32 矩阵做余弦相似度。candidates 是 (表情哈希, 描述)。"""
+    if not candidates:
         return {}
-    with closing(_open_index()) as connection:
-        if space is None:
-            return {label: [] for (label,) in connection.execute(
-                "SELECT DISTINCT description FROM vectors WHERE config = ?", (config_key,)
-            )}
-        return {label: json.loads(vector) for label, vector in connection.execute(
-            "SELECT description, vector FROM vectors WHERE config = ? AND space = ?", (config_key, space)
-        )}
+    unit_query = _unit_float32(np.asarray(query, dtype=np.float32))
+    with _db_lock:
+        _descriptions, desc_to_row, matrix = _matrix_locked(config_key, space)
+        if matrix.size == 0:
+            return {}
+        if matrix.shape[1] != unit_query.shape[0]:
+            raise ValueError("表情包语义匹配没有有效向量。")
+        row_indices: List[int] = []
+        keys: List[str] = []
+        for key, description in candidates:
+            row = desc_to_row.get(description)
+            if row is None:
+                continue
+            row_indices.append(row)
+            keys.append(key)
+        if not row_indices:
+            return {}
+        selected = matrix[row_indices]
+    scores = selected @ unit_query
+    return {key: float(score) for key, score in zip(keys, scores, strict=True)}
+
+
+def _read_index(config_key: str, space: Optional[str] = None) -> Dict[str, List[float]]:
+    if space is None:
+        return {label: [] for label in _indexed_descriptions(config_key)}
+    with _db_lock:
+        descriptions, _desc_to_row, matrix = _matrix_locked(config_key, space)
+    if matrix.size == 0:
+        return {}
+    return {label: row.tolist() for label, row in zip(descriptions, matrix, strict=True)}
 
 
 def _save_vector(config_key: str, label: str, space: str, vector: List[float]) -> None:
-    with closing(_open_index()) as connection, connection:
+    unit = _unit_float32(np.asarray(vector, dtype=np.float32))
+    with _db_lock:
+        connection = _ensure_connection_locked()
         connection.execute(
             "INSERT OR REPLACE INTO vectors VALUES (?, ?, ?, ?)",
-            (config_key, label, space, json.dumps(vector, allow_nan=False)),
+            (config_key, label, space, unit.tobytes()),
         )
+        connection.commit()
+        _remember_vector_locked(config_key, space, label, unit)
+
+
+def _load_tags_locked() -> Dict[str, EmojiTags]:
+    global _TAGS_CACHE, _TAGS_CACHE_PATH
+    path = _index_path
+    if _TAGS_CACHE is not None and _TAGS_CACHE_PATH == path:
+        return _TAGS_CACHE
+    connection = _connect_for_read_locked()
+    if connection is None:
+        _TAGS_CACHE = {}
+        _TAGS_CACHE_PATH = path
+        return _TAGS_CACHE
+    rows = connection.execute("SELECT image_hash, tags FROM emoji_tags")
+    _TAGS_CACHE = {key: EmojiTags.model_validate_json(value) for key, value in rows}
+    _TAGS_CACHE_PATH = path
+    return _TAGS_CACHE
 
 
 def _read_tags(emoji_hash: Optional[str] = None) -> Dict[str, EmojiTags]:
-    if not _index_path.exists():
-        return {}
-    with closing(_open_index()) as connection:
+    with _db_lock:
+        cache = _load_tags_locked()
         if emoji_hash is None:
-            rows = connection.execute("SELECT image_hash, tags FROM emoji_tags")
-        else:
-            rows = connection.execute("SELECT image_hash, tags FROM emoji_tags WHERE image_hash = ?", (emoji_hash,))
-        return {key: EmojiTags.model_validate_json(value) for key, value in rows}
+            return dict(cache)
+        tags = cache.get(emoji_hash)
+        return {emoji_hash: tags} if tags is not None else {}
 
 
 def get_emoji_tags(emoji_hash: str) -> Optional[EmojiTags]:
@@ -191,9 +401,10 @@ def get_emoji_tags(emoji_hash: str) -> Optional[EmojiTags]:
 
 def find_emoji_hashes_by_tag(keyword: str) -> List[str]:
     """按已入库的情绪或内容标签子串查找表情。"""
-    if not _index_path.exists():
-        return []
-    with closing(_open_index()) as connection:
+    with _db_lock:
+        connection = _connect_for_read_locked()
+        if connection is None:
+            return []
         rows = connection.execute(
             """SELECT image_hash FROM emoji_tags
                WHERE EXISTS (
@@ -206,9 +417,18 @@ def find_emoji_hashes_by_tag(keyword: str) -> List[str]:
 
 
 def save_emoji_tags(emoji_hash: str, tags: EmojiTags, *, overwrite: bool = True) -> None:
-    with closing(_open_index()) as connection, connection:
+    payload = tags.model_dump_json()
+    with _db_lock:
+        connection = _ensure_connection_locked()
         action = "REPLACE" if overwrite else "IGNORE"
-        connection.execute(f"INSERT OR {action} INTO emoji_tags VALUES (?, ?)", (emoji_hash, tags.model_dump_json()))
+        cursor = connection.execute(
+            f"INSERT OR {action} INTO emoji_tags VALUES (?, ?)",
+            (emoji_hash, payload),
+        )
+        connection.commit()
+        if _TAGS_CACHE is not None and _TAGS_CACHE_PATH == _index_path and (overwrite or cursor.rowcount > 0):
+            if overwrite or emoji_hash not in _TAGS_CACHE:
+                _TAGS_CACHE[emoji_hash] = tags
 
 
 async def _index_emoji(emoji: MaiEmoji, config_key: Optional[str]) -> None:
@@ -233,10 +453,11 @@ def _axis_key(config_key: str, axis: str) -> str:
 async def _index_description(label: str, config_key: str, axis: str) -> None:
     # 注册和定时补算可能同时命中同一个描述。串行去重也避免集中占用 Embedding 服务。
     async with _index_lock:
+        _note_config_key(config_key)
         axis_key = _axis_key(config_key, axis)
         if _config_key() != config_key:
             raise ValueError("计算期间 Embedding 模型配置已更改，请重试")
-        if label in await asyncio.to_thread(_read_index, axis_key):
+        if await asyncio.to_thread(_vector_label_exists, axis_key, label):
             return
         client = EmbeddingServiceClient(request_type="emoji.index")
         result = await client.embed_text(label)
@@ -250,6 +471,7 @@ async def _index_description(label: str, config_key: str, axis: str) -> None:
 async def index_upload_tags(tags: EmojiTags) -> None:
     """在注册前为用户确认的标签完成索引，复用已有向量。"""
     config_key = _config_key()
+    _note_config_key(config_key)
     if not config_key:
         raise ValueError("请先配置用于表情标签的 Embedding 模型")
     for axis, label in tags.embedding_texts().items():
@@ -284,12 +506,13 @@ async def backfill_emoji_index() -> None:
     """每轮只补一小批，失败条目下一轮轮转重试。"""
     global _backfill_cursor
     config_key = _config_key()
+    _note_config_key(config_key)
     can_tag = _is_vlm_task_configured()
     if not can_tag and not config_key:
         return
     tags_by_hash = await asyncio.to_thread(_read_tags)
     indexed = {
-        axis: await asyncio.to_thread(_read_index, _axis_key(config_key, axis))
+        axis: await asyncio.to_thread(_indexed_descriptions, _axis_key(config_key, axis))
         for axis in ("emotion", "content")
     } if config_key else {}
     emojis = sorted(emoji_manager.emojis, key=lambda emoji: emoji.file_hash)
@@ -320,6 +543,7 @@ async def match_emoji_description(emotion: str, session_id: str, *, content: str
     if not queries:
         raise ValueError("请提供表情的情绪或画面内容。")
     config_key = _config_key()
+    _note_config_key(config_key)
     if config_key is None:
         raise ValueError("未配置表情语义匹配所需的 Embedding 模型。")
     tags_by_hash = await asyncio.to_thread(_read_tags)
@@ -329,7 +553,7 @@ async def match_emoji_description(emotion: str, session_id: str, *, content: str
         for emoji in emojis.values() if emoji.file_hash in tags_by_hash
     }
     for axis in queries:
-        indexed = await asyncio.to_thread(_read_index, _axis_key(config_key, axis))
+        indexed = await asyncio.to_thread(_indexed_descriptions, _axis_key(config_key, axis))
         candidates = {key: labels for key, labels in candidates.items() if labels.get(axis) in indexed}
     if not candidates:
         raise ValueError("当前没有完成所需维度向量索引的可用表情包。")
@@ -343,9 +567,10 @@ async def match_emoji_description(emotion: str, session_id: str, *, content: str
     for axis, query in zip(queries, query_vectors, strict=True):
         if isinstance(query, BaseException):
             raise query
-        vectors = await asyncio.to_thread(_read_index, _axis_key(config_key, axis), _model_key(query))
-        entries = [(key, vectors[candidates[key][axis]]) for key in totals if candidates[key][axis] in vectors]
-        scores = await asyncio.to_thread(_score_matches, query.embedding, entries)
+        pairs = [(key, candidates[key][axis]) for key in totals]
+        scores = await asyncio.to_thread(
+            _score_matches, query.embedding, _axis_key(config_key, axis), _model_key(query), pairs,
+        )
         totals = {key: totals[key] + score for key, score in scores.items()}
     if not totals:
         raise ValueError("当前 Embedding 模型空间中没有已索引的可用表情包。")

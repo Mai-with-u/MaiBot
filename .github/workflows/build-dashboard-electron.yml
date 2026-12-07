@@ -1,0 +1,73 @@
+name: Build Dashboard Electron (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要构建的分支、Tag 或提交 SHA'
+        required: false
+        default: 'dev'
+        type: string
+      platform:
+        description: '目标构建平台'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - windows
+          - macos
+          - linux
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Electron (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.platform == 'windows' && '[{"target":"windows","os":"windows-latest","script":"electron:dist:win"}]' || inputs.platform == 'macos' && '[{"target":"macos","os":"macos-latest","script":"electron:dist:mac"}]' || inputs.platform == 'linux' && '[{"target":"linux","os":"ubuntu-24.04","script":"electron:dist:linux"}]' || '[{"target":"windows","os":"windows-latest","script":"electron:dist:win"},{"target":"macos","os":"macos-latest","script":"electron:dist:mac"},{"target":"linux","os":"ubuntu-24.04","script":"electron:dist:linux"}]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Setup Dashboard (Bun + Electron Cache)
+        uses: ./.github/actions/setup-dashboard
+        with:
+          skip-electron-download: "false"
+
+      - name: Run quality checks before packaging
+        working-directory: dashboard
+        shell: bash
+        run: |
+          bun run typecheck
+          bun run lint
+          bun run test:run
+
+      - name: Package Electron installer
+        working-directory: dashboard
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          bun run ${{ matrix.script }}
+          bun run electron:verify
+
+      - name: Upload Electron distributables
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-electron-${{ matrix.target }}
+          path: |
+            dashboard/dist-electron/*.exe
+            dashboard/dist-electron/*.dmg
+            dashboard/dist-electron/*.AppImage
+            dashboard/dist-electron/*.blockmap
+            dashboard/dist-electron/latest*.yml
+          if-no-files-found: error
+          retention-days: 30

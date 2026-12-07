@@ -1,0 +1,105 @@
+name: Check Pet Clients
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+    paths:
+      - "pet-clients/**"
+      - "src/desktop_pet/web/**"
+      - ".github/workflows/check-pet-clients.yml"
+  push:
+    branches:
+      - dev
+      - main
+    paths:
+      - "pet-clients/**"
+      - "src/desktop_pet/web/**"
+      - ".github/workflows/check-pet-clients.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: check-pet-clients-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Desktop Pet (Tauri / Rust)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: pet-clients/desktop/package-lock.json
+
+      - name: Install Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            pet-clients/desktop/src-tauri/target
+          key: pet-desktop-check-${{ runner.os }}-${{ hashFiles('pet-clients/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            pet-desktop-check-${{ runner.os }}-
+
+      - name: Install desktop dependencies and prepare web assets
+        working-directory: pet-clients/desktop
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run prepare:web
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check and test Rust backend
+        working-directory: pet-clients/desktop/src-tauri
+        run: |
+          cargo check --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  android:
+    name: Android Pet (Gradle Debug & Lint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            pet-clients/android/**/*.gradle
+            pet-clients/android/gradle/wrapper/gradle-wrapper.properties
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0"
+
+      - name: Run Android debug unit tests, lint, and assembleDebug
+        working-directory: pet-clients/android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --console=plain

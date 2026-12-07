@@ -107,10 +107,7 @@ function CustomPageSession({
     port.current.postMessage({
       type: 'viewport',
       top: Math.max(0, -bounds.top),
-      height: Math.max(
-        1,
-        Math.min(bounds.bottom, window.innerHeight) - Math.max(0, bounds.top)
-      ),
+      height: Math.max(1, Math.min(bounds.bottom, window.innerHeight) - Math.max(0, bounds.top)),
     })
   }, [])
 
@@ -515,7 +512,9 @@ function CustomPageSession({
               loaded.current = true
             }}
             style={fillsViewport ? undefined : { height, minHeight: 384 }}
-            className={fillsViewport ? 'block min-h-0 w-full flex-1 border-0' : 'block w-full border-0'}
+            className={
+              fillsViewport ? 'block min-h-0 w-full flex-1 border-0' : 'block w-full border-0'
+            }
           />
         )
       )}

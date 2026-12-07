@@ -12,10 +12,16 @@ export function usePinnedConfigTabs() {
     const stored = localStorage.getItem(STORAGE_KEY)
     if (stored === null) return []
     const value: unknown = JSON.parse(stored)
-    if (!Array.isArray(value) || value.some((tab) =>
-      typeof tab !== 'object' || tab === null ||
-      typeof tab.id !== 'string' || typeof tab.label !== 'string'
-    )) {
+    if (
+      !Array.isArray(value) ||
+      value.some(
+        (tab) =>
+          typeof tab !== 'object' ||
+          tab === null ||
+          typeof tab.id !== 'string' ||
+          typeof tab.label !== 'string'
+      )
+    ) {
       throw new Error('钉固设置页面数据格式错误')
     }
     return value

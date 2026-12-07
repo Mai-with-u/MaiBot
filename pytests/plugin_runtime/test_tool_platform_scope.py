@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 from maibot_sdk.components import Action, ReplyExtension, Tool, collect_components
@@ -6,8 +7,9 @@ import pytest
 
 from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, ToolInvocation
 from src.plugin_runtime.component_query import ComponentQueryService
-from src.plugin_runtime.host.component_registry import ComponentRegistrationError, ComponentRegistry
+from src.plugin_runtime.host.component_registry import ComponentRegistrationError, ComponentRegistry, ToolEntry
 from src.plugin_runtime.protocol.envelope import ComponentDeclaration, RegisterPluginPayload
+from src.plugin_runtime.runner.manifest_validator import PluginManifest
 from src.plugin_runtime.runner.plugin_loader import PluginMeta
 from src.plugin_runtime.runner.runner_main import PluginRunner
 
@@ -39,6 +41,7 @@ def test_invalid_declarations_fail_registration(invalid):
 def test_platform_normalization_and_inventory():
     entries = registry([" Telegram ", "TELEGRAM", "qq"]).get_components_by_type("TOOL")
     restricted = next(entry for entry in entries if entry.name == "restricted")
+    assert isinstance(restricted, ToolEntry)
     assert restricted.platforms == {"telegram", "qq"}
     assert registry("telegram").get_components_by_type("TOOL", platform=" TELEGRAM ")
 
@@ -66,7 +69,7 @@ def _plugin_meta(instance, tmp_path):
         name="Test", version="1.0.0", plugin_type="extension", capabilities=[], plugin_dependency_ids=[],
         llm_provider_client_types=[],
     )
-    return PluginMeta("test.scope", "test.scope", str(tmp_path), instance, manifest)
+    return PluginMeta("test.scope", "test.scope", str(tmp_path), instance, cast(PluginManifest, manifest))
 
 
 @pytest.mark.asyncio
@@ -121,7 +124,9 @@ async def test_tool_scopes_survive_registration_and_control_invocation(monkeypat
         specs = service.get_llm_available_tool_specs(availability)
         assert ("group_tool" in specs) == expected
         if expected and declaration_style == "sdk":
-            assert set(specs["group_tool"].parameters_schema["properties"]) == {"message_id"}
+            schema = specs["group_tool"].parameters_schema
+            assert schema is not None
+            assert set(schema["properties"]) == {"message_id"}
         context = ToolExecutionContext(platform=platform, is_group_chat=is_group_chat, session_id=session_id)
         result = await service.invoke_tool_as_tool(ToolInvocation("group_tool"), context)
         assert result.success == expected
@@ -194,6 +199,7 @@ async def test_query_and_execution_enforce_scope(monkeypatch, platform):
         invoke_plugin=AsyncMock(return_value=SimpleNamespace(payload={"success": True, "result": {"success": True}})),
     )
     monkeypatch.setattr(service, "_iter_supervisors", lambda: [supervisor])
+    monkeypatch.setattr("src.files.service.get_file_service", lambda: SimpleNamespace(enabled=False, revoke=Mock()))
     availability = ToolAvailabilityContext(platform=platform) if platform is not None else None
     specs = service.get_llm_available_tool_specs(context=availability)
     assert ("restricted" in specs) == (platform in {None, "telegram"})
@@ -232,8 +238,11 @@ async def test_legacy_action_registers_with_warning_and_invokes_as_tool(monkeypa
     )
     service = ComponentQueryService()
     monkeypatch.setattr(service, "_iter_supervisors", lambda: [supervisor])
+    monkeypatch.setattr("src.files.service.get_file_service", lambda: SimpleNamespace(enabled=False, revoke=Mock()))
     spec = service.get_llm_available_tool_specs()["greet"]
-    assert spec.parameters_schema["properties"]["name"] == {"type": "string", "description": "称呼"}
+    schema = spec.parameters_schema
+    assert schema is not None
+    assert schema["properties"]["name"] == {"type": "string", "description": "称呼"}
 
     context = ToolExecutionContext(stream_id="stream-1", reasoning="打招呼")
     result = await service.invoke_tool_as_tool(ToolInvocation("greet", {"name": "麦麦"}), context)

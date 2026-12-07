@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { prepareUploadImage } from '@/lib/upload-image'
 
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 
 function bitmap(width: number, height: number) {
   const image = { width, height, close: vi.fn() }
@@ -11,10 +14,14 @@ function bitmap(width: number, height: number) {
 
 function encoder() {
   const context = { fillStyle: '', fillRect: vi.fn(), drawImage: vi.fn() }
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as unknown as CanvasRenderingContext2D)
-  const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(function (callback) {
-    callback(new Blob(['encoded'], { type: 'image/jpeg' }))
-  })
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
+    context as unknown as CanvasRenderingContext2D
+  )
+  const encode = vi
+    .spyOn(HTMLCanvasElement.prototype, 'toBlob')
+    .mockImplementation(function (callback) {
+      callback(new Blob(['encoded'], { type: 'image/jpeg' }))
+    })
   return { context, encode }
 }
 
@@ -22,7 +29,9 @@ describe('upload image preprocessing', () => {
   it('rejects excessive source pixels before allocating a canvas and releases the bitmap', async () => {
     const image = bitmap(12000, 12000)
     const create = vi.spyOn(document, 'createElement')
-    await expect(prepareUploadImage(new File(['source'], 'huge.png'), 4000)).rejects.toThrow('1 亿像素')
+    await expect(prepareUploadImage(new File(['source'], 'huge.png'), 4000)).rejects.toThrow(
+      '1 亿像素'
+    )
     expect(create).not.toHaveBeenCalled()
     expect(image.close).toHaveBeenCalledOnce()
   })
@@ -50,7 +59,9 @@ describe('upload image preprocessing', () => {
   it('compresses files over 20MiB without unnecessarily shrinking acceptable dimensions', async () => {
     bitmap(3000, 2000)
     const { context } = encoder()
-    const source = new File([new Uint8Array(20 * 1024 * 1024 + 1)], 'large.png', { type: 'image/png' })
+    const source = new File([new Uint8Array(20 * 1024 * 1024 + 1)], 'large.png', {
+      type: 'image/png',
+    })
     const result = await prepareUploadImage(source, 4000)
     expect(context.drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 3000, 2000)
     expect(result.file.size).toBeLessThan(20 * 1024 * 1024)

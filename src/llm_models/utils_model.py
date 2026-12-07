@@ -1108,7 +1108,8 @@ class LLMOrchestrator:
                     request=active_request,
                     response=response,
                 )
-                await asyncio.to_thread(mark_request_succeeded, active_request, response)
+                if active_request.trace_context is not None and active_request.trace_context.snapshot_path:
+                    await asyncio.to_thread(mark_request_succeeded, active_request, response)
                 if isinstance(active_request, ResponseRequest) and self.request_type in {
                     "maisaka.planner", "maisaka.context_compaction",
                 }:
@@ -1224,26 +1225,34 @@ class LLMOrchestrator:
 
                 # 特殊处理413，尝试压缩
                 data_uri_limit_bytes = self._extract_data_uri_limit_bytes(e)
-                if data_uri_limit_bytes is not None and can_retry_with_compression:
+                if (
+                    data_uri_limit_bytes is not None
+                    and can_retry_with_compression
+                    and isinstance(active_request, ResponseRequest)
+                ):
                     target_size = self._build_data_uri_retry_target_size(data_uri_limit_bytes)
                     logger.warning(
                         f"任务 '{task_display}' 的模型 '{model_info.name}' 返回 data URI 图片过大错误，"
                         f"检测到单项上限 {data_uri_limit_bytes} 字节，尝试压缩图片后重试..."
                     )
-                    compressed_messages = compress_messages(
+                    compressed_messages = await asyncio.to_thread(
+                        compress_messages,
                         active_request.context_items,
-                        img_target_size=target_size,
+                        target_size,
                     )
                     active_request = active_request.copy_with(context_items=compressed_messages)
                     await asyncio.to_thread(update_failed_request_attempt, e, status="retrying")
                     continue
 
-                if e.status_code == 413 and can_retry_with_compression:
+                if e.status_code == 413 and can_retry_with_compression and isinstance(active_request, ResponseRequest):
                     logger.warning(
                         f"任务 '{task_display}' 的模型 '{model_info.name}' 返回413请求体过大，尝试压缩后重试..."
                     )
                     # 压缩消息本身不消耗重试次数
-                    compressed_messages = compress_messages(active_request.context_items)
+                    compressed_messages = await asyncio.to_thread(
+                        compress_messages,
+                        active_request.context_items,
+                    )
                     active_request = active_request.copy_with(context_items=compressed_messages)
                     await asyncio.to_thread(update_failed_request_attempt, e, status="retrying")
                     continue
@@ -1399,6 +1408,7 @@ class LLMOrchestrator:
             last_model_name = model_info.name
             trace_context.model_attempt = 0
             context_items: List[ContextItem] = []
+            request: ClientRequest | None = None
             try:
                 if context_factory:
                     parameter_count = len(inspect.signature(context_factory).parameters)
@@ -1468,6 +1478,8 @@ class LLMOrchestrator:
 
             except ModelAttemptFailed as e:
                 last_exception = e.original_exception or e
+                if request is None:
+                    raise
                 if not has_request_snapshot(last_exception):
                     snapshot_path = await asyncio.to_thread(
                         save_failed_request_snapshot,

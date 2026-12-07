@@ -76,7 +76,9 @@ export function ScopedUserSelect({ label, selected, onChange }: Props) {
   for (const person of persons.data?.persons ?? []) {
     userOptions.set(person.user_id, {
       value: person.user_id,
-      description: Array.from(new Set([person.display_name, person.nickname].filter(Boolean))).join(' · '),
+      description: Array.from(new Set([person.display_name, person.nickname].filter(Boolean))).join(
+        ' · '
+      ),
     })
   }
   const normalizedPlatform = platform.trim().toLowerCase()

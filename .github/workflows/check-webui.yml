@@ -4,16 +4,21 @@ on:
   pull_request:
     paths:
       - "dashboard/**"
+      - ".github/actions/setup-dashboard/**"
       - ".github/workflows/check-webui.yml"
   push:
     branches:
       - main
       - dev
-      - r-dev
     paths:
       - "dashboard/**"
+      - ".github/actions/setup-dashboard/**"
       - ".github/workflows/check-webui.yml"
   workflow_dispatch:
+
+concurrency:
+  group: check-webui-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -23,15 +28,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.2.1"
+          persist-credentials: false
 
-      - name: Install dependencies
-        working-directory: dashboard
-        run: bash ../.github/scripts/install_dashboard_dependencies.sh
+      - name: Setup Dashboard (Bun + Cache)
+        uses: ./.github/actions/setup-dashboard
 
       - name: Type check
         working-directory: dashboard

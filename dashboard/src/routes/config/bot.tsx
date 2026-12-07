@@ -22,7 +22,12 @@ import { parse as parseToml } from 'smol-toml'
 import { DesktopPetCurrentTaskField } from '@/components/DesktopPetCurrentTaskField'
 import { DesktopPetSkinField } from '@/components/DesktopPetSkinField'
 import { DesktopPetSoundField } from '@/components/DesktopPetSoundField'
-import { AgentACPField, AgentConnectionSettings, AgentCustomArgs, AgentDesktopField } from '@/components/agent/AgentConnectionSettings'
+import {
+  AgentACPField,
+  AgentConnectionSettings,
+  AgentCustomArgs,
+  AgentDesktopField,
+} from '@/components/agent/AgentConnectionSettings'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import {
   AlertDialog,
@@ -49,6 +54,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
+import { useTheme } from '@/components/use-theme'
 import { CodeEditor } from '@/components/CodeEditor'
 import { DynamicConfigForm } from '@/components/dynamic-form'
 import { ConfigSectionDialog } from '@/components/dynamic-form/ConfigSectionDialog'
@@ -124,7 +130,7 @@ interface SubtabPane {
 
 // 主导出组件：包装 RestartProvider
 export function BotConfigPage() {
-  const search = useRouterState({ select: state => state.location.searchStr })
+  const search = useRouterState({ select: (state) => state.location.searchStr })
   if (new URLSearchParams(search).get('mode') === 'common') return <CommonSettings />
   return (
     <RestartProvider>
@@ -136,6 +142,7 @@ export function BotConfigPage() {
 // 内部实现组件
 function BotConfigPageContent() {
   const navigate = useNavigate()
+  const { themeConfig } = useTheme()
   const { pinnedTabs, togglePin } = usePinnedConfigTabs()
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -171,14 +178,17 @@ function BotConfigPageContent() {
       setEditMode(mode)
     } else {
       setEditMode('detail')
-      if (tab && configSchema && buildTabGroupsFromSchema(configSchema).some((item) => item.id === tab)) {
+      if (
+        tab &&
+        configSchema &&
+        buildTabGroupsFromSchema(configSchema).some((item) => item.id === tab)
+      ) {
         setActiveConfigTab(tab)
       }
     }
   }, [configSchema, hasUnsavedChanges, routeSearch])
 
   const [sectionValues, setSectionValues] = useState<Record<string, ConfigSectionData | null>>({})
-
 
   // 用于标记初始加载和配置缓存
   const initialLoadRef = useRef(true)
@@ -609,7 +619,11 @@ function BotConfigPageContent() {
     try {
       await runWithAutoSaveBarrier(() => updateBotConfig(configToSave))
     } catch (error) {
-      toast({ title: '保存人设失败', description: (error as Error).message, variant: 'destructive' })
+      toast({
+        title: '保存人设失败',
+        description: (error as Error).message,
+        variant: 'destructive',
+      })
     }
   }
 
@@ -618,6 +632,12 @@ function BotConfigPageContent() {
     if (!configSchema) return []
     return buildTabGroupsFromSchema(configSchema)
   }, [configSchema])
+  const visiblePinnedTabs =
+    editMode === 'detail'
+      ? pinnedTabs
+          .map((pinned) => tabGroups.find((tab) => tab.id === pinned.id))
+          .filter((tab): tab is TabGroup => tab !== undefined)
+      : []
 
   useEffect(() => {
     if (!searchFieldPath) {
@@ -639,6 +659,14 @@ function BotConfigPageContent() {
     [triggerAutoSave]
   )
 
+  if (!loading && editMode === 'detail') {
+    if (tabGroups.length === 0) {
+      if (activeConfigTab !== '') setActiveConfigTab('')
+    } else if (!tabGroups.some((tab) => tab.id === activeConfigTab)) {
+      setActiveConfigTab(tabGroups[0].id)
+    }
+  }
+
   if (loading) {
     return (
       <ScrollArea className="h-full">
@@ -658,23 +686,39 @@ function BotConfigPageContent() {
       viewportClassName="max-lg:h-auto max-lg:!overflow-visible max-lg:overscroll-auto"
       scrollbars="vertical"
     >
-      <div className={cn('max-w-full p-4 sm:p-6', editMode === 'detail' ? 'space-y-2' : 'space-y-4 sm:space-y-6')}>
+      <div
+        className={cn(
+          'max-w-full p-4 sm:p-6',
+          editMode === 'detail' ? 'space-y-2' : 'space-y-4 sm:space-y-6'
+        )}
+      >
         {/* 透明吸顶容器只承载独立控件，避免滚动时把整条页面纹理带到内容上方。 */}
-        <div data-config-section-navigation="true" className="sticky top-0 z-20 flex min-w-0 flex-col gap-3 py-2 lg:flex-row lg:items-center">
+        <div
+          data-config-section-navigation="true"
+          className="sticky top-0 z-20 flex min-w-0 flex-col gap-3 py-2 lg:flex-row lg:items-center"
+        >
           <div className="flex w-full min-w-0 items-center gap-3 max-lg:hidden lg:flex-1">
             {editMode === 'detail' && tabGroups.length > 0 && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <Button variant="outline" className="group shrink-0 gap-1.5 text-base font-semibold ![background-image:none]" aria-label="选择设置页面">
-                    {tabGroups.find((tab) => tab.id === activeConfigTab)?.label ?? tabGroups[0].label}
+                  <Button
+                    variant="outline"
+                    className="group shrink-0 gap-1.5 ![background-image:none] text-base font-semibold"
+                    aria-label="选择设置页面"
+                  >
+                    {tabGroups.find((tab) => tab.id === activeConfigTab)?.label ??
+                      tabGroups[0].label}
                     <ChevronDown
                       strokeWidth={1.75}
-                      className="size-3.5 shrink-0 text-muted-foreground/75 transition-transform duration-150 group-data-[state=open]:rotate-180"
+                      className="text-muted-foreground/75 size-3.5 shrink-0 transition-transform duration-150 group-data-[state=open]:rotate-180"
                       aria-hidden="true"
                     />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" className="flex max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-40 flex-col gap-2 overflow-y-auto p-2 ![background-image:none]">
+                <DropdownMenuContent
+                  align="start"
+                  className="flex max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-40 flex-col gap-2 overflow-y-auto ![background-image:none] p-2"
+                >
                   {tabGroups.map((tab) => {
                     const pinned = pinnedTabs.some((item) => item.id === tab.id)
                     const PinIcon = pinned ? PinOff : Pin
@@ -686,7 +730,7 @@ function BotConfigPageContent() {
                         data-config-section-menu-row="true"
                         className={cn(
                           buttonVariants({ variant: 'outline' }),
-                          'w-full shrink-0 justify-start gap-1 px-2 text-base font-semibold ![background-image:none]'
+                          'w-full shrink-0 justify-start gap-1 ![background-image:none] px-2 text-base font-semibold'
                         )}
                       >
                         <DropdownMenuItem
@@ -702,7 +746,7 @@ function BotConfigPageContent() {
                             aria-pressed={pinned}
                             title={pinLabel}
                             className={cn(
-                              'flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-0 shadow-none hover:text-primary focus:text-primary',
+                              'hover:text-primary focus:text-primary flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-0 shadow-none',
                               pinned ? 'text-primary' : 'text-muted-foreground/60'
                             )}
                           >
@@ -714,7 +758,9 @@ function BotConfigPageContent() {
                           className="min-w-0 flex-1 cursor-pointer self-stretch px-1 text-base font-semibold"
                         >
                           {tab.label}
-                          {activeConfigTab === tab.id && <Check className="ml-auto h-4 w-4" aria-hidden="true" />}
+                          {activeConfigTab === tab.id && (
+                            <Check className="ml-auto h-4 w-4" aria-hidden="true" />
+                          )}
                         </DropdownMenuItem>
                       </div>
                     )
@@ -724,7 +770,7 @@ function BotConfigPageContent() {
                     onSelect={() => void handleModeChange('common')}
                     className={cn(
                       buttonVariants({ variant: 'outline' }),
-                      'w-full shrink-0 cursor-pointer justify-start text-base font-semibold ![background-image:none]'
+                      'w-full shrink-0 cursor-pointer justify-start ![background-image:none] text-base font-semibold'
                     )}
                   >
                     公共设置
@@ -732,41 +778,57 @@ function BotConfigPageContent() {
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
-            {editMode === 'detail' &&
-              (() => {
-                const resolvedPinnedTabs = pinnedTabs
-                  .map((pinned) => tabGroups.find((item) => item.id === pinned.id))
-                  .filter((tab): tab is TabGroup => Boolean(tab))
-                if (resolvedPinnedTabs.length === 0) return null
-                return (
-                  <div
-                    data-config-pinned-tabs-frame="true"
-                    className="min-w-0 flex-1 overflow-hidden"
+            {visiblePinnedTabs.length > 0 && (
+              <div data-config-pinned-tabs-frame="true" className="min-w-0 flex-1 overflow-hidden">
+                {themeConfig.dashboardStyle === 'millennium' ? (
+                  <nav
+                    aria-label="钉固的设置页面"
+                    className="flex items-center gap-2 overflow-x-auto px-2 py-1.5"
                   >
-                    <PillNav
-                      as="nav"
-                      variant="pill"
-                      size="sm"
-                      scrollable
-                      ariaLabel="钉固的设置页面"
-                      value={activeConfigTab}
-                      onChange={setActiveConfigTab}
-                      options={resolvedPinnedTabs.map((tab) => ({
-                        value: tab.id,
-                        label: tab.label,
-                      }))}
-                      className="max-w-full"
-                      itemClassName="text-sm font-semibold"
-                    />
-                  </div>
-                )
-              })()}
+                    {visiblePinnedTabs.map((tab) => (
+                      <Button
+                        key={tab.id}
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        aria-pressed={activeConfigTab === tab.id}
+                        className="shrink-0 text-sm font-semibold"
+                        onClick={() => setActiveConfigTab(tab.id)}
+                      >
+                        {tab.label}
+                      </Button>
+                    ))}
+                  </nav>
+                ) : (
+                  <PillNav
+                    as="nav"
+                    variant="pill"
+                    size="sm"
+                    scrollable
+                    ariaLabel="钉固的设置页面"
+                    value={activeConfigTab}
+                    onChange={setActiveConfigTab}
+                    options={visiblePinnedTabs.map((tab) => ({ value: tab.id, label: tab.label }))}
+                    className="max-w-full"
+                    itemClassName="text-sm font-semibold"
+                  />
+                )}
+              </div>
+            )}
           </div>
           {/* 模式页签与刷新、更多按钮保持同一行，桌面端靠右。 */}
           <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:justify-end lg:w-auto lg:shrink-0">
             {editMode === 'detail' && activeConfigTab !== 'bot' && (
-              <label htmlFor="advanced-settings" className="flex h-9 w-full shrink-0 cursor-pointer items-center gap-2 self-center px-2 text-sm font-semibold sm:w-auto">
-                <Switch id="advanced-settings" checked={advancedVisible} onCheckedChange={setAdvancedVisible} aria-label="高级设置" />
+              <label
+                htmlFor="advanced-settings"
+                className="flex h-9 w-full shrink-0 cursor-pointer items-center gap-2 self-center px-2 text-sm font-semibold sm:w-auto"
+              >
+                <Switch
+                  id="advanced-settings"
+                  checked={advancedVisible}
+                  onCheckedChange={setAdvancedVisible}
+                  aria-label="高级设置"
+                />
                 高级设置
               </label>
             )}
@@ -846,7 +908,7 @@ function BotConfigPageContent() {
           {editMode === 'detail' && tabGroups.length > 0 && (
             <div
               data-mobile-pill-nav="true"
-              className="-mx-4 flex items-center gap-2 overflow-x-auto px-4 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden lg:hidden"
+              className="-mx-4 flex items-center gap-2 overflow-x-auto px-4 pb-1 [scrollbar-width:none] lg:hidden [&::-webkit-scrollbar]:hidden"
             >
               <PillNav
                 as="nav"
@@ -1034,7 +1096,7 @@ function ConfigTabsExpandButton({ expanded, onClick }: { expanded: boolean; onCl
   return (
     <button
       type="button"
-      className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center self-center border-0 bg-transparent p-0 text-foreground transition-colors hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+      className="text-foreground hover:text-primary focus-visible:outline-ring inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center self-center border-0 bg-transparent p-0 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
       aria-label={expanded ? '收起设置栏目' : '展开更多设置栏目'}
       aria-expanded={expanded}
       title={expanded ? '收起设置栏目' : '展开更多设置栏目'}
@@ -1043,7 +1105,10 @@ function ConfigTabsExpandButton({ expanded, onClick }: { expanded: boolean; onCl
       <ChevronRight
         aria-hidden="true"
         strokeWidth={3.5}
-        className={cn('h-6 w-6 motion-safe:transition-transform motion-safe:duration-300', expanded && 'rotate-180')}
+        className={cn(
+          'h-6 w-6 motion-safe:transition-transform motion-safe:duration-300',
+          expanded && 'rotate-180'
+        )}
       />
     </button>
   )
@@ -1071,22 +1136,20 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
   const [chatScope, setChatScope] = useState<'group' | 'private'>('group')
   const [experimentalNoticeOpen, setExperimentalNoticeOpen] = useState(
     () =>
-      initialActiveTab === 'experimental' &&
+      (activeTab === 'experimental' || initialActiveTab === 'experimental') &&
       localStorage.getItem(EXPERIMENTAL_FEATURES_NOTICE_DISMISSED_KEY) !== 'true'
   )
-  const scrolledSearchFieldRef = useRef('')
-
-  useEffect(() => {
-    if (!tabGroups.some((tab) => tab.id === activeTab)) {
-      setActiveTab(tabGroups[0]?.id ?? '')
-    }
+  const [seenActiveTab, setSeenActiveTab] = useState(activeTab)
+  if (seenActiveTab !== activeTab) {
+    setSeenActiveTab(activeTab)
     if (
       activeTab === 'experimental' &&
       localStorage.getItem(EXPERIMENTAL_FEATURES_NOTICE_DISMISSED_KEY) !== 'true'
     ) {
       setExperimentalNoticeOpen(true)
     }
-  }, [activeTab, tabGroups, setActiveTab])
+  }
+  const scrolledSearchFieldRef = useRef('')
 
   useEffect(() => {
     if (!searchFieldPath) {
@@ -1102,13 +1165,18 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
     const frameId = window.requestAnimationFrame(() => {
       setActiveTab(targetTab.id)
       setAdvancedVisible(true)
-      if (searchFieldPath === 'personality.multiple_probability' || searchFieldPath === 'personality.multiple_reply_style') {
+      if (
+        searchFieldPath === 'personality.multiple_probability' ||
+        searchFieldPath === 'personality.multiple_reply_style'
+      ) {
         setAlternateStylesOpen(true)
       }
 
-      const chatField = configSchema?.nested?.chat && collectChatSettings(configSchema.nested.chat).find(
-        ({ path, field }) => ['chat', ...path, field.name].join('.') === searchFieldPath
-      )
+      const chatField =
+        configSchema?.nested?.chat &&
+        collectChatSettings(configSchema.nested.chat).find(
+          ({ path, field }) => ['chat', ...path, field.name].join('.') === searchFieldPath
+        )
       const chatLayout = chatField?.field['x-chat-settings']
       if (chatLayout && chatLayout.scope !== 'common') setChatScope(chatLayout.scope)
       if (chatLayout?.dialog) setOpenConfigDialog(searchFieldPath)
@@ -1152,7 +1220,14 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
         window.cancelAnimationFrame(nestedFrameId)
       }
     }
-  }, [activeSubtabByGroup, activeTab, advancedVisible, alternateStylesOpen, openConfigDialog, searchFieldPath])
+  }, [
+    activeSubtabByGroup,
+    activeTab,
+    advancedVisible,
+    alternateStylesOpen,
+    openConfigDialog,
+    searchFieldPath,
+  ])
 
   if (tabGroups.length === 0 || !configSchema?.nested) {
     return null
@@ -1174,19 +1249,20 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
     setHasUnsavedChanges(true)
   }
 
-  const renderChatSettings = (quick = false) => configSchema.nested?.chat ? (
-    <ChatSettings
-      schema={configSchema.nested.chat}
-      values={sectionValues.chat ?? {}}
-      onChange={(path, value) => updateSectionValueByPath('chat', path, value)}
-      scope={chatScope}
-      onScopeChange={setChatScope}
-      advancedVisible={advancedVisible}
-      quick={quick}
-      openDialog={openConfigDialog}
-      onDialogChange={setOpenConfigDialog}
-    />
-  ) : null
+  const renderChatSettings = (quick = false) =>
+    configSchema.nested?.chat ? (
+      <ChatSettings
+        schema={configSchema.nested.chat}
+        values={sectionValues.chat ?? {}}
+        onChange={(path, value) => updateSectionValueByPath('chat', path, value)}
+        scope={chatScope}
+        onScopeChange={setChatScope}
+        advancedVisible={advancedVisible}
+        quick={quick}
+        openDialog={openConfigDialog}
+        onDialogChange={setOpenConfigDialog}
+      />
+    ) : null
 
   const identityFieldNames = new Set(['nickname', 'alias_names'])
   const basicChatPromptFieldNames = new Set(['group_chat_prompt', 'private_chat_prompts'])
@@ -1196,28 +1272,34 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
   const hasPersonalitySchema = Boolean(personalitySchema)
   const alternateStyleFieldNames = ['multiple_probability', 'multiple_reply_style']
   // 备用风格集中放在表达风格后的浮层中，不再依赖全局高级设置。
-  const alternateStyleSchema: ConfigSchema | null = personalitySchema ? {
-    ...personalitySchema,
-    fields: alternateStyleFieldNames.flatMap((name) => {
-      const field = personalitySchema.fields.find((item) => item.name === name)
-      return field ? [{ ...field, advanced: false }] : []
-    }),
-    nested: {},
-  } : null
-  const identitySchema: ConfigSchema | null = botSchema ? {
-    ...botSchema,
-    fields: botSchema.fields
-      .filter((field) => identityFieldNames.has(field.name))
-      .map((field) => ({ ...field, advanced: false, 'x-row': 'bot-identity' })),
-    nested: {},
-  } : null
-  const basicChatPromptSchema: ConfigSchema | null = replyStyleSchema ? {
-    ...replyStyleSchema,
-    fields: replyStyleSchema.fields
-      .filter((field) => basicChatPromptFieldNames.has(field.name))
-      .map((field) => ({ ...field, advanced: false })),
-    nested: {},
-  } : null
+  const alternateStyleSchema: ConfigSchema | null = personalitySchema
+    ? {
+        ...personalitySchema,
+        fields: alternateStyleFieldNames.flatMap((name) => {
+          const field = personalitySchema.fields.find((item) => item.name === name)
+          return field ? [{ ...field, advanced: false }] : []
+        }),
+        nested: {},
+      }
+    : null
+  const identitySchema: ConfigSchema | null = botSchema
+    ? {
+        ...botSchema,
+        fields: botSchema.fields
+          .filter((field) => identityFieldNames.has(field.name))
+          .map((field) => ({ ...field, advanced: false, 'x-row': 'bot-identity' })),
+        nested: {},
+      }
+    : null
+  const basicChatPromptSchema: ConfigSchema | null = replyStyleSchema
+    ? {
+        ...replyStyleSchema,
+        fields: replyStyleSchema.fields
+          .filter((field) => basicChatPromptFieldNames.has(field.name))
+          .map((field) => ({ ...field, advanced: false })),
+        nested: {},
+      }
+    : null
   // 基础页提供常用记忆开关，仍通过记忆配置的原始路径读写。
   const basicMemoryFields = [
     { section: 'plugin', name: 'enabled', label: '启用记忆系统' },
@@ -1230,10 +1312,12 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
     if (!schema || !field) {
       return []
     }
-    return [{
-      section,
-      schema: { ...schema, fields: [{ ...field, label, advanced: false }], nested: {} },
-    }]
+    return [
+      {
+        section,
+        schema: { ...schema, fields: [{ ...field, label, advanced: false }], nested: {} },
+      },
+    ]
   })
   const sectionLeadingContent = {
     personality: (
@@ -1241,10 +1325,14 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
         <PersonalityProfiles
           values={{
             ...sectionValues.personality,
-            group_chat_prompt: (sectionValues.chat?.reply_style as ConfigSectionData)?.group_chat_prompt,
-            private_chat_prompts: (sectionValues.chat?.reply_style as ConfigSectionData)?.private_chat_prompts,
+            group_chat_prompt: (sectionValues.chat?.reply_style as ConfigSectionData)
+              ?.group_chat_prompt,
+            private_chat_prompts: (sectionValues.chat?.reply_style as ConfigSectionData)
+              ?.private_chat_prompts,
           }}
-          onChange={(value) => { void onPersonalityChange(value) }}
+          onChange={(value) => {
+            void onPersonalityChange(value)
+          }}
         />
         {identitySchema && (
           <DynamicConfigForm
@@ -1263,7 +1351,9 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
     personality: (
       <GlobalLearningSettings
         values={sectionValues}
-        sections={(['expression', 'jargon'] as const).filter((section) => configSchema.nested?.[section])}
+        sections={(['expression', 'jargon'] as const).filter(
+          (section) => configSchema.nested?.[section]
+        )}
         onChange={(section, rules) => updateSectionValueByPath(section, ['learning_list'], rules)}
       />
     ),
@@ -1278,7 +1368,7 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
                 备用表达风格
                 <ChevronDown
                   strokeWidth={1.75}
-                  className="size-3.5 shrink-0 text-muted-foreground/75 transition-transform duration-150 group-data-[state=open]:rotate-180"
+                  className="text-muted-foreground/75 size-3.5 shrink-0 transition-transform duration-150 group-data-[state=open]:rotate-180"
                   aria-hidden="true"
                 />
               </Button>
@@ -1302,7 +1392,9 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
           <DynamicConfigForm
             schema={basicChatPromptSchema}
             values={(sectionValues.chat?.reply_style as ConfigSectionData) ?? {}}
-            onChange={(field, value) => updateSectionValueByPath('chat', ['reply_style', field], value)}
+            onChange={(field, value) =>
+              updateSectionValueByPath('chat', ['reply_style', field], value)
+            }
             basePath="chat.reply_style"
             hooks={fieldHooks}
             advancedVisible={advancedVisible}
@@ -1315,14 +1407,22 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
   // 仅调整展示归属，身份信息与聊天提示词仍通过原配置路径读写。
   const getDisplaySectionSchema = (sectionName: string, schema: ConfigSchema): ConfigSchema => {
     if (sectionName === 'bot' && configSchema.nested?.personality) {
-      return { ...schema, fields: schema.fields.filter((field) => !identityFieldNames.has(field.name)) }
+      return {
+        ...schema,
+        fields: schema.fields.filter((field) => !identityFieldNames.has(field.name)),
+      }
     }
     if (sectionName === 'personality') {
       return {
         ...schema,
         uiLabel: '身份与人格',
-        fields: schema.fields.filter((field) => ![...alternateStyleFieldNames, 'profiles', 'selected_profile'].includes(field.name)),
-        nested: Object.fromEntries(Object.entries(schema.nested ?? {}).filter(([name]) => name !== 'profiles')),
+        fields: schema.fields.filter(
+          (field) =>
+            ![...alternateStyleFieldNames, 'profiles', 'selected_profile'].includes(field.name)
+        ),
+        nested: Object.fromEntries(
+          Object.entries(schema.nested ?? {}).filter(([name]) => name !== 'profiles')
+        ),
       }
     }
     if (sectionName === 'chat' && replyStyleSchema) {
@@ -1336,9 +1436,10 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
             uiSubLabel: '聊天流prompt',
             uiPresentation: CONFIG_DIALOG_SECTIONS.has('chat.reply_style') ? 'dialog' : 'tab',
             uiAdvanced: false,
-            fields: replyStyleSchema.fields.filter((field) =>
-              !field['x-chat-settings'] &&
-              (!hasPersonalitySchema || !basicChatPromptFieldNames.has(field.name))
+            fields: replyStyleSchema.fields.filter(
+              (field) =>
+                !field['x-chat-settings'] &&
+                (!hasPersonalitySchema || !basicChatPromptFieldNames.has(field.name))
             ),
           },
         },
@@ -1391,7 +1492,11 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
 
     const renderSectionGroupContent = (sectionEntries: Array<readonly [string, ConfigSchema]>) => {
       const [firstEntry] = sectionEntries
-      if (sectionEntries.length === 1 && firstEntry && ['jargon', 'emoji'].includes(firstEntry[0])) {
+      if (
+        sectionEntries.length === 1 &&
+        firstEntry &&
+        ['jargon', 'emoji'].includes(firstEntry[0])
+      ) {
         const [sectionName, schema] = firstEntry
         return (
           <div className="space-y-3">
@@ -1455,7 +1560,8 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
         ? getObjectSubcategoryEntries(sectionSchema)
         : []
       const subcategoryEntries = allSubcategoryEntries.filter(
-        ([, schema]) => sectionName !== 'chat' || !schema.fields.every((field) => field['x-chat-settings'])
+        ([, schema]) =>
+          sectionName !== 'chat' || !schema.fields.every((field) => field['x-chat-settings'])
       )
       const subcategoryNames = new Set(
         allSubcategoryEntries.map(([subcategoryName]) => subcategoryName)
@@ -1475,11 +1581,15 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
           label: sectionSchema.uiRootSubLabel || getSubtabLabel(sectionSchema, sectionName),
           content: (
             <div className="space-y-3">
-              {sectionName === 'chat' ? renderChatSettings() : (
+              {sectionName === 'chat' ? (
+                renderChatSettings()
+              ) : (
                 <DynamicConfigForm
                   schema={rootSchema}
                   values={sectionValue}
-                  onChange={(fieldPath, value) => updateSectionValueByPath(sectionName, fieldPath.split('.'), value)}
+                  onChange={(fieldPath, value) =>
+                    updateSectionValueByPath(sectionName, fieldPath.split('.'), value)
+                  }
                   basePath={sectionName}
                   hooks={fieldHooks}
                   advancedVisible={advancedVisible}
@@ -1580,13 +1690,19 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
         }
       >
         {hasSubtabBar && (
-          <DashboardFolderTabBar data-config-page-folder-tabs="true" data-config-bot-subtab-list="true">
+          <DashboardFolderTabBar
+            data-config-page-folder-tabs="true"
+            data-config-bot-subtab-list="true"
+          >
             {visibleSubtabPanes.map((pane) => (
               <TabsTrigger
                 key={pane.id}
                 value={pane.id}
                 data-config-bot-extra-tab={pane.advanced ? 'true' : undefined}
-                className={cn(pane.advanced && 'motion-safe:animate-[config-tab-enter_var(--motion-duration-normal)_var(--motion-ease)_both]')}
+                className={cn(
+                  pane.advanced &&
+                    'motion-safe:animate-[config-tab-enter_var(--motion-duration-normal)_var(--motion-ease)_both]'
+                )}
               >
                 {pane.label}
               </TabsTrigger>
@@ -1601,19 +1717,28 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
           const content = (
             <>
               {pane.content}
-              {visibleDialogPanes.filter((dialog) => dialog.id.startsWith(`${pane.id}.`)).map((dialog) => (
-                <div key={dialog.id} className="mt-3">
-                  <ConfigSectionDialog label={dialog.label} open={openConfigDialog === dialog.id}
-                    onOpenChange={(open) => setOpenConfigDialog(open ? dialog.id : null)}>
-                    {dialog.content}
-                  </ConfigSectionDialog>
-                </div>
-              ))}
+              {visibleDialogPanes
+                .filter((dialog) => dialog.id.startsWith(`${pane.id}.`))
+                .map((dialog) => (
+                  <div key={dialog.id} className="mt-3">
+                    <ConfigSectionDialog
+                      label={dialog.label}
+                      open={openConfigDialog === dialog.id}
+                      onOpenChange={(open) => setOpenConfigDialog(open ? dialog.id : null)}
+                    >
+                      {dialog.content}
+                    </ConfigSectionDialog>
+                  </div>
+                ))}
             </>
           )
           return (
             <TabsContent key={pane.id} value={pane.id} className="mt-0">
-              {hasSubtabBar ? <DashboardFolderPanel className="p-4">{content}</DashboardFolderPanel> : content}
+              {hasSubtabBar ? (
+                <DashboardFolderPanel className="p-4">{content}</DashboardFolderPanel>
+              ) : (
+                content
+              )}
             </TabsContent>
           )
         })}
@@ -1625,7 +1750,10 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
     const tabNestedEntries = tab.sections
       .map((sectionName) => {
         const schema = configSchema.nested?.[sectionName]
-        return [sectionName, schema ? getDisplaySectionSchema(sectionName, schema) : undefined] as const
+        return [
+          sectionName,
+          schema ? getDisplaySectionSchema(sectionName, schema) : undefined,
+        ] as const
       })
       .filter((entry): entry is readonly [string, ConfigSchema] => Boolean(entry[1]))
 
@@ -1643,7 +1771,9 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
         <CapabilitySettings
           schemas={Object.fromEntries(tabNestedEntries)}
           values={sectionValues}
-          onChange={(sectionName, path, value) => updateSectionValueByPath(sectionName, path, value)}
+          onChange={(sectionName, path, value) =>
+            updateSectionValueByPath(sectionName, path, value)
+          }
           advancedVisible={advancedVisible}
         />
       )
@@ -1687,8 +1817,8 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
         {tab.id === 'bot' && renderChatSettings(true)}
         {tab.id === 'bot' && basicMemoryFields.length > 0 && (
           <Card>
-            <CardHeader className="border-b border-border/50 pb-3">
-              <CardTitle className="text-base text-primary">记忆</CardTitle>
+            <CardHeader className="border-border/50 border-b pb-3">
+              <CardTitle className="text-primary text-base">记忆</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3 pt-3">
               {basicMemoryFields.map(({ section, schema }) => (
@@ -1696,7 +1826,9 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
                   key={section}
                   schema={schema}
                   values={(sectionValues.a_memorix?.[section] as ConfigSectionData) ?? {}}
-                  onChange={(field, value) => updateSectionValueByPath('a_memorix', [section, field], value)}
+                  onChange={(field, value) =>
+                    updateSectionValueByPath('a_memorix', [section, field], value)
+                  }
                   basePath={`a_memorix.${section}`}
                   hooks={fieldHooks}
                 />
@@ -1709,41 +1841,43 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
   }
 
   return (
-    <MemorySwitchProvider memoryEnabled={(sectionValues.a_memorix?.plugin as ConfigSectionData)?.enabled === true}>
-    <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
-      {tabGroups.map((tab) => (
-        <TabsContent
-          key={tab.id}
-          value={tab.id}
-          className="space-y-4 motion-safe:animate-[config-tab-content-enter_var(--motion-duration-fast)_var(--motion-ease)_both]"
-        >
-          {renderTabContent(tab)}
-        </TabsContent>
-      ))}
-      <AlertDialog
-        open={experimentalNoticeOpen}
-        onOpenChange={(open) => {
-          if (open) {
-            setExperimentalNoticeOpen(true)
-            return
-          }
+    <MemorySwitchProvider
+      memoryEnabled={(sectionValues.a_memorix?.plugin as ConfigSectionData)?.enabled === true}
+    >
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
+        {tabGroups.map((tab) => (
+          <TabsContent
+            key={tab.id}
+            value={tab.id}
+            className="space-y-4 motion-safe:animate-[config-tab-content-enter_var(--motion-duration-fast)_var(--motion-ease)_both]"
+          >
+            {renderTabContent(tab)}
+          </TabsContent>
+        ))}
+        <AlertDialog
+          open={experimentalNoticeOpen}
+          onOpenChange={(open) => {
+            if (open) {
+              setExperimentalNoticeOpen(true)
+              return
+            }
 
-          dismissExperimentalNotice()
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>实验性功能</AlertDialogTitle>
-            <AlertDialogDescription className="leading-6">
-              实验性功能指的是尚未完善、并不适用于所有麦麦、用于测试、可能移除，或可能具有有趣效果的功能选项。请斟酌开启，遇见预料之外的问题时，优先关闭实验性功能看看。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogAction onClick={dismissExperimentalNotice}>我知道了</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </Tabs>
+            dismissExperimentalNotice()
+          }}
+        >
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>实验性功能</AlertDialogTitle>
+              <AlertDialogDescription className="leading-6">
+                实验性功能指的是尚未完善、并不适用于所有麦麦、用于测试、可能移除，或可能具有有趣效果的功能选项。请斟酌开启，遇见预料之外的问题时，优先关闭实验性功能看看。
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogAction onClick={dismissExperimentalNotice}>我知道了</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </Tabs>
     </MemorySwitchProvider>
   )
 }

@@ -206,10 +206,10 @@ export function ProviderResponseTimeline({ response }: { response: ProviderRespo
                 className="bg-background/75 space-y-2 rounded-md border p-2.5 sm:p-3"
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-muted-foreground text-xs font-medium tabular-nums">#{index + 1}</span>
-                  <Badge variant="secondary">
-                    {getProviderItemTypeLabel(itemType)}
-                  </Badge>
+                  <span className="text-muted-foreground text-xs font-medium tabular-nums">
+                    #{index + 1}
+                  </span>
+                  <Badge variant="secondary">{getProviderItemTypeLabel(itemType)}</Badge>
                   {itemType && (
                     <span className="text-muted-foreground font-mono text-xs">{itemType}</span>
                   )}

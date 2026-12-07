@@ -14,7 +14,13 @@ interface ChatStreamSelectProps {
 }
 
 /** 显示真实会话名称，配置中只存储 Host 已有的 session_id。 */
-export function ChatStreamSelect({ value, onChange, multiple = true, disabled, placeholder }: ChatStreamSelectProps) {
+export function ChatStreamSelect({
+  value,
+  onChange,
+  multiple = true,
+  disabled,
+  placeholder,
+}: ChatStreamSelectProps) {
   const [manualId, setManualId] = useState('')
   const [inputError, setInputError] = useState('')
   const streams = useQuery({
@@ -22,9 +28,18 @@ export function ChatStreamSelect({ value, onChange, multiple = true, disabled, p
     queryFn: getAllChatStreams,
     staleTime: 60_000,
   })
-  const options = (streams.data ?? []).map(stream => ({
+  const options = (streams.data ?? []).map((stream) => ({
     value: stream.session_id,
-    label: [stream.display_name, stream.platform, stream.target_id, stream.chat_type === 'group' ? '群聊' : '私聊', stream.account_id, stream.scope].filter(Boolean).join(' · '),
+    label: [
+      stream.display_name,
+      stream.platform,
+      stream.target_id,
+      stream.chat_type === 'group' ? '群聊' : '私聊',
+      stream.account_id,
+      stream.scope,
+    ]
+      .filter(Boolean)
+      .join(' · '),
   }))
 
   function addManualId() {
@@ -44,11 +59,16 @@ export function ChatStreamSelect({ value, onChange, multiple = true, disabled, p
         return
       }
       const [platform, targetId, type] = parts
-      const matches = streams.data.filter(stream =>
-        stream.platform === platform && stream.target_id === targetId && stream.chat_type === type
+      const matches = streams.data.filter(
+        (stream) =>
+          stream.platform === platform && stream.target_id === targetId && stream.chat_type === type
       )
       if (matches.length !== 1) {
-        setInputError(matches.length ? '匹配到多个账号的聊天流，请在下拉菜单中选择具体会话。' : '未找到该聊天流，请检查平台、目标 ID 和类型。')
+        setInputError(
+          matches.length
+            ? '匹配到多个账号的聊天流，请在下拉菜单中选择具体会话。'
+            : '未找到该聊天流，请检查平台、目标 ID 和类型。'
+        )
         return
       }
       id = matches[0].session_id
@@ -74,27 +94,41 @@ export function ChatStreamSelect({ value, onChange, multiple = true, disabled, p
           placeholder="qq:123456:group 或聊天流 ID"
           value={manualId}
           disabled={disabled}
-          onChange={event => {
+          onChange={(event) => {
             setManualId(event.target.value)
             setInputError('')
           }}
-          onKeyDown={event => {
+          onKeyDown={(event) => {
             if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
               event.preventDefault()
               addManualId()
             }
           }}
         />
-        <Button type="button" variant="outline" disabled={disabled || !manualId.trim()} onClick={addManualId}>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={disabled || !manualId.trim()}
+          onClick={addManualId}
+        >
           {multiple ? '添加' : '使用'}
         </Button>
       </div>
-      <p className="text-xs text-muted-foreground">支持 platform:id:type，如 qq:123456:group（群聊）或 qq:123456:private（私聊），也可用空格或逗号分隔。</p>
-      {inputError && <p role="alert" className="text-xs text-destructive">{inputError}</p>}
+      <p className="text-muted-foreground text-xs">
+        支持 platform:id:type，如 qq:123456:group（群聊）或
+        qq:123456:private（私聊），也可用空格或逗号分隔。
+      </p>
+      {inputError && (
+        <p role="alert" className="text-destructive text-xs">
+          {inputError}
+        </p>
+      )}
       {streams.isError && (
-        <p role="alert" className="text-xs text-destructive">
+        <p role="alert" className="text-destructive text-xs">
           聊天流加载失败：{streams.error.message}
-          <Button type="button" variant="link" size="sm" onClick={() => void streams.refetch()}>重试</Button>
+          <Button type="button" variant="link" size="sm" onClick={() => void streams.refetch()}>
+            重试
+          </Button>
         </p>
       )}
     </div>

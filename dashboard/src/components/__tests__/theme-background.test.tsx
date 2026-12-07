@@ -246,7 +246,10 @@ describe('ThemeProvider', () => {
     fireEvent.click(screen.getByRole('button', { name: '预览千禧' }))
     expect(screen.getByTestId('theme-state')).toHaveTextContent('system:light:millennium')
     expect(document.documentElement.dataset.dashboardStyle).toBe('millennium')
-    expect(mocks.applyThemePipeline).toHaveBeenLastCalledWith(expect.objectContaining({ dashboardStyle: 'millennium' }), false)
+    expect(mocks.applyThemePipeline).toHaveBeenLastCalledWith(
+      expect.objectContaining({ dashboardStyle: 'millennium' }),
+      false
+    )
     expect(mocks.saveThemePartial).not.toHaveBeenCalled()
     expect(mocks.saveWebUIStyle).not.toHaveBeenCalled()
 
@@ -270,9 +273,7 @@ describe('ThemeProvider', () => {
     })
 
     fireEvent.click(screen.getByRole('button', { name: '切到复古' }))
-    await waitFor(() =>
-      expect(mocks.saveWebUIStyle).toHaveBeenCalledWith(1)
-    )
+    await waitFor(() => expect(mocks.saveWebUIStyle).toHaveBeenCalledWith(1))
   })
 
   it('重置主题时清理自定义 CSS，并把默认风格同步到远端', async () => {
@@ -289,9 +290,7 @@ describe('ThemeProvider', () => {
 
     expect(mocks.resetThemeToDefault).toHaveBeenCalledOnce()
     expect(mocks.removeCustomCSS).toHaveBeenCalledOnce()
-    await waitFor(() =>
-      expect(mocks.saveWebUIStyle).toHaveBeenCalledWith(0)
-    )
+    await waitFor(() => expect(mocks.saveWebUIStyle).toHaveBeenCalledWith(0))
   })
 
   it('认证页跳过远端读取和写入', async () => {

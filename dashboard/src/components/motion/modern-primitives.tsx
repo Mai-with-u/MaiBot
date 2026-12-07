@@ -1,11 +1,4 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-  type RefObject,
-} from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useMotionValue, useSpring } from 'motion/react'
 
@@ -71,7 +64,9 @@ export function ModernTabIndicator({ listRef, variant = 'auto' }: ModernTabIndic
       )
       if (!activeTrigger) {
         list.removeAttribute('data-modern-tab-glide')
-        setIndicator((prev) => (prev.rect === null ? prev : { rect: null, mode: prev.mode, hasMoved: false }))
+        setIndicator((prev) =>
+          prev.rect === null ? prev : { rect: null, mode: prev.mode, hasMoved: false }
+        )
         return
       }
 
@@ -85,7 +80,9 @@ export function ModernTabIndicator({ listRef, variant = 'auto' }: ModernTabIndic
 
       if (nextRect.width <= 0 || nextRect.height <= 0) {
         list.removeAttribute('data-modern-tab-glide')
-        setIndicator((prev) => (prev.rect === null ? prev : { rect: null, mode: nextMode, hasMoved: false }))
+        setIndicator((prev) =>
+          prev.rect === null ? prev : { rect: null, mode: nextMode, hasMoved: false }
+        )
         return
       }
 
@@ -134,8 +131,8 @@ export function ModernTabIndicator({ listRef, variant = 'auto' }: ModernTabIndic
       className={cn(
         'pointer-events-none absolute top-0 left-0 z-0',
         mode === 'underline'
-          ? 'top-auto bottom-0 h-[2px] rounded-full bg-primary shadow-[0_0_8px_hsl(var(--primary)/0.45)]'
-          : 'rounded-sm bg-background shadow-[0_1px_3px_hsl(var(--foreground)/0.12),0_0_0_1px_hsl(var(--input))] dark:bg-white/[0.12] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09),0_0_0_1px_rgba(255,255,255,0.1)]'
+          ? 'bg-primary top-auto bottom-0 h-[2px] rounded-full shadow-[0_0_8px_hsl(var(--primary)/0.45)]'
+          : 'bg-background rounded-sm shadow-[0_1px_3px_hsl(var(--foreground)/0.12),0_0_0_1px_hsl(var(--input))] dark:bg-white/[0.12] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09),0_0_0_1px_rgba(255,255,255,0.1)]'
       )}
     />
   )
@@ -184,11 +181,12 @@ export function ModernGlideHighlight({
 
     container.dataset.modernGlideContainer = 'true'
 
+    let activeTarget: HTMLElement | null = null
+
     const updateTarget = (target: HTMLElement | null) => {
       if (
         !target ||
-        target.hasAttribute('data-disabled') ||
-        target.getAttribute('aria-disabled') === 'true'
+        target.matches("[data-disabled]:not([data-disabled='false']), [aria-disabled='true']")
       ) {
         return
       }
@@ -200,11 +198,23 @@ export function ModernGlideHighlight({
         width: Math.max(0, next.width - inset * 2),
         height: Math.max(0, next.height - inset * 2),
       }
-      setHighlight((prev) => ({
-        rect: nextRect,
-        visible: true,
-        animatePosition: prev.rect !== null,
-      }))
+      setHighlight((prev) => {
+        if (
+          prev.visible &&
+          prev.rect !== null &&
+          prev.rect.x === nextRect.x &&
+          prev.rect.y === nextRect.y &&
+          prev.rect.width === nextRect.width &&
+          prev.rect.height === nextRect.height
+        ) {
+          return prev
+        }
+        return {
+          rect: nextRect,
+          visible: true,
+          animatePosition: prev.rect !== null,
+        }
+      })
     }
 
     const resolveItem = (node: EventTarget | null) => {
@@ -213,11 +223,11 @@ export function ModernGlideHighlight({
       return matched && container.contains(matched) ? matched : null
     }
 
-    const handlePointerMove = (event: PointerEvent) => {
+    const handlePointerOver = (event: PointerEvent) => {
       const item = resolveItem(event.target)
-      if (item) {
-        updateTarget(item)
-      }
+      if (!item || item === activeTarget) return
+      activeTarget = item
+      updateTarget(item)
     }
 
     const handleFocusIn = (event: FocusEvent) => {
@@ -228,6 +238,7 @@ export function ModernGlideHighlight({
     }
 
     const handlePointerLeave = () => {
+      activeTarget = null
       setHighlight((prev) => (prev.visible ? { ...prev, visible: false } : prev))
     }
 
@@ -238,7 +249,7 @@ export function ModernGlideHighlight({
       }
     }
 
-    container.addEventListener('pointermove', handlePointerMove)
+    container.addEventListener('pointerover', handlePointerOver)
     container.addEventListener('focusin', handleFocusIn)
     container.addEventListener('pointerleave', handlePointerLeave)
     container.addEventListener('focusout', handleFocusOut)
@@ -263,7 +274,7 @@ export function ModernGlideHighlight({
 
     return () => {
       if (frameId !== null) window.cancelAnimationFrame(frameId)
-      container.removeEventListener('pointermove', handlePointerMove)
+      container.removeEventListener('pointerover', handlePointerOver)
       container.removeEventListener('focusin', handleFocusIn)
       container.removeEventListener('pointerleave', handlePointerLeave)
       container.removeEventListener('focusout', handleFocusOut)
@@ -297,7 +308,7 @@ export function ModernGlideHighlight({
         opacity: transitions.instant,
       }}
       className={cn(
-        'pointer-events-none absolute top-0 left-0 z-0 rounded-sm bg-foreground/[0.07] dark:bg-foreground/[0.11]',
+        'bg-foreground/[0.07] dark:bg-foreground/[0.11] pointer-events-none absolute top-0 left-0 z-0 rounded-sm',
         className
       )}
     />
@@ -318,7 +329,9 @@ export function MotionIconSwap({ iconKey, children, className }: MotionIconSwapP
   const { enabled, duration } = useMotion()
 
   if (!enabled) {
-    return <span className={cn('inline-flex items-center justify-center', className)}>{children}</span>
+    return (
+      <span className={cn('inline-flex items-center justify-center', className)}>{children}</span>
+    )
   }
 
   return (
@@ -355,26 +368,41 @@ export function MotionNumber({ value, format, className }: MotionNumberProps) {
   const motionVal = useMotionValue(value)
   const springVal = useSpring(motionVal, { stiffness: 260, damping: 28, mass: 0.7 })
   const staticDisplay = format ? format(value) : String(value)
-  const [animatedDisplay, setAnimatedDisplay] = useState(staticDisplay)
+  const spanRef = useRef<HTMLSpanElement>(null)
+  const valueRef = useRef(value)
+  const formatRef = useRef(format)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    valueRef.current = value
+    formatRef.current = format
+    const node = spanRef.current
     if (!animateNumber) {
       motionVal.jump(value)
+      if (node) node.textContent = staticDisplay
       return
     }
+    if (node && node.textContent === '') node.textContent = staticDisplay
     motionVal.set(value)
-  }, [animateNumber, motionVal, value])
+  }, [animateNumber, format, motionVal, staticDisplay, value])
 
   useEffect(() => {
     if (!animateNumber) return
-    const isInteger = Number.isInteger(value)
     return springVal.on('change', (latest) => {
-      const rounded = isInteger ? Math.round(latest) : Number(latest.toFixed(2))
-      setAnimatedDisplay(format ? format(rounded) : String(rounded))
+      const node = spanRef.current
+      if (!node) return
+      const current = valueRef.current
+      const rounded = Number.isInteger(current) ? Math.round(latest) : Number(latest.toFixed(2))
+      const formatValue = formatRef.current
+      const next = formatValue ? formatValue(rounded) : String(rounded)
+      if (node.textContent !== next) node.textContent = next
     })
-  }, [animateNumber, format, springVal, value])
+  }, [animateNumber, springVal])
 
-  return <span className={cn('tabular-nums', className)}>{animateNumber ? animatedDisplay : staticDisplay}</span>
+  return (
+    <span ref={spanRef} className={cn('tabular-nums', className)}>
+      {animateNumber ? null : staticDisplay}
+    </span>
+  )
 }
 
 export interface MorphTooltipTarget {
@@ -442,7 +470,10 @@ export function ModernMorphTooltip({
       if (side === 'right') {
         const rawY = anchorCenterY - pillHeight / 2
         const pillY = Math.min(Math.max(margin, rawY), window.innerHeight - pillHeight - margin)
-        const pillX = Math.min(anchorRect.right + sideOffset, window.innerWidth - pillWidth - margin)
+        const pillX = Math.min(
+          anchorRect.right + sideOffset,
+          window.innerWidth - pillWidth - margin
+        )
         const tailY = Math.min(Math.max(8, anchorCenterY - pillY - 4), pillHeight - 16)
         setHasMoved(moved)
         setGeometry({ pillX, pillY, pillWidth, pillHeight, tailX: -4, tailY, direction })
@@ -451,7 +482,10 @@ export function ModernMorphTooltip({
 
       const rawX = anchorCenterX - pillWidth / 2
       const pillX = Math.min(Math.max(margin, rawX), window.innerWidth - pillWidth - margin)
-      const pillY = Math.min(anchorRect.bottom + sideOffset, window.innerHeight - pillHeight - margin)
+      const pillY = Math.min(
+        anchorRect.bottom + sideOffset,
+        window.innerHeight - pillHeight - margin
+      )
       const tailX = Math.min(Math.max(10, anchorCenterX - pillX - 4), pillWidth - 18)
       setHasMoved(moved)
       setGeometry({ pillX, pillY, pillWidth, pillHeight, tailX, tailY: -4, direction })
@@ -510,7 +544,7 @@ export function ModernMorphTooltip({
               scale: transitions.fast,
             }}
             className={cn(
-              'pointer-events-none fixed top-0 left-0 z-[70] flex items-center justify-center rounded-md border bg-popover/95 px-3 py-1.5 text-xs font-medium text-popover-foreground shadow-lg backdrop-blur-md',
+              'bg-popover/95 text-popover-foreground pointer-events-none fixed top-0 left-0 z-[70] flex items-center justify-center rounded-md border px-3 py-1.5 text-xs font-medium shadow-lg backdrop-blur-md',
               className
             )}
           >
@@ -520,10 +554,8 @@ export function ModernMorphTooltip({
               animate={{ x: geometry.tailX, y: geometry.tailY }}
               transition={hasMoved ? transitions.snappy : { duration: 0 }}
               className={cn(
-                'pointer-events-none absolute top-0 left-0 h-2 w-2 rotate-45 border bg-popover/95',
-                side === 'bottom'
-                  ? 'border-r-0 border-b-0'
-                  : 'border-t-0 border-r-0'
+                'bg-popover/95 pointer-events-none absolute top-0 left-0 h-2 w-2 rotate-45 border',
+                side === 'bottom' ? 'border-r-0 border-b-0' : 'border-t-0 border-r-0'
               )}
             />
             <span className="relative flex w-full items-center justify-center overflow-hidden whitespace-nowrap">
@@ -572,7 +604,9 @@ export function MotionRollText({ textKey, children, className }: MotionRollTextP
   }
 
   return (
-    <span className={cn('relative inline-flex items-center overflow-hidden align-middle', className)}>
+    <span
+      className={cn('relative inline-flex items-center overflow-hidden align-middle', className)}
+    >
       <AnimatePresence mode="popLayout" initial={false}>
         <motion.span
           key={textKey}
@@ -608,7 +642,11 @@ export function MotionThinkingText({ text, active = true, className }: MotionThi
 
   const chars = Array.from(text)
   return (
-    <span data-modern-thinking-text="true" className={cn('inline-flex whitespace-pre', className)} aria-label={text}>
+    <span
+      data-modern-thinking-text="true"
+      className={cn('inline-flex whitespace-pre', className)}
+      aria-label={text}
+    >
       {chars.map((char, index) => (
         <span
           key={`${index}-${char}`}
@@ -674,7 +712,8 @@ export function MotionHoldButton({
   }
 
   const fillClass = variant === 'destructive' ? 'bg-destructive' : 'bg-primary'
-  const textFillClass = variant === 'destructive' ? 'text-destructive-foreground' : 'text-primary-foreground'
+  const textFillClass =
+    variant === 'destructive' ? 'text-destructive-foreground' : 'text-primary-foreground'
 
   return (
     <button
@@ -719,7 +758,10 @@ export function MotionHoldButton({
               ? transitions.snappy
               : { duration: 0 }
         }
-        className={cn('pointer-events-none absolute inset-y-0 left-0 z-20 overflow-hidden', fillClass)}
+        className={cn(
+          'pointer-events-none absolute inset-y-0 left-0 z-20 overflow-hidden',
+          fillClass
+        )}
       >
         <span
           className={cn(
@@ -733,4 +775,3 @@ export function MotionHoldButton({
     </button>
   )
 }
-

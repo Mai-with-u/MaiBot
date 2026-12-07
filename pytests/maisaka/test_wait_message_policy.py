@@ -1,13 +1,19 @@
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from src.chat.debounce import MessageDebouncer
-from src.core.tooling import ToolAvailabilityContext
+from src.chat.heart_flow.heartFC_utils import CycleDetail
+from src.core.tooling import ToolAvailabilityContext, ToolInvocation
+from src.llm_models.payload_content.tool_option import ToolOption
 from src.maisaka.builtin_tool import get_builtin_tools
+from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.wait import handle_tool
+from src.maisaka.chat_loop_service import ChatResponse
 from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine
+from src.maisaka.runtime import MaisakaHeartFlowChatting
 from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 
 
@@ -23,7 +29,7 @@ def test_group_wait_uses_view_frequency(monkeypatch, draw, accepted):
         log_prefix="test",
         _fixed_message_debouncer=MessageDebouncer(),
     )
-    scheduler = GroupTurnScheduler(runtime)
+    scheduler = GroupTurnScheduler(cast(MaisakaHeartFlowChatting, runtime))
     monkeypatch.setattr(scheduler, "_arm_silence_check", Mock())
     monkeypatch.setattr("src.maisaka.scenes.group.scheduling.filter_external_messages", lambda messages, **kw: messages)
     monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", lambda: draw)
@@ -39,11 +45,13 @@ async def test_stale_wait_decision_is_not_executed(tool):
     engine._active_logical_turn_id = "turn"
     runtime = SimpleNamespace(_has_pending_messages=lambda: True,
                              _wait_for_message_quiet_period=AsyncMock(), _chat_history=[])
-    engine._runtime = runtime
+    engine._runtime = cast(MaisakaHeartFlowChatting, runtime)
     response = SimpleNamespace(tool_calls=[] if tool is None else [SimpleNamespace(func_name=tool)])
     state = SimpleNamespace()
-    assert not await engine._handle_planner_response_actions(response=response, cycle_detail=None,
-                                                            state=state, planner_extra_lines=[])
+    assert not await engine._handle_planner_response_actions(
+        response=cast(ChatResponse, response), cycle_detail=cast(CycleDetail, None),
+        state=cast(CycleRuntimeState, state), planner_extra_lines=[],
+    )
     runtime._wait_for_message_quiet_period.assert_awaited_once()
     assert state.cycle_end.reason == "tool_continue"
     assert runtime._chat_history
@@ -52,7 +60,12 @@ async def test_stale_wait_decision_is_not_executed(tool):
 @pytest.mark.parametrize("is_group_chat", [False, True])
 def test_wait_replaces_stop_in_ordinary_chat(is_group_chat: bool) -> None:
     context = ToolAvailabilityContext(is_group_chat=is_group_chat)
-    names = {tool["name"] for tool in get_builtin_tools(context)}
+    names = set()
+    for tool in get_builtin_tools(context):
+        if isinstance(tool, ToolOption):
+            names.add(tool.name)
+            continue
+        names.add(tool["name"])
     assert {"reply", "wait"} <= names
     assert "stop" not in names
 
@@ -69,13 +82,14 @@ async def test_untimed_wait_ends_ordinary_planner_turn(private_screen: bool) -> 
         _enter_stop_state=Mock(),
         _chat_history=[],
     )
-    engine._runtime = runtime
+    engine._runtime = cast(MaisakaHeartFlowChatting, runtime)
     engine._emit_planner_progress = AsyncMock()
     response = SimpleNamespace(tool_calls=[SimpleNamespace(func_name="wait", args={})], private_screen=private_screen)
     state = CycleRuntimeState()
 
     assert await engine._handle_planner_response_actions(
-        response=response, cycle_detail=None, state=state, planner_extra_lines=[]
+        response=cast(ChatResponse, response), cycle_detail=cast(CycleDetail, None),
+        state=state, planner_extra_lines=[],
     )
     runtime._enter_stop_state.assert_called_once_with()
     assert state.cycle_end == engine._cycle_end_for_pause_tool("wait:end")
@@ -89,8 +103,8 @@ async def test_wait_seconds_and_validation():
     ctx = SimpleNamespace(runtime=runtime, engine=SimpleNamespace(active_logical_turn_id="turn"),
                           build_success_result=Mock())
     invocation = SimpleNamespace(arguments={"seconds": 60}, call_id="call", tool_name="wait")
-    await handle_tool(ctx, invocation)
+    await handle_tool(cast(BuiltinToolRuntimeContext, ctx), cast(ToolInvocation, invocation))
     assert runtime._enter_counted_wait_state.call_args.kwargs["seconds"] == 60
     invocation.arguments = {"seconds": -1}
     with pytest.raises(ValueError):
-        await handle_tool(ctx, invocation)
+        await handle_tool(cast(BuiltinToolRuntimeContext, ctx), cast(ToolInvocation, invocation))

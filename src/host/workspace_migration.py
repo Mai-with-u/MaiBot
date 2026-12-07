@@ -1,5 +1,6 @@
 """已发布单实例配置直接迁入最终工作区结构：统一校验、备份和事务提交。"""
 from pathlib import Path
+from tomlkit.exceptions import ParseError
 from typing import Dict, List
 from uuid import uuid4
 
@@ -39,7 +40,7 @@ def migrate_workspace_config(root: Path, bots: List[BotRecord]) -> None:
                 try:
                     originals[path] = path.read_bytes().decode("utf-8")
                     documents[path] = tomlkit.parse(originals[path])
-                except (UnicodeError, tomlkit.exceptions.ParseError) as exc:
+                except (UnicodeError, ParseError) as exc:
                     raise ValueError(f"当前配置无法解析：{path}") from exc
             elif path == catalog_path:
                 documents[path] = tomlkit.document()
@@ -49,7 +50,7 @@ def migrate_workspace_config(root: Path, bots: List[BotRecord]) -> None:
             try:
                 content = path.read_bytes().decode("utf-8")
                 document = tomlkit.parse(content)
-            except (OSError, UnicodeError, tomlkit.exceptions.ParseError):
+            except (OSError, UnicodeError, ParseError):
                 logger.exception(f"历史模型配置无法读取，已跳过迁移：{path}")
                 continue
             originals[path] = content

@@ -415,10 +415,17 @@ def run_update(root: Path, current: str, target: str, result: Dict[str, Any], so
     output_path = state / "package_result.json"
     output_path.unlink(missing_ok=True)
     # 与终端信号隔离：用户停止旧 Runner 时，让已经开始的更新/回滚走完，不能中途打断安装。
-    process_options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    process = subprocess.run([str(environment.base_python), "-I", str(script), str(request_path)], cwd=root,
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", **process_options)
+    command = [str(environment.base_python), "-I", str(script), str(request_path)]
+    if os.name == "nt":
+        process = subprocess.run(
+            command, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+    else:
+        process = subprocess.run(
+            command, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", start_new_session=True,
+        )
     if not output_path.is_file():
         raise SelfUpdateError("package_updater_failed", f"独立更新进程失败: {process.stderr[-4000:]}")
     return json.loads(output_path.read_text(encoding="utf-8"))

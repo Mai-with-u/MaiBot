@@ -43,25 +43,16 @@ async def memory(action: str, **kwargs: Any) -> Dict[str, Any]:
     return result
 
 
-async def preview(source: str, target: str) -> Dict[str, Any]:
-    from src.services.statistics_usage_hourly import refresh_usage_hourly
-
-    await asyncio.to_thread(store.initialize)
-    usage_state = await asyncio.to_thread(refresh_usage_hourly, time_budget_seconds=10)
-    if not usage_state.ready:
-        raise ValueError("模型用量统计仍在汇总，请稍后重新预览迁移")
-    snapshot = await asyncio.to_thread(store.snapshot, source, target)
-    config = await asyncio.to_thread(
-        configuration.snapshot, BOT_CONFIG_PATH, snapshot["identities"][source], snapshot["identities"][target]
-    )
-    mem = await memory("snapshot", source=source, target=target)
+def _compose_preview(
+    snapshot: Dict[str, Any], config: Dict[str, Any], mem: Dict[str, Any], source: str, target: str
+) -> Dict[str, Any]:
     conflicts = snapshot["conflicts"] + [section for section in config["sections"] if not section["automatic"]]
     source_groups = store.source_rows(snapshot, "sharing_group_members", source)
     target_groups = store.source_rows(snapshot, "sharing_group_members", target)
     if source_groups and {row["group_id"] for row in source_groups} != {row["group_id"] for row in target_groups}:
         from src.services.sharing_group_service import list_groups
 
-        groups = await asyncio.to_thread(list_groups)
+        groups = list_groups()
         group_names = {group["id"]: group["name"] for group in groups}
         conflicts.append(
             {
@@ -86,7 +77,7 @@ async def preview(source: str, target: str) -> Dict[str, Any]:
         }
         for name in snapshot["tables"]
     ]
-    payload = {
+    return {
         "fingerprint": snapshot["fingerprint"],
         "config": config,
         "memory": {"fingerprint": mem["fingerprint"], "counts": mem["counts"]},
@@ -94,6 +85,21 @@ async def preview(source: str, target: str) -> Dict[str, Any]:
         "counts": counts,
         "identities": snapshot["identities"],
     }
+
+
+async def preview(source: str, target: str) -> Dict[str, Any]:
+    from src.services.statistics_usage_hourly import refresh_usage_hourly
+
+    await asyncio.to_thread(store.initialize)
+    usage_state = await asyncio.to_thread(refresh_usage_hourly, time_budget_seconds=10)
+    if not usage_state.ready:
+        raise ValueError("模型用量统计仍在汇总，请稍后重新预览迁移")
+    snapshot = await asyncio.to_thread(store.snapshot, source, target)
+    config = await asyncio.to_thread(
+        configuration.snapshot, BOT_CONFIG_PATH, snapshot["identities"][source], snapshot["identities"][target]
+    )
+    mem = await memory("snapshot", source=source, target=target)
+    payload = await asyncio.to_thread(_compose_preview, snapshot, config, mem, source, target)
     job_id = await asyncio.to_thread(store.create, source, target, payload)
     return public_job(await asyncio.to_thread(store.get, job_id))
 
@@ -231,7 +237,10 @@ async def recover(job_id: str) -> Dict[str, Any]:
     job = await asyncio.to_thread(store.get, job_id)
     if job_id in running or job["status"] in {"preview", "completed", "failed"}:
         raise ValueError("该任务不需要恢复或仍在执行")
-    running[job_id] = asyncio.current_task()
+    task = asyncio.current_task()
+    if task is None:
+        raise RuntimeError("聊天迁移恢复必须在任务中执行")
+    running[job_id] = task
     try:
         if job["payload"].get("database_committed"):
             await finalize(job_id)

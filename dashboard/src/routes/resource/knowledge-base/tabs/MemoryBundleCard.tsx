@@ -357,7 +357,11 @@ export function MemoryBundleCard({ chatTargets }: MemoryBundleCardProps) {
                 </p>
                 <div className="grid grid-cols-3 gap-2">
                   {imageOptions.map((image) => (
-                    <label key={image.asset_id} htmlFor={`bundle-export-image-${image.asset_id}`} className="rounded-md border p-2">
+                    <label
+                      key={image.asset_id}
+                      htmlFor={`bundle-export-image-${image.asset_id}`}
+                      className="rounded-md border p-2"
+                    >
                       <Checkbox
                         id={`bundle-export-image-${image.asset_id}`}
                         aria-label={`选择图片 ${image.content_hash.slice(0, 12)}`}

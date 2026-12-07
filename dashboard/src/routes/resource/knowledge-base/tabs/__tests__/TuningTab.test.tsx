@@ -23,7 +23,11 @@ vi.mock('@/components/CodeEditor', () => ({
     language?: string
     readOnly?: boolean
   }) => (
-    <pre data-testid="tuning-toml-editor" data-language={language} data-readonly={String(Boolean(readOnly))}>
+    <pre
+      data-testid="tuning-toml-editor"
+      data-language={language}
+      data-readonly={String(Boolean(readOnly))}
+    >
       {value}
     </pre>
   ),
@@ -126,7 +130,7 @@ function renderTuning(overrides: Partial<UseMemoryTuningResult> = {}) {
   const view = render(
     <Tabs defaultValue="tuning">
       <TuningTab tuning={tuning} />
-    </Tabs>,
+    </Tabs>
   )
   return { ...view, tuning }
 }
@@ -145,7 +149,9 @@ describe('TuningTab', () => {
     expect(screen.getByRole('button', { name: '开始调优' })).toBeEnabled()
     expect(screen.getByRole('button', { name: '调优参数' })).toBeEnabled()
     expect(screen.queryByText('优化目标')).not.toBeInTheDocument()
-    expect(screen.getByText('暂无调优结果。创建并完成任务后，这里会显示评估结果。')).toBeInTheDocument()
+    expect(
+      screen.getByText('暂无调优结果。创建并完成任务后，这里会显示评估结果。')
+    ).toBeInTheDocument()
     expect(screen.getByText('暂无调优记录')).toBeInTheDocument()
     expect(screen.getByText('暂时没有正在使用的结果。')).not.toBeVisible()
   })
@@ -155,7 +161,9 @@ describe('TuningTab', () => {
     const { tuning } = renderTuning({ persistBestProfile: true })
 
     const dialog = await openParameterDialog(user)
-    expect(within(dialog).getByText('这些设置只影响下一次调优任务，一般保持默认即可。')).toBeInTheDocument()
+    expect(
+      within(dialog).getByText('这些设置只影响下一次调优任务，一般保持默认即可。')
+    ).toBeInTheDocument()
     expect(within(dialog).getByText('调优策略')).toBeInTheDocument()
     expect(within(dialog).getByText('评估范围')).toBeInTheDocument()
     expect(screen.getByLabelText('样本量')).toHaveValue(24)
@@ -241,7 +249,9 @@ describe('TuningTab', () => {
 
     expect(screen.getByText('调优结果已经用于当前记忆搜索。')).not.toBeVisible()
     expect(screen.getByText('这组结果可按需保存为默认设置。')).not.toBeVisible()
-    expect(screen.getByText('当前使用的设置与可保存设置存在差异，展开详情可查看。')).not.toBeVisible()
+    expect(
+      screen.getByText('当前使用的设置与可保存设置存在差异，展开详情可查看。')
+    ).not.toBeVisible()
 
     const hiddenTopK = screen.getAllByText('初步查找数量')
     hiddenTopK.forEach((label) => expect(label).not.toBeVisible())
@@ -260,9 +270,15 @@ describe('TuningTab', () => {
     expect(screen.getAllByText('单路语义搜索').length).toBeGreaterThan(0)
     expect(screen.getAllByText('null').length).toBeGreaterThan(0)
     expect(screen.getAllByText('-').length).toBeGreaterThan(0)
-    expect(screen.getByText('另有 1 个高级项目未在摘要中展示，可切到高级配置查看。')).toBeInTheDocument()
-    expect(screen.getByText('另有 2 个高级项目未在摘要中展示，可切到高级配置查看。')).toBeInTheDocument()
-    expect(screen.getByText('另有 3 个高级差异未在摘要中展示，可切到高级配置查看。')).toBeInTheDocument()
+    expect(
+      screen.getByText('另有 1 个高级项目未在摘要中展示，可切到高级配置查看。')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('另有 2 个高级项目未在摘要中展示，可切到高级配置查看。')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('另有 3 个高级差异未在摘要中展示，可切到高级配置查看。')
+    ).toBeInTheDocument()
     expect(screen.getAllByText('当前使用').length).toBeGreaterThan(0)
     expect(screen.getAllByText('保存后').length).toBeGreaterThan(0)
   })
@@ -305,7 +321,9 @@ describe('TuningTab', () => {
     await user.click(screen.getByText('设置详情'))
     expect(screen.getByText('当前使用的设置与可保存设置存在差异，展开详情可查看。')).toBeVisible()
     expect(screen.getByText('两份配置当前没有差异。')).toBeInTheDocument()
-    expect(screen.getByText('另有 1 个高级差异未在摘要中展示，可切到高级配置查看。')).toBeInTheDocument()
+    expect(
+      screen.getByText('另有 1 个高级差异未在摘要中展示，可切到高级配置查看。')
+    ).toBeInTheDocument()
   })
 
   it('快照把数组、空串和其余枚举值格式化后展示', async () => {
@@ -491,7 +509,7 @@ describe('TuningTab', () => {
             ],
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText('失败原因：backend timeout')).toBeInTheDocument()
   })
@@ -549,7 +567,7 @@ describe('TuningTab', () => {
             ],
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     const enabledApply = screen.getByRole('button', { name: '应用推荐结果' })
     expect(enabledApply).toBeEnabled()

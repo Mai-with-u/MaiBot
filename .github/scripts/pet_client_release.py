@@ -33,7 +33,13 @@ def tag_commit(tag: str) -> str:
 
 
 def resolve() -> None:
-    release = api("releases/latest")
+    target_tag = os.environ.get("TARGET_RELEASE_TAG", "").strip()
+    if target_tag:
+        if any(char in target_tag for char in "\r\n"):
+            raise ValueError("目标 Release tag 无效")
+        release = api(f"releases/tags/{quote(target_tag, safe='')}")
+    else:
+        release = api("releases/latest")
     if release["draft"] or release["prerelease"]:
         raise ValueError("需要已发布的正式 Release")
     tag = release["tag_name"]

@@ -5,7 +5,7 @@
 """
 
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Protocol, cast
 
 import asyncio
 import os
@@ -79,10 +79,14 @@ class IpcHTTPServer(uvicorn.Server):
             return
         config = self.config
 
+        class _HttpProtocolFactory(Protocol):
+            def __call__(
+                self, *, config: uvicorn.Config, server_state: Any, app_state: Any,
+            ) -> asyncio.Protocol: ...
+
         def create_protocol() -> asyncio.Protocol:
-            return config.http_protocol_class(  # type: ignore[call-arg]
-                config=config, server_state=self.server_state, app_state=self.lifespan.state,
-            )
+            factory = cast(_HttpProtocolFactory, config.http_protocol_class)
+            return factory(config=config, server_state=self.server_state, app_state=self.lifespan.state)
 
         loop = asyncio.get_running_loop()
         if os.name == "nt":

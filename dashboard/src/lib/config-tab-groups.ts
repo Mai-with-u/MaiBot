@@ -66,4 +66,3 @@ export function buildTabGroupsFromSchema(schema: ConfigSchema): TabGroup[] {
     return a.label.localeCompare(b.label, 'zh-CN')
   })
 }
-

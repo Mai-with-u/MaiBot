@@ -1,3 +1,5 @@
+from typing import Any, Dict
+
 import asyncio
 
 import pytest
@@ -7,7 +9,7 @@ from src.A_memorix.core.utils.aggregate_query_service import AggregateQueryServi
 
 @pytest.mark.asyncio
 async def test_aggregate_query_propagates_branch_cancellation() -> None:
-    async def cancelled_search() -> None:
+    async def cancelled_search() -> Dict[str, Any]:
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
@@ -26,7 +28,7 @@ async def test_aggregate_query_propagates_branch_cancellation() -> None:
 
 @pytest.mark.asyncio
 async def test_aggregate_query_keeps_ordinary_branch_failure_in_result() -> None:
-    async def failed_search() -> None:
+    async def failed_search() -> Dict[str, Any]:
         raise RuntimeError("search failed")
 
     result = await AggregateQueryService().execute(

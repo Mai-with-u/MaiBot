@@ -83,8 +83,7 @@
     inset 2px 2px 0 var(--mil-hi), inset -2px -2px 0 var(--mil-lo),
     6px 6px 0 var(--mil-float-shadow);
   --mil-sunk-outset: 0px;
-  --mil-sunk:
-    inset 3px 3px 0 var(--mil-screen-shade), inset -2px -2px 0 var(--mil-hi);
+  --mil-sunk: inset 3px 3px 0 var(--mil-screen-shade), inset -2px -2px 0 var(--mil-hi);
   --mil-keycap:
     inset 0 0 0 2px var(--mil-line), inset 0 -7px 0 var(--mil-key-side),
     inset 4px 4px 0 var(--mil-key-hi);
@@ -272,7 +271,8 @@
 
 /* ---------- 公共键帽：按钮与标签页共用边框、顶面和按下状态 ---------- */
 
-:root[data-dashboard-style='millennium'] :is(.dashboard-button, [data-dashboard-tabs-trigger='true']) {
+:root[data-dashboard-style='millennium']
+  :is(.dashboard-button, [data-dashboard-tabs-trigger='true']) {
   font-weight: 700;
   transition:
     transform var(--motion-duration-instant) var(--motion-ease),
@@ -280,26 +280,34 @@
 }
 
 /* 只画一层实体边框；阴影只负责底座和顶面，不重复描线。 */
-:root[data-dashboard-style='millennium'] :is(
-  .dashboard-button--default, .dashboard-button--destructive,
-  .dashboard-button--outline, .dashboard-button--secondary,
-  [data-dashboard-tabs-trigger='true']
-) {
+:root[data-dashboard-style='millennium']
+  :is(
+    .dashboard-button--default,
+    .dashboard-button--destructive,
+    .dashboard-button--outline,
+    .dashboard-button--secondary,
+    [data-dashboard-tabs-trigger='true']
+  ) {
   --control-key-depth: 5px;
   --control-key-side: var(--mil-key-side);
   --control-key-highlight: var(--mil-key-hi);
   background-color: var(--mil-key);
   border: 2px solid var(--control-outline, var(--mil-line));
   border-radius: 0;
-  box-shadow: inset 0 calc(-1 * var(--control-key-depth)) 0 var(--control-key-side),
+  box-shadow:
+    inset 0 calc(-1 * var(--control-key-depth)) 0 var(--control-key-side),
     inset 2px 2px 0 var(--control-key-highlight);
   color: var(--mil-ink);
   padding-top: 0;
   padding-bottom: var(--control-key-depth);
 }
 
-:root[data-dashboard-style='millennium'] :is(.dashboard-button--outline, .dashboard-button--secondary):not(:disabled):not([aria-pressed='true']):hover,
-:root[data-dashboard-style='millennium'] [data-dashboard-tabs-trigger='true']:not([data-state='active']):not(:disabled):hover {
+:root[data-dashboard-style='millennium']
+  :is(.dashboard-button--outline, .dashboard-button--secondary):not(:disabled):not(
+    [aria-pressed='true']
+  ):hover,
+:root[data-dashboard-style='millennium']
+  [data-dashboard-tabs-trigger='true']:not([data-state='active']):not(:disabled):hover {
   background-color: var(--mil-key-hover);
 }
 
@@ -318,16 +326,18 @@
   color: #fff;
 }
 
-:root[data-dashboard-style='millennium'] :is(.dashboard-button--default, .dashboard-button--destructive):not(:disabled):hover {
+:root[data-dashboard-style='millennium']
+  :is(.dashboard-button--default, .dashboard-button--destructive):not(:disabled):hover {
   filter: brightness(1.06);
 }
 
 /* 持续选中与按下都缩短底座，不使用内凹阴影。 */
-:root[data-dashboard-style='millennium'] :is(
-  .dashboard-button[aria-pressed='true'],
-  [data-dashboard-tabs-trigger='true'][data-state='active'],
-  [data-dashboard-tabs-trigger='true'][data-workspace-highlighted='true']
-) {
+:root[data-dashboard-style='millennium']
+  :is(
+    .dashboard-button[aria-pressed='true'],
+    [data-dashboard-tabs-trigger='true'][data-state='active'],
+    [data-dashboard-tabs-trigger='true'][data-workspace-highlighted='true']
+  ) {
   background-color: var(--mil-on);
   box-shadow: inset 0 -1px 0 var(--mil-on-side);
   color: var(--mil-on-ink);
@@ -335,17 +345,21 @@
   transform: translateY(2px);
 }
 
-:root[data-dashboard-style='millennium'] :is(
-  .dashboard-button--default, .dashboard-button--destructive,
-  .dashboard-button--outline, .dashboard-button--secondary,
-  [data-dashboard-tabs-trigger='true']
-):not(:disabled):active {
+:root[data-dashboard-style='millennium']
+  :is(
+    .dashboard-button--default,
+    .dashboard-button--destructive,
+    .dashboard-button--outline,
+    .dashboard-button--secondary,
+    [data-dashboard-tabs-trigger='true']
+  ):not(:disabled):active {
   box-shadow: inset 0 -1px 0 var(--control-key-side);
   padding-bottom: 1px;
   transform: translateY(2px);
 }
 
-:root[data-dashboard-style='millennium'] :is(.dashboard-button, [data-dashboard-tabs-trigger='true']):focus-visible {
+:root[data-dashboard-style='millennium']
+  :is(.dashboard-button, [data-dashboard-tabs-trigger='true']):focus-visible {
   outline: 2px solid var(--mil-on-side);
   outline-offset: 2px;
 }
@@ -358,7 +372,9 @@
     position: relative;
     padding-block: 3px 6px;
 
-    & > [data-dashboard-separator] { display: block; }
+    & > [data-dashboard-separator] {
+      display: block;
+    }
   }
 
   & [data-conversation-header-tools]::before {
@@ -366,7 +382,8 @@
     width: 6px;
     height: 16px;
     margin-inline-end: 4px;
-    background: radial-gradient(circle at 1px 1px, var(--mil-vent) 1px, transparent 1px) 0 0 / 3px 4px;
+    background: radial-gradient(circle at 1px 1px, var(--mil-vent) 1px, transparent 1px) 0 0 / 3px
+      4px;
   }
 
   & :is([data-conversation-header-tools], [data-conversation-header-actions]) .dashboard-button {
@@ -380,22 +397,34 @@
 
     &:hover:not(:disabled) {
       background-color: var(--mil-key-hover);
-      box-shadow: inset 1px 1px var(--mil-hi), inset -1px -1px var(--mil-lo);
+      box-shadow:
+        inset 1px 1px var(--mil-hi),
+        inset -1px -1px var(--mil-lo);
     }
 
     &:is([aria-pressed='true'], [data-state='open'], :active):not(:disabled) {
       background-color: color-mix(in srgb, var(--mil-key-side) 32%, transparent);
-      box-shadow: inset 1px 1px var(--mil-lo), inset -1px -1px var(--mil-hi);
+      box-shadow:
+        inset 1px 1px var(--mil-lo),
+        inset -1px -1px var(--mil-hi);
     }
   }
 
-  & .pixel-icon { display: inline-block; }
-  & .pixel-icon + svg { display: none; }
-  & [data-auto-scroll='false'] > .pixel-icon { filter: grayscale(1); }
+  & .pixel-icon {
+    display: inline-block;
+  }
+  & .pixel-icon + svg {
+    display: none;
+  }
+  & [data-auto-scroll='false'] > .pixel-icon {
+    filter: grayscale(1);
+  }
 }
 
 /* 其他主题的工具栏继续显示各自的线条图标。 */
-.observation-toolbar .pixel-icon { display: none; }
+.observation-toolbar .pixel-icon {
+  display: none;
+}
 
 /* ---------- 下沉屏幕：输入框、多行文本、下拉触发器 ---------- */
 
@@ -410,7 +439,7 @@
     [data-dashboard-select-trigger='true'],
     [data-dashboard-switch-field='true'],
     [data-dashboard-date-time-trigger='true'],
-    textarea:not([data-textarea-variant="composer"]),
+    textarea:not([data-textarea-variant='composer']),
     select:not(.opacity-0),
     [data-dashboard-code-editor='true']
   ) {
@@ -427,8 +456,7 @@
   height: var(--control-height);
 }
 
-:root[data-dashboard-style='millennium']
-  :is([data-dashboard-input='true'], textarea)::placeholder {
+:root[data-dashboard-style='millennium'] :is([data-dashboard-input='true'], textarea)::placeholder {
   color: var(--mil-screen-dim);
   opacity: 0.5;
 }
@@ -438,7 +466,7 @@
     [data-dashboard-input='true'],
     [data-dashboard-select-trigger='true'],
     [data-dashboard-date-time-trigger='true'],
-    textarea:not([data-textarea-variant="composer"]),
+    textarea:not([data-textarea-variant='composer']),
     select:not(.opacity-0)
   ):focus-visible {
   outline: 2px solid var(--mil-on-side);
@@ -457,7 +485,8 @@
   color: var(--mil-screen-ink);
 }
 
-:root[data-dashboard-style='millennium'] [data-date-time-picker='true']
+:root[data-dashboard-style='millennium']
+  [data-date-time-picker='true']
   :is(.rdp-week, .rdp-weekdays) {
   gap: 3px;
 }
@@ -466,10 +495,13 @@
   margin-top: 3px;
 }
 
-:root[data-dashboard-style='millennium'] [data-date-time-picker='true']
+:root[data-dashboard-style='millennium']
+  [data-date-time-picker='true']
   :is(.rdp-day button, .rdp-nav button) {
   background-color: var(--mil-key);
-  box-shadow: inset 0 0 0 2px var(--mil-line), inset 0 -3px 0 var(--mil-key-side);
+  box-shadow:
+    inset 0 0 0 2px var(--mil-line),
+    inset 0 -3px 0 var(--mil-key-side);
   color: var(--mil-ink);
   font-weight: 700;
   height: 2rem;
@@ -495,8 +527,10 @@
   opacity: 0.5;
 }
 
-:root[data-dashboard-style='millennium'] [data-date-time-picker='true']
-  .rdp-day button[data-selected-single='true'] {
+:root[data-dashboard-style='millennium']
+  [data-date-time-picker='true']
+  .rdp-day
+  button[data-selected-single='true'] {
   background-color: var(--mil-on);
   box-shadow: var(--mil-pressed);
   color: var(--mil-on-ink);
@@ -506,7 +540,8 @@
 :root[data-dashboard-style='millennium'] [data-dashboard-info-trigger='true'] {
   background-color: var(--mil-key);
   border-radius: 0;
-  box-shadow: inset 1px 1px 0 var(--mil-key-hi),
+  box-shadow:
+    inset 1px 1px 0 var(--mil-key-hi),
     inset -1px -1px 0 var(--mil-key-side),
     1px 1px 0 var(--mil-drop);
   color: var(--mil-ink);
@@ -537,21 +572,29 @@
 }
 
 :root[data-dashboard-style='millennium']
-  :is([role='menuitem'], [role='option'], [role='menuitemcheckbox'], [role='menuitemradio'])[data-highlighted] {
+  :is(
+    [role='menuitem'],
+    [role='option'],
+    [role='menuitemcheckbox'],
+    [role='menuitemradio']
+  )[data-highlighted] {
   background-color: var(--mil-on);
   color: var(--mil-on-ink);
 }
 
 /* 设置页面菜单的一行包含钉固与切页两个操作，高亮使用整行键帽材质。 */
 :root[data-dashboard-style='millennium']
-  [data-config-section-menu-row='true'][data-dashboard-button='true']:has(> [role='menuitem'][data-highlighted]) {
+  [data-config-section-menu-row='true'][data-dashboard-button='true']:has(
+    > [role='menuitem'][data-highlighted]
+  ) {
   background-color: var(--mil-on);
   box-shadow: var(--mil-pressed);
   color: var(--mil-on-ink);
 }
 
 :root[data-dashboard-style='millennium']
-  [data-config-section-menu-row='true'] > [role='menuitem'][data-highlighted] {
+  [data-config-section-menu-row='true']
+  > [role='menuitem'][data-highlighted] {
   background-color: transparent;
   color: inherit;
 }
@@ -573,7 +616,8 @@
   padding-inline: 0.875rem;
 }
 
-:root[data-dashboard-style='millennium'] [data-dashboard-tabs-trigger='true'][data-control-size='sm'] {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-tabs-trigger='true'][data-control-size='sm'] {
   --control-key-depth: 3px;
   padding-inline: 0.75rem;
   font-size: 0.75rem;
@@ -707,11 +751,7 @@
 :root[data-dashboard-style='millennium'] [data-dashboard-progress-indicator='true'],
 :root[data-dashboard-style='millennium'] [data-dashboard-slider-range='true'] {
   background-color: transparent;
-  background-image: repeating-linear-gradient(
-    90deg,
-    var(--mil-meter) 0 8px,
-    transparent 8px 10px
-  );
+  background-image: repeating-linear-gradient(90deg, var(--mil-meter) 0 8px, transparent 8px 10px);
 }
 
 :root[data-dashboard-style='millennium'] [data-dashboard-slider-thumb='true'] {
@@ -821,7 +861,9 @@
   --color-muted-foreground: 42 15% 66%;
 }
 
-:root[data-dashboard-style='millennium'] [data-chart][data-chart-plot-screen] .recharts-cartesian-grid-bg {
+:root[data-dashboard-style='millennium']
+  [data-chart][data-chart-plot-screen]
+  .recharts-cartesian-grid-bg {
   fill-opacity: 1;
   stroke: var(--mil-line);
   stroke-width: 2px;
@@ -838,7 +880,10 @@
   stroke-linejoin: miter;
 }
 
-:root[data-dashboard-style='millennium'] [data-chart][data-chart-plot-screen] .recharts-bar-rectangle path {
+:root[data-dashboard-style='millennium']
+  [data-chart][data-chart-plot-screen]
+  .recharts-bar-rectangle
+  path {
   stroke: var(--mil-line);
   stroke-width: 1px;
 }
@@ -924,7 +969,9 @@
   color: var(--mil-on);
 }
 
-:root[data-dashboard-style='millennium'] [data-home-news-open='true']:is(:hover, :focus-visible) > svg {
+:root[data-dashboard-style='millennium']
+  [data-home-news-open='true']:is(:hover, :focus-visible)
+  > svg {
   transform: translateX(3px);
 }
 
@@ -951,7 +998,9 @@
   outline: none;
 }
 
-:root[data-dashboard-style='millennium'] [data-home-news-strip='true'] > :is([data-home-news-next='true'], [data-home-news-close='true']):is(:hover, :focus-visible) {
+:root[data-dashboard-style='millennium']
+  [data-home-news-strip='true']
+  > :is([data-home-news-next='true'], [data-home-news-close='true']):is(:hover, :focus-visible) {
   color: var(--mil-on);
   opacity: 1;
 }
@@ -983,7 +1032,8 @@
 /* ---------- 长期记忆：记录列表是一整块屏幕 ---------- */
 
 /* 记忆页顶部键帽与筛选控件收紧，不沿用全局加高尺寸。 */
-:root[data-dashboard-style='millennium'] [data-dashboard-main='true']
+:root[data-dashboard-style='millennium']
+  [data-dashboard-main='true']
   [data-memory-console-tab-row='true']
   :is([data-dashboard-tabs-list='true'], [data-dashboard-tabs-trigger='true']) {
   height: 2.25rem;
@@ -991,18 +1041,28 @@
 }
 
 /* 只清理标签容器留白，按钮的上下内边距由公共键帽的选中状态决定。 */
-:root[data-dashboard-style='millennium'] [data-dashboard-main='true']
-  [data-memory-console-tab-row='true'] [data-dashboard-tabs-list='true'] {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-main='true']
+  [data-memory-console-tab-row='true']
+  [data-dashboard-tabs-list='true'] {
   padding-block: 0;
 }
 
-:root[data-dashboard-style='millennium'] [data-dashboard-main='true'] [data-memory-timeline-panel='true']
-  :is([data-dashboard-button='true'], [data-dashboard-select-trigger='true'], [data-dashboard-date-time-trigger='true']):is(.h-8, .h-9, .h-10) {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-main='true']
+  [data-memory-timeline-panel='true']
+  :is(
+    [data-dashboard-button='true'],
+    [data-dashboard-select-trigger='true'],
+    [data-dashboard-date-time-trigger='true']
+  ):is(.h-8, .h-9, .h-10) {
   height: 2.25rem;
   min-height: 2.25rem;
 }
 
-:root[data-dashboard-style='millennium'] [data-dashboard-main='true'] [data-memory-timeline-panel='true']
+:root[data-dashboard-style='millennium']
+  [data-dashboard-main='true']
+  [data-memory-timeline-panel='true']
   [data-dashboard-button='true'].w-8 {
   width: 2.25rem;
 }
@@ -1056,7 +1116,9 @@
   background-image: var(--mil-screen-tex);
   background-size: 3px 3px;
   border: 2px solid var(--mil-line);
-  box-shadow: -2px -2px 0 2px var(--mil-lo), 2px 2px 0 2px var(--mil-hi);
+  box-shadow:
+    -2px -2px 0 2px var(--mil-lo),
+    2px 2px 0 2px var(--mil-hi);
   color: var(--mil-screen-ink);
   isolation: isolate;
   margin: 5px 9px 9px;
@@ -1139,7 +1201,10 @@
 }
 
 :root[data-dashboard-style='millennium']
-  [data-memory-import-task='true']:is([data-status='completed_with_errors'], [data-status='cancel_requested']) {
+  [data-memory-import-task='true']:is(
+    [data-status='completed_with_errors'],
+    [data-status='cancel_requested']
+  ) {
   --mil-import-led: var(--mil-hot);
 }
 
@@ -1156,7 +1221,9 @@
   outline-offset: -4px;
 }
 
-:root[data-dashboard-style='millennium'] [data-memory-import-task='true'] [data-dashboard-badge='true'] {
+:root[data-dashboard-style='millennium']
+  [data-memory-import-task='true']
+  [data-dashboard-badge='true'] {
   background-color: transparent;
   border: 0;
   box-shadow: none;
@@ -1202,7 +1269,10 @@
   box-shadow: var(--mil-bevel);
 }
 
-:root[data-dashboard-style='millennium'] [data-model-config-page='true'] aside.border > div:first-child {
+:root[data-dashboard-style='millennium']
+  [data-model-config-page='true']
+  aside.border
+  > div:first-child {
   border-bottom: 2px solid var(--mil-lo);
   box-shadow: 0 2px 0 var(--mil-hi);
   color: var(--mil-print);
@@ -1210,7 +1280,10 @@
   letter-spacing: 0.1em;
 }
 
-:root[data-dashboard-style='millennium'] [data-model-config-page='true'] aside.border > div:last-child {
+:root[data-dashboard-style='millennium']
+  [data-model-config-page='true']
+  aside.border
+  > div:last-child {
   background-color: var(--mil-screen);
   background-image: var(--mil-screen-tex);
   background-size: 3px 3px;
@@ -1257,7 +1330,6 @@
 /* ---------- 线框面板统一成凸起模块 ---------- */
 
 /* 表达方式、黑话等页面用 border-2 + 透明底画的线框面板：换成塑料模块 */
-
 
 /* 聊天范围面板：标题和页脚印在壳上，列表在屏幕里 */
 :root[data-dashboard-style='millennium'] [data-chat-scope-panel-header='true'] {
@@ -1325,13 +1397,15 @@
 }
 
 /* 屏幕里的文字：15px、行距 1.7，四周留白加大 */
-:root[data-dashboard-style='millennium'] textarea:not([data-textarea-variant="composer"]) {
+:root[data-dashboard-style='millennium'] textarea:not([data-textarea-variant='composer']) {
   font-size: 0.9375rem;
   line-height: 1.7;
   padding: 0.75rem 1rem;
 }
 
-:root[data-dashboard-style='millennium'] [data-dashboard-main='true'] [data-dashboard-input='true'].h-9 {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-main='true']
+  [data-dashboard-input='true'].h-9 {
   font-size: 0.9375rem;
 }
 
@@ -1352,7 +1426,9 @@
   padding: 0.625rem 0.75rem 0.75rem;
 }
 
-:root[data-dashboard-style='millennium'] [data-dashboard-main='true'] [data-dashboard-tab-scroll='true'] {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-main='true']
+  [data-dashboard-tab-scroll='true'] {
   padding-bottom: 0.5rem;
 }
 
@@ -1365,14 +1441,22 @@
    监控推理卡片使用无装饰的紧凑布局，不绘制防滑纹，避免与右侧来源标签重叠。
    插件市场有最近活动标签时由标签替代防滑纹，也不再为纹样预留空间。 */
 :root[data-dashboard-style='millennium']
-  [data-dashboard-card='true']:not([data-maisaka-trace-card='true']):not([data-plugin-recent-activity='true'])
-  > [data-dashboard-card-header='true']:not(:has(button, input, [role='tablist'], [role='combobox'])) {
+  [data-dashboard-card='true']:not([data-maisaka-trace-card='true']):not(
+    [data-plugin-recent-activity='true']
+  )
+  > [data-dashboard-card-header='true']:not(
+    :has(button, input, [role='tablist'], [role='combobox'])
+  ) {
   padding-right: calc(0.875rem + 34px + 0.75rem);
 }
 
 :root[data-dashboard-style='millennium']
-  [data-dashboard-card='true']:not([data-maisaka-trace-card='true']):not([data-plugin-recent-activity='true'])
-  > [data-dashboard-card-header='true']:not(:has(button, input, [role='tablist'], [role='combobox']))::after {
+  [data-dashboard-card='true']:not([data-maisaka-trace-card='true']):not(
+    [data-plugin-recent-activity='true']
+  )
+  > [data-dashboard-card-header='true']:not(
+    :has(button, input, [role='tablist'], [role='combobox'])
+  )::after {
   background: repeating-linear-gradient(90deg, var(--mil-vent) 0 2px, transparent 2px 6px);
   content: '';
   height: 10px;
@@ -1396,7 +1480,9 @@
 
 /* ---------- 带边框的选项卡片（主题模式、界面风格等）：选中的是按下的绿键；公共按钮使用统一键帽 ---------- */
 
-:root[data-dashboard-style='millennium'] [data-dashboard-main='true'] button[aria-pressed='true'].border:not([data-dashboard-button='true']) {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-main='true']
+  button[aria-pressed='true'].border:not([data-dashboard-button='true']) {
   background-color: var(--mil-on);
   border-color: var(--mil-line);
   box-shadow:
@@ -1441,9 +1527,7 @@
     'Microsoft YaHei UI', sans-serif;
 }
 
-:root[data-dashboard-style='millennium']
-  :is(
-    [data-dashboard-main='true'] h1) {
+:root[data-dashboard-style='millennium'] :is([data-dashboard-main='true'] h1) {
   font-family: var(--mil-font-pixel);
   /* 字体仅提供 400–700 字重，禁止浏览器合成额外粗体，避免像素笔画粘连。 */
   font-synthesis: none;
@@ -1451,7 +1535,8 @@
 
 /* ---------- 回到顶部：沿用公共键帽，只关闭悬浮按钮的玻璃和进度装饰 ---------- */
 
-:root[data-dashboard-style='millennium'] [data-dashboard-button='true'][data-dashboard-back-to-top='true'] {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-button='true'][data-dashboard-back-to-top='true'] {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   height: var(--control-height);
@@ -1505,7 +1590,8 @@
 /* 手机记忆页的多行标签保留键帽样式，但文字与留白必须能放进窄列。 */
 @media (max-width: 1023px) {
   :root[data-dashboard-style='millennium']
-    [data-memory-console-page='true'] [data-dashboard-tabs-trigger='true'] {
+    [data-memory-console-page='true']
+    [data-dashboard-tabs-trigger='true'] {
     min-width: 0;
     padding-inline: 0.375rem;
     font-size: 0.75rem;
@@ -1518,7 +1604,9 @@
   background-image: var(--mil-screen-tex);
   background-size: 3px 3px;
   border: 2px solid var(--mil-line);
-  box-shadow: inset 0 0 0 1px var(--mil-line), inset 4px 4px 0 var(--mil-screen-shade);
+  box-shadow:
+    inset 0 0 0 1px var(--mil-line),
+    inset 4px 4px 0 var(--mil-screen-shade);
   color: var(--mil-screen-ink);
   margin: 0.5rem;
 }
@@ -1652,7 +1740,8 @@
   margin: 0;
 }
 
-:root[data-dashboard-style='millennium'] [data-reasoning-screen='true'][data-reasoning-list='true'] {
+:root[data-dashboard-style='millennium']
+  [data-reasoning-screen='true'][data-reasoning-list='true'] {
   margin: 0;
 }
 
@@ -1840,7 +1929,9 @@
 }
 
 /* 管理页的入口键帽：沿用侧栏键位的材质，文字靠左排 */
-:root[data-dashboard-style='millennium'] [data-manage-page='true'] [data-dashboard-nav-item='true'] {
+:root[data-dashboard-style='millennium']
+  [data-manage-page='true']
+  [data-dashboard-nav-item='true'] {
   color: var(--mil-ink);
   text-decoration: none;
 }
@@ -2083,7 +2174,9 @@
 
 :root[data-dashboard-style='millennium'] [data-mobile-sheet-button='confirm'] {
   background-color: var(--mil-hot);
-  box-shadow: inset 0 0 0 2px var(--mil-line), inset 0 -7px 0 var(--mil-hot-side);
+  box-shadow:
+    inset 0 0 0 2px var(--mil-line),
+    inset 0 -7px 0 var(--mil-hot-side);
   color: var(--mil-hot-ink);
 }
 
@@ -2093,7 +2186,10 @@
   backdrop-filter: none;
   background-color: var(--mil-hot);
   border-radius: 0;
-  box-shadow: inset 0 0 0 2px var(--mil-line), inset 0 -7px 0 var(--mil-hot-side), inset 4px 4px 0 rgb(255 255 255 / 0.28);
+  box-shadow:
+    inset 0 0 0 2px var(--mil-line),
+    inset 0 -7px 0 var(--mil-hot-side),
+    inset 4px 4px 0 rgb(255 255 255 / 0.28);
   color: var(--mil-hot-ink);
   height: 46px;
   padding-bottom: 5px;
@@ -2144,7 +2240,9 @@
   box-shadow: none;
 }
 
-:root[data-dashboard-style='millennium'] [data-mobile-emoji-tile='true'][data-selected='true'] > span:last-child {
+:root[data-dashboard-style='millennium']
+  [data-mobile-emoji-tile='true'][data-selected='true']
+  > span:last-child {
   background-color: var(--mil-on);
   color: var(--mil-on-ink);
 }
@@ -2176,13 +2274,17 @@
 
 :root[data-dashboard-style='millennium'] [data-mobile-batch-action='register'] {
   background-color: var(--mil-hot);
-  box-shadow: inset 0 0 0 2px var(--mil-line), inset 0 -7px 0 var(--mil-hot-side);
+  box-shadow:
+    inset 0 0 0 2px var(--mil-line),
+    inset 0 -7px 0 var(--mil-hot-side);
   color: var(--mil-hot-ink);
 }
 
 :root[data-dashboard-style='millennium'] [data-mobile-batch-action='delete'] {
   background-color: var(--mil-danger);
-  box-shadow: inset 0 0 0 2px var(--mil-line), inset 0 -7px 0 var(--mil-danger-side);
+  box-shadow:
+    inset 0 0 0 2px var(--mil-line),
+    inset 0 -7px 0 var(--mil-danger-side);
   color: #fff;
 }
 
@@ -2197,13 +2299,19 @@
 
 :root[data-dashboard-style='millennium'] [data-quick-review-action='reject'] {
   background-color: var(--mil-danger);
-  box-shadow: inset 0 0 0 2px var(--mil-line), inset 0 -7px 0 var(--mil-danger-side);
+  box-shadow:
+    inset 0 0 0 2px var(--mil-line),
+    inset 0 -7px 0 var(--mil-danger-side);
   color: #fff;
 }
 
-:root[data-dashboard-style='millennium'] [data-dashboard-shell='true'] [data-quick-review-action='approve'] {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-shell='true']
+  [data-quick-review-action='approve'] {
   background-color: var(--mil-on) !important;
-  box-shadow: inset 0 0 0 2px var(--mil-line), inset 0 -7px 0 var(--mil-on-side) !important;
+  box-shadow:
+    inset 0 0 0 2px var(--mil-line),
+    inset 0 -7px 0 var(--mil-on-side) !important;
   color: var(--mil-on-ink) !important;
 }
 
@@ -2255,7 +2363,9 @@
 :root[data-dashboard-style='millennium']
   [data-mobile-tabbar='true'][data-collapsed='true']
   [data-mobile-live-strip='true'] {
-  box-shadow: inset 3px 3px 0 var(--mil-screen-shade), inset -2px -2px 0 var(--mil-hi);
+  box-shadow:
+    inset 3px 3px 0 var(--mil-screen-shade),
+    inset -2px -2px 0 var(--mil-hi);
   height: 58px;
 }
 
@@ -2322,7 +2432,9 @@
 }
 
 :root[data-dashboard-style='millennium'] [data-plugin-card-icon='true'] > div:first-child {
-  box-shadow: 2px 2px 0 var(--mil-drop), 0 4px 8px rgb(0 0 0 / 0.2);
+  box-shadow:
+    2px 2px 0 var(--mil-drop),
+    0 4px 8px rgb(0 0 0 / 0.2);
 }
 
 :root[data-dashboard-style='millennium'] [data-plugin-detail-icon='true'] > div {
@@ -2344,7 +2456,8 @@
 }
 
 /* 安装状态和飙升榜统一使用珊瑚橙硬边铭牌。 */
-:root[data-dashboard-style='millennium'] :is([data-plugin-growth-badge], [data-plugin-installed-badge='true']) {
+:root[data-dashboard-style='millennium']
+  :is([data-plugin-growth-badge], [data-plugin-installed-badge='true']) {
   border: 2px solid var(--mil-line);
   box-shadow: 2px 2px 0 var(--mil-drop);
   font-family: var(--mil-font-pixel);
@@ -2354,7 +2467,8 @@
   padding: 2px 6px;
 }
 
-:root[data-dashboard-style='millennium'] :is([data-plugin-growth-badge], [data-plugin-installed-badge='true']) {
+:root[data-dashboard-style='millennium']
+  :is([data-plugin-growth-badge], [data-plugin-installed-badge='true']) {
   background-color: var(--mil-hot);
   color: var(--mil-hot-ink);
 }
@@ -2430,12 +2544,14 @@
 }
 
 /* 英文和数字沿用像素字，中文正文使用黑体，保留与标题的层级。 */
-:root[data-dashboard-style='millennium'] :is(
-  [data-plugin-card-description='true'],
-  [data-plugin-card-author='true'],
-  [data-plugin-market-card='true'] [data-plugin-activity]
-) {
-  font-family: var(--mil-font-en), 'Noto Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+:root[data-dashboard-style='millennium']
+  :is(
+    [data-plugin-card-description='true'],
+    [data-plugin-card-author='true'],
+    [data-plugin-market-card='true'] [data-plugin-activity]
+  ) {
+  font-family:
+    var(--mil-font-en), 'Noto Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
   letter-spacing: normal;
 }
 
@@ -2445,7 +2561,11 @@
 }
 
 /* 关键词标签：一排小键帽 */
-:root[data-dashboard-style='millennium'] :is([data-plugin-keyword='true'], [data-plugin-detail-keywords='true'] [data-dashboard-badge='true']) {
+:root[data-dashboard-style='millennium']
+  :is(
+    [data-plugin-keyword='true'],
+    [data-plugin-detail-keywords='true'] [data-dashboard-badge='true']
+  ) {
   background-color: var(--mil-key);
   border: 2px solid var(--mil-line);
   box-shadow:
@@ -2470,20 +2590,21 @@
 }
 
 /* 卡片内部描边与外框使用同一浅色，保留原有阴影和键帽厚度。 */
-:root[data-dashboard-style='millennium'] [data-plugin-market-card='true'] :is(
-  [data-plugin-card-stats='true'],
-  [data-plugin-card-actions='true'] [data-dashboard-button='true'],
-  [data-plugin-card-icon='true'] > div:first-child,
-  [data-plugin-growth-badge],
-  [data-plugin-installed-badge='true'],
-  [data-plugin-update-ribbon='true'],
-  [data-plugin-keyword='true']
-) {
+:root[data-dashboard-style='millennium']
+  [data-plugin-market-card='true']
+  :is(
+    [data-plugin-card-stats='true'],
+    [data-plugin-card-actions='true'] [data-dashboard-button='true'],
+    [data-plugin-card-icon='true'] > div:first-child,
+    [data-plugin-growth-badge],
+    [data-plugin-installed-badge='true'],
+    [data-plugin-update-ribbon='true'],
+    [data-plugin-keyword='true']
+  ) {
   border-color: var(--plugin-market-outline);
 }
 
 /* ---------- 插件详情：铭牌、版本读数、说明屏幕 ---------- */
-
 
 :root[data-dashboard-style='millennium'] [data-plugin-detail-pane='true'] h1 {
   font-family: var(--mil-font-pixel);
@@ -2492,7 +2613,9 @@
 }
 
 /* 详情头部左右分区：左侧铭牌信息，右侧版本选择、操作和适配范围。 */
-:root[data-dashboard-style='millennium'] [data-plugin-detail-hero='true'] > [data-dashboard-card-header='true'] {
+:root[data-dashboard-style='millennium']
+  [data-plugin-detail-hero='true']
+  > [data-dashboard-card-header='true'] {
   border-bottom: 0;
   box-shadow: none;
   margin-bottom: 0;
@@ -2509,7 +2632,9 @@
 }
 
 /* 头部铭牌：插件名用像素大字，不套模块标题的丝印小字 */
-:root[data-dashboard-style='millennium'] [data-plugin-detail-hero='true'] [data-dashboard-card-title='true'] {
+:root[data-dashboard-style='millennium']
+  [data-plugin-detail-hero='true']
+  [data-dashboard-card-title='true'] {
   color: var(--mil-ink);
   font-family: var(--mil-font-pixel);
   font-size: 1.75rem;
@@ -2518,7 +2643,10 @@
   line-height: 1.2;
 }
 
-:root[data-dashboard-style='millennium'] [data-plugin-detail-hero='true'] [data-dashboard-card-header='true'] .text-muted-foreground {
+:root[data-dashboard-style='millennium']
+  [data-plugin-detail-hero='true']
+  [data-dashboard-card-header='true']
+  .text-muted-foreground {
   color: var(--mil-print);
 }
 

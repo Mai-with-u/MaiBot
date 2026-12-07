@@ -7,7 +7,7 @@
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Annotated, List, Literal
+from typing import Annotated, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -112,6 +112,24 @@ _DATABASE_CLEANUP_TABLES: dict[str, dict[str, str]] = {
         "label": "模型小时统计",
         "category": "统计缓存",
         "description": "按小时聚合的模型调用统计缓存。",
+        "date_column": "bucket_time",
+    },
+    "maisaka_monitor_events": {
+        "label": "MaiSaka 监控事件",
+        "category": "调用与统计",
+        "description": "思考过程、消息发送与工具执行的监控事件记录。",
+        "date_column": "created_at",
+    },
+    "statistics_usage_hourly": {
+        "label": "用量小时统计",
+        "category": "统计缓存",
+        "description": "按小时全维度汇总的模型用量统计缓存。",
+        "date_column": "bucket_time",
+    },
+    "model_task_usage": {
+        "label": "模型任务分钟统计",
+        "category": "统计缓存",
+        "description": "模型任务的分钟级调用与失败尝试汇总。",
         "date_column": "bucket_time",
     },
 }
@@ -348,6 +366,21 @@ class LocalCacheCleanupRequest(BaseModel):
     vacuum_after_cleanup: bool = True
 
 
+class DatabaseCleanupPreviewRequest(BaseModel):
+    """数据库清理预览请求。"""
+
+    tables: List[str]
+    database_mode: DatabaseCleanupMode = "all"
+    older_than_days: Optional[int] = Field(default=None, ge=1)
+
+
+class DatabaseCleanupPreviewResponse(BaseModel):
+    """数据库清理预览响应。"""
+
+    total_records: int
+    per_table: Dict[str, int]
+
+
 class LocalCacheCleanupResponse(BaseModel):
     """本地缓存清理响应。"""
 
@@ -357,6 +390,7 @@ class LocalCacheCleanupResponse(BaseModel):
     removed_files: int = 0
     removed_bytes: int = 0
     removed_records: int = 0
+    removed_by_table: Dict[str, int] = Field(default_factory=dict)
     vacuumed: bool = False
     database_size_before: int | None = None
     database_size_after: int | None = None
@@ -715,14 +749,52 @@ def _get_files_stats(files: list[Path]) -> tuple[int, int, float]:
     return file_count, total_size, modified_time
 
 
+def _accumulate_walk_file(file_path: Path) -> tuple[int, int, float]:
+    try:
+        file_stat = file_path.stat()
+    except FileNotFoundError:
+        return 0, 0, 0.0
+    except OSError as exc:
+        logger.warning(f"读取缓存文件信息失败: {file_path}, error={exc}")
+        return 0, 0, 0.0
+    return 1, file_stat.st_size, file_stat.st_mtime
+
+
 def _build_log_directory_items() -> list[LocalCacheLogDirectoryItem]:
     if not _LOG_DIR.exists() or not _LOG_DIR.is_dir():
         return []
 
     root_path = _LOG_DIR.resolve()
+    directory_stats: dict[Path, tuple[int, int, float]] = {}
+    root_direct = (0, 0, 0.0)
+    try:
+        walker = os.walk(root_path, topdown=False, followlinks=False)
+    except (OSError, RuntimeError) as exc:
+        logger.warning(f"遍历日志目录失败: {root_path}, error={exc}")
+        return []
+
+    for dirpath, dirnames, filenames in walker:
+        directory = Path(dirpath)
+        file_count = 0
+        total_size = 0
+        modified_time = 0.0
+        for filename in filenames:
+            count, size, modified = _accumulate_walk_file(directory / filename)
+            file_count += count
+            total_size += size
+            modified_time = max(modified_time, modified)
+        direct_count, direct_size, direct_modified = file_count, total_size, modified_time
+        for dirname in dirnames:
+            child_count, child_size, child_modified = directory_stats.get(directory / dirname, (0, 0, 0.0))
+            file_count += child_count
+            total_size += child_size
+            modified_time = max(modified_time, child_modified)
+        directory_stats[directory] = (file_count, total_size, modified_time)
+        if directory == root_path:
+            root_direct = (direct_count, direct_size, direct_modified)
+
     items: list[LocalCacheLogDirectoryItem] = []
-    root_files = [path for path in _LOG_DIR.iterdir() if path.is_file()]
-    root_file_count, root_total_size, root_modified_time = _get_files_stats(root_files)
+    root_file_count, root_total_size, root_modified_time = root_direct
     if root_file_count > 0:
         items.append(
             LocalCacheLogDirectoryItem(
@@ -737,15 +809,15 @@ def _build_log_directory_items() -> list[LocalCacheLogDirectoryItem]:
             )
         )
 
-    for directory in sorted((path for path in _LOG_DIR.rglob("*") if path.is_dir()), key=lambda path: path.as_posix()):
+    for directory, (file_count, total_size, modified_time) in directory_stats.items():
+        if directory == root_path:
+            continue
         try:
             resolved_path = directory.resolve()
             relative_path = resolved_path.relative_to(root_path).as_posix()
         except (OSError, RuntimeError, ValueError) as exc:
             logger.warning(f"读取日志目录信息失败: {directory}, error={exc}")
             continue
-
-        file_count, total_size, modified_time = _get_files_stats(_iter_files(directory))
         items.append(
             LocalCacheLogDirectoryItem(
                 relative_path=relative_path,
@@ -1232,7 +1304,9 @@ def _cleanup_local_cache_response(request: LocalCacheCleanupRequest) -> LocalCac
     if not request.tables:
         raise HTTPException(status_code=400, detail="请至少选择一个要清理的数据库表")
 
-    removed_records = _delete_database_records(list(request.tables), request.database_mode, request.older_than_days)
+    removed_records, removed_by_table = _delete_database_records(
+        list(request.tables), request.database_mode, request.older_than_days
+    )
     maintenance_result = None
     if request.vacuum_after_cleanup and removed_records > 0:
         maintenance_result = _vacuum_database_response()
@@ -1242,6 +1316,7 @@ def _cleanup_local_cache_response(request: LocalCacheCleanupRequest) -> LocalCac
         message="数据库记录已清理",
         target=request.target,
         removed_records=removed_records,
+        removed_by_table=removed_by_table,
         vacuumed=maintenance_result is not None,
         database_size_before=maintenance_result.database_size_before if maintenance_result is not None else None,
         database_size_after=maintenance_result.database_size_after if maintenance_result is not None else None,
@@ -1337,16 +1412,42 @@ def _remove_emoji_hashes_from_memory(image_hashes: set[str]) -> None:
         logger.warning(f"同步移除内存表情包失败: {exc}")
 
 
-def _delete_image_records_for_file(image_type: ImageType, file_path: Path) -> tuple[int, set[str]]:
+def _normalized_path_keys(file_path: Path) -> set[str]:
+    keys = {str(file_path)}
+    try:
+        keys.add(str(file_path.resolve()))
+    except (OSError, RuntimeError):
+        pass
+    return keys
+
+
+def _record_matches_deleted_files(full_path: str, targets: set[str], file_paths: list[Path]) -> bool:
+    try:
+        record_path = resolve_stored_image_path(full_path)
+    except (OSError, RuntimeError, StoredImagePathError):
+        record_path = None
+    if record_path is not None and _normalized_path_keys(record_path) & targets:
+        return True
+    return any(_paths_equal(full_path, file_path) for file_path in file_paths)
+
+
+def _delete_image_records_for_paths(image_type: ImageType, file_paths: list[Path]) -> tuple[int, set[str]]:
+    """一次查询、一次事务删除这些文件对应的图片记录，并只更新一次内存表情列表。"""
+
     removed_records = 0
     removed_hashes: set[str] = set()
+    if not file_paths:
+        return removed_records, removed_hashes
+
+    targets: set[str] = set()
+    for file_path in file_paths:
+        targets.update(_normalized_path_keys(file_path))
 
     with get_db_session() as session:
         statement = select(Images).where(col(Images.image_type) == image_type)
         for record in session.exec(statement).all():
-            if not _paths_equal(record.full_path, file_path):
+            if not _record_matches_deleted_files(record.full_path, targets, file_paths):
                 continue
-
             if record.image_hash:
                 removed_hashes.add(record.image_hash)
             session.delete(record)
@@ -1355,6 +1456,10 @@ def _delete_image_records_for_file(image_type: ImageType, file_path: Path) -> tu
     if image_type == ImageType.EMOJI:
         _remove_emoji_hashes_from_memory(removed_hashes)
     return removed_records, removed_hashes
+
+
+def _delete_image_records_for_file(image_type: ImageType, file_path: Path) -> tuple[int, set[str]]:
+    return _delete_image_records_for_paths(image_type, [file_path])
 
 
 def _delete_cache_image_file(target: CacheImageTarget, relative_path: str) -> tuple[int, int, int]:
@@ -1378,22 +1483,41 @@ def _delete_cache_image_file(target: CacheImageTarget, relative_path: str) -> tu
     return 1 + thumbnail_files, file_size + thumbnail_bytes, removed_records
 
 
+def _unlink_cache_image_file(target: CacheImageTarget, relative_path: str) -> tuple[Path, int]:
+    _root_dir, _image_type, label = _get_cache_image_target(target)
+    file_path = _resolve_cache_image_file(target, relative_path)
+    try:
+        file_size = file_path.stat().st_size
+        file_path.unlink()
+    except OSError as exc:
+        logger.warning(f"删除{label}缓存文件失败: {file_path}, error={exc}")
+        raise HTTPException(status_code=500, detail=f"删除{label}缓存文件失败") from exc
+    return file_path, file_size
+
+
 def _delete_cache_image_items(target: CacheImageTarget, items: list[LocalCacheImageItem]) -> tuple[int, int, int]:
+    root_dir, image_type, _label = _get_cache_image_target(target)
     removed_files = 0
     removed_bytes = 0
-    removed_records = 0
+    deleted_paths: list[Path] = []
     for item in items:
         try:
-            item_removed_files, item_removed_bytes, item_removed_records = _delete_cache_image_file(
-                target, item.relative_path
-            )
+            file_path, file_size = _unlink_cache_image_file(target, item.relative_path)
         except HTTPException as exc:
             if exc.status_code == 404:
                 continue
             raise
-        removed_files += item_removed_files
-        removed_bytes += item_removed_bytes
-        removed_records += item_removed_records
+        removed_files += 1
+        removed_bytes += file_size
+        deleted_paths.append(file_path)
+
+    removed_records, removed_hashes = _delete_image_records_for_paths(image_type, deleted_paths)
+    if image_type == ImageType.EMOJI:
+        thumbnail_files, thumbnail_bytes = _delete_emoji_thumbnail_files(removed_hashes)
+        removed_files += thumbnail_files
+        removed_bytes += thumbnail_bytes
+    for file_path in deleted_paths:
+        _remove_empty_parent_dirs(file_path.parent, root_dir)
     return removed_files, removed_bytes, removed_records
 
 
@@ -1412,19 +1536,57 @@ def _delete_image_records(image_type: ImageType) -> int:
     return removed_records
 
 
+def _reject_invalid_cleanup_tables(table_names: list[str]) -> None:
+    invalid_tables = set(table_names) - set(_DATABASE_CLEANUP_TABLES)
+    if invalid_tables:
+        raise HTTPException(status_code=400, detail=f"不支持清理这些表: {', '.join(sorted(invalid_tables))}")
+
+
+def _database_cleanup_cutoff(mode: DatabaseCleanupMode, older_than_days: int | None) -> datetime | None:
+    if mode != "older_than_days":
+        return None
+    if older_than_days is None:
+        raise HTTPException(status_code=400, detail="按时间清理时必须设置保留天数")
+    return datetime.now() - timedelta(days=older_than_days)
+
+
+def _count_database_cleanup_records(
+    table_names: list[str],
+    mode: DatabaseCleanupMode,
+    older_than_days: int | None,
+) -> tuple[int, dict[str, int]]:
+    _reject_invalid_cleanup_tables(table_names)
+    cutoff_time = _database_cleanup_cutoff(mode, older_than_days)
+    per_table: dict[str, int] = {}
+    existing_tables = set(inspect(engine).get_table_names())
+    with engine.connect() as connection:
+        for table_name in table_names:
+            if table_name not in existing_tables:
+                continue
+            quoted_table_name = _quote_sqlite_identifier(table_name)
+            if cutoff_time is None:
+                count = connection.execute(text(f"SELECT COUNT(*) FROM {quoted_table_name}")).scalar_one()
+            else:
+                date_column = _DATABASE_CLEANUP_TABLES[table_name]["date_column"]
+                quoted_date_column = _quote_sqlite_identifier(date_column)
+                count = connection.execute(
+                    text(f"SELECT COUNT(*) FROM {quoted_table_name} WHERE {quoted_date_column} < :cutoff_time"),
+                    {"cutoff_time": cutoff_time},
+                ).scalar_one()
+            per_table[table_name] = int(count)
+    return sum(per_table.values()), per_table
+
+
 def _delete_database_records(
     table_names: list[str],
     mode: DatabaseCleanupMode,
     older_than_days: int | None,
-) -> int:
-    allowed_tables = set(_DATABASE_CLEANUP_TABLES)
-    invalid_tables = set(table_names) - allowed_tables
-    if invalid_tables:
-        raise ValueError(f"不支持清理这些表: {', '.join(sorted(invalid_tables))}")
-    if mode == "older_than_days" and older_than_days is None:
-        raise HTTPException(status_code=400, detail="按时间清理时必须设置保留天数")
+) -> tuple[int, dict[str, int]]:
+    _reject_invalid_cleanup_tables(table_names)
+    cutoff_time = _database_cleanup_cutoff(mode, older_than_days)
 
     removed_records = 0
+    per_table_counts: dict[str, int] = {}
     existing_tables = set(inspect(engine).get_table_names())
     with engine.begin() as connection:
         for table_name in table_names:
@@ -1432,19 +1594,19 @@ def _delete_database_records(
                 continue
 
             quoted_table_name = _quote_sqlite_identifier(table_name)
-            if mode == "all":
+            if cutoff_time is None:
                 result = connection.execute(text(f"DELETE FROM {quoted_table_name}"))
             else:
-                cleanup_config = _DATABASE_CLEANUP_TABLES[table_name]
-                date_column = cleanup_config["date_column"]
-                cutoff_time = datetime.now() - timedelta(days=older_than_days or 0)
+                date_column = _DATABASE_CLEANUP_TABLES[table_name]["date_column"]
                 quoted_date_column = _quote_sqlite_identifier(date_column)
                 result = connection.execute(
                     text(f"DELETE FROM {quoted_table_name} WHERE {quoted_date_column} < :cutoff_time"),
                     {"cutoff_time": cutoff_time},
                 )
-            removed_records += int(result.rowcount or 0)
-    return removed_records
+            removed = int(result.rowcount or 0)
+            per_table_counts[table_name] = removed
+            removed_records += removed
+    return removed_records, per_table_counts
 
 
 async def _stop_runtime_before_restart() -> None:
@@ -1786,6 +1948,25 @@ async def delete_local_cache_log_directory(request: LocalCacheLogDirectoryDelete
     except Exception as e:
         logger.exception(f"清理日志目录失败: {e}")
         raise HTTPException(status_code=500, detail=f"清理日志目录失败: {str(e)}") from e
+
+
+@router.post("/local-cache/database/cleanup-preview", response_model=DatabaseCleanupPreviewResponse)
+def preview_local_cache_database_cleanup(
+    request: DatabaseCleanupPreviewRequest,
+) -> DatabaseCleanupPreviewResponse:
+    """预览所选数据库表在当前清理条件下将删除的记录数。"""
+    try:
+        total_records, per_table = _count_database_cleanup_records(
+            list(request.tables),
+            request.database_mode,
+            request.older_than_days,
+        )
+        return DatabaseCleanupPreviewResponse(total_records=total_records, per_table=per_table)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception(f"预览数据库清理失败: {e}")
+        raise HTTPException(status_code=500, detail=f"预览数据库清理失败: {str(e)}") from e
 
 
 @router.post("/local-cache/cleanup", response_model=LocalCacheCleanupResponse)

@@ -50,15 +50,21 @@ export class PlannerDeltaDecoder {
       }
       if (delta.tools_from !== undefined) {
         if (
-          !Number.isInteger(delta.tools_from) || delta.tools_from < 0 ||
-          delta.tools_from > previous.tools.length || !Array.isArray(delta.tools)
+          !Number.isInteger(delta.tools_from) ||
+          delta.tools_from < 0 ||
+          delta.tools_from > previous.tools.length ||
+          !Array.isArray(delta.tools)
         ) {
           throw new Error(`Planner 工具增量位置无效: ${key}`)
         }
         snapshot.tools = [...previous.tools.slice(0, delta.tools_from), ...delta.tools]
       }
       eventType = delta.event_type
-      decoded = { ...message, event: eventType, data: snapshot as unknown as Record<string, unknown> }
+      decoded = {
+        ...message,
+        event: eventType,
+        data: snapshot as unknown as Record<string, unknown>,
+      }
     } else {
       snapshot = data as PlannerSnapshot
       if (!snapshot.run_id || !Number.isInteger(snapshot.event_id) || snapshot.event_id <= 0) {

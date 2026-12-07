@@ -119,21 +119,42 @@ beforeEach(async () => {
     items: [paragraph],
   })
   contextMock.mockResolvedValue(context)
-  updateFactMock.mockResolvedValue({ success: true, claim: { claim_id: 'fact-1' }, refresh_queued: true })
-  retractFactMock.mockResolvedValue({ success: true, claim: { claim_id: 'fact-1', status: 'retracted' } })
-  restoreFactMock.mockResolvedValue({ success: true, claim: { claim_id: 'fact-1', status: 'active' } })
+  updateFactMock.mockResolvedValue({
+    success: true,
+    claim: { claim_id: 'fact-1' },
+    refresh_queued: true,
+  })
+  retractFactMock.mockResolvedValue({
+    success: true,
+    claim: { claim_id: 'fact-1', status: 'retracted' },
+  })
+  restoreFactMock.mockResolvedValue({
+    success: true,
+    claim: { claim_id: 'fact-1', status: 'active' },
+  })
 })
 
 describe('MemoryRecordsTab', () => {
   it('多选独立于详情切换，支持全选、取消和重新搜索后清空', async () => {
     const user = userEvent.setup()
     const second = { ...paragraph, id: 'paragraph-02', title: '小明喜欢红茶' }
-    searchMock.mockResolvedValue({ success: true, query: '', types: ['paragraph'], include_inactive: false,
-      limit: 80, count: 2, counts: { paragraph: 2 }, items: [paragraph, second] })
+    searchMock.mockResolvedValue({
+      success: true,
+      query: '',
+      types: ['paragraph'],
+      include_inactive: false,
+      limit: 80,
+      count: 2,
+      counts: { paragraph: 2 },
+      items: [paragraph, second],
+    })
     renderTab()
     await user.click(await screen.findByRole('checkbox', { name: '选择段落：小明喜欢咖啡' }))
     expect(screen.getByText('已选 1 条')).toBeInTheDocument()
-    expect(screen.getByRole('checkbox', { name: '全选' })).toHaveAttribute('data-state', 'indeterminate')
+    expect(screen.getByRole('checkbox', { name: '全选' })).toHaveAttribute(
+      'data-state',
+      'indeterminate'
+    )
     await user.click(screen.getByRole('button', { name: /小明喜欢红茶/ }))
     expect(screen.getByText('已选 1 条')).toBeInTheDocument()
     await user.keyboard('{Escape}')
@@ -142,29 +163,78 @@ describe('MemoryRecordsTab', () => {
     expect(screen.getByText('已选 2 条')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '清空选择' }))
     expect(screen.queryByText(/已选/)).not.toBeInTheDocument()
-    expect(screen.getByRole('checkbox', { name: '全选' })).toHaveAttribute('data-state', 'unchecked')
+    expect(screen.getByRole('checkbox', { name: '全选' })).toHaveAttribute(
+      'data-state',
+      'unchecked'
+    )
     expect(screen.getByRole('button', { name: '修正所选' })).toBeDisabled()
     await user.click(screen.getByRole('checkbox', { name: '全选' }))
     await user.type(screen.getByLabelText('搜索记忆'), '咖啡')
     await user.click(screen.getByRole('button', { name: '查询' }))
     expect(screen.queryByText(/已选/)).not.toBeInTheDocument()
-    expect(screen.getByRole('checkbox', { name: '全选' })).toHaveAttribute('data-state', 'unchecked')
+    expect(screen.getByRole('checkbox', { name: '全选' })).toHaveAttribute(
+      'data-state',
+      'unchecked'
+    )
   })
 
   it('批量预览发送精确目标，失败时保留选择，成功后打开待确认计划', async () => {
     const user = userEvent.setup()
     const onCorrectionPlan = vi.fn()
-    const second = { ...paragraph, id: 'relation-01', type: 'relation' as const, title: '小明 喜欢 咖啡' }
-    searchMock.mockResolvedValue({ success: true, query: '', types: ['paragraph', 'relation'], include_inactive: false,
-      limit: 80, count: 2, counts: { paragraph: 1, relation: 1 }, items: [paragraph, second] })
+    const second = {
+      ...paragraph,
+      id: 'relation-01',
+      type: 'relation' as const,
+      title: '小明 喜欢 咖啡',
+    }
+    searchMock.mockResolvedValue({
+      success: true,
+      query: '',
+      types: ['paragraph', 'relation'],
+      include_inactive: false,
+      limit: 80,
+      count: 2,
+      counts: { paragraph: 1, relation: 1 },
+      items: [paragraph, second],
+    })
     const plan: MemoryCorrectionPlanPayload = {
-      plan_id: 'batch-plan', request_text: '改为喜欢绿茶', scope: 'memory', target_person_id: '', target_chat_id: '',
-      status: 'awaiting_confirmation', confidence: 0.9, created_at: 1, updated_at: 1, requested_by: 'knowledge_base', reason: '',
-      plan: { scope: 'memory', request_text: '改为喜欢绿茶', person_id: '', chat_id: '', confidence: 0.9, risk_level: 'medium', reason: '', operations: [] },
-      preview: { request_text: '改为喜欢绿茶', scope: 'memory', person_id: '', person_keyword: '', chat_id: '', candidates: [], operations: [], requires_confirmation: true, confirm_threshold: 0.8, reason: '' },
+      plan_id: 'batch-plan',
+      request_text: '改为喜欢绿茶',
+      scope: 'memory',
+      target_person_id: '',
+      target_chat_id: '',
+      status: 'awaiting_confirmation',
+      confidence: 0.9,
+      created_at: 1,
+      updated_at: 1,
+      requested_by: 'knowledge_base',
+      reason: '',
+      plan: {
+        scope: 'memory',
+        request_text: '改为喜欢绿茶',
+        person_id: '',
+        chat_id: '',
+        confidence: 0.9,
+        risk_level: 'medium',
+        reason: '',
+        operations: [],
+      },
+      preview: {
+        request_text: '改为喜欢绿茶',
+        scope: 'memory',
+        person_id: '',
+        person_keyword: '',
+        chat_id: '',
+        candidates: [],
+        operations: [],
+        requires_confirmation: true,
+        confirm_threshold: 0.8,
+        reason: '',
+      },
       execution: {},
     }
-    previewMock.mockResolvedValueOnce({ success: false, error: '所选关系受保护' })
+    previewMock
+      .mockResolvedValueOnce({ success: false, error: '所选关系受保护' })
       .mockResolvedValueOnce({ success: true, plan_id: plan.plan_id, plan })
     renderTab(vi.fn(), onCorrectionPlan)
     await screen.findByRole('checkbox', { name: '选择段落：小明喜欢咖啡' })
@@ -175,22 +245,38 @@ describe('MemoryRecordsTab', () => {
     await user.click(screen.getByRole('button', { name: '生成预览' }))
     expect(await screen.findByText('所选关系受保护')).toBeInTheDocument()
     expect(onCorrectionPlan).not.toHaveBeenCalled()
-    expect(previewMock).toHaveBeenCalledWith(expect.objectContaining({
-      request_text: '改为喜欢绿茶', scope: 'memory', targets: [
-        { type: 'paragraph', id: paragraph.id }, { type: 'relation', id: second.id },
-      ],
-    }))
+    expect(previewMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        request_text: '改为喜欢绿茶',
+        scope: 'memory',
+        targets: [
+          { type: 'paragraph', id: paragraph.id },
+          { type: 'relation', id: second.id },
+        ],
+      })
+    )
     await user.click(screen.getByRole('button', { name: '生成预览' }))
     await waitFor(() => expect(onCorrectionPlan).toHaveBeenCalledWith('batch-plan', '改为喜欢绿茶'))
     expect(screen.queryByText(/已选/)).not.toBeInTheDocument()
-    expect(screen.getByRole('checkbox', { name: '全选' })).toHaveAttribute('data-state', 'unchecked')
+    expect(screen.getByRole('checkbox', { name: '全选' })).toHaveAttribute(
+      'data-state',
+      'unchecked'
+    )
   })
 
   it('事实和实体可以勾选，但明确提示使用各自编辑入口', async () => {
     const user = userEvent.setup()
     const fact = { ...paragraph, type: 'fact' as const }
-    searchMock.mockResolvedValue({ success: true, query: '', types: ['fact'], include_inactive: false,
-      limit: 80, count: 1, counts: { fact: 1 }, items: [fact] })
+    searchMock.mockResolvedValue({
+      success: true,
+      query: '',
+      types: ['fact'],
+      include_inactive: false,
+      limit: 80,
+      count: 1,
+      counts: { fact: 1 },
+      items: [fact],
+    })
     renderTab()
     await user.click(await screen.findByRole('checkbox', { name: '选择事实：小明喜欢咖啡' }))
     expect(screen.getByRole('button', { name: '修正所选' })).toBeDisabled()
@@ -206,7 +292,9 @@ describe('MemoryRecordsTab', () => {
     await user.click(screen.getByRole('button', { name: /小明喜欢咖啡/ }))
     // 段落标题去重后展示类型标识，正文区固定可见
     expect(await screen.findByText('段落 · 事实资料')).toBeInTheDocument()
-    expect(screen.getAllByText('小明喜欢咖啡，并且常在周末尝试新的豆子。').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('小明喜欢咖啡，并且常在周末尝试新的豆子。').length).toBeGreaterThan(
+      0
+    )
     expect(screen.getByText('来源：chat_summary:session-01')).toBeInTheDocument()
     await user.click(screen.getByRole('tab', { name: /实体/ }))
     expect(screen.getByText('小明')).toBeInTheDocument()

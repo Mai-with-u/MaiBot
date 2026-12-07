@@ -66,7 +66,10 @@ class PrivateChatScene(ChatScene):
         return reason
 
     def history_target(self, session: "BotChatSession") -> Dict[str, str]:
-        return {"platform": session.platform, "user_id": session.user_id}
+        user_id = session.user_id
+        if not user_id:
+            raise ValueError("私聊会话缺少 user_id")
+        return {"platform": session.platform, "user_id": user_id}
 
     def allows_focus(self, session_id: str) -> bool:
         return (
@@ -82,11 +85,14 @@ class PrivateChatScene(ChatScene):
     ) -> float:
         from .quoting import private_quote_probability
 
+        target_distance = context.target_distance
+        if target_distance is None:
+            raise ValueError("引用目标距离缺失")
         return private_quote_probability(
             text_length=len(text.strip()),
             previous_sender_self=context.previous_sender_id == bot_user_id,
             previous_seconds=context.previous_seconds,
-            target_distance=context.target_distance,
+            target_distance=target_distance,
             frequency=frequency,
             previous_burst=context.previous_burst,
         )

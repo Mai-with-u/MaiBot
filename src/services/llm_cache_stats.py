@@ -1,13 +1,16 @@
 """LLM prompt cache statistics and local dynamic-diff diagnostics."""
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 from html import escape
 from math import erf, sqrt
 from pathlib import Path
-from threading import RLock
+from queue import Full, Queue
+from threading import Lock, RLock, Thread
 from typing import Any, Dict, List, Tuple
 
+import hashlib
 import json
 import time
 import uuid
@@ -26,7 +29,11 @@ EXCLUDED_REQUEST_TYPES = {
 REPORT_INTERVAL_SECONDS = 300
 REPORT_INTERVAL_CALLS = 50
 SUMMARY_LIMIT = 5
-PROMPT_CACHE_POOL_SIZE = 128
+PROMPT_CACHE_POOL_SIZE = 8
+PROMPT_POOL_KEY_LIMIT = 32
+DYNAMIC_DIFF_PATH_LIMIT = 128
+PROMPT_FINGERPRINT_PREFIX_CHARS = 4096
+CACHE_STATS_QUEUE_MAX = 32
 CACHE_STATS_DIR = Path("logs") / "llm_cache_stats"
 REPORT_FILE_NAME = "report.html"
 SESSION_REPORT_FILE_NAME = "sessions.html"
@@ -170,7 +177,7 @@ class _PromptCacheDiagnostics:
 @dataclass(slots=True)
 class _LLMCacheStatsStore:
     stats: Dict[Tuple[str, str, str, str], LLMCacheStat] = field(default_factory=dict)
-    prompt_pools: Dict[Tuple[str, str, str, str], List[str]] = field(default_factory=dict)
+    prompt_pools: OrderedDict[Tuple[str, str, str, str], List[str]] = field(default_factory=OrderedDict)
     total_calls: int = 0
     run_id: str = RUN_ID
     process_started_at: str = PROCESS_STARTED_AT
@@ -181,6 +188,9 @@ class _LLMCacheStatsStore:
 
 
 _store = _LLMCacheStatsStore()
+_cache_stats_queue: Queue[Dict[str, Any]] = Queue(maxsize=CACHE_STATS_QUEUE_MAX)
+_cache_stats_worker_lock = Lock()
+_cache_stats_worker_started = False
 
 
 def _is_llm_cache_stats_enabled() -> bool:
@@ -686,17 +696,15 @@ def _aggregate_usage_events_by_call_site(
             str(event.get("request_type") or ""),
             str(event.get("model_name") or ""),
         )
-        key = (
-            *base_key,
-            _normalize_session_id(str(event.get("session_id") or "")),
-        ) if include_session else base_key
+        session_id = _normalize_session_id(str(event.get("session_id") or "")) if include_session else ""
+        key = (*base_key, session_id) if include_session else base_key
         item = grouped.setdefault(
             key,
             {
                 "task_name": key[0],
                 "request_type": key[1],
                 "model_name": key[2],
-                "session_id": key[3] if include_session else "",
+                "session_id": session_id,
                 "calls": 0,
                 "prompt_cache_hit_tokens": 0,
                 "prompt_cache_miss_tokens": 0,
@@ -1356,9 +1364,90 @@ def record_llm_cache_usage(
         prompt_cache_miss_tokens=prompt_cache_miss_tokens,
     )
 
+    _enqueue_cache_stats_event(
+        {
+            "task_name": normalized_task_name,
+            "request_type": normalized_request_type,
+            "model_name": normalized_model_name,
+            "session_id": normalized_session_id,
+            "prompt_tokens": normalized_prompt_tokens,
+            "hit_tokens": hit_tokens,
+            "miss_tokens": miss_tokens,
+            "has_cache_report": has_cache_report,
+            "prompt_text": prompt_text,
+        }
+    )
+
+
+def _prompt_fingerprint(prompt_text: str) -> str:
+    if len(prompt_text) <= PROMPT_FINGERPRINT_PREFIX_CHARS:
+        return prompt_text
+    digest = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+    return f"{prompt_text[:PROMPT_FINGERPRINT_PREFIX_CHARS]}\n#sha256:{digest}"
+
+
+def _remember_prompt_fingerprint(key: Tuple[str, str, str, str], prompt_text: str) -> None:
+    fingerprint = _prompt_fingerprint(prompt_text)
+    pool = _store.prompt_pools.get(key)
+    if pool is None:
+        while len(_store.prompt_pools) >= PROMPT_POOL_KEY_LIMIT:
+            _store.prompt_pools.popitem(last=False)
+        pool = []
+        _store.prompt_pools[key] = pool
+    else:
+        _store.prompt_pools.move_to_end(key)
+    pool.append(fingerprint)
+    if len(pool) > PROMPT_CACHE_POOL_SIZE:
+        del pool[:-PROMPT_CACHE_POOL_SIZE]
+
+
+def _cache_stats_worker() -> None:
+    while True:
+        payload = _cache_stats_queue.get()
+        try:
+            _consume_cache_stats_event(payload)
+        except Exception:
+            logger.exception("处理 LLM prompt cache 统计失败")
+        finally:
+            _cache_stats_queue.task_done()
+
+
+def _ensure_cache_stats_worker() -> None:
+    global _cache_stats_worker_started
+    if _cache_stats_worker_started:
+        return
+    with _cache_stats_worker_lock:
+        if _cache_stats_worker_started:
+            return
+        worker = Thread(target=_cache_stats_worker, name="llm-cache-stats", daemon=True)
+        worker.start()
+        _cache_stats_worker_started = True
+
+
+def _enqueue_cache_stats_event(payload: Dict[str, Any]) -> None:
+    _ensure_cache_stats_worker()
+    try:
+        _cache_stats_queue.put_nowait(payload)
+    except Full:
+        logger.warning("LLM prompt cache 统计队列已满，丢弃本次记录")
+
+
+def _consume_cache_stats_event(payload: Dict[str, Any]) -> None:
+    normalized_task_name = str(payload["task_name"])
+    normalized_request_type = str(payload["request_type"])
+    normalized_model_name = str(payload["model_name"])
+    normalized_session_id = str(payload["session_id"])
+    normalized_prompt_tokens = int(payload["prompt_tokens"])
+    hit_tokens = int(payload["hit_tokens"])
+    miss_tokens = int(payload["miss_tokens"])
+    has_cache_report = bool(payload["has_cache_report"])
+    prompt_text = payload["prompt_text"]
+    if prompt_text is not None and not isinstance(prompt_text, str):
+        prompt_text = str(prompt_text)
+
     with _store.lock:
         key = (normalized_task_name, normalized_request_type, normalized_model_name, normalized_session_id)
-        prompt_pool = _store.prompt_pools.get(key, [])
+        prompt_pool = list(_store.prompt_pools.get(key, []))
         cache_match = _calculate_theoretical_cache_match(
             prompt_tokens=normalized_prompt_tokens,
             prompt_text=prompt_text,
@@ -1371,10 +1460,7 @@ def record_llm_cache_usage(
             common_prefix_chars=cache_match.common_prefix_chars,
         )
         if prompt_text:
-            next_prompt_pool = [*prompt_pool, prompt_text]
-            if len(next_prompt_pool) > PROMPT_CACHE_POOL_SIZE:
-                next_prompt_pool = next_prompt_pool[-PROMPT_CACHE_POOL_SIZE:]
-            _store.prompt_pools[key] = next_prompt_pool
+            _remember_prompt_fingerprint(key, prompt_text)
 
         stat = _store.stats.get(key)
         if stat is None:
@@ -1397,7 +1483,11 @@ def record_llm_cache_usage(
             stat.suspected_context_sliding_calls += 1
             stat.sliding_dropped_messages_total += prompt_diagnostics.sliding_dropped_head_messages
             stat.sliding_aligned_messages_total += prompt_diagnostics.sliding_aligned_messages
-        stat.dynamic_diff_counts[dynamic_diff.path] = stat.dynamic_diff_counts.get(dynamic_diff.path, 0) + 1
+        diff_path = dynamic_diff.path
+        if diff_path in stat.dynamic_diff_counts:
+            stat.dynamic_diff_counts[diff_path] += 1
+        elif len(stat.dynamic_diff_counts) < DYNAMIC_DIFF_PATH_LIMIT:
+            stat.dynamic_diff_counts[diff_path] = 1
         if has_cache_report:
             stat.cache_reported_calls += 1
         if cache_match.compared:

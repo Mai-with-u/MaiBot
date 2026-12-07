@@ -16,7 +16,7 @@ on:
   push:
     branches:
       - main
-      - r-dev
+      - dev
     paths:
       - "locales/**/*.json"
       - "prompts/**/*.prompt"
@@ -28,6 +28,20 @@ on:
       - "src/common/i18n/**/*.py"
       - "src/common/prompt_i18n.py"
       - "src/prompt/prompt_manager.py"
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: "可选基线 Git ref（留空则运行全量 scripts/i18n_validate.py）"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: i18n-validate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
   validate:
@@ -37,12 +51,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v6
-      - name: 校验新增的国际化问题
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+      - name: 校验国际化文件（存在基线时仅拦新增退化，否则全量校验）
+        shell: bash
         env:
-          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+          INPUT_BASELINE_REF: ${{ inputs.baseline_ref }}
+          EVENT_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
           UV_DEFAULT_INDEX: https://pypi.org/simple
-        run: uv run --isolated --no-project --with "tomlkit>=0.13.3" python .github/scripts/check_i18n_regressions.py --baseline-ref "$BASE_REF"
+        run: |
+          set -euo pipefail
+          BASE_REF="${INPUT_BASELINE_REF:-$EVENT_BASE_REF}"
+          if [ -n "$BASE_REF" ] && [[ ! "$BASE_REF" =~ ^0+$ ]] && git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+            uv run --isolated --no-project --with "tomlkit>=0.13.3" python .github/scripts/check_i18n_regressions.py --baseline-ref "$BASE_REF"
+          else
+            uv run --isolated --no-project --with "tomlkit>=0.13.3" python scripts/i18n_validate.py
+          fi

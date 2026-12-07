@@ -284,6 +284,9 @@ class TelemetryStatsUploadTask(AsyncTask):
         if self.client_uuid is None and not await self._req_uuid():
             logger.warning("获取UUID失败，跳过此次遥测统计上传")
             return
+        client_uuid = self.client_uuid
+        if client_uuid is None:
+            raise RuntimeError("遥测 UUID 获取成功后仍为空")
 
         period_start, period_end, truncated = self._resolve_period()
         if period_end <= period_start:
@@ -293,7 +296,7 @@ class TelemetryStatsUploadTask(AsyncTask):
         adapters = collect_telemetry_adapters()
         payload = await asyncio.to_thread(
             build_telemetry_stats_payload,
-            client_uuid=self.client_uuid,
+            client_uuid=client_uuid,
             period_start=period_start,
             period_end=period_end,
             truncated=truncated,

@@ -52,6 +52,7 @@ from src.maisaka.context.messages import (
     SessionBackedMessage,
     build_context_items_from_history_entry,
 )
+from src.maisaka.scenes.base import ChatScene
 from src.maisaka.visual.deferred_images import transform_context_image
 from .creative_language import EXPRESSION_INTENT_GUIDANCE, GROUP_REPLY_GUIDANCE, PRIVATE_REPLY_GUIDANCE
 
@@ -94,6 +95,60 @@ def _resize_reply_image(part: ContextImagePart, max_side: int) -> ContextImagePa
 
 class ChatReplyPromptMixin:
     """按聊天场景拼装回复请求。"""
+
+    def _load_prompt(self, name: str, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    def _build_personality_prompt(self) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _select_reply_style() -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _select_temporary_reply_style() -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _normalize_content(content: str, limit: int = 500) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _normalize_attachment_items(raw_value: Any) -> List[Any]:
+        raise NotImplementedError
+
+    def _build_reply_attachment_prompt(
+        self,
+        *,
+        chat_history: List[LLMContextMessage],
+        reply_message: Optional[SessionMessage],
+        reply_tool_args: Optional[Dict[str, Any]],
+    ) -> str:
+        raise NotImplementedError
+
+    def _get_reply_scene(self, session_id: str) -> ChatScene:
+        raise NotImplementedError
+
+    def _build_chat_attention_block(self, session_id: str) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _get_prompt_locale() -> str:
+        raise NotImplementedError
+
+    def _build_chat_anlyze_message(self, reply_reason: str, chat_anlyze: str) -> str:
+        raise NotImplementedError
+
+    def _build_reply_intent_message(self, reply_intent: str) -> str:
+        raise NotImplementedError
+
+    def _resolve_session_id(self, stream_id: Optional[str]) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _is_replyer_filtered_history_message(message: LLMContextMessage) -> bool:
+        raise NotImplementedError
 
     def _build_reply_request_messages(
         self,
@@ -207,10 +262,9 @@ class ChatReplyPromptMixin:
             user_builder.add_text_content(pending_text + suffix)
         else:
             user_builder.add_text_content(self._load_prompt(prompt_name, **template_context))
-        items = [
-            ContextItemBuilder().set_role(RoleType.System).add_text_content(system_prompt).build(),
-            user_builder.build(),
-        ]
+        items: List[ContextItem] = []
+        items.append(ContextItemBuilder().set_role(RoleType.System).add_text_content(system_prompt).build())
+        items.append(user_builder.build())
         return items
 
     @staticmethod
@@ -323,7 +377,9 @@ class ChatReplyPromptMixin:
     ) -> Dict[str, str]:
         """准备回复模板的占位符内容。"""
 
-        combined_reference = self._build_chat_anlyze_message(reply_reason, str(reply_tool_args.get("chat_anlyze") or ""))
+        analysis_block = self._build_chat_anlyze_message(reply_reason, str(reply_tool_args.get("chat_anlyze") or ""))
+        intent_block = self._build_reply_intent_message(str(reply_tool_args.get("reply_intent") or ""))
+        combined_reference = "\n".join(block for block in (analysis_block, intent_block) if block)
         if mai_replier:
             image_hint, emoji_hint, voice_hint = MAI_REPLIER_ATTACHMENT_HINTS.get(
                 get_locale(), MAI_REPLIER_ATTACHMENT_HINTS["zh-CN"],

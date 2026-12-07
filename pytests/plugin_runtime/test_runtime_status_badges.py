@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock
 
 import asyncio
@@ -21,6 +22,7 @@ async def test_badge_expiry_pushes_change_without_reads_and_renewal_cancels_old_
     store.update("example.adapter", [{"id": "mode", "label": "查询模式", "expires_at": time.time() + 60}])
     previous_timer = store._timer
     store.update("example.adapter", [{"id": "mode", "label": "查询模式", "expires_at": time.time() + 120}])
+    assert previous_timer is not None
     assert previous_timer.cancelled()
     assert store.snapshot()["example.adapter"][0]["label"] == "查询模式"
     store.update("example.adapter", [{"id": "mode", "label": "查询模式", "expires_at": time.time() + 0.01}])
@@ -75,12 +77,13 @@ async def test_status_capability_is_owned_by_caller_and_only_loaded_plugins_can_
     store = RuntimeStatusBadges(Mock())
     supervisor = SimpleNamespace(get_plugin_load_statuses=lambda: {"example.adapter": "success"}, runtime_status_badges=store)
     manager = SimpleNamespace(_get_supervisor_for_plugin=lambda plugin_id: supervisor)
-    await RuntimeComponentCapabilityMixin._cap_runtime_set_status_badges(manager, "example.adapter", "runtime.set_status_badges", {
+    set_badges = cast(Any, RuntimeComponentCapabilityMixin)._cap_runtime_set_status_badges
+    await set_badges(manager, "example.adapter", "runtime.set_status_badges", {
         "plugin_id": "somebody.else", "badges": [{"id": "mode", "label": "任意适配器模式"}],
     })
     assert set(store.snapshot()) == {"example.adapter"}
     with pytest.raises(ValueError, match="已加载"):
-        await RuntimeComponentCapabilityMixin._cap_runtime_set_status_badges(manager, "not.loaded", "runtime.set_status_badges", {})
+        await set_badges(manager, "not.loaded", "runtime.set_status_badges", {})
 
 
 @pytest.mark.asyncio

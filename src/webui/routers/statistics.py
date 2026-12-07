@@ -37,7 +37,7 @@ def get_detailed_statistics() -> DetailedStatisticsData:
 
 
 @router.get("/dashboard", response_model=DashboardData)
-async def get_dashboard_data(hours: int = 24) -> DashboardData:
+async def get_dashboard_data(hours: int = Query(24, ge=1, le=168)) -> DashboardData:
     """获取仪表盘统计数据。"""
     try:
         return await get_dashboard_statistics(hours=hours)
@@ -47,7 +47,7 @@ async def get_dashboard_data(hours: int = 24) -> DashboardData:
 
 
 @router.get("/summary")
-async def get_summary(hours: int = 24):
+async def get_summary(hours: int = Query(24, ge=1, le=168)):
     """获取统计摘要。"""
     try:
         now = datetime.now()
@@ -59,7 +59,7 @@ async def get_summary(hours: int = 24):
 
 
 @router.get("/models")
-async def get_model_stats(hours: int = 24):
+async def get_model_stats(hours: int = Query(24, ge=1, le=168)):
     """获取模型统计。"""
     try:
         now = datetime.now()

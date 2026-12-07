@@ -73,7 +73,9 @@ describe('MotionProvider and useMotion', () => {
   it('syncs style profile, CSS variables, and speed overrides onto documentElement', () => {
     render(
       <ThemeProviderContext.Provider value={makeThemeState('millennium', '100ms')}>
-        <AnimationContext.Provider value={{ enableAnimations: true, setEnableAnimations: () => {} }}>
+        <AnimationContext.Provider
+          value={{ enableAnimations: true, setEnableAnimations: () => {} }}
+        >
           <MotionProvider>
             <MotionProbe />
           </MotionProvider>
@@ -97,7 +99,9 @@ describe('MotionProvider and useMotion', () => {
   it('disables motion globally when AnimationProvider turns animations off', () => {
     render(
       <ThemeProviderContext.Provider value={makeThemeState('future-retro')}>
-        <AnimationContext.Provider value={{ enableAnimations: false, setEnableAnimations: () => {} }}>
+        <AnimationContext.Provider
+          value={{ enableAnimations: false, setEnableAnimations: () => {} }}
+        >
           <MotionProvider>
             <MotionProbe />
           </MotionProvider>

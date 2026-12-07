@@ -28,7 +28,11 @@ export function ThinkingIllustration({ className, size = 'md' }: ThinkingIllustr
     <div
       role="status"
       aria-label="加载中"
-      className={cn('inline-flex items-center justify-center text-primary', gapClasses[size], className)}
+      className={cn(
+        'text-primary inline-flex items-center justify-center',
+        gapClasses[size],
+        className
+      )}
     >
       {!enabled ? (
         [0, 1, 2].map((index) => (

@@ -1,6 +1,6 @@
 """麦麦小工具：断句后注入错字，以及按关键词追加反应提示。纠正消息仍由主程序编排。"""
 
-from maibot_sdk import HookHandler, MaiBotPlugin
+from maibot_sdk import HookHandler, MaiBotPlugin, PluginConfigBase
 from typing import Any, ClassVar, Dict, List, TypedDict, cast
 
 import asyncio
@@ -59,7 +59,7 @@ def apply_typos(segments: List[ReplySegment], config: TypoSettings) -> List[Repl
 
 
 class ChineseTypoPlugin(MaiBotPlugin):
-    config_model: ClassVar[type[ChineseTypoPluginConfig]] = ChineseTypoPluginConfig
+    config_model: ClassVar[type[PluginConfigBase] | None] = ChineseTypoPluginConfig
 
     async def on_load(self) -> None:
         pass

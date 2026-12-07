@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
 import { validateThinkingParams } from '../model/thinkingFormats'
-import { findTemplateByBaseUrl, resolveModelFetcherTemplate, resolveThinkingFormatForModel } from '../providerTemplates'
+import {
+  findTemplateByBaseUrl,
+  resolveModelFetcherTemplate,
+  resolveThinkingFormatForModel,
+} from '../providerTemplates'
 
 describe('providerTemplates', () => {
   it('为未知自定义 OpenAI 兼容端点启用模型列表获取', () => {
@@ -24,7 +28,10 @@ describe('providerTemplates', () => {
   })
 
   it('为自定义 OpenAI Responses 端点保留 Responses 客户端类型', () => {
-    const template = resolveModelFetcherTemplate('https://responses.example.com/v1', 'openai_responses')
+    const template = resolveModelFetcherTemplate(
+      'https://responses.example.com/v1',
+      'openai_responses'
+    )
 
     expect(template?.id).toBe('custom-openai-responses')
     expect(template?.client_type).toBe('openai_responses')
@@ -60,8 +67,12 @@ describe('providerTemplates', () => {
 
     expect(apiThinking.canDisable).toBe(false)
     expect(apiThinking.efforts).toEqual(['low', 'high', 'max'])
-    expect(validateThinkingParams({ thinking: { type: 'disabled' } }, apiThinking)).toBe('当前模型不支持关闭思考')
-    expect(validateThinkingParams({ reasoning_effort: 'minimal' }, apiThinking)).toContain('reasoning_effort 只能是')
+    expect(validateThinkingParams({ thinking: { type: 'disabled' } }, apiThinking)).toBe(
+      '当前模型不支持关闭思考'
+    )
+    expect(validateThinkingParams({ reasoning_effort: 'minimal' }, apiThinking)).toContain(
+      'reasoning_effort 只能是'
+    )
     expect(codingThinking.canDisable).toBe(true)
     expect(validateThinkingParams({ thinking: { type: 'disabled' } }, codingThinking)).toBeNull()
     expect(resolveThinkingFormatForModel(apiTemplate, 'glm-4.7')?.canDisable).toBe(true)

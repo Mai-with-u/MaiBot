@@ -41,7 +41,7 @@ export function SurveyRenderer({
   onSubmitError,
   showProgress = true,
   paginateQuestions = false,
-  className
+  className,
 }: SurveyRendererProps) {
   // 将 initialAnswers 转换为 AnswerMap
   const getInitialAnswerMap = useCallback((): AnswerMap => {
@@ -65,9 +65,9 @@ export function SurveyRenderer({
   // 当 initialAnswers 变化时更新答案（合并而非替换）
   useEffect(() => {
     if (initialAnswers && initialAnswers.length > 0) {
-      setAnswers(prev => ({
+      setAnswers((prev) => ({
         ...prev,
-        ...getInitialAnswerMap()
+        ...getInitialAnswerMap(),
       }))
     }
   }, [initialAnswers, getInitialAnswerMap])
@@ -99,7 +99,7 @@ export function SurveyRenderer({
   }, [config.settings?.startTime, config.settings?.endTime])
 
   // 计算进度
-  const answeredCount = config.questions.filter(q => {
+  const answeredCount = config.questions.filter((q) => {
     const answer = answers[q.id]
     if (answer === undefined || answer === null) return false
     if (Array.isArray(answer)) return answer.length > 0
@@ -110,40 +110,43 @@ export function SurveyRenderer({
   const progress = (answeredCount / config.questions.length) * 100
 
   // 更新答案
-  const handleAnswerChange = useCallback((questionId: string, value: string | string[] | number) => {
-    setAnswers(prev => ({ ...prev, [questionId]: value }))
-    // 清除该问题的错误
-    setErrors(prev => {
-      const newErrors = { ...prev }
-      delete newErrors[questionId]
-      return newErrors
-    })
-  }, [])
+  const handleAnswerChange = useCallback(
+    (questionId: string, value: string | string[] | number) => {
+      setAnswers((prev) => ({ ...prev, [questionId]: value }))
+      // 清除该问题的错误
+      setErrors((prev) => {
+        const newErrors = { ...prev }
+        delete newErrors[questionId]
+        return newErrors
+      })
+    },
+    []
+  )
 
   // 验证答案
   const validateAnswers = useCallback(() => {
     const newErrors: Record<string, string> = {}
-    
+
     for (const question of config.questions) {
       if (question.required) {
         const answer = answers[question.id]
-        
+
         if (answer === undefined || answer === null) {
           newErrors[question.id] = '此题为必填项'
           continue
         }
-        
+
         if (Array.isArray(answer) && answer.length === 0) {
           newErrors[question.id] = '请至少选择一项'
           continue
         }
-        
+
         if (typeof answer === 'string' && answer.trim() === '') {
           newErrors[question.id] = '此题为必填项'
           continue
         }
       }
-      
+
       // 文本长度验证
       if (question.minLength && typeof answers[question.id] === 'string') {
         const text = answers[question.id] as string
@@ -152,7 +155,7 @@ export function SurveyRenderer({
         }
       }
     }
-    
+
     setErrors(newErrors)
     return Object.keys(newErrors).length === 0
   }, [config.questions, answers])
@@ -162,7 +165,7 @@ export function SurveyRenderer({
     if (!validateAnswers()) {
       // 如果是分页模式，跳转到第一个有错误的问题
       if (paginateQuestions) {
-        const firstErrorIndex = config.questions.findIndex(q => errors[q.id])
+        const firstErrorIndex = config.questions.findIndex((q) => errors[q.id])
         if (firstErrorIndex >= 0) {
           setCurrentPage(firstErrorIndex)
         }
@@ -176,18 +179,15 @@ export function SurveyRenderer({
     try {
       // 构建答案列表
       const answerList: QuestionAnswer[] = config.questions
-        .filter(q => answers[q.id] !== undefined)
-        .map(q => ({
+        .filter((q) => answers[q.id] !== undefined)
+        .map((q) => ({
           questionId: q.id,
-          value: answers[q.id]!
+          value: answers[q.id]!,
         }))
 
-      const result = await submitSurvey(
-        config.id,
-        config.version,
-        answerList,
-        { allowMultiple: config.settings?.allowMultiple }
-      )
+      const result = await submitSurvey(config.id, config.version, answerList, {
+        allowMultiple: config.settings?.allowMultiple,
+      })
 
       if (result.success && result.submissionId) {
         setIsSubmitted(true)
@@ -208,18 +208,21 @@ export function SurveyRenderer({
   }, [validateAnswers, paginateQuestions, config, answers, errors, onSubmitSuccess, onSubmitError])
 
   // 分页导航
-  const goToPage = useCallback((page: number) => {
-    if (page >= 0 && page < config.questions.length) {
-      setCurrentPage(page)
-    }
-  }, [config.questions.length])
+  const goToPage = useCallback(
+    (page: number) => {
+      if (page >= 0 && page < config.questions.length) {
+        setCurrentPage(page)
+      }
+    },
+    [config.questions.length]
+  )
 
   // 检查中
   if (isCheckingSubmission) {
     return (
-      <Card className={cn("w-full max-w-2xl mx-auto", className)}>
-        <CardContent className="py-12 flex items-center justify-center">
-          <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+      <Card className={cn('mx-auto w-full max-w-2xl', className)}>
+        <CardContent className="flex items-center justify-center py-12">
+          <Loader2 className="text-muted-foreground h-6 w-6 animate-spin" />
         </CardContent>
       </Card>
     )
@@ -228,16 +231,14 @@ export function SurveyRenderer({
   // 已提交过
   if (hasAlreadySubmitted && !config.settings?.allowMultiple) {
     return (
-      <Card className={cn("w-full max-w-2xl mx-auto", className)}>
+      <Card className={cn('mx-auto w-full max-w-2xl', className)}>
         <CardHeader>
           <CardTitle>{config.title}</CardTitle>
         </CardHeader>
         <CardContent className="py-8">
           <Alert>
             <AlertCircle className="h-4 w-4" />
-            <AlertDescription>
-              你已经提交过这份问卷了，感谢参与！
-            </AlertDescription>
+            <AlertDescription>你已经提交过这份问卷了，感谢参与！</AlertDescription>
           </Alert>
         </CardContent>
       </Card>
@@ -247,16 +248,14 @@ export function SurveyRenderer({
   // 不在有效期内
   if (!isWithinTimeRange()) {
     return (
-      <Card className={cn("w-full max-w-2xl mx-auto", className)}>
+      <Card className={cn('mx-auto w-full max-w-2xl', className)}>
         <CardHeader>
           <CardTitle>{config.title}</CardTitle>
         </CardHeader>
         <CardContent className="py-8">
           <Alert variant="destructive">
             <AlertCircle className="h-4 w-4" />
-            <AlertDescription>
-              问卷不在有效期内
-            </AlertDescription>
+            <AlertDescription>问卷不在有效期内</AlertDescription>
           </Alert>
         </CardContent>
       </Card>
@@ -266,7 +265,7 @@ export function SurveyRenderer({
   // 提交成功
   if (isSubmitted) {
     return (
-      <Card className={cn("w-full max-w-2xl mx-auto", className)}>
+      <Card className={cn('mx-auto w-full max-w-2xl', className)}>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-green-600">
             <CheckCircle2 className="h-6 w-6" />
@@ -274,11 +273,11 @@ export function SurveyRenderer({
           </CardTitle>
         </CardHeader>
         <CardContent className="py-8">
-          <p className="text-center text-muted-foreground">
+          <p className="text-muted-foreground text-center">
             {config.settings?.thankYouMessage || '感谢你的参与！'}
           </p>
           {submissionId && (
-            <p className="text-center text-xs text-muted-foreground mt-4">
+            <p className="text-muted-foreground mt-4 text-center text-xs">
               提交编号：{submissionId}
             </p>
           )}
@@ -288,23 +287,23 @@ export function SurveyRenderer({
   }
 
   // 问卷展示
-  const questionsToShow = paginateQuestions
-    ? [config.questions[currentPage]]
-    : config.questions
+  const questionsToShow = paginateQuestions ? [config.questions[currentPage]] : config.questions
 
   return (
-    <div className={cn("h-full flex flex-col", className)}>
+    <div className={cn('flex h-full flex-col', className)}>
       {/* 问卷头部 */}
-      <Card className="p-4 sm:p-6 mb-4 shrink-0">
+      <Card className="mb-4 shrink-0 p-4 sm:p-6">
         <h2 className="text-xl font-semibold">{config.title}</h2>
         {config.description && (
           <p className="text-muted-foreground mt-1 text-sm">{config.description}</p>
         )}
         {showProgress && (
           <div className="space-y-1 pt-3">
-            <div className="flex justify-between text-xs text-muted-foreground">
+            <div className="text-muted-foreground flex justify-between text-xs">
               <span>进度</span>
-              <span>{answeredCount} / {config.questions.length}</span>
+              <span>
+                {answeredCount} / {config.questions.length}
+              </span>
             </div>
             <Progress value={progress} className="h-2" />
           </div>
@@ -312,25 +311,23 @@ export function SurveyRenderer({
       </Card>
 
       {/* 问卷内容 - 可滚动区域 */}
-      <ScrollArea className="flex-1 min-h-0">
+      <ScrollArea className="min-h-0 flex-1">
         <div className="space-y-4 pr-4">
           {questionsToShow.map((question, index) => (
-            <div 
+            <div
               key={question.id}
               className={cn(
-                "p-4 rounded-lg border bg-card",
-                errors[question.id] ? "border-destructive bg-destructive/5" : "border-border"
+                'bg-card rounded-lg border p-4',
+                errors[question.id] ? 'border-destructive bg-destructive/5' : 'border-border'
               )}
             >
               {paginateQuestions && (
-                <div className="text-xs text-muted-foreground mb-2">
+                <div className="text-muted-foreground mb-2 text-xs">
                   问题 {currentPage + 1} / {config.questions.length}
                 </div>
               )}
               {!paginateQuestions && (
-                <div className="text-xs text-muted-foreground mb-2">
-                  {index + 1}.
-                </div>
+                <div className="text-muted-foreground mb-2 text-xs">{index + 1}.</div>
               )}
               <SurveyQuestion
                 question={question}
@@ -350,7 +347,7 @@ export function SurveyRenderer({
           )}
 
           {/* 提交按钮区域 */}
-          <div className="flex justify-between items-center py-4">
+          <div className="flex items-center justify-between py-4">
             {paginateQuestions ? (
               <>
                 <Button
@@ -358,43 +355,33 @@ export function SurveyRenderer({
                   onClick={() => goToPage(currentPage - 1)}
                   disabled={currentPage === 0 || isSubmitting}
                 >
-                  <ChevronLeft className="h-4 w-4 mr-1" />
+                  <ChevronLeft className="mr-1 h-4 w-4" />
                   上一题
                 </Button>
-                
+
                 {currentPage === config.questions.length - 1 ? (
-                  <Button
-                    onClick={handleSubmit}
-                    disabled={isSubmitting}
-                  >
-                    {isSubmitting && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                  <Button onClick={handleSubmit} disabled={isSubmitting}>
+                    {isSubmitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                     提交问卷
                   </Button>
                 ) : (
-                  <Button
-                    onClick={() => goToPage(currentPage + 1)}
-                    disabled={isSubmitting}
-                  >
+                  <Button onClick={() => goToPage(currentPage + 1)} disabled={isSubmitting}>
                     下一题
-                    <ChevronRight className="h-4 w-4 ml-1" />
+                    <ChevronRight className="ml-1 h-4 w-4" />
                   </Button>
                 )}
               </>
             ) : (
               <>
-                <div className="text-sm text-muted-foreground">
+                <div className="text-muted-foreground text-sm">
                   {Object.keys(errors).length > 0 && (
                     <span className="text-destructive">
                       还有 {Object.keys(errors).length} 个必填项未完成
                     </span>
                   )}
                 </div>
-                <Button
-                  onClick={handleSubmit}
-                  disabled={isSubmitting}
-                  size="lg"
-                >
-                  {isSubmitting && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                <Button onClick={handleSubmit} disabled={isSubmitting} size="lg">
+                  {isSubmitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                   提交问卷
                 </Button>
               </>

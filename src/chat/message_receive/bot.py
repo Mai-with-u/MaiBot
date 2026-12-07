@@ -32,8 +32,13 @@ from src.platform_io.route_key_factory import RouteKeyFactory
 from src.core.plugin_usage import can_use_plugin
 from src.plugin_runtime.component_query import component_query_service
 from src.plugin_runtime.hook_payloads import deserialize_session_message, serialize_session_message
+from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.hook_schema_utils import build_object_schema
-from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispatchResult
+from src.plugin_runtime.host.hook_dispatcher import (
+    HookAbortedError,
+    HookDispatchResult,
+    query_runtime_hook_handlers,
+)
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.maisaka.context.clear_context import (
     CLEAR_CONTEXT_COMMAND,
@@ -270,15 +275,29 @@ class ChatBot:
             tuple[HookDispatchResult, SessionMessage]: Hook 聚合结果以及可能被改写后的消息对象。
         """
 
+        runtime_manager = self._get_runtime_manager()
+        if not query_runtime_hook_handlers(runtime_manager, hook_name):
+            return HookDispatchResult(hook_name=hook_name), message
+
         received_at = message.received_at
-        hook_result = await self._get_runtime_manager().invoke_hook(
+        if hook_name == "chat.receive.after_process":
+            serialized_message = dict(
+                PluginMessageUtils._session_message_to_dict(message, include_binary_data=False)
+            )
+        else:
+            serialized_message = serialize_session_message(message)
+        hook_result = await runtime_manager.invoke_hook(
             hook_name,
-            message=serialize_session_message(message),
+            message=serialized_message,
             **kwargs,
         )
         mutated_message = message
         raw_message = hook_result.kwargs.get("message")
-        if raw_message is not None:
+        try:
+            modified = bool(hook_result.modified)
+        except AttributeError:
+            modified = False
+        if modified and raw_message is not None:
             try:
                 mutated_message = deserialize_session_message(raw_message)
             except Exception as exc:
@@ -310,15 +329,18 @@ class ChatBot:
             # 本体命令与插件命令共用权限校验、执行钩子和结果处理。
             command_result = None if pm_command else component_query_service.find_command_by_text(text)
             if pm_command or command_result:
+                command_executor = None
                 if pm_command:
                     plugin_name, command_name = PM_COMMAND_ID.rsplit(".", 1)
                     matched_groups = {"manage_command": pm_command}
                     permission = "operator"
-                else:
+                elif command_result is not None:
                     command_executor, matched_groups, command_info = command_result
                     plugin_name = command_info.plugin_name
                     command_name = command_info.name
                     permission = command_info.permission
+                else:
+                    return False, None, True
                 command_id = f"{plugin_name}.{command_name}"
                 if message.session_id and command_name in global_announcement_manager.get_disabled_chat_commands(
                     message.session_id
@@ -385,7 +407,7 @@ class ChatBot:
                         success, response, intercept_message_level = await PluginManagementCommand().execute(
                             matched_groups.get("manage_command", pm_command), message.session_id
                         )
-                    else:
+                    elif command_executor is not None:
                         # 获取插件配置后调用插件命令执行器。
                         plugin_config = component_query_service.get_plugin_config(plugin_name)
                         success, response, intercept_message_level = await command_executor(
@@ -393,6 +415,8 @@ class ChatBot:
                             plugin_config=plugin_config,
                             matched_groups=matched_groups,
                         )
+                    else:
+                        raise RuntimeError("命令执行器缺失")
                     continue_process = not bool(intercept_message_level)
                 except Exception as exc:
                     logger.error(f"执行命令时出错: {command_name} - {exc}")
@@ -899,7 +923,10 @@ class ChatBot:
             )
 
             message.session_id = session_id  # 正确初始化session_id
-            image_process_report = process_received_images_in_message(message.raw_message.components)
+            image_process_report = await to_thread(
+                process_received_images_in_message,
+                message.raw_message.components,
+            )
             if image_process_report.compressed_count or image_process_report.discarded_count:
                 image_process_details = []
                 if image_process_report.compressed_count:

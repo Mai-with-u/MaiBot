@@ -167,7 +167,11 @@ describe('settings-manager', () => {
 
       const result = clearLocalCache()
 
-      expect(result.clearedKeys.sort()).toEqual(['accent-color', 'maibot-ui-theme', 'maibot_user_id'])
+      expect(result.clearedKeys.sort()).toEqual([
+        'accent-color',
+        'maibot-ui-theme',
+        'maibot_user_id',
+      ])
       // 现状特征化：preservedKeys 始终为空数组，不会记录被保留的键
       expect(result.preservedKeys).toEqual([])
       expect(localStorage.getItem('third-party-key')).toBe('keep')

@@ -1,7 +1,7 @@
 from pathlib import Path
 from threading import get_ident
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, cast
 
 import asyncio
 import pytest
@@ -654,8 +654,8 @@ async def test_search_execution_once_preserves_request_semantics(
         plugin_root=tmp_path,
         config={"retrieval": {"enable_ppr": False}},
     )
-    kernel.retriever = object()
-    kernel.threshold_filter = object()
+    kernel.retriever = cast(Any, object())
+    kernel.threshold_filter = cast(Any, object())
     request = KernelSearchRequest(
         query="绿茶",
         chat_id="session-1",

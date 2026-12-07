@@ -14,7 +14,10 @@ function mockNavigator(overrides: { platform?: string; userAgent?: string }) {
     Object.defineProperty(navigator, 'platform', { configurable: true, value: overrides.platform })
   }
   if (overrides.userAgent !== undefined) {
-    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: overrides.userAgent })
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: overrides.userAgent,
+    })
   }
 }
 

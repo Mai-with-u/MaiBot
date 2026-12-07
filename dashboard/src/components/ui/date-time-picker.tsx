@@ -1,6 +1,6 @@
 import { zhCN } from 'date-fns/locale'
 import { CalendarDays } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { Button } from './button'
 import { Calendar } from './calendar'
@@ -21,6 +21,7 @@ const MINUTES = Array.from({ length: 60 }, (_, index) => String(index).padStart(
 /** 使用页面主题的日期时间弹窗，值以秒级时间戳传递，显示与选择均使用本地时区。 */
 export function DateTimePicker({ id, label, value, onChange }: DateTimePickerProps) {
   const [open, setOpen] = useState(false)
+  const calendarRef = useRef<HTMLDivElement>(null)
   const selected = value === undefined ? undefined : new Date(value * 1000)
   const hour = String(selected?.getHours() ?? 0).padStart(2, '0')
   const minute = String(selected?.getMinutes() ?? 0).padStart(2, '0')
@@ -42,6 +43,17 @@ export function DateTimePicker({ id, label, value, onChange }: DateTimePickerPro
     )
     onChange(Math.floor(next.getTime() / 1000))
   }
+
+  useEffect(() => {
+    if (!open) return
+    const root = calendarRef.current
+    if (!root) return
+    const target =
+      root.querySelector<HTMLButtonElement>('[data-selected="true"] button') ??
+      root.querySelector<HTMLButtonElement>('[data-today="true"] button') ??
+      root.querySelector<HTMLButtonElement>('button')
+    target?.focus()
+  }, [open])
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -75,21 +87,22 @@ export function DateTimePicker({ id, label, value, onChange }: DateTimePickerPro
         className="w-[min(20rem,calc(100vw-2rem))] space-y-3 p-3"
       >
         <div className="text-sm font-semibold">{label}</div>
-        <Calendar
-          mode="single"
-          selected={selected}
-          defaultMonth={selected}
-          onSelect={selectDay}
-          locale={zhCN}
-          autoFocus
-          className="w-full p-2"
-          classNames={{
-            root: 'w-full',
-            month_caption: 'flex h-8 items-center justify-center px-8',
-            button_previous: 'h-8 w-8 p-0',
-            button_next: 'h-8 w-8 p-0',
-          }}
-        />
+        <div ref={calendarRef}>
+          <Calendar
+            mode="single"
+            selected={selected}
+            defaultMonth={selected}
+            onSelect={selectDay}
+            locale={zhCN}
+            className="w-full p-2"
+            classNames={{
+              root: 'w-full',
+              month_caption: 'flex h-8 items-center justify-center px-8',
+              button_previous: 'h-8 w-8 p-0',
+              button_next: 'h-8 w-8 p-0',
+            }}
+          />
+        </div>
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-1.5">
             <Label htmlFor={`${id}-hour`}>小时</Label>

@@ -14,7 +14,9 @@
   align-items: flex-end;
   justify-content: flex-end;
   pointer-events: none;
-  transition: opacity 200ms ease, filter 200ms ease;
+  transition:
+    opacity 200ms ease,
+    filter 200ms ease;
 }
 [data-desktop-pet-figure='true'] > * {
   max-width: 100%;

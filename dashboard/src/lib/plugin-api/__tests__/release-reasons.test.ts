@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
-import { describeRejectedReleaseError, shortenReleaseReason, shortenReleaseReasons } from '../release-reasons'
+import {
+  describeRejectedReleaseError,
+  shortenReleaseReason,
+  shortenReleaseReasons,
+} from '../release-reasons'
 
 describe('describeRejectedReleaseError', () => {
   it('Tag 与 manifest.version 不一致：提取实际 Tag 与清单声明版本', () => {
@@ -24,7 +28,9 @@ describe('describeRejectedReleaseError', () => {
       describeRejectedReleaseError(
         "发布版本改变了插件 ID\n+ actual - expected\n\n+ 'taiyang.custom-commands-plugin'\n- 'TAIY2020.custom-commands-plugin'"
       )
-    ).toBe('该发布版本把插件 ID 从 TAIY2020.custom-commands-plugin 改成了 taiyang.custom-commands-plugin')
+    ).toBe(
+      '该发布版本把插件 ID 从 TAIY2020.custom-commands-plugin 改成了 taiyang.custom-commands-plugin'
+    )
   })
 
   it('不支持的 manifest 协议转为可读描述', () => {
@@ -52,24 +58,24 @@ describe('describeRejectedReleaseError', () => {
 
 describe('shortenReleaseReason', () => {
   it('Host 高于最大支持压缩为「仅支持麦麦 ≤ x」', () => {
-    expect(shortenReleaseReason('Host 版本不兼容: 版本 1.3.0 高于最大支持 1.0.0 (当前 Host: 1.3.0)')).toBe(
-      '仅支持麦麦 ≤ 1.0.0'
-    )
+    expect(
+      shortenReleaseReason('Host 版本不兼容: 版本 1.3.0 高于最大支持 1.0.0 (当前 Host: 1.3.0)')
+    ).toBe('仅支持麦麦 ≤ 1.0.0')
   })
 
   it('Host 低于最小要求压缩为「需要麦麦 ≥ x」', () => {
-    expect(shortenReleaseReason('Host 版本不兼容: 版本 1.3.0 低于最小要求 1.4.0 (当前 Host: 1.3.0)')).toBe(
-      '需要麦麦 ≥ 1.4.0'
-    )
+    expect(
+      shortenReleaseReason('Host 版本不兼容: 版本 1.3.0 低于最小要求 1.4.0 (当前 Host: 1.3.0)')
+    ).toBe('需要麦麦 ≥ 1.4.0')
   })
 
   it('SDK 高于最大支持与低于最小要求分别压缩', () => {
-    expect(shortenReleaseReason('SDK 版本不兼容: 版本 2.8.2 高于最大支持 2.7.1 (当前 SDK: 2.8.2)')).toBe(
-      '仅支持 SDK ≤ 2.7.1'
-    )
-    expect(shortenReleaseReason('SDK 版本不兼容: 版本 2.8.2 低于最小要求 2.9.0 (当前 SDK: 2.8.2)')).toBe(
-      '需要 SDK ≥ 2.9.0'
-    )
+    expect(
+      shortenReleaseReason('SDK 版本不兼容: 版本 2.8.2 高于最大支持 2.7.1 (当前 SDK: 2.8.2)')
+    ).toBe('仅支持 SDK ≤ 2.7.1')
+    expect(
+      shortenReleaseReason('SDK 版本不兼容: 版本 2.8.2 低于最小要求 2.9.0 (当前 SDK: 2.8.2)')
+    ).toBe('需要 SDK ≥ 2.9.0')
   })
 
   it('manifest 协议版本过旧', () => {

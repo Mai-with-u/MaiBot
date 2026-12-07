@@ -1,6 +1,9 @@
 from datetime import datetime
 from maim_message import MessageBase, Seg
+from pathlib import Path
+from sqlalchemy import update
 from sqlmodel import Session, col, select
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import asyncio
@@ -40,7 +43,7 @@ logger = get_logger("message_utils")
 
 
 # 串行化 store_message_to_db / update_message_id 的 SQLite 写入：
-# 底层 SQLite WAL 仅允许单写，busy_timeout 1s。bot 进程不只一个 event loop
+# 底层 SQLite WAL 仅允许单写，busy_timeout 15s。bot 进程不只一个 event loop
 # （bot.py 主 loop、WebUI 在另一个线程的独立 loop、临时 asyncio.run 调用等），
 # 因此 lock 必须是进程级的 threading.Lock 而不是 asyncio.Lock；后者只能互斥
 # 同一个 loop 内的协程，跨 loop / 跨线程时形同虚设。
@@ -96,18 +99,15 @@ class MessageUtils:
         elif seg.type == "image":
             assert isinstance(seg.data, str), "image类型的seg数据应该是base64字符串"
             image_bytes = base64.b64decode(seg.data)
-            binary_hash = hashlib.md5(image_bytes).hexdigest()
-            return ImageComponent(binary_hash=binary_hash, binary_data=image_bytes)
+            return ImageComponent(binary_data=image_bytes)
         elif seg.type == "emoji":
             assert isinstance(seg.data, str), "emoji类型的seg数据应该是base64字符串"
             emoji_bytes = base64.b64decode(seg.data)
-            binary_hash = hashlib.md5(emoji_bytes).hexdigest()
-            return EmojiComponent(binary_hash=binary_hash, binary_data=emoji_bytes)
+            return EmojiComponent(binary_data=emoji_bytes)
         elif seg.type == "voice":
             assert isinstance(seg.data, str), "voice类型的seg数据应该是base64字符串"
             voice_bytes = base64.b64decode(seg.data)
-            binary_hash = hashlib.md5(voice_bytes).hexdigest()
-            return VoiceComponent(binary_hash=binary_hash, binary_data=voice_bytes)
+            return VoiceComponent(binary_data=voice_bytes)
         elif seg.type == "file":
             assert isinstance(seg.data, dict), "file类型的seg数据应该是字典"
             return FileComponent.from_payload(seg.data)
@@ -208,15 +208,18 @@ class MessageUtils:
     def store_message_to_db(message: "SessionMessage"):
         """存储消息到数据库，此方法没有update机制。
 
-        加锁在同步方法本体，保证所有写入路径（包括同步直接调用与 async wrapper）
-        都被串行化，参见 `_DB_WRITE_THREAD_LOCK` 注释。
+        图片解码和媒体落盘在写锁外完成。锁只串行化 SQLite 写入，
+        参见 `_DB_WRITE_THREAD_LOCK` 注释。
         """
         from src.common.database.database import get_db_session
 
+        prepared_image_paths = MessageUtils.process_message_components_before_store(message.raw_message.components)
         with _DB_WRITE_THREAD_LOCK:
             with get_db_session() as session:
                 MessageUtils.fill_reply_frequency_if_available(message)
-                MessageUtils._persist_media_components(message.raw_message.components, session)
+                MessageUtils._persist_media_components(
+                    message.raw_message.components, session, prepared_image_paths
+                )
                 db_message = message.to_db_instance()
                 session.add(db_message)
 
@@ -256,23 +259,87 @@ class MessageUtils:
             logger.debug(f"补充消息回复频率失败: session_id={session_id} error={exc}")
 
     @staticmethod
-    def _persist_media_components(components: List[StandardMessageComponents], session: Session) -> None:
+    def process_message_components_before_store(
+        components: List[StandardMessageComponents],
+    ) -> Dict[int, Path]:
+        """在获取数据库写锁前完成图片解码与图片、语音落盘。"""
+
+        prepared_image_paths: Dict[int, Path] = {}
+        for component in components:
+            if isinstance(component, ImageComponent) and component.binary_data:
+                image_path = MessageUtils._write_image_file(component)
+                if image_path is not None:
+                    prepared_image_paths[id(component)] = image_path
+            elif isinstance(component, VoiceComponent) and component.binary_data:
+                MessageUtils._write_voice_file(component.binary_data)
+            elif isinstance(component, ForwardNodeComponent):
+                for forward_component in component.forward_components:
+                    prepared_image_paths.update(
+                        MessageUtils.process_message_components_before_store(forward_component.content)
+                    )
+        return prepared_image_paths
+
+    @staticmethod
+    def _write_image_file(component: ImageComponent) -> Optional[Path]:
+        image_hash = component.binary_hash.strip()
+        if not image_hash:
+            return None
+        image_dir = get_instance_root() / "data" / "images"
+        image_dir.mkdir(parents=True, exist_ok=True)
+        image_format = MessageUtils._detect_image_format(component.binary_data)
+        image_path = image_dir / f"{image_hash}.{image_format}"
+        if not image_path.exists():
+            with TemporaryDirectory(dir=image_path.parent) as staging:
+                staged = Path(staging) / image_path.name
+                staged.write_bytes(component.binary_data)
+                staged.replace(image_path)
+        return image_path
+
+    @staticmethod
+    def _write_voice_file(data: bytes) -> None:
+        from .audio_format import detect_audio_format
+
+        digest = hashlib.sha256(data).hexdigest()
+        extension, _ = detect_audio_format(data)
+        path = get_instance_root() / "data" / "voices" / f"{digest}.{extension or 'bin'}"
+        if path.is_file():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=path.parent) as staging:
+            staged = Path(staging) / path.name
+            staged.write_bytes(data)
+            staged.replace(path)
+
+    @staticmethod
+    def _persist_media_components(
+        components: List[StandardMessageComponents],
+        session: Session,
+        prepared_image_paths: Optional[Dict[int, Path]] = None,
+    ) -> None:
         """保存消息及转发节点中的图片和语音原件。"""
         from src.common.database.database_model import Images, ImageType
         from .utils_file import FileUtils
 
         for component in components:
             if isinstance(component, ImageComponent):
-                MessageUtils._persist_image_component(component, session, Images, ImageType)
+                MessageUtils._persist_image_component(
+                    component, session, Images, ImageType, prepared_image_paths
+                )
             elif isinstance(component, VoiceComponent) and component.binary_data:
                 component.binary_hash = FileUtils.store_voice(session, component.binary_data)
             elif isinstance(component, ForwardNodeComponent):
                 for forward_component in component.forward_components:
-                    MessageUtils._persist_media_components(forward_component.content, session)
+                    MessageUtils._persist_media_components(
+                        forward_component.content, session, prepared_image_paths
+                    )
 
     @staticmethod
     def _persist_image_component(
-        component: ImageComponent, session: Any, images_model: Any, image_type_model: Any
+        component: ImageComponent,
+        session: Any,
+        images_model: Any,
+        image_type_model: Any,
+        prepared_image_paths: Optional[Dict[int, Path]] = None,
     ) -> None:
         """保存图片文件和图片库记录，确保后续可以通过消息 hash 回读原图。"""
         if not component.binary_data:
@@ -290,12 +357,14 @@ class MessageUtils:
             session.add(existing_record)
             return
 
-        image_dir = get_instance_root() / "data" / "images"
-        image_dir.mkdir(parents=True, exist_ok=True)
-        image_format = MessageUtils._detect_image_format(component.binary_data)
-        image_path = image_dir / f"{image_hash}.{image_format}"
-        if not image_path.exists():
-            image_path.write_bytes(component.binary_data)
+        image_path = prepared_image_paths.get(id(component)) if prepared_image_paths is not None else None
+        if image_path is None:
+            image_dir = get_instance_root() / "data" / "images"
+            image_dir.mkdir(parents=True, exist_ok=True)
+            image_format = MessageUtils._detect_image_format(component.binary_data)
+            image_path = image_dir / f"{image_hash}.{image_format}"
+            if not image_path.exists():
+                image_path.write_bytes(component.binary_data)
 
         if existing_record is not None:
             existing_record.description = component.content.strip()
@@ -375,12 +444,11 @@ class MessageUtils:
                     source_message.message_id = normalized_new_message_id
                     session.add(source_message)
 
-                reply_target_messages = session.exec(
-                    select(Messages).filter_by(reply_to=normalized_old_message_id)
-                ).all()
-                for reply_target_message in reply_target_messages:
-                    reply_target_message.reply_to = normalized_new_message_id
-                    session.add(reply_target_message)
+                session.exec(
+                    update(Messages)
+                    .where(col(Messages.reply_to) == normalized_old_message_id)
+                    .values(reply_to=normalized_new_message_id)
+                )
 
         return True
 
@@ -476,7 +544,9 @@ class MessageUtils:
             min_time = msg_list[0].timestamp.timestamp()
             max_time = msg_list[-1].timestamp.timestamp()
             session_id = msg_list[0].session_id
-            action_messages = MessageUtils._generate_action_readable(min_time, max_time, session_id)
+            action_messages = await asyncio.to_thread(
+                MessageUtils._generate_action_readable, min_time, max_time, session_id
+            )
 
         msg_count = len(msg_list)
         read_mark_added_flag: bool = False  # 标记是否已经添加过已读标签，确保只添加一次
@@ -827,7 +897,7 @@ class MessageUtils:
 
         # 获取这个时间范围内的动作记录，并匹配session_id
         try:
-            with get_db_session() as session:
+            with get_db_session(auto_commit=False) as session:
                 actions_in_range = session.exec(
                     select(ToolRecord)
                     .where(col(ToolRecord.timestamp) >= datetime.fromtimestamp(min_time))
@@ -837,7 +907,7 @@ class MessageUtils:
                 ).all()
 
             # 获取最新消息之后的第一个动作记录
-            with get_db_session() as session:
+            with get_db_session(auto_commit=False) as session:
                 action_after_latest = session.exec(
                     select(ToolRecord)
                     .where(col(ToolRecord.timestamp) > datetime.fromtimestamp(max_time))

@@ -298,7 +298,10 @@
       "agent": "独立 Agent",
       "localChat": "ローカルチャット",
       "settings": "WebUI 設定"
-    }
+    },
+    "restartConfirmTitle": "MaiBot を再起動",
+    "restartConfirmDescription": "再起動中は接続が一時的に切れ、設定が再読み込みされます。続行しますか？",
+    "restartConfirmAction": "再起動する"
   },
   "statisticsPage": {
     "title": "詳細統計データ",
@@ -705,7 +708,7 @@
       "newVirtual": "仮想身份チャットを作成",
       "observedAvatarAlt": "{{name}}のアバター",
       "observedBadge": "観察",
-      "observedChats": "麦麦のチャットストリーム",
+      "observedChats": "{{name}}のチャットストリーム",
       "openSettings": "{{name}}のチャット設定を開く",
       "online": "オンライン",
       "searchPlaceholder": "チャットを検索…",

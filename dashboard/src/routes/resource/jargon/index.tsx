@@ -147,7 +147,7 @@ export function JargonManagementPage({
             : undefined,
         grouped: true,
         compact: true,
-        group_id: filters.browseMode === 'group' ? filters.groupIndex ?? undefined : undefined,
+        group_id: filters.browseMode === 'group' ? (filters.groupIndex ?? undefined) : undefined,
         jargon_status: summaryStatus,
         sort_by: filters.sortBy,
         is_complete: filters.summary === 'complete_count' ? true : undefined,
@@ -158,9 +158,12 @@ export function JargonManagementPage({
   })
   const historySearch = useMutation({
     mutationFn: (content: string) => getJargonVersions(content),
-    onSuccess: rows => {
-      const saved = rows.find(row => row.archived)
-      if (!saved) { toast({ title: '未找到同名历史版本' }); return }
+    onSuccess: (rows) => {
+      const saved = rows.find((row) => row.archived)
+      if (!saved) {
+        toast({ title: '未找到同名历史版本' })
+        return
+      }
       setSelectedJargon(saved)
       setIsDetailDialogOpen(true)
     },
@@ -168,7 +171,12 @@ export function JargonManagementPage({
   })
   const jargons = list.items
   const detailIndex = selectedJargon
-    ? jargons.findIndex((row) => row.id === selectedJargon.id || row.scope_ids?.includes(selectedJargon.id) || row.content === selectedJargon.content)
+    ? jargons.findIndex(
+        (row) =>
+          row.id === selectedJargon.id ||
+          row.scope_ids?.includes(selectedJargon.id) ||
+          row.content === selectedJargon.content
+      )
     : -1
   const total = list.total
   const loading = list.isPending || (list.isFetching && jargons.length === 0)
@@ -181,15 +189,28 @@ export function JargonManagementPage({
   const selectedGroupExists = groups.some((group) => group.id === groupIndex)
   const setFilter = list.setFilter
   useEffect(() => {
-    if (browseMode === 'group' && groupsQuery.isSuccess && !selectedGroupExists && groupIndex !== firstGroupId) {
+    if (
+      browseMode === 'group' &&
+      groupsQuery.isSuccess &&
+      !selectedGroupExists &&
+      groupIndex !== firstGroupId
+    ) {
       setFilter('groupIndex', firstGroupId)
     }
   }, [browseMode, groupsQuery.isSuccess, selectedGroupExists, groupIndex, firstGroupId, setFilter])
 
   const selectedIds = list.selectedIds
-  const scopeSelections = useRef(new Map<number, number[]>())
-  const selectedVersions = new Set([...selectedIds].flatMap(id => scopeSelections.current.get(id) ?? [id]))
-  const rememberScopes = (row: Jargon) => scopeSelections.current.set(row.id, row.scope_ids ?? [row.id])
+  const [scopeSelections, setScopeSelections] = useState(() => new Map<number, number[]>())
+  const selectedVersions = new Set(
+    [...selectedIds].flatMap((id) => scopeSelections.get(id) ?? [id])
+  )
+  const rememberScopes = (row: Jargon) => {
+    setScopeSelections((current) => {
+      const next = new Map(current)
+      next.set(row.id, row.scope_ids ?? [row.id])
+      return next
+    })
+  }
 
   // 删除末页最后一项后同步实际查询页，避免分页显示与返回的数据错位。
   if (!list.isPending && !list.isFetching && !list.isError && list.page > list.totalPages) {
@@ -220,7 +241,7 @@ export function JargonManagementPage({
     queryKey: ['jargon', 'chats'],
     queryFn: async () => {
       const { data } = await getJargonChatList({ include_empty: true })
-      return { sidebar: data.filter(chat => chat.jargon_count), form: data }
+      return { sidebar: data.filter((chat) => chat.jargon_count), form: data }
     },
   })
   const chatList: JargonChatInfo[] = chatListQuery.data?.sidebar ?? []
@@ -237,7 +258,9 @@ export function JargonManagementPage({
     if (jargon.scope_kind) return
     try {
       const response = await getJargonDetail(jargon.id)
-      setSelectedJargon((current) => (current?.id === jargon.id ? { ...current, ...response.data } : current))
+      setSelectedJargon((current) =>
+        current?.id === jargon.id ? { ...current, ...response.data } : current
+      )
     } catch (error) {
       toast({
         title: '加载详情失败',
@@ -256,16 +279,18 @@ export function JargonManagementPage({
         queryFn: () => getJargonVersions(row.content, false),
       })
       if (request === detailRequest.current) {
-        await handleViewDetail(versions.find(version => version.scope_kind === 'global') ?? row)
+        await handleViewDetail(versions.find((version) => version.scope_kind === 'global') ?? row)
       }
     } catch (error) {
-      if (request === detailRequest.current) toast({ title: '加载详情失败', description: String(error), variant: 'destructive' })
+      if (request === detailRequest.current)
+        toast({ title: '加载详情失败', description: String(error), variant: 'destructive' })
     }
   }
 
   // 删除黑话（失败由全局 mutation 错误 toast 呈现）
   const deleteMutation = useMutation({
-    mutationFn: (jargon: Jargon) => jargon.scope_ids?.length ? batchDeleteJargons(jargon.scope_ids) : deleteJargon(jargon.id),
+    mutationFn: (jargon: Jargon) =>
+      jargon.scope_ids?.length ? batchDeleteJargons(jargon.scope_ids) : deleteJargon(jargon.id),
     meta: { errorTitle: '删除失败' },
     onSuccess: (_data, jargon) => {
       toast({
@@ -326,7 +351,10 @@ export function JargonManagementPage({
   const handleChatChange = (chatId: string) => {
     list.updateFilters((filters) => ({
       ...filters,
-      summary: chatId !== 'all' && filters.summary === 'global_count' ? 'confirmed_jargon' : filters.summary,
+      summary:
+        chatId !== 'all' && filters.summary === 'global_count'
+          ? 'confirmed_jargon'
+          : filters.summary,
       chatId,
       browseMode: 'chat',
       groupIndex: null,
@@ -340,7 +368,10 @@ export function JargonManagementPage({
       browseMode: mode,
       chatId: mode === 'chat' ? filters.chatId : 'all',
       groupIndex: mode === 'group' ? firstGroupId : null,
-      summary: mode === 'group' && filters.summary === 'global_count' ? 'confirmed_jargon' : filters.summary,
+      summary:
+        mode === 'group' && filters.summary === 'global_count'
+          ? 'confirmed_jargon'
+          : filters.summary,
     }))
   }
 
@@ -400,8 +431,11 @@ export function JargonManagementPage({
   ]
   const activeSummary =
     summaryOptions.find((option) => option.value === summaryFilter) ?? summaryOptions[0]
-  const activeCount = statsQuery.data ? activeSummary.count
-    : summaryFilter === 'confirmed_jargon' || summaryFilter === 'complete_count' ? overview.data?.[summaryFilter] : undefined
+  const activeCount = statsQuery.data
+    ? activeSummary.count
+    : summaryFilter === 'confirmed_jargon' || summaryFilter === 'complete_count'
+      ? overview.data?.[summaryFilter]
+      : undefined
 
   const toolbar = (
     <DataToolbar
@@ -439,7 +473,7 @@ export function JargonManagementPage({
                 </span>
                 <ChevronDown
                   strokeWidth={1.75}
-                  className="size-3.5 shrink-0 text-muted-foreground/75 transition-transform duration-150 group-data-[state=open]:rotate-180"
+                  className="text-muted-foreground/75 size-3.5 shrink-0 transition-transform duration-150 group-data-[state=open]:rotate-180"
                   aria-hidden="true"
                 />
               </Button>
@@ -478,7 +512,11 @@ export function JargonManagementPage({
   const summary = (
     <MetricStrip
       items={[
-        { label: '黑话', value: overview.data?.confirmed_jargon.toLocaleString() ?? '…', positive: true },
+        {
+          label: '黑话',
+          value: overview.data?.confirmed_jargon.toLocaleString() ?? '…',
+          positive: true,
+        },
         { label: '推断完成', value: overview.data?.complete_count.toLocaleString() ?? '…' },
       ]}
     />
@@ -502,7 +540,9 @@ export function JargonManagementPage({
             isGlobal: group.is_global,
             details: [
               group.name,
-              group.is_global ? '所有聊天在此组共同学习黑话' : `包含 ${group.members.length} 个聊天`,
+              group.is_global
+                ? '所有聊天在此组共同学习黑话'
+                : `包含 ${group.members.length} 个聊天`,
               ...group.members.map((member) =>
                 [
                   formatChatDisplayName(member.chat_name, member.account_id),
@@ -521,7 +561,12 @@ export function JargonManagementPage({
           }}
           onBack={() => setIsExportDialogOpen(false)}
           onExport={({ ids, chatIds, groupId, includeChatInfo }) =>
-            exportJargons({ ids, session_ids: groupId ? undefined : chatIds, group_id: groupId, include_chat_info: includeChatInfo })
+            exportJargons({
+              ids,
+              session_ids: groupId ? undefined : chatIds,
+              group_id: groupId,
+              include_chat_info: includeChatInfo,
+            })
           }
         />
       )}
@@ -537,7 +582,11 @@ export function JargonManagementPage({
                 browseMode === 'group' && (
                   <Button asChild variant="ghost" size="icon-xs">
                     <a
-                      href={groupIndex ? `/chat-management?kind=jargon&group=${encodeURIComponent(groupIndex)}` : '/chat-management?kind=jargon'}
+                      href={
+                        groupIndex
+                          ? `/chat-management?kind=jargon&group=${encodeURIComponent(groupIndex)}`
+                          : '/chat-management?kind=jargon'
+                      }
                       title="管理相通组"
                       aria-label="管理相通组"
                     >
@@ -546,9 +595,7 @@ export function JargonManagementPage({
                   </Button>
                 )
               }
-              titleMeta={
-                browseMode === 'chat' ? `${chatList.length} 个` : `${groups.length} 组`
-              }
+              titleMeta={browseMode === 'chat' ? `${chatList.length} 个` : `${groups.length} 组`}
               modes={[
                 { label: '聊天', value: 'chat' },
                 { label: '相通', value: 'group' },
@@ -558,7 +605,12 @@ export function JargonManagementPage({
               items={
                 browseMode === 'chat'
                   ? [
-                      { id: 'all', label: '全部', title: '全部聊天', meta: overview.data?.total.toLocaleString() },
+                      {
+                        id: 'all',
+                        label: '全部',
+                        title: '全部聊天',
+                        meta: overview.data?.total.toLocaleString(),
+                      },
                       ...chatList.map((chat) => ({
                         id: chat.session_id,
                         label: chat.chat_name,
@@ -590,20 +642,28 @@ export function JargonManagementPage({
                     ...filters,
                     browseMode: 'group',
                     groupIndex: String(id),
-                    summary: filters.summary === 'global_count' ? 'confirmed_jargon' : filters.summary,
+                    summary:
+                      filters.summary === 'global_count' ? 'confirmed_jargon' : filters.summary,
                   }))
                 }
               }}
               emptyContent={
                 <div className="text-muted-foreground px-2 py-6 text-center text-sm">
-                  {groupsQuery.isError ? '相通组加载失败' : groupsQuery.isPending ? '正在加载相通组...' : '暂无相通组'}
+                  {groupsQuery.isError
+                    ? '相通组加载失败'
+                    : groupsQuery.isPending
+                      ? '正在加载相通组...'
+                      : '暂无相通组'}
                 </div>
               }
-              footer={browseMode === 'chat' && (chatListQuery.isPending || chatListQuery.isError) && (
-                <span className="text-muted-foreground text-xs">
-                  {chatListQuery.isError ? '聊天列表加载失败' : '正在加载聊天...'}
-                </span>
-              )}
+              footer={
+                browseMode === 'chat' &&
+                (chatListQuery.isPending || chatListQuery.isError) && (
+                  <span className="text-muted-foreground text-xs">
+                    {chatListQuery.isError ? '聊天列表加载失败' : '正在加载聊天...'}
+                  </span>
+                )
+              }
               collapsed={scopePanelCollapsed}
               onCollapsedChange={setScopePanelCollapsed}
               collapseLabel="折叠范围列表"
@@ -626,10 +686,18 @@ export function JargonManagementPage({
             <JargonList
               className="min-h-0"
               toolbar={toolbar}
-              emptyAction={list.searchInput.trim() && <Button size="xs" variant="outline"
-                disabled={historySearch.isPending} onClick={() => historySearch.mutate(list.searchInput.trim())}>
-                查看同名历史版本
-              </Button>}
+              emptyAction={
+                list.searchInput.trim() && (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={historySearch.isPending}
+                    onClick={() => historySearch.mutate(list.searchInput.trim())}
+                  >
+                    查看同名历史版本
+                  </Button>
+                )
+              }
               jargons={jargons}
               loading={loading}
               total={total}
@@ -640,8 +708,15 @@ export function JargonManagementPage({
               onEdit={handleViewDetail}
               onOpenTerm={openTerm}
               onDelete={(jargon) => setDeleteConfirmJargon(jargon)}
-              onToggleSelect={id => { const row = jargons.find(item => item.id === id); if (row) rememberScopes(row); list.toggle(id) }}
-              onToggleSelectAll={() => { jargons.forEach(rememberScopes); list.toggleAll() }}
+              onToggleSelect={(id) => {
+                const row = jargons.find((item) => item.id === id)
+                if (row) rememberScopes(row)
+                list.toggle(id)
+              }}
+              onToggleSelectAll={() => {
+                jargons.forEach(rememberScopes)
+                list.toggleAll()
+              }}
               onPageChange={list.goToPage}
               onPageSizeChange={list.setPageSize}
             />
@@ -653,13 +728,24 @@ export function JargonManagementPage({
       <JargonDetailDialog
         jargon={selectedJargon}
         open={isDetailDialogOpen}
-        onOpenChange={(open) => { detailRequest.current++; setIsDetailDialogOpen(open) }}
+        onOpenChange={(open) => {
+          detailRequest.current++
+          setIsDetailDialogOpen(open)
+        }}
         chatList={formChatList}
         groups={groups}
-        pageNavigation={detailIndex >= 0 ? {
-          index: detailIndex, count: jargons.length,
-          go: (offset) => { const row = jargons[detailIndex + offset]; if (row) void openTerm(row) },
-        } : undefined}
+        pageNavigation={
+          detailIndex >= 0
+            ? {
+                index: detailIndex,
+                count: jargons.length,
+                go: (offset) => {
+                  const row = jargons[detailIndex + offset]
+                  if (row) void openTerm(row)
+                },
+              }
+            : undefined
+        }
         onScopeChange={(value) => {
           setSelectedJargon(value)
           if (!value) setIsDetailDialogOpen(false)

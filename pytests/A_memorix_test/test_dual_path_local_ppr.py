@@ -1,4 +1,8 @@
+from typing import Optional, cast
+
 from src.A_memorix.core.retrieval.dual_path import DualPathRetriever, DualPathRetrieverConfig
+from src.A_memorix.core.retrieval.pagerank import PersonalizedPageRank
+from src.A_memorix.core.storage.graph_store import GraphStore
 
 
 class _FakeConfig:
@@ -67,9 +71,9 @@ def test_local_ppr_scores_stay_inside_seed_neighborhood() -> None:
         ppr_local_hops=2,
     )
     retriever = object.__new__(DualPathRetriever)
-    retriever.graph_store = graph_store
+    retriever.graph_store = cast(Optional[GraphStore], graph_store)
     retriever.config = config
-    retriever._ppr = _FakePpr()
+    retriever._ppr = cast(Optional[PersonalizedPageRank], _FakePpr())
 
     scores = retriever._compute_ppr_scores({"艾宝": 1.0})
 

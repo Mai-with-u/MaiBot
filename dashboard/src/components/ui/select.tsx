@@ -22,7 +22,7 @@ const SelectTrigger = React.forwardRef<
     ref={ref}
     data-dashboard-select-trigger="true"
     className={cn(
-      'group border-input ring-offset-background data-[placeholder]:text-muted-foreground focus:ring-ring flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border bg-transparent text-sm whitespace-nowrap shadow-sm transition-[color,background-color,border-color,transform] duration-150 active:scale-[0.985] focus:ring-1 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 [&>span]:line-clamp-1',
+      'group border-input ring-offset-background data-[placeholder]:text-muted-foreground focus:ring-ring flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border bg-transparent text-sm whitespace-nowrap shadow-sm transition-[color,background-color,border-color,transform] duration-150 focus:ring-1 focus:outline-none active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-50 [&>span]:line-clamp-1',
       controlSize === 'xs' || controlSize === 'sm' ? 'px-2.5 py-1' : 'py-2 pr-2.5 pl-3',
       controlSizeClassNames[controlSize],
       className
@@ -35,7 +35,7 @@ const SelectTrigger = React.forwardRef<
         data-select-chevron="true"
         strokeWidth={1.75}
         className={cn(
-          'shrink-0 text-muted-foreground/70 transition-colors group-hover:text-foreground/80',
+          'text-muted-foreground/70 group-hover:text-foreground/80 shrink-0 transition-colors',
           controlSize === 'xs' ? 'size-3' : 'size-3.5'
         )}
       />
@@ -152,14 +152,14 @@ const SelectItem = React.forwardRef<
     ref={ref}
     data-dashboard-select-item="true"
     className={cn(
-      'relative flex w-full cursor-pointer items-center rounded-sm bg-white py-2 pr-8 pl-2 text-sm outline-none select-none transition-colors hover:bg-gray-100 focus:bg-gray-100 data-[state=checked]:font-medium data-[disabled]:pointer-events-none data-[disabled]:opacity-50 dark:bg-gray-900 dark:hover:bg-gray-800 dark:focus:bg-gray-800',
+      'relative flex w-full cursor-pointer items-center rounded-sm bg-white py-2 pr-8 pl-2 text-sm transition-colors outline-none select-none hover:bg-gray-100 focus:bg-gray-100 data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[state=checked]:font-medium dark:bg-gray-900 dark:hover:bg-gray-800 dark:focus:bg-gray-800',
       className
     )}
     {...props}
   >
     <span className="absolute right-2 flex h-3.5 w-3.5 items-center justify-center">
       <SelectPrimitive.ItemIndicator>
-        <Check className="h-3.5 w-3.5 text-primary" strokeWidth={2.25} />
+        <Check className="text-primary h-3.5 w-3.5" strokeWidth={2.25} />
       </SelectPrimitive.ItemIndicator>
     </span>
     <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>

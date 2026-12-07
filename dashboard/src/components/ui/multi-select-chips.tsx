@@ -74,13 +74,13 @@ export function MultiSelectChips<T extends string = string>({
               className="group gap-1.5"
             >
               <span>{triggerLabel ?? ariaLabel ?? '已选'}</span>
-              <span className="inline-flex items-center rounded-full bg-primary/12 px-1.5 py-0.5 text-xs font-medium text-primary tabular-nums">
+              <span className="bg-primary/12 text-primary inline-flex items-center rounded-full px-1.5 py-0.5 text-xs font-medium tabular-nums">
                 <MotionNumber value={selectedOptions.length} />/{options.length}
               </span>
               <ChevronDown
                 strokeWidth={1.75}
                 className={cn(
-                  'size-3.5 shrink-0 text-muted-foreground/75 transition-transform duration-150',
+                  'text-muted-foreground/75 size-3.5 shrink-0 transition-transform duration-150',
                   open && 'rotate-180'
                 )}
               />
@@ -88,7 +88,7 @@ export function MultiSelectChips<T extends string = string>({
           </PopoverTrigger>
           <PopoverContent align="start" className="w-64 p-1.5">
             {(onSelectAll || onSelectNone) && (
-              <div className="mb-1 flex items-center justify-between border-b border-border/60 px-2 pb-1.5 text-xs">
+              <div className="border-border/60 mb-1 flex items-center justify-between border-b px-2 pb-1.5 text-xs">
                 <span className="text-muted-foreground tabular-nums">
                   已选 <MotionNumber value={selectedOptions.length} />/{options.length}
                 </span>
@@ -122,8 +122,8 @@ export function MultiSelectChips<T extends string = string>({
                     disabled={option.disabled}
                     onClick={() => onToggle(option.value)}
                     className={cn(
-                      'relative z-10 flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs transition-colors hover:bg-muted/60 disabled:pointer-events-none disabled:opacity-45',
-                      active ? 'font-medium text-foreground' : 'text-muted-foreground'
+                      'hover:bg-muted/60 relative z-10 flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs transition-colors disabled:pointer-events-none disabled:opacity-45',
+                      active ? 'text-foreground font-medium' : 'text-muted-foreground'
                     )}
                   >
                     <span
@@ -158,7 +158,7 @@ export function MultiSelectChips<T extends string = string>({
                     )}
                     <span className="min-w-0 flex-1 truncate">{option.label}</span>
                     {option.count !== undefined && (
-                      <span className="shrink-0 text-muted-foreground tabular-nums">
+                      <span className="text-muted-foreground shrink-0 tabular-nums">
                         {option.count}
                       </span>
                     )}
@@ -179,14 +179,14 @@ export function MultiSelectChips<T extends string = string>({
                   animate={{ opacity: 1, scale: 1 }}
                   exit={enabled ? { opacity: 0, scale: 0.85 } : undefined}
                   transition={transitions.fast}
-                  className="inline-flex h-7 items-center gap-1 rounded-full border border-primary/25 bg-primary/10 pl-2.5 pr-1 text-xs font-medium text-foreground"
+                  className="border-primary/25 bg-primary/10 text-foreground inline-flex h-7 items-center gap-1 rounded-full border pr-1 pl-2.5 text-xs font-medium"
                 >
                   <span className="max-w-28 truncate">{option.label}</span>
                   <button
                     type="button"
                     aria-label={`移除 ${typeof option.label === 'string' ? option.label : option.value}`}
                     onClick={() => onToggle(option.value)}
-                    className="inline-flex size-4 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-primary/20 hover:text-foreground"
+                    className="text-muted-foreground hover:bg-primary/20 hover:text-foreground inline-flex size-4 cursor-pointer items-center justify-center rounded-full transition-colors"
                   >
                     <X className="size-3" />
                   </button>
@@ -223,7 +223,7 @@ export function MultiSelectChips<T extends string = string>({
             whileTap={enabled ? { scale: 0.97 } : undefined}
             transition={transitions.fast}
             className={cn(
-              'inline-flex cursor-pointer items-center whitespace-nowrap rounded-full border font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45',
+              'focus-visible:ring-ring inline-flex cursor-pointer items-center rounded-full border font-medium whitespace-nowrap transition-colors duration-150 focus-visible:ring-1 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-45',
               size === 'xs' ? 'h-7 gap-1 px-2.5 text-xs' : 'h-7.5 gap-1.5 px-3 text-xs',
               active
                 ? 'border-primary/40 bg-primary/12 text-foreground'
@@ -249,7 +249,7 @@ export function MultiSelectChips<T extends string = string>({
                     animate={{ width: 12, opacity: 1, scale: 1 }}
                     exit={enabled ? { width: 0, opacity: 0, scale: 0.5 } : undefined}
                     transition={transitions.snappy}
-                    className="inline-flex shrink-0 items-center justify-center overflow-hidden text-primary"
+                    className="text-primary inline-flex shrink-0 items-center justify-center overflow-hidden"
                   >
                     <Check className="size-3" strokeWidth={2.4} />
                   </motion.span>

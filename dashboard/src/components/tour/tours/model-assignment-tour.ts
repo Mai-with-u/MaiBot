@@ -184,7 +184,8 @@ export const modelAssignmentTourSteps: Step[] = [
   },
   {
     target: '[data-tour="task-model-select"]',
-    content: '这里以“回复”为例，可以添加模型并调整使用顺序。修改会自动保存，其他工作也可以从分工面板打开编辑。',
+    content:
+      '这里以“回复”为例，可以添加模型并调整使用顺序。修改会自动保存，其他工作也可以从分工面板打开编辑。',
     // 下拉选项通过 Portal 渲染在高亮区域外，需同时放开遮罩和目标点击。
     disableOverlay: true,
     spotlightClicks: true,

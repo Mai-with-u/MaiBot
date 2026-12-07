@@ -93,7 +93,9 @@ describe('MemoryEpisodeManager', () => {
       )
     })
     expect(await screen.findByText('默认情景')).toBeInTheDocument()
-    expect(toastMock).not.toHaveBeenCalledWith(expect.objectContaining({ title: '加载情节记忆失败' }))
+    expect(toastMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ title: '加载情节记忆失败' })
+    )
   })
 
   it('状态接口返回失败时仍展示 Episode 列表和迁移任务', async () => {
@@ -132,7 +134,9 @@ describe('MemoryEpisodeManager', () => {
 
     const discardHeading = await screen.findByText('丢弃升级迁移的历史任务')
     const maintenanceHeading = screen.getByText('Episode 运维')
-    expect(maintenanceHeading.compareDocumentPosition(discardHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(
+      maintenanceHeading.compareDocumentPosition(discardHeading) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: '丢弃历史任务' }))
     expect(screen.getByText('确认丢弃历史 Episode 任务')).toBeInTheDocument()
@@ -154,12 +158,7 @@ describe('MemoryEpisodeManager', () => {
   })
 
   it('显式跳转目标不会被 Episode 列表默认项覆盖', async () => {
-    render(
-      <MemoryEpisodeManager
-        initialEpisodeId="episode-target"
-        initialSource="source-target"
-      />
-    )
+    render(<MemoryEpisodeManager initialEpisodeId="episode-target" initialSource="source-target" />)
 
     await waitFor(() => {
       expect(episodeMock).toHaveBeenCalledWith('episode-target')

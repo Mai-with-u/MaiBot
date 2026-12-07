@@ -87,12 +87,14 @@ async def complete_missing_planner_action(
     if routes:
         payload["reply_sessions"] = routes
         judge_prompt += "\n" + load_prompt("planner_action_judge_focus")
-    messages = [
-        ContextItemBuilder().set_role(RoleType.System)
-        .add_text_content(judge_prompt).build(),
+    messages: List[ContextItem] = []
+    messages.append(
+        ContextItemBuilder().set_role(RoleType.System).add_text_content(judge_prompt).build()
+    )
+    messages.append(
         ContextItemBuilder().set_role(RoleType.User)
-        .add_text_content(json.dumps(payload, ensure_ascii=False)).build(),
-    ]
+        .add_text_content(json.dumps(payload, ensure_ascii=False)).build()
+    )
     client = LLMServiceClient("fast_model", request_type="maisaka.planner_action_judge", session_id=session_id)
     started = time.perf_counter()
     result = await client.generate_response_with_context(
@@ -111,11 +113,17 @@ async def complete_missing_planner_action(
     if action not in {"reply", "wait"}:
         raise RespParseException(message=f"Planner 动作判断器返回了无效工具：{action!r}")
     schema = tools[action].parameters_schema
+    if not isinstance(schema, dict):
+        raise RespParseException(message=f"Planner 动作判断器的 {action} 缺少参数声明")
     arguments = filter_tool_arguments(calls[0].materialize_args(), schema)
     try:
         await asyncio.to_thread(validate, arguments, schema)
     except ValidationError as exc:
         raise RespParseException(message=f"Planner 动作判断器的 {action} 参数不符合工具声明：{exc.message}") from exc
+    if action == "reply":
+        reply_intent = arguments.get("reply_intent")
+        if not isinstance(reply_intent, str) or not reply_intent.strip():
+            arguments["reply_intent"] = content
 
     turn_id = logical_turn_id or next(
         (item.meta.logical_turn_id for item in output_items if item.meta.logical_turn_id), uuid.uuid4().hex,

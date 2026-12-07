@@ -1,6 +1,7 @@
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from typing import Any, Dict
 from unittest.mock import AsyncMock
 
 import asyncio
@@ -15,7 +16,7 @@ from pydantic import ValidationError
 
 from src.plugin_runtime import upload_store as storage
 from src.plugin_runtime.host.api_registry import APIRegistry
-from src.plugin_runtime.webui_schema import WebUIExtension
+from src.plugin_runtime.webui_schema import CustomPage, WebUIExtension
 from src.webui.routers.plugin import webui_extensions as routes
 
 
@@ -32,7 +33,7 @@ def test_supported_static_formats(format, suffix):
     assert storage.validate_image(buffer.getvalue()) == suffix
 
 
-def declaration():
+def declaration() -> Dict[str, Any]:
     return dict(
         required_capabilities=["custom_pages", "image_upload"],
         pages=[
@@ -51,7 +52,9 @@ def declaration():
 
 def test_image_upload_binding_constraints():
     raw = declaration()
-    assert WebUIExtension.model_validate(raw).pages[0].uploads["library"].action == "add"
+    page = WebUIExtension.model_validate(raw).pages[0]
+    assert isinstance(page, CustomPage)
+    assert page.uploads["library"].action == "add"
     raw["required_capabilities"].remove("image_upload")
     with pytest.raises(ValidationError):
         WebUIExtension.model_validate(raw)
@@ -61,7 +64,9 @@ def test_image_upload_binding_constraints():
         WebUIExtension.model_validate(raw)
     raw = declaration()
     raw["pages"][0]["actions"]["add"]["confirmation"] = "Confirm?"
-    assert WebUIExtension.model_validate(raw).pages[0].actions["add"].confirmation == "Confirm?"
+    confirmed = WebUIExtension.model_validate(raw).pages[0]
+    assert isinstance(confirmed, CustomPage)
+    assert confirmed.actions["add"].confirmation == "Confirm?"
 
 
 def test_token_ownership_expiry_and_single_claim(tmp_path, monkeypatch):

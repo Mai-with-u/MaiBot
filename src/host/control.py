@@ -81,6 +81,7 @@ class HostControl:
         raise ValueError(f"未知宿主操作: {action}")
 
     async def handle(self, connection: Connection) -> None:
+        request: Any = None
         try:
             request = json.loads(await asyncio.wait_for(connection.recv_frame(), timeout=10))
             response = {"ok": True, "result": await self.dispatch(request)}

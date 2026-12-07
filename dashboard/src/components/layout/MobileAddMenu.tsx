@@ -30,7 +30,7 @@ export function MobileAddMenu({ label, items }: MobileAddMenuProps) {
           aria-label={label}
           data-mobile-header-button="true"
           className={cn(
-            'text-foreground flex h-11 w-11 items-center justify-center rounded-full data-[state=open]:rotate-45 transition-transform',
+            'text-foreground flex h-11 w-11 items-center justify-center rounded-full transition-transform data-[state=open]:rotate-45',
             MOBILE_GLASS_CLASS
           )}
         >

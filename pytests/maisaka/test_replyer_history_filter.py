@@ -1,13 +1,16 @@
 from datetime import datetime
 from types import SimpleNamespace
-from typing import List
+from typing import List, Optional, cast
 
 import pytest
 
+from src.chat.message_receive.chat_manager import BotChatSession
 from src.chat.message_receive.message import SessionMessage
 from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator
 from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
-from src.llm_models.payload_content.context_item import ContextItemBuilder, RoleType, get_item_text
+from src.llm_models.payload_content.context_item import (
+    AssistantMessageItem, ContextItemBuilder, RoleType, get_item_text,
+)
 from src.maisaka.context.compaction import ContextSummaryMessage
 from src.maisaka.context.messages import (
     ComplexSessionMessage,
@@ -20,6 +23,13 @@ from src.maisaka.context.messages import (
     ToolResultMediaMessage,
     ToolResultMessage,
 )
+
+
+def _assistant_output(text: str) -> AssistantMessageItem:
+    item = ContextItemBuilder().set_role(RoleType.Assistant).add_text_content(text).build()
+    if not isinstance(item, AssistantMessageItem):
+        raise AssertionError(f"期望助手消息，实际是 {type(item).__name__}")
+    return item
 
 
 def _build_mixed_history() -> List[LLMContextMessage]:
@@ -66,9 +76,7 @@ def _build_mixed_history() -> List[LLMContextMessage]:
         ToolResultMessage(
             content="工具结果", timestamp=timestamp, tool_call_id="call-1", logical_turn_id="turn-1",
         ),
-        ModelOutputContextMessage(
-            output_item=ContextItemBuilder().set_role(RoleType.Assistant).add_text_content("Planner 内部输出").build(),
-        ),
+        ModelOutputContextMessage(output_item=_assistant_output("Planner 内部输出")),
     ])
     for message_type, text in (
         (SessionBackedMessage, "[事件-群消息表情回应] 用户对消息表达了赞"),
@@ -103,7 +111,7 @@ def test_common_filter_only_keeps_real_chat_messages() -> None:
 def test_request_history_excludes_internal_messages(monkeypatch, mai_replier: bool, visual: bool) -> None:
     generator = object.__new__(BaseMaisakaReplyGenerator)
     history = _build_mixed_history()
-    generator.chat_stream = SimpleNamespace(session_id="test", is_group_session=True)
+    generator.chat_stream = cast(Optional[BotChatSession], SimpleNamespace(session_id="test", is_group_session=True))
     # 隔离模板与展示依赖，保留真实入口的过滤与图文组装。
     monkeypatch.setattr(generator, "_select_reply_prompt_name", lambda **kwargs: "test")
     monkeypatch.setattr(generator, "_build_personality_prompt", lambda: "测试人设")
@@ -129,6 +137,10 @@ def test_request_history_excludes_internal_messages(monkeypatch, mai_replier: bo
     for message in history[3:]:
         assert message.processed_plain_text not in text
     # 过滤不能删除或改写 Planner 共享历史里的内部上下文。
-    assert history[3].source_kind == "subagent_result"
+    internal_message = history[3]
+    assert isinstance(internal_message, InternalContextMessage)
+    assert internal_message.source_kind == "subagent_result"
     assert len(history) == 19
-    assert all(message.original_message.is_notify for message in history[-3:])
+    assert all(
+        isinstance(message, SessionBackedMessage) and message.original_message.is_notify for message in history[-3:]
+    )

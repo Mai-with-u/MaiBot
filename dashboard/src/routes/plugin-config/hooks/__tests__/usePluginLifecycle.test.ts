@@ -139,10 +139,20 @@ describe('usePluginLifecycle 缺口', () => {
 
     act(() => {
       progressClient.emit(
-        makeProgress({ operation: 'uninstall', stage: 'loading', plugin_id: 'test.emoji', progress: 40 })
+        makeProgress({
+          operation: 'uninstall',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 40,
+        })
       )
       progressClient.emit(
-        makeProgress({ operation: 'update', stage: 'loading', plugin_id: 'test.emoji', progress: 70 })
+        makeProgress({
+          operation: 'update',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 70,
+        })
       )
     })
     expect(result.current.deleteProgress).toBeNull()
@@ -180,7 +190,12 @@ describe('usePluginLifecycle 缺口', () => {
 
     act(() => {
       progressClient.emit(
-        makeProgress({ operation: 'update', stage: 'loading', plugin_id: 'test.emoji', progress: 88 })
+        makeProgress({
+          operation: 'update',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 88,
+        })
       )
       progressClient.emit(
         makeProgress({

@@ -123,7 +123,6 @@ describe('loadThemeConfig', () => {
     expect(config.dashboardStyle).toBe(DEFAULT_DASHBOARD_STYLE)
     expect(config.accentColor).toBe(DEFAULT_ACCENT_COLOR_HSL)
   })
-
 })
 
 describe('saveThemeConfig', () => {

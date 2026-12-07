@@ -11,7 +11,8 @@ const HIDDEN_TRANSLATE_X = 128
 const DRAG_THRESHOLD = 4
 const VIEWPORT_MARGIN = 16
 const BACK_TO_TOP_OFFSET_STORAGE_KEY = 'maibot-back-to-top-offset-y'
-const PAGE_SCROLLER_SELECTOR = '[data-dashboard-main="true"], [data-dashboard-page-scroll="true"] > [data-radix-scroll-area-viewport]'
+const PAGE_SCROLLER_SELECTOR =
+  '[data-dashboard-main="true"], [data-dashboard-page-scroll="true"] > [data-radix-scroll-area-viewport]'
 
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max)
 
@@ -36,15 +37,20 @@ export function BackToTop() {
   const locationKey = useRouterState({
     select: (state) => state.location.href,
   })
-  const prefersTouchDrag = typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches
+  const prefersTouchDrag =
+    typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches
 
   useEffect(() => {
     const handleScroll = (e: Event) => {
       const target = e.target
 
       // 只跟随主滚动区或明确标记的页面滚动区，排除表格、弹窗与隐藏的页面面板。
-      if (!(target instanceof HTMLElement) || !target.matches(PAGE_SCROLLER_SELECTOR)
-        || target.closest('[inert], [aria-hidden="true"]')) return
+      if (
+        !(target instanceof HTMLElement) ||
+        !target.matches(PAGE_SCROLLER_SELECTOR) ||
+        target.closest('[inert], [aria-hidden="true"]')
+      )
+        return
 
       scrollerRef.current = target
       const scrollTop = target.scrollTop
@@ -75,10 +81,13 @@ export function BackToTop() {
     const frameId = window.requestAnimationFrame(() => {
       // 返回市场时可能保留原滚动位置，无需再次滚动即可恢复回顶按钮。
       const scrollers = Array.from(document.querySelectorAll<HTMLElement>(PAGE_SCROLLER_SELECTOR))
-      const target = scrollers.reverse().find((element) => (
-        !element.closest('[inert], [aria-hidden="true"]')
-        && element.scrollHeight > element.clientHeight + 100
-      ))
+      const target = scrollers
+        .reverse()
+        .find(
+          (element) =>
+            !element.closest('[inert], [aria-hidden="true"]') &&
+            element.scrollHeight > element.clientHeight + 100
+        )
       scrollerRef.current = target ?? null
       const height = target ? target.scrollHeight - target.clientHeight : 0
       setProgress(target && height > 0 ? (target.scrollTop / height) * 100 : 0)
@@ -191,8 +200,8 @@ export function BackToTop() {
         data-dashboard-back-to-top="true"
         className={cn(
           'relative h-10 w-10 rounded-full shadow-xl',
-          'bg-background/80 backdrop-blur-md border-border/50',
-          'hover:bg-accent hover:scale-105 hover:shadow-2xl hover:border-primary/50',
+          'bg-background/80 border-border/50 backdrop-blur-md',
+          'hover:bg-accent hover:border-primary/50 hover:scale-105 hover:shadow-2xl',
           'touch-none [transition-duration:var(--motion-duration-fast)] [transition-timing-function:var(--motion-ease)]',
           dragging ? 'cursor-grabbing' : 'cursor-grab',
           'group'
@@ -238,14 +247,14 @@ export function BackToTop() {
 
         {/* 图标 */}
         <ArrowUp
-          className="h-4 w-4 text-primary transition-transform [transition-duration:var(--motion-duration-fast)] [transition-timing-function:var(--motion-ease)] motion-reduce:transition-none group-hover:-translate-y-0.5 group-hover:scale-110"
+          className="text-primary h-4 w-4 transition-transform [transition-duration:var(--motion-duration-fast)] [transition-timing-function:var(--motion-ease)] group-hover:-translate-y-0.5 group-hover:scale-110 motion-reduce:transition-none"
           strokeWidth={2.5}
         />
 
         {/* 内部发光效果 (仅在 dark 模式下明显) */}
         <div
           data-dashboard-back-to-top-glow="true"
-          className="absolute inset-0 rounded-full bg-primary/5 opacity-0 transition-opacity [transition-duration:var(--motion-duration-fast)] [transition-timing-function:var(--motion-ease)] motion-reduce:transition-none group-hover:opacity-100"
+          className="bg-primary/5 absolute inset-0 rounded-full opacity-0 transition-opacity [transition-duration:var(--motion-duration-fast)] [transition-timing-function:var(--motion-ease)] group-hover:opacity-100 motion-reduce:transition-none"
         />
       </Button>
     </div>

@@ -1,10 +1,33 @@
 """Windows Job Object：宿主句柄关闭时终止该 Bot 的整个进程树。"""
 
 from ctypes import wintypes
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import ctypes
+import sys
 import time
+
+
+ERROR_ACCESS_DENIED = 5
+ERROR_INVALID_PARAMETER = 87
+
+
+def _windll(name: str) -> Any:
+    if not TYPE_CHECKING or sys.platform == "win32":
+        return ctypes.WinDLL(name, use_last_error=True)
+    raise AttributeError(name)
+
+
+def _win_error(code: Optional[int] = None) -> OSError:
+    if not TYPE_CHECKING or sys.platform == "win32":
+        return ctypes.WinError() if code is None else ctypes.WinError(code)
+    raise OSError(code or 0)
+
+
+def _last_error() -> int:
+    if not TYPE_CHECKING or sys.platform == "win32":
+        return ctypes.get_last_error()
+    return 0
 
 
 class _BasicLimitInformation(ctypes.Structure):
@@ -45,7 +68,7 @@ class _ExtendedLimitInformation(ctypes.Structure):
 
 class WindowsJob:
     def __init__(self) -> None:
-        self._kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._kernel = _windll("kernel32")
         self._kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         self._kernel.CreateJobObjectW.restype = wintypes.HANDLE
         self._kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
@@ -73,11 +96,11 @@ class WindowsJob:
         self._pending_processes: Dict[int, int] = {}
         self._handle: Optional[int] = self._kernel.CreateJobObjectW(None, None)
         if not self._handle:
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise _win_error(_last_error())
         limits = _ExtendedLimitInformation()
         limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not self._kernel.SetInformationJobObject(self._handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
-            error = ctypes.WinError(ctypes.get_last_error())
+            error = _win_error(_last_error())
             self.close()
             raise error
 
@@ -85,10 +108,10 @@ class WindowsJob:
         # 子进程仍在启动门闩等待，绑定 Job 成功之前不会运行 Bot 或派生其他进程。
         process = self._kernel.OpenProcess(0x0100 | 0x0001, False, pid)  # SET_QUOTA | TERMINATE
         if not process:
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise _win_error(_last_error())
         try:
             if not self._kernel.AssignProcessToJobObject(self._handle, process):
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _win_error(_last_error())
         finally:
             self._kernel.CloseHandle(process)
 
@@ -99,13 +122,13 @@ class WindowsJob:
                 continue
             process = self._kernel.OpenProcess(0x100000 | 0x1000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
             if not process:
-                error = ctypes.get_last_error()
-                if error == 87:
-                    continue  # 查询 Job 后，进程已经退出。
-                raise ctypes.WinError(error)
+                error = _last_error()
+                if error in {ERROR_INVALID_PARAMETER, ERROR_ACCESS_DENIED}:
+                    continue  # 进程已退出，或无权打开高权限子进程；关闭 Job 仍会终止整棵进程树。
+                raise _win_error(error)
             in_job = wintypes.BOOL()
             if not self._kernel.IsProcessInJob(process, self._handle, ctypes.byref(in_job)):
-                error = ctypes.WinError(ctypes.get_last_error())
+                error = _win_error(_last_error())
                 self._kernel.CloseHandle(process)
                 raise error
             if in_job.value:
@@ -122,21 +145,24 @@ class WindowsJob:
             if result == 0:
                 continue
             if result != 258:  # WAIT_TIMEOUT：进程尚未退出。
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _win_error(_last_error())
             path = ctypes.create_unicode_buffer(32768)
             size = wintypes.DWORD(len(path))
             if not self._kernel.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size)):
-                error = ctypes.get_last_error()
+                error = _last_error()
                 if self._kernel.WaitForSingleObject(process, 0) == 0:
                     continue  # 核实状态与读取路径之间正常退出。
-                raise ctypes.WinError(error)
+                if error == ERROR_ACCESS_DENIED:
+                    live[pid] = "<access denied>"
+                    continue
+                raise _win_error(error)
             live[pid] = path.value
         return live
 
     def terminate(self) -> None:
         self._retain_processes()
         if not self._kernel.TerminateJobObject(self._handle, 1):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise _win_error(_last_error())
 
     def _process_ids(self) -> List[int]:
         capacity = 16
@@ -145,9 +171,9 @@ class WindowsJob:
             if self._kernel.QueryInformationJobObject(self._handle, 3, buffer, ctypes.sizeof(buffer), None):
                 count = wintypes.DWORD.from_buffer(buffer, 4).value
                 return list((ctypes.c_size_t * count).from_buffer(buffer, 8))
-            error = ctypes.get_last_error()
+            error = _last_error()
             if error != 234:  # ERROR_MORE_DATA
-                raise ctypes.WinError(error)
+                raise _win_error(error)
             capacity = max(capacity * 2, wintypes.DWORD.from_buffer(buffer).value)
 
     def wait_terminated(self, timeout: float) -> None:
@@ -157,14 +183,14 @@ class WindowsJob:
             if result == 258:  # WAIT_TIMEOUT
                 raise TimeoutError("Bot 子进程终止后仍未释放运行资源")
             if result != 0:
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _win_error(_last_error())
 
     def close(self) -> None:
         if self._handle is not None:
             handle = self._handle
             self._handle = None
             if not self._kernel.CloseHandle(handle):
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _win_error(_last_error())
         for process in self._pending_processes.values():
             self._kernel.CloseHandle(process)
         self._pending_processes.clear()

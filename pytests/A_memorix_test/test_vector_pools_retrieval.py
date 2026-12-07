@@ -1,8 +1,9 @@
 """双向量池检索功能测试。"""
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, cast
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 from src.A_memorix.core.retrieval.dual_path import (
@@ -327,7 +328,7 @@ class TestCollectDualGraphEvidence:
         retriever.metadata_store = _make_fake_meta()
 
         result = await retriever._collect_dual_graph_evidence(
-            query_emb=None,
+            query_emb=cast(np.ndarray, None),
             top_k=40,
             temporal=None,
         )
@@ -358,7 +359,7 @@ class TestCollectDualGraphEvidence:
         retriever.metadata_store = meta
 
         result = await retriever._collect_dual_graph_evidence(
-            query_emb=None,
+            query_emb=cast(np.ndarray, None),
             top_k=40,
             temporal=None,
         )
@@ -394,7 +395,7 @@ class TestCollectDualGraphEvidence:
         retriever.metadata_store = meta
 
         result = await retriever._collect_dual_graph_evidence(
-            query_emb=None,
+            query_emb=cast(np.ndarray, None),
             top_k=40,
             temporal=None,
         )
@@ -416,7 +417,7 @@ class TestCollectDualGraphEvidence:
         retriever.metadata_store = meta
 
         result = await retriever._collect_dual_graph_evidence(
-            query_emb=None,
+            query_emb=cast(np.ndarray, None),
             top_k=40,
             temporal=None,
         )
@@ -453,7 +454,7 @@ class TestCollectDualGraphEvidence:
         retriever.metadata_store = meta
 
         result = await retriever._collect_dual_graph_evidence(
-            query_emb=None,
+            query_emb=cast(np.ndarray, None),
             top_k=40,
             temporal=None,
         )

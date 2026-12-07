@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
 
 from src.A_memorix.core.runtime import sdk_memory_kernel as kernel_module
 from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
+from src.A_memorix.core.storage.graph_store import GraphStore
+from src.A_memorix.core.storage.vector_store import VectorStore
 from src.A_memorix.core.utils.person_profile_service import PersonProfileService
 from src.A_memorix.core.utils.relation_write_service import RelationWriteService
 from src.A_memorix.core.utils.runtime_self_check import run_embedding_runtime_self_check
@@ -183,8 +185,8 @@ async def test_summary_importer_writes_entities_to_graph_pool_when_dual_ready() 
     graph_vector_store = _DummyVectorStore()
     embedding_manager = _DummyEmbeddingManager()
     importer = SummaryImporter(
-        vector_store=single_store,
-        graph_store=graph_store,
+        vector_store=cast(VectorStore, single_store),
+        graph_store=cast(GraphStore, graph_store),
         metadata_store=metadata_store,  # type: ignore[arg-type]
         embedding_manager=embedding_manager,  # type: ignore[arg-type]
         plugin_config={

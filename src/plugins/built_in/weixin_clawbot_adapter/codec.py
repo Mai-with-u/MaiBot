@@ -35,7 +35,10 @@ def inbound(account: str, msg: Dict[str, Any], segments: List[Dict[str, Any]], n
         "raw_message": segments,
         "is_picture": any(s["type"] == "image" for s in segments),
     }
-    if len(msgpack.packb(result, use_bin_type=True)) > 15 * 1024**2:
+    packed = msgpack.packb(result, use_bin_type=True)
+    if not isinstance(packed, (bytes, bytearray)):
+        raise TypeError("消息打包结果不是字节串")
+    if len(packed) > 15 * 1024**2:
         raise ValueError("消息超过麦麦 IPC 大小限制")
     return result
 

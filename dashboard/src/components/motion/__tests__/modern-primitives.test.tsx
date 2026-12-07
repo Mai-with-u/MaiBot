@@ -112,7 +112,9 @@ describe('modern theme motion UI components', () => {
 
     rerender(
       <ThemeProviderContext.Provider value={makeThemeState('future-retro')}>
-        <AnimationContext.Provider value={{ enableAnimations: true, setEnableAnimations: () => {} }}>
+        <AnimationContext.Provider
+          value={{ enableAnimations: true, setEnableAnimations: () => {} }}
+        >
           <MotionProvider>
             <MotionIconSwap iconKey="moon">
               <span data-testid="icon">moon</span>
@@ -157,7 +159,10 @@ describe('modern theme motion UI components', () => {
 
     expect(container.querySelectorAll('[data-modern-thinking-char="true"]')).toHaveLength(3)
     expect(screen.getByText('复制')).toBeInTheDocument()
-    expect(screen.getByRole('checkbox', { name: '勾选框' })).toHaveAttribute('data-state', 'checked')
+    expect(screen.getByRole('checkbox', { name: '勾选框' })).toHaveAttribute(
+      'data-state',
+      'checked'
+    )
     expect(screen.getByRole('progressbar', { name: '进度' })).toBeInTheDocument()
   })
 

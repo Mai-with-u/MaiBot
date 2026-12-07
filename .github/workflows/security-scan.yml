@@ -1,0 +1,126 @@
+name: Security Scan
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "dashboard/src/**"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - "dashboard/package.json"
+      - ".github/workflows/security-scan.yml"
+  pull_request:
+    branches:
+      - dev
+      - main
+    paths:
+      - "src/**"
+      - "dashboard/src/**"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - "dashboard/package.json"
+      - ".github/workflows/security-scan.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: security-scan-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  dependency-audit:
+    name: Dependency Audit (pip-audit & bun audit)
+    runs-on: ubuntu-24.04
+    env:
+      UV_INDEX: https://pypi.org/simple
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Sync Python runtime environment
+        run: uv sync --no-dev
+
+      - name: Audit Python dependencies (pip-audit)
+        id: pip-audit
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv pip freeze | grep -Ev '^(maibot\s*@|-e\s)' > "$RUNNER_TEMP/runtime-reqs.txt"
+          {
+            echo "## Python Dependency Audit (pip-audit)"
+            echo '```text'
+          } >> "$GITHUB_STEP_SUMMARY"
+          set +e
+          uvx pip-audit -r "$RUNNER_TEMP/runtime-reqs.txt" --no-deps --disable-pip --progress-spinner off 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit "$STATUS"
+
+      - name: Audit Dashboard dependencies (bun audit)
+        id: bun-audit
+        working-directory: dashboard
+        continue-on-error: true
+        shell: bash
+        env:
+          BUN_CONFIG_REGISTRY: https://registry.npmjs.org
+        run: |
+          set -euo pipefail
+          {
+            echo "## Dashboard Dependency Audit (bun audit)"
+            echo '```text'
+          } >> "$GITHUB_STEP_SUMMARY"
+          set +e
+          bun audit 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit "$STATUS"

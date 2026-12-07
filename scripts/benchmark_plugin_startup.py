@@ -7,7 +7,7 @@ uv run --no-sync python scripts/benchmark_plugin_startup.py --baseline-runner <�
 
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Dict, List, Tuple, Type
+from typing import Any, Dict, List, Protocol, Tuple, Type, cast
 
 import argparse
 import asyncio
@@ -119,10 +119,17 @@ def write_plugins(root: Path, case: str) -> int:
     return count
 
 
+class _StartupBenchmarkState(Protocol):
+    active: int
+    peak: int
+    finished: set[str]
+
+
 async def measure(runner_class: Type[Any], root: Path, expected: int) -> Tuple[float, int]:
-    state = ModuleType("_startup_benchmark_state")
+    state_module = ModuleType("_startup_benchmark_state")
+    state = cast(_StartupBenchmarkState, state_module)
     state.active, state.peak, state.finished = 0, 0, set()
-    sys.modules[state.__name__] = state
+    sys.modules[state_module.__name__] = state_module
     runner = runner_class("unused", "benchmark", [str(root)])
     host = LocalHost(runner)
     runner._rpc_client = host
@@ -146,7 +153,14 @@ async def measure(runner_class: Type[Any], root: Path, expected: int) -> Tuple[f
             meta = runner._loader.get_plugin(plugin_id)
             # 固定夹具仅生成入口模块，没有私有子模块；清理不计入启动耗时。
             sys.modules.pop(meta.module_name, None)
-        sys.modules.pop(state.__name__, None)
+        sys.modules.pop(state_module.__name__, None)
+
+
+def _plugin_runner_path() -> str:
+    runner_path = sys.modules[PluginRunner.__module__].__file__
+    if runner_path is None:
+        raise RuntimeError("无法定位当前 PluginRunner 源码")
+    return runner_path
 
 
 async def benchmark(baseline_path: Path, repeats: int) -> Dict[str, Any]:
@@ -156,7 +170,7 @@ async def benchmark(baseline_path: Path, repeats: int) -> Dict[str, Any]:
         "platform": platform.platform(),
         "repeats": repeats,
         "baseline_sha256": hashlib.sha256(baseline_path.read_bytes()).hexdigest(),
-        "current_sha256": hashlib.sha256(Path(sys.modules[PluginRunner.__module__].__file__).read_bytes()).hexdigest(),
+        "current_sha256": hashlib.sha256(Path(_plugin_runner_path()).read_bytes()).hexdigest(),
         "scope": "in-process warm startup; real discovery/import/config/activation; local Host RPC; synthetic plugins",
         "cases": {},
     }

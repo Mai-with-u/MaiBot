@@ -31,7 +31,10 @@ def read_request(directory: Path, request_id: str) -> Dict[str, Any]:
             with Image.open(BytesIO(data)) as picture:
                 if picture.width * picture.height > 25_000_000:
                     raise ValueError("图片不能超过 2500 万像素")
-                item["mime_type"] = Image.MIME[picture.format]
+                image_format = picture.format
+                if image_format is None:
+                    raise ValueError("图片格式无法识别")
+                item["mime_type"] = Image.MIME[image_format]
                 picture.verify()
         return {"text": text, "images": images}
     finally:

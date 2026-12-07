@@ -22,7 +22,9 @@ function matched(mode: ThinkingProbeMode = 'thinking_type'): ThinkingProbeResult
 
 function deferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((complete) => { resolve = complete })
+  const promise = new Promise<T>((complete) => {
+    resolve = complete
+  })
   return { promise, resolve }
 }
 
@@ -52,12 +54,19 @@ describe('ThinkingProbeControls', () => {
     fireEvent.click(screen.getByRole('button', { name: '自动测试' }))
     expect(screen.getByRole('button', { name: '正在测试…' })).toBeDisabled()
     expect(props.onBusyChange).toHaveBeenLastCalledWith(true)
-    expect(probeMock).toHaveBeenCalledWith({
-      api_provider: 'relay', model_identifier: 'test-model',
-      extra_params: props.extraParams, force_stream_mode: false,
-    }, expect.any(AbortSignal))
+    expect(probeMock).toHaveBeenCalledWith(
+      {
+        api_provider: 'relay',
+        model_identifier: 'test-model',
+        extra_params: props.extraParams,
+        force_stream_mode: false,
+      },
+      expect.any(AbortSignal)
+    )
 
-    await act(async () => { pending.resolve(matched(mode)) })
+    await act(async () => {
+      pending.resolve(matched(mode))
+    })
     expect(props.onChange).toHaveBeenCalledTimes(1)
     const applied = props.onChange.mock.calls[0][0] as Record<string, unknown>
     expect(applied.headers).toEqual({ 'X-Route': 'keep' })
@@ -83,7 +92,12 @@ describe('ThinkingProbeControls', () => {
     render(<ThinkingProbeControls {...props} />)
     fireEvent.click(screen.getByRole('button', { name: '自动测试' }))
     await act(async () => {
-      pending.resolve({ status: 'inconclusive', matches: [], attempts: [], message: '缺少足以确认的思考证据。' })
+      pending.resolve({
+        status: 'inconclusive',
+        matches: [],
+        attempts: [],
+        message: '缺少足以确认的思考证据。',
+      })
     })
     expect(props.onChange).not.toHaveBeenCalled()
     expect(screen.getByRole('status')).toHaveTextContent('缺少足以确认的思考证据。')
@@ -101,7 +115,9 @@ describe('ThinkingProbeControls', () => {
     view.unmount()
     expect(signal.aborted).toBe(true)
     render(<ThinkingProbeControls {...props} />)
-    await act(async () => { pending.resolve(matched()) })
+    await act(async () => {
+      pending.resolve(matched())
+    })
     expect(props.onChange).not.toHaveBeenCalled()
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
@@ -117,11 +133,15 @@ describe('ThinkingProbeControls', () => {
     view.rerender(<ThinkingProbeControls key="model-b" {...props} modelIdentifier="other-model" />)
     expect(oldSignal.aborted).toBe(true)
     fireEvent.click(screen.getByRole('button', { name: '自动测试' }))
-    await act(async () => { oldRequest.resolve(matched()) })
+    await act(async () => {
+      oldRequest.resolve(matched())
+    })
     expect(props.onChange).not.toHaveBeenCalled()
     expect(props.onBusyChange).toHaveBeenLastCalledWith(true)
     expect(screen.getByRole('button', { name: '正在测试…' })).toBeDisabled()
-    await act(async () => { newRequest.resolve(matched('enable_thinking')) })
+    await act(async () => {
+      newRequest.resolve(matched('enable_thinking'))
+    })
     expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ enable_thinking: true })
   })
 
@@ -132,7 +152,9 @@ describe('ThinkingProbeControls', () => {
     const view = render(<ThinkingProbeControls {...props} />)
     fireEvent.click(screen.getByRole('button', { name: '自动测试' }))
     view.rerender(<ThinkingProbeControls {...props} extraParams={{ top_p: 0.5 }} />)
-    await act(async () => { pending.resolve(matched()) })
+    await act(async () => {
+      pending.resolve(matched())
+    })
     expect(props.onChange).not.toHaveBeenCalled()
     expect(screen.getByRole('alert')).toHaveTextContent('额外参数已变化，本次结果未应用')
     expect(props.onBusyChange).toHaveBeenLastCalledWith(false)
@@ -140,13 +162,18 @@ describe('ThinkingProbeControls', () => {
 
   it('达到总时限取消请求，保留草稿并允许重新测试', async () => {
     vi.useFakeTimers()
-    probeMock.mockImplementation((_draft, signal) => new Promise((_resolve, reject) => {
-      signal!.addEventListener('abort', () => reject(new Error('请求已取消')), { once: true })
-    }))
+    probeMock.mockImplementation(
+      (_draft, signal) =>
+        new Promise((_resolve, reject) => {
+          signal!.addEventListener('abort', () => reject(new Error('请求已取消')), { once: true })
+        })
+    )
     const props = makeProps({ enable_thinking: false })
     render(<ThinkingProbeControls {...props} />)
     fireEvent.click(screen.getByRole('button', { name: '自动测试' }))
-    await act(async () => { await vi.advanceTimersByTimeAsync(90_000) })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(90_000)
+    })
     expect(probeMock.mock.calls[0][1]!.aborted).toBe(true)
     expect(screen.getByRole('alert')).toHaveTextContent('测试超时')
     expect(props.onChange).not.toHaveBeenCalled()

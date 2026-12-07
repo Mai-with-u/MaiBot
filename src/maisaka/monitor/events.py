@@ -4,6 +4,7 @@
 """
 
 from datetime import datetime
+from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
 import asyncio
 import json
@@ -169,7 +170,7 @@ def _serialize_message(message: Any) -> Dict[str, Any]:
         return serialized
 
     raw_role = getattr(message, "role", "unknown")
-    role_str = raw_role.value if hasattr(raw_role, "value") else str(raw_role)
+    role_str = str(raw_role.value) if isinstance(raw_role, Enum) else str(raw_role)
 
     serialized = {
         "role": role_str,
@@ -401,12 +402,96 @@ def _focus_message_payload(event: str, data: Dict[str, Any]) -> Optional[Dict[st
     return payload
 
 
+class _PersistedBroadcastOrder:
+    """按 event_id 广播已落盘事件；票号只用来识别仍在写库的更早请求。"""
+
+    def __init__(self) -> None:
+        self.next_ticket = 0
+        self.next_event_id: Optional[int] = None
+        self.outstanding: set[int] = set()
+        self.ready: Dict[int, tuple[int, str, Dict[str, Any]]] = {}
+
+
+_persisted_broadcast_orders: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _PersistedBroadcastOrder]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _persisted_broadcast_order() -> _PersistedBroadcastOrder:
+    loop = asyncio.get_running_loop()
+    order = _persisted_broadcast_orders.get(loop)
+    if order is None:
+        order = _PersistedBroadcastOrder()
+        _persisted_broadcast_orders[loop] = order
+    return order
+
+
+def _pop_ready_broadcast(order: _PersistedBroadcastOrder) -> Optional[tuple[str, Dict[str, Any]]]:
+    if not order.ready:
+        return None
+    smallest = min(order.ready)
+    ticket, broadcast_event, payload = order.ready[smallest]
+    if any(pending < ticket for pending in order.outstanding):
+        return None
+    if order.next_event_id is None:
+        order.next_event_id = smallest
+    if smallest != order.next_event_id:
+        return None
+    order.ready.pop(smallest)
+    order.next_event_id = smallest + 1
+    return broadcast_event, payload
+
+
+async def _send_monitor_event(event: str, data: Dict[str, Any]) -> None:
+    from src.webui.routers.websocket.manager import websocket_manager
+
+    await websocket_manager.broadcast_to_topic(
+        domain=MONITOR_DOMAIN,
+        topic=MONITOR_TOPIC,
+        event=event,
+        data=data,
+    )
+
+
+async def _persist_and_broadcast(event: str, payloads: List[Dict[str, Any]]) -> None:
+    """SQLite 写入不占广播锁；发送时仍按 event_id 递增。"""
+
+    from src.maisaka.monitor.event_store import record_monitor_event
+
+    order = _persisted_broadcast_order()
+    async with _get_broadcast_lock():
+        tickets: List[int] = []
+        for _payload in payloads:
+            ticket = order.next_ticket
+            order.next_ticket += 1
+            order.outstanding.add(ticket)
+            tickets.append(ticket)
+    prepared: List[Dict[str, Any]] = []
+    try:
+        for payload in payloads:
+            prepared.append(await asyncio.to_thread(record_monitor_event, event, payload))
+    finally:
+        async with _get_broadcast_lock():
+            for ticket, payload in zip(tickets, prepared, strict=False):
+                order.outstanding.discard(ticket)
+                event_id = payload.get("event_id")
+                if type(event_id) is not int or event_id <= 0:
+                    raise RuntimeError(f"监控事件 event_id 无效: {event_id!r}")
+                order.ready[event_id] = (ticket, event, payload)
+            for ticket in tickets[len(prepared):]:
+                order.outstanding.discard(ticket)
+            while True:
+                item = _pop_ready_broadcast(order)
+                if item is None:
+                    break
+                broadcast_event, broadcast_data = item
+                await _send_monitor_event(broadcast_event, broadcast_data)
+
+
 async def _broadcast(event: str, data: Dict[str, Any]) -> None:
     """通过统一 WebSocket 管理器向监控主题广播事件。"""
 
     try:
-        from src.webui.routers.websocket.manager import websocket_manager
-
         if event in {"stage.status", "stage.removed"}:
             from src.common.runtime_loop import get_main_loop
             from src.desktop_pet.service import desktop_pet_service
@@ -417,21 +502,13 @@ async def _broadcast(event: str, data: Dict[str, Any]) -> None:
 
         data = _enrich_session_identity(data)
         focus_payload = _focus_message_payload(event, data)
-        # 写库分配 event_id 与广播须在同一临界区内完成，保证前端按 event_id 递增收到事件；
-        # 否则并发广播可能乱序，前端补发游标越过尚未送达的事件，断线重连后该事件永久丢失。
-        async with _get_broadcast_lock():
-            for payload in ([data, focus_payload] if focus_payload is not None else [data]):
-                broadcast_data = payload
-                if event not in NON_PERSISTED_EVENTS:
-                    from src.maisaka.monitor.event_store import record_monitor_event
-
-                    broadcast_data = await asyncio.to_thread(record_monitor_event, event, payload)
-                await websocket_manager.broadcast_to_topic(
-                    domain=MONITOR_DOMAIN,
-                    topic=MONITOR_TOPIC,
-                    event=event,
-                    data=broadcast_data,
-                )
+        payloads = [data, focus_payload] if focus_payload is not None else [data]
+        if event in NON_PERSISTED_EVENTS:
+            async with _get_broadcast_lock():
+                for payload in payloads:
+                    await _send_monitor_event(event, payload)
+            return
+        await _persist_and_broadcast(event, payloads)
     except Exception as exc:
         logger.warning(f"MaiSaka 监控事件广播失败: {exc}", exc_info=True)
 

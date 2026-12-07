@@ -5,13 +5,16 @@
  * 因此所有用例都通过 vi.resetModules + 动态 import 获取全新模块实例，避免跨用例污染。
  * WebSocket 订阅链路整体 mock @/lib/maisaka-monitor-client，历史通过事件回放恢复。
  */
-import { act, renderHook } from '@testing-library/react'
+import { createElement } from 'react'
+
+import { act, render, renderHook, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Mock } from 'vitest'
 
 import type { MaisakaEventListener, MaisakaMonitorEvent } from '@/lib/maisaka-monitor-client'
 import type { TimelineEntry } from './use-maisaka-monitor'
+import { StageStatusLabel } from './StageStatusLabel'
 
 type MonitorHookModule = typeof import('./use-maisaka-monitor')
 
@@ -136,17 +139,39 @@ describe('账本恢复与批量刷新', () => {
   it('裁切学习进度在原位置更新，旧事件不能回滚，轮次间互不覆盖', async () => {
     const view = await mountMonitor(await importHookModule())
     const data = {
-      session_id: 'session-a', run_id: 'run-1', cycle_id: 1,
-      step: 'context.trimmed', title: '上下文裁切', detail: '', timestamp: 100,
+      session_id: 'session-a',
+      run_id: 'run-1',
+      cycle_id: 1,
+      step: 'context.trimmed',
+      title: '上下文裁切',
+      detail: '',
+      timestamp: 100,
     }
-    emitMonitorEvent('flow.step', { ...data, event_id: 101, trim: { learning: { status: 'running' } } })
+    emitMonitorEvent('flow.step', {
+      ...data,
+      event_id: 101,
+      trim: { learning: { status: 'running' } },
+    })
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 102 }))
-    emitMonitorEvent('flow.step', { ...data, event_id: 104, timestamp: 105, trim: { learning: { status: 'completed' } } })
-    emitMonitorEvent('flow.step', { ...data, event_id: 103, trim: { learning: { status: 'running' } } })
+    emitMonitorEvent('flow.step', {
+      ...data,
+      event_id: 104,
+      timestamp: 105,
+      trim: { learning: { status: 'completed' } },
+    })
+    emitMonitorEvent('flow.step', {
+      ...data,
+      event_id: 103,
+      trim: { learning: { status: 'running' } },
+    })
     emitMonitorEvent('flow.step', { ...data, cycle_id: 2, event_id: 105 })
     const timeline = view.result.current.allTimeline
     expect(timeline).toHaveLength(3)
-    expect(timeline[0]).toMatchObject({ id: 'evt_101', timestamp: 100, data: { trim: { learning: { status: 'completed' } } } })
+    expect(timeline[0]).toMatchObject({
+      id: 'evt_101',
+      timestamp: 100,
+      data: { trim: { learning: { status: 'completed' } } },
+    })
     expect(timeline[1].type).toBe('message.ingested')
     expect(timeline[2].data).toMatchObject({ cycle_id: 2 })
   })
@@ -1273,7 +1298,12 @@ describe('子代理任务', () => {
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 1 }))
     emitMonitorEvent('subagent.started', { ...started, event_id: 2, timestamp: 110 })
     emitMonitorEvent('session.start', { event_id: 3, session_id: 'session-a', timestamp: 200 })
-    emitMonitorEvent('subagent.started', { ...started, event_id: 4, call_id: 'call-2', timestamp: 210 })
+    emitMonitorEvent('subagent.started', {
+      ...started,
+      event_id: 4,
+      call_id: 'call-2',
+      timestamp: 210,
+    })
 
     const tasks = view.result.current.subagentTasks
     expect(tasks.map((task) => [task.callId, task.status])).toEqual([
@@ -1419,8 +1449,16 @@ describe('历史分页', () => {
   it('keeps the latest private screen names when replaying an older Planner snapshot', async () => {
     const view = await mountMonitor(await importHookModule())
     const planner = { session_id: 'session-a', run_id: 'r', cycle_id: 1, timestamp: 100, tools: [] }
-    emitMonitorEvent('planner.progress', { ...planner, event_id: 303, private_screen_tool_names: ['wait'] })
-    emitMonitorEvent('planner.finalized', { ...planner, event_id: 305, private_screen_tool_names: [] })
+    emitMonitorEvent('planner.progress', {
+      ...planner,
+      event_id: 303,
+      private_screen_tool_names: ['wait'],
+    })
+    emitMonitorEvent('planner.finalized', {
+      ...planner,
+      event_id: 305,
+      private_screen_tool_names: [],
+    })
     emitMonitorEvent('planner.progress', { ...planner, event_id: 301 })
 
     expect(view.result.current.timeline).toHaveLength(1)
@@ -1491,10 +1529,84 @@ describe('历史分页', () => {
       ],
     })
     expect(view.result.current.subagentTasks).toHaveLength(1)
-    expect(view.result.current.subagentTasks[0]).toMatchObject({ callId: 'call-1', status: 'running' })
+    expect(view.result.current.subagentTasks[0]).toMatchObject({
+      callId: 'call-1',
+      status: 'running',
+    })
     expect(view.result.current.subagentTasks[0].rounds.map((round) => round.content)).toEqual([
       '继续查',
     ])
     expect(view.result.current.timeline).toHaveLength(1)
+  })
+
+  it('向上翻页前插超量历史后仍不超过 3000，并优先丢掉最新尾部', async () => {
+    clientMocks.loadHistory.mockResolvedValueOnce({
+      count: 3000,
+      oldestEventId: 1001,
+      hasMore: true,
+    })
+    const view = await mountMonitor(await importHookModule())
+    act(() => {
+      for (let index = 0; index < 3000; index += 1) {
+        const eventId = index + 1001
+        capturedHandler?.({
+          type: 'message.ingested',
+          data: makeMessageData({
+            event_id: eventId,
+            message_id: `msg-${eventId}`,
+            timestamp: eventId,
+          }),
+        } as unknown as MaisakaMonitorEvent)
+      }
+    })
+    await flushHistory()
+    expect(view.result.current.allTimeline).toHaveLength(3000)
+    expect(view.result.current.hasMoreHistory).toBe(true)
+
+    clientMocks.loadHistory.mockResolvedValueOnce({ count: 2, oldestEventId: 1, hasMore: true })
+    act(() => view.result.current.loadOlderHistory())
+    emitMonitorEvent(
+      'message.ingested',
+      makeMessageData({ event_id: 1, message_id: 'old-1', timestamp: 1 })
+    )
+    emitMonitorEvent(
+      'message.ingested',
+      makeMessageData({ event_id: 2, message_id: 'old-2', timestamp: 2 })
+    )
+    await flushHistory()
+
+    expect(view.result.current.allTimeline).toHaveLength(3000)
+    expect(view.result.current.allTimeline[0].eventId).toBe(1)
+    expect(view.result.current.allTimeline.at(-1)?.eventId).toBe(3998)
+    expect(view.result.current.allTimeline.some((entry) => entry.eventId === 4000)).toBe(false)
+  })
+})
+
+describe('StageStatusLabel', () => {
+  it('倒计时归零后立刻停止定时器', () => {
+    vi.useFakeTimers()
+    const clearIntervalSpy = vi.spyOn(window, 'clearInterval')
+    const startedAt = Date.now() / 1000
+    render(
+      createElement(StageStatusLabel, {
+        status: {
+          sessionId: 'session-a',
+          stage: '等待',
+          detail: '',
+          roundText: '',
+          agentState: 'wait',
+          waitUntil: startedAt + 1.2,
+          stageStartedAt: startedAt,
+          updatedAt: startedAt,
+        },
+      })
+    )
+    expect(screen.getByText('等待(2s)')).toBeInTheDocument()
+    act(() => {
+      vi.advanceTimersByTime(2000)
+    })
+    expect(screen.getByText('等待(0s)')).toBeInTheDocument()
+    expect(clearIntervalSpy).toHaveBeenCalled()
+    vi.useRealTimers()
   })
 })

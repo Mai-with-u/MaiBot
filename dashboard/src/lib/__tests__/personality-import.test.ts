@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
-  clearPersonalityImport, parsePersonalityImport, PERSONALITY_IMPORT_EXAMPLE, PERSONALITY_IMPORT_LIMIT,
-  readPersonalityImport, rememberPersonalityImport,
+  clearPersonalityImport,
+  parsePersonalityImport,
+  PERSONALITY_IMPORT_EXAMPLE,
+  PERSONALITY_IMPORT_LIMIT,
+  readPersonalityImport,
+  rememberPersonalityImport,
 } from '../personality-import'
 
 type ImportFixture = { version: unknown; profile: Record<string, unknown>; config?: unknown }
@@ -21,21 +25,46 @@ describe('personality import', () => {
     expect(profile.private_chat_prompts).toBe(data.profile.private_chat_prompts)
   })
 
-
   it.each([
-    (data: ImportFixture) => { data.version = 2 },
-    (data: ImportFixture) => { delete data.profile.group_chat_prompt },
-    (data: ImportFixture) => { delete data.profile.private_chat_prompts },
-    (data: ImportFixture) => { data.profile.name = ' ' },
-    (data: ImportFixture) => { delete data.profile.personality },
-    (data: ImportFixture) => { data.profile.multiple_probability = 2 },
-    (data: ImportFixture) => { data.profile.multiple_probability = '0.1' },
-    (data: ImportFixture) => { data.profile.multiple_reply_style = [false] },
-    (data: ImportFixture) => { data.profile.multiple_reply_style = null },
-    (data: ImportFixture) => { data.profile.token = 'secret' },
-    (data: ImportFixture) => { data.profile.group_chat_prompt = null },
-    (data: ImportFixture) => { data.profile.private_chat_prompts = [] },
-    (data: ImportFixture) => { data.config = {} },
+    (data: ImportFixture) => {
+      data.version = 2
+    },
+    (data: ImportFixture) => {
+      delete data.profile.group_chat_prompt
+    },
+    (data: ImportFixture) => {
+      delete data.profile.private_chat_prompts
+    },
+    (data: ImportFixture) => {
+      data.profile.name = ' '
+    },
+    (data: ImportFixture) => {
+      delete data.profile.personality
+    },
+    (data: ImportFixture) => {
+      data.profile.multiple_probability = 2
+    },
+    (data: ImportFixture) => {
+      data.profile.multiple_probability = '0.1'
+    },
+    (data: ImportFixture) => {
+      data.profile.multiple_reply_style = [false]
+    },
+    (data: ImportFixture) => {
+      data.profile.multiple_reply_style = null
+    },
+    (data: ImportFixture) => {
+      data.profile.token = 'secret'
+    },
+    (data: ImportFixture) => {
+      data.profile.group_chat_prompt = null
+    },
+    (data: ImportFixture) => {
+      data.profile.private_chat_prompts = []
+    },
+    (data: ImportFixture) => {
+      data.config = {}
+    },
   ])('rejects invalid or unexpected fields', (modify) => {
     const data = JSON.parse(PERSONALITY_IMPORT_EXAMPLE)
     modify(data)
@@ -43,7 +72,9 @@ describe('personality import', () => {
   })
 
   it('retains link content across authentication until explicitly dismissed', () => {
-    const hash = new URLSearchParams({ 'personality-import': PERSONALITY_IMPORT_EXAMPLE }).toString()
+    const hash = new URLSearchParams({
+      'personality-import': PERSONALITY_IMPORT_EXAMPLE,
+    }).toString()
     expect(rememberPersonalityImport('#' + hash)).toBe(true)
     expect(readPersonalityImport()).toBe(PERSONALITY_IMPORT_EXAMPLE)
     expect(rememberPersonalityImport('unrelated=1')).toBe(false)

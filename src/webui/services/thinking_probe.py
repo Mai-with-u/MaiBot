@@ -2,9 +2,10 @@
 
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, cast
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
+from openai.types.chat import ChatCompletionMessageParam
 from openai._types import omit
 from pydantic import BaseModel, Field, field_validator
 
@@ -247,7 +248,7 @@ async def _request_probe(
 
     if request.force_stream_mode:
         kwargs["stream_options"] = {"include_usage": True}
-    messages = [{"role": "user", "content": PROBE_PROMPT}]
+    messages: List[ChatCompletionMessageParam] = [{"role": "user", "content": PROBE_PROMPT}]
     try:
         result = await client.chat.completions.create(messages=messages, **kwargs)
     except APIStatusError as error:
@@ -307,7 +308,7 @@ def _create_probe_client(
         project=provider.project,
         timeout=PROBE_TIMEOUT_SECONDS,
         max_retries=0,
-        http_client=http_client,
+        http_client=cast(Any, http_client),
     )
     # SDK 资源首次访问会同步导入模块，和客户端构造一起在线程里预热。
     _ = client.chat.completions, client.responses

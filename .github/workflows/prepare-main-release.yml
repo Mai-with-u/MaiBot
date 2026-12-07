@@ -2,6 +2,12 @@ name: Prepare Main Release
 
 on:
   workflow_dispatch:
+    inputs:
+      allow_large_jump:
+        description: '允许异常大跨度版本号（仅在明确跨大版本发布时勾选）'
+        required: false
+        default: false
+        type: boolean
 
 env:
   # GitHub 运行器优先使用官方 PyPI，项目保留国内运行的混合源配置。
@@ -19,44 +25,24 @@ permissions:
   id-token: write
 
 jobs:
-  prepare-dashboard-release:
-    name: Prepare Dashboard Stable Release
+  preflight:
+    name: Release Preflight Checks
     runs-on: ubuntu-24.04
-    environment: webui
+    permissions:
+      contents: read
     outputs:
-      version: ${{ steps.release-branch.outputs.version }}
-      commit: ${{ steps.push-release.outputs.commit }}
+      dev_sha: ${{ steps.checkout-sha.outputs.sha }}
     steps:
       - name: Check out dev
         uses: actions/checkout@v4
         with:
           ref: dev
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Create isolated release branch
-        id: release-branch
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          BRANCH="release/$VERSION"
-          # 重试沿用已固定的发布分支，不吸收 dev 后续的自动更新。
-          if git ls-remote --exit-code --heads origin "$BRANCH"; then
-            git fetch origin "$BRANCH"
-            git checkout -b "$BRANCH" FETCH_HEAD
-          else
-            STATUS=$?
-            test "$STATUS" = 2
-            git checkout -b "$BRANCH"
-          fi
-          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.2.1"
+      - name: Record tested dev commit SHA
+        id: checkout-sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -64,9 +50,141 @@ jobs:
           python-version: "3.13"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Set up Node for Pyright
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache Pyright npm package
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: pyright-1.1.410-${{ runner.os }}
+
+      - name: Validate release version, monotonicity, changelog, dependency sync, and package audit
+        env:
+          ALLOW_LARGE_JUMP: ${{ inputs.allow_large_jump && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          git fetch origin main:refs/remotes/origin/main --tags
+          git fetch --prune origin '+refs/heads/release/*:refs/remotes/origin/release/*' || true
+          ARGS=()
+          if [ "$ALLOW_LARGE_JUMP" = "true" ]; then
+            ARGS+=(--allow-large-jump)
+          fi
+          uv run --isolated --no-project --with packaging --with tomlkit python .github/scripts/release_preflight.py "${ARGS[@]}"
+
+      - name: Install Python dependencies
+        run: uv sync --group dev
+
+      - name: Run Ruff check
+        uses: astral-sh/ruff-action@v3
+        with:
+          version: "0.15.11"
+          args: "check --output-format=github"
+
+      - name: Run Pyright
+        run: npx --yes pyright@1.1.410
+
+      - name: Run full pytest suite
+        run: uv run pytest -q pytests/ .github/scripts/
+
+      - name: Setup Dashboard (Bun + Cache)
+        uses: ./.github/actions/setup-dashboard
+
+      - name: Run WebUI checks and build
+        working-directory: dashboard
+        run: |
+          bun run typecheck
+          bun run lint
+          bun run test:run
+          bun run build
+
+  prepare-dashboard-release:
+    name: Prepare Dashboard Stable Release
+    needs: preflight
+    runs-on: ubuntu-24.04
+    environment: webui
+    outputs:
+      version: ${{ steps.release-branch.outputs.version }}
+      commit: ${{ steps.push-release.outputs.commit }}
+    steps:
+      - name: Check out verified dev commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.dev_sha }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Prepare idempotent release branch
+        id: release-branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch origin main:refs/remotes/origin/main --tags
+          VERSION=$(uv run --no-project --with packaging --with tomlkit python -c "import sys; sys.path.insert(0, '.github/scripts'); from pathlib import Path; from release_version import parse_stable_version, read_pyproject_version; print(parse_stable_version(str(read_pyproject_version(Path('pyproject.toml')))))")
+          if git show-ref --verify --quiet "refs/tags/v$VERSION"; then
+            echo "Tag v$VERSION 已存在，停止准备发布分支" >&2
+            exit 1
+          fi
+          BRANCH="release/$VERSION"
+          DEV_SHA=$(git rev-parse HEAD)
+          FORCE_PUSH="false"
+          OLD_REMOTE_SHA=""
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null 2>&1; then
+            MERGED_PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --state merged --json number --jq '.[0].number // empty')
+            if [ -n "$MERGED_PR" ]; then
+              echo "发布分支 $BRANCH 已有已合并 PR #$MERGED_PR，禁止覆盖" >&2
+              exit 1
+            fi
+            git fetch origin "$BRANCH"
+            OLD_REMOTE_SHA=$(git rev-parse FETCH_HEAD)
+            SAME_BASE="false"
+            if [ "$OLD_REMOTE_SHA" = "$DEV_SHA" ]; then
+              SAME_BASE="true"
+            elif PARENT_SHA=$(git rev-parse "${OLD_REMOTE_SHA}^1" 2>/dev/null) && [ "$PARENT_SHA" = "$DEV_SHA" ]; then
+              CHANGED_FILES=$(git diff --name-only "$DEV_SHA" "$OLD_REMOTE_SHA" | sort)
+              EXTRA_FILES=$(printf '%s\n' "$CHANGED_FILES" | grep -Ev '^(pyproject\.toml|requirements\.txt)$' || true)
+              if [ -z "$EXTRA_FILES" ]; then
+                SAME_BASE="true"
+              fi
+            fi
+
+            if [ "$SAME_BASE" = "true" ]; then
+              # 同一 dev 提交上的纯粹重试：沿用原发布分支，保证完全幂等不产生新 SHA。
+              git checkout -B "$BRANCH" "$OLD_REMOTE_SHA"
+            else
+              # dev 已推入新修复（如 lint/测试/缺陷修复）：基于最新 dev 重建未合并的发布分支。
+              git checkout -B "$BRANCH" "$DEV_SHA"
+              FORCE_PUSH="true"
+            fi
+          else
+            git checkout -B "$BRANCH" "$DEV_SHA"
+          fi
+
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "force_push=$FORCE_PUSH" >> "$GITHUB_OUTPUT"
+          echo "old_remote_sha=$OLD_REMOTE_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Read Dashboard stable version
         id: dashboard-version
@@ -78,27 +196,39 @@ jobs:
           uv run --no-project --with packaging python -c "from packaging.version import Version; version = Version('${VERSION}'); assert not version.is_prerelease, f'{version} 不是正式版本'"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-          HTTP_STATUS=$(curl --silent --show-error --output /dev/null --write-out "%{http_code}" \
-            "https://pypi.org/pypi/maibot-dashboard/${VERSION}/json")
-          case "$HTTP_STATUS" in
-            200)
-              echo "published=true" >> "$GITHUB_OUTPUT"
-              ;;
-            404)
-              echo "published=false" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "检查 PyPI 版本时返回了异常状态码: $HTTP_STATUS" >&2
-              exit 1
-              ;;
-          esac
+          PUBLISHED=$(uv run --no-project --with packaging python - "$VERSION" <<'PY'
+          import json
+          import sys
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          version = sys.argv[1]
+          req = Request(f"https://pypi.org/pypi/maibot-dashboard/{version}/json", headers={"User-Agent": "MaiBot-release"})
+          try:
+              with urlopen(req, timeout=30) as resp:
+                  data = json.load(resp)
+          except HTTPError as exc:
+              if exc.code == 404:
+                  print("false")
+                  raise SystemExit(0)
+              raise
+          filenames = [str(item.get("filename", "")) for item in data.get("urls", []) if isinstance(item, dict)]
+          has_whl = any(name.endswith(".whl") for name in filenames)
+          has_sdist = any(name.endswith(".tar.gz") for name in filenames)
+          # 只有 wheel 与 sdist 均已在 PyPI 完整存在时才跳过上传；半途只传了单个文件时继续用 --skip-existing 补齐。
+          print("true" if (has_whl and has_sdist) else "false")
+          PY
+          )
+          echo "published=${PUBLISHED}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Dashboard (Bun + Cache)
+        if: steps.dashboard-version.outputs.published == 'false'
+        uses: ./.github/actions/setup-dashboard
 
       - name: Build Dashboard
         if: steps.dashboard-version.outputs.published == 'false'
         working-directory: dashboard
-        run: |
-          bash ../.github/scripts/install_dashboard_dependencies.sh
-          bun run build
+        run: bun run build
 
       - name: Prepare Dashboard package
         if: steps.dashboard-version.outputs.published == 'false'
@@ -155,11 +285,12 @@ jobs:
         if: steps.dashboard-version.outputs.published == 'false'
         working-directory: .webui_dist_pkg
         env:
+          UV_INDEX: https://pypi.org/simple
           PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         run: |
-          python -m pip install --upgrade build twine
-          python -m build
-          python -m twine upload -u __token__ -p "$PYPI_API_TOKEN" dist/*
+          uv build
+          uvx twine check --strict dist/*
+          uvx twine upload --skip-existing -u __token__ -p "$PYPI_API_TOKEN" dist/*
 
       - name: Update stable dependency declarations
         run: |
@@ -193,10 +324,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_BRANCH: ${{ steps.release-branch.outputs.branch }}
+          FORCE_PUSH: ${{ steps.release-branch.outputs.force_push }}
+          OLD_REMOTE_SHA: ${{ steps.release-branch.outputs.old_remote_sha }}
         run: |
           set -euo pipefail
-          # 即使无需修改依赖，新发布分支也必须推送到远端。
-          git push origin "HEAD:$RELEASE_BRANCH"
+          # 即使无需修改依赖，新发布分支也必须推送到远端；dev 推进后使用 force-with-lease 幂等更新未合并发布分支。
+          if [ "$FORCE_PUSH" = "true" ]; then
+            git push --force-with-lease="refs/heads/${RELEASE_BRANCH}:${OLD_REMOTE_SHA}" origin "HEAD:${RELEASE_BRANCH}"
+          else
+            git push origin "HEAD:${RELEASE_BRANCH}"
+          fi
           COMMIT=$(git rev-parse HEAD)
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
           gh api "repos/$GITHUB_REPOSITORY/statuses/$COMMIT" \
@@ -210,7 +347,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          uv run --no-project --with packaging python - <<'PY'
+          uv run --no-project --with packaging --with tomlkit python - <<'PY'
           from pathlib import Path
           import json
           import os

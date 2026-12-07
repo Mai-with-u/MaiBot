@@ -1,6 +1,5 @@
 """Maisaka 文本与消息片段适配工具。"""
 
-from copy import deepcopy
 from datetime import datetime
 from typing import Optional
 
@@ -8,11 +7,15 @@ import re
 
 from src.common.data_models.message_component_data_model import (
     AtComponent,
+    DictComponent,
     EmojiComponent,
     FileComponent,
+    ForwardComponent,
+    ForwardNodeComponent,
     ImageComponent,
     MessageSequence,
     ReplyComponent,
+    StandardMessageComponents,
     TextComponent,
     VoiceComponent,
 )
@@ -47,9 +50,75 @@ def parse_speaker_content(content: str) -> tuple[Optional[str], str]:
 
 
 def clone_message_sequence(message_sequence: MessageSequence) -> MessageSequence:
-    """复制消息片段序列。"""
+    """复制消息片段序列；字节和文本按不可变内容共享，不整棵深拷贝。"""
 
-    return MessageSequence([deepcopy(component) for component in message_sequence.components])
+    return MessageSequence([_clone_message_component(component) for component in message_sequence.components])
+
+
+def _clone_message_component(component: object) -> StandardMessageComponents:
+    if isinstance(component, TextComponent):
+        return TextComponent(component.text)
+    if isinstance(component, ImageComponent):
+        return ImageComponent(
+            binary_hash=component.binary_hash,
+            content=component.content,
+            binary_data=component.binary_data,
+        )
+    if isinstance(component, EmojiComponent):
+        return EmojiComponent(
+            binary_hash=component.binary_hash,
+            content=component.content,
+            binary_data=component.binary_data,
+        )
+    if isinstance(component, VoiceComponent):
+        return VoiceComponent(
+            binary_hash=component.binary_hash,
+            content=component.content,
+            binary_data=component.binary_data,
+        )
+    if isinstance(component, FileComponent):
+        return FileComponent(
+            name=component.name,
+            size=component.size,
+            url=component.url,
+            file_id=component.file_id,
+            mime_type=component.mime_type,
+            base64_data=component.base64_data,
+            file_ref=component.file_ref,
+            busid=component.busid,
+        )
+    if isinstance(component, AtComponent):
+        return AtComponent(
+            component.target_user_id,
+            component.target_user_nickname,
+            component.target_user_cardname,
+            uses_configured_bot_nickname=component.uses_configured_bot_nickname,
+        )
+    if isinstance(component, ReplyComponent):
+        return ReplyComponent(
+            component.target_message_id,
+            component.target_message_content,
+            component.target_message_sender_id,
+            component.target_message_sender_nickname,
+            component.target_message_sender_cardname,
+        )
+    if isinstance(component, ForwardNodeComponent):
+        return ForwardNodeComponent([
+            _clone_forward_component(node) for node in component.forward_components
+        ])
+    if isinstance(component, DictComponent):
+        return DictComponent(dict(component.data))
+    raise TypeError(f"无法复制未知消息组件: {type(component)!r}")
+
+
+def _clone_forward_component(component: ForwardComponent) -> ForwardComponent:
+    return ForwardComponent(
+        component.user_nickname,
+        component.message_id,
+        [_clone_message_component(item) for item in component.content],
+        user_id=component.user_id,
+        user_cardname=component.user_cardname,
+    )
 
 
 def _render_at_component_text(component: AtComponent) -> str:

@@ -75,7 +75,12 @@ def _remote_document(
         # README 跟随下载源，并保留所选发布版本的提交，避免展示其他版本的文档。
         # 更新日志仍按信息源读取，外部声明的 URL 则直接使用原地址。
         git = download_source() if kind == "readme" else GitSource.select(source)
-        url = git.raw_url(owner, repo, branch, declared if kind == "changelog" else "README.md")
+        document_path = "README.md"
+        if kind == "changelog":
+            if not isinstance(declared, str) or not declared:
+                raise ValueError("更新日志路径无效")
+            document_path = declared
+        url = git.raw_url(owner, repo, branch, document_path)
 
     def load() -> str:
         if declared and declared.startswith(("https://", "http://")):

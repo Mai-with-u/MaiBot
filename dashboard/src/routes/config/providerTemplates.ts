@@ -54,12 +54,13 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
   },
   {
     id: 'mai_replier',
-    defaultApiKey: "sk-6k9dX9uIRySYQcwZPig8xMgmjLZcU8JWzOyxQMzVnNrXETJ0",
+    defaultApiKey: 'sk-6k9dX9uIRySYQcwZPig8xMgmjLZcU8JWzOyxQMzVnNrXETJ0',
     name: '麦麦特调回复',
     base_url: 'https://openzako.ai/v1',
     client_type: 'openai',
     display_name: '麦麦特调回复',
-    description: '我们正在做的一个尝试~训练一个开源的适合拟人发言的模型，可以来试试~\n只能用在回复模型哦',
+    description:
+      '我们正在做的一个尝试~训练一个开源的适合拟人发言的模型，可以来试试~\n只能用在回复模型哦',
     modelFetcher: { endpoint: '/models', parser: 'openai' },
     providerDefaults: { max_retry: 3, timeout: 300, retry_interval: 12 },
     models: [
@@ -119,7 +120,8 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
       onValue: 'enabled',
       canDisable: true,
       // k3 系列不收 thinking 参数，只收 reasoning_effort；k2.7-code 传 disabled 会报错
-      disableNote: 'k2.7-code 仅支持开启思考；k3 系列不使用 thinking 参数，仅支持 reasoning_effort 调档',
+      disableNote:
+        'k2.7-code 仅支持开启思考；k3 系列不使用 thinking 参数，仅支持 reasoning_effort 调档',
     },
   },
   {
@@ -341,23 +343,26 @@ export function normalizeUrl(url: string): string {
  * @param baseUrl 提供商的 base_url
  * @returns 匹配的模板，如果未找到则返回 null
  */
-export function findTemplateByBaseUrl(baseUrl: string, clientType?: string): ProviderTemplate | null {
+export function findTemplateByBaseUrl(
+  baseUrl: string,
+  clientType?: string
+): ProviderTemplate | null {
   if (!baseUrl) return null
 
   const normalizedUrl = normalizeUrl(baseUrl)
 
   return (
-    PROVIDER_TEMPLATES.find(
-      (template) => {
-        if (template.id === 'custom') return false
-        const protocolUrl = clientType ? template.baseUrlsByClientType?.[clientType] : undefined
-        if (protocolUrl && (normalizedUrl === protocolUrl || normalizedUrl === `${protocolUrl}/v1`)) {
-          return true
-        }
-        return normalizeUrl(template.base_url) === normalizedUrl ||
-          (template.baseUrlPattern?.test(normalizedUrl) ?? false)
+    PROVIDER_TEMPLATES.find((template) => {
+      if (template.id === 'custom') return false
+      const protocolUrl = clientType ? template.baseUrlsByClientType?.[clientType] : undefined
+      if (protocolUrl && (normalizedUrl === protocolUrl || normalizedUrl === `${protocolUrl}/v1`)) {
+        return true
       }
-    ) || null
+      return (
+        normalizeUrl(template.base_url) === normalizedUrl ||
+        (template.baseUrlPattern?.test(normalizedUrl) ?? false)
+      )
+    }) || null
   )
 }
 

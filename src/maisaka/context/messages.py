@@ -43,8 +43,8 @@ from src.llm_models.payload_content.context_item import (
     get_response_tool_calls,
 )
 from src.llm_models.payload_content.tool_option import ToolCall
+from src.maisaka.visual.deferred_images import append_context_image, visual_byte_cache
 from src.maisaka.visual.emoji_image_cache import emoji_image_cache
-from src.maisaka.visual.deferred_images import append_context_image
 
 FORWARD_PREVIEW_LIMIT = 4
 IMAGE_QUALITY_MAX_SIDE: Dict[str, int] = {"normal": 512, "high": 1024}
@@ -131,6 +131,19 @@ def _encode_image_for_context(
     return transcoded_result
 
 
+def _encode_stored_emoji(component: EmojiComponent, *, limit_emoji_size: bool) -> Tuple[str, str]:
+    """只在图片最终保留后读取表情字节。"""
+
+    image_bytes = visual_byte_cache.load_kind(component.binary_hash, kind="emoji")
+    if limit_emoji_size:
+        part = emoji_image_cache.get(component.binary_hash, image_bytes)
+        return part.image_format, part.image_base64
+    image_format = _guess_image_format(image_bytes)
+    if not image_format:
+        raise ValueError(f"无法识别表情格式: {component.binary_hash}")
+    return _encode_image_for_context(image_bytes, image_format)
+
+
 def _append_emoji_component(
     builder: ContextItemBuilder,
     component: EmojiComponent,
@@ -145,6 +158,15 @@ def _append_emoji_component(
             return part.image_format, part.image_base64
 
         append_context_image(builder, encode_emoji)
+        return True
+
+    if enable_visual_message and component.binary_hash and not component.binary_data:
+        if not limit_emoji_size:
+            builder.add_text_content("[消息类型]表情包")
+        append_context_image(
+            builder,
+            lambda: _encode_stored_emoji(component, limit_emoji_size=limit_emoji_size),
+        )
         return True
 
     image_format = _guess_image_format(component.binary_data)
@@ -170,6 +192,17 @@ def _append_image_component(
     max_image_side: Optional[int] = None,
 ) -> bool:
     """将图片组件追加到 LLM 消息构建器。"""
+    if enable_visual_message and component.binary_hash and not component.binary_data:
+        def encode_stored_image() -> Tuple[str, str]:
+            image_bytes = visual_byte_cache.load_kind(component.binary_hash, kind="image")
+            stored_format = _guess_image_format(image_bytes)
+            if not stored_format:
+                raise ValueError(f"无法识别图片格式: {component.binary_hash}")
+            return _encode_image_for_context(image_bytes, stored_format, max_image_side)
+
+        append_context_image(builder, encode_stored_image)
+        return True
+
     image_format = _guess_image_format(component.binary_data)
     if enable_visual_message and image_format and component.binary_data:
         append_context_image(
@@ -644,7 +677,6 @@ class ToolResultMediaMessage(InternalContextMessage):
 class SessionBackedMessage(ContentContextMessage):
     """真实接收或发送的 IM 消息，必须保留原始消息与消息编号。"""
 
-    message_id: str = field(kw_only=True)
     original_message: SessionMessage = field(kw_only=True)
 
     def __post_init__(self) -> None:
@@ -720,7 +752,7 @@ class ComplexSessionMessage(SessionBackedMessage):
         )
 
     @classmethod
-    def from_session_message(
+    def from_complex_session_message(
         cls,
         session_message: SessionMessage,
         *,
@@ -804,6 +836,10 @@ class ModelOutputContextMessage(LLMContextMessage):
 
     output_item: ModelOutputItem
     source_kind: str = "assistant"
+    timestamp: datetime = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.timestamp = self.output_item.meta.timestamp
 
     @property
     def content(self) -> str:
@@ -822,10 +858,6 @@ class ModelOutputContextMessage(LLMContextMessage):
             )
             for tool_call in get_response_tool_calls((self.output_item,))
         ]
-
-    @property
-    def timestamp(self) -> datetime:
-        return self.output_item.meta.timestamp
 
     @property
     def role(self) -> str:

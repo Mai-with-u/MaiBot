@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from typing import TYPE_CHECKING, Any, AsyncIterator, Optional, Sequence, Type
+from typing import TYPE_CHECKING, Any, AsyncIterator, Optional, Sequence, Set, Type
 
 import asyncio
 import json
@@ -27,6 +27,20 @@ if TYPE_CHECKING:
     from .manager import MCPManager
 
 logger = get_logger("mcp_service")
+MAX_MCP_PAGES = 200
+
+
+def note_mcp_cursor(cursor: Optional[str], seen_cursors: Set[str], page: int, server_name: str) -> Optional[str]:
+    """拒绝重复游标和超长分页，避免坏 MCP 服务端把列表拉取卡死。"""
+
+    if page >= MAX_MCP_PAGES:
+        raise RuntimeError(f"MCP 服务器 '{server_name}' 分页超过 {MAX_MCP_PAGES} 页")
+    if not cursor:
+        return None
+    if cursor in seen_cursors:
+        raise RuntimeError(f"MCP 服务器 '{server_name}' 分页游标重复")
+    seen_cursors.add(cursor)
+    return cursor
 
 
 def _load_manager_class() -> Type[MCPManager]:

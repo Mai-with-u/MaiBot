@@ -72,14 +72,16 @@ describe('ModelCardList 缺口', () => {
         onTest={vi.fn()}
         isModelUsed={(name) => name === 'vision'}
         testingModels={new Set(['busy'])}
-        modelTestResults={new Map([
-          ['ok', makeResult({ model_name: 'ok', visual_tested: true, latency_ms: 1250 })],
-          ['text', makeResult({ model_name: 'text', visual_tested: false, latency_ms: 800 })],
-          ['fast', makeResult({ model_name: 'fast', visual_tested: false, latency_ms: null })],
-          ['see', makeResult({ model_name: 'see', visual_tested: true, latency_ms: null })],
-          ['bad', makeResult({ model_name: 'bad', success: false, error: '超时' })],
-          ['worse', makeResult({ model_name: 'worse', success: false, error: null })],
-        ])}
+        modelTestResults={
+          new Map([
+            ['ok', makeResult({ model_name: 'ok', visual_tested: true, latency_ms: 1250 })],
+            ['text', makeResult({ model_name: 'text', visual_tested: false, latency_ms: 800 })],
+            ['fast', makeResult({ model_name: 'fast', visual_tested: false, latency_ms: null })],
+            ['see', makeResult({ model_name: 'see', visual_tested: true, latency_ms: null })],
+            ['bad', makeResult({ model_name: 'bad', success: false, error: '超时' })],
+            ['worse', makeResult({ model_name: 'worse', success: false, error: null })],
+          ])
+        }
         searchQuery=""
       />
     )
@@ -88,9 +90,9 @@ describe('ModelCardList 缺口', () => {
     expect(screen.getByLabelText('已使用')).toBeInTheDocument()
     expect(screen.getAllByLabelText('未启用视觉')).toHaveLength(7)
     expect(screen.getAllByLabelText('已启用视觉')).toHaveLength(2)
-    expect(screen.getAllByLabelText('未测试：尚未执行模型能力测试').map((el) => el.textContent)).toEqual(
-      ['plain', 'vision']
-    )
+    expect(
+      screen.getAllByLabelText('未测试：尚未执行模型能力测试').map((el) => el.textContent)
+    ).toEqual(['plain', 'vision'])
 
     const testingName = screen.getByLabelText('正在测试模型能力')
     expect(testingName).toHaveTextContent('busy')

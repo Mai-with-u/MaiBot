@@ -15,11 +15,7 @@ import {
   CommandItem,
   CommandList,
 } from '@/components/ui/command'
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from '@/components/ui/popover'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Badge } from '@/components/ui/badge'
 import {
   DndContext,
@@ -74,14 +70,10 @@ function SortableBadge({
   compact?: boolean
   disabled?: boolean
 }) {
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id: value, disabled: disabled || !sortable })
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: value,
+    disabled: disabled || !sortable,
+  })
 
   const style = {
     // 标签宽度随名称变化，排序时只平移，避免按目标标签尺寸缩放文字。
@@ -107,18 +99,16 @@ function SortableBadge({
     <div
       ref={setNodeRef}
       style={style}
-      className={cn(
-        'inline-flex min-w-0 max-w-full items-center gap-1',
-        isDragging && 'shadow-lg'
-      )}
+      className={cn('inline-flex max-w-full min-w-0 items-center gap-1', isDragging && 'shadow-lg')}
     >
       <Badge
         variant="secondary"
         className={cn(
-          'flex min-w-0 max-w-full items-center gap-1 hover:bg-secondary/80',
+          'hover:bg-secondary/80 flex max-w-full min-w-0 items-center gap-1',
           sortable && !disabled && 'cursor-move',
           disabled && 'opacity-60',
-          compact && 'min-h-6 max-w-[calc(100vw-5rem)] px-1.5 py-0 text-[11px] leading-none sm:max-w-full'
+          compact &&
+            'min-h-6 max-w-[calc(100vw-5rem)] px-1.5 py-0 text-[11px] leading-none sm:max-w-full'
         )}
       >
         {sortable && (
@@ -131,15 +121,17 @@ function SortableBadge({
               disabled && 'cursor-not-allowed'
             )}
           >
-            <GripVertical className="h-3 w-3 text-muted-foreground" />
+            <GripVertical className="text-muted-foreground h-3 w-3" />
           </div>
         )}
-        <span className="min-w-0 truncate" title={label}>{label}</span>
+        <span className="min-w-0 truncate" title={label}>
+          {label}
+        </span>
         <span
           role="button"
           tabIndex={0}
           className={cn(
-            'ml-1 inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-destructive/20 focus:outline-none focus:ring-1 focus:ring-destructive',
+            'hover:bg-destructive/20 focus:ring-destructive ml-1 inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm focus:ring-1 focus:outline-none',
             compact ? 'h-4 w-4' : 'h-5 w-5'
           )}
           onClick={handleRemoveClick}
@@ -153,11 +145,7 @@ function SortableBadge({
             }
           }}
         >
-          <X
-            className="h-3 w-3 hover:text-destructive"
-            strokeWidth={2}
-            fill="none"
-          />
+          <X className="hover:text-destructive h-3 w-3" strokeWidth={2} fill="none" />
         </span>
       </Badge>
     </div>
@@ -244,7 +232,7 @@ export function MultiSelect({
             <div
               role="group"
               aria-label="已选项"
-              className="flex max-h-40 min-w-0 flex-wrap gap-1.5 overflow-y-auto rounded-md border bg-muted/20 p-2"
+              className="bg-muted/20 flex max-h-40 min-w-0 flex-wrap gap-1.5 overflow-y-auto rounded-md border p-2"
             >
               {selected.map((value) => (
                 <SortableBadge
@@ -275,11 +263,14 @@ export function MultiSelect({
             <span className="text-muted-foreground truncate">{placeholder}</span>
             <ChevronsUpDown
               strokeWidth={1.75}
-              className="size-3.5 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-foreground/80"
+              className="text-muted-foreground/70 group-hover:text-foreground/80 size-3.5 shrink-0 transition-colors"
             />
           </Button>
         </PopoverTrigger>
-        <PopoverContent className="w-[var(--radix-popover-trigger-width)] max-w-[var(--radix-popover-content-available-width)] p-0" align="start">
+        <PopoverContent
+          className="w-[var(--radix-popover-trigger-width)] max-w-[var(--radix-popover-content-available-width)] p-0"
+          align="start"
+        >
           <Command>
             <CommandInput placeholder="搜索..." className="h-9" />
             <CommandList>
@@ -298,7 +289,7 @@ export function MultiSelect({
                       >
                         <div
                           className={cn(
-                            'mr-2 flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border border-primary',
+                            'border-primary mr-2 flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border',
                             isSelected
                               ? 'bg-primary text-primary-foreground'
                               : 'opacity-50 [&_svg]:invisible'
@@ -306,7 +297,9 @@ export function MultiSelect({
                         >
                           <Check className="h-3 w-3" strokeWidth={2} fill="none" />
                         </div>
-                        <span className="min-w-0 truncate" title={option.label}>{option.label}</span>
+                        <span className="min-w-0 truncate" title={option.label}>
+                          {option.label}
+                        </span>
                       </CommandItem>
                     )
                   })}

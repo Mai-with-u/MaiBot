@@ -36,15 +36,15 @@ def effective_scope_ids(chat: str, groups: List[str]) -> Select:
     """在聊天所属的学习作用域和单独的全局词库中选择生效版本。"""
     version = read_jargons(chats=[chat]) if not groups else Jargon
     owner = (
-        and_(version.scope_kind == "group", col(version.scope_id).in_(groups))
+        and_(col(version.scope_kind) == "group", col(version.scope_id).in_(groups))
         if groups
-        else and_(version.scope_kind == "chat", version.scope_id == chat)
+        else and_(col(version.scope_kind) == "chat", col(version.scope_id) == chat)
     )
-    eligible = or_(owner, version.scope_kind == "global")
+    eligible = or_(owner, col(version.scope_kind) == "global")
     decided = or_(
         col(version.is_jargon).is_(False), and_(col(version.is_jargon).is_(True), func.trim(version.meaning) != "")
     )
-    priority = case((version.scope_kind == "global", 0), else_=1)
+    priority = case((col(version.scope_kind) == "global", 0), else_=1)
     ranked = (
         select(
             version.id,
@@ -65,7 +65,10 @@ def _learning_owner(session: Session, content: str, chat: str, groups: List[str]
     kind, target = ("group", groups[0]) if groups else ("chat", chat)
     existing = scope_row(session, content, kind, target)
     if existing:
-        materialize(session.connection(), [existing.id])
+        existing_id = existing.id
+        if existing_id is None:
+            raise RuntimeError("黑话记录缺少主键")
+        materialize(session.connection(), [existing_id])
         return existing, False
     return Jargon(content=content, meaning="", scope_kind=kind, scope_id=target), True
 
@@ -83,7 +86,10 @@ def _attach_records(session: Session, row: Jargon, chat: Optional[str], ids: Lis
     row.updated_timestamp = max(row.updated_timestamp, observed) if row.updated_timestamp else observed
     session.add(row)
     session.flush()
-    session.add_all([JargonEvidenceLink(jargon_id=row.id, record_id=record_id) for record_id in ids])
+    jargon_id = row.id
+    if jargon_id is None:
+        raise RuntimeError("黑话记录写入后缺少主键")
+    session.add_all([JargonEvidenceLink(jargon_id=jargon_id, record_id=record_id) for record_id in ids])
     session.flush()
 
 
@@ -119,10 +125,13 @@ def collect_learning(
         )
         session.add(event)
         session.flush()
+        record_id = event.id
+        if record_id is None:
+            raise RuntimeError("学习记录写入后缺少主键")
         if row is None:
-            session.add(JargonDeferredLearning(record_id=event.id, source_session_id=chat))
+            session.add(JargonDeferredLearning(record_id=record_id, source_session_id=chat))
         else:
-            _attach_records(session, row, chat, [event.id], observed)
+            _attach_records(session, row, chat, [record_id], observed)
         return row, created, attach_common_learning(session, event)
 
 
@@ -186,8 +195,11 @@ def prepare_deferred_inference(chat: str) -> List[int]:
         assign_deferred_learning(session, {chat})
         stmt = (
             select(JargonEvidenceLink.record_id, Jargon)
-            .join(Jargon, Jargon.id == JargonEvidenceLink.jargon_id)
-            .join(JargonDeferredLearning, JargonDeferredLearning.record_id == JargonEvidenceLink.record_id)
+            .join(Jargon, col(Jargon.id) == col(JargonEvidenceLink.jargon_id))
+            .join(
+                JargonDeferredLearning,
+                col(JargonDeferredLearning.record_id) == col(JargonEvidenceLink.record_id),
+            )
             .where(
                 JargonDeferredLearning.source_session_id == chat, col(JargonDeferredLearning.needs_dispatch).is_(True)
             )
@@ -234,13 +246,15 @@ def learning_material(jargon_id: int) -> Tuple[List[str], List[List[Dict[str, st
         inherited = inherited_source(session.connection(), jargon_id)
         stmt = (
             select(JargonLearningRecord)
-            .join(JargonEvidenceLink, JargonEvidenceLink.record_id == JargonLearningRecord.id)
+            .join(JargonEvidenceLink, col(JargonEvidenceLink.record_id) == col(JargonLearningRecord.id))
             .where(JargonEvidenceLink.jargon_id == (inherited[0] if inherited else jargon_id))
         )
         recent = session.exec(stmt.order_by(col(JargonLearningRecord.id).desc()).limit(recent_limit)).all()
         first = session.exec(stmt.order_by(col(JargonLearningRecord.id)).limit(8)).all()
         deferred = session.exec(
-            stmt.join(JargonDeferredLearning, JargonDeferredLearning.record_id == JargonLearningRecord.id)
+            stmt.join(
+                JargonDeferredLearning, col(JargonDeferredLearning.record_id) == col(JargonLearningRecord.id)
+            )
             .order_by(col(JargonLearningRecord.id).desc())
             .limit(8)
         ).all()

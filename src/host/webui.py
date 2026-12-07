@@ -72,6 +72,7 @@ def create_host_app(
     get_client_ip = ClientIPResolver(config.trusted_proxies, config.trust_xff).get_client_ip
 
     app = FastAPI(title="MaiBot WebUI", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.bot_proxy = proxy
     app.add_middleware(
         CORSMiddleware, allow_origins=list(_DEVELOPMENT_ORIGINS), allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -100,8 +101,8 @@ def create_host_app(
                 return JSONResponse(status_code=503, content={"detail": "宿主正在关闭"})
         response = await call_next(request)
         if path.startswith("/api/"):
-            # 静态资源由 static_response 决定缓存策略；接口响应一律不缓存。
-            response.headers["Cache-Control"] = "no-store"
+            # 头像、表情、壁纸和构建产物若已声明缓存则保留；其余接口默认不缓存。
+            response.headers.setdefault("Cache-Control", "no-store")
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
@@ -287,7 +288,12 @@ def create_host_app(
         if action not in operations:
             raise HTTPException(404, "未知 Bot 操作")
         try:
-            return await operations[action](bot_id)
+            try:
+                result = await operations[action](bot_id)
+            finally:
+                if action in {"stop", "restart"}:
+                    await proxy.close_bot(bot_id)
+            return result
         except KeyError as exc:
             raise HTTPException(404, "未找到 Bot") from exc
         except ValueError as exc:
@@ -390,3 +396,4 @@ class HostWebUI:
         finally:
             for sock in self._sockets:
                 sock.close()
+            await self.app.state.bot_proxy.close()

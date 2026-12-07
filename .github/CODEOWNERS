@@ -1,0 +1,35 @@
+# MaiBot CODEOWNERS
+# 当以下路径发生变更时，GitHub 会自动提示对应负责人参与评审。
+
+# 核心配置、CI/CD、发布流与仓库治理
+/.github/                       @DrSmoothl @SengokuCola
+/pyproject.toml                 @DrSmoothl @SengokuCola
+/requirements.txt               @DrSmoothl @SengokuCola
+/Dockerfile                     @DrSmoothl @UnCLAS-Prommer
+/docker-compose.yml             @DrSmoothl @UnCLAS-Prommer
+
+# 主程序核心与配置
+/src/maisaka/                   @SengokuCola @DrSmoothl
+/src/config/                    @SengokuCola @DrSmoothl
+/src/llm_models/                @SengokuCola @DrSmoothl
+/src/plugin_runtime/            @DrSmoothl @SengokuCola
+/src/plugin_market/             @DrSmoothl @SengokuCola
+
+# 记忆系统（A_Memorix 同步与接入层）
+/src/A_memorix/                     @A-Dawn @DrSmoothl
+/src/services/memory_service.py     @A-Dawn @DrSmoothl
+/src/services/memory_flow_service.py @A-Dawn @DrSmoothl
+/src/webui/routers/memory.py        @A-Dawn @DrSmoothl
+/pytests/A_memorix_test/            @A-Dawn @DrSmoothl
+
+# WebUI 前端与后端
+/dashboard/                     @DrSmoothl @SengokuCola
+/src/webui/                     @DrSmoothl @SengokuCola
+
+# 桌宠与客户端
+/src/desktop_pet/               @SengokuCola @DrSmoothl
+/pet-clients/                   @SengokuCola @DrSmoothl
+
+# 提示词与国际化
+/prompts/                       @SengokuCola @DrSmoothl
+/locales/                       @SengokuCola @DrSmoothl

@@ -17,10 +17,21 @@ interface MobileTextSheetFieldProps {
  * 手机上的长文本字段：列表行只显示前两行内容，点按后从底部弹层里编辑，
  * 「完成」才写回配置，「取消」放弃本次修改。
  */
-export function MobileTextSheetField({ label, description, value, onChange }: MobileTextSheetFieldProps) {
+export function MobileTextSheetField({
+  label,
+  description,
+  value,
+  onChange,
+}: MobileTextSheetFieldProps) {
   const { t } = useTranslation()
+  const textareaRef = React.useRef<HTMLTextAreaElement>(null)
   const [open, setOpen] = React.useState(false)
   const [draft, setDraft] = React.useState(value)
+
+  React.useEffect(() => {
+    if (!open) return
+    textareaRef.current?.focus()
+  }, [open])
 
   const openSheet = () => {
     setDraft(value)
@@ -46,7 +57,10 @@ export function MobileTextSheetField({ label, description, value, onChange }: Mo
             {value || t('dynamicForm.mobileTextEmpty')}
           </span>
         </span>
-        <ChevronRight className="text-muted-foreground/60 mt-1 h-4 w-4 shrink-0" aria-hidden="true" />
+        <ChevronRight
+          className="text-muted-foreground/60 mt-1 h-4 w-4 shrink-0"
+          aria-hidden="true"
+        />
       </button>
 
       <Dialog open={open} onOpenChange={(next) => (next ? setOpen(true) : setOpen(false))}>
@@ -61,11 +75,16 @@ export function MobileTextSheetField({ label, description, value, onChange }: Mo
               onClick={() => setOpen(false)}
               aria-label={t('dynamicForm.mobileTextCancel')}
               data-mobile-sheet-button="cancel"
-              className={cn('flex h-11 w-11 shrink-0 items-center justify-center rounded-full', MOBILE_GLASS_CLASS)}
+              className={cn(
+                'flex h-11 w-11 shrink-0 items-center justify-center rounded-full',
+                MOBILE_GLASS_CLASS
+              )}
             >
               <X className="h-5 w-5" strokeWidth={1.7} aria-hidden="true" />
             </button>
-            <DialogTitle className="min-w-0 truncate text-[17px] font-semibold">{label}</DialogTitle>
+            <DialogTitle className="min-w-0 truncate text-[17px] font-semibold">
+              {label}
+            </DialogTitle>
             <button
               type="button"
               onClick={commit}
@@ -87,10 +106,10 @@ export function MobileTextSheetField({ label, description, value, onChange }: Mo
               <DialogDescription className="sr-only">{label}</DialogDescription>
             )}
             <textarea
+              ref={textareaRef}
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
               aria-label={label}
-              autoFocus
               className="min-h-[12rem] flex-1 resize-none bg-transparent text-[17px] leading-relaxed outline-none"
             />
             <div className="text-muted-foreground text-right text-[13px] tabular-nums">

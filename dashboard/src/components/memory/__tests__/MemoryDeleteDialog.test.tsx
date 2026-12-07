@@ -13,7 +13,10 @@ afterEach(() => {
 })
 
 /** 构造一条预览明细项 */
-function makePreviewItem(index: number, overrides: Partial<MemoryDeletePreviewItemPayload> = {}): MemoryDeletePreviewItemPayload {
+function makePreviewItem(
+  index: number,
+  overrides: Partial<MemoryDeletePreviewItemPayload> = {}
+): MemoryDeletePreviewItemPayload {
   return {
     item_type: 'relation',
     item_hash: `hash-${index}`,
@@ -26,7 +29,10 @@ function makePreviewItem(index: number, overrides: Partial<MemoryDeletePreviewIt
 }
 
 /** 构造删除预览载荷 */
-function makePreview(items: MemoryDeletePreviewItemPayload[], overrides: Partial<MemoryDeletePreviewPayload> = {}): MemoryDeletePreviewPayload {
+function makePreview(
+  items: MemoryDeletePreviewItemPayload[],
+  overrides: Partial<MemoryDeletePreviewPayload> = {}
+): MemoryDeletePreviewPayload {
   return {
     success: true,
     mode: 'entity',
@@ -40,7 +46,9 @@ function makePreview(items: MemoryDeletePreviewItemPayload[], overrides: Partial
 }
 
 /** 构造删除执行结果载荷 */
-function makeResult(overrides: Partial<MemoryDeleteExecutePayload> = {}): MemoryDeleteExecutePayload {
+function makeResult(
+  overrides: Partial<MemoryDeleteExecutePayload> = {}
+): MemoryDeleteExecutePayload {
   return {
     success: true,
     mode: 'entity',
@@ -70,7 +78,7 @@ function renderDialog(props: Partial<Parameters<typeof MemoryDeleteDialog>[0]> =
       result={null}
       onExecute={onExecute}
       {...props}
-    />,
+    />
   )
   return { onOpenChange, onExecute }
 }
@@ -115,7 +123,7 @@ describe('MemoryDeleteDialog 基础渲染', () => {
     renderDialog({ preview: makePreview([makePreviewItem(1)]), result: makeResult() })
 
     expect(
-      screen.queryByPlaceholderText('例如：清理测试导入批次，会记录在删除历史里'),
+      screen.queryByPlaceholderText('例如：清理测试导入批次，会记录在删除历史里')
     ).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /确认删除/ })).not.toBeInTheDocument()
   })

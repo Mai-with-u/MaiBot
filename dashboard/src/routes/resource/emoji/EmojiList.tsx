@@ -61,7 +61,10 @@ export function EmojiList({
   return (
     <div
       className="grid h-full min-h-0 gap-x-3 gap-y-3"
-      style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))` }}
+      style={{
+        gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+        gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`,
+      }}
     >
       {emojiList.map((emoji) => (
         <article key={emoji.id} className="group flex min-h-0 min-w-0 flex-col">

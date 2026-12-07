@@ -42,7 +42,7 @@ describe('ErrorBoundary', () => {
     render(
       <ErrorBoundary>
         <div>正常内容</div>
-      </ErrorBoundary>,
+      </ErrorBoundary>
     )
 
     expect(screen.getByText('正常内容')).toBeInTheDocument()
@@ -53,7 +53,7 @@ describe('ErrorBoundary', () => {
     render(
       <ErrorBoundary>
         <ThrowingChild error={makeError('渲染爆炸', SAMPLE_STACK)} />
-      </ErrorBoundary>,
+      </ErrorBoundary>
     )
 
     expect(screen.getByText('errorBoundary.title')).toBeInTheDocument()
@@ -71,7 +71,7 @@ describe('ErrorBoundary', () => {
     render(
       <ErrorBoundary>
         <ThrowingChild error={makeError('渲染爆炸', SAMPLE_STACK)} />
-      </ErrorBoundary>,
+      </ErrorBoundary>
     )
 
     // 三行 at 开头的堆栈全部计入帧数
@@ -90,7 +90,7 @@ describe('ErrorBoundary', () => {
     render(
       <ErrorBoundary>
         <ThrowingChild error={makeError('渲染爆炸', SAMPLE_STACK)} />
-      </ErrorBoundary>,
+      </ErrorBoundary>
     )
 
     expect(screen.getByText('renderCard')).toBeInTheDocument()
@@ -102,7 +102,7 @@ describe('ErrorBoundary', () => {
     render(
       <ErrorBoundary>
         <ThrowingChild error={makeError('无堆栈错误', undefined)} />
-      </ErrorBoundary>,
+      </ErrorBoundary>
     )
 
     expect(screen.getByText('errorBoundary.title')).toBeInTheDocument()
@@ -113,7 +113,7 @@ describe('ErrorBoundary', () => {
     render(
       <ErrorBoundary>
         <ThrowingChild error={makeError('渲染爆炸', SAMPLE_STACK)} />
-      </ErrorBoundary>,
+      </ErrorBoundary>
     )
 
     // 匹配组件堆栈的 pre 元素内容（error.stack 中不含 ThrowingChild，避免误匹配）
@@ -131,7 +131,7 @@ describe('ErrorBoundary', () => {
     render(
       <ErrorBoundary>
         <ThrowingChild error={makeError('渲染爆炸', SAMPLE_STACK)} />
-      </ErrorBoundary>,
+      </ErrorBoundary>
     )
 
     fireEvent.click(screen.getByRole('button', { name: 'errorBoundary.copyError' }))
@@ -150,7 +150,7 @@ describe('ErrorBoundary', () => {
     render(
       <ErrorBoundary fallback={<div>自定义回退</div>}>
         <ThrowingChild error={makeError('渲染爆炸', SAMPLE_STACK)} />
-      </ErrorBoundary>,
+      </ErrorBoundary>
     )
 
     expect(screen.getByText('自定义回退')).toBeInTheDocument()

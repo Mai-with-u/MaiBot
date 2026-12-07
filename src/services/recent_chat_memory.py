@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, cast
 
+from src.A_memorix.core.embedding.api_adapter import EmbeddingAPIAdapter
 from src.A_memorix.core.retrieval import RetrievalResult, RetrievalScope, TopicGraphConfig, TopicGraphRetriever
 from src.A_memorix.core.utils.async_work import cancellation_safe_to_thread
 
@@ -45,28 +46,36 @@ class RecentChatMemorySearch:
         dual = kernel._dual_vector_pools_enabled()
         paragraphs = kernel.paragraph_vector_store if dual else kernel.vector_store
         graph_vectors = kernel.graph_vector_store if dual else kernel.vector_store
+        graph_store = kernel.graph_store
+        metadata_store = kernel.metadata_store
+        embedding_manager = cast(Optional[EmbeddingAPIAdapter], kernel.embedding_manager)
+        if paragraphs is None or graph_store is None or metadata_store is None or embedding_manager is None:
+            raise RuntimeError("话题图检索依赖尚未就绪")
         retriever = self.retriever
+        needed_window = max(64, window_size)
         if (
             retriever is None
-            or retriever.config.max_recent_messages != window_size
             or retriever.paragraph_vector_store is not paragraphs
             or retriever.graph_vector_store is not graph_vectors
-            or retriever.graph_store is not kernel.graph_store
-            or retriever.metadata_store is not kernel.metadata_store
-            or retriever.embedding_manager is not kernel.embedding_manager
+            or retriever.graph_store is not graph_store
+            or retriever.metadata_store is not metadata_store
+            or retriever.embedding_manager is not embedding_manager
             or retriever.sparse_index is not kernel.sparse_index
         ):
             retriever = self.retriever = TopicGraphRetriever(
                 paragraph_vector_store=paragraphs,
                 graph_vector_store=graph_vectors,
-                graph_store=kernel.graph_store,
-                metadata_store=kernel.metadata_store,
-                embedding_manager=kernel.embedding_manager,
+                graph_store=graph_store,
+                metadata_store=metadata_store,
+                embedding_manager=embedding_manager,
                 sparse_index=kernel.sparse_index,
-                config=TopicGraphConfig(max_recent_messages=window_size),
+                config=TopicGraphConfig(max_recent_messages=needed_window),
                 graph_projection_lock=kernel._relation_graph_projection_lock,
             )
-        results = await retriever.retrieve_from_messages(messages, top_k=limit, scope=scope)
+        elif retriever.config.max_recent_messages < needed_window:
+            retriever.config.max_recent_messages = needed_window
+        trimmed = [message for message in messages if message and message.strip()][-window_size:]
+        results = await retriever.retrieve_from_messages(trimmed, top_k=limit, scope=scope)
         hits = await cancellation_safe_to_thread(self._visible_hits, kernel, results, scope, chat_id, group_id)
         return {"hits": hits}
 
@@ -80,7 +89,10 @@ class RecentChatMemorySearch:
     ) -> List[Dict[str, Any]]:
         # 按当前有效段落回表，避免注入已撤销内容或全图库的话题摘要。
         candidates = [item for item in results if item.hash_value in scope.paragraph_ids]
-        rows = kernel.metadata_store.get_paragraphs_by_hashes([item.hash_value for item in candidates])
+        metadata_store = kernel.metadata_store
+        if metadata_store is None:
+            raise RuntimeError("话题图检索依赖尚未就绪")
+        rows = metadata_store.get_paragraphs_by_hashes([item.hash_value for item in candidates])
         hits = []
         for item in candidates:
             row = rows.get(item.hash_value)

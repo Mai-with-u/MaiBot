@@ -42,7 +42,11 @@ from src.platform_io import DeliveryBatch, DriverKind, get_platform_io_manager
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.plugin_runtime.hook_payloads import deserialize_session_message, serialize_session_message
 from src.plugin_runtime.hook_schema_utils import build_object_schema
-from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispatchResult
+from src.plugin_runtime.host.hook_dispatcher import (
+    HookAbortedError,
+    HookDispatchResult,
+    query_runtime_hook_handlers,
+)
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 
 logger = get_logger("send_service")
@@ -232,20 +236,33 @@ async def _invoke_send_hook(
         tuple[HookDispatchResult, SessionMessage]: Hook 聚合结果以及可能被改写后的消息对象。
     """
 
+    runtime_manager = _get_runtime_manager()
+    has_handlers = query_runtime_hook_handlers(runtime_manager, hook_name)
+    needs_pet_push = hook_name == "send_service.after_send" and bool(kwargs.get("sent"))
+    if not has_handlers and not needs_pet_push:
+        return HookDispatchResult(hook_name=hook_name), message
+
     serialized_message = serialize_session_message(message)
-    if hook_name == "send_service.after_send" and kwargs.get("sent"):
+    if needs_pet_push:
         from src.common.runtime_loop import run_on_main_loop
         from src.desktop_pet.service import desktop_pet_service
 
         await run_on_main_loop(desktop_pet_service.notify_reply(serialized_message))
-    hook_result = await _get_runtime_manager().invoke_hook(
+    if not has_handlers:
+        return HookDispatchResult(hook_name=hook_name), message
+
+    hook_result = await runtime_manager.invoke_hook(
         hook_name,
         message=serialized_message,
         **kwargs,
     )
     mutated_message = message
     raw_message = hook_result.kwargs.get("message")
-    if raw_message is not None:
+    try:
+        modified = bool(hook_result.modified)
+    except AttributeError:
+        modified = False
+    if modified and hook_name != "send_service.after_send" and raw_message is not None:
         try:
             mutated_message = deserialize_session_message(raw_message)
         except Exception as exc:

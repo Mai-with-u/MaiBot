@@ -1,10 +1,32 @@
 from datetime import datetime, timedelta
+from typing import Dict, List, TypedDict, cast
 
 import pytest
 
 from src.chat.utils import statistic
 from src.chat.utils.statistics_timeseries import PeriodTrendCollector, PeriodTrendWindow, collect_time_series
 from src.services.statistics_service import StatisticsMessageRow
+
+
+class _TrendSeries(TypedDict):
+    time_labels: List[str]
+    costs: List[float]
+    requests: List[int]
+    cost_by_model: Dict[str, List[float]]
+    tokens_by_model: Dict[str, List[int]]
+    cost_by_module: Dict[str, List[float]]
+    messages: List[int]
+    message_by_chat: Dict[str, List[int]]
+    attempts: List[int]
+    failures: List[int]
+    heatmap_costs: List[List[float]]
+    heatmap_messages: List[List[int]]
+
+
+def _trend(value: object) -> _TrendSeries:
+    if not isinstance(value, dict):
+        raise TypeError("趋势结果必须是字典")
+    return cast(_TrendSeries, value)
 
 
 def usage(timestamp, cost, tokens, model="m", request_type="module.reply"):
@@ -34,7 +56,7 @@ def test_period_trend_aligns_buckets_heatmap_and_failures():
     collector.add_task_usage(now - timedelta(hours=3), 99, 99)
     result = collector.result()
 
-    hour = result["last_hour"]
+    hour = _trend(result["last_hour"])
     assert len(hour["time_labels"]) == 12
     assert hour["costs"][2] == 1.0  # 距起点 10 分钟，落在第 3 个 5 分钟桶。
     assert hour["costs"][-1] == 2.0
@@ -48,7 +70,7 @@ def test_period_trend_aligns_buckets_heatmap_and_failures():
     assert hour["heatmap_costs"][0][11] == 1.0 and hour["heatmap_costs"][0][12] == 2.0
     assert hour["heatmap_messages"][0][11] == 1
 
-    quarter = result["last_15_minutes"]
+    quarter = _trend(result["last_15_minutes"])
     assert len(quarter["time_labels"]) == 15
     assert sum(quarter["costs"]) == 2.0
     assert quarter["failures"][-2] == 3  # 距终点 2 分钟，落在倒数第 2 个 1 分钟桶。

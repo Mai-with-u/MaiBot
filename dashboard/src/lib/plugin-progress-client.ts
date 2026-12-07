@@ -29,6 +29,7 @@ class PluginProgressClient {
           listener(progress)
         } catch (error) {
           console.error('插件进度监听器执行失败:', error)
+          this.listeners.delete(listener)
         }
       })
     })
@@ -41,8 +42,13 @@ class PluginProgressClient {
     this.listeners.add(listener)
 
     if (!this.subscriptionActive) {
-      await unifiedWsClient.subscribe('plugin_progress', 'main')
-      this.subscriptionActive = true
+      try {
+        await unifiedWsClient.subscribe('plugin_progress', 'main')
+        this.subscriptionActive = true
+      } catch (error) {
+        this.listeners.delete(listener)
+        throw error
+      }
     }
 
     return async () => {

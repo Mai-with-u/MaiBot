@@ -18,7 +18,9 @@ export interface ChatSchedulingStatus {
 }
 
 export function getChatSchedulingStatus(sessionId: string) {
-  return backendApi.get<ChatSchedulingStatus>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/scheduling`)
+  return backendApi.get<ChatSchedulingStatus>(
+    `/api/chat/sessions/${encodeURIComponent(sessionId)}/scheduling`
+  )
 }
 
 export interface ChatStream {
@@ -401,7 +403,7 @@ export async function updateChatStreamPrivateReplyPause(
 export async function deleteChatStreamTalkFrequency(
   sessionId: string,
   time: string,
-  activeGroup?: string | null,
+  activeGroup?: string | null
 ): Promise<ChatStreamDetail> {
   const result = await backendApi.delete<ChatStreamDetailResponse>(
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/talk-frequency`,

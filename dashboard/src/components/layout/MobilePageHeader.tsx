@@ -33,7 +33,6 @@ export function MobilePageHeader({
   className,
   children,
 }: MobilePageHeaderProps) {
-
   return (
     <header
       data-mobile-page-header="true"

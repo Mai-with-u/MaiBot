@@ -15,7 +15,14 @@ const toastMock = vi.fn()
 
 it('复制规则组后只修改当前组的规则开关', async () => {
   const user = userEvent.setup()
-  const rule = { platform: 'qq', item_id: '*', rule_type: 'group', time: '*', value: 0.4, enabled: true }
+  const rule = {
+    platform: 'qq',
+    item_id: '*',
+    rule_type: 'group',
+    time: '*',
+    value: 0.4,
+    enabled: true,
+  }
   const value = { active_group: '默认', groups: [{ name: '默认', rules: [rule] }] }
   const onChange = vi.fn()
   const props = {
@@ -41,7 +48,10 @@ it('复制规则组后只修改当前组的规则开关', async () => {
   await user.type(screen.getByLabelText('新规则组名称'), '夜间')
   await user.click(screen.getByRole('button', { name: '保存' }))
 
-  const copied = { active_group: '夜间', groups: [...value.groups, { name: '夜间', rules: [rule] }] }
+  const copied = {
+    active_group: '夜间',
+    groups: [...value.groups, { name: '夜间', rules: [rule] }],
+  }
   expect(onChange).toHaveBeenLastCalledWith(copied)
   rerender(<ChatTalkRuleGroupsHook {...props} value={copied} />)
 

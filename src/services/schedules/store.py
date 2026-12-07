@@ -54,13 +54,29 @@ class TodoStore:
 
     def list(self, include_completed: bool = False) -> List[Dict[str, Any]]:
         with self._lock:
-            return [dict(item) for item in self._items if include_completed or item["status"] not in {"completed", "cancelled"}]
+            return [
+                dict(item)
+                for item in self._items
+                if include_completed or item["status"] not in {"completed", "cancelled"}
+            ]
 
     def add(self, text: str, **options: Any) -> Dict[str, Any]:
         text = self._validate_text(text)
-        item = {"id": uuid.uuid4().hex, "text": text, "created_at": time.time(), "kind": "user", "due_at": None,
-                "trigger_people": [],
-                "session_id": "", "session_name": "主人私聊", "images": [], "status": "pending", "condition": "", "condition_type": "natural", "revision": uuid.uuid4().hex}
+        item = {
+            "id": uuid.uuid4().hex,
+            "text": text,
+            "created_at": time.time(),
+            "kind": "user",
+            "due_at": None,
+            "trigger_people": [],
+            "session_id": "",
+            "session_name": "主人私聊",
+            "images": [],
+            "status": "pending",
+            "condition": "",
+            "condition_type": "natural",
+            "revision": uuid.uuid4().hex,
+        }
         item = self._apply_options(item, options)
         with self._lock:
             self._save([*self._items, item])
@@ -82,7 +98,10 @@ class TodoStore:
             if item["status"] in {"completed", "cancelled"}:
                 raise ValueError("已完成或取消的事项不可修改，请新增待办")
             updated = self._apply_options({**item, "text": item["text"] if text is None else text}, options)
-            if any(updated[key] != item[key] for key in ("text", "kind", "due_at", "condition", "condition_type", "images", "trigger_people")):
+            if any(
+                updated[key] != item[key]
+                for key in ("text", "kind", "due_at", "condition", "condition_type", "images", "trigger_people")
+            ):
                 updated["updated_at"] = time.time()
             updated["revision"] = uuid.uuid4().hex
             if updated["status"] == "dispatching":
@@ -91,7 +110,17 @@ class TodoStore:
             return dict(updated)
 
     def _apply_options(self, item: Dict[str, Any], options: Dict[str, Any]) -> Dict[str, Any]:
-        if set(options) - {"kind", "due_at", "delay_seconds", "condition", "condition_type", "images", "session_id", "session_name", "trigger_people"}:
+        if set(options) - {
+            "kind",
+            "due_at",
+            "delay_seconds",
+            "condition",
+            "condition_type",
+            "images",
+            "session_id",
+            "session_name",
+            "trigger_people",
+        }:
             raise ValueError("未知待办字段")
         if "trigger_people" in options:
             people = options["trigger_people"]
@@ -137,7 +166,12 @@ class TodoStore:
         if "due_at" in options or "delay_seconds" in options:
             if "delay_seconds" in options:
                 delay = options["delay_seconds"]
-                if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or delay <= 0:
+                if (
+                    isinstance(delay, bool)
+                    or not isinstance(delay, (int, float))
+                    or not math.isfinite(delay)
+                    or delay <= 0
+                ):
                     raise ValueError("相对时间必须为大于 0 的秒数")
                 due = time.time() + delay
             else:
@@ -166,7 +200,12 @@ class TodoStore:
             raise ValueError("每张图片不能超过 8 MiB")
         try:
             header, encoded = source.split(",", 1)
-            if header not in {"data:image/png;base64", "data:image/jpeg;base64", "data:image/webp;base64", "data:image/gif;base64"}:
+            if header not in {
+                "data:image/png;base64",
+                "data:image/jpeg;base64",
+                "data:image/webp;base64",
+                "data:image/gif;base64",
+            }:
                 raise ValueError("仅支持 PNG、JPEG、WebP 或 GIF 图片")
             raw = base64.b64decode(encoded, validate=True)
             if len(raw) > 8 * 1024 * 1024:
@@ -196,15 +235,24 @@ class TodoStore:
             raise ValueError("图片标识无效")
         raw = (directory / image_id).read_bytes()
         with Image.open(BytesIO(raw)) as image:
-            mime = Image.MIME[image.format]
+            image_format = image.format
+            if image_format is None:
+                raise ValueError("无法识别图片格式")
+            mime = Image.MIME[image_format]
         return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
 
     def claim_due(self, kind: Optional[str] = None) -> List[Dict[str, Any]]:
         """持锁领取到期事项；重启时重新投递未获得回执的事项。"""
         with self._lock:
-            due = [dict(item, status="dispatching") for item in self._items
-                   if item["status"] == "pending" and not item["condition"] and item["due_at"] is not None
-                   and item["due_at"] <= time.time() and (kind is None or item["kind"] == kind)]
+            due = [
+                dict(item, status="dispatching")
+                for item in self._items
+                if item["status"] == "pending"
+                and not item["condition"]
+                and item["due_at"] is not None
+                and item["due_at"] <= time.time()
+                and (kind is None or item["kind"] == kind)
+            ]
             claimed = {item["id"]: item for item in due}
             if due:
                 self._save([claimed.get(item["id"], item) for item in self._items])
@@ -226,11 +274,23 @@ class TodoStore:
             self._save([claimed if entry["id"] == todo_id else entry for entry in self._items])
             return dict(claimed)
 
-    def finish(self, todo_id: str, revision: str, error: str = "") -> None:
+    def finish(self, todo_id: str, revision: str, error: str = "", *, failed: bool = False) -> None:
+        is_failed = failed or bool(error)
+        if is_failed:
+            status = "failed"
+            error = error or "unknown error"
+        else:
+            status = "triggered"
+            error = ""
         with self._lock:
-            self._save([dict(item, status="failed" if error else "triggered", error=error)
-                        if item["id"] == todo_id and item["revision"] == revision else item
-                        for item in self._items])
+            self._save(
+                [
+                    dict(item, status=status, error=error)
+                    if item["id"] == todo_id and item["revision"] == revision
+                    else item
+                    for item in self._items
+                ]
+            )
 
     def done(self, todo_id: str) -> None:
         with self._lock:

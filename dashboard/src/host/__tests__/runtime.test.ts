@@ -1,10 +1,17 @@
+import { act, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { getApiBaseUrl, getControlApiBaseUrl, getWsBaseUrl, resolveApiPath } from '@/lib/api-base'
 import { authApi, backendApi } from '@/lib/http/instances'
 
-import { bootstrapHostRuntime } from '../api'
-import { getHostRuntime, scopeBotResourcePath, setHostRuntime } from '../state'
+import { bootstrapHostRuntime, type HostBot } from '../api'
+import {
+  getHostRuntime,
+  scopeBotResourcePath,
+  setHostRuntime,
+  updateHostBots,
+  useHostRuntime,
+} from '../state'
 
 const fetchMock = vi.fn()
 
@@ -129,5 +136,53 @@ describe('统一 WebUI 的 Bot 归属', () => {
     expect(getHostRuntime().authenticated).toBe(true)
     expect(getHostRuntime().selected_bot_id).toBe('bot-a')
     window.history.replaceState(null, '', '/')
+  })
+
+  it('相同 bots 数组连续传入 updateHostBots 不触发订阅者二次通知', () => {
+    const bot: HostBot = {
+      bot_id: 'bot-a',
+      name: 'Alpha',
+      directory: '/bots/a',
+      created_at: '2026-01-01T00:00:00Z',
+      owned: true,
+      initialization: 'initialized',
+      initialization_error: null,
+      desired_state: 'running',
+      restart_policy: 'on-failure',
+      status: 'running',
+      detail: '',
+      pid: 10,
+      started_at: null,
+      exited_at: null,
+      exit_code: null,
+      error: null,
+      retry_at: null,
+      log_path: '/logs/a',
+    }
+    setHostRuntime({
+      host: true,
+      authenticated: true,
+      selected_bot_id: 'bot-a',
+      selected_bot_running: true,
+      bots: [],
+    })
+    let notifications = 0
+    const hook = renderHook(() => {
+      notifications += 1
+      return useHostRuntime()
+    })
+    const baseline = notifications
+    act(() => {
+      updateHostBots([bot])
+    })
+    expect(notifications).toBeGreaterThan(baseline)
+    const afterChange = notifications
+    const snapshot = getHostRuntime()
+    act(() => {
+      updateHostBots([{ ...bot }])
+    })
+    expect(notifications).toBe(afterChange)
+    expect(getHostRuntime()).toBe(snapshot)
+    expect(hook.result.current).toBe(snapshot)
   })
 })

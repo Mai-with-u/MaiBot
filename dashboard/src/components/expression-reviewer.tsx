@@ -86,7 +86,12 @@ export function ExpressionReviewer({
   const [quickHasMore, setQuickHasMore] = useState(true)
   const swipeDirectionRef = useRef<'left' | 'right' | null>(null)
   const isAnimatingRef = useRef(false)
-  const { enabled: motionEnabled, profile: motionProfile, transitions: motionTransitions, duration: motionDuration } = useMotion()
+  const {
+    enabled: motionEnabled,
+    profile: motionProfile,
+    transitions: motionTransitions,
+    duration: motionDuration,
+  } = useMotion()
   const cardX = useMotionValue(0)
   const cardOpacity = useMotionValue(1)
   const cardRotate = useMotionValue(0)
@@ -123,7 +128,14 @@ export function ExpressionReviewer({
       animate(cardRotate, rotate, motionTransitions.spring)
       animate(cardOpacity, opacity, motionTransitions.spring)
     },
-    [cardOpacity, cardRotate, cardX, motionEnabled, motionTransitions.spring, setCardTransformImmediate]
+    [
+      cardOpacity,
+      cardRotate,
+      cardX,
+      motionEnabled,
+      motionTransitions.spring,
+      setCardTransformImmediate,
+    ]
   )
 
   useEffect(() => {
@@ -215,9 +227,7 @@ export function ExpressionReviewer({
           setQuickTotal(loadedCount + result.total)
           setQuickHasMore(newItems.length > 0 && result.total > newItems.length)
         } else {
-          quickExcludedIdsRef.current = new Set(
-            result.data.map((expr: Expression) => expr.id)
-          )
+          quickExcludedIdsRef.current = new Set(result.data.map((expr: Expression) => expr.id))
           setQuickExpressions(result.data)
           setQuickTotal(result.total)
           setQuickHasMore(result.total > result.data.length)
@@ -435,11 +445,7 @@ export function ExpressionReviewer({
 
       isDraggingRef.current = true
       swipeOffsetRef.current = deltaX
-      setCardTransformImmediate(
-        deltaX,
-        deltaX * 0.05,
-        Math.max(0, 1 - Math.abs(deltaX) / 500)
-      )
+      setCardTransformImmediate(deltaX, deltaX * 0.05, Math.max(0, 1 - Math.abs(deltaX) / 500))
 
       if (Math.abs(deltaX) > 50) {
         swipeDirectionRef.current = deltaX > 0 ? 'right' : 'left'
@@ -1177,9 +1183,17 @@ export function ExpressionReviewer({
           </ScrollArea>
 
           {/* 公共分页处理首尾页、省略页码与跳转。 */}
-          <DataPagination total={total} page={page} pageSize={pageSize}
-            onPageChange={setPage} disabled={loading}
-            onPageSizeChange={(size) => { setPageSize(size); setPage(1) }} />
+          <DataPagination
+            total={total}
+            page={page}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            disabled={loading}
+            onPageSizeChange={(size) => {
+              setPageSize(size)
+              setPage(1)
+            }}
+          />
         </>
       )}
 
@@ -1451,9 +1465,7 @@ export function ExpressionReviewer({
                             </div>
                             {/* 情景 */}
                             <div className="space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-medium">
-                                情景
-                              </div>
+                              <div className="text-muted-foreground text-xs font-medium">情景</div>
                               <div
                                 data-quick-review-situation="true"
                                 className="bg-muted/30 border-border/50 rounded-lg border p-3"
@@ -1465,9 +1477,7 @@ export function ExpressionReviewer({
                             </div>
                             {/* 风格 */}
                             <div className="min-h-0 space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-medium">
-                                风格
-                              </div>
+                              <div className="text-muted-foreground text-xs font-medium">风格</div>
                               <div className="flex max-h-24 flex-wrap gap-2 overflow-y-auto pr-1">
                                 {expr.style.split(/[,，]/).map((s, i) => (
                                   <Badge key={i} variant="secondary" className="font-normal">
@@ -1515,9 +1525,7 @@ export function ExpressionReviewer({
                             </div>
                             {/* 情景 */}
                             <div className="space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-medium">
-                                情景
-                              </div>
+                              <div className="text-muted-foreground text-xs font-medium">情景</div>
                               <div
                                 data-quick-review-situation="true"
                                 className="bg-muted/30 border-border/50 rounded-lg border p-3"
@@ -1529,9 +1537,7 @@ export function ExpressionReviewer({
                             </div>
                             {/* 风格 */}
                             <div className="min-h-0 space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-medium">
-                                风格
-                              </div>
+                              <div className="text-muted-foreground text-xs font-medium">风格</div>
                               <div className="flex max-h-24 flex-wrap gap-2 overflow-y-auto pr-1">
                                 {expr.style.split(/[,，]/).map((s, i) => (
                                   <Badge key={i} variant="secondary" className="font-normal">

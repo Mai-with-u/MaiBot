@@ -2,7 +2,13 @@ import { Globe, Plus } from 'lucide-react'
 
 import type { TestConnectionResult } from '@/lib/config-api'
 import { DashedButton } from '@/components/ui/dashed-button'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { StatusLight } from '@/components/ui/status-light'
 import { DataPanel } from '@/components/ui/surface'
 import { cn } from '@/lib/utils'
@@ -97,7 +103,7 @@ export function ProviderSidebar({
       <DataPanel
         padding="none"
         data-library-list="true"
-        className="hidden min-h-0 flex-1 overflow-y-auto overscroll-contain lg:block lg:h-0"
+        className="hidden min-h-0 flex-1 overflow-y-auto overscroll-contain lg:block lg:h-0 lg:min-h-[16rem]"
       >
         <button
           type="button"
@@ -174,7 +180,10 @@ export function ProviderSidebar({
             >
               <StatusLight status={assigned ? 'on' : 'off'} glow={false} decorative />
               <span data-library-row-name="true">{name}</span>
-              <Globe className="text-muted-foreground h-3.5 w-3.5 justify-self-end" aria-hidden="true" />
+              <Globe
+                className="text-muted-foreground h-3.5 w-3.5 justify-self-end"
+                aria-hidden="true"
+              />
               <span data-library-row-sub="true">联网搜索 · {assigned ? '已分配' : '未分配'}</span>
             </button>
           )

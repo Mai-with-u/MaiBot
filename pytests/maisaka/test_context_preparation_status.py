@@ -1,11 +1,14 @@
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import asyncio
 
 import pytest
 
+from src.chat.message_receive.message import SessionMessage
 from src.maisaka import reasoning_engine
+from src.maisaka.runtime import MaisakaHeartFlowChatting
 
 
 @pytest.mark.asyncio
@@ -33,14 +36,15 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
     monkeypatch.setattr(reasoning_engine, "resolve_enable_visual_planner", lambda: True)
     monkeypatch.setattr(reasoning_engine.logger, "info", logs.append)
     engine = object.__new__(reasoning_engine.MaisakaReasoningEngine)
-    engine._runtime = SimpleNamespace(
+    engine._force_reply_without_tools = False
+    engine._runtime = cast(MaisakaHeartFlowChatting, SimpleNamespace(
         session_id="session",
         log_prefix="[测试]",
         _chat_history=[],
         _cycle_counter=1,
         _consecutive_wait_count=0,
         _update_stage_status=lambda *args, **kwargs: statuses.append(args),
-    )
+    ))
     engine._build_action_tool_definitions = AsyncMock(return_value=([], "工具目录"))
     engine._refresh_jargon_reference_message = AsyncMock(return_value=None)
     engine._emit_flow_step = AsyncMock()
@@ -48,7 +52,7 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
 
     task = asyncio.create_task(
         engine._run_planner_request(
-            trigger_message=None,
+            trigger_message=cast(SessionMessage, None),
             source_messages=[],
             round_index=0,
             round_text="第 1 轮",

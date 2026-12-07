@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from sqlalchemy import text
+from sqlalchemy.engine import CursorResult
 from sqlmodel import Session, col, select
 
 import json
@@ -66,12 +67,13 @@ def record_monitor_event(event_type: str, payload: dict[str, Any]) -> dict[str, 
             # 媒体处理完成可能很晚，账本按最初接收时刻索引；payload 的源时间仍原样保留。
             timestamp = _coerce_float(cleaned_payload.get("received_at"), default=timestamp)
         session_id = str(cleaned_payload.get("session_id") or "")
+        cleaned_payload["schema_version"] = MONITOR_EVENT_SCHEMA_VERSION
         record = MaisakaMonitorEventRecord(
             event_type=event_type,
             session_id=session_id,
             timestamp=timestamp,
             schema_version=MONITOR_EVENT_SCHEMA_VERSION,
-            payload_json="{}",
+            payload_json=json.dumps(cleaned_payload, ensure_ascii=False, separators=(",", ":")),
             created_at=datetime.now(),
         )
         session.add(record)
@@ -81,9 +83,6 @@ def record_monitor_event(event_type: str, payload: dict[str, Any]) -> dict[str, 
             raise RuntimeError("麦麦观察事件写入后未获得 event_id")
 
         cleaned_payload["event_id"] = record.event_id
-        cleaned_payload["schema_version"] = MONITOR_EVENT_SCHEMA_VERSION
-        record.payload_json = json.dumps(cleaned_payload, ensure_ascii=False, separators=(",", ":"))
-        session.add(record)
 
         if _should_cleanup_monitor_events():
             cleanup_monitor_events(session)
@@ -95,19 +94,20 @@ def replay_monitor_events(*, since_event_id: int = 0, limit: int = DEFAULT_REPLA
     """按 ``event_id`` 返回可重放的麦麦观察事件。"""
 
     normalized_limit = max(1, min(limit, MAX_REPLAY_LIMIT))
+    event_id = col(MaisakaMonitorEventRecord.event_id)
     with get_db_session(auto_commit=False) as session:
         if since_event_id > 0:
             statement = (
                 select(MaisakaMonitorEventRecord)
-                .where(MaisakaMonitorEventRecord.event_id > since_event_id)
-                .order_by(MaisakaMonitorEventRecord.event_id)
+                .where(event_id > since_event_id)
+                .order_by(event_id)
                 .limit(normalized_limit)
             )
             records = list(session.exec(statement).all())
         else:
             statement = (
                 select(MaisakaMonitorEventRecord)
-                .order_by(MaisakaMonitorEventRecord.event_id.desc())
+                .order_by(event_id.desc())
                 .limit(normalized_limit)
             )
             records = list(reversed(session.exec(statement).all()))
@@ -130,12 +130,13 @@ def load_session_event_page(
     """读取某个聊天流早于 ``before_event_id`` 的最近一页事件；为 0 时读取最新一页。"""
 
     normalized_limit = max(1, min(limit, MAX_HISTORY_PAGE_SIZE))
+    event_id = col(MaisakaMonitorEventRecord.event_id)
     with get_db_session(auto_commit=False) as session:
         statement = select(MaisakaMonitorEventRecord).where(MaisakaMonitorEventRecord.session_id == session_id)
         if before_event_id > 0:
-            statement = statement.where(MaisakaMonitorEventRecord.event_id < before_event_id)
+            statement = statement.where(event_id < before_event_id)
         # 多取一条用于判断是否还有更早的记录。
-        statement = statement.order_by(MaisakaMonitorEventRecord.event_id.desc()).limit(normalized_limit + 1)
+        statement = statement.order_by(event_id.desc()).limit(normalized_limit + 1)
         records = list(session.exec(statement).all())
 
         has_more = len(records) > normalized_limit
@@ -161,13 +162,14 @@ def load_session_subagent_events(
     这些事件数量很少，随首页一并补发，保证子代理面板完整。
     """
 
+    event_id = col(MaisakaMonitorEventRecord.event_id)
     with get_db_session(auto_commit=False) as session:
         statement = (
             select(MaisakaMonitorEventRecord)
             .where(MaisakaMonitorEventRecord.session_id == session_id)
             .where(col(MaisakaMonitorEventRecord.event_type).in_(SUBAGENT_HISTORY_EVENT_TYPES))
-            .where(MaisakaMonitorEventRecord.event_id < before_event_id)
-            .order_by(MaisakaMonitorEventRecord.event_id.desc())
+            .where(event_id < before_event_id)
+            .order_by(event_id.desc())
             .limit(max(1, limit))
         )
         records = list(reversed(session.exec(statement).all()))
@@ -240,20 +242,26 @@ def cleanup_monitor_events(session: Optional[Session] = None) -> int:
         text(
             """
             DELETE FROM maisaka_monitor_events
-            WHERE event_id NOT IN (
+            WHERE event_id <= (
                 SELECT event_id
                 FROM maisaka_monitor_events
                 ORDER BY event_id DESC
-                LIMIT :max_records
+                LIMIT 1 OFFSET :max_records
             )
             """
         ),
         {"max_records": MAX_MONITOR_EVENT_RECORDS},
     )
-    removed_count = int(age_result.rowcount or 0) + int(count_result.rowcount or 0)
+    removed_count = _deleted_rowcount(age_result) + _deleted_rowcount(count_result)
     if removed_count > 0:
         logger.debug(f"麦麦观察事件账本清理完成，删除记录数={removed_count}")
     return removed_count
+
+
+def _deleted_rowcount(result: object) -> int:
+    if not isinstance(result, CursorResult):
+        raise RuntimeError("清理事件未返回游标结果")
+    return int(result.rowcount or 0)
 
 
 def sanitize_monitor_payload(payload: dict[str, Any], *, session: Optional[Session] = None) -> dict[str, Any]:

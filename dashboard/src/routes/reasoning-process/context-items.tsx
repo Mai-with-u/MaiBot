@@ -273,7 +273,13 @@ function getContextItemContentBlocks(item: ContextItemSnapshot): ContextItemCont
   return blocks
 }
 
-export function ContextItemImagePreview({ image, index }: { image: ContextItemImage; index: number }) {
+export function ContextItemImagePreview({
+  image,
+  index,
+}: {
+  image: ContextItemImage
+  index: number
+}) {
   const [src, setSrc] = useState('')
 
   useEffect(() => {
@@ -862,13 +868,17 @@ export function ContextItemCard({
       <div className="min-w-0 space-y-2">
         {/* 桌面端右上角浮着「完整 Item JSON」，标题行给它让出宽度，窄屏时标签换行而不是叠上去 */}
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 lg:min-h-8 lg:pr-52">
-          <span className="text-muted-foreground text-xs font-medium tabular-nums">#{index + 1}</span>
+          <span className="text-muted-foreground text-xs font-medium tabular-nums">
+            #{index + 1}
+          </span>
           <Badge variant="outline" className={cn('font-mono', roleStyle.badgeClassName)}>
             {roleStyle.label}
           </Badge>
           <span className="text-muted-foreground font-mono text-xs">{item.item_type}</span>
           {item.phase && <span className="text-muted-foreground text-xs">phase: {item.phase}</span>}
-          {item.representation && <span className="text-muted-foreground text-xs">{item.representation}</span>}
+          {item.representation && (
+            <span className="text-muted-foreground text-xs">{item.representation}</span>
+          )}
           {item.status && <Badge variant="outline">{item.status}</Badge>}
         </div>
 

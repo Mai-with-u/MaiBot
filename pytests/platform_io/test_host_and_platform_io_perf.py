@@ -1,0 +1,160 @@
+"""Host 与 Platform IO 热路径的缓存、连接池和容量上限。"""
+
+from collections import OrderedDict
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+
+from fastapi import Response
+from fastapi.testclient import TestClient
+
+import asyncio
+
+import pytest
+import tomlkit
+
+from src.host.anti_crawler import AntiCrawlerMiddleware
+from src.host.config import HostConfig
+from src.host.layout import Workspace
+from src.host.maintenance import HostMaintenance
+from src.host.registry import Registry
+from src.chat.message_receive.message import SessionMessage
+from src.host.supervisor import BotSupervisor
+from src.host.webui import create_host_app
+from src.platform_io.adapter_policy import AdapterIdentity, AdapterPolicyManager
+from src.platform_io.drivers.base import PlatformIODriver
+from src.platform_io.manager import PlatformIOManager
+from src.platform_io.outbound_tracker import OutboundTracker
+from src.platform_io.types import DriverDescriptor, DriverKind, RouteBinding, RouteKey
+
+
+def test_api_cache_control_keeps_explicit_policy_and_defaults_to_no_store(tmp_path: Path) -> None:
+    config = HostConfig(webui_enabled=False, anti_crawler_mode="false")
+    workspace = Workspace(tmp_path, Registry(tmp_path), config)
+    supervisor = BotSupervisor(workspace, public_base_url=config.local_base_url())
+    app = create_host_app(
+        supervisor, HostMaintenance(supervisor), None, None, asyncio.Event(), config=config,
+    )
+
+    @app.get("/api/perf-cache")
+    def cached() -> Response:
+        return Response(content="asset", headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+    @app.get("/api/perf-uncached")
+    def plain() -> Response:
+        return Response(content="data")
+
+    with TestClient(app) as client:
+        cached_response = client.get("/api/perf-cache")
+        plain_response = client.get("/api/perf-uncached")
+
+    assert cached_response.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert plain_response.headers["cache-control"] == "no-store"
+
+
+def test_anti_crawler_evicts_oldest_ips_from_the_head() -> None:
+    async def app(scope, receive, send) -> None:
+        return None
+
+    middleware = AntiCrawlerMiddleware(
+        app, mode="strict", allowed_ips="", get_client_ip=lambda _request: "127.0.0.1",
+        is_authenticated=lambda _request: False,
+    )
+    middleware.max_tracked_ips = 50
+    for index in range(120):
+        middleware._check_rate_limit(f"ip-{index}")
+
+    assert isinstance(middleware.request_times, OrderedDict)
+    assert len(middleware.request_times) <= middleware.max_tracked_ips
+    assert "ip-0" not in middleware.request_times
+    assert "ip-119" in middleware.request_times
+    assert next(iter(middleware.request_times)) != "ip-0"
+
+
+def test_adapter_policy_parses_file_once_until_mtime_or_size_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    policy_path = tmp_path / "adapter_policy.toml"
+    policy_path.write_text(
+        tomlkit.dumps(
+            {
+                "adapters": [
+                    {
+                        "plugin_id": "adapter.qq",
+                        "platform": "qq",
+                        "group": {"list_type": "whitelist", "ids": ["200"]},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    manager = AdapterPolicyManager(policy_path)
+    identity = AdapterIdentity(plugin_id="adapter.qq", platform="qq")
+    calls = {"count": 0}
+    import src.platform_io.adapter_policy as adapter_policy
+
+    original_load = adapter_policy.tomllib.load
+
+    def counting_load(policy_file):
+        calls["count"] += 1
+        return original_load(policy_file)
+
+    monkeypatch.setattr(adapter_policy.tomllib, "load", counting_load)
+
+    for _ in range(50):
+        result = manager.evaluate(identity, chat_type="group", target_id="100")
+        assert result.allowed is False
+    assert calls["count"] == 1
+
+    policy_path.write_text(
+        tomlkit.dumps(
+            {
+                "adapters": [
+                    {
+                        "plugin_id": "adapter.qq",
+                        "platform": "qq",
+                        "group": {"list_type": "whitelist", "ids": ["100", "200", "extra-target"]},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    reloaded = manager.evaluate(identity, chat_type="group", target_id="100")
+    assert calls["count"] == 2
+    assert reloaded.allowed is True
+
+
+class _CancellingDriver(PlatformIODriver):
+    async def send_message(self, message, route_key, metadata=None):
+        raise asyncio.CancelledError()
+
+
+def test_outbound_tracker_caps_entries_and_releases_cancelled_send() -> None:
+    tracker = OutboundTracker(max_entries=4)
+    route = RouteKey(platform="qq", account_id="bot")
+    for index in range(6):
+        tracker.begin_tracking(f"m{index}", route, "driver")
+
+    assert len(tracker._pending) <= 4
+    assert tracker.get_pending("m0", "driver") is None
+    assert tracker.get_pending("m1", "driver") is None
+    assert tracker.get_pending("m5", "driver") is not None
+
+    manager = PlatformIOManager()
+    driver = _CancellingDriver(
+        DriverDescriptor(driver_id="driver-cancel", kind=DriverKind.PLUGIN, platform="internal", plugin_id="plugin")
+    )
+    manager.register_driver(driver)
+    route = RouteKey(platform="internal")
+    manager.bind_send_route(RouteBinding(route_key=route, driver_id=driver.driver_id, driver_kind=driver.descriptor.kind))
+    message = cast(SessionMessage, SimpleNamespace(
+        message_id="cancelled-message",
+        message_info=SimpleNamespace(group_info=None, additional_config={"platform_io_target_user_id": "user-1"}),
+    ))
+
+    async def send_cancelled() -> None:
+        with pytest.raises(asyncio.CancelledError):
+            await manager.send_message(message, route)
+
+    asyncio.run(send_cancelled())
+    assert manager.outbound_tracker.get_pending("cancelled-message", driver.driver_id) is None

@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field, replace
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 import asyncio
 import random
@@ -35,6 +35,7 @@ from src.llm_models.payload_content.context_item import (
     ContextItem,
     ContextItemBuilder,
     ContextTextPart,
+    ModelOutputItem,
     ReasoningItem,
     RoleType,
     SystemMessageItem,
@@ -71,6 +72,10 @@ from .reply_prompt import ChatReplyPromptMixin
 logger = get_logger("replyer")
 
 REPLYER_MAX_HOOK_RETRIES = 3
+
+
+def _select_context_items(items: List[ContextItem]) -> List[ContextItem]:
+    return items
 
 
 @dataclass
@@ -317,9 +322,8 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                 f"当前文字回复后还会另外发送图片{self._join_chinese_items(image_targets)}。"
             )
 
-        raw_emoji = str(reply_tool_args.get("attach_emoji") or "").strip()
-        if raw_emoji:
-            lines.append(f"当前文字回复后还会单独发送已选中的第 {raw_emoji} 号表情包，无需在正文中输出序号。")
+        if reply_tool_args.get("attach_emoji"):
+            lines.append("当前文字回复后还会单独发送一张配套表情包，无需在正文中描写表情包或输出编号。")
 
         if not lines:
             return ""
@@ -402,6 +406,14 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
             return ""
         return self._load_prompt("reply_conversation_analysis", chat_anlyze=thought).strip()
 
+    def _build_reply_intent_message(self, reply_intent: str) -> str:
+        """把本轮回复意图格式化为独立参考段。"""
+
+        intent = reply_intent.strip()
+        if not intent:
+            return ""
+        return self._load_prompt("reply_intent_guidance", reply_intent=intent).strip()
+
 
 
 
@@ -413,7 +425,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                 return "mai_replier"
         return "reply"
 
-    @defer_context_image_encoding(lambda items: items)
+    @defer_context_image_encoding(_select_context_items)
     def _build_request_messages(
         self,
         chat_history: List[LLMContextMessage],
@@ -461,8 +473,13 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
     ) -> List[ContextItem]:
         """触发 replyer 模型请求前 Hook，允许插件按 Item 改写请求。"""
 
+        runtime_manager = self._get_runtime_manager()
+        has_hook_handlers = getattr(runtime_manager, "has_hook_handlers", None)
+        if callable(has_hook_handlers) and not has_hook_handlers("maisaka.replyer.before_model_request"):
+            return request_messages
+
         try:
-            hook_result = await self._get_runtime_manager().invoke_hook(
+            hook_result = await runtime_manager.invoke_hook(
                 "maisaka.replyer.before_model_request",
                 items=serialize_prompt_items(request_messages),
                 item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,
@@ -772,7 +789,8 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         # 文言文本身属于中文，需明确译成白话，避免通用指令将其原样返回。
         instruction = CLASSICAL_TRANSLATION_INSTRUCTION if language == "zh-classical" else TRANSLATION_INSTRUCTION
         prompt = instruction + source_text
-        items = [ContextItemBuilder().set_role(RoleType.User).add_text_content(prompt).build()]
+        items: List[ContextItem] = []
+        items.append(ContextItemBuilder().set_role(RoleType.User).add_text_content(prompt).build())
 
         async def translation_context_factory(
             _client: object, _model_info: Optional[ModelInfo] = None,
@@ -1186,11 +1204,14 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
             if isinstance(raw_output_items, list) and raw_output_items != serialized_output_items:
                 try:
                     final_output_items = tuple(
-                        deserialize_prompt_items(
-                            raw_output_items,
-                            item_schema_version=after_response_kwargs.get("item_schema_version"),
-                            mode=ContextProtocolMode.MODEL_OUTPUT,
-                            original_items=generation_result.output_items,
+                        cast(
+                            Sequence[ModelOutputItem],
+                            deserialize_prompt_items(
+                                raw_output_items,
+                                item_schema_version=after_response_kwargs.get("item_schema_version"),
+                                mode=ContextProtocolMode.MODEL_OUTPUT,
+                                original_items=generation_result.output_items,
+                            ),
                         )
                     )
                     response_text = get_response_text(final_output_items).strip()
@@ -1401,8 +1422,11 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
             logger.warning(result.error_message)
             return await finalize(False)
 
+        elapsed_ms = result.metrics.overall_ms
+        if elapsed_ms is None:
+            raise RuntimeError("回复生成耗时缺失")
         logger.info(
-            f"回复生成完成 耗时={result.metrics.overall_ms / 1000:.2f}s "
+            f"回复生成完成 耗时={elapsed_ms / 1000:.2f}s "
             f"重生成={retry_count} 续写={reasoning_continuation_count} "
             f"已选表达={result.selected_expression_ids!r}"
         )

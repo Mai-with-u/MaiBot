@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+import asyncio
+
 from src.A_memorix.core.image.component_paths import build_chat_external_ref, iter_message_image_components
 from src.common.message_repository import find_messages
 from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
@@ -56,7 +58,12 @@ async def handle_tool(
     except (TypeError, ValueError):
         limit = 8
 
-    messages = find_messages(session_id=session_id, message_id=requested_message_id, limit=1)
+    messages = await asyncio.to_thread(
+        find_messages,
+        session_id=session_id,
+        message_id=requested_message_id,
+        limit=1,
+    )
     selected = None
     for message in reversed(messages):
         for component_path, component in iter_message_image_components(message.raw_message.components):

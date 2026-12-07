@@ -264,7 +264,11 @@ describe('UpdateNoticeDialog', () => {
             update_status: 'available',
             update_version: '2.0.0',
           }),
-          makePlugin({ plugin_id: 'p.failed', name: '检查失败插件', update_status: 'check_failed' }),
+          makePlugin({
+            plugin_id: 'p.failed',
+            name: '检查失败插件',
+            update_status: 'check_failed',
+          }),
           makePlugin({ plugin_id: 'p.missing', name: '下架插件', update_status: 'not_found' }),
           makePlugin({ plugin_id: 'p.stuck', name: '无更新插件', update_status: 'unavailable' }),
         ],
@@ -276,9 +280,7 @@ describe('UpdateNoticeDialog', () => {
 
     expect(await screen.findByText('插件兼容性提醒')).toBeInTheDocument()
     // 描述中提示当前版本
-    expect(
-      screen.getByText(/以下插件在 MaiBot 更新到 v0\.12\.0 后不再兼容/)
-    ).toBeInTheDocument()
+    expect(screen.getByText(/以下插件在 MaiBot 更新到 v0\.12\.0 后不再兼容/)).toBeInTheDocument()
     // 各插件与状态标签
     expect(screen.getByText('可升级插件')).toBeInTheDocument()
     expect(screen.getByText('可更新至 v2.0.0')).toBeInTheDocument()
@@ -289,9 +291,7 @@ describe('UpdateNoticeDialog', () => {
     expect(screen.getByText('无更新插件')).toBeInTheDocument()
     expect(screen.getByText('暂无兼容更新')).toBeInTheDocument()
     // 版本支持范围说明
-    expect(
-      screen.getAllByText(/支持 MaiBot v0\.10\.0 - v0\.11\.9/).length
-    ).toBe(4)
+    expect(screen.getAllByText(/支持 MaiBot v0\.10\.0 - v0\.11\.9/).length).toBe(4)
     // 进入兼容性阶段时尚未确认公告
     expect(ackUpdateNotice).not.toHaveBeenCalled()
 
@@ -326,9 +326,7 @@ describe('UpdateNoticeDialog', () => {
     expect(
       screen.getByText('当前版本未检测到因主程序更新而失去兼容性的已安装插件。')
     ).toBeInTheDocument()
-    expect(
-      screen.getByText(/已完成 MaiBot v0\.12\.0 的插件兼容性检查。/)
-    ).toBeInTheDocument()
+    expect(screen.getByText(/已完成 MaiBot v0\.12\.0 的插件兼容性检查。/)).toBeInTheDocument()
 
     // 空状态下的知道了：确认公告并关闭
     fireEvent.click(screen.getByRole('button', { name: /知道了/ }))

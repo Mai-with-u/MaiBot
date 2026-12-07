@@ -2,12 +2,7 @@ import { ChevronDown, ChevronUp } from 'lucide-react'
 import * as React from 'react'
 
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { resolveLocalizedText } from '@/lib/config-label'
 import { fieldHooks, type FieldHookRegistry } from '@/lib/field-hooks'
 import { cn } from '@/lib/utils'
@@ -65,7 +60,6 @@ function orderInlineFields(schema: ConfigSchema, fields: FieldSchema[]) {
     .map(({ field }) => field)
 }
 
-
 export function AdvancedSettingsButton({
   active,
   onClick,
@@ -74,12 +68,7 @@ export function AdvancedSettingsButton({
   onClick: () => void
 }) {
   return (
-    <Button
-      type="button"
-      variant={active ? 'default' : 'outline'}
-      size="sm"
-      onClick={onClick}
-    >
+    <Button type="button" variant={active ? 'default' : 'outline'} size="sm" onClick={onClick}>
       高级设置
     </Button>
   )
@@ -124,11 +113,11 @@ function DynamicConfigSection({
 
   return (
     <Card className="min-w-0" data-config-field-path={basePath}>
-      <CardHeader className={contentVisible ? 'border-b border-border/50 pb-3' : 'pb-3'}>
+      <CardHeader className={contentVisible ? 'border-border/50 border-b pb-3' : 'pb-3'}>
         <div className="flex items-start justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <CardTitle className="text-base text-primary">{sectionTitle}</CardTitle>
+              <CardTitle className="text-primary text-base">{sectionTitle}</CardTitle>
             </div>
           </div>
           {collapsible && (
@@ -206,13 +195,13 @@ function NestedDynamicConfigSection({
 
   return (
     <section
-      className="min-w-0 space-y-3 border-t border-border/60 pt-4"
+      className="border-border/60 min-w-0 space-y-3 border-t pt-4"
       data-config-field-path={basePath}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
-            <h4 className="text-sm font-semibold text-primary">{sectionTitle}</h4>
+            <h4 className="text-primary text-sm font-semibold">{sectionTitle}</h4>
           </div>
         </div>
         {collapsible && (
@@ -280,17 +269,11 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
 
   const fieldMap = React.useMemo(
     () => new Map(schema.fields.map((field) => [field.name, field])),
-    [schema.fields],
+    [schema.fields]
   )
 
   const renderField = (field: FieldSchema) => {
     const fieldPath = buildFieldPath(basePath, field.name)
-    if (
-      basePath === 'chat.reply_timing' && values.planner_message_steering === true &&
-      (field.name === 'message_debounce_mode' || field.name === 'private_message_debounce_mode')
-    ) {
-      field = { ...field, readOnly: true }
-    }
     const dependsOn = field['x-depends-on']
     if (dependsOn && values[dependsOn] !== true) {
       field = { ...field, readOnly: true }
@@ -413,19 +396,15 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
         return hasVisibleContent(nestedSchema, nestedFieldPath)
       })
     },
-    [hooks, resolvedAdvancedVisible],
+    [hooks, resolvedAdvancedVisible]
   )
 
   const inlineFields = orderInlineFields(schema, schema.fields.filter(shouldRenderFieldInline))
   const inlineNestedFieldNames = new Set(
-    inlineFields
-      .filter((field) => Boolean(schema.nested?.[field.name]))
-      .map((field) => field.name),
+    inlineFields.filter((field) => Boolean(schema.nested?.[field.name])).map((field) => field.name)
   )
   const normalFields = inlineFields.filter((field) => !field.advanced)
-  const visibleFields = resolvedAdvancedVisible
-    ? inlineFields
-    : normalFields
+  const visibleFields = resolvedAdvancedVisible ? inlineFields : normalFields
 
   const groupFieldsByRow = (fields: FieldSchema[]) => {
     const rows: FieldSchema[][] = []
@@ -455,10 +434,10 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
   }
 
   const horizontalSeparatorClassName =
-    "md:border-l md:border-border/50 md:pl-3 " +
-    "md:[&:nth-child(2n+1)]:border-l-0 md:[&:nth-child(2n+1)]:pl-0 " +
-    "xl:[&:nth-child(2n+1)]:border-l xl:[&:nth-child(2n+1)]:border-border/50 xl:[&:nth-child(2n+1)]:pl-3 " +
-    "xl:[&:nth-child(3n+1)]:border-l-0 xl:[&:nth-child(3n+1)]:pl-0"
+    'md:border-l md:border-border/50 md:pl-3 ' +
+    'md:[&:nth-child(2n+1)]:border-l-0 md:[&:nth-child(2n+1)]:pl-0 ' +
+    'xl:[&:nth-child(2n+1)]:border-l xl:[&:nth-child(2n+1)]:border-border/50 xl:[&:nth-child(2n+1)]:pl-3 ' +
+    'xl:[&:nth-child(3n+1)]:border-l-0 xl:[&:nth-child(3n+1)]:pl-0'
 
   const renderRows = (rows: FieldSchema[][]) => (
     <>
@@ -468,50 +447,61 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
         const isVisualImageCompressionRow = rowKey === 'visual-image-compression'
         // 字段元数据声明的列数：x-row-columns
         const declaredColumns = row[0]['x-row-columns']
-        const hasDeclaredColumns = !isBotIdentityRow && !isVisualImageCompressionRow && Boolean(declaredColumns)
+        const hasDeclaredColumns =
+          !isBotIdentityRow && !isVisualImageCompressionRow && Boolean(declaredColumns)
 
         return row.length > 1 ? (
-            <div
-              key={row.map((field) => field.name).join('|')}
-              data-config-row={rowKey}
-              style={hasDeclaredColumns ? ({ '--row-cols': declaredColumns } as React.CSSProperties) : undefined}
-              className={cn(
-                "grid min-w-0 items-stretch gap-3 py-0.5",
-                isBotIdentityRow
-                  ? "grid-cols-[minmax(0,1fr)_auto]"
-                  : isVisualImageCompressionRow
-                  ? "grid-cols-[minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.1fr)] items-center"
+          <div
+            key={row.map((field) => field.name).join('|')}
+            data-config-row={rowKey}
+            style={
+              hasDeclaredColumns
+                ? ({ '--row-cols': declaredColumns } as React.CSSProperties)
+                : undefined
+            }
+            className={cn(
+              'grid min-w-0 items-stretch gap-3 py-0.5',
+              isBotIdentityRow
+                ? 'grid-cols-[minmax(0,1fr)_auto]'
+                : isVisualImageCompressionRow
+                  ? 'grid-cols-[minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.1fr)] items-center'
                   : hasDeclaredColumns
-                  ? "items-center md:grid-cols-[repeat(var(--row-cols),minmax(0,1fr))]"
-                  : "md:grid-cols-2 xl:grid-cols-3",
-              )}
-            >
-              {row.map((field, fieldIndex) => (
-                <div
-                  key={field.name}
-                  className={cn(
-                    "flex min-w-0 items-stretch",
-                    isBotIdentityRow
-                      ? ""
-                      : isVisualImageCompressionRow || hasDeclaredColumns
-                      ? fieldIndex > 0 && "md:border-l md:border-border/50 md:pl-3"
-                      : horizontalSeparatorClassName,
-                  )}
-                >
-                  <div className="min-w-0 flex-1">{renderField(field)}</div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div key={row[0].name} className="min-w-0 py-0.5">{renderField(row[0])}</div>
-          )
+                    ? 'items-center md:grid-cols-[repeat(var(--row-cols),minmax(0,1fr))]'
+                    : 'md:grid-cols-2 xl:grid-cols-3'
+            )}
+          >
+            {row.map((field, fieldIndex) => (
+              <div
+                key={field.name}
+                className={cn(
+                  'flex min-w-0 items-stretch',
+                  isBotIdentityRow
+                    ? ''
+                    : isVisualImageCompressionRow || hasDeclaredColumns
+                      ? fieldIndex > 0 && 'md:border-border/50 md:border-l md:pl-3'
+                      : horizontalSeparatorClassName
+                )}
+              >
+                <div className="min-w-0 flex-1">{renderField(field)}</div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div key={row[0].name} className="min-w-0 py-0.5">
+            {renderField(row[0])}
+          </div>
+        )
       })}
     </>
   )
 
   /** 相邻且 x-column-group 相同的字段，按 x-column 分成并排的几列，每列带标题。 */
   const splitColumnBlocks = (fields: FieldSchema[]) => {
-    const blocks: { key?: string; fields: FieldSchema[]; columns?: { title: string; fields: FieldSchema[] }[] }[] = []
+    const blocks: {
+      key?: string
+      fields: FieldSchema[]
+      columns?: { title: string; fields: FieldSchema[] }[]
+    }[] = []
     for (const field of fields) {
       const groupKey = field['x-column-group']
       const last = blocks[blocks.length - 1]
@@ -543,10 +533,13 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
               {block.columns.map((column, columnIndex) => (
                 <section
                   key={column.title}
-                  className={cn("min-w-0", columnIndex > 0 && "lg:border-l lg:border-border/50 lg:pl-6")}
+                  className={cn(
+                    'min-w-0',
+                    columnIndex > 0 && 'lg:border-border/50 lg:border-l lg:pl-6'
+                  )}
                 >
                   {column.title && (
-                    <h3 className="mb-3 border-b border-border/50 pb-2 text-sm font-semibold tracking-wide">
+                    <h3 className="border-border/50 mb-3 border-b pb-2 text-sm font-semibold tracking-wide">
                       {column.title}
                     </h3>
                   )}
@@ -581,151 +574,150 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
     </div>
   )
 
-
   return (
     <div className="min-w-0 space-y-4">
-      {visibleFields.length > 0 && (
-        <div>
-          {renderFieldList(visibleFields)}
-        </div>
-      )}
+      {visibleFields.length > 0 && <div>{renderFieldList(visibleFields)}</div>}
 
       {schema.nested &&
         (() => {
           const nestedSections = Object.entries(schema.nested)
-          .filter(([key]) => !inlineNestedFieldNames.has(key))
-          .map(([key, nestedSchema]) => {
-          const nestedField = fieldMap.get(key)
-          const nestedFieldPath = buildFieldPath(basePath, key)
+            .filter(([key]) => !inlineNestedFieldNames.has(key))
+            .map(([key, nestedSchema]) => {
+              const nestedField = fieldMap.get(key)
+              const nestedFieldPath = buildFieldPath(basePath, key)
 
-          if (hooks.has(nestedFieldPath)) {
-            const hookEntry = hooks.get(nestedFieldPath)
-            if (!hookEntry) return null
-            if (hookEntry.type === 'hidden') return null
-            if (nestedField?.advanced && !resolvedAdvancedVisible) return null
-            if (
-              hookEntry.type !== 'replace' &&
-              nestedSchema &&
-              !schemaHasVisibleContent(nestedSchema, nestedFieldPath)
-            ) {
-              return null
-            }
+              if (hooks.has(nestedFieldPath)) {
+                const hookEntry = hooks.get(nestedFieldPath)
+                if (!hookEntry) return null
+                if (hookEntry.type === 'hidden') return null
+                if (nestedField?.advanced && !resolvedAdvancedVisible) return null
+                if (
+                  hookEntry.type !== 'replace' &&
+                  nestedSchema &&
+                  !schemaHasVisibleContent(nestedSchema, nestedFieldPath)
+                ) {
+                  return null
+                }
 
-            const HookComponent = hookEntry.component
-            if (hookEntry.type === 'replace') {
-              const hookContent = (
-                <HookComponent
-                  fieldPath={nestedFieldPath}
-                  value={values[key]}
-                  onChange={(v) => onChange(key, v)}
-                  onParentChange={onChange}
-                  schema={nestedField ?? nestedSchema}
-                  nestedSchema={nestedSchema}
-                  parentValues={values}
-                  advancedVisible={resolvedAdvancedVisible}
-                />
-              )
+                const HookComponent = hookEntry.component
+                if (hookEntry.type === 'replace') {
+                  const hookContent = (
+                    <HookComponent
+                      fieldPath={nestedFieldPath}
+                      value={values[key]}
+                      onChange={(v) => onChange(key, v)}
+                      onParentChange={onChange}
+                      schema={nestedField ?? nestedSchema}
+                      nestedSchema={nestedSchema}
+                      parentValues={values}
+                      advancedVisible={resolvedAdvancedVisible}
+                    />
+                  )
 
-              if (nestedField?.['x-display-as-section']) {
+                  if (nestedField?.['x-display-as-section']) {
+                    return (
+                      <DynamicConfigSection
+                        key={key}
+                        advancedVisible={resolvedAdvancedVisible}
+                        collapsedByDefault={Boolean(nestedField['x-collapsed-by-default'])}
+                        collapsible={false}
+                        nestedSchema={{
+                          ...nestedSchema,
+                          classDoc: resolveFieldSectionTitle(nestedField),
+                        }}
+                        values={{}}
+                        onChange={onChange}
+                        basePath={nestedFieldPath}
+                        hooks={hooks}
+                        level={level + 1}
+                        sectionKey={key}
+                        sectionTitle={resolveFieldSectionTitle(nestedField)}
+                      >
+                        {hookContent}
+                      </DynamicConfigSection>
+                    )
+                  }
+
+                  return (
+                    <div key={key} className="min-w-0">
+                      {hookContent}
+                    </div>
+                  )
+                }
+
+                return (
+                  <div key={key} className="min-w-0">
+                    <HookComponent
+                      fieldPath={nestedFieldPath}
+                      value={values[key]}
+                      onChange={(v) => onChange(key, v)}
+                      onParentChange={onChange}
+                      schema={nestedField ?? nestedSchema}
+                      nestedSchema={nestedSchema}
+                      parentValues={values}
+                      advancedVisible={resolvedAdvancedVisible}
+                    >
+                      <DynamicConfigForm
+                        schema={nestedSchema}
+                        values={(values[key] as Record<string, unknown>) || {}}
+                        onChange={(field, value) => onChange(`${key}.${field}`, value)}
+                        basePath={nestedFieldPath}
+                        hooks={hooks}
+                        level={level + 1}
+                        advancedVisible={resolvedAdvancedVisible}
+                        sectionColumns={1}
+                      />
+                    </HookComponent>
+                  </div>
+                )
+              }
+
+              const sectionTitle = resolveSectionTitle(nestedSchema)
+              if (!schemaHasVisibleContent(nestedSchema, nestedFieldPath)) {
+                return null
+              }
+
+              if (level === 0) {
                 return (
                   <DynamicConfigSection
                     key={key}
                     advancedVisible={resolvedAdvancedVisible}
-                    collapsedByDefault={Boolean(nestedField['x-collapsed-by-default'])}
+                    collapsedByDefault={Boolean(nestedField?.['x-collapsed-by-default'])}
                     collapsible={false}
-                    nestedSchema={{
-                      ...nestedSchema,
-                      classDoc: resolveFieldSectionTitle(nestedField),
-                    }}
-                    values={{}}
+                    nestedSchema={nestedSchema}
+                    values={(values[key] as Record<string, unknown>) || {}}
                     onChange={onChange}
                     basePath={nestedFieldPath}
                     hooks={hooks}
                     level={level + 1}
                     sectionKey={key}
-                    sectionTitle={resolveFieldSectionTitle(nestedField)}
-                  >
-                    {hookContent}
-                  </DynamicConfigSection>
+                    sectionTitle={sectionTitle}
+                    leadingContent={sectionLeadingContent?.[nestedFieldPath]}
+                    trailingContent={sectionTrailingContent?.[nestedFieldPath]}
+                    fieldTrailingContent={fieldTrailingContent}
+                  />
                 )
               }
 
-              return <div key={key} className="min-w-0">{hookContent}</div>
-            }
-
-            return (
-              <div key={key} className="min-w-0">
-                <HookComponent
-                  fieldPath={nestedFieldPath}
-                  value={values[key]}
-                  onChange={(v) => onChange(key, v)}
-                  onParentChange={onChange}
-                  schema={nestedField ?? nestedSchema}
-                  nestedSchema={nestedSchema}
-                  parentValues={values}
+              return (
+                <NestedDynamicConfigSection
+                  key={key}
                   advancedVisible={resolvedAdvancedVisible}
-                >
-                  <DynamicConfigForm
-                    schema={nestedSchema}
-                    values={(values[key] as Record<string, unknown>) || {}}
-                    onChange={(field, value) => onChange(`${key}.${field}`, value)}
-                    basePath={nestedFieldPath}
-                    hooks={hooks}
-                    level={level + 1}
-                    advancedVisible={resolvedAdvancedVisible}
-                    sectionColumns={1}
-                  />
-                </HookComponent>
-              </div>
-            )
-          }
-
-          const sectionTitle = resolveSectionTitle(nestedSchema)
-          if (!schemaHasVisibleContent(nestedSchema, nestedFieldPath)) {
-            return null
-          }
-
-          if (level === 0) {
-            return (
-              <DynamicConfigSection
-                key={key}
-                advancedVisible={resolvedAdvancedVisible}
-                collapsedByDefault={Boolean(nestedField?.['x-collapsed-by-default'])}
-                collapsible={false}
-                nestedSchema={nestedSchema}
-                values={(values[key] as Record<string, unknown>) || {}}
-                onChange={onChange}
-                basePath={nestedFieldPath}
-                hooks={hooks}
-                level={level + 1}
-                sectionKey={key}
-                sectionTitle={sectionTitle}
-                leadingContent={sectionLeadingContent?.[nestedFieldPath]}
-                trailingContent={sectionTrailingContent?.[nestedFieldPath]}
-                fieldTrailingContent={fieldTrailingContent}
-              />
-            )
-          }
-
-          return (
-            <NestedDynamicConfigSection
-              key={key}
-              advancedVisible={resolvedAdvancedVisible}
-              basePath={nestedFieldPath}
-              collapsedByDefault={Boolean(nestedField?.['x-collapsed-by-default'])}
-              collapsible={false}
-              hooks={hooks}
-              level={level + 1}
-              nestedSchema={nestedSchema}
-              onChange={(field, value) => onChange(`${key}.${field}`, value)}
-              sectionTitle={sectionTitle}
-              values={(values[key] as Record<string, unknown>) || {}}
-            />
-          )
-        })
+                  basePath={nestedFieldPath}
+                  collapsedByDefault={Boolean(nestedField?.['x-collapsed-by-default'])}
+                  collapsible={false}
+                  hooks={hooks}
+                  level={level + 1}
+                  nestedSchema={nestedSchema}
+                  onChange={(field, value) => onChange(`${key}.${field}`, value)}
+                  sectionTitle={sectionTitle}
+                  values={(values[key] as Record<string, unknown>) || {}}
+                />
+              )
+            })
 
           const visibleNestedSections = nestedSections.filter(
-            (section): section is React.ReactElement => Boolean(section),
+            (section): section is React.ReactElement => Boolean(section)
           )
 
           if (level === 0 && sectionColumns === 2 && visibleNestedSections.length > 1) {
@@ -736,16 +728,12 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
               <div className="grid min-w-0 gap-3 md:grid-cols-2">
                 <div className="min-w-0 space-y-3">
                   {leftColumnSections.map((section) => (
-                    <React.Fragment key={section.key}>
-                      {section}
-                    </React.Fragment>
+                    <React.Fragment key={section.key}>{section}</React.Fragment>
                   ))}
                 </div>
                 <div className="min-w-0 space-y-3">
                   {rightColumnSections.map((section) => (
-                    <React.Fragment key={section.key}>
-                      {section}
-                    </React.Fragment>
+                    <React.Fragment key={section.key}>{section}</React.Fragment>
                   ))}
                 </div>
               </div>

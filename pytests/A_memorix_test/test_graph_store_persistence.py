@@ -1,21 +1,19 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import json
 import sqlite3
-from pathlib import Path
 
 import pytest
 
 try:
     from src.A_memorix.core.storage.graph_store import GraphStore
 except SystemExit as exc:
-    GraphStore = None  # type: ignore[assignment]
-    IMPORT_ERROR = f"config initialization exited during import: {exc}"
-else:
-    IMPORT_ERROR = None
-
-
-pytestmark = pytest.mark.skipif(IMPORT_ERROR is not None, reason=IMPORT_ERROR or "")
+    pytest.skip(
+        f"config initialization exited during import: {exc}",
+        allow_module_level=True,
+    )
 
 
 def _build_empty_graph_metadata() -> dict:

@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Dict, Set, Tuple
+from typing import Set, Tuple
 from PIL import Image
 from sqlmodel import col, select
 import os
@@ -19,8 +19,8 @@ THUMBNAIL_QUALITY = 80
 EMOJI_REGISTERED_DIR = os.path.join("data", "emoji")
 EMOJI_DIR = EMOJI_REGISTERED_DIR
 
-_thumbnail_locks: Dict[str, threading.Lock] = {}
-_locks_lock = threading.Lock()
+_THUMBNAIL_LOCK_COUNT = 64
+_THUMBNAIL_LOCKS: Tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(_THUMBNAIL_LOCK_COUNT))
 _thumbnail_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="thumbnail")
 _generating_thumbnails: Set[str] = set()
 _generating_lock = threading.Lock()
@@ -42,11 +42,8 @@ def get_generating_thumbnails() -> Set[str]:
 
 
 def _get_thumbnail_lock(file_hash: str) -> threading.Lock:
-    """获取指定文件哈希的锁，用于防止并发生成同一缩略图。"""
-    with _locks_lock:
-        if file_hash not in _thumbnail_locks:
-            _thumbnail_locks[file_hash] = threading.Lock()
-        return _thumbnail_locks[file_hash]
+    """按文件哈希落到固定分段锁，避免为每个表情无界创建锁对象。"""
+    return _THUMBNAIL_LOCKS[hash(file_hash) & (_THUMBNAIL_LOCK_COUNT - 1)]
 
 
 def _background_generate_thumbnail(source_path: str, file_hash: str) -> None:

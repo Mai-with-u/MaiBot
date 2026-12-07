@@ -138,7 +138,7 @@ class EmbeddingServiceClient:
         *,
         session_id: str = "",
         return_exceptions: bool = False,
-    ) -> List[EmbeddingResult | BaseException]:
+    ) -> List[EmbeddingResult] | List[EmbeddingResult | BaseException]:
         """批量生成文本嵌入向量。
 
         Args:
@@ -199,7 +199,11 @@ class EmbeddingServiceClient:
                 results.append(result)
             return results
 
-        ordered_results = list(gathered_results)
+        ordered_results: List[tuple[int, EmbeddingResult]] = []
+        for gathered_result in gathered_results:
+            if isinstance(gathered_result, BaseException):
+                raise gathered_result
+            ordered_results.append(gathered_result)
         ordered_results.sort(key=lambda item: item[0])
         return [result for _, result in ordered_results]
 

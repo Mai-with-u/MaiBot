@@ -1,6 +1,6 @@
 """远端桌宠业务入口；宿主代理统一验证登录，Bot 子应用仅由本机 IPC 访问。"""
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 
@@ -57,8 +57,9 @@ async def _body(request: Request) -> Dict[str, Any]:
 @router.websocket("/ws")
 async def remote_websocket(websocket: WebSocket) -> None:
     await websocket.accept()
-    peer = None
+    peer: Optional[RemotePeer] = None
     attached = False
+    service: Any = None
     try:
         hello = await receive_event(websocket, timeout=10, limit=MAX_CONTROL_BYTES)
         client_id, capabilities = validate_hello(hello)
@@ -99,8 +100,12 @@ async def remote_websocket(websocket: WebSocket) -> None:
             _connections.pop(peer.connection_id, None)
             peer.mark_disconnected()
             if attached:
+                bound_service = service
+                bound_peer = peer
+                if bound_service is None or bound_peer is None:
+                    raise RuntimeError("远端桌宠已挂载但连接状态不完整")
                 try:
-                    await on_main_loop(lambda: service.detach_remote(peer))
+                    await on_main_loop(lambda: bound_service.detach_remote(bound_peer))
                 except RuntimeError as exc:
                     logger.debug("远端桌宠断线清理: %s", exc)
 

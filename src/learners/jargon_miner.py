@@ -4,6 +4,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TypedDict
 
 from weakref import WeakValueDictionary
 
+from sqlalchemy import false, func
 from sqlmodel import col, select
 
 import asyncio
@@ -16,7 +17,9 @@ from src.common.data_models.jargon_data_model import (
 )
 from src.common.data_models.llm_service_data_models import LLMResponseResult
 from src.common.database.database import get_db_session
-from src.common.database.database_model import Jargon, Messages
+from src.common.database.database_model import Jargon, JargonDeferredLearning, JargonLearningRecord, Messages
+from src.common.database.jargon_scope_transfers import stored_jargon_members, term_key
+from src.common.database.jargon_snapshots import materialize, read_jargons
 from src.common.llm_json import parse_llm_json
 from src.common.logger import get_logger
 from src.common.utils.utils_message import MessageUtils
@@ -28,13 +31,15 @@ from src.plugin_runtime.host.hook_dispatcher import HookAbortedError
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.prompt.prompt_manager import prompt_manager
 from src.services.jargon_scope_service import (
-    collect_learning,
+    _attach_records,
+    assign_deferred_learning,
     deferred_chats,
     finish_deferred_inference,
     learning_material,
     prepare_deferred_inference,
     should_infer_meaning,
 )
+from src.services.sharing_group_service import stable_jargon_membership
 from src.services.llm_service import LLMServiceClient
 
 from .expression_utils import is_single_char_jargon
@@ -150,6 +155,8 @@ class JargonMiner:
         self.cache: OrderedDict[str, None] = OrderedDict()
         # 黑话提取锁，防止并发执行
         self._extraction_lock = asyncio.Lock()
+        self._active_tasks: Set[asyncio.Task[None]] = set()
+        self._inference_semaphore = asyncio.Semaphore(2)
 
     @staticmethod
     def _get_runtime_manager() -> Any:
@@ -363,7 +370,10 @@ class JargonMiner:
             logger.debug(f"jargon {content} 已暂停更新，跳过含义推断")
             return
 
-        excerpts, refs = await asyncio.to_thread(learning_material, jargon_obj.item_id)
+        jargon_id = jargon_obj.item_id
+        if jargon_id is None:
+            raise ValueError("黑话条目缺少 item_id，无法推断含义")
+        excerpts, refs = await asyncio.to_thread(learning_material, jargon_id)
         jargon_obj.evidence_messages = json.dumps(refs, ensure_ascii=False)
         resolved, _, _ = await asyncio.to_thread(self._load_evidence_contexts, jargon_obj)
         raw_content_list = list(dict.fromkeys([*excerpts, *resolved]))
@@ -590,22 +600,25 @@ class JargonMiner:
         saved = 0
         updated = 0
         deferred = 0
-        for entry in uniq_entries:
+        persisted = await asyncio.to_thread(self._persist_learning_batch, uniq_entries)
+        for entry, (row, created, common) in zip(uniq_entries, persisted, strict=True):
             content = entry["content"]
-            evidence_messages = entry["evidence_messages"]
-            row, created, common = await asyncio.to_thread(
-                collect_learning, content, self.session_id, evidence_messages, entry["raw_content"]
-            )
             self._add_to_cache(content)
-            if common and should_infer_meaning(common):
-                asyncio.create_task(self._infer_meaning_by_id(common.id))
+            if common is not None and should_infer_meaning(common):
+                common_id = common.id
+                if common_id is None:
+                    raise ValueError("全局黑话缺少 id，无法安排推断")
+                self._schedule_inference(common_id)
             if row is None:
                 deferred += 1
                 continue
             saved += int(created)
             updated += int(not created)
             if should_infer_meaning(row):
-                asyncio.create_task(self._infer_meaning_by_id(row.id))
+                row_id = row.id
+                if row_id is None:
+                    raise ValueError("黑话缺少 id，无法安排推断")
+                self._schedule_inference(row_id)
         # 固定输出提取的jargon结果，格式化为可读形式（只要有提取结果就输出）
         if uniq_entries:
             # 收集所有提取的jargon内容
@@ -617,6 +630,105 @@ class JargonMiner:
             logger.debug(f"jargon写入: 新增 {saved} 条，更新 {updated} 条，session_id={self.session_id}")
 
         return saved, updated, deferred
+
+    def _schedule_inference(self, jargon_id: int) -> None:
+        """登记推断任务，限制同时推断数量，并避免裸 Task 被回收。"""
+
+        async def _run() -> None:
+            async with self._inference_semaphore:
+                await self._infer_meaning_by_id(jargon_id)
+
+        task = asyncio.create_task(_run())
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
+
+    def _persist_learning_batch(
+        self,
+        entries: List[JargonEntry],
+    ) -> List[Tuple[Optional[Jargon], bool, Optional[Jargon]]]:
+        """一次事务内按词批量查找已有释义，再写入本批学习记录。"""
+
+        if not entries:
+            return []
+        keys = list(dict.fromkeys(term_key(entry["content"]) for entry in entries))
+        with stable_jargon_membership(), get_db_session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            groups = [group for group, _ in stored_jargon_members(session.connection(), self.session_id)]
+            kind, target = ("group", groups[0]) if groups else ("chat", self.session_id)
+            if len(groups) <= 1:
+                assign_deferred_learning(session, {self.session_id})
+            owners = (
+                {}
+                if len(groups) > 1
+                else self._load_jargons_by_terms(session, kind, target, keys)
+            )
+            materialize(session.connection(), [row.id for row in owners.values() if row.id is not None and row.id < 0])
+            commons = self._load_jargons_by_terms(session, "global", "", keys)
+            results: List[Tuple[Optional[Jargon], bool, Optional[Jargon]]] = []
+            for entry in entries:
+                content = entry["content"]
+                key = term_key(content)
+                row: Optional[Jargon] = None
+                created = False
+                if len(groups) <= 1:
+                    row = owners.get(key)
+                    if row is None:
+                        row = Jargon(content=content, meaning="", scope_kind=kind, scope_id=target)
+                        owners[key] = row
+                        created = True
+                observed = datetime.now()
+                event = JargonLearningRecord(
+                    content=content,
+                    session_id=self.session_id,
+                    scope_kind=row.scope_kind if row is not None else "chat",
+                    scope_id=row.scope_id if row is not None else self.session_id,
+                    evidence=json.dumps(entry["evidence_messages"], ensure_ascii=False),
+                    excerpt="\n".join(sorted(entry["raw_content"])),
+                    recorded_at=observed,
+                )
+                session.add(event)
+                session.flush()
+                if event.id is None:
+                    raise ValueError(f"黑话学习记录缺少 id: content={content}")
+                if row is None:
+                    session.add(JargonDeferredLearning(record_id=event.id, source_session_id=self.session_id))
+                else:
+                    _attach_records(session, row, self.session_id, [event.id], observed)
+                common = commons.get(key)
+                if common is not None:
+                    _attach_records(session, common, self.session_id, [event.id], observed)
+                results.append((row, created, common))
+            return results
+
+    @staticmethod
+    def _load_jargons_by_terms(
+        session: Any,
+        kind: str,
+        target: str,
+        keys: List[str],
+    ) -> Dict[str, Jargon]:
+        """用 content IN 一次取出作用域内已有词，替代逐条查询。"""
+
+        if not keys:
+            return {}
+        model = read_jargons(chats=[target]) if kind == "chat" else Jargon
+        rows: List[Jargon] = []
+        for start in range(0, len(keys), 200):
+            key_chunk = keys[start : start + 200]
+            rows.extend(
+                session.exec(
+                    select(model).where(
+                        col(model.archived) == false(),
+                        model.scope_kind == kind,
+                        model.scope_id == target,
+                        func.lower(func.trim(col(model.content))).in_(key_chunk),
+                    )
+                ).all()
+            )
+        found: Dict[str, Jargon] = {}
+        for row in rows:
+            found.setdefault(term_key(row.content), row)
+        return found
 
     def _add_to_cache(self, content: str):
         """将黑话内容添加到缓存，并维护缓存大小"""
@@ -685,7 +797,10 @@ class JargonMiner:
                 db_record.updated_timestamp = datetime.now()
                 session.add(db_record)
                 if db_record.scope_kind != "global":
-                    finish_deferred_inference(session, db_record.id)
+                    record_id = db_record.id
+                    if record_id is None:
+                        raise ValueError("黑话记录缺少 id，无法结束延迟推断")
+                    finish_deferred_inference(session, record_id)
 
     async def _infer_meaning_by_id(self, jargon_id: int) -> None:
         def load() -> Optional[MaiJargon]:

@@ -1,5 +1,6 @@
 from contextlib import closing
 from io import open as io_open
+from pathlib import Path
 from unittest.mock import Mock
 
 import asyncio
@@ -93,6 +94,44 @@ def test_corrupt_config_transaction_does_not_block_workspace_startup(tmp_path, c
     assert not journal.exists()
     (backup,) = journal.parent.glob(f"{journal.name}.corrupt-*")
     assert backup.read_bytes() == contents
+
+
+def test_workspace_reopens_after_partial_archive_cleanup(tmp_path: Path) -> None:
+    save_host_config(tmp_path, HostConfig())
+    registry = Registry(tmp_path)
+    registry.create()
+    directory = tmp_path / "bots" / ("a" * 32)
+    bot = registry.add_bot("归档中", directory, owned=True, initialization="initialized", bot_id=directory.name)
+    archive = tmp_path / "host" / "archives" / bot.bot_id
+    (archive / "instance" / "config").mkdir(parents=True)
+    (archive / "record.json").write_text("{}", encoding="utf-8")
+    # 跨卷副本已发布，源卷上的隔离目录尚未清理完毕。
+    isolated = directory.with_name(f".archive-{bot.bot_id}")
+    isolated.mkdir(parents=True)
+    # 原路径被重新创建后，其中的数据不属于待重试的实例。
+    legacy = directory / "data" / "webui.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('{"adapter_config_path":"adapter.toml"}', encoding="utf-8")
+
+    active_directory = tmp_path / "bots" / ("b" * 32)
+    active = registry.add_bot(
+        "正常实例", active_directory, owned=True, initialization="initialized", bot_id=active_directory.name,
+    )
+    config = active.directory / "config"
+    config.mkdir(parents=True)
+    (config / "bot_config.toml").write_text("[inner]\n", encoding="utf-8")
+    (config / "model_config.toml").write_text(
+        '[inner]\nversion = "1.17.25"\n[[api_providers]]\nname = "active"\n', encoding="utf-8",
+    )
+
+    workspace = open_workspace(tmp_path)
+
+    assert workspace.registry.get_bot(bot.bot_id) == bot
+    assert workspace.archive_pending(bot.bot_id)
+    assert legacy.is_file()
+    assert not (directory / "config").exists()
+    catalog = tomlkit.parse((workspace.host_directory / "model_catalog.toml").read_text(encoding="utf-8"))
+    assert [provider["name"] for provider in catalog.unwrap()["api_providers"]] == ["active"]
 
 
 def test_corrupt_sessions_are_preserved_and_can_be_recreated(tmp_path):

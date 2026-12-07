@@ -1,6 +1,18 @@
 name: Build Pet Clients (Manual)
 
 on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      release_tag:
+        description: '可选目标正式 Release tag（留空则自动解析最新正式 Release）'
+        type: string
+        default: ''
+      verify_android_only:
+        description: 'Build and verify the Android APK without attaching it to a release'
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       verify_android_only:
@@ -13,6 +25,7 @@ permissions:
 
 jobs:
   resolve:
+    if: github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -30,6 +43,7 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name || '' }}
         run: python .github/scripts/pet_client_release.py resolve
 
   build:
@@ -72,10 +86,13 @@ jobs:
         if: matrix.platform == 'windows'
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             source/pet-clients/desktop/src-tauri/target
           key: pet-windows-${{ runner.os }}-${{ hashFiles('source/pet-clients/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            pet-windows-${{ runner.os }}-
       - name: Build Windows installer
         if: matrix.platform == 'windows'
         working-directory: source/pet-clients/desktop

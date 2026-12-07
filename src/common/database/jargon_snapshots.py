@@ -1,9 +1,9 @@
 """退组共享快照。负 ID 唯一标识一个聊天继承的词；首次写入沿用该 ID。"""
 
-from typing import List, Optional, Sequence, Tuple, Type
+from typing import List, Optional, Sequence, Tuple, Type, cast
 from uuid import uuid4
 
-from sqlalchemy import exists, literal, select, union_all
+from sqlalchemy import Table, exists, inspect, literal, select, union_all
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import aliased
 import json
@@ -30,34 +30,61 @@ _SOURCE = ", ".join(f"s.{name}" for name in _FIELDS)
 
 def read_jargons(*, representative: bool = False, chats: Optional[Sequence[str]] = None) -> Type[Jargon]:
     """组合实存版本和继承版本。词库分页时每个快照词只取一个代表，当前页再展开。"""
-    physical = Jargon.__table__
-    member = JargonSnapshotMember.__table__
+    physical = cast(Table, inspect(Jargon).local_table)
+    member = cast(Table, inspect(JargonSnapshotMember).local_table)
     source = physical.alias("frozen")
     virtual_id = -(member.c.shift + source.c.id)
     available = ~exists(select(1).select_from(physical).where(physical.c.id == virtual_id).correlate(member, source))
     member_filter = member.c.chat.is_not(None) if chats is None else member.c.chat.in_(chats)
+    shared_overrides = {
+        "scope_kind": literal("chat"),
+        "archived": literal(False),
+        "revision": literal(0),
+    }
     if representative:
-        first = (
-            select(member.c.end_id)
-            .where(member.c.snapshot == source.c.scope_id, member_filter, available)
-            .order_by(member.c.end_id)
+        # 代表行和外层过滤都会判断“尚未实体化”。先物化一次，避免 SQLite 把同一谓词执行两遍。
+        eligible = (
+            select(
+                member.c.end_id.label("end_id"),
+                member.c.shift.label("shift"),
+                member.c.snapshot.label("snapshot"),
+                member.c.chat.label("chat"),
+                source.c.id.label("frozen_id"),
+            )
+            .select_from(source.join(member, member.c.snapshot == source.c.scope_id))
+            .where(source.c.scope_kind == "snapshot", member_filter, available)
+            .cte("eligible_snapshot_members")
+            .prefix_with("MATERIALIZED")
+        )
+        first_end = (
+            select(eligible.c.end_id)
+            .where(eligible.c.frozen_id == source.c.id)
+            .order_by(eligible.c.end_id)
             .limit(1)
             .correlate(source)
             .scalar_subquery()
         )
-        member_filter = member.c.end_id == first
-    overrides = {
-        "id": virtual_id,
-        "scope_kind": literal("chat"),
-        "scope_id": member.c.chat,
-        "archived": literal(False),
-        "revision": literal(0),
-    }
-    inherited = (
-        select(*(overrides.get(c.name, c).label(c.name) for c in source.c))
-        .select_from(source.join(member, member.c.snapshot == source.c.scope_id))
-        .where(source.c.scope_kind == "snapshot", member_filter, available)
-    )
+        overrides = {
+            **shared_overrides,
+            "id": -(eligible.c.shift + source.c.id),
+            "scope_id": eligible.c.chat,
+        }
+        inherited = (
+            select(*(overrides.get(column.name, column).label(column.name) for column in source.c))
+            .select_from(source.join(eligible, eligible.c.frozen_id == source.c.id))
+            .where(source.c.scope_kind == "snapshot", eligible.c.end_id == first_end)
+        )
+    else:
+        overrides = {
+            **shared_overrides,
+            "id": virtual_id,
+            "scope_id": member.c.chat,
+        }
+        inherited = (
+            select(*(overrides.get(column.name, column).label(column.name) for column in source.c))
+            .select_from(source.join(member, member.c.snapshot == source.c.scope_id))
+            .where(source.c.scope_kind == "snapshot", member_filter, available)
+        )
     both = union_all(select(physical).where(physical.c.scope_kind != "snapshot"), inherited).subquery()
     return aliased(Jargon, both, adapt_on_names=True)
 

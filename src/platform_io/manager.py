@@ -1,7 +1,7 @@
 """提供 Platform IO 层的中心 Broker 管理器。"""
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, List, Optional, Set
 
 import asyncio
 
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 logger = get_logger("platform_io.manager")
 
-InboundDispatcher = Callable[[InboundMessageEnvelope], Awaitable[None]]
+InboundDispatcher = Callable[[InboundMessageEnvelope], Coroutine[Any, Any, None]]
 
 
 class PlatformIOManager:
@@ -101,27 +101,32 @@ class PlatformIOManager:
         Raises:
             RuntimeError: 当一个或多个驱动停止失败时抛出汇总异常。
         """
-        if not self._started:
-            return
+        from .avatar import avatar_service
 
-        stop_errors: List[str] = []
-        for driver in reversed(self._driver_registry.list()):
-            try:
-                await driver.stop()
-            except Exception as exc:
-                stop_errors.append(f"{driver.driver_id}: {exc}")
-                logger.exception(f"驱动停止失败: driver_id={driver.driver_id}")
+        try:
+            if not self._started:
+                return
 
-        self._started = False
-        if self._inbound_dispatch_tasks:
-            for task in list(self._inbound_dispatch_tasks):
-                task.cancel()
-            await asyncio.gather(*self._inbound_dispatch_tasks, return_exceptions=True)
-            self._inbound_dispatch_tasks.clear()
-        self._deduplicator.clear()
-        self._outbound_tracker.clear()
-        if stop_errors:
-            raise RuntimeError(f"部分驱动停止失败: {'; '.join(stop_errors)}")
+            stop_errors: List[str] = []
+            for driver in reversed(self._driver_registry.list()):
+                try:
+                    await driver.stop()
+                except Exception as exc:
+                    stop_errors.append(f"{driver.driver_id}: {exc}")
+                    logger.exception(f"驱动停止失败: driver_id={driver.driver_id}")
+
+            self._started = False
+            if self._inbound_dispatch_tasks:
+                for task in list(self._inbound_dispatch_tasks):
+                    task.cancel()
+                await asyncio.gather(*self._inbound_dispatch_tasks, return_exceptions=True)
+                self._inbound_dispatch_tasks.clear()
+            self._deduplicator.clear()
+            self._outbound_tracker.clear()
+            if stop_errors:
+                raise RuntimeError(f"部分驱动停止失败: {'; '.join(stop_errors)}")
+        finally:
+            await avatar_service.aclose()
 
     async def add_driver(self, driver: PlatformIODriver) -> None:
         """向运行中的 Broker 注册并启动一个驱动。
@@ -591,20 +596,26 @@ class PlatformIOManager:
                 )
                 continue
 
+            receipt: Optional[DeliveryReceipt] = None
             try:
-                receipt = await driver.send_message(message=message, route_key=route_key, metadata=metadata)
-            except Exception as exc:
-                receipt = DeliveryReceipt(
-                    internal_message_id=message.message_id,
-                    route_key=route_key,
-                    status=DeliveryStatus.FAILED,
-                    driver_id=driver.driver_id,
-                    driver_kind=driver.descriptor.kind,
-                    error=str(exc),
-                )
-
-            self._outbound_tracker.finish_tracking(receipt)
-            receipts.append(receipt)
+                try:
+                    receipt = await driver.send_message(message=message, route_key=route_key, metadata=metadata)
+                except Exception as exc:
+                    receipt = DeliveryReceipt(
+                        internal_message_id=message.message_id,
+                        route_key=route_key,
+                        status=DeliveryStatus.FAILED,
+                        driver_id=driver.driver_id,
+                        driver_kind=driver.descriptor.kind,
+                        error=str(exc),
+                    )
+            finally:
+                if receipt is None:
+                    self._outbound_tracker.discard_pending(message.message_id, driver.driver_id)
+                else:
+                    self._outbound_tracker.finish_tracking(receipt)
+            if receipt is not None:
+                receipts.append(receipt)
 
         return DeliveryBatch(
             internal_message_id=message.message_id,
@@ -619,7 +630,7 @@ class PlatformIOManager:
         chat_type: str,
         target_id: str,
     ) -> AdapterPolicyResult:
-        """按实际投递驱动的完整身份检查目标；文件读取在线程池执行。"""
+        """按实际投递驱动的完整身份检查目标；未变更的策略只做一次 stat。"""
         descriptor = driver.descriptor
         identity = AdapterIdentity(
             adapter_id=driver.driver_id,
@@ -629,9 +640,7 @@ class PlatformIOManager:
             account_id=route_key.account_id or descriptor.account_id,
             scope=route_key.scope or descriptor.scope,
         )
-        return await asyncio.to_thread(
-            get_adapter_policy_manager().evaluate, identity, chat_type=chat_type, target_id=target_id
-        )
+        return get_adapter_policy_manager().evaluate(identity, chat_type=chat_type, target_id=target_id)
 
     async def is_target_allowed(self, route_key: RouteKey, *, chat_type: str, target_id: str) -> bool:
         """会话有任一允许的发送链路时可调度，各条出站链路仍须独立检查。"""

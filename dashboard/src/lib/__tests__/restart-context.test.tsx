@@ -68,11 +68,11 @@ describe('useRestart', () => {
     render(
       <Boundary>
         <ContextReader />
-      </Boundary>,
+      </Boundary>
     )
 
     expect(screen.getByTestId('boundary-message')).toHaveTextContent(
-      'useRestart must be used within a RestartProvider',
+      'useRestart must be used within a RestartProvider'
     )
   })
 
@@ -193,7 +193,7 @@ describe('健康检查', () => {
         method: 'GET',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-      }),
+      })
     )
   })
 

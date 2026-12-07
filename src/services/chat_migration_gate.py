@@ -32,7 +32,10 @@ class ChatMigrationGate:
 
     @asynccontextmanager
     async def activity(self, session_id: str) -> AsyncIterator[None]:
-        owner = (asyncio.current_task(), session_id)
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("聊天迁移活动必须在任务中登记")
+        owner = (task, session_id)
         if owner in self.owners:
             self.owners[owner] += 1
             try:

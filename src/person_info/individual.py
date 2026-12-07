@@ -44,7 +44,9 @@ def get_individual_members(session: Session, individual_id: str) -> List[PersonI
     if session.get(Individual, individual_id) is None:
         raise LookupError("个体不存在")
     return list(
-        session.exec(select(PersonInfo).where(PersonInfo.individual_id == individual_id).order_by(PersonInfo.id)).all()
+        session.exec(
+            select(PersonInfo).where(PersonInfo.individual_id == individual_id).order_by(col(PersonInfo.id))
+        ).all()
     )
 
 
@@ -180,4 +182,8 @@ def merge_individuals(
             raise LookupError("来源人物不存在")
         session.delete(source)
     session.flush()
+    from src.person_info.person_info import invalidate_known_person_cache
+
+    for merged_person_id in expected_members:
+        invalidate_known_person_cache(merged_person_id)
     return target

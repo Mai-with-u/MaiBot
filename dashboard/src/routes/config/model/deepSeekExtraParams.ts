@@ -13,10 +13,21 @@ const DEEPSEEK_MESSAGES_EFFORTS = new Map<string, DeepSeekReasoningEffort>([
   ['ultra', 'max'],
 ])
 type DeepSeekSearchTool = 'deepseek_web_search' | 'web_search'
-const DEEPSEEK_WEB_SEARCH_TYPES = new Set(['deepseek_web_search', 'web_search', 'web_search_2025_08_26'])
-const FLASH_MODELS = new Set(['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'])
+const DEEPSEEK_WEB_SEARCH_TYPES = new Set([
+  'deepseek_web_search',
+  'web_search',
+  'web_search_2025_08_26',
+])
+const FLASH_MODELS = new Set([
+  'deepseek-flash',
+  'deepseek-v4-flash',
+  'deepseek-v4-flash-vision-exp',
+])
 
-export function getDeepSeekSearchTool(model: string, client: DeepSeekClientType): DeepSeekSearchTool | null {
+export function getDeepSeekSearchTool(
+  model: string,
+  client: DeepSeekClientType
+): DeepSeekSearchTool | null {
   if (client === 'anthropic') return null
   if (FLASH_MODELS.has(model.trim())) return 'deepseek_web_search'
   if (model.trim() === 'deepseek-v4-pro' && client === 'openai_responses') return 'web_search'
@@ -27,10 +38,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function withoutKeys(
-  params: Record<string, unknown>,
-  keys: string[]
-): Record<string, unknown> {
+function withoutKeys(params: Record<string, unknown>, keys: string[]): Record<string, unknown> {
   const nextParams = { ...params }
   for (const key of keys) {
     delete nextParams[key]
@@ -57,7 +65,7 @@ export function getDeepSeekReasoningEffort(
 ): DeepSeekReasoningEffort {
   if (clientType === 'anthropic') {
     const effort = isRecord(params.output_config) ? params.output_config.effort : undefined
-    return typeof effort === 'string' ? DEEPSEEK_MESSAGES_EFFORTS.get(effort) ?? 'high' : 'high'
+    return typeof effort === 'string' ? (DEEPSEEK_MESSAGES_EFFORTS.get(effort) ?? 'high') : 'high'
   }
 
   const value =
@@ -99,7 +107,10 @@ export function setDeepSeekThinkingEnabled(
   enabled: boolean
 ): Record<string, unknown> {
   if (clientType === 'anthropic') {
-    return setMessagesThinking(params, enabled ? getDeepSeekReasoningEffort(params, clientType) : undefined)
+    return setMessagesThinking(
+      params,
+      enabled ? getDeepSeekReasoningEffort(params, clientType) : undefined
+    )
   }
   if (clientType === 'openai_responses') {
     const nextParams = withoutKeys(params, ['thinking', 'reasoning_effort'])
@@ -205,7 +216,10 @@ export function validateDeepSeekExtraParams(
     if (params.output_config !== undefined) {
       if (!isRecord(params.output_config)) return 'output_config 必须是对象'
       const effort = params.output_config.effort
-      if (effort !== undefined && (typeof effort !== 'string' || !DEEPSEEK_MESSAGES_EFFORTS.has(effort))) {
+      if (
+        effort !== undefined &&
+        (typeof effort !== 'string' || !DEEPSEEK_MESSAGES_EFFORTS.has(effort))
+      ) {
         return 'output_config.effort 无效，可使用 low、high 或 max'
       }
     }
@@ -245,4 +259,3 @@ export function validateDeepSeekExtraParams(
 
   return null
 }
-

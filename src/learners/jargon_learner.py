@@ -163,7 +163,7 @@ class JargonLearner:
         from src.maisaka.context.messages import SessionBackedMessage
 
         source_items: List[JargonLearningSourceItem] = []
-        seen_message_ids: set[str] = set()
+        seen_message_ids: set[Optional[str]] = set()
         for context_message in context_messages:
             if not isinstance(context_message, SessionBackedMessage):
                 continue
@@ -380,7 +380,7 @@ class JargonLearner:
     ) -> List[ContextItem]:
         """构造黑话学习使用的多 message 请求。"""
 
-        learning_messages = [
+        learning_messages: List[ContextItem] = [
             ContextItemBuilder()
             .set_role(RoleType.System)
             .add_text_content(

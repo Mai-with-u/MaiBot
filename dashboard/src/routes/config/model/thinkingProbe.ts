@@ -20,30 +20,46 @@ function effectiveParams(params: Record<string, unknown>): Record<string, unknow
 export function readThinkingProbeMode(params: Record<string, unknown>): ThinkingProbeMode | null {
   const effective = effectiveParams(params)
   const modes: ThinkingProbeMode[] = []
-  if (isRecord(effective.thinking) && ['enabled', 'disabled'].includes(String(effective.thinking.type))) {
+  if (
+    isRecord(effective.thinking) &&
+    ['enabled', 'disabled'].includes(String(effective.thinking.type))
+  ) {
     modes.push('thinking_type')
   }
   if (typeof effective.enable_thinking === 'boolean') modes.push('enable_thinking')
   if (isRecord(effective.reasoning) && typeof effective.reasoning.effort === 'string') {
     modes.push('reasoning_effort_nested')
   }
-  if (typeof effective.reasoning_effort === 'string' && ['off', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effective.reasoning_effort)) {
+  if (
+    typeof effective.reasoning_effort === 'string' &&
+    ['off', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effective.reasoning_effort)
+  ) {
     modes.push('reasoning_effort')
   }
   return modes.length === 1 ? modes[0] : null
 }
 
-export function isProbedThinkingEnabled(params: Record<string, unknown>, mode: ThinkingProbeMode): boolean {
+export function isProbedThinkingEnabled(
+  params: Record<string, unknown>,
+  mode: ThinkingProbeMode
+): boolean {
   const effective = effectiveParams(params)
   if (mode === 'enable_thinking') return effective.enable_thinking === true
-  if (mode === 'thinking_type') return isRecord(effective.thinking) && effective.thinking.type !== 'disabled'
+  if (mode === 'thinking_type')
+    return isRecord(effective.thinking) && effective.thinking.type !== 'disabled'
   if (mode === 'reasoning_effort') return effective.reasoning_effort !== 'off'
   return isRecord(effective.reasoning) && effective.reasoning.effort !== 'none'
 }
 
 function clearThinkingParams(params: Record<string, unknown>): Record<string, unknown> {
   const next = { ...params }
-  for (const key of ['thinking', 'enable_thinking', 'reasoning_effort', 'thinking_budget', 'thinking_config']) {
+  for (const key of [
+    'thinking',
+    'enable_thinking',
+    'reasoning_effort',
+    'thinking_budget',
+    'thinking_config',
+  ]) {
     delete next[key]
   }
   if (isRecord(next.reasoning)) {
@@ -68,7 +84,7 @@ export function resetThinkingProbeMode(params: Record<string, unknown>): Record<
 export function applyThinkingProbeMode(
   params: Record<string, unknown>,
   mode: ThinkingProbeMode,
-  enabled: boolean,
+  enabled: boolean
 ): Record<string, unknown> {
   const effective = effectiveParams(params)
   const next = resetThinkingProbeMode(params)

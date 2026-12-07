@@ -5,12 +5,13 @@ from maibot_sdk import Field, MaiBotPlugin, PluginConfigBase
 from pathlib import Path
 from pydantic import model_validator
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, cast
 
 import pytest
 import tomllib
 import tomlkit
 
+from src.plugin_runtime.runner.plugin_loader import PluginMeta
 from src.plugin_runtime.runner.runner_main import PluginRunner
 
 
@@ -64,7 +65,8 @@ def test_upgrade_migrates_before_pruning_and_persists_values(tmp_path: Path) -> 
     runner = PluginRunner("unused", "test", [str(tmp_path)])
     meta = SimpleNamespace(instance=plugin, plugin_dir=str(tmp_path), plugin_id="test.migration")
 
-    result = runner._apply_plugin_config(meta)
+    plugin_meta = cast(PluginMeta, meta)
+    result = runner._apply_plugin_config(plugin_meta)
     saved = tomllib.loads(config_path.read_text(encoding="utf-8"))
     assert saved == result
     assert saved["client"] == _legacy_config()["luma_client"]
@@ -72,10 +74,12 @@ def test_upgrade_migrates_before_pruning_and_persists_values(tmp_path: Path) -> 
     assert saved["plugin"] == {"config_version": "2.8.0", "enabled": False}
     assert "luma_client" not in saved
     assert "removed_option" not in saved
-    assert plugin.config.client.token == "test-only-token"
+    config = plugin.config
+    assert isinstance(config, MigratingConfig)
+    assert config.client.token == "test-only-token"
     # 第二次加载不再重建，也不覆盖已迁移的值。
     first_bytes = config_path.read_bytes()
-    assert runner._apply_plugin_config(meta) == result
+    assert runner._apply_plugin_config(plugin_meta) == result
     assert config_path.read_bytes() == first_bytes
 
 
@@ -87,7 +91,7 @@ def test_invalid_migrated_value_does_not_overwrite_original_file(tmp_path: Path)
     original = config_path.read_bytes()
     runner = PluginRunner("unused", "test", [str(tmp_path)])
     plugin = MigratingPlugin()
-    meta = SimpleNamespace(instance=plugin, plugin_dir=str(tmp_path), plugin_id="test.migration")
+    meta = cast(PluginMeta, SimpleNamespace(instance=plugin, plugin_dir=str(tmp_path), plugin_id="test.migration"))
     with pytest.raises(ValueError):
         runner._apply_plugin_config(meta)
     assert config_path.read_bytes() == original

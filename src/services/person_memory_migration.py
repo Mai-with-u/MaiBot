@@ -43,6 +43,7 @@ class CurrentMemoryPlan(DatabasePlan):
     def transform(
         self, table: str, transform: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
         *, merge: Optional[Callable[[Dict[str, Any], Dict[str, Any], str], Dict[str, Any]]] = None,
+        where: str = "1", parameters: Tuple[Any, ...] = (),
     ) -> None:
         where, parameters = self.selection(table)
         start = len(self.changes)

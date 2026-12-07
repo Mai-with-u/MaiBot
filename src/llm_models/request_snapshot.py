@@ -2,7 +2,7 @@ from dataclasses import replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Mapping, Sequence
+from typing import Any, Dict, Mapping, Protocol, Sequence, cast
 
 import base64
 import binascii
@@ -45,7 +45,7 @@ from src.llm_models.payload_content.context_snapshot import (
     serialize_context_item_snapshot,
     serialize_context_items_snapshot,
 )
-from src.llm_models.payload_content.resp_format import RespFormat, RespFormatType
+from src.llm_models.payload_content.resp_format import JsonSchema, RespFormat, RespFormatType
 from src.llm_models.payload_content.tool_option import ToolCall, ToolOption, normalize_tool_options
 
 PROJECT_ROOT = get_instance_root()
@@ -58,6 +58,14 @@ SNAPSHOT_VERSION = 6
 DEFAULT_LLM_REQUEST_SNAPSHOT_LIMIT = 128
 
 logger = get_logger("llm_request_snapshot")
+
+
+class _SnapshotCarrier(Protocol):
+    generation_trace_context: RequestTraceContext
+    request_snapshot_attempt: int
+    request_snapshot_path: str
+    request_snapshot_uri: str
+    request_snapshot_replay_command: str
 
 
 def _json_friendly(value: Any) -> Any:
@@ -380,7 +388,7 @@ def deserialize_response_format_snapshot(raw_response_format: Any) -> RespFormat
 
     format_type = RespFormatType(raw_format_type)
     raw_schema = raw_response_format.get("schema")
-    schema = raw_schema if isinstance(raw_schema, dict) else None
+    schema = cast(JsonSchema, raw_schema) if isinstance(raw_schema, dict) else None
     return RespFormat(format_type=format_type, schema=schema)
 
 
@@ -858,8 +866,9 @@ def save_failed_request_snapshot(
                 operation=operation,
                 trace_context=active_trace_context,
             )
-            error.generation_trace_context = active_trace_context
-            error.request_snapshot_attempt = generation_attempt.provider_attempt
+            snapshot_error = cast(_SnapshotCarrier, error)
+            snapshot_error.generation_trace_context = active_trace_context
+            snapshot_error.request_snapshot_attempt = generation_attempt.provider_attempt
             with PromptPreviewLogger._timed_storage_lock("snapshot.save_transaction"):
                 snapshot_path = (
                     Path(active_trace_context.snapshot_path).resolve()
@@ -966,7 +975,15 @@ def mark_request_succeeded(request: ClientRequest, response: APIResponse) -> Non
                 if trace_context.generation_attempts else [],
         }
         if isinstance(request, ResponseRequest):
-            event["request_items"] = serialize_context_items_snapshot(request.context_items)
+            from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
+
+            event["request_items"] = [
+                PromptCLIVisualizer.sanitize_structured_context_item_snapshot(
+                    serialize_context_item_snapshot(item),
+                    keep_base64=False,
+                )
+                for item in request.context_items
+            ]
         _append_snapshot_event(snapshot_path, event, image_assets)
 
 
@@ -990,9 +1007,10 @@ def attach_request_snapshot(exception: Exception, snapshot_path: Path | None) ->
     if snapshot_path is None:
         return
 
-    exception.request_snapshot_path = str(snapshot_path.resolve())
-    exception.request_snapshot_uri = snapshot_path.resolve().as_uri()
-    exception.request_snapshot_replay_command = build_replay_command(snapshot_path)
+    attached = cast(_SnapshotCarrier, exception)
+    attached.request_snapshot_path = str(snapshot_path.resolve())
+    attached.request_snapshot_uri = snapshot_path.resolve().as_uri()
+    attached.request_snapshot_replay_command = build_replay_command(snapshot_path)
 
 
 def has_request_snapshot(exception: Exception) -> bool:

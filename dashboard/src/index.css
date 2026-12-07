@@ -61,8 +61,10 @@
   --shadow-md: var(--visual-shadow-md);
   --shadow-lg: var(--visual-shadow-lg);
   --shadow-xl: var(--visual-shadow-xl);
-  --animate-slide-in-from-right: slide-in-from-right var(--motion-duration-normal) var(--motion-ease);
-  --animate-slide-out-to-right: slide-out-to-right var(--motion-duration-exit) var(--motion-ease-exit);
+  --animate-slide-in-from-right: slide-in-from-right var(--motion-duration-normal)
+    var(--motion-ease);
+  --animate-slide-out-to-right: slide-out-to-right var(--motion-duration-exit)
+    var(--motion-ease-exit);
   --animate-slide-in-from-top: slide-in-from-top var(--motion-duration-normal) var(--motion-ease);
   --animate-slide-out-to-top: slide-out-to-top var(--motion-duration-exit) var(--motion-ease-exit);
   --animate-fade-in: fade-in var(--motion-duration-fast) var(--motion-ease);
@@ -752,7 +754,8 @@
   color: var(--retro-ink);
 }
 
-:root[data-dashboard-style='future-retro'] [data-dashboard-card='true']:not([data-card-variant='flat'])::before {
+:root[data-dashboard-style='future-retro']
+  [data-dashboard-card='true']:not([data-card-variant='flat'])::before {
   content: '';
   position: absolute;
   inset: 0 auto 0 0;
@@ -761,7 +764,8 @@
   background: var(--retro-ink);
 }
 
-:root[data-dashboard-style='future-retro'] [data-dashboard-card='true']:not([data-card-variant='flat'])::after {
+:root[data-dashboard-style='future-retro']
+  [data-dashboard-card='true']:not([data-card-variant='flat'])::after {
   content: '';
   position: absolute;
   right: -1px;
@@ -776,13 +780,16 @@
 }
 
 /* 内容层抬到装饰之上，但保留浮动角标等元素显式声明的定位，避免其进入网格轨道。 */
-:root[data-dashboard-style='future-retro'] [data-dashboard-card='true']:not([data-card-variant='flat']) > :not(.absolute):not(.fixed) {
+:root[data-dashboard-style='future-retro']
+  [data-dashboard-card='true']:not([data-card-variant='flat'])
+  > :not(.absolute):not(.fixed) {
   position: relative;
   z-index: 1;
 }
 
 /* 插件角标跨在上边框，不能沿用通用卡片的内容裁切。 */
-:root[data-dashboard-style='future-retro'] [data-dashboard-card='true'][data-plugin-market-card='true'] {
+:root[data-dashboard-style='future-retro']
+  [data-dashboard-card='true'][data-plugin-market-card='true'] {
   overflow: visible;
 }
 
@@ -881,7 +888,7 @@
 }
 
 :root[data-dashboard-style='future-retro'] [data-dashboard-input='true'],
-:root[data-dashboard-style='future-retro'] textarea:not([data-textarea-variant="composer"]),
+:root[data-dashboard-style='future-retro'] textarea:not([data-textarea-variant='composer']),
 :root[data-dashboard-style='future-retro'] [data-dashboard-select-trigger='true'],
 :root[data-dashboard-style='future-retro'] [data-dashboard-switch-field='true'] {
   border: var(--retro-stroke) solid var(--retro-line) !important;
@@ -942,7 +949,8 @@
 }
 
 :root[data-dashboard-style='future-retro'] [data-dashboard-input='true']::placeholder,
-:root[data-dashboard-style='future-retro'] textarea:not([data-textarea-variant="composer"])::placeholder {
+:root[data-dashboard-style='future-retro']
+  textarea:not([data-textarea-variant='composer'])::placeholder {
   color: color-mix(in srgb, var(--retro-ink) 58%, transparent);
 }
 
@@ -2020,7 +2028,12 @@
     min-width: 0;
   }
 
-  [data-memory-console-page='true'] :is(input, textarea:not([data-textarea-variant="composer"]), [data-dashboard-select-trigger='true']) {
+  [data-memory-console-page='true']
+    :is(
+      input,
+      textarea:not([data-textarea-variant='composer']),
+      [data-dashboard-select-trigger='true']
+    ) {
     min-width: 0;
     max-width: 100%;
   }
@@ -2063,7 +2076,8 @@
   font-size: 0.75rem;
 }
 
-.memory-console-density [data-memory-timeline-filters='true']
+.memory-console-density
+  [data-memory-timeline-filters='true']
   :is([data-dashboard-select-trigger='true'], [data-dashboard-date-time-trigger='true']) {
   height: 2rem;
   min-height: 2rem;
@@ -2096,11 +2110,11 @@
   height: 12rem;
 }
 
-.memory-console-density textarea:not([data-textarea-variant="composer"]).min-h-\[180px\] {
+.memory-console-density textarea:not([data-textarea-variant='composer']).min-h-\[180px\] {
   min-height: 9rem;
 }
 
-.memory-console-density textarea:not([data-textarea-variant="composer"]).min-h-\[120px\] {
+.memory-console-density textarea:not([data-textarea-variant='composer']).min-h-\[120px\] {
   min-height: 6rem;
 }
 
@@ -2276,33 +2290,31 @@
 }
 
 /* 插件轮廓光影不用于现代和未来复古主题；内描边不占布局空间。 */
-:root:not([data-dashboard-style='modern']):not([data-dashboard-style='future-retro']) [data-plugin-market-card='true'] {
+:root:not([data-dashboard-style='modern']):not([data-dashboard-style='future-retro'])
+  [data-plugin-market-card='true'] {
   --plugin-market-edge:
-    inset 2px 2px 0 rgb(255 255 255 / 0.32),
-    inset -2px -2px 0 rgb(63 45 24 / 0.19),
-    inset 4px 4px 6px rgb(255 255 255 / 0.04),
-    inset -4px -4px 6px rgb(63 45 24 / 0.05),
-    0 0 0 1px rgb(63 45 24 / 0.12),
-    0 0 12px hsl(var(--primary) / 0.06);
+    inset 2px 2px 0 rgb(255 255 255 / 0.32), inset -2px -2px 0 rgb(63 45 24 / 0.19),
+    inset 4px 4px 6px rgb(255 255 255 / 0.04), inset -4px -4px 6px rgb(63 45 24 / 0.05),
+    0 0 0 1px rgb(63 45 24 / 0.12), 0 0 12px hsl(var(--primary) / 0.06);
 }
 
-:root.dark:not([data-dashboard-style='modern']):not([data-dashboard-style='future-retro']) [data-plugin-market-card='true'] {
+:root.dark:not([data-dashboard-style='modern']):not([data-dashboard-style='future-retro'])
+  [data-plugin-market-card='true'] {
   --plugin-market-edge:
-    inset 2px 2px 0 rgb(255 255 255 / 0.08),
-    inset -2px -2px 0 rgb(0 0 0 / 0.43),
-    inset 4px 4px 6px rgb(255 255 255 / 0.01),
-    inset -4px -4px 6px rgb(0 0 0 / 0.1),
-    0 0 0 1px rgb(255 255 255 / 0.1),
-    0 0 14px hsl(var(--primary) / 0.1);
+    inset 2px 2px 0 rgb(255 255 255 / 0.08), inset -2px -2px 0 rgb(0 0 0 / 0.43),
+    inset 4px 4px 6px rgb(255 255 255 / 0.01), inset -4px -4px 6px rgb(0 0 0 / 0.1),
+    0 0 0 1px rgb(255 255 255 / 0.1), 0 0 14px hsl(var(--primary) / 0.1);
 }
 
 /* 超长插件名在卡片悬停时往返滚动，起点与终点稍作停留以便阅读。 */
 @keyframes plugin-title-scroll {
-  0%, 15% {
+  0%,
+  15% {
     transform: translateX(0);
   }
 
-  85%, 100% {
+  85%,
+  100% {
     transform: translateX(var(--plugin-title-scroll-distance));
   }
 }
@@ -2359,10 +2371,7 @@
   }
 }
 
-:root[data-dashboard-style='future-retro']
-  :is(
-    [data-plugin-market-card='true']
-  ) {
+:root[data-dashboard-style='future-retro'] :is([data-plugin-market-card='true']) {
   border-radius: 0 !important;
 }
 
@@ -2389,8 +2398,12 @@
 }
 
 @keyframes config-navigation-lift {
-  from { filter: drop-shadow(0 0 0 rgb(0 0 0 / 0)); }
-  to { filter: drop-shadow(0 3px 4px rgb(0 0 0 / 0.14)); }
+  from {
+    filter: drop-shadow(0 0 0 rgb(0 0 0 / 0));
+  }
+  to {
+    filter: drop-shadow(0 3px 4px rgb(0 0 0 / 0.14));
+  }
 }
 
 /* 使用最近滚动容器的进度；不支持滚动动画时保留静态阴影。 */

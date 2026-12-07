@@ -1,9 +1,10 @@
 """持久登录会话；单次交接票据仍仅在本次宿主运行中有效。"""
 
+from collections import OrderedDict
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
-from typing import Dict, NamedTuple, Optional
+from typing import Dict, List, NamedTuple, Optional, Tuple
 from uuid import uuid4
 
 from fastapi import HTTPException, Response
@@ -23,10 +24,13 @@ logger = get_logger("host.sessions")
 _COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 _TICKET_SECONDS = 60
 _MAX_TICKETS = 64
+_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+MAX_SESSIONS = 256
 
 
 class _Session(NamedTuple):
     origin: Optional[str]
+    seen_at: float
 
 
 class _InvalidSessionSchema(ValueError):
@@ -34,9 +38,10 @@ class _InvalidSessionSchema(ValueError):
 
 
 class HostSessions:
-    """数据库只保存票号摘要与登录来源，会话持续有效直到撤销，认证走内存，不阻塞事件循环。
+    """数据库保存票号摘要与登录来源。同一进程内超过 30 天或 256 条时淘汰最旧会话。
 
     摘要绑定当前密码：改密码或临时密码轮换后，即使清理会话前进程退出，旧票号也无法恢复。
+    30 天按 monotonic 计算，墙钟跳变不会把仍在使用的登录清掉。认证走内存，不阻塞事件循环。
     写方法包含同步数据库操作，异步调用方必须使用 asyncio.to_thread。
     """
 
@@ -66,7 +71,7 @@ class HostSessions:
             logger.warning(f"登录会话库损坏，已保留原库并重建会话：{backup}", exc_info=True)
             self._sessions = self._load_sessions()
 
-    def _load_sessions(self) -> Dict[str, _Session]:
+    def _load_sessions(self) -> OrderedDict[str, _Session]:
         with closing(sqlite3.connect(self._path)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, origin TEXT)")
             columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
@@ -82,10 +87,13 @@ class HostSessions:
             # 临时密码每次启动都会轮换，不恢复上一进程的登录。
             if self._credentials.token_source == "temporary":
                 db.execute("DELETE FROM sessions")
-            return {
-                digest: _Session(origin)
-                for digest, origin in db.execute("SELECT digest, origin FROM sessions")
-            }
+            rows = list(db.execute("SELECT rowid, digest, origin FROM sessions ORDER BY rowid"))
+            if len(rows) > MAX_SESSIONS:
+                overflow = rows[:-MAX_SESSIONS]
+                db.executemany("DELETE FROM sessions WHERE rowid = ?", [(row_id,) for row_id, _digest, _origin in overflow])
+                rows = rows[-MAX_SESSIONS:]
+            seen_at = time.monotonic()
+            return OrderedDict((digest, _Session(origin, seen_at)) for _row_id, digest, origin in rows)
 
     def _digest(self, session: str) -> str:
         return hmac.new(self._credentials.token.encode("utf-8"), session.encode("utf-8"), sha256).hexdigest()
@@ -114,18 +122,48 @@ class HostSessions:
             del self._tickets[ticket]
             return session
 
+    def _pop_expired(self, now: float) -> List[Tuple[str, _Session]]:
+        removed: List[Tuple[str, _Session]] = []
+        while self._sessions:
+            record = next(iter(self._sessions.values()))
+            if now - record.seen_at < _SESSION_TTL_SECONDS:
+                break
+            removed.append(self._sessions.popitem(last=False))
+        return removed
+
     def create_session(self, origin: Optional[str] = None) -> str:
         with self._lock:
+            now = time.monotonic()
             session = secrets.token_urlsafe(32)
             digest = self._digest(session)
-            with closing(sqlite3.connect(self._path)) as db, db:
-                db.execute("INSERT INTO sessions (digest, origin) VALUES (?, ?)", (digest, origin))
+            removed: List[Tuple[str, _Session]] = []
+            try:
+                removed.extend(self._pop_expired(now))
+                while len(self._sessions) >= MAX_SESSIONS:
+                    removed.append(self._sessions.popitem(last=False))
+                with closing(sqlite3.connect(self._path)) as db, db:
+                    if removed:
+                        db.executemany(
+                            "DELETE FROM sessions WHERE digest = ?",
+                            [(old_digest,) for old_digest, _record in removed],
+                        )
+                    db.execute("INSERT INTO sessions (digest, origin) VALUES (?, ?)", (digest, origin))
+            except BaseException:
+                for old_digest, record in reversed(removed):
+                    self._sessions[old_digest] = record
+                    self._sessions.move_to_end(old_digest, last=False)
+                raise
             # 提交成功后才发布内存状态；写失败不能签发无法恢复的 Cookie。
-            self._sessions[digest] = _Session(origin)
+            self._sessions[digest] = _Session(origin, now)
             return session
 
     def _active_session(self, session: Optional[str]) -> Optional[_Session]:
-        return self._sessions.get(self._digest(session)) if session else None
+        if not session:
+            return None
+        record = self._sessions.get(self._digest(session))
+        if record is None or time.monotonic() - record.seen_at >= _SESSION_TTL_SECONDS:
+            return None
+        return record
 
     def login_origin(self, session: Optional[str]) -> Optional[str]:
         record = self._active_session(session)

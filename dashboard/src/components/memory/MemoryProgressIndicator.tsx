@@ -57,7 +57,7 @@ export function MemoryProgressIndicator({
       <div className="flex flex-wrap items-center gap-2">
         {busy ? (
           <Loader2
-            className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground"
+            className="text-muted-foreground h-3.5 w-3.5 shrink-0 animate-spin"
             aria-hidden="true"
           />
         ) : null}
@@ -67,14 +67,14 @@ export function MemoryProgressIndicator({
           </Badge>
         ) : null}
         {stepLabel ? (
-          <span className="truncate text-xs text-muted-foreground">{stepLabel}</span>
+          <span className="text-muted-foreground truncate text-xs">{stepLabel}</span>
         ) : null}
-        <span className="ml-auto text-xs font-medium tabular-nums text-muted-foreground">
+        <span className="text-muted-foreground ml-auto text-xs font-medium tabular-nums">
           {compact ? `${Math.round(safeValue)}%` : `${safeValue.toFixed(1)}%`}
         </span>
       </div>
       <Progress value={safeValue} className={cn(compact ? 'h-1' : 'h-1.5')} />
-      {detail ? <div className="truncate text-xs text-muted-foreground">{detail}</div> : null}
+      {detail ? <div className="text-muted-foreground truncate text-xs">{detail}</div> : null}
     </div>
   )
 }

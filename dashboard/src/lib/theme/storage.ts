@@ -124,20 +124,19 @@ function normalizeStyleConfig(value: unknown): DashboardStyleConfig {
       ? Math.max(0, Math.min(100, candidate))
       : fallback
   const legacyTextureStyle =
-    futureRetro.paperTexture === false
-      ? 'none'
-      : DEFAULT_FUTURE_RETRO_STYLE_CONFIG.textureStyle
+    futureRetro.paperTexture === false ? 'none' : DEFAULT_FUTURE_RETRO_STYLE_CONFIG.textureStyle
 
   return {
-    millennium: { colorfulIcons: isRecord(config.millennium) && config.millennium.colorfulIcons === true },
+    millennium: {
+      colorfulIcons: isRecord(config.millennium) && config.millennium.colorfulIcons === true,
+    },
     futureRetro: {
       paperWarmth: clampPercent(
         futureRetro.paperWarmth,
         DEFAULT_FUTURE_RETRO_STYLE_CONFIG.paperWarmth
       ),
       textureStyle:
-        typeof futureRetro.textureStyle === 'string' &&
-        textureStyles.has(futureRetro.textureStyle)
+        typeof futureRetro.textureStyle === 'string' && textureStyles.has(futureRetro.textureStyle)
           ? (futureRetro.textureStyle as DashboardStyleConfig['futureRetro']['textureStyle'])
           : legacyTextureStyle,
       textureIntensity: clampPercent(

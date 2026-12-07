@@ -39,9 +39,7 @@ export function registerAppProtocol(): void {
 
     if (shouldProxyToBackend(pathname)) {
       const backend = getActiveBackend()
-      const targetUrl = backend
-        ? `${backend.url.replace(/\/$/, '')}${pathname}${url.search}`
-        : null
+      const targetUrl = backend ? `${backend.url.replace(/\/$/, '')}${pathname}${url.search}` : null
 
       if (!targetUrl) {
         return new Response(JSON.stringify({ error: 'No backend configured' }), {
@@ -67,9 +65,7 @@ export function registerAppProtocol(): void {
     }
 
     const rendererDir = join(__dirname, '../renderer')
-    const safePath = decodeURIComponent(pathname)
-      .replace(/\.\./g, '')
-      .replace(/^\/+/, '')
+    const safePath = decodeURIComponent(pathname).replace(/\.\./g, '').replace(/^\/+/, '')
 
     const resolvedPath = safePath === '' ? 'index.html' : safePath
     const filePath = resolvedPath.endsWith('/')

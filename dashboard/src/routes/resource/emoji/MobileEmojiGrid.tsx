@@ -42,9 +42,13 @@ export function MobileEmojiGrid({
   onStartSelecting,
   onToggleSelect,
 }: MobileEmojiGridProps) {
-  const pressRef = useRef<{ id: number; x: number; y: number; timer: number; fired: boolean } | null>(
-    null
-  )
+  const pressRef = useRef<{
+    id: number
+    x: number
+    y: number
+    timer: number
+    fired: boolean
+  } | null>(null)
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
 
   const cancelPress = () => {
@@ -113,7 +117,11 @@ export function MobileEmojiGrid({
               className="bg-muted relative aspect-square overflow-hidden select-none [-webkit-touch-callout:none]"
             >
               <EmojiThumbnail src={getEmojiThumbnailUrl(emoji.id)} alt="" />
-              {emoji.is_locked && <span className="absolute top-1 left-1 bg-background/90 px-1 text-[10px]">已锁定</span>}
+              {emoji.is_locked && (
+                <span className="bg-background/90 absolute top-1 left-1 px-1 text-[10px]">
+                  已锁定
+                </span>
+              )}
               {emoji.status !== 'adopted' && (
                 <span className="absolute bottom-1.5 left-1.5 rounded-[5px] bg-black/55 px-1.5 py-px text-[11px] text-white">
                   {emoji.status === 'discarded' ? '已禁用' : '待审核'}
@@ -147,7 +155,10 @@ export function MobileEmojiGrid({
             aria-label="上一页"
             disabled={page <= 1}
             onClick={() => onPageChange(page - 1)}
-            className={cn('flex h-11 w-11 items-center justify-center rounded-full disabled:opacity-40', MOBILE_GLASS_CLASS)}
+            className={cn(
+              'flex h-11 w-11 items-center justify-center rounded-full disabled:opacity-40',
+              MOBILE_GLASS_CLASS
+            )}
           >
             <ChevronLeft className="h-5 w-5" strokeWidth={1.7} />
           </button>
@@ -159,7 +170,10 @@ export function MobileEmojiGrid({
             aria-label="下一页"
             disabled={page >= totalPages}
             onClick={() => onPageChange(page + 1)}
-            className={cn('flex h-11 w-11 items-center justify-center rounded-full disabled:opacity-40', MOBILE_GLASS_CLASS)}
+            className={cn(
+              'flex h-11 w-11 items-center justify-center rounded-full disabled:opacity-40',
+              MOBILE_GLASS_CLASS
+            )}
           >
             <ChevronRight className="h-5 w-5" strokeWidth={1.7} />
           </button>

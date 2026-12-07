@@ -54,9 +54,7 @@ function createItem(itemId: string, text: string): ContextItemSnapshot {
   }
 }
 
-function createTrace(
-  overrides: Partial<GenerationTraceSnapshot> = {}
-): GenerationTraceSnapshot {
+function createTrace(overrides: Partial<GenerationTraceSnapshot> = {}): GenerationTraceSnapshot {
   return {
     provider: 'openai',
     endpoint: 'https://api.openai.com/v1/responses',
@@ -111,9 +109,7 @@ describe('GenerationTraceCard', () => {
     expect(screen.getByText('resp-123')).toBeInTheDocument()
     expect(screen.getByText('Provider：openai')).toBeInTheDocument()
     expect(screen.getByText('模型：gpt-4.1')).toBeInTheDocument()
-    expect(
-      screen.getByText('Endpoint：https://api.openai.com/v1/responses')
-    ).toBeInTheDocument()
+    expect(screen.getByText('Endpoint：https://api.openai.com/v1/responses')).toBeInTheDocument()
     expect(screen.getByText('Token：10 + 20 = 30')).toBeInTheDocument()
     expect(screen.getByText('缓存：命中 4 / 未命中 6')).toBeInTheDocument()
     expect(screen.getByText('output_item_ids: out-1, out-2')).toBeInTheDocument()

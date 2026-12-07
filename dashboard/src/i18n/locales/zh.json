@@ -298,7 +298,10 @@
       "agent": "独立 Agent",
       "localChat": "本地聊天室",
       "settings": "WEBUI设置"
-    }
+    },
+    "restartConfirmTitle": "重启麦麦",
+    "restartConfirmDescription": "重启期间会短暂断开连接并重新加载配置，确定现在重启吗？",
+    "restartConfirmAction": "确认重启"
   },
   "statisticsPage": {
     "title": "详细统计数据",
@@ -705,7 +708,7 @@
       "newVirtual": "新建虚拟身份对话",
       "observedAvatarAlt": "{{name}} 的头像",
       "observedBadge": "观察",
-      "observedChats": "麦麦的聊天流",
+      "observedChats": "{{name}}的聊天流",
       "openSettings": "打开 {{name}} 的聊天设置",
       "online": "在线",
       "searchPlaceholder": "搜索聊天流…",

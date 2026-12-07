@@ -227,8 +227,9 @@ def test_a_memorix_visibility_policy_marks_and_filters_fields():
     integration_schema = schema["nested"]["integration"]
     assert _schema_field(integration_schema, "enable_memory_query_tool").get("advanced") is not True
     assert _schema_field(integration_schema, "heuristic_memory_recall_window_size")["advanced"] is True
-    assert "heuristic_memory_cross_chat_enabled" not in _field_names(integration_schema)
-    assert "heuristic_memory_private_to_group_enabled" not in _field_names(integration_schema)
+    assert _schema_field(integration_schema, "heuristic_memory_cross_chat_enabled")["advanced"] is True
+    assert _schema_field(integration_schema, "heuristic_memory_group_to_private_enabled")["advanced"] is True
+    assert _schema_field(integration_schema, "heuristic_memory_private_to_group_enabled")["advanced"] is True
 
     retrieval_schema = schema["nested"]["retrieval"]
     assert "alpha" not in _field_names(retrieval_schema)
@@ -249,7 +250,7 @@ def test_a_memorix_visibility_policy_marks_and_filters_fields():
 
 def test_a_memorix_source_attempt_budget_rejects_zero():
     with raises(ValueError, match="source_max_retry"):
-        AMemorixConfig(episode={"source_max_retry": 0})
+        AMemorixConfig.model_validate({"episode": {"source_max_retry": 0}})
 
 
 def test_a_memorix_visibility_policy_classifies_all_official_fields():
@@ -314,4 +315,6 @@ def test_compat_config_schema_route_keeps_a_memorix_visibility_policy():
     assert _schema_field_at_path(a_memorix_schema, "plugin.enabled") is not None
     assert _schema_field_at_path(a_memorix_schema, "storage.data_dir") is None
     assert _schema_field_at_path(a_memorix_schema, "retrieval.fusion.rrf_k") is None
-    assert _schema_field_at_path(a_memorix_schema, "retrieval.search.smart_fallback.enabled")["advanced"] is True
+    smart_fallback = _schema_field_at_path(a_memorix_schema, "retrieval.search.smart_fallback.enabled")
+    assert smart_fallback is not None
+    assert smart_fallback["advanced"] is True

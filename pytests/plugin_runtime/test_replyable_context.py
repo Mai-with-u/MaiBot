@@ -1,6 +1,7 @@
 """插件提供的外部材料可以作为独立用户消息被回复工具定位。"""
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -44,12 +45,15 @@ async def test_external_materials_are_distinct_replyable_user_messages(runtime: 
         assert context.role == "user"
         assert nickname in context.render_visible_text()
         assert context.to_context_item() is not None
-        source = MaisakaHeartFlowChatting.find_source_message_by_id(runtime, message_id)
+        source = MaisakaHeartFlowChatting.find_source_message_by_id(cast(MaisakaHeartFlowChatting, runtime), message_id)
         assert source is context.original_message
+        assert source is not None
         assert source.message_info.user_info.user_id == uid
         assert source.session_id == "real-session"
         assert source.account_id == "100"
-        assert source.message_info.group_info.group_id == "post:123:thread:browse"
+        group_info = source.message_info.group_info
+        assert group_info is not None
+        assert group_info.group_id == "post:123:thread:browse"
     assert len(runtime._chat_history) == 2
 
 

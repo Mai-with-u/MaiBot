@@ -208,6 +208,7 @@ export type ReasoningPromptListParams = {
   targetStem?: string
   page?: number
   pageSize?: number
+  signal?: AbortSignal
 }
 
 export async function listReasoningPromptFiles(
@@ -224,6 +225,7 @@ export async function listReasoningPromptFiles(
       page_size: params.pageSize ?? 50,
     },
     cache: 'no-store',
+    signal: params.signal,
     errorMessage: '加载推理过程失败',
   })
 }
@@ -235,7 +237,9 @@ export async function listReasoningPromptStages(): Promise<ReasoningPromptStages
   })
 }
 
-export async function importReasoningPrompt(payload: Record<string, unknown>): Promise<{ stage: string; session: string; stem: string }> {
+export async function importReasoningPrompt(
+  payload: Record<string, unknown>
+): Promise<{ stage: string; session: string; stem: string }> {
   return backendApi.post(`${API_BASE}/import`, {
     body: payload,
     errorMessage: '导入推理记录失败',

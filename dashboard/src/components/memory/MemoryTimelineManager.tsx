@@ -1,10 +1,6 @@
 import { DataPagination } from '@/components/ui/data-pagination'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  Minus,
-  Plus,
-  RefreshCw,
-} from 'lucide-react'
+import { Minus, Plus, RefreshCw } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -83,7 +79,12 @@ function formatChatTarget(target: MemoryImportChatTargetPayload): string {
 }
 
 function getDefaultTimelineChatId(targets: MemoryImportChatTargetPayload[]): string {
-  const realChat = targets.find((target) => String(target.platform ?? '').trim().toLowerCase() !== 'webui')
+  const realChat = targets.find(
+    (target) =>
+      String(target.platform ?? '')
+        .trim()
+        .toLowerCase() !== 'webui'
+  )
   return realChat?.chat_id ?? targets[0]?.chat_id ?? ''
 }
 
@@ -253,8 +254,14 @@ export function MemoryTimelineManager({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <Card data-memory-timeline-panel="true" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <CardContent data-memory-timeline-filters="true" className="@container shrink-0 border-b lg:max-h-[45%] lg:overflow-y-auto">
+      <Card
+        data-memory-timeline-panel="true"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      >
+        <CardContent
+          data-memory-timeline-filters="true"
+          className="@container shrink-0 border-b lg:max-h-[45%] lg:overflow-y-auto"
+        >
           <div className="flex flex-wrap items-end gap-2 @[70rem]:flex-nowrap">
             <div className="w-full min-w-0 space-y-1 sm:w-56 @[70rem]:w-auto @[70rem]:flex-1">
               <Label>聊天流</Label>
@@ -274,7 +281,10 @@ export function MemoryTimelineManager({
 
             <div className="w-28 shrink-0 space-y-1">
               <Label htmlFor="timeline-type-filter">事件类型</Label>
-              <Select value={typeFilter} onValueChange={(value) => setTypeFilter(value as TimelineTypeFilter)}>
+              <Select
+                value={typeFilter}
+                onValueChange={(value) => setTypeFilter(value as TimelineTypeFilter)}
+              >
                 <SelectTrigger id="timeline-type-filter">
                   <SelectValue />
                 </SelectTrigger>
@@ -339,23 +349,42 @@ export function MemoryTimelineManager({
             </div>
           </div>
         </CardContent>
-        <CardContent data-memory-timeline-browser="true" className="flex h-[65dvh] min-h-0 flex-none flex-col gap-2 overflow-hidden lg:h-auto lg:flex-1">
+        <CardContent
+          data-memory-timeline-browser="true"
+          className="flex h-[65dvh] min-h-0 flex-none flex-col gap-2 overflow-hidden lg:h-auto lg:flex-1"
+        >
           {events.length > 0 ? (
             <>
-              <div key={safeCurrentPage} data-memory-timeline-list="true" className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain">
+              <div
+                key={safeCurrentPage}
+                data-memory-timeline-list="true"
+                className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain"
+              >
                 {pageEvents.map((event) => (
-                  <TimelineEventCard key={event.event_id} event={event} onSelect={setSelectedEvent} />
+                  <TimelineEventCard
+                    key={event.event_id}
+                    event={event}
+                    onSelect={setSelectedEvent}
+                  />
                 ))}
               </div>
 
-              <DataPagination total={events.length} page={safeCurrentPage} pageSize={pageSize}
-                onPageChange={setCurrentPage} disabled={loading}
+              <DataPagination
+                total={events.length}
+                page={safeCurrentPage}
+                pageSize={pageSize}
+                onPageChange={setCurrentPage}
+                disabled={loading}
                 pageSizeOptions={TIMELINE_PAGE_SIZE_OPTIONS}
-                onPageSizeChange={(size) => handlePageSizeChange(String(size))} />
+                onPageSizeChange={(size) => handlePageSizeChange(String(size))}
+              />
             </>
           ) : (
             <div className="min-h-0 flex-1 overflow-y-auto">
-              <div data-memory-timeline-list="true" className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
+              <div
+                data-memory-timeline-list="true"
+                className="text-muted-foreground rounded-lg border border-dashed p-8 text-center text-sm"
+              >
                 当前范围内没有可审计事件。
               </div>
             </div>
@@ -380,13 +409,16 @@ function TimelineEventCard({
   event: MemoryTimelineEventPayload
   onSelect: (event: MemoryTimelineEventPayload) => void
 }) {
-  const showOperationIcon = event.category === 'paragraph' || event.category === 'episode' || event.category === 'profile'
-  const title = event.category === 'episode'
-    ? event.title.replace(/^(?:Episode|记忆片)\s*(?:新增|更新|重建)\s*[:：]\s*/, '')
-    : event.category === 'paragraph'
-      ? event.title.replace(/^段落(?:新增|更新|被标记删除|删除|恢复)(?:\s*[:：]\s*|$)/, '')
-    : event.title
-  const removed = event.event_type === 'profile_override_deleted' || event.event_type === 'paragraph_deleted'
+  const showOperationIcon =
+    event.category === 'paragraph' || event.category === 'episode' || event.category === 'profile'
+  const title =
+    event.category === 'episode'
+      ? event.title.replace(/^(?:Episode|记忆片)\s*(?:新增|更新|重建)\s*[:：]\s*/, '')
+      : event.category === 'paragraph'
+        ? event.title.replace(/^段落(?:新增|更新|被标记删除|删除|恢复)(?:\s*[:：]\s*|$)/, '')
+        : event.title
+  const removed =
+    event.event_type === 'profile_override_deleted' || event.event_type === 'paragraph_deleted'
   const updated = event.event_type === 'paragraph_updated'
   const EventIcon = removed ? Minus : updated ? RefreshCw : Plus
 
@@ -394,7 +426,7 @@ function TimelineEventCard({
     <button
       type="button"
       data-memory-timeline-event="true"
-      className="hover:bg-muted/40 focus-visible:ring-ring w-full cursor-pointer rounded-lg border bg-card px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none"
+      className="hover:bg-muted/40 focus-visible:ring-ring bg-card w-full cursor-pointer rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none"
       onClick={() => onSelect(event)}
     >
       <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
@@ -404,7 +436,11 @@ function TimelineEventCard({
               <EventIcon
                 className={cn(
                   'h-4 w-4 shrink-0',
-                  removed ? 'text-red-600 dark:text-red-400' : updated ? 'text-amber-600 dark:text-amber-400' : 'text-green-600 dark:text-green-400'
+                  removed
+                    ? 'text-red-600 dark:text-red-400'
+                    : updated
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-green-600 dark:text-green-400'
                 )}
                 aria-label={getEventTypeLabel(event.event_type)}
               />
@@ -412,14 +448,12 @@ function TimelineEventCard({
             <Badge variant={event.category === 'maintenance' ? 'outline' : 'secondary'}>
               {getTimelineCategoryLabel(event)}
             </Badge>
-            {title && (
-              <span className="min-w-0 font-medium break-words">
-                {title}
-              </span>
-            )}
-            <span className="text-xs text-muted-foreground">{formatMemoryTime(event.occurred_at)}</span>
+            {title && <span className="min-w-0 font-medium break-words">{title}</span>}
+            <span className="text-muted-foreground text-xs">
+              {formatMemoryTime(event.occurred_at)}
+            </span>
           </div>
-          <div className="text-sm text-muted-foreground">{event.summary || '-'}</div>
+          <div className="text-muted-foreground text-sm">{event.summary || '-'}</div>
         </div>
       </div>
     </button>

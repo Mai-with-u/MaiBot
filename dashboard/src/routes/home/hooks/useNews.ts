@@ -72,12 +72,10 @@ export function useNews() {
     }
   }, [])
 
-  // 首页挂载时主动拉取一次；这是数据获取 effect，允许它更新 loading/data 状态。
-  /* eslint-disable react-hooks/set-state-in-effect */
+  // 首页挂载时主动拉取一次。
   useEffect(() => {
     void fetchNews()
   }, [fetchNews])
-  /* eslint-enable react-hooks/set-state-in-effect */
 
   return {
     news,

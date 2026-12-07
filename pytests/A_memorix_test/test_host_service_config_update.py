@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, cast
 from unittest.mock import AsyncMock
 
 import asyncio
@@ -9,7 +9,11 @@ import pytest
 import tomlkit
 
 from src.A_memorix.host_service import AMemorixHostService, _backup_config_file
-from src.config.official_configs import AMemorixConfig
+from src.config.official_configs import (
+    AMemorixConfig,
+    AMemorixMemoryEvolutionConfig,
+    AMemorixThresholdConfig,
+)
 
 
 class _FakeConfigManager:
@@ -101,7 +105,7 @@ async def test_config_reload_failure_restores_original_file(
 
     assert config_path.read_bytes() == original_content
     assert config_manager.reload_calls == [("bot",), ("bot",)]
-    service.reload.assert_awaited_once()
+    cast(AsyncMock, service.reload).assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -120,7 +124,7 @@ async def test_valid_partial_config_update_preserves_other_sections(
     assert saved["a_memorix"]["memory"]["half_life_hours"] == 24.0
     assert saved["a_memorix"]["web"]["import"]["enabled"] is True
     assert config_manager.reload_calls == [("bot",)]
-    service.reload.assert_awaited_once()
+    cast(AsyncMock, service.reload).assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -139,7 +143,7 @@ async def test_raw_config_update_replaces_a_memorix_section(
     assert "memory" not in saved["a_memorix"]
     assert "web" not in saved["a_memorix"]
     assert config_manager.reload_calls == [("bot",)]
-    service.reload.assert_awaited_once()
+    cast(AsyncMock, service.reload).assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -155,7 +159,7 @@ async def test_host_reload_failure_restores_original_file(
 
     assert config_path.read_bytes() == original_content
     assert config_manager.reload_calls == [("bot",), ("bot",)]
-    assert service.reload.await_count == 2
+    assert cast(AsyncMock, service.reload).await_count == 2
 
 
 @pytest.mark.asyncio
@@ -177,7 +181,7 @@ async def test_external_config_overwrite_is_reported_without_rollback(
 
     assert config_path.read_bytes() == original_content
     assert config_manager.reload_calls == [("bot",), ("bot",)]
-    service.reload.assert_awaited_once()
+    cast(AsyncMock, service.reload).assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -202,7 +206,7 @@ async def test_reload_failure_does_not_overwrite_external_config(
 
     assert config_path.read_bytes() == external_content
     assert config_manager.reload_calls == [("bot",), ("bot",)]
-    service.reload.assert_awaited_once()
+    cast(AsyncMock, service.reload).assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -229,7 +233,7 @@ async def test_reload_callback_suppression_is_scoped_to_current_task(
     allow_reload_to_finish.set()
 
     assert await reload_task is True
-    service.reload.assert_awaited_once()
+    cast(AsyncMock, service.reload).assert_awaited_once()
 
 
 def test_config_backups_are_unique_and_keep_their_original_content(tmp_path: Path) -> None:
@@ -277,10 +281,14 @@ def test_static_config_schema_uses_source_attempt_budget_contract() -> None:
 
 def test_config_contract_rejects_crossed_threshold_ranges() -> None:
     with pytest.raises(ValueError, match="min_threshold 必须小于 max_threshold"):
-        AMemorixConfig(threshold={"min_threshold": 0.9, "max_threshold": 0.5})
+        AMemorixConfig(
+            threshold=cast(AMemorixThresholdConfig, {"min_threshold": 0.9, "max_threshold": 0.5})
+        )
 
     with pytest.raises(ValueError, match="revive_threshold 必须大于 prune_threshold"):
-        AMemorixConfig(memory={"prune_threshold": 0.4, "revive_threshold": 0.2})
+        AMemorixConfig(
+            memory=cast(AMemorixMemoryEvolutionConfig, {"prune_threshold": 0.4, "revive_threshold": 0.2})
+        )
 
 
 def test_static_memory_schema_matches_exclusive_config_bounds() -> None:

@@ -294,7 +294,7 @@ class DesktopPetService:
                 "--data-dir", str(root / "data" / "plugins" / "sengokucola.desktop-pet"),
                 "--runtime-dir", str(root / "temp" / "desktop_pet"),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
             self._process = process
             stderr_task = asyncio.create_task(self._collect_stderr(process, stderr_tail))
@@ -695,6 +695,7 @@ class DesktopPetService:
 
         error = ""
         task = None
+        session_id = ""
         try:
             if not global_config.experimental.desktop_pet_exploration_enabled:
                 raise PermissionError("请先在实验性功能中开启桌宠自由探索")
@@ -758,8 +759,11 @@ class DesktopPetService:
 
     async def _check_app_todos(self) -> None:
         result = await self._command({"type": "todo", "action": "list"})
-        candidates = [item for item in result["items"] if item.get("condition_type") == "app"
-                      and item["status"] == "pending" and (item["due_at"] is None or item["due_at"] <= time.time())]
+        pending = [item for item in result["items"] if item.get("condition_type") == "app" and item["status"] == "pending"]
+        if not pending:
+            return
+        now = time.time()
+        candidates = [item for item in pending if item["due_at"] is None or item["due_at"] <= now]
         if not candidates:
             return
         applications = await self._running_applications()
@@ -938,10 +942,11 @@ class DesktopPetService:
             return await self._todo_command(command)
         process = self._process
         peer = self._remote
+        stdin = process.stdin if process is not None else None
         # 事项回执只依赖已建立的本机管道，也允许在页面初始化期间返回。
         startup_todo_response = command["type"] == "todo_response" and peer is None
         if ((not self._ready and not startup_todo_response) or self._closing
-                or (peer is None and (process is None or process.stdin is None))):
+                or (peer is None and stdin is None)):
             raise RuntimeError("桌宠窗口尚未就绪，请检查 desktop_pet.enabled 和 desktop_pet.status")
         command_id = uuid.uuid4().hex
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
@@ -960,8 +965,10 @@ class DesktopPetService:
                         payload = await asyncio.to_thread(
                             lambda: json.dumps({**command, "id": command_id}).encode("ascii") + b"\n"
                         )
-                        process.stdin.write(payload)
-                        await process.stdin.drain()
+                        if stdin is None:
+                            raise RuntimeError("桌宠窗口尚未就绪，请检查 desktop_pet.enabled 和 desktop_pet.status")
+                        stdin.write(payload)
+                        await stdin.drain()
                 result = await future
                 if command["type"] in {"show", "hide"}:
                     visible = command["type"] == "show"

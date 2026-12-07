@@ -366,6 +366,7 @@ class SessionMessage(MaiMessage):
         normalized_content = component.content.strip()
         if normalized_content:  # 先检查是否处理过
             component.content = normalized_content
+            component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
             return normalized_content
         from src.emoji_system.emoji_manager import emoji_manager
 
@@ -440,15 +441,18 @@ class SessionMessage(MaiMessage):
         normalized_content = component.content.strip()
         if normalized_content:  # 先检查是否处理过
             component.content = normalized_content
+            component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
             return normalized_content
         if not enable_voice_transcription:
             component.content = "[语音消息]"
+            component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
             return component.content
         from src.common.utils.utils_voice import get_voice_text
 
         text = await get_voice_text(component.binary_data)
         content = "[语音消息，转录失败]" if text is None else f"[语音: {text}]"
         component.content = content
+        component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
         return content
 
     async def process_reply_component(

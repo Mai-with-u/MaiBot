@@ -1,21 +1,47 @@
 name: Feature Request
-description: 新功能请求
+description: 提出新功能建议或交互改进
 labels: ["新功能建议"]
 body:
-- type: checkboxes
-  attributes:
-    label: "检查项"
-    description: "请检查下列项目，并勾选确认。"
-    options:
-    - label: "我确认在Issues列表中并无其他人已经建议过相似的功能"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: "提交前自查"
+      description: "请确认以下事项。"
+      options:
+        - label: "我已搜索现有 Issues 与 Discussions，确认没有相似的功能建议"
+          required: true
+        - label: "我已确认最新 dev 分支及现有配置/插件尚未提供该能力"
+          required: true
+
+  - type: textarea
+    id: background
+    attributes:
+      label: "背景与痛点"
+      description: "你想解决什么具体场景下的问题？为什么现有功能不够用？"
+    validations:
       required: true
-    - label: "这个新功能可以解决目前存在的某个问题或BUG"
-    - label: "你已经更新了最新的dev分支，但是你的问题依然没有被解决"
-- type: textarea
-  attributes:
-    label: 期望的功能描述
-  validations:
-    required: true
-- type: textarea
-  attributes:
-    label: 补充信息
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "期望的功能描述"
+      description: "请尽量具体地描述你期望的交互方式、行为或配置项。"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: plugin_option
+    attributes:
+      label: "该功能是否更适合做成独立插件？"
+      options:
+        - 需要核心主程序支持（插件接口无法实现）
+        - 尚不确定，希望维护者评估
+        - 可以通过插件实现（仅作为生态建议）
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: "补充信息"
+      description: "可选：参考设计、原型截图或你是否愿意在讨论通过后提交 PR。"

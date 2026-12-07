@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 
+import asyncio
+
 from src.chat.message_receive.message import SessionMessage
 from src.A_memorix.core.utils.profile_text import build_profile_injection_text
 from src.common.data_models.message_component_data_model import AtComponent, ReplyComponent
@@ -218,8 +220,7 @@ async def build_person_profile_injection_messages(
         for message in [anchor_message, *(pending_messages or ())]
         if str(message.processed_plain_text or "").strip()
     )[:1000]
-    blocks: list[str] = []
-    for candidate in candidates:
+    async def query_candidate(candidate: PersonProfileCandidate) -> str:
         try:
             payload = await memory_service.profile_admin(
                 action="query",
@@ -229,12 +230,12 @@ async def build_person_profile_injection_messages(
             )
         except Exception as exc:
             logger.debug(f"查询人物画像注入内容失败: person_id={candidate.person_id!r} err={exc}")
-            continue
+            return ""
 
         if not isinstance(payload, dict) or not bool(payload.get("success")):
             error = payload.get("error") if isinstance(payload, dict) else "invalid_payload"
             logger.debug(f"人物画像注入跳过: person_id={candidate.person_id!r} error={error}")
-            continue
+            return ""
 
         uncertain_candidates = [
             str(item.get("text", "")) for item in payload.get("uncertain_candidates", []) if isinstance(item, dict)
@@ -246,10 +247,13 @@ async def build_person_profile_injection_messages(
         )
         if not profile_text:
             logger.debug(f"人物画像注入跳过空画像: person_id={candidate.person_id!r}")
-            continue
+            return ""
 
         display_name = _profile_display_name(candidate, payload)
-        blocks.append(_format_profile_person_block(display_name, profile_text))
+        return _format_profile_person_block(display_name, profile_text)
+
+    queried_blocks = await asyncio.gather(*(query_candidate(candidate) for candidate in candidates))
+    blocks = [block for block in queried_blocks if block]
 
     reference_block = _format_profile_reference_block(blocks)
     return [reference_block] if reference_block else []

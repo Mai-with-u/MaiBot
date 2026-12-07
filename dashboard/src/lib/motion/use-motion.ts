@@ -50,7 +50,9 @@ export function useMotion(): MotionRuntime {
 
   const fallbackStyle = themeContext.themeConfig.dashboardStyle ?? DEFAULT_DASHBOARD_STYLE
   const durationToken =
-    themeContext.themeConfig.styleTokenOverrides?.[fallbackStyle]?.animation?.['anim-duration-normal']
+    themeContext.themeConfig.styleTokenOverrides?.[fallbackStyle]?.animation?.[
+      'anim-duration-normal'
+    ]
   const speedScale = resolveMotionSpeedScale(durationToken)
   const enableAnimations = animationContext?.enableAnimations ?? true
 

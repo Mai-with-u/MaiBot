@@ -51,6 +51,9 @@ export interface SessionInfo {
 export interface StageStatusInfo {
   sessionId: string
   sessionName?: string
+  platform?: string
+  userId?: string | null
+  groupId?: string | null
   stage: string
   detail: string
   roundText: string
@@ -58,6 +61,22 @@ export interface StageStatusInfo {
   waitUntil?: number
   stageStartedAt: number
   updatedAt: number
+}
+
+/** 聊天页只需要最近一次模型重试/失败，不订阅完整时间线。 */
+export interface LlmRuntimeNotice {
+  sessionId: string
+  groupId: string | null
+  userId: string | null
+  platform?: string
+  kind: 'retry' | 'error'
+  detail: string
+  attempt: number
+  maxAttempts: number
+  taskName: string
+  requestType: string
+  timestamp: number
+  replayed: boolean
 }
 
 /** 子代理一轮里的一次工具调用及其结果 */
@@ -186,30 +205,136 @@ function toStageStatusInfo(raw: Record<string, unknown>): StageStatusInfo | null
   if (!sessionId) {
     return null
   }
-  return {
+  const status: StageStatusInfo = {
     sessionId,
     sessionName: typeof raw.session_name === 'string' ? raw.session_name : undefined,
     stage: typeof raw.stage === 'string' ? raw.stage : '',
     detail: typeof raw.detail === 'string' ? raw.detail : '',
     roundText: typeof raw.round_text === 'string' ? raw.round_text : '',
     agentState: typeof raw.agent_state === 'string' ? raw.agent_state : '',
-    waitUntil: typeof raw.wait_until === 'number' ? raw.wait_until : undefined,
     stageStartedAt:
       typeof raw.stage_started_at === 'number' ? raw.stage_started_at : Date.now() / 1000,
     updatedAt: typeof raw.updated_at === 'number' ? raw.updated_at : Date.now() / 1000,
   }
+  if (typeof raw.platform === 'string') status.platform = raw.platform
+  if (typeof raw.user_id === 'string' || raw.user_id === null) status.userId = raw.user_id
+  if (typeof raw.group_id === 'string' || raw.group_id === null) status.groupId = raw.group_id
+  if (typeof raw.wait_until === 'number') status.waitUntil = raw.wait_until
+  return status
+}
+
+let sessionsSnapshot = cachedSessions
+let stageStatusesSnapshot = cachedStageStatuses
+let latestMessagesSnapshot = cachedLatestMessages
+let llmNotices: Map<string, LlmRuntimeNotice> = new Map()
+let llmNoticesSnapshot = llmNotices
+let sessionsDirty = false
+let stageStatusesDirty = false
+let latestMessagesDirty = false
+let llmNoticesDirty = false
+let timelineDirty = false
+let selectedSessionDirty = false
+const dirtySessionTimelines = new Set<string>()
+const dirtySubagentSessions = new Set<string>()
+const publishedSessionTimelines = new Map<string, TimelineEntry[]>()
+const publishedSubagentTasks = new Map<string, SubagentTaskInfo[]>()
+let allTimelineSnapshot: TimelineEntry[] = emptyTimeline
+let subagentTasksHookSnapshot: SubagentTaskInfo[] = emptySubagentTasks
+
+function filterInPlace<T>(items: T[], keep: (item: T) => boolean) {
+  let writeIndex = 0
+  for (const item of items) {
+    if (keep(item)) items[writeIndex++] = item
+  }
+  items.length = writeIndex
+}
+
+function ensureMutableTimeline() {
+  if (cachedTimeline === allTimelineSnapshot) cachedTimeline = cachedTimeline.slice()
+  return cachedTimeline
+}
+
+function ensureMutableSessionTimeline(sessionId: string) {
+  let timeline = timelinesBySession.get(sessionId)
+  const published = publishedSessionTimelines.get(sessionId)
+  if (!timeline) {
+    timeline = []
+    timelinesBySession.set(sessionId, timeline)
+    return timeline
+  }
+  if (timeline === published) {
+    timeline = timeline.slice()
+    timelinesBySession.set(sessionId, timeline)
+  }
+  return timeline
+}
+
+function ensureMutableTasks(sessionId: string) {
+  let tasks = cachedSubagentTasks.get(sessionId)
+  const published = publishedSubagentTasks.get(sessionId)
+  if (!tasks) {
+    tasks = []
+    cachedSubagentTasks.set(sessionId, tasks)
+    return tasks
+  }
+  if (tasks === published) {
+    tasks = tasks.slice()
+    cachedSubagentTasks.set(sessionId, tasks)
+  }
+  return tasks
+}
+
+function writeSession(sessionId: string, info: SessionInfo) {
+  if (cachedSessions === sessionsSnapshot) cachedSessions = new Map(cachedSessions)
+  cachedSessions.set(sessionId, info)
+  sessionsDirty = true
+}
+
+function writeLatestMessage(sessionId: string, entry: TimelineEntry) {
+  if (cachedLatestMessages === latestMessagesSnapshot) {
+    cachedLatestMessages = new Map(cachedLatestMessages)
+  }
+  cachedLatestMessages.set(sessionId, entry)
+  latestMessagesDirty = true
+}
+
+function ensureMutableStageStatuses() {
+  if (cachedStageStatuses === stageStatusesSnapshot) {
+    cachedStageStatuses = new Map(cachedStageStatuses)
+  }
+  stageStatusesDirty = true
+  return cachedStageStatuses
+}
+
+function writeLlmNotice(notice: LlmRuntimeNotice) {
+  if (llmNotices === llmNoticesSnapshot) llmNotices = new Map(llmNotices)
+  llmNotices.set(notice.sessionId, notice)
+  llmNoticesDirty = true
+}
+
+function clearLlmNotices() {
+  if (llmNotices.size === 0) return
+  llmNotices = new Map()
+  llmNoticesDirty = true
+}
+
+function markTimelineDirty(sessionId: string) {
+  timelineDirty = true
+  dirtySessionTimelines.add(sessionId)
 }
 
 function notifyStoreListeners() {
   // 历史补发结束后一次性展示；实时事件按帧合并，避免连续重排和滚动。
   if (monitorInitialSyncPending || notificationPending || storeListeners.size === 0) return
   notificationPending = true
-  requestAnimationFrame(() => {
+  const flush = () => {
     notificationPending = false
     if (monitorInitialSyncPending) return
     publishSnapshots()
     storeListeners.forEach((listener) => listener())
-  })
+  }
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush)
+  else queueMicrotask(flush)
 }
 
 function shouldKeepMonitorActive() {
@@ -217,47 +342,70 @@ function shouldKeepMonitorActive() {
 }
 
 function appendTimelineEntry(entry: TimelineEntry) {
-  cachedTimeline = insertTimelineEntry(cachedTimeline, entry)
-  timelinesBySession.set(
-    entry.sessionId,
-    insertTimelineEntry(timelinesBySession.get(entry.sessionId) ?? emptyTimeline, entry)
-  )
+  const appendedAtEnd = insertTimelineEntry(ensureMutableTimeline(), entry)
+  insertTimelineEntry(ensureMutableSessionTimeline(entry.sessionId), entry)
   indexTimelineEntry(entry)
-  // 只在追加实时事件时裁剪；向上翻页插入的旧条目不能刚加载就被挤掉。
-  if (cachedTimeline.length > MAX_TIMELINE_ENTRIES && cachedTimeline.at(-1) === entry) {
-    const removed = cachedTimeline[0]
-    removeTimelineEntries(removed.sessionId, (item) => item === removed)
-    // 被裁掉的条目仍在后端账本里，可以再次向上翻页取回。
-    const state = historyStates.get(removed.sessionId)
-    if (state && !state.hasMore) historyStates.set(removed.sessionId, { ...state, hasMore: true })
+  markTimelineDirty(entry.sessionId)
+  // 实时追加时丢掉最旧的头部；前插历史时丢掉远离视口的最新尾部。
+  trimTimelineToCap(!appendedAtEnd)
+}
+
+/** 合并后严格裁到上限。丢掉头部时，被裁掉的旧条目仍可再次向上翻页取回。 */
+function trimTimelineToCap(dropTail: boolean) {
+  const overflow = cachedTimeline.length - MAX_TIMELINE_ENTRIES
+  if (overflow <= 0) return
+  const removed = dropTail
+    ? cachedTimeline.splice(cachedTimeline.length - overflow, overflow)
+    : cachedTimeline.splice(0, overflow)
+  detachRemovedEntries(removed, !dropTail)
+}
+
+function detachRemovedEntries(removed: TimelineEntry[], reopenHistory: boolean) {
+  if (removed.length === 0) return
+  const bySession = new Map<string, Set<TimelineEntry>>()
+  for (const entry of removed) {
+    const bucket = bySession.get(entry.sessionId) ?? new Set<TimelineEntry>()
+    bucket.add(entry)
+    bySession.set(entry.sessionId, bucket)
+    forgetTimelineEntry(entry)
   }
+  for (const [sessionId, bucket] of bySession) {
+    filterInPlace(ensureMutableSessionTimeline(sessionId), (item) => !bucket.has(item))
+    markTimelineDirty(sessionId)
+    if (!reopenHistory) continue
+    const state = historyStates.get(sessionId)
+    if (state && !state.hasMore) historyStates.set(sessionId, { ...state, hasMore: true })
+  }
+}
+
+function forgetTimelineEntry(entry: TimelineEntry) {
+  entriesById.delete(entry.id)
+  const key = getEntryLookupKey(entry)
+  if (!key) return
+  const index = isMessageEntry(entry) ? messageEntryIds : mutableEntryIds
+  if (index.get(key) === entry.id) index.delete(key)
 }
 
 /** 从时间线和各索引中移除某个聊天流里满足条件的条目。 */
 function removeTimelineEntries(sessionId: string, shouldRemove: (entry: TimelineEntry) => boolean) {
   const sessionTimeline = timelinesBySession.get(sessionId)
   if (!sessionTimeline) return
-  const removed = new Set(sessionTimeline.filter(shouldRemove))
-  if (removed.size === 0) return
-  cachedTimeline = cachedTimeline.filter((item) => !removed.has(item))
-  timelinesBySession.set(
-    sessionId,
-    sessionTimeline.filter((item) => !removed.has(item))
-  )
-  for (const entry of removed) {
-    entriesById.delete(entry.id)
-    const key = getEntryLookupKey(entry)
-    if (key) {
-      const index = isMessageEntry(entry) ? messageEntryIds : mutableEntryIds
-      if (index.get(key) === entry.id) index.delete(key)
-    }
-  }
+  const removed = sessionTimeline.filter(shouldRemove)
+  if (removed.length === 0) return
+  const removedSet = new Set(removed)
+  filterInPlace(ensureMutableTimeline(), (item) => !removedSet.has(item))
+  filterInPlace(ensureMutableSessionTimeline(sessionId), (item) => !removedSet.has(item))
+  for (const entry of removed) forgetTimelineEntry(entry)
+  markTimelineDirty(sessionId)
 }
 
 /** 正常实时事件直接追加；回放乱序时二分插入，不为每条事件重排全部历史。 */
 function insertTimelineEntry(timeline: TimelineEntry[], entry: TimelineEntry) {
   const last = timeline.at(-1)
-  if (!last || compareTimelineEntries(last, entry) <= 0) return [...timeline, entry]
+  if (!last || compareTimelineEntries(last, entry) <= 0) {
+    timeline.push(entry)
+    return true
+  }
   let low = 0
   let high = timeline.length
   while (low < high) {
@@ -265,7 +413,8 @@ function insertTimelineEntry(timeline: TimelineEntry[], entry: TimelineEntry) {
     if (compareTimelineEntries(timeline[mid], entry) <= 0) low = mid + 1
     else high = mid
   }
-  return [...timeline.slice(0, low), entry, ...timeline.slice(low)]
+  timeline.splice(low, 0, entry)
+  return false
 }
 
 function isMessageEntry(entry: TimelineEntry) {
@@ -295,20 +444,21 @@ function indexTimelineEntry(entry: TimelineEntry) {
   if (isMessageEntry(entry)) {
     const latest = cachedLatestMessages.get(entry.sessionId)
     if (!latest || latest.id === entry.id || compareTimelineEntries(latest, entry) < 0) {
-      cachedLatestMessages = new Map(cachedLatestMessages).set(entry.sessionId, entry)
+      writeLatestMessage(entry.sessionId, entry)
     }
   }
 }
 
 /** 只替换所属会话的数组，其他会话保留引用，详情订阅不会被无关更新唤醒。 */
 function replaceTimelineEntry(existing: TimelineEntry, updated: TimelineEntry) {
-  const next = cachedTimeline.slice()
-  next[next.indexOf(existing)] = updated
-  cachedTimeline = next
-  const sessionTimeline = timelinesBySession.get(existing.sessionId)!.slice()
-  sessionTimeline[sessionTimeline.indexOf(existing)] = updated
-  timelinesBySession.set(existing.sessionId, sessionTimeline)
+  const timeline = ensureMutableTimeline()
+  const timelineIndex = timeline.indexOf(existing)
+  if (timelineIndex >= 0) timeline[timelineIndex] = updated
+  const sessionTimeline = ensureMutableSessionTimeline(existing.sessionId)
+  const sessionIndex = sessionTimeline.indexOf(existing)
+  if (sessionIndex >= 0) sessionTimeline[sessionIndex] = updated
   indexTimelineEntry(updated)
+  markTimelineDirty(existing.sessionId)
 }
 
 function getTimelineEntrySequence(entry: TimelineEntry) {
@@ -373,11 +523,11 @@ function updateSessionInfo(
   const focusSessionIds = Array.isArray(dataRecord.focus_session_ids)
     ? dataRecord.focus_session_ids.filter((id): id is string => typeof id === 'string')
     : undefined
-  const next = new Map(cachedSessions)
-  const existing = next.get(sessionId)
+  const existing = cachedSessions.get(sessionId)
+  let info: SessionInfo
 
   if (event.type === 'session.start' || !existing) {
-    next.set(sessionId, {
+    info = {
       sessionId,
       focusSessionIds,
       sessionName: resolveSessionDisplayName({
@@ -393,9 +543,9 @@ function updateSessionInfo(
       platform,
       lastActivity: Math.max(existing?.lastActivity ?? 0, timestamp),
       eventCount: (existing?.eventCount ?? 0) + increment,
-    })
+    }
   } else {
-    next.set(sessionId, {
+    info = {
       ...existing,
       focusSessionIds: focusSessionIds ?? existing.focusSessionIds,
       sessionName: resolveSessionDisplayName({
@@ -411,10 +561,10 @@ function updateSessionInfo(
       platform: platform ?? existing.platform,
       lastActivity: Math.max(existing.lastActivity, timestamp),
       eventCount: existing.eventCount + increment,
-    })
+    }
   }
 
-  cachedSessions = next
+  writeSession(sessionId, info)
 }
 
 function updateStageStatus(event: MaisakaMonitorEvent) {
@@ -431,7 +581,7 @@ function updateStageStatus(event: MaisakaMonitorEvent) {
     if (!Array.isArray(rawEntries)) {
       return
     }
-    const next = new Map(cachedStageStatuses)
+    const next = ensureMutableStageStatuses()
     for (const rawEntry of rawEntries) {
       if (!rawEntry || typeof rawEntry !== 'object') {
         continue
@@ -439,10 +589,14 @@ function updateStageStatus(event: MaisakaMonitorEvent) {
       const status = toStageStatusInfo(rawEntry as Record<string, unknown>)
       if (status) {
         applyStatusIfFresh(next, status)
-        updateSessionInfo({ type: 'stage.status', data: rawEntry }, status.sessionId, status.updatedAt, false)
+        updateSessionInfo(
+          { type: 'stage.status', data: rawEntry },
+          status.sessionId,
+          status.updatedAt,
+          false
+        )
       }
     }
-    cachedStageStatuses = next
     return
   }
 
@@ -451,9 +605,7 @@ function updateStageStatus(event: MaisakaMonitorEvent) {
     if (!status) {
       return
     }
-    const next = new Map(cachedStageStatuses)
-    applyStatusIfFresh(next, status)
-    cachedStageStatuses = next
+    applyStatusIfFresh(ensureMutableStageStatuses(), status)
     return
   }
 
@@ -463,9 +615,7 @@ function updateStageStatus(event: MaisakaMonitorEvent) {
     if (!sessionId) {
       return
     }
-    const next = new Map(cachedStageStatuses)
-    next.delete(sessionId)
-    cachedStageStatuses = next
+    ensureMutableStageStatuses().delete(sessionId)
   }
 }
 
@@ -502,7 +652,7 @@ function updateTimelineMessageContent(event: MaisakaMonitorEvent, sessionId: str
     // 历史裁剪不清除侧栏摘要；迟到的识图结果仍须更新该群保留的最新消息。
     const latest = cachedLatestMessages.get(sessionId)
     if (latest && (latest.data as unknown as Record<string, unknown>).message_id === messageId) {
-      cachedLatestMessages = new Map(cachedLatestMessages).set(sessionId, {
+      writeLatestMessage(sessionId, {
         ...latest,
         data: { ...latest.data, content, reply_to: replyTo, media } as TimelineEntry['data'],
       })
@@ -538,9 +688,9 @@ function updateLatestSubagentTask(
     }
   }
   if (index < 0) return
-  const nextTasks = tasks.slice()
-  nextTasks[index] = update(tasks[index])
-  cachedSubagentTasks = new Map(cachedSubagentTasks).set(sessionId, nextTasks)
+  const nextTasks = ensureMutableTasks(sessionId)
+  nextTasks[index] = update(nextTasks[index])
+  dirtySubagentSessions.add(sessionId)
 }
 
 /** 子代理事件只累积成任务状态，供右侧栏展示，不进入主时间线。 */
@@ -562,11 +712,12 @@ function applySubagentEvent(event: MaisakaMonitorEvent, sessionId: string) {
       conclusion: '',
       errorMessage: '',
     }
-    const tasks = [...(cachedSubagentTasks.get(sessionId) ?? emptySubagentTasks), task]
-    cachedSubagentTasks = new Map(cachedSubagentTasks).set(
-      sessionId,
-      tasks.slice(-MAX_SUBAGENT_TASKS_PER_SESSION)
-    )
+    const tasks = ensureMutableTasks(sessionId)
+    tasks.push(task)
+    if (tasks.length > MAX_SUBAGENT_TASKS_PER_SESSION) {
+      tasks.splice(0, tasks.length - MAX_SUBAGENT_TASKS_PER_SESSION)
+    }
+    dirtySubagentSessions.add(sessionId)
     return
   }
 
@@ -653,7 +804,7 @@ function recordSubagentEvent(event: MaisakaMonitorEvent, sessionId: string) {
   const log = subagentLogs.get(sessionId) ?? []
   if (log.length === 0 || eventId > idOf(log[log.length - 1])) {
     log.push(event)
-    if (log.length > MAX_SUBAGENT_LOG_EVENTS) log.shift()
+    if (log.length > MAX_SUBAGENT_LOG_EVENTS) log.splice(0, log.length - MAX_SUBAGENT_LOG_EVENTS)
     subagentLogs.set(sessionId, log)
     applySubagentLogEvent(event, sessionId)
     return
@@ -661,9 +812,10 @@ function recordSubagentEvent(event: MaisakaMonitorEvent, sessionId: string) {
   const insertAt = log.findIndex((item) => idOf(item) >= eventId)
   if (idOf(log[insertAt]) === eventId) return
   log.splice(insertAt, 0, event)
-  const next = new Map(cachedSubagentTasks)
-  next.delete(sessionId)
-  cachedSubagentTasks = next
+  if (log.length > MAX_SUBAGENT_LOG_EVENTS) log.splice(0, log.length - MAX_SUBAGENT_LOG_EVENTS)
+  subagentLogs.set(sessionId, log)
+  cachedSubagentTasks.delete(sessionId)
+  dirtySubagentSessions.add(sessionId)
   for (const item of log) applySubagentLogEvent(item, sessionId)
 }
 
@@ -671,12 +823,14 @@ function recordSubagentEvent(event: MaisakaMonitorEvent, sessionId: string) {
 function stopStaleSubagentTasks(sessionId: string, timestamp: number) {
   const tasks = cachedSubagentTasks.get(sessionId)
   if (!tasks?.some((task) => task.status === 'running')) return
-  cachedSubagentTasks = new Map(cachedSubagentTasks).set(
-    sessionId,
-    tasks.map((task) =>
-      task.status === 'running' ? { ...task, status: 'stopped', finishedAt: timestamp } : task
-    )
-  )
+  const nextTasks = ensureMutableTasks(sessionId)
+  for (let index = 0; index < nextTasks.length; index += 1) {
+    const task = nextTasks[index]
+    if (task.status === 'running') {
+      nextTasks[index] = { ...task, status: 'stopped', finishedAt: timestamp }
+    }
+  }
+  dirtySubagentSessions.add(sessionId)
 }
 
 function handleMonitorEvent(event: MaisakaMonitorEvent) {
@@ -706,6 +860,8 @@ function handleMonitorEvent(event: MaisakaMonitorEvent) {
     )
     for (const replayEvent of events) applyMonitorEvent(replayEvent)
     updateStageStatus(event)
+    // 阶段快照是“此刻”的完整状态，此前补发的模型错误不能继续覆盖它。
+    clearLlmNotices()
     monitorInitialSyncPending = false
     if (cachedSelectedSession !== null) loadSessionHistory(cachedSelectedSession, 'latest')
     notifyStoreListeners()
@@ -732,8 +888,45 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
   }
   if (eventId !== null && eventId > maxObservedEventId) maxObservedEventId = eventId
 
+  if (event.type === 'llm.retry') {
+    writeLlmNotice({
+      sessionId,
+      groupId: typeof event.data.group_id === 'string' ? event.data.group_id : null,
+      userId: typeof event.data.user_id === 'string' ? event.data.user_id : null,
+      platform: typeof event.data.platform === 'string' ? event.data.platform : undefined,
+      kind: 'retry',
+      detail: event.data.reason,
+      attempt: event.data.attempt,
+      maxAttempts: event.data.max_attempts,
+      taskName: event.data.task_name,
+      requestType: event.data.request_type,
+      timestamp,
+      replayed: Boolean(event.data.replayed),
+    })
+  } else if (event.type === 'llm.error') {
+    writeLlmNotice({
+      sessionId,
+      groupId: typeof event.data.group_id === 'string' ? event.data.group_id : null,
+      userId: typeof event.data.user_id === 'string' ? event.data.user_id : null,
+      platform: typeof event.data.platform === 'string' ? event.data.platform : undefined,
+      kind: 'error',
+      detail: event.data.message,
+      attempt: 0,
+      maxAttempts: 0,
+      taskName: event.data.task_name,
+      requestType: event.data.request_type,
+      timestamp,
+      replayed: Boolean(event.data.replayed),
+    })
+  }
+
   if (event.type === 'stage.status' || event.type === 'stage.removed') {
     updateStageStatus(event)
+    if (event.type === 'stage.removed' && llmNotices.has(sessionId)) {
+      if (llmNotices === llmNoticesSnapshot) llmNotices = new Map(llmNotices)
+      llmNotices.delete(sessionId)
+      llmNoticesDirty = true
+    }
     updateSessionInfo(event, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
 
     notifyStoreListeners()
@@ -757,14 +950,16 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
   }
 
   if (
-    event.type === 'planner.progress' || event.type === 'planner.finalized' ||
+    event.type === 'planner.progress' ||
+    event.type === 'planner.finalized' ||
     (event.type === 'flow.step' && dataRecord.step === 'context.trimmed')
   ) {
     const cycleId = dataRecord.cycle_id
     const runId = dataRecord.run_id
-    const key = event.type === 'flow.step'
-      ? [sessionId, runId, cycleId, 'context.trimmed']
-      : [sessionId, runId, cycleId]
+    const key =
+      event.type === 'flow.step'
+        ? [sessionId, runId, cycleId, 'context.trimmed']
+        : [sessionId, runId, cycleId]
     const entryId = mutableEntryIds.get(JSON.stringify(key))
     const existing = entryId ? entriesById.get(entryId) : undefined
     if (existing) {
@@ -866,7 +1061,7 @@ function applySessionsSnapshot(snapshot: SessionsSnapshotEvent) {
       )
     }
     const info = cachedSessions.get(sessionId)!
-    cachedSessions = new Map(cachedSessions).set(sessionId, {
+    writeSession(sessionId, {
       ...info,
       eventCount: summary.event_count,
       lastActivity: Math.max(info.lastActivity, summary.last_activity),
@@ -891,7 +1086,7 @@ function applySessionsSnapshot(snapshot: SessionsSnapshotEvent) {
       // 已有同一条或更新的摘要时保留，它可能带着后续的识图结果。
       const latest = cachedLatestMessages.get(sessionId)
       if (!latest || compareTimelineEntries(latest, entry) < 0) {
-        cachedLatestMessages = new Map(cachedLatestMessages).set(sessionId, entry)
+        writeLatestMessage(sessionId, entry)
       }
     }
   }
@@ -1092,6 +1287,7 @@ function clearTimeline() {
   cachedSessions = new Map()
   cachedStageStatuses = new Map()
   cachedSubagentTasks = new Map()
+  llmNotices = new Map()
   cachedSelectedSession = null
   pendingReplayEvents = []
   countedEventIds.clear()
@@ -1100,6 +1296,17 @@ function clearTimeline() {
   historyStates.clear()
   staleBoundaries.clear()
   historyGeneration += 1
+  dirtySessionTimelines.clear()
+  dirtySubagentSessions.clear()
+  publishedSessionTimelines.clear()
+  publishedSubagentTasks.clear()
+  allTimelineSnapshot = emptyTimeline
+  sessionsDirty = true
+  stageStatusesDirty = true
+  latestMessagesDirty = true
+  llmNoticesDirty = true
+  timelineDirty = true
+  selectedSessionDirty = true
   // 清空之前的事件不再随翻页或概要恢复。
   clearedThroughEventId = maxObservedEventId
   notifyStoreListeners()
@@ -1108,72 +1315,132 @@ function clearTimeline() {
 function setSelectedSession(sessionId: string | null) {
   if (cachedSelectedSession === sessionId) return
   cachedSelectedSession = sessionId
+  selectedSessionDirty = true
   if (sessionId !== null) loadSessionHistory(sessionId, 'latest')
   notifyStoreListeners()
 }
 
-function getSessionSnapshot() {
-  const historyState = cachedSelectedSession ? getHistoryState(cachedSelectedSession) : undefined
-  return {
-    historyLoading: historyState?.loading ?? false,
-    // 尚未同步最新一页时还不能向上翻页。
-    hasMoreHistory: Boolean(historyState?.loaded && historyState.hasMore),
-    loadOlderHistory,
-    timeline: cachedSelectedSession
-      ? (timelinesBySession.get(cachedSelectedSession) ?? emptyTimeline)
-      : cachedTimeline,
-    selectedSession: cachedSelectedSession,
-    selectedStageStatus: cachedSelectedSession
-      ? cachedStageStatuses.get(cachedSelectedSession)
-      : undefined,
-    subagentTasks: cachedSelectedSession
-      ? (cachedSubagentTasks.get(cachedSelectedSession) ?? emptySubagentTasks)
-      : emptySubagentTasks,
-    clearTimeline,
+let sessionSnapshot = {
+  historyLoading: false,
+  // 尚未同步最新一页时还不能向上翻页。
+  hasMoreHistory: false,
+  loadOlderHistory,
+  timeline: emptyTimeline,
+  selectedSession: null as string | null,
+  selectedStageStatus: undefined as StageStatusInfo | undefined,
+  subagentTasks: emptySubagentTasks,
+  clearTimeline,
+}
+let overviewSnapshot = {
+  sessions: sessionsSnapshot,
+  stageStatuses: stageStatusesSnapshot,
+  latestMessages: latestMessagesSnapshot,
+  llmNotices: llmNoticesSnapshot,
+  selectedSession: null as string | null,
+  connected: cachedConnected,
+  setSelectedSession,
+}
+let fullSnapshot = { ...overviewSnapshot, ...sessionSnapshot, allTimeline: allTimelineSnapshot }
+
+function publishTimelineSnapshots() {
+  if (!timelineDirty) return
+  for (const sessionId of dirtySessionTimelines) {
+    const timeline = timelinesBySession.get(sessionId)
+    if (timeline && timeline.length > 0) publishedSessionTimelines.set(sessionId, timeline)
+    else publishedSessionTimelines.delete(sessionId)
   }
+  dirtySessionTimelines.clear()
+  allTimelineSnapshot = cachedTimeline.length > 0 ? cachedTimeline : emptyTimeline
+  timelineDirty = false
 }
 
-function getOverviewSnapshot() {
-  return {
-    sessions: cachedSessions,
-    stageStatuses: cachedStageStatuses,
-    latestMessages: cachedLatestMessages,
-    selectedSession: cachedSelectedSession,
-    connected: cachedConnected,
-    setSelectedSession,
+function publishSubagentSnapshots() {
+  if (dirtySubagentSessions.size === 0) return
+  for (const sessionId of dirtySubagentSessions) {
+    const tasks = cachedSubagentTasks.get(sessionId)
+    if (tasks && tasks.length > 0) publishedSubagentTasks.set(sessionId, tasks)
+    else publishedSubagentTasks.delete(sessionId)
   }
+  dirtySubagentSessions.clear()
 }
 
-let sessionSnapshot = getSessionSnapshot()
-let overviewSnapshot = getOverviewSnapshot()
-let fullSnapshot = { ...overviewSnapshot, ...sessionSnapshot, allTimeline: cachedTimeline }
-
-/** 摘要可以全局更新；当前会话的时间线/阶段未变时，保持详情快照引用不变。 */
+/** 仅在脏切片上生成新的外层快照；未变化的切片保持原引用。 */
 function publishSnapshots() {
-  const nextSession = getSessionSnapshot()
-  if (
-    nextSession.timeline !== sessionSnapshot.timeline ||
-    nextSession.selectedSession !== sessionSnapshot.selectedSession ||
-    nextSession.selectedStageStatus !== sessionSnapshot.selectedStageStatus ||
-    nextSession.historyLoading !== sessionSnapshot.historyLoading ||
-    nextSession.hasMoreHistory !== sessionSnapshot.hasMoreHistory ||
-    nextSession.subagentTasks !== sessionSnapshot.subagentTasks
-  ) {
-    sessionSnapshot = nextSession
+  if (sessionsDirty) {
+    sessionsSnapshot = cachedSessions
+    sessionsDirty = false
   }
-
-  const nextOverview = getOverviewSnapshot()
-  if (
-    nextOverview.sessions !== overviewSnapshot.sessions ||
-    nextOverview.stageStatuses !== overviewSnapshot.stageStatuses ||
-    nextOverview.latestMessages !== overviewSnapshot.latestMessages ||
-    nextOverview.selectedSession !== overviewSnapshot.selectedSession ||
-    nextOverview.connected !== overviewSnapshot.connected
-  ) {
-    overviewSnapshot = nextOverview
+  if (stageStatusesDirty) {
+    stageStatusesSnapshot = cachedStageStatuses
+    stageStatusesDirty = false
   }
+  if (latestMessagesDirty) {
+    latestMessagesSnapshot = cachedLatestMessages
+    latestMessagesDirty = false
+  }
+  if (llmNoticesDirty) {
+    llmNoticesSnapshot = llmNotices
+    llmNoticesDirty = false
+  }
+  publishTimelineSnapshots()
+  publishSubagentSnapshots()
 
-  fullSnapshot = { ...overviewSnapshot, ...sessionSnapshot, allTimeline: cachedTimeline }
+  const historyState = cachedSelectedSession ? getHistoryState(cachedSelectedSession) : undefined
+  const historyLoading = historyState?.loading ?? false
+  const hasMoreHistory = Boolean(historyState?.loaded && historyState.hasMore)
+  const timeline = cachedSelectedSession
+    ? (publishedSessionTimelines.get(cachedSelectedSession) ?? emptyTimeline)
+    : allTimelineSnapshot
+  const selectedStageStatus = cachedSelectedSession
+    ? stageStatusesSnapshot.get(cachedSelectedSession)
+    : undefined
+  const subagentTasks = cachedSelectedSession
+    ? (publishedSubagentTasks.get(cachedSelectedSession) ?? emptySubagentTasks)
+    : emptySubagentTasks
+  const sessionChanged =
+    selectedSessionDirty ||
+    timeline !== sessionSnapshot.timeline ||
+    cachedSelectedSession !== sessionSnapshot.selectedSession ||
+    selectedStageStatus !== sessionSnapshot.selectedStageStatus ||
+    historyLoading !== sessionSnapshot.historyLoading ||
+    hasMoreHistory !== sessionSnapshot.hasMoreHistory ||
+    subagentTasks !== sessionSnapshot.subagentTasks
+  selectedSessionDirty = false
+  if (sessionChanged) {
+    sessionSnapshot = {
+      historyLoading,
+      hasMoreHistory,
+      loadOlderHistory,
+      timeline,
+      selectedSession: cachedSelectedSession,
+      selectedStageStatus,
+      subagentTasks,
+      clearTimeline,
+    }
+  }
+  if (subagentTasks !== subagentTasksHookSnapshot) subagentTasksHookSnapshot = subagentTasks
+
+  const overviewChanged =
+    sessionsSnapshot !== overviewSnapshot.sessions ||
+    stageStatusesSnapshot !== overviewSnapshot.stageStatuses ||
+    latestMessagesSnapshot !== overviewSnapshot.latestMessages ||
+    llmNoticesSnapshot !== overviewSnapshot.llmNotices ||
+    cachedSelectedSession !== overviewSnapshot.selectedSession ||
+    cachedConnected !== overviewSnapshot.connected
+  if (overviewChanged) {
+    overviewSnapshot = {
+      sessions: sessionsSnapshot,
+      stageStatuses: stageStatusesSnapshot,
+      latestMessages: latestMessagesSnapshot,
+      llmNotices: llmNoticesSnapshot,
+      selectedSession: cachedSelectedSession,
+      connected: cachedConnected,
+      setSelectedSession,
+    }
+  }
+  if (overviewChanged || sessionChanged || fullSnapshot.allTimeline !== allTimelineSnapshot) {
+    fullSnapshot = { ...overviewSnapshot, ...sessionSnapshot, allTimeline: allTimelineSnapshot }
+  }
 }
 
 function subscribeMonitorStore(listener: () => void) {
@@ -1200,6 +1467,13 @@ export function useMaisakaMonitorOverview() {
 /** 其他群的事件继续入库和更新摘要，但不会触发当前详情重渲染。 */
 export function useMaisakaMonitorSession() {
   return useSyncExternalStore(subscribeMonitorStore, readSessionSnapshot)
+}
+
+const readSubagentTasksSnapshot = () => subagentTasksHookSnapshot
+
+/** 只订阅当前会话的子代理任务，时间线更新不会唤醒侧栏开关。 */
+export function useSubagentTasks() {
+  return useSyncExternalStore(subscribeMonitorStore, readSubagentTasksSnapshot)
 }
 
 export function useMaisakaMonitor() {

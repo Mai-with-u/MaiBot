@@ -11,7 +11,8 @@ const Progress = React.forwardRef<
 >(({ className, value, max = 100, ...props }, ref) => {
   const { style, enabled, transitions } = useMotion()
   const limit = Number.isFinite(max) && max > 0 ? max : 100
-  const progress = typeof value === 'number' && Number.isFinite(value) ? Math.min(limit, Math.max(0, value)) : null
+  const progress =
+    typeof value === 'number' && Number.isFinite(value) ? Math.min(limit, Math.max(0, value)) : null
   const offsetPercent = progress === null ? null : 100 - (progress / limit) * 100
   const modernSpring = style === 'modern' && enabled && offsetPercent !== null
 
@@ -38,7 +39,9 @@ const Progress = React.forwardRef<
         <ProgressPrimitive.Indicator
           data-dashboard-progress-indicator="true"
           className="bg-primary h-full w-full flex-1 transition-transform duration-[var(--motion-duration-normal)] ease-[var(--motion-ease)]"
-          style={offsetPercent === null ? undefined : { transform: `translateX(-${offsetPercent}%)` }}
+          style={
+            offsetPercent === null ? undefined : { transform: `translateX(-${offsetPercent}%)` }
+          }
         />
       )}
     </ProgressPrimitive.Root>

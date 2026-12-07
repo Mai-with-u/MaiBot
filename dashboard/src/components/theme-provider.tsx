@@ -51,10 +51,7 @@ function shouldSyncRemoteWebUIStyle(): boolean {
   return !window.location.pathname.startsWith('/auth')
 }
 
-export function ThemeProvider({
-  children,
-  defaultTheme = 'system',
-}: ThemeProviderProps) {
+export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProviderProps) {
   const { host, authenticated } = useHostRuntime()
   const settingsAvailable = host && authenticated
   const styleSaveChainRef = useRef<Promise<unknown>>(Promise.resolve())
@@ -65,7 +62,10 @@ export function ThemeProvider({
   const [themeConfig, setThemeConfig] = useState<UserThemeConfig>(() => loadThemeConfig())
   const [dashboardStylePreview, setDashboardStylePreview] = useState<DashboardStyle | null>(null)
   const displayedThemeConfig = useMemo(
-    () => dashboardStylePreview === null ? themeConfig : { ...themeConfig, dashboardStyle: dashboardStylePreview },
+    () =>
+      dashboardStylePreview === null
+        ? themeConfig
+        : { ...themeConfig, dashboardStyle: dashboardStylePreview },
     [themeConfig, dashboardStylePreview]
   )
   const [systemThemeTick, setSystemThemeTick] = useState(0)
@@ -101,7 +101,9 @@ export function ThemeProvider({
     }
 
     root.dataset.dashboardStyle = dashboardStyle
-    root.dataset.colorfulIcons = String(displayedThemeConfig.styleConfig?.millennium?.colorfulIcons === true)
+    root.dataset.colorfulIcons = String(
+      displayedThemeConfig.styleConfig?.millennium?.colorfulIcons === true
+    )
     applyMillenniumFonts(loadMillenniumFont(), loadMillenniumCjkFont())
     root.dataset.retroTextureStyle = futureRetroConfig.textureStyle
     root.style.setProperty('--retro-paper-warmth', `${futureRetroConfig.paperWarmth}%`)
@@ -140,7 +142,11 @@ export function ThemeProvider({
   }, [])
 
   const loadRemoteWebUIStyle = useCallback(async () => {
-    if (!settingsAvailable || !shouldSyncRemoteWebUIStyle() || pendingWebUIStyleRef.current !== null) {
+    if (
+      !settingsAvailable ||
+      !shouldSyncRemoteWebUIStyle() ||
+      pendingWebUIStyleRef.current !== null
+    ) {
       return
     }
 
@@ -152,35 +158,57 @@ export function ThemeProvider({
     }
   }, [applyRemoteWebUIStyle, settingsAvailable])
 
-  const persistRemoteWebUIStyle = useCallback(async (style: DashboardStyle) => {
-    if (!settingsAvailable || !shouldSyncRemoteWebUIStyle()) {
-      return
-    }
+  const persistRemoteWebUIStyle = useCallback(
+    async (style: DashboardStyle) => {
+      if (!settingsAvailable || !shouldSyncRemoteWebUIStyle()) {
+        return
+      }
 
-    const webuiStyle = dashboardStyleToConfigValue(style)
-    pendingWebUIStyleRef.current = webuiStyle
+      const webuiStyle = dashboardStyleToConfigValue(style)
+      pendingWebUIStyleRef.current = webuiStyle
 
-    try {
-      const request = styleSaveChainRef.current.catch(() => undefined).then(() => saveWebUIStyle(webuiStyle))
-      styleSaveChainRef.current = request
-      await request
-    } catch (error) {
-      console.warn('保存 WebUI 风格配置失败:', error)
-    } finally {
-      if (pendingWebUIStyleRef.current === webuiStyle) pendingWebUIStyleRef.current = null
-    }
-  }, [settingsAvailable])
+      try {
+        const request = styleSaveChainRef.current
+          .catch(() => undefined)
+          .then(() => saveWebUIStyle(webuiStyle))
+        styleSaveChainRef.current = request
+        await request
+      } catch (error) {
+        console.warn('保存 WebUI 风格配置失败:', error)
+      } finally {
+        if (pendingWebUIStyleRef.current === webuiStyle) pendingWebUIStyleRef.current = null
+      }
+    },
+    [settingsAvailable]
+  )
+
+  const remoteStyleRequestRef = useRef<Promise<void> | null>(null)
+  const requestRemoteWebUIStyle = useCallback(() => {
+    if (remoteStyleRequestRef.current) return remoteStyleRequestRef.current
+    const request = loadRemoteWebUIStyle().finally(() => {
+      if (remoteStyleRequestRef.current === request) remoteStyleRequestRef.current = null
+    })
+    remoteStyleRequestRef.current = request
+    return request
+  }, [loadRemoteWebUIStyle])
 
   useEffect(() => {
-    void loadRemoteWebUIStyle()
+    void requestRemoteWebUIStyle()
 
+    let queued = false
+    const schedule = () => {
+      if (queued) return
+      queued = true
+      queueMicrotask(() => {
+        queued = false
+        void requestRemoteWebUIStyle()
+      })
+    }
     const handleFocus = () => {
-      void loadRemoteWebUIStyle()
+      schedule()
     }
     const handleVisibilityChange = () => {
-      if (!document.hidden) {
-        void loadRemoteWebUIStyle()
-      }
+      if (!document.hidden) schedule()
     }
 
     window.addEventListener('focus', handleFocus)
@@ -190,7 +218,7 @@ export function ThemeProvider({
       window.removeEventListener('focus', handleFocus)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
-  }, [loadRemoteWebUIStyle])
+  }, [requestRemoteWebUIStyle])
 
   const setTheme = useCallback((mode: Theme) => {
     localStorage.setItem(THEME_STORAGE_KEYS.MODE, mode)

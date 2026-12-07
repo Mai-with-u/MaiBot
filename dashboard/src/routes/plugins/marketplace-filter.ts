@@ -10,7 +10,7 @@ export interface MarketplaceFilters {
 export function filterMarketplacePlugins(
   plugins: PluginInfo[],
   { searchQuery, pluginTypeFilter, showCompatibleOnly }: MarketplaceFilters,
-  checkPluginCompatibility: (plugin: PluginInfo) => boolean,
+  checkPluginCompatibility: (plugin: PluginInfo) => boolean
 ): PluginInfo[] {
   const query = searchQuery.toLowerCase()
   return plugins.filter((plugin) => {
@@ -19,7 +19,16 @@ export function filterMarketplacePlugins(
     if (!manifest || plugin.source === 'local') return false
     if (pluginTypeFilter !== 'all' && getPluginType(plugin) !== pluginTypeFilter) return false
     if (showCompatibleOnly && !checkPluginCompatibility(plugin)) return false
-    return query === '' || [plugin.id, manifest.id, manifest.name, manifest.author?.name, manifest.description, ...manifest.keywords]
-      .some((value) => value?.toLowerCase().includes(query))
+    return (
+      query === '' ||
+      [
+        plugin.id,
+        manifest.id,
+        manifest.name,
+        manifest.author?.name,
+        manifest.description,
+        ...manifest.keywords,
+      ].some((value) => value?.toLowerCase().includes(query))
+    )
   })
 }

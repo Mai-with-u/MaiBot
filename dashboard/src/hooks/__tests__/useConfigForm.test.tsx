@@ -27,11 +27,14 @@ function makeWrapper() {
 
 const seed = (config: RawConfig): Draft => ({ value: config.config?.section?.value ?? 0 })
 
-function renderConfigForm(overrides: {
-  loadConfig?: () => Promise<RawConfig>
-  loadSchema?: () => Promise<Schema>
-} = {}) {
-  const loadConfig = overrides.loadConfig ?? vi.fn(async () => ({ config: { section: { value: 1 } } }))
+function renderConfigForm(
+  overrides: {
+    loadConfig?: () => Promise<RawConfig>
+    loadSchema?: () => Promise<Schema>
+  } = {}
+) {
+  const loadConfig =
+    overrides.loadConfig ?? vi.fn(async () => ({ config: { section: { value: 1 } } }))
   return renderHook(
     () =>
       useConfigForm<Draft, RawConfig, Schema>({
@@ -40,7 +43,7 @@ function renderConfigForm(overrides: {
         loadSchema: overrides.loadSchema,
         seed,
       }),
-    { wrapper: makeWrapper() },
+    { wrapper: makeWrapper() }
   )
 }
 
@@ -113,20 +116,111 @@ describe('useConfigForm', () => {
   })
 
   it('提供 loadSchema 时暴露 schema，且 schema 失败不阻塞草稿', async () => {
-    const okSchema = renderConfigForm({ loadSchema: vi.fn(async () => ({ nested: { section: { fields: ['a'] } } })) })
-    await waitFor(() => expect(okSchema.result.current.schema).toEqual({ nested: { section: { fields: ['a'] } } }))
+    const okSchema = renderConfigForm({
+      loadSchema: vi.fn(async () => ({ nested: { section: { fields: ['a'] } } })),
+    })
+    await waitFor(() =>
+      expect(okSchema.result.current.schema).toEqual({ nested: { section: { fields: ['a'] } } })
+    )
     expect(okSchema.result.current.draft).toEqual({ value: 1 })
 
     // schema 失败：草稿仍 seed 成功
-    const failSchema = renderConfigForm({ loadSchema: vi.fn(async () => { throw new Error('schema 挂了') }) })
+    const failSchema = renderConfigForm({
+      loadSchema: vi.fn(async () => {
+        throw new Error('schema 挂了')
+      }),
+    })
     await waitFor(() => expect(failSchema.result.current.draft).toEqual({ value: 1 }))
     expect(failSchema.result.current.schema).toBeUndefined()
   })
 
   it('config 加载失败时 error 暴露、草稿保持 undefined', async () => {
-    const loadConfig = vi.fn(async () => { throw new Error('config 挂了') })
+    const loadConfig = vi.fn(async () => {
+      throw new Error('config 挂了')
+    })
     const { result } = renderConfigForm({ loadConfig })
     await waitFor(() => expect(result.current.error).toBeTruthy())
     expect(result.current.draft).toBeUndefined()
+  })
+
+  it('未编辑与 reset 后引用短路，无关重渲染不重复序列化草稿', async () => {
+    const stringifySpy = vi.spyOn(JSON, 'stringify')
+    const countDraftSerializations = () =>
+      stringifySpy.mock.calls.filter(
+        ([arg]) => typeof arg === 'object' && arg !== null && !Array.isArray(arg)
+      ).length
+
+    const { result, rerender } = renderConfigForm()
+    await waitFor(() => expect(result.current.draft).toEqual({ value: 1 }))
+
+    const callsAfterSeed = countDraftSerializations()
+    rerender()
+    rerender()
+    expect(result.current.isDirty).toBe(false)
+    expect(countDraftSerializations()).toBe(callsAfterSeed)
+
+    act(() => result.current.setDraft({ value: 42 }))
+    expect(result.current.isDirty).toBe(true)
+    const callsAfterEdit = countDraftSerializations()
+
+    rerender()
+    rerender()
+    expect(countDraftSerializations()).toBe(callsAfterEdit)
+
+    act(() => result.current.reset())
+    expect(result.current.isDirty).toBe(false)
+    const callsAfterReset = countDraftSerializations()
+    rerender()
+    expect(countDraftSerializations()).toBe(callsAfterReset)
+    stringifySpy.mockRestore()
+  })
+
+  it('属性测试：随机编辑、回写等值对象、reset 与 reload 始终满足脏状态等价不变量', async () => {
+    let serverValue = 10
+    const loadConfig = vi.fn(async () => ({ config: { section: { value: serverValue } } }))
+    const { result, rerender } = renderConfigForm({ loadConfig })
+    await waitFor(() => expect(result.current.draft).toEqual({ value: 10 }))
+
+    let rngState = 0x5f3759df
+    const nextRand = () => {
+      rngState = (Math.imul(rngState, 1664525) + 1013904223) >>> 0
+      return rngState
+    }
+
+    let expectedClean = 10
+    let expectedDraft = 10
+    let expectedCalls = 1
+
+    for (let step = 0; step < 120; step += 1) {
+      const op = nextRand() % 5
+      if (op === 0) {
+        const candidate = (nextRand() % 7) + 8
+        expectedDraft = candidate
+        act(() => result.current.setDraft({ value: candidate }))
+      } else if (op === 1) {
+        expectedDraft = expectedClean
+        act(() => result.current.setDraft({ value: expectedClean }))
+      } else if (op === 2) {
+        expectedDraft = expectedClean
+        act(() => result.current.reset())
+      } else if (op === 3) {
+        rerender()
+      } else {
+        const nextServer = (nextRand() % 20) + 1
+        serverValue = nextServer
+        expectedClean = nextServer
+        expectedDraft = nextServer
+        expectedCalls += 1
+        act(() => result.current.reload())
+        await waitFor(() => {
+          expect(loadConfig).toHaveBeenCalledTimes(expectedCalls)
+          expect(result.current.draft).toEqual({ value: expectedClean })
+          expect(result.current.isDirty).toBe(false)
+        })
+      }
+
+      expect(result.current.draft).toEqual({ value: expectedDraft })
+      expect(result.current.isDirty).toBe(expectedDraft !== expectedClean)
+    }
   })
 })

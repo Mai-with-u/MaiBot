@@ -1,5 +1,8 @@
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
+
+from maibot_sdk.context import PluginContext
 
 import logging
 
@@ -13,10 +16,10 @@ from src.plugins.built_in.qq_official_adapter.settings import AdapterSettings
 def adapter():
     plugin = QQOfficialAdapterPlugin()
     plugin._plugin_config_instance = AdapterSettings()
-    plugin._set_context(SimpleNamespace(
+    plugin._set_context(cast(PluginContext, SimpleNamespace(
         logger=logging.getLogger("qq-management-test"),
         message=SimpleNamespace(get_by_id=AsyncMock()),
-    ))
+    )))
     plugin._ready = True
     plugin._id_map = {"group": {"group-openid": "123"}, "user": {"user-openid": "456"}}
     plugin._api_post = AsyncMock(return_value={})

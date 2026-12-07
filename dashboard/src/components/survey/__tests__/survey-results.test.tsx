@@ -9,7 +9,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { SurveyResults } from '../survey-results'
 import * as surveyApi from '@/lib/survey-api'
-import type { StoredSubmission, SurveyConfig, SurveyStats, SurveyStatsResponse } from '@/types/survey'
+import type {
+  StoredSubmission,
+  SurveyConfig,
+  SurveyStats,
+  SurveyStatsResponse,
+} from '@/types/survey'
 
 // 打桩问卷 API，避免真实网络请求
 vi.mock('@/lib/survey-api', () => ({

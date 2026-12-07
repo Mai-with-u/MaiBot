@@ -2,7 +2,7 @@
 
 from base64 import b64encode
 from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Union
 
 from sqlalchemy import func
 from sqlmodel import col, select
@@ -22,7 +22,7 @@ _DESCRIPTION_LIMIT = 4096
 _MAX_IMAGE_BYTES = (MAX_FRAME_SIZE - 65536) // 4 * 3
 
 
-def _query(kind: ImageType) -> Select[Tuple[int, str, str, str]]:
+def _query(kind: ImageType) -> Union[Select[int, str, Any, str], Select[None, str, Any, str]]:
     statement = select(
         Images.id,
         Images.image_hash,
@@ -59,9 +59,9 @@ def _list(kind: ImageType, cursor: int, limit: int) -> Dict[str, Any]:
     statement = _query(kind).where(col(Images.id) > cursor).order_by(col(Images.id)).limit(limit + 1)
     with get_db_session() as session:
         rows = session.exec(statement).all()
-    items = [_metadata(kind, row.image_hash, row.description, row.full_path) for row in rows[:limit]]
+    items = [_metadata(kind, row[1], row[2], row[3]) for row in rows[:limit]]
     key = "emojis" if kind == ImageType.EMOJI else "images"
-    next_cursor = rows[limit - 1].id if len(rows) > limit else None
+    next_cursor = rows[limit - 1][0] if len(rows) > limit else None
     return {"success": True, key: items, "count": len(items), "next_cursor": next_cursor}
 
 
@@ -90,7 +90,7 @@ def _get(kind: ImageType, operation: str, args: Dict[str, Any]) -> Dict[str, Any
     if row is None:
         return {"success": True, key: None}
 
-    relative = _relative_path(kind, row.full_path)
+    relative = _relative_path(kind, row[3])
     if operation == "get_relative_path":
         return {"success": True, key: relative}
     path = resolve_stored_image_path(relative)
@@ -104,7 +104,7 @@ def _get(kind: ImageType, operation: str, args: Dict[str, Any]) -> Dict[str, Any
         return {"success": True, key: None}
     if len(data) > _MAX_IMAGE_BYTES:
         raise ValueError("单张图片编码后超出插件 RPC 单帧预算")
-    item = _metadata(kind, row.image_hash, row.description, row.full_path)
+    item = _metadata(kind, row[1], row[2], row[3])
     item["base64"] = b64encode(data).decode("ascii")
     return {"success": True, key: item}
 

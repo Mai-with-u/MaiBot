@@ -9,6 +9,14 @@ PLANNER_EVENTS = {"planner.progress", "planner.finalized"}
 IDENTITY_FIELDS = {"session_id", "run_id", "cycle_id"}
 
 
+def _strip_data_urls(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _strip_data_urls(item) for key, item in value.items() if key != "data_url"}
+    if isinstance(value, list):
+        return [_strip_data_urls(item) for item in value]
+    return value
+
+
 def project_planner_snapshot(payload: Dict[str, Any]) -> Dict[str, Any]:
     """监控只传展示字段；完整请求和工具详情保留在账本与推理记录中。"""
 
@@ -25,7 +33,10 @@ def project_planner_snapshot(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
         for tool in payload["tools"]
     ]
-    return projected
+    cleaned = _strip_data_urls(projected)
+    if not isinstance(cleaned, dict):
+        raise TypeError("Planner 快照投影结果必须是字典")
+    return cleaned
 
 
 class PlannerDeltaEncoder:

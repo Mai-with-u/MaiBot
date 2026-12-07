@@ -8,7 +8,7 @@ on:
   delete:
   # GITHUB_TOKEN pushes do not trigger another push workflow.
   workflow_run:
-    workflows: ['Publish MaiBot', 'Prepare Main Release', 'Publish WebUI Dist', 'Update Dashboard Dependency', 'Ruff']
+    workflows: ['Publish MaiBot', 'Prepare Main Release']
     types: [completed]
   schedule:
     - cron: '30 7,18 * * *'

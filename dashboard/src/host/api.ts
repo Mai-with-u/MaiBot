@@ -15,7 +15,15 @@ export interface HostBot {
   initialization_error: string | null
   desired_state: 'running' | 'stopped'
   restart_policy: 'on-failure' | 'never'
-  status: 'starting' | 'migrating' | 'running' | 'stopping' | 'stopped' | 'exited' | 'failed' | 'crash_loop'
+  status:
+    | 'starting'
+    | 'migrating'
+    | 'running'
+    | 'stopping'
+    | 'stopped'
+    | 'exited'
+    | 'failed'
+    | 'crash_loop'
   /** Worker 上报的阶段说明，例如数据迁移进度。 */
   detail: string
   pid: number | null
@@ -50,33 +58,75 @@ export interface CommonSettings {
   revision: string
   webui: Record<string, string | number | boolean | string[]>
 }
-export const saveWebUIStyle = (webui_style: number) => hostApi.patch<CommonSettings>('/api/host/settings/appearance', { body: { webui_style }, headers: mutationHeaders })
-export const getCommonSettings = () => hostApi.get<CommonSettings>('/api/host/settings', { cache: 'no-store' })
-export const saveCommonSettings = (body: CommonSettings) => hostApi.put<CommonSettings>('/api/host/settings', { body, headers: mutationHeaders })
+export const saveWebUIStyle = (webui_style: number) =>
+  hostApi.patch<CommonSettings>('/api/host/settings/appearance', {
+    body: { webui_style },
+    headers: mutationHeaders,
+  })
+export const getCommonSettings = () =>
+  hostApi.get<CommonSettings>('/api/host/settings', { cache: 'no-store' })
+export const saveCommonSettings = (body: CommonSettings) =>
+  hostApi.put<CommonSettings>('/api/host/settings', { body, headers: mutationHeaders })
 
-export const renameHostBot = (id: string, name: string) => hostApi.patch(`/api/host/bots/${id}`, { body: { name }, headers: mutationHeaders })
-export const cloneHostBot = (id: string, name: string) => hostApi.post(`/api/host/bots/${id}/clone`, { body: { name }, headers: mutationHeaders, signal: AbortSignal.timeout(1_800_000) })
-export const archiveHostBot = (id: string) => hostApi.delete<{ directory: string }>(`/api/host/bots/${id}`, { headers: mutationHeaders, signal: AbortSignal.timeout(180_000) })
+export const renameHostBot = (id: string, name: string) =>
+  hostApi.patch(`/api/host/bots/${id}`, { body: { name }, headers: mutationHeaders })
+export const cloneHostBot = (id: string, name: string) =>
+  hostApi.post(`/api/host/bots/${id}/clone`, {
+    body: { name },
+    headers: mutationHeaders,
+    signal: AbortSignal.timeout(1_800_000),
+  })
+export const archiveHostBot = (id: string) =>
+  hostApi.delete<{ directory: string }>(`/api/host/bots/${id}`, {
+    headers: mutationHeaders,
+    signal: AbortSignal.timeout(180_000),
+  })
 export interface HostUpdateCheck {
-  local: { version: string; commit?: string; blocker?: string }
-  latest_commit?: string
-  latest_version?: string
+  local: {
+    version: string
+    commit?: string | null
+    blocker?: string | null
+    deployment_type?: string
+  }
+  latest_commit?: string | null
+  latest_version?: string | null
+  behind?: number
+  update_available?: boolean
   can_apply: boolean
   blocker_messages: string[]
 }
 export interface HostUpdateStatus {
   busy: boolean
   local: { version: string }
-  last_result: { success: boolean; error: string; rollback_error: string; started_at: number; finished_at: number; to_version: string } | null
+  last_result: {
+    success: boolean
+    error: string
+    rollback_error: string
+    started_at: number
+    finished_at: number
+    to_version: string
+  } | null
 }
-export const getHostUpdate = () => hostApi.get<HostUpdateStatus>('/api/host/maintenance/update', { cache: 'no-store', signal: AbortSignal.timeout(10_000) })
+export const getHostUpdate = () =>
+  hostApi.get<HostUpdateStatus>('/api/host/maintenance/update', {
+    cache: 'no-store',
+    signal: AbortSignal.timeout(10_000),
+  })
 export const HOST_UPDATE_CHECK_EVENT = 'maibot-host-update-check'
 export async function checkHostUpdate(): Promise<HostUpdateCheck> {
-  const result = await hostApi.post<HostUpdateCheck>('/api/host/maintenance/update/check', { headers: mutationHeaders, signal: AbortSignal.timeout(120_000) })
+  const result = await hostApi.post<HostUpdateCheck>('/api/host/maintenance/update/check', {
+    headers: mutationHeaders,
+    signal: AbortSignal.timeout(120_000),
+  })
   window.dispatchEvent(new CustomEvent(HOST_UPDATE_CHECK_EVENT, { detail: result }))
   return result
 }
-export const applyHostUpdate = (target: string) => hostApi.post('/api/host/maintenance/update', { body: { target }, headers: mutationHeaders, signal: AbortSignal.timeout(600_000) })
+export const applyHostUpdate = (target: string) =>
+  hostApi.post('/api/host/maintenance/update', {
+    body: { target },
+    headers: mutationHeaders,
+    signal: AbortSignal.timeout(600_000),
+  })
 
 let selectionStorageKey = 'maibot-selected-bot'
 let listRequest: Promise<HostBotList> | null = null

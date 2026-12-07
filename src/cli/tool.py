@@ -23,25 +23,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             subparser.add_argument("--host-only", action="store_true", help="启动宿主与 WebUI，跳过 Bot 自动启动")
     # run 的父进程只加载标准库，避免更新期间持有被替换的扩展模块。
     if argv and argv[0] == "host":
-        from src.host.cli import add_host_command, run_host_command
+        from src.host.cli import add_host_command
 
         add_host_command(commands)
     else:
         commands.add_parser("host", help="管理工作区内的 Bot")
     if argv and argv[0] == "person-migrate":
-        from .person_migration import add_person_migration_command, run_person_migration
+        from .person_migration import add_person_migration_command
 
         add_person_migration_command(commands)
     else:
         commands.add_parser("person-migrate", help="停机合并人物数据")
     args = parser.parse_args(argv)
     if args.command == "person-migrate":
+        from .person_migration import run_person_migration
+
         try:
             return run_person_migration(args)
         except (RuntimeError, ValueError, OSError) as exc:
             parser.error(str(exc))
     if args.command == "host":
         # host 子命令使用工作区路径，单 Bot 的配置在独立进程中加载。
+        from src.host.cli import run_host_command
+
         return run_host_command(args, parser)
     directory = args.directory.expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)

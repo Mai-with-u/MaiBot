@@ -244,11 +244,15 @@
     color: var(--retro-paper);
     background: var(--retro-rust);
   }
-  :root[data-dashboard-style='future-retro'] [data-board-tone='1'] [data-board-module-label='true'] {
+  :root[data-dashboard-style='future-retro']
+    [data-board-tone='1']
+    [data-board-module-label='true'] {
     color: var(--retro-ink);
     background: color-mix(in srgb, var(--retro-gold) 82%, var(--retro-paper));
   }
-  :root[data-dashboard-style='future-retro'] [data-board-tone='2'] [data-board-module-label='true'] {
+  :root[data-dashboard-style='future-retro']
+    [data-board-tone='2']
+    [data-board-module-label='true'] {
     background: color-mix(in srgb, var(--retro-rust) 55%, var(--retro-gold));
   }
   :root[data-dashboard-style='future-retro'] [data-board-module-code='true'] {

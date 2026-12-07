@@ -1,0 +1,232 @@
+name: Python CI
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+  push:
+    branches:
+      - dev
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: python-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  UV_INDEX: https://pypi.org/simple
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  changes:
+    name: Detect Python & Windows Changes
+    runs-on: ubuntu-24.04
+    outputs:
+      python: ${{ steps.filter.outputs.python }}
+      windows: ${{ steps.filter.outputs.windows }}
+      pytest_matrix: ${{ steps.filter.outputs.pytest_matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 2 }}
+          persist-credentials: false
+
+      - name: Check changed paths and build test matrix
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          PYTHON_CHANGED="false"
+          WINDOWS_CHANGED="false"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            PYTHON_CHANGED="true"
+            WINDOWS_CHANGED="true"
+          else
+            if [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [[ ! "$PUSH_BEFORE" =~ ^0+$ ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              CHANGED=$(git -c core.quotepath=false diff --name-only "$PUSH_BEFORE" HEAD)
+            else
+              CHANGED=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD 2>/dev/null || true)
+            fi
+            if [ "$EVENT_NAME" = "push" ]; then
+              PYTHON_CHANGED="true"
+            elif printf '%s\n' "$CHANGED" | grep -E '(^|/)(pyproject\.toml|requirements\.txt|uv\.lock|pyrightconfig\.json|\.?ruff\.toml|setup\.py|MANIFEST\.in|\.pre-commit-config\.yaml)$|\.py$|^(src|prompts|locales|config|pytests|scripts|\.github/scripts)/|^\.github/workflows/python-ci\.yml$' > /dev/null; then
+              PYTHON_CHANGED="true"
+            fi
+
+            if [ -z "$CHANGED" ] && [ "$EVENT_NAME" = "push" ]; then
+              WINDOWS_CHANGED="true"
+            elif printf '%s\n' "$CHANGED" | grep -E '^(src/host/|src/desktop_pet/|src/plugin_runtime/|src/services/statistics_cache_files\.py$|src/config/|src/common/paths\.py$|src/cli/|pyproject\.toml$|requirements\.txt$|pytests/test_host_windows_job_and_archive\.py$|pytests/plugin_runtime/test_desktop_pet_clipboard\.py$|pytests/webui/test_plugin_webui_extensions\.py$|pytests/webui/test_statistics_cache_files\.py$|pytests/config_test/|pytests/platform_io/|\.github/workflows/python-ci\.yml$)' > /dev/null; then
+              WINDOWS_CHANGED="true"
+            fi
+          fi
+
+          MATRIX="[]"
+          if [ "$PYTHON_CHANGED" = "true" ] && [ "$WINDOWS_CHANGED" = "true" ]; then
+            MATRIX='[{"name":"Linux Full","os":"ubuntu-24.04","suite":"full"},{"name":"Windows Smoke","os":"windows-latest","suite":"windows-smoke"}]'
+          elif [ "$PYTHON_CHANGED" = "true" ]; then
+            MATRIX='[{"name":"Linux Full","os":"ubuntu-24.04","suite":"full"}]'
+          elif [ "$WINDOWS_CHANGED" = "true" ]; then
+            MATRIX='[{"name":"Windows Smoke","os":"windows-latest","suite":"windows-smoke"}]'
+          fi
+
+          echo "python=${PYTHON_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "windows=${WINDOWS_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "pytest_matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+
+  lint-and-deps:
+    name: Lint, Format Regression & Dependency Sync
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Check pyproject.toml and requirements.txt sync
+        run: uv run --isolated --no-project --with packaging python .github/scripts/check_dependencies_sync.py
+
+      - name: Run Ruff Check (No Fix)
+        uses: astral-sh/ruff-action@v3
+        with:
+          version: "0.15.11"
+          args: "check --output-format=github"
+
+      - name: Run Ruff Format Regression Check (PR only)
+        if: github.event_name == 'pull_request'
+        # checkout 默认检出 PR 合并提交；第一父提交才是该次合并实际使用的目标基线。
+        run: python .github/scripts/check_ruff_format_regressions.py --baseline-ref 'HEAD^1'
+
+  typecheck:
+    name: Pyright Typecheck
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache Pyright npm package
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: pyright-1.1.410-${{ runner.os }}
+
+      - name: Install project and dev dependencies
+        run: uv sync --group dev
+
+      - name: Run Pyright
+        run: npx --yes pyright@1.1.410
+
+  pytest:
+    name: Pytest (${{ matrix.name }})
+    needs: changes
+    if: needs.changes.outputs.pytest_matrix != '[]'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.pytest_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+          cache-suffix: ${{ matrix.os }}
+
+      - name: Install project and dev dependencies
+        run: uv sync --group dev
+
+      - name: Run full pytest suite (Linux)
+        if: matrix.suite == 'full'
+        run: uv run pytest -q pytests/ .github/scripts/
+
+      - name: Run Windows-sensitive test suite
+        if: matrix.suite == 'windows-smoke'
+        run: |
+          uv run pytest -q `
+            pytests/test_host_windows_job_and_archive.py `
+            pytests/plugin_runtime/test_desktop_pet_clipboard.py `
+            pytests/webui/test_plugin_webui_extensions.py `
+            pytests/webui/test_statistics_cache_files.py `
+            pytests/config_test `
+            pytests/platform_io
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify CLI entrypoint on Windows
+        if: matrix.suite == 'windows-smoke'
+        run: |
+          uv run maibot --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run maibot --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  python-ci:
+    name: Python CI
+    needs: [changes, lint-and-deps, typecheck, pytest]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify required Python CI jobs
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          LINT_RESULT: ${{ needs.lint-and-deps.result }}
+          TYPECHECK_RESULT: ${{ needs.typecheck.result }}
+          PYTEST_RESULT: ${{ needs.pytest.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} lint-and-deps=${LINT_RESULT} typecheck=${TYPECHECK_RESULT} pytest=${PYTEST_RESULT}"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "路径变更检测失败" >&2
+            exit 1
+          fi
+          for result in "$LINT_RESULT" "$TYPECHECK_RESULT" "$PYTEST_RESULT"; do
+            if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+              echo "Python CI 子任务未通过: $result" >&2
+              exit 1
+            fi
+          done

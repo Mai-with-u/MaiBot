@@ -12,10 +12,11 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from sys import path as sys_path
-from typing import Any, List, Sequence
+from typing import Any, List, Sequence, cast
 
 import argparse
 import asyncio
+import io
 import json
 import sys
 
@@ -25,7 +26,7 @@ ROOT_PATH = Path(__file__).resolve().parents[2]
 if str(ROOT_PATH) not in sys_path:
     sys_path.insert(0, str(ROOT_PATH))
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(errors="replace")
+    cast(io.TextIOWrapper, sys.stdout).reconfigure(errors="replace")
 
 from src.common.data_models.llm_service_data_models import LLMGenerationOptions  # noqa: E402
 from src.services.llm_service import LLMServiceClient  # noqa: E402
