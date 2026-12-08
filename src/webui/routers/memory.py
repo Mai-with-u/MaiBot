@@ -3539,18 +3539,17 @@ def _find_person_ids_by_identity_keyword(keyword: str) -> list[str]:
 
 
 async def _profile_list_covering(minimum: int) -> dict:
-    """把画像列表从固定 200 条放宽到能覆盖全部摘要。"""
+    """把画像列表从首轮窗口一次性放宽到上限，避免指数倍增重复查库。"""
 
     fetch_limit = max(minimum, 1)
     payload = await _profile_list(fetch_limit)
-    while (
+    if (
         isinstance(payload, dict)
         and isinstance(payload.get("items"), list)
         and len(payload["items"]) >= fetch_limit
         and fetch_limit < _PROFILE_SEARCH_LIST_CAP
     ):
-        fetch_limit = min(fetch_limit * 2, _PROFILE_SEARCH_LIST_CAP)
-        payload = await _profile_list(fetch_limit)
+        payload = await _profile_list(_PROFILE_SEARCH_LIST_CAP)
     return payload
 
 
@@ -3572,17 +3571,7 @@ async def _profile_search(
         )
 
     keyword = str(person_keyword or "").strip().lower()
-
-    matched_ids: list[str] = []
-    if keyword:
-        matched_ids = await asyncio.to_thread(_find_person_ids_by_identity_keyword, keyword)
-    matched_id_set = set(matched_ids)
-    if keyword:
-        payload = await _profile_list_covering(max(limit, 200))
-    else:
-        payload = await _profile_list(max(limit, 200))
-    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
-        return payload
+    matched_id_set: set[str] = set()
 
     def _matches(item: dict) -> bool:
         item_person_id = str(item.get("person_id", "") or "").strip()
@@ -3619,12 +3608,45 @@ async def _profile_search(
         ).lower()
         return keyword in haystack
 
+    if clean_person_id and _get_memory_metadata_store() is not None:
+        direct_items = await asyncio.to_thread(_load_profile_search_items, [clean_person_id])
+        return _profile_search_result(
+            [item for item in direct_items if _matches(item)],
+            limit=limit,
+            clean_person_id=clean_person_id,
+            person_keyword=person_keyword,
+            platform=platform,
+            user_id=user_id,
+        )
+
+    matched_ids: list[str] = []
+    if keyword:
+        matched_ids = await asyncio.to_thread(_find_person_ids_by_identity_keyword, keyword)
+        matched_id_set = set(matched_ids)
+        payload = await _profile_list_covering(max(limit, 200))
+    else:
+        fetch_limit = max(limit, 200)
+        payload = await _profile_list(fetch_limit)
+        if (
+            clean_person_id
+            and isinstance(payload, dict)
+            and isinstance(payload.get("items"), list)
+            and len(payload["items"]) >= fetch_limit
+            and not any(
+                isinstance(item, dict) and str(item.get("person_id", "") or "").strip() == clean_person_id
+                for item in payload["items"]
+            )
+        ):
+            payload = await _profile_list(_PROFILE_SEARCH_LIST_CAP)
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return payload
+
     items = [item for item in payload["items"] if isinstance(item, dict) and _matches(item)]
     present = {str(item.get("person_id") or "").strip() for item in items}
     missing = [
-        person_id
-        for person_id in matched_ids
-        if person_id not in present and (not clean_person_id or person_id == clean_person_id)
+        candidate_id
+        for candidate_id in matched_ids
+        if candidate_id not in present and (not clean_person_id or candidate_id == clean_person_id)
     ]
     if missing and _get_memory_metadata_store() is not None:
         items.extend(await asyncio.to_thread(_load_profile_search_items, missing))

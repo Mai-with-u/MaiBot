@@ -920,6 +920,90 @@ def test_webui_memory_profile_search_resolves_platform_user_id(client: TestClien
     ]
 
 
+def test_webui_memory_profile_search_finds_person_id_beyond_recent_window(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    store = MetadataStore(data_dir=tmp_path / "profile-search-id")
+    store.connect()
+    try:
+        connection = store.get_connection()
+        now = 1_720_000_000.0
+        connection.execute(
+            """
+            INSERT INTO person_profile_snapshots (
+                person_id, profile_version, profile_text, evidence_ids_json,
+                fact_claim_ids_json, updated_at, source_note
+            ) VALUES (?, ?, ?, '[]', '[]', ?, 'seed')
+            """,
+            ("older-target", 1, "喜欢拿铁", now),
+        )
+        connection.executemany(
+            """
+            INSERT INTO person_profile_snapshots (
+                person_id, profile_version, profile_text, evidence_ids_json,
+                fact_claim_ids_json, updated_at, source_note
+            ) VALUES (?, 1, ?, '[]', '[]', ?, 'seed')
+            """,
+            [(f"recent-{index}", f"画像 {index}", now + index + 1) for index in range(205)],
+        )
+        connection.commit()
+
+        monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+        monkeypatch.setattr(
+            memory_router_module,
+            "_get_person_identities",
+            lambda person_ids: {
+                "older-target": {
+                    "person_name": "TargetUser",
+                    "user_nickname": "小T",
+                    "group_cardname_list": ["群里的T"],
+                }
+            },
+        )
+        spy = _patch_admin(monkeypatch, "profile_admin", [])
+
+        response = client.get("/api/webui/memory/profiles/search", params={"person_id": "older-target"})
+        assert response.status_code == 200
+        assert [item["person_id"] for item in response.json()["items"]] == ["older-target"]
+        assert response.json()["items"][0]["person_name"] == "TargetUser"
+
+        filtered = client.get(
+            "/api/webui/memory/profiles/search",
+            params={"person_id": "older-target", "person_keyword": "群里的T"},
+        )
+        assert filtered.status_code == 200
+        assert [item["person_id"] for item in filtered.json()["items"]] == ["older-target"]
+        assert spy.calls == []
+    finally:
+        store.close()
+
+
+def test_webui_memory_profile_list_covering_expands_without_exponential_loops(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    requested_limits: list[int] = []
+    all_items = [
+        {"person_id": f"person-{index}", "profile_text": "拿铁" if index == 850 else "白水"}
+        for index in range(900)
+    ]
+
+    async def fake_profile_list(limit: int):
+        requested_limits.append(limit)
+        return {"success": True, "items": all_items[:limit]}
+
+    monkeypatch.setattr(memory_router_module, "_find_person_ids_by_identity_keyword", lambda _kw: [])
+    monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
+
+    response = client.get("/api/webui/memory/profiles/search", params={"person_keyword": "拿铁"})
+
+    assert response.status_code == 200
+    assert [item["person_id"] for item in response.json()["items"]] == ["person-850"]
+    assert requested_limits == [200, memory_router_module._PROFILE_SEARCH_LIST_CAP]
+
+
 @pytest.mark.parametrize(
     ("params", "resolve_id", "admin_kwargs", "exact_kwargs", "expect_name"),
     [

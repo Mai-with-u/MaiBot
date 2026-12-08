@@ -409,12 +409,12 @@ def _numeric_json_stems(session_dir: Path) -> tuple[int, ...]:
 
     try:
         directory_stat = session_dir.stat()
+        if not S_ISDIR(directory_stat.st_mode):
+            return ()
+        # dir_token 用同一次 stat 的 st_size。文件数或最新文件名都要再扫目录，命中时不能扫。
+        return _cached_numeric_stems(str(session_dir), directory_stat.st_mtime_ns, directory_stat.st_size)
     except OSError:
         return ()
-    if not S_ISDIR(directory_stat.st_mode):
-        return ()
-    # dir_token 用同一次 stat 的 st_size。文件数或最新文件名都要再扫目录，命中时不能扫。
-    return _cached_numeric_stems(str(session_dir), directory_stat.st_mtime_ns, directory_stat.st_size)
 
 
 @lru_cache(maxsize=2048)
@@ -2440,8 +2440,11 @@ def _cached_tool_call_ids(file_path_str: str, mtime_ns: int, size: int) -> froze
 
 
 def _tool_call_ids_in_head(file_path: Path) -> frozenset[str]:
-    file_stat = file_path.stat()
-    return _cached_tool_call_ids(str(file_path), file_stat.st_mtime_ns, file_stat.st_size)
+    try:
+        file_stat = file_path.stat()
+        return _cached_tool_call_ids(str(file_path), file_stat.st_mtime_ns, file_stat.st_size)
+    except OSError:
+        return frozenset()
 
 
 def _find_tool_call_record_stem(session_dir: Path, source_timestamp: int, pending_call_ids: set[str]) -> dict[str, str]:
