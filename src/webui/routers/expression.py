@@ -1263,16 +1263,19 @@ def get_expression_list(
                 if not chat_ids:
                     return ExpressionListResponse(success=True, total=0, page=page, page_size=page_size, data=[])
 
-        list_filters = dict(
-            search=search,
-            chat_id=chat_id,
-            chat_ids=chat_ids,
-            include_legacy=include_legacy,
-            visible_chat_ids=visible_chat_ids,
-            valid_expression_chat_ids=valid_expression_chat_ids,
-            review_filter=review_filter,
-        )
-        statement = apply_expression_list_query(select(Expression), **list_filters)
+        def apply_list_filters(statement: Any) -> Any:
+            return apply_expression_list_query(
+                statement,
+                search=search,
+                chat_id=chat_id,
+                chat_ids=chat_ids,
+                include_legacy=include_legacy,
+                visible_chat_ids=visible_chat_ids,
+                valid_expression_chat_ids=valid_expression_chat_ids,
+                review_filter=review_filter,
+            )
+
+        statement = apply_list_filters(select(Expression))
 
         # 在分页前按所选时间排序，空时间统一放在最后，并用 ID 保证分页稳定。
         sort_column = col(Expression.create_time) if sort_by.startswith("created") else col(Expression.last_active_time)
@@ -1282,7 +1285,7 @@ def get_expression_list(
 
         with get_db_session() as session:
             expressions = session.exec(statement).all()
-            count_statement = apply_expression_list_query(select(Expression.id), **list_filters)
+            count_statement = apply_list_filters(select(Expression.id))
             total = count_expressions(session, count_statement)
             chat_names = resolve_chat_display_names([expr.session_id or "" for expr in expressions], session)
             data = [expression_to_response(expr, session, chat_names) for expr in expressions]
@@ -1847,8 +1850,16 @@ def get_review_list(
         ReviewListResponse: 审核列表响应。
     """
     try:
-        review_filters = dict(filter_type=filter_type, search=search, chat_id=chat_id, exclude_ids=exclude_ids)
-        statement = apply_review_list_query(select(Expression), **review_filters)
+        def apply_review_filters(statement: Any) -> Any:
+            return apply_review_list_query(
+                statement,
+                filter_type=filter_type,
+                search=search,
+                chat_id=chat_id,
+                exclude_ids=exclude_ids,
+            )
+
+        statement = apply_review_filters(select(Expression))
 
         if order != "random":
             # 排序：创建时间倒序
@@ -1858,7 +1869,7 @@ def get_review_list(
             )
 
         with get_db_session() as session:
-            count_statement = apply_review_list_query(select(Expression.id), **review_filters)
+            count_statement = apply_review_filters(select(Expression.id))
             total = count_expressions(session, count_statement)
 
             offset = (
