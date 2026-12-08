@@ -79,19 +79,53 @@ vi.mock('../modelProvider/ProviderForm', async (importActual) => {
   }
 })
 
+function provider(
+  name: string,
+  extra: Partial<{ base_url: string; api_key: string; client_type: string }> = {}
+) {
+  return {
+    name,
+    base_url: 'https://api.openai.com/v1',
+    api_key: 'sk-x',
+    client_type: 'openai',
+    ...extra,
+  }
+}
+
+type ModelConfigFixture = ReturnType<typeof baseConfig> & { _warnings?: string[] }
+
+function makeMockModelConfig(
+  overrides: Partial<{
+    models: ModelConfigFixture['models']
+    api_providers: ModelConfigFixture['api_providers']
+    model_task_config: ModelConfigFixture['model_task_config']
+    _warnings: string[]
+  }> = {}
+): ModelConfigFixture {
+  const base = baseConfig()
+  return {
+    ...base,
+    ...overrides,
+    models: overrides.models ?? base.models,
+    api_providers: overrides.api_providers ?? base.api_providers,
+    model_task_config: overrides.model_task_config ?? base.model_task_config,
+  }
+}
+
+function useLoadedModelConfig(config: unknown, schema?: unknown) {
+  vi.mocked(configApi.getModelConfigCached).mockResolvedValue(config as never)
+  vi.mocked(configApi.getModelConfig).mockResolvedValue(config as never)
+  if (schema !== undefined) {
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schema as never)
+  }
+}
+
 function baseConfig() {
   return {
     models: [
       { model_type: 'llm', name: 'gpt-4', model_identifier: 'gpt-4', api_provider: 'openai' },
     ],
-    api_providers: [
-      {
-        name: 'openai',
-        base_url: 'https://api.openai.com/v1',
-        api_key: 'sk-x',
-        client_type: 'openai',
-      },
-    ],
+    api_providers: [provider('openai')],
     model_task_config: {
       replyer: { model_list: ['gpt-4'] },
       embedding: { model_list: ['old-embed-model'] },
@@ -109,6 +143,24 @@ function baseSchema() {
       },
     },
   }
+}
+
+function ollamaAndOpenAiConfig() {
+  return makeMockModelConfig({
+    models: [
+      { model_type: 'llm', name: 'gpt-4', model_identifier: 'gpt-4', api_provider: 'openai' },
+      {
+        model_type: 'llm',
+        name: 'local-model',
+        model_identifier: 'local-model',
+        api_provider: 'ollama',
+      },
+    ],
+    api_providers: [
+      ...baseConfig().api_providers,
+      provider('ollama', { base_url: 'http://127.0.0.1:11434/v1', api_key: 'local' }),
+    ],
+  })
 }
 
 function withEmbeddingModels(config = baseConfig()) {
@@ -271,32 +323,35 @@ function clickDialogAction(container: HTMLElement, name: string) {
   fireEvent.click(labeled ?? buttons[0])
 }
 
+function versionEntry(
+  overrides: Partial<configApi.ModelConfigVersionInfo> &
+    Pick<configApi.ModelConfigVersionInfo, 'id' | 'label'>
+): configApi.ModelConfigVersionInfo {
+  return {
+    created_at: 1700000000,
+    modified_at: 1700000000,
+    size: 10,
+    active: false,
+    inner_config_version: '1.17.6',
+    valid: true,
+    error: null,
+    ...overrides,
+  }
+}
+
 function extraVersions() {
   return {
     ...baseVersions(),
     versions: [
-      {
-        id: 'v1',
-        label: '夜间副本',
-        created_at: 1700000000,
-        modified_at: 1700000000,
-        size: 10,
-        active: false,
-        inner_config_version: '1.17.6',
-        valid: true,
-        error: null,
-      },
-      {
+      versionEntry({ id: 'v1', label: '夜间副本' }),
+      versionEntry({
         id: 'v-invalid',
         label: '损坏副本',
         created_at: 0,
         modified_at: 0,
-        size: 10,
-        active: false,
-        inner_config_version: '1.17.6',
         valid: false,
         error: '解析失败',
-      },
+      }),
     ],
   }
 }
@@ -308,8 +363,7 @@ beforeEach(() => {
   localStorage.removeItem('maibot-model-task-guide-dismissed')
   installPointerCaptureStub()
   vi.mocked(configApi.fetchModelClientTypes).mockResolvedValue([])
-  vi.mocked(configApi.getModelConfigCached).mockResolvedValue(baseConfig() as never)
-  vi.mocked(configApi.getModelConfig).mockResolvedValue(baseConfig() as never)
+  useLoadedModelConfig(makeMockModelConfig())
   vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(baseSchema() as never)
   vi.mocked(configApi.getModelConfigVersions).mockResolvedValue(baseVersions() as never)
   vi.mocked(expressionApi.getExpressionVectorBuildProgress).mockResolvedValue({
@@ -437,8 +491,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(config as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(config as never)
+    useLoadedModelConfig(config)
     vi.mocked(configApi.fetchModelClientTypes).mockResolvedValueOnce([mediaPlugin])
     await renderModelPage()
     await openConfigurationTab(user)
@@ -559,8 +612,7 @@ describe('ModelConfigPage 特征化', () => {
         : [],
       models: [],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(config as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(config as never)
+    useLoadedModelConfig(config)
     await renderModelPage()
     await openConfigurationTab(user)
     await user.click(document.querySelector<HTMLButtonElement>('[data-tour="add-model-button"]')!)
@@ -754,8 +806,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(deepSeekConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(deepSeekConfig as never)
+    useLoadedModelConfig(deepSeekConfig)
 
     await renderModelPage()
     await user.click(screen.getByRole('tab', { name: /^模型库/ }))
@@ -854,8 +905,7 @@ describe('ModelConfigPage 特征化', () => {
   describe('embedding 换模型警告', () => {
     beforeEach(() => {
       const config = withEmbeddingModels()
-      vi.mocked(configApi.getModelConfigCached).mockResolvedValue(config as never)
-      vi.mocked(configApi.getModelConfig).mockResolvedValue(config as never)
+      useLoadedModelConfig(config)
     })
 
     it('显示表达库进度和记忆库重建状态', async () => {
@@ -950,8 +1000,7 @@ describe('ModelConfigPage 特征化', () => {
       ...baseConfig(),
       models: [{ ...baseConfig().models[0], price_in: 2, price_out: 4, price_periods: periods }],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(timedConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(timedConfig as never)
+    useLoadedModelConfig(timedConfig)
     await renderModelPage()
     await openConfigurationTab(user)
     expect(screen.getAllByText('1 个价格时段')).toHaveLength(1)
@@ -1068,8 +1117,7 @@ describe('ModelConfigPage 特征化', () => {
       ...baseConfig(),
       models: [{ ...baseConfig().models[0], price_periods: periods }],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(timedConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(timedConfig as never)
+    useLoadedModelConfig(timedConfig)
     await renderModelPage()
     await openConfigurationTab(user)
     await user.click(within(getModelTable()).getByRole('button', { name: '编辑模型 gpt-4' }))
@@ -1096,29 +1144,7 @@ describe('ModelConfigPage 特征化', () => {
 
   it('选择左侧厂商后只显示该厂商的模型，选择全部后恢复', async () => {
     const user = userEvent.setup()
-    const filteredConfig = {
-      ...baseConfig(),
-      models: [
-        { model_type: 'llm', name: 'gpt-4', model_identifier: 'gpt-4', api_provider: 'openai' },
-        {
-          model_type: 'llm',
-          name: 'local-model',
-          model_identifier: 'local-model',
-          api_provider: 'ollama',
-        },
-      ],
-      api_providers: [
-        ...baseConfig().api_providers,
-        {
-          name: 'ollama',
-          base_url: 'http://127.0.0.1:11434/v1',
-          api_key: 'local',
-          client_type: 'openai',
-        },
-      ],
-    }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(filteredConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(filteredConfig as never)
+    useLoadedModelConfig(ollamaAndOpenAiConfig())
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1197,8 +1223,7 @@ describe('ModelConfigPage 特征化', () => {
         embedding: { model_list: [] },
       },
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(emptyConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(emptyConfig as never)
+    useLoadedModelConfig(emptyConfig)
     vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
 
     await renderModelPage()
@@ -1230,8 +1255,7 @@ describe('ModelConfigPage 特征化', () => {
       api_providers: [],
       model_task_config: { embedding: { model_list: [] } },
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(incompleteConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(incompleteConfig as never)
+    useLoadedModelConfig(incompleteConfig)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1278,8 +1302,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(configWithTwoProviders as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(configWithTwoProviders as never)
+    useLoadedModelConfig(configWithTwoProviders)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1308,8 +1331,7 @@ describe('ModelConfigPage 特征化', () => {
       ...baseConfig(),
       models: makeModels(25),
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(pagedConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(pagedConfig as never)
+    useLoadedModelConfig(pagedConfig)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1336,8 +1358,7 @@ describe('ModelConfigPage 特征化', () => {
       ...baseConfig(),
       models: makeModels(25),
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(pagedConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(pagedConfig as never)
+    useLoadedModelConfig(pagedConfig)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1366,8 +1387,7 @@ describe('ModelConfigPage 特征化', () => {
         embedding: { model_list: ['old-embed-model'] },
       },
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(invalidConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(invalidConfig as never)
+    useLoadedModelConfig(invalidConfig)
 
     await renderModelPage()
     expect(screen.getByText('模型配置需要修正')).toBeInTheDocument()
@@ -1435,28 +1455,15 @@ describe('ModelConfigPage 特征化', () => {
     const versions = {
       ...baseVersions(),
       versions: [
-        {
-          id: 'v1',
-          label: '夜间副本',
-          created_at: 1700000000,
-          modified_at: 1700000000,
-          size: 10,
-          active: false,
-          inner_config_version: '1.17.6',
-          valid: true,
-          error: null,
-        },
-        {
+        versionEntry({ id: 'v1', label: '夜间副本' }),
+        versionEntry({
           id: 'v2',
           label: '无时间副本',
           created_at: 0,
           modified_at: 0,
-          size: 10,
-          active: false,
-          inner_config_version: '1.17.6',
           valid: false,
           error: '解析失败',
-        },
+        }),
       ],
     }
     vi.mocked(configApi.getModelConfigVersions).mockResolvedValue(versions as never)
@@ -1601,8 +1608,7 @@ describe('ModelConfigPage 特征化', () => {
         embedding: { model_list: [] },
       },
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(emptyEmbeddingConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(emptyEmbeddingConfig as never)
+    useLoadedModelConfig(emptyEmbeddingConfig)
     vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
 
     await renderModelPage()
@@ -1750,8 +1756,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(configWithSpare as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(configWithSpare as never)
+    useLoadedModelConfig(configWithSpare)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1779,8 +1784,7 @@ describe('ModelConfigPage 特征化', () => {
       ...baseConfig(),
       models: makeModels(9),
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(manyModelsConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(manyModelsConfig as never)
+    useLoadedModelConfig(manyModelsConfig)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1867,8 +1871,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(deepSeekChatConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(deepSeekChatConfig as never)
+    useLoadedModelConfig(deepSeekChatConfig)
 
     await renderModelPage()
     await user.click(screen.getByRole('tab', { name: /^模型库/ }))
@@ -1914,8 +1917,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(richConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(richConfig as never)
+    useLoadedModelConfig(richConfig)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -2031,29 +2033,7 @@ describe('ModelConfigPage 特征化', () => {
 
   it('添加模型时切换厂商会清空列表，重复名称会校验失败', async () => {
     const user = userEvent.setup()
-    const twoProviderConfig = {
-      ...baseConfig(),
-      models: [
-        { model_type: 'llm', name: 'gpt-4', model_identifier: 'gpt-4', api_provider: 'openai' },
-        {
-          model_type: 'llm',
-          name: 'local-model',
-          model_identifier: 'local-model',
-          api_provider: 'ollama',
-        },
-      ],
-      api_providers: [
-        ...baseConfig().api_providers,
-        {
-          name: 'ollama',
-          base_url: 'http://127.0.0.1:11434/v1',
-          api_key: 'local',
-          client_type: 'openai',
-        },
-      ],
-    }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(twoProviderConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(twoProviderConfig as never)
+    useLoadedModelConfig(ollamaAndOpenAiConfig())
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -2085,8 +2065,7 @@ describe('ModelConfigPage 特征化', () => {
         voice: { model_list: [] },
       },
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(emptyModelsConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(emptyModelsConfig as never)
+    useLoadedModelConfig(emptyModelsConfig)
     vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
 
     await renderModelPage()
