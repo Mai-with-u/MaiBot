@@ -2428,7 +2428,7 @@ def _window_stems(stems_desc: tuple[int, ...], low: int, high: int) -> list[int]
     ascending = stems_desc[::-1]
     left = bisect.bisect_left(ascending, low)
     right = bisect.bisect_right(ascending, high)
-    return ascending[left:right]
+    return list(ascending[left:right])
 
 
 @lru_cache(maxsize=8192)
