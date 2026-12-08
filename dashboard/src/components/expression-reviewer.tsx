@@ -23,6 +23,7 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { VirtualList } from '@/components/ui/virtual-list'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
@@ -801,6 +802,138 @@ export function ExpressionReviewer({
     }
   }
 
+  /** 不超过此条数时保持原列表 DOM。jsdom 行高为 0，虚拟列表测不出可视区。 */
+  const virtualExpressions = expressions.length > 50
+
+  const renderSelectableExpression = (expr: Expression, virtual = false) => (
+                  <div
+                    key={expr.id}
+                    className={cn(
+                      'rounded-lg border p-2.5 transition-colors sm:p-3',
+                      virtual && 'mb-2',
+                      selectedIds.has(expr.id) && 'bg-accent border-primary',
+                      processingIds.has(expr.id) && 'opacity-50'
+                    )}
+                  >
+                    <div className="flex items-start gap-2 sm:gap-3">
+                      {/* 选择框 */}
+                      <Checkbox
+                        checked={selectedIds.has(expr.id)}
+                        onCheckedChange={() => toggleSelect(expr.id)}
+                        disabled={processingIds.has(expr.id)}
+                        className="mt-1"
+                      />
+
+                      {/* 内容 */}
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="grid gap-2 sm:grid-cols-2 sm:items-start">
+                          {/* 情景 */}
+                          <div className="min-w-0">
+                            <span className="text-muted-foreground text-xs">情景：</span>
+                            <p className="text-sm font-medium break-words">{expr.situation}</p>
+                          </div>
+
+                          {/* 风格 */}
+                          <div className="min-w-0">
+                            <span className="text-muted-foreground text-xs">风格：</span>
+                            <p className="text-muted-foreground text-sm break-words">
+                              {expr.style}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* 元信息 */}
+                        <div className="text-muted-foreground flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+                          <span className="tabular-nums">#{expr.id}</span>
+                          <span title={getChatName(expr)} className="max-w-24 truncate sm:max-w-32">
+                            {getChatName(expr)}
+                          </span>
+                          <span className="tabular-nums">{formatTime(expr.create_date)}</span>
+                          <div className="flex items-center gap-1">{getReviewBadge(expr)}</div>
+                        </div>
+                      </div>
+
+                      {/* 操作按钮 */}
+                      <div className="flex shrink-0 items-center gap-1">
+                        {filterType === 'unchecked' ? (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
+                              onClick={() => handleReview(expr.id, true)}
+                              disabled={processingIds.has(expr.id)}
+                              title="通过"
+                            >
+                              <CheckCircle2 className="h-4 w-4" />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                              onClick={() => handleReview(expr.id, false)}
+                              disabled={processingIds.has(expr.id)}
+                              title="拒绝"
+                            >
+                              <XCircle className="h-4 w-4" />
+                            </Button>
+                          </>
+                        ) : filterType === 'passed' ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                            onClick={() => handleReview(expr.id, false)}
+                            disabled={processingIds.has(expr.id)}
+                            title="改为拒绝"
+                          >
+                            <XCircle className="h-4 w-4" />
+                          </Button>
+                        ) : (
+                          // all 模式下显示两个按钮
+                          <>
+                            {expr.checked ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                                onClick={() => handleReview(expr.id, false)}
+                                disabled={processingIds.has(expr.id)}
+                                title="改为拒绝"
+                              >
+                                <XCircle className="h-4 w-4" />
+                              </Button>
+                            ) : (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
+                                  onClick={() => handleReview(expr.id, true)}
+                                  disabled={processingIds.has(expr.id)}
+                                  title="通过"
+                                >
+                                  <CheckCircle2 className="h-4 w-4" />
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                                  onClick={() => handleReview(expr.id, false)}
+                                  disabled={processingIds.has(expr.id)}
+                                  title="拒绝"
+                                >
+                                  <XCircle className="h-4 w-4" />
+                                </Button>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+  )
+
   const reviewerContent = (
     <div
       className={cn(
@@ -1010,177 +1143,88 @@ export function ExpressionReviewer({
             </div>
           </div>
 
-          {/* 列表区域 */}
-          <ScrollArea className="flex-1 px-4 sm:px-6">
-            {loading && expressions.length === 0 ? (
-              <div className="flex h-40 items-center justify-center">
-                <RefreshCw className="text-muted-foreground h-6 w-6 animate-spin" />
-              </div>
-            ) : expressions.length === 0 ? (
-              <div className="text-muted-foreground flex h-40 flex-col items-center justify-center">
-                <AlertCircle className="mb-2 h-8 w-8" />
-                <p>没有找到表达方式</p>
-              </div>
-            ) : (
-              <div className="space-y-2 py-2">
-                {/* 全选 */}
-                {expressions.length > 0 && (
-                  <div className="bg-muted/50 flex items-center justify-between rounded-lg px-3 py-2">
-                    <div className="flex items-center gap-2">
-                      <Checkbox
-                        checked={selectedIds.size === expressions.length && expressions.length > 0}
-                        onCheckedChange={handleSelectAll}
-                      />
-                      <span className="text-muted-foreground text-sm">
-                        {selectedIds.size === expressions.length && expressions.length > 0
-                          ? `已全选当前页 (${expressions.length} 条)`
-                          : `全选当前页 (${expressions.length} 条)`}
-                      </span>
-                    </div>
-                    {selectedIds.size > 0 && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setSelectedIds(new Set())}
-                        className="h-7 text-xs"
-                      >
-                        取消选择
-                      </Button>
-                    )}
+          {/* 列表区域。弹窗本身是定高滚动容器；超过 50 条才换成虚拟列表。 */}
+          {virtualExpressions ? (
+            <div className="flex min-h-0 flex-1 flex-col px-4 sm:px-6">
+              <div className="shrink-0 py-2">
+                <div className="bg-muted/50 flex items-center justify-between rounded-lg px-3 py-2">
+                  <div className="flex items-center gap-2">
+                    <Checkbox
+                      checked={selectedIds.size === expressions.length && expressions.length > 0}
+                      onCheckedChange={handleSelectAll}
+                    />
+                    <span className="text-muted-foreground text-sm">
+                      {selectedIds.size === expressions.length && expressions.length > 0
+                        ? `已全选当前页 (${expressions.length} 条)`
+                        : `全选当前页 (${expressions.length} 条)`}
+                    </span>
                   </div>
-                )}
-
-                {/* 表达方式列表 */}
-                {expressions.map((expr) => (
-                  <div
-                    key={expr.id}
-                    className={cn(
-                      'rounded-lg border p-2.5 transition-colors sm:p-3',
-                      selectedIds.has(expr.id) && 'bg-accent border-primary',
-                      processingIds.has(expr.id) && 'opacity-50'
-                    )}
-                  >
-                    <div className="flex items-start gap-2 sm:gap-3">
-                      {/* 选择框 */}
-                      <Checkbox
-                        checked={selectedIds.has(expr.id)}
-                        onCheckedChange={() => toggleSelect(expr.id)}
-                        disabled={processingIds.has(expr.id)}
-                        className="mt-1"
-                      />
-
-                      {/* 内容 */}
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="grid gap-2 sm:grid-cols-2 sm:items-start">
-                          {/* 情景 */}
-                          <div className="min-w-0">
-                            <span className="text-muted-foreground text-xs">情景：</span>
-                            <p className="text-sm font-medium break-words">{expr.situation}</p>
-                          </div>
-
-                          {/* 风格 */}
-                          <div className="min-w-0">
-                            <span className="text-muted-foreground text-xs">风格：</span>
-                            <p className="text-muted-foreground text-sm break-words">
-                              {expr.style}
-                            </p>
-                          </div>
-                        </div>
-
-                        {/* 元信息 */}
-                        <div className="text-muted-foreground flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
-                          <span className="tabular-nums">#{expr.id}</span>
-                          <span title={getChatName(expr)} className="max-w-24 truncate sm:max-w-32">
-                            {getChatName(expr)}
-                          </span>
-                          <span className="tabular-nums">{formatTime(expr.create_date)}</span>
-                          <div className="flex items-center gap-1">{getReviewBadge(expr)}</div>
-                        </div>
-                      </div>
-
-                      {/* 操作按钮 */}
-                      <div className="flex shrink-0 items-center gap-1">
-                        {filterType === 'unchecked' ? (
-                          <>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
-                              onClick={() => handleReview(expr.id, true)}
-                              disabled={processingIds.has(expr.id)}
-                              title="通过"
-                            >
-                              <CheckCircle2 className="h-4 w-4" />
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                              onClick={() => handleReview(expr.id, false)}
-                              disabled={processingIds.has(expr.id)}
-                              title="拒绝"
-                            >
-                              <XCircle className="h-4 w-4" />
-                            </Button>
-                          </>
-                        ) : filterType === 'passed' ? (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                            onClick={() => handleReview(expr.id, false)}
-                            disabled={processingIds.has(expr.id)}
-                            title="改为拒绝"
-                          >
-                            <XCircle className="h-4 w-4" />
-                          </Button>
-                        ) : (
-                          // all 模式下显示两个按钮
-                          <>
-                            {expr.checked ? (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                                onClick={() => handleReview(expr.id, false)}
-                                disabled={processingIds.has(expr.id)}
-                                title="改为拒绝"
-                              >
-                                <XCircle className="h-4 w-4" />
-                              </Button>
-                            ) : (
-                              <>
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
-                                  onClick={() => handleReview(expr.id, true)}
-                                  disabled={processingIds.has(expr.id)}
-                                  title="通过"
-                                >
-                                  <CheckCircle2 className="h-4 w-4" />
-                                </Button>
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                                  onClick={() => handleReview(expr.id, false)}
-                                  disabled={processingIds.has(expr.id)}
-                                  title="拒绝"
-                                >
-                                  <XCircle className="h-4 w-4" />
-                                </Button>
-                              </>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
+                  {selectedIds.size > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setSelectedIds(new Set())}
+                      className="h-7 text-xs"
+                    >
+                      取消选择
+                    </Button>
+                  )}
+                </div>
               </div>
-            )}
-          </ScrollArea>
+              <VirtualList
+                className="pb-2"
+                items={expressions}
+                getKey={(expr) => String(expr.id)}
+                estimateSize={() => 108}
+                renderItem={(expr) => renderSelectableExpression(expr, true)}
+              />
+            </div>
+          ) : (
+            <ScrollArea className="flex-1 px-4 sm:px-6">
+              {loading && expressions.length === 0 ? (
+                <div className="flex h-40 items-center justify-center">
+                  <RefreshCw className="text-muted-foreground h-6 w-6 animate-spin" />
+                </div>
+              ) : expressions.length === 0 ? (
+                <div className="text-muted-foreground flex h-40 flex-col items-center justify-center">
+                  <AlertCircle className="mb-2 h-8 w-8" />
+                  <p>没有找到表达方式</p>
+                </div>
+              ) : (
+                <div className="space-y-2 py-2">
+                  {/* 全选 */}
+                  {expressions.length > 0 && (
+                    <div className="bg-muted/50 flex items-center justify-between rounded-lg px-3 py-2">
+                      <div className="flex items-center gap-2">
+                        <Checkbox
+                          checked={selectedIds.size === expressions.length && expressions.length > 0}
+                          onCheckedChange={handleSelectAll}
+                        />
+                        <span className="text-muted-foreground text-sm">
+                          {selectedIds.size === expressions.length && expressions.length > 0
+                            ? `已全选当前页 (${expressions.length} 条)`
+                            : `全选当前页 (${expressions.length} 条)`}
+                        </span>
+                      </div>
+                      {selectedIds.size > 0 && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setSelectedIds(new Set())}
+                          className="h-7 text-xs"
+                        >
+                          取消选择
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 表达方式列表 */}
+                  {expressions.map((expr) => renderSelectableExpression(expr))}
+                </div>
+              )}
+            </ScrollArea>
+          )}
 
           {/* 公共分页处理首尾页、省略页码与跳转。 */}
           <DataPagination

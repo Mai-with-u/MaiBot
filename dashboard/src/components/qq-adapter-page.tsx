@@ -58,6 +58,7 @@ function LoginPanel() {
     queryKey: ['qq-login', runtime.selected_bot_id],
     queryFn: async () => (await query('login_status')) as LoginState,
     refetchInterval: open ? 2000 : 10000,
+    refetchIntervalInBackground: false,
   })
   const state = login.data
   async function act(name: string) {
@@ -160,6 +161,7 @@ function UserDirectory({ mapping }: { mapping: boolean }) {
         exclude_numeric_user_ids: !mapping,
       }),
     refetchInterval: 30000,
+    refetchIntervalInBackground: false,
   })
   async function copy(id: string): Promise<boolean> {
     try {
@@ -304,6 +306,7 @@ export function QQAdapterPage({ initialTab = 'users' }: { initialTab?: string })
     queryFn: async () => (await query('identity_mode')) as { mapping_enabled: boolean },
     enabled: runtime.selected_bot_running,
     refetchInterval: 10000,
+    refetchIntervalInBackground: false,
   })
   const mapping = mode.data?.mapping_enabled === true
   async function toggleMode() {

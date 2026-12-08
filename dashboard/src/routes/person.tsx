@@ -45,6 +45,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { VirtualList } from '@/components/ui/virtual-list'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
 
 import { useDataList } from '@/hooks/useDataList'
@@ -85,6 +86,9 @@ interface PersonFilters {
 function directoryKey(entry: IndividualDirectoryEntry): string {
   return `${entry.individual_id}:${entry.members[0]?.person_id ?? ''}`
 }
+
+/** 不超过此条数时保持原表格 DOM。jsdom 行高为 0，虚拟列表测不出可视区。 */
+const VIRTUAL_LIST_THRESHOLD = 50
 
 const relativeTimeFormatter = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
 
@@ -341,6 +345,224 @@ export function PersonManagementPage() {
     return relativeTimeFormatter.format(Math.trunc(seconds / duration), unit)
   }
 
+  const renderDirectoryRows = (entry: IndividualDirectoryEntry) =>
+    entry.members.map((person, index) => (
+                    <TableRow
+                      key={person.person_id}
+                      data-state={list.isSelected(directoryKey(entry)) ? 'selected' : undefined}
+                    >
+                      {index === 0 && (
+                        <>
+                          <TableCell rowSpan={entry.members.length} className="align-top">
+                            <Checkbox
+                              checked={list.isSelected(directoryKey(entry))}
+                              disabled={list.isFetching}
+                              onCheckedChange={() => list.toggle(directoryKey(entry))}
+                              aria-label={`选择${grouped ? '个体' : '账号'} ${grouped ? entry.display_name : person.nickname || person.source_person_name || person.user_id}`}
+                            />
+                          </TableCell>
+                          {grouped && (
+                            <TableCell
+                              rowSpan={entry.members.length}
+                              className="bg-muted/30 border-r align-top"
+                            >
+                              <div className="max-w-52">
+                                <div className="flex min-w-0 items-center justify-between gap-1">
+                                  <span className="truncate font-medium" title={entry.display_name}>
+                                    {entry.display_name}
+                                  </span>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    title="编辑人物资料"
+                                    aria-label={`编辑人物 ${entry.display_name}`}
+                                    onClick={() => handleEdit(entry.members[0], 'individual')}
+                                  >
+                                    <Edit />
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    className="shrink-0"
+                                    disabled={mergeLoading || list.isFetching}
+                                    aria-label={`为 ${entry.display_name} 关联其他账号`}
+                                    title="关联其他账号"
+                                    onClick={() => openMergeDialog([entry.individual_id])}
+                                  >
+                                    <Link2 />
+                                  </Button>
+                                </div>
+                              </div>
+                            </TableCell>
+                          )}
+                        </>
+                      )}
+                      <TableCell className="max-w-64">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className={cn(
+                              'h-1.5 w-1.5 shrink-0 rounded-full',
+                              person.is_known ? 'bg-emerald-500' : 'bg-muted-foreground'
+                            )}
+                            title={person.is_known ? '已认识' : '未认识'}
+                            role="img"
+                            aria-label={person.is_known ? '已认识' : '未认识'}
+                          />
+                          <button
+                            className="truncate text-left font-medium hover:underline"
+                            onClick={() => handleViewDetail(person)}
+                            title={person.nickname || person.source_person_name || person.user_id}
+                          >
+                            {person.nickname || person.source_person_name || person.user_id}
+                          </button>
+                        </div>
+                        {person.nickname &&
+                          person.source_person_name &&
+                          person.source_person_name !== person.nickname && (
+                            <div
+                              className="text-muted-foreground ml-3.5 truncate text-xs"
+                              title={person.source_person_name}
+                            >
+                              {person.source_person_name}
+                            </div>
+                          )}
+                      </TableCell>
+                      <TableCell className="text-xs whitespace-nowrap">{person.platform}</TableCell>
+                      <TableCell className="max-w-56">
+                        <span className="block truncate font-mono text-xs" title={person.user_id}>
+                          {person.user_id}
+                        </span>
+                      </TableCell>
+                      {!grouped && (
+                        <TableCell>
+                          <button
+                            className="text-left text-sm hover:underline"
+                            aria-label={`${entry.member_count} 个账号 · 查看关系`}
+                            title="查看这个人物的全部关联账号"
+                            onClick={() => {
+                              list.updateFilters(() => ({
+                                profileVersion: 2,
+                                view: 'individuals',
+                                linkedOnly: false,
+                                known: undefined,
+                                platform: undefined,
+                              }))
+                              list.setSearchInput(entry.individual_id)
+                            }}
+                          >
+                            <span className="block">{entry.display_name}</span>
+                            <span className="text-muted-foreground text-xs">
+                              {entry.member_count} 个账号 · 查看关系
+                            </span>
+                          </button>
+                        </TableCell>
+                      )}
+                      <TableCell
+                        className="text-muted-foreground text-xs whitespace-nowrap"
+                        title={
+                          person.last_know === null
+                            ? undefined
+                            : new Date(person.last_know * 1000).toLocaleString('zh-CN')
+                        }
+                      >
+                        {formatTime(person.last_know)}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex justify-end gap-0.5">
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`查看账号 ${person.user_id}`}
+                            title="详情"
+                            onClick={() => handleViewDetail(person)}
+                          >
+                            <Eye />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`编辑账号 ${person.user_id}`}
+                            title="编辑"
+                            onClick={() => handleEdit(person)}
+                          >
+                            <Edit />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`删除账号 ${person.user_id}`}
+                            title="删除"
+                            onClick={() => setDeleteConfirmPerson(person)}
+                          >
+                            <Trash2 />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+    ))
+
+  const virtualPeople =
+    !list.isPending && !list.isError && list.items.length > VIRTUAL_LIST_THRESHOLD
+  const personTableLabel = grouped ? '个体及其全部账号' : '全部账号及所属个体'
+
+  const renderPersonColGroup = () => (
+    <colgroup>
+      <col className="w-10" />
+      {grouped ? (
+        <>
+          <col className="w-52" />
+          <col />
+          <col className="w-24" />
+          <col />
+        </>
+      ) : (
+        <>
+          <col />
+          <col className="w-24" />
+          <col />
+          <col className="w-52" />
+        </>
+      )}
+      <col className="w-36" />
+      <col className="w-28" />
+    </colgroup>
+  )
+
+  const renderPersonHeader = () => (
+    <TableHeader className="bg-background sticky top-0 z-10 [&_th]:whitespace-nowrap">
+      <TableRow>
+        <TableHead className="w-10">
+          <Checkbox
+            aria-label="全选当前页"
+            disabled={list.isFetching}
+            checked={list.items.length > 0 && list.selectedCount === list.items.length}
+            onCheckedChange={list.toggleAll}
+          />
+        </TableHead>
+        {grouped && <TableHead className="w-52">人物</TableHead>}
+        <TableHead>账号</TableHead>
+        <TableHead className="w-24">平台</TableHead>
+        <TableHead>ID</TableHead>
+        {!grouped && <TableHead className="w-52">所属人物</TableHead>}
+        <TableHead className="w-36">
+          <button
+            type="button"
+            className="hover:text-foreground cursor-pointer"
+            aria-pressed={absoluteTime}
+            title={`当前为${absoluteTime ? '绝对' : '相对'}时间，点击切换为${absoluteTime ? '相对' : '绝对'}时间`}
+            aria-label={`最近互动，切换为${absoluteTime ? '相对' : '绝对'}时间`}
+            onClick={() => setAbsoluteTime((value) => !value)}
+          >
+            最近互动
+          </button>
+        </TableHead>
+        <TableHead className="w-28 text-right">
+          <span className="sr-only">操作</span>
+        </TableHead>
+      </TableRow>
+    </TableHeader>
+  )
+
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-hidden p-3 sm:p-4">
       <header className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1">
@@ -517,46 +739,50 @@ export function PersonManagementPage() {
 
       <section
         aria-label="个体与账号对应关系"
-        className="min-h-0 flex-1 overflow-hidden rounded-md [&>div]:h-full"
+        className={
+          virtualPeople
+            ? 'flex min-h-0 flex-1 flex-col overflow-hidden rounded-md'
+            : 'min-h-0 flex-1 overflow-hidden rounded-md [&>div]:h-full'
+        }
       >
-        <Table
-          density="compact"
-          className="min-w-[900px]"
-          aria-label={grouped ? '个体及其全部账号' : '全部账号及所属个体'}
-        >
-          <TableHeader className="bg-background sticky top-0 z-10 [&_th]:whitespace-nowrap">
-            <TableRow>
-              <TableHead className="w-10">
-                <Checkbox
-                  aria-label="全选当前页"
-                  disabled={list.isFetching}
-                  checked={list.items.length > 0 && list.selectedCount === list.items.length}
-                  onCheckedChange={list.toggleAll}
-                />
-              </TableHead>
-              {grouped && <TableHead className="w-52">人物</TableHead>}
-              <TableHead>账号</TableHead>
-              <TableHead className="w-24">平台</TableHead>
-              <TableHead>ID</TableHead>
-              {!grouped && <TableHead className="w-52">所属人物</TableHead>}
-              <TableHead className="w-36">
-                <button
-                  type="button"
-                  className="hover:text-foreground cursor-pointer"
-                  aria-pressed={absoluteTime}
-                  title={`当前为${absoluteTime ? '绝对' : '相对'}时间，点击切换为${absoluteTime ? '相对' : '绝对'}时间`}
-                  aria-label={`最近互动，切换为${absoluteTime ? '相对' : '绝对'}时间`}
-                  onClick={() => setAbsoluteTime((value) => !value)}
+        {virtualPeople ? (
+          <div className="min-h-0 flex-1 overflow-x-auto">
+            <div
+              data-dashboard-table-wrapper="true"
+              data-table-density="compact"
+              className="flex h-full min-w-[900px] flex-col"
+            >
+              <div className="shrink-0 overflow-y-auto [scrollbar-gutter:stable]">
+                <table
+                  data-dashboard-table="true"
+                  className="w-full table-fixed caption-bottom text-sm"
+                  aria-label={personTableLabel}
                 >
-                  最近互动
-                </button>
-              </TableHead>
-              <TableHead className="w-28 text-right">
-                <span className="sr-only">操作</span>
-              </TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
+                  {renderPersonColGroup()}
+                  {renderPersonHeader()}
+                </table>
+              </div>
+              <VirtualList
+                className="[scrollbar-gutter:stable]"
+                items={list.items}
+                getKey={directoryKey}
+                estimateSize={(entry) => entry.members.length * 52}
+                renderItem={(entry) => (
+                  <table
+                    data-dashboard-table="true"
+                    className="w-full table-fixed caption-bottom text-sm"
+                  >
+                    {renderPersonColGroup()}
+                    <tbody>{renderDirectoryRows(entry)}</tbody>
+                  </table>
+                )}
+              />
+            </div>
+          </div>
+        ) : (
+          <Table density="compact" className="min-w-[900px]" aria-label={personTableLabel}>
+            {renderPersonHeader()}
+            <TableBody>
             {list.isPending ? (
               <TableRow>
                 <TableCell colSpan={7} className="py-10 text-center">
@@ -580,166 +806,12 @@ export function PersonManagementPage() {
               </TableRow>
             ) : (
               list.items.map((entry) => (
-                <Fragment key={directoryKey(entry)}>
-                  {entry.members.map((person, index) => (
-                    <TableRow
-                      key={person.person_id}
-                      data-state={list.isSelected(directoryKey(entry)) ? 'selected' : undefined}
-                    >
-                      {index === 0 && (
-                        <>
-                          <TableCell rowSpan={entry.members.length} className="align-top">
-                            <Checkbox
-                              checked={list.isSelected(directoryKey(entry))}
-                              disabled={list.isFetching}
-                              onCheckedChange={() => list.toggle(directoryKey(entry))}
-                              aria-label={`选择${grouped ? '个体' : '账号'} ${grouped ? entry.display_name : person.nickname || person.source_person_name || person.user_id}`}
-                            />
-                          </TableCell>
-                          {grouped && (
-                            <TableCell
-                              rowSpan={entry.members.length}
-                              className="bg-muted/30 border-r align-top"
-                            >
-                              <div className="max-w-52">
-                                <div className="flex min-w-0 items-center justify-between gap-1">
-                                  <span className="truncate font-medium" title={entry.display_name}>
-                                    {entry.display_name}
-                                  </span>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    title="编辑人物资料"
-                                    aria-label={`编辑人物 ${entry.display_name}`}
-                                    onClick={() => handleEdit(entry.members[0], 'individual')}
-                                  >
-                                    <Edit />
-                                  </Button>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    className="shrink-0"
-                                    disabled={mergeLoading || list.isFetching}
-                                    aria-label={`为 ${entry.display_name} 关联其他账号`}
-                                    title="关联其他账号"
-                                    onClick={() => openMergeDialog([entry.individual_id])}
-                                  >
-                                    <Link2 />
-                                  </Button>
-                                </div>
-                              </div>
-                            </TableCell>
-                          )}
-                        </>
-                      )}
-                      <TableCell className="max-w-64">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className={cn(
-                              'h-1.5 w-1.5 shrink-0 rounded-full',
-                              person.is_known ? 'bg-emerald-500' : 'bg-muted-foreground'
-                            )}
-                            title={person.is_known ? '已认识' : '未认识'}
-                            role="img"
-                            aria-label={person.is_known ? '已认识' : '未认识'}
-                          />
-                          <button
-                            className="truncate text-left font-medium hover:underline"
-                            onClick={() => handleViewDetail(person)}
-                            title={person.nickname || person.source_person_name || person.user_id}
-                          >
-                            {person.nickname || person.source_person_name || person.user_id}
-                          </button>
-                        </div>
-                        {person.nickname &&
-                          person.source_person_name &&
-                          person.source_person_name !== person.nickname && (
-                            <div
-                              className="text-muted-foreground ml-3.5 truncate text-xs"
-                              title={person.source_person_name}
-                            >
-                              {person.source_person_name}
-                            </div>
-                          )}
-                      </TableCell>
-                      <TableCell className="text-xs whitespace-nowrap">{person.platform}</TableCell>
-                      <TableCell className="max-w-56">
-                        <span className="block truncate font-mono text-xs" title={person.user_id}>
-                          {person.user_id}
-                        </span>
-                      </TableCell>
-                      {!grouped && (
-                        <TableCell>
-                          <button
-                            className="text-left text-sm hover:underline"
-                            aria-label={`${entry.member_count} 个账号 · 查看关系`}
-                            title="查看这个人物的全部关联账号"
-                            onClick={() => {
-                              list.updateFilters(() => ({
-                                profileVersion: 2,
-                                view: 'individuals',
-                                linkedOnly: false,
-                                known: undefined,
-                                platform: undefined,
-                              }))
-                              list.setSearchInput(entry.individual_id)
-                            }}
-                          >
-                            <span className="block">{entry.display_name}</span>
-                            <span className="text-muted-foreground text-xs">
-                              {entry.member_count} 个账号 · 查看关系
-                            </span>
-                          </button>
-                        </TableCell>
-                      )}
-                      <TableCell
-                        className="text-muted-foreground text-xs whitespace-nowrap"
-                        title={
-                          person.last_know === null
-                            ? undefined
-                            : new Date(person.last_know * 1000).toLocaleString('zh-CN')
-                        }
-                      >
-                        {formatTime(person.last_know)}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex justify-end gap-0.5">
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={`查看账号 ${person.user_id}`}
-                            title="详情"
-                            onClick={() => handleViewDetail(person)}
-                          >
-                            <Eye />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={`编辑账号 ${person.user_id}`}
-                            title="编辑"
-                            onClick={() => handleEdit(person)}
-                          >
-                            <Edit />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={`删除账号 ${person.user_id}`}
-                            title="删除"
-                            onClick={() => setDeleteConfirmPerson(person)}
-                          >
-                            <Trash2 />
-                          </Button>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </Fragment>
+                <Fragment key={directoryKey(entry)}>{renderDirectoryRows(entry)}</Fragment>
               ))
             )}
-          </TableBody>
-        </Table>
+            </TableBody>
+          </Table>
+        )}
       </section>
       <footer className="flex shrink-0 items-center justify-end">
         <DataPagination
