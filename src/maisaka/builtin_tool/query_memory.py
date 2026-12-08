@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from typing import Any, Dict, Optional, Tuple
+
+import asyncio
 import re
 
 from src.common.logger import get_logger
@@ -115,7 +117,8 @@ async def _resolve_person_id(
         return str(result["person_id"]), clean_person_name
 
     if not group_id and platform and user_id:
-        person_id = resolve_person_id_for_memory(
+        person_id = await asyncio.to_thread(
+            resolve_person_id_for_memory,
             platform=platform,
             user_id=user_id,
         )
