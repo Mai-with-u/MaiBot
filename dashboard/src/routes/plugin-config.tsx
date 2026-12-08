@@ -1,7 +1,7 @@
 import { TargetSelect, type ConfigTarget } from '@/components/TargetSelect'
 import { DataPanel, PageFrame } from '@/components/ui/surface'
 import { SegmentedMeter } from '@/components/ui/segmented-meter'
-import { type CSSProperties, useEffect, useRef, useState } from 'react'
+import { memo, type CSSProperties, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -94,6 +94,7 @@ import type {
   ConfigSectionSchema,
   ConfigTabSchema,
   ItemFieldDefinition,
+  PluginLoadProgress,
   PluginRuntimeComponent,
   PluginRuntimeComponentType,
 } from '@/lib/plugin-api'
@@ -468,11 +469,53 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
   }
 }
 
-// Section 渲染组件
+interface SectionBinding {
+  configPath: string
+  resolvedSectionName: string
+  sectionConfig: Record<string, unknown> | undefined
+}
+
+function resolveSectionBinding(
+  sectionName: string,
+  section: ConfigSectionSchema,
+  config: Record<string, unknown>
+): SectionBinding {
+  const resolvedSectionName = section.name || sectionName
+  // SDK 把顶层标量配置归入 general 展示，实际值仍保存在配置根部。
+  const configPath =
+    resolvedSectionName === 'general' && !getNestedRecord(config, 'general') ? '' : resolvedSectionName
+  const sectionConfig = configPath ? getNestedRecord(config, configPath) : config
+  return { configPath, resolvedSectionName, sectionConfig }
+}
+
+const StableConfigField = memo(function StableConfigField({
+  field,
+  fieldName,
+  onFieldChange,
+  sectionName,
+  value,
+}: {
+  field: ConfigFieldSchema
+  fieldName: string
+  onFieldChange: (fieldName: string, value: unknown) => void
+  sectionName: string
+  value: unknown
+}) {
+  const onChange = useCallback(
+    (next: unknown) => {
+      onFieldChange(fieldName, next)
+    },
+    [fieldName, onFieldChange]
+  )
+  return <FieldRenderer field={field} sectionName={sectionName} value={value} onChange={onChange} />
+})
+
 interface SectionRendererProps {
   sectionName: string
   section: ConfigSectionSchema
-  config: Record<string, unknown>
+  configPath: string
+  sectionConfig: Record<string, unknown> | undefined
+  resolvedSectionName: string
   onChange: (sectionName: string, fieldName: string, value: unknown) => void
   initiallyExpanded?: boolean
 }
@@ -500,25 +543,26 @@ function getVisibleSectionFields(sectionName: string, section: ConfigSectionSche
   )
 }
 
-function SectionRenderer({
+const SectionRenderer = memo(function SectionRenderer({
   sectionName,
   section,
-  config,
+  configPath,
+  sectionConfig,
+  resolvedSectionName,
   onChange,
   initiallyExpanded = false,
 }: SectionRendererProps) {
-  const resolvedSectionName = section.name || sectionName
-  // SDK 把顶层标量配置归入 general 展示，实际值仍保存在配置根部。
-  const configPath =
-    resolvedSectionName === 'general' && !getNestedRecord(config, 'general')
-      ? ''
-      : resolvedSectionName
   const [isOpen, setIsOpen] = useState(
     resolvedSectionName === 'plugin' || initiallyExpanded || !section.collapsed
   )
   const { i18n } = useTranslation()
   const language = i18n.resolvedLanguage || i18n.language || 'zh'
-  const sectionConfig = configPath ? getNestedRecord(config, configPath) : config
+  const emitFieldChange = useCallback(
+    (fieldName: string, value: unknown) => {
+      onChange(configPath, fieldName, value)
+    },
+    [configPath, onChange]
+  )
   const title = resolveLocalizedText(section.title, language, sectionName, section.i18n, 'title')
   const description = resolveLocalizedText(
     section.description,
@@ -570,11 +614,12 @@ function SectionRenderer({
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                   {fields.map(([fieldName, field]) => (
                     <div key={fieldName} className={getFieldGridClassName(field)}>
-                      <FieldRenderer
+                      <StableConfigField
                         field={field}
-                        value={sectionConfig?.[fieldName]}
-                        onChange={(value) => onChange(configPath, fieldName, value)}
+                        fieldName={fieldName}
+                        onFieldChange={emitFieldChange}
                         sectionName={resolvedSectionName}
+                        value={sectionConfig?.[fieldName]}
                       />
                     </div>
                   ))}
@@ -586,7 +631,7 @@ function SectionRenderer({
       </Card>
     </Collapsible>
   )
-}
+})
 
 interface PluginDetailItem {
   label: string
@@ -1692,12 +1737,15 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
                           {tab.sections.map((sectionName) => {
                             const section = schema.sections[sectionName]
                             if (!section) return null
+                            const binding = resolveSectionBinding(sectionName, section, config)
                             return (
                               <SectionRenderer
                                 key={sectionName}
                                 sectionName={sectionName}
                                 section={section}
-                                config={config}
+                                configPath={binding.configPath}
+                                sectionConfig={binding.sectionConfig}
+                                resolvedSectionName={binding.resolvedSectionName}
                                 onChange={handleFieldChange}
                                 initiallyExpanded={isMobile && schemaTabs.length === 0}
                               />
@@ -1709,15 +1757,20 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
                   ) : (
                     // 自动布局
                     <div className="space-y-4">
-                      {sortedSections.map(([sectionName, section]) => (
-                        <SectionRenderer
-                          key={sectionName}
-                          sectionName={sectionName}
-                          section={section}
-                          config={config}
-                          onChange={handleFieldChange}
-                        />
-                      ))}
+                      {sortedSections.map(([sectionName, section]) => {
+                        const binding = resolveSectionBinding(sectionName, section, config)
+                        return (
+                          <SectionRenderer
+                            key={sectionName}
+                            sectionName={sectionName}
+                            section={section}
+                            configPath={binding.configPath}
+                            sectionConfig={binding.sectionConfig}
+                            resolvedSectionName={binding.resolvedSectionName}
+                            onChange={handleFieldChange}
+                          />
+                        )
+                      })}
                     </div>
                   )}
                 </>
@@ -1821,6 +1874,141 @@ export function PluginConfigPage() {
 }
 
 // 内部组件：实际内容
+
+function PluginActionDialog({
+  cancelDisabled = false,
+  confirmDisabled,
+  confirmIcon: ConfirmIcon,
+  confirmLabel,
+  confirmingLabel,
+  confirmVariant,
+  description,
+  errorFallback,
+  errorText,
+  loadingText,
+  onClose,
+  onConfirm,
+  onOpenChange,
+  open,
+  progress,
+  successText,
+  title,
+}: {
+  cancelDisabled?: boolean
+  confirmDisabled: boolean
+  confirmIcon: typeof ArrowUp
+  confirmLabel: string
+  confirmingLabel: string
+  confirmVariant?: 'destructive'
+  description: string
+  errorFallback: string
+  errorText: string
+  loadingText: string
+  onClose: () => void
+  onConfirm: () => void
+  onOpenChange: (open: boolean) => void
+  open: boolean
+  progress: PluginLoadProgress | null
+  successText: string
+  title: string
+}) {
+  const settled = progress?.stage === 'success' || progress?.stage === 'error'
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        preventOutsideClose={progress?.stage === 'loading'}
+        hideCloseButton={progress?.stage === 'loading'}
+      >
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+
+        {progress && (
+          <div
+            className={`space-y-3 border p-3 ${
+              progress.stage === 'success'
+                ? 'border-green-200 bg-green-50 dark:border-green-900 dark:bg-green-950/20'
+                : progress.stage === 'error'
+                  ? 'border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/20'
+                  : 'bg-muted/50'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2">
+                {progress.stage === 'loading' ? (
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                ) : progress.stage === 'success' ? (
+                  <Info className="h-4 w-4 shrink-0 text-green-600" />
+                ) : (
+                  <Info className="h-4 w-4 shrink-0 text-red-600" />
+                )}
+                <span
+                  className={`text-sm font-medium ${
+                    progress.stage === 'success'
+                      ? 'text-green-700 dark:text-green-300'
+                      : progress.stage === 'error'
+                        ? 'text-red-700 dark:text-red-300'
+                        : ''
+                  }`}
+                >
+                  {progress.stage === 'loading' && loadingText}
+                  {progress.stage === 'success' && successText}
+                  {progress.stage === 'error' && errorText}
+                </span>
+              </div>
+              {progress.stage !== 'error' && (
+                <span
+                  className={`shrink-0 text-sm font-medium ${
+                    progress.stage === 'success' ? 'text-green-700 dark:text-green-300' : ''
+                  }`}
+                >
+                  {progress.progress}%
+                </span>
+              )}
+            </div>
+            {progress.stage !== 'error' && (
+              <Progress
+                value={progress.progress}
+                className={`h-2 ${progress.stage === 'success' ? '[&>div]:bg-green-500' : ''}`}
+              />
+            )}
+            <p
+              className={`text-sm break-words ${
+                progress.stage === 'success'
+                  ? 'text-green-600 dark:text-green-400'
+                  : progress.stage === 'error'
+                    ? 'text-red-600 dark:text-red-400'
+                    : 'text-muted-foreground'
+              }`}
+            >
+              {progress.stage === 'error'
+                ? progress.error || progress.message || errorFallback
+                : progress.message}
+            </p>
+          </div>
+        )}
+
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={cancelDisabled}>
+            {settled ? '关闭' : '取消'}
+          </Button>
+          {!settled && (
+            <Button variant={confirmVariant} onClick={onConfirm} disabled={confirmDisabled}>
+              {progress?.stage === 'loading' ? (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              ) : (
+                <ConfirmIcon className="mr-2 h-4 w-4" />
+              )}
+              {progress?.stage === 'loading' ? confirmingLabel : confirmLabel}
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 function PluginConfigPageContent() {
   const { themeConfig } = useTheme()
   const { triggerRestart, isRestarting } = useRestart()
@@ -2521,7 +2709,8 @@ function PluginConfigPageContent() {
             </DialogContent>
           </Dialog>
 
-          <Dialog
+
+          <PluginActionDialog
             open={updateDialogOpen}
             onOpenChange={(open) => {
               if (!open) {
@@ -2530,111 +2719,26 @@ function PluginConfigPageContent() {
               }
               setUpdateDialogOpen(true)
             }}
-          >
-            <DialogContent
-              preventOutsideClose={updateProgress?.stage === 'loading'}
-              hideCloseButton={updateProgress?.stage === 'loading'}
-            >
-              <DialogHeader>
-                <DialogTitle>确认更新插件</DialogTitle>
-                <DialogDescription>
-                  {updatingPlugin
-                    ? `即将更新 ${updatingPlugin.manifest.name}。更新过程中请保持麦麦运行。`
-                    : '即将更新插件。更新过程中请保持麦麦运行。'}
-                </DialogDescription>
-              </DialogHeader>
+            title="确认更新插件"
+            description={
+              updatingPlugin
+                ? `即将更新 ${updatingPlugin.manifest.name}。更新过程中请保持麦麦运行。`
+                : '即将更新插件。更新过程中请保持麦麦运行。'
+            }
+            progress={updateProgress}
+            loadingText="正在更新"
+            successText="更新完成"
+            errorText="更新失败"
+            errorFallback="更新失败"
+            confirmLabel="确认更新"
+            confirmingLabel="更新中"
+            confirmIcon={ArrowUp}
+            confirmDisabled={!updatingPlugin || updateProgress?.stage === 'loading'}
+            onClose={closeUpdatePluginDialog}
+            onConfirm={handleConfirmUpdatePlugin}
+          />
 
-              {updateProgress && (
-                <div
-                  className={`space-y-3 border p-3 ${
-                    updateProgress.stage === 'success'
-                      ? 'border-green-200 bg-green-50 dark:border-green-900 dark:bg-green-950/20'
-                      : updateProgress.stage === 'error'
-                        ? 'border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/20'
-                        : 'bg-muted/50'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-2">
-                      {updateProgress.stage === 'loading' ? (
-                        <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-                      ) : updateProgress.stage === 'success' ? (
-                        <Info className="h-4 w-4 shrink-0 text-green-600" />
-                      ) : (
-                        <Info className="h-4 w-4 shrink-0 text-red-600" />
-                      )}
-                      <span
-                        className={`text-sm font-medium ${
-                          updateProgress.stage === 'success'
-                            ? 'text-green-700 dark:text-green-300'
-                            : updateProgress.stage === 'error'
-                              ? 'text-red-700 dark:text-red-300'
-                              : ''
-                        }`}
-                      >
-                        {updateProgress.stage === 'loading' && '正在更新'}
-                        {updateProgress.stage === 'success' && '更新完成'}
-                        {updateProgress.stage === 'error' && '更新失败'}
-                      </span>
-                    </div>
-                    {updateProgress.stage !== 'error' && (
-                      <span
-                        className={`shrink-0 text-sm font-medium ${
-                          updateProgress.stage === 'success'
-                            ? 'text-green-700 dark:text-green-300'
-                            : ''
-                        }`}
-                      >
-                        {updateProgress.progress}%
-                      </span>
-                    )}
-                  </div>
-                  {updateProgress.stage !== 'error' && (
-                    <Progress
-                      value={updateProgress.progress}
-                      className={`h-2 ${updateProgress.stage === 'success' ? '[&>div]:bg-green-500' : ''}`}
-                    />
-                  )}
-                  <p
-                    className={`text-sm break-words ${
-                      updateProgress.stage === 'success'
-                        ? 'text-green-600 dark:text-green-400'
-                        : updateProgress.stage === 'error'
-                          ? 'text-red-600 dark:text-red-400'
-                          : 'text-muted-foreground'
-                    }`}
-                  >
-                    {updateProgress.stage === 'error'
-                      ? updateProgress.error || updateProgress.message || '更新失败'
-                      : updateProgress.message}
-                  </p>
-                </div>
-              )}
-
-              <DialogFooter>
-                <Button variant="outline" onClick={closeUpdatePluginDialog}>
-                  {updateProgress?.stage === 'success' || updateProgress?.stage === 'error'
-                    ? '关闭'
-                    : '取消'}
-                </Button>
-                {updateProgress?.stage !== 'success' && updateProgress?.stage !== 'error' && (
-                  <Button
-                    onClick={handleConfirmUpdatePlugin}
-                    disabled={!updatingPlugin || updateProgress?.stage === 'loading'}
-                  >
-                    {updateProgress?.stage === 'loading' ? (
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                    ) : (
-                      <ArrowUp className="mr-2 h-4 w-4" />
-                    )}
-                    {updateProgress?.stage === 'loading' ? '更新中' : '确认更新'}
-                  </Button>
-                )}
-              </DialogFooter>
-            </DialogContent>
-          </Dialog>
-
-          <Dialog
+          <PluginActionDialog
             open={deleteDialogOpen}
             onOpenChange={(open) => {
               if (!open) {
@@ -2643,114 +2747,27 @@ function PluginConfigPageContent() {
               }
               setDeleteDialogOpen(true)
             }}
-          >
-            <DialogContent
-              preventOutsideClose={deleteProgress?.stage === 'loading'}
-              hideCloseButton={deleteProgress?.stage === 'loading'}
-            >
-              <DialogHeader>
-                <DialogTitle>确认删除插件</DialogTitle>
-                <DialogDescription>
-                  {deletingPlugin
-                    ? `即将删除 ${deletingPlugin.manifest.name}。删除后可从插件市场重新安装。`
-                    : '即将删除插件。删除后可从插件市场重新安装。'}
-                </DialogDescription>
-              </DialogHeader>
+            title="确认删除插件"
+            description={
+              deletingPlugin
+                ? `即将删除 ${deletingPlugin.manifest.name}。删除后可从插件市场重新安装。`
+                : '即将删除插件。删除后可从插件市场重新安装。'
+            }
+            progress={deleteProgress}
+            loadingText="正在删除"
+            successText="删除完成"
+            errorText="删除失败"
+            errorFallback="删除失败"
+            confirmLabel="确认删除"
+            confirmingLabel="删除中"
+            confirmIcon={Trash2}
+            confirmVariant="destructive"
+            confirmDisabled={!deletingPlugin || deleteProgress?.stage === 'loading'}
+            cancelDisabled={deleteProgress?.stage === 'loading'}
+            onClose={closeDeletePluginDialog}
+            onConfirm={handleConfirmDeletePlugin}
+          />
 
-              {deleteProgress && (
-                <div
-                  className={`space-y-3 border p-3 ${
-                    deleteProgress.stage === 'success'
-                      ? 'border-green-200 bg-green-50 dark:border-green-900 dark:bg-green-950/20'
-                      : deleteProgress.stage === 'error'
-                        ? 'border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/20'
-                        : 'bg-muted/50'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-2">
-                      {deleteProgress.stage === 'loading' ? (
-                        <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-                      ) : deleteProgress.stage === 'success' ? (
-                        <Info className="h-4 w-4 shrink-0 text-green-600" />
-                      ) : (
-                        <Info className="h-4 w-4 shrink-0 text-red-600" />
-                      )}
-                      <span
-                        className={`text-sm font-medium ${
-                          deleteProgress.stage === 'success'
-                            ? 'text-green-700 dark:text-green-300'
-                            : deleteProgress.stage === 'error'
-                              ? 'text-red-700 dark:text-red-300'
-                              : ''
-                        }`}
-                      >
-                        {deleteProgress.stage === 'loading' && '正在删除'}
-                        {deleteProgress.stage === 'success' && '删除完成'}
-                        {deleteProgress.stage === 'error' && '删除失败'}
-                      </span>
-                    </div>
-                    {deleteProgress.stage !== 'error' && (
-                      <span
-                        className={`shrink-0 text-sm font-medium ${
-                          deleteProgress.stage === 'success'
-                            ? 'text-green-700 dark:text-green-300'
-                            : ''
-                        }`}
-                      >
-                        {deleteProgress.progress}%
-                      </span>
-                    )}
-                  </div>
-                  {deleteProgress.stage !== 'error' && (
-                    <Progress
-                      value={deleteProgress.progress}
-                      className={`h-2 ${deleteProgress.stage === 'success' ? '[&>div]:bg-green-500' : ''}`}
-                    />
-                  )}
-                  <p
-                    className={`text-sm break-words ${
-                      deleteProgress.stage === 'success'
-                        ? 'text-green-600 dark:text-green-400'
-                        : deleteProgress.stage === 'error'
-                          ? 'text-red-600 dark:text-red-400'
-                          : 'text-muted-foreground'
-                    }`}
-                  >
-                    {deleteProgress.stage === 'error'
-                      ? deleteProgress.error || deleteProgress.message || '删除失败'
-                      : deleteProgress.message}
-                  </p>
-                </div>
-              )}
-
-              <DialogFooter>
-                <Button
-                  variant="outline"
-                  onClick={closeDeletePluginDialog}
-                  disabled={deleteProgress?.stage === 'loading'}
-                >
-                  {deleteProgress?.stage === 'success' || deleteProgress?.stage === 'error'
-                    ? '关闭'
-                    : '取消'}
-                </Button>
-                {deleteProgress?.stage !== 'success' && deleteProgress?.stage !== 'error' && (
-                  <Button
-                    variant="destructive"
-                    onClick={handleConfirmDeletePlugin}
-                    disabled={!deletingPlugin || deleteProgress?.stage === 'loading'}
-                  >
-                    {deleteProgress?.stage === 'loading' ? (
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                    ) : (
-                      <Trash2 className="mr-2 h-4 w-4" />
-                    )}
-                    {deleteProgress?.stage === 'loading' ? '删除中' : '确认删除'}
-                  </Button>
-                )}
-              </DialogFooter>
-            </DialogContent>
-          </Dialog>
         </div>
       </ScrollArea>
       <RestartOverlay />

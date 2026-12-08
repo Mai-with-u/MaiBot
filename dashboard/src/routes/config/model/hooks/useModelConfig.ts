@@ -325,7 +325,11 @@ export function useModelConfig() {
   const providerGenerationRef = useRef(0)
   const providerSaveCountRef = useRef(0)
   const configWriteChainRef = useRef<Promise<void>>(Promise.resolve())
-  latestProvidersSnapshotRef.current = JSON.stringify(apiProviders.map(cleanProviderData))
+  const providerSnapshotText = useMemo(
+    () => JSON.stringify(apiProviders.map(cleanProviderData)),
+    [apiProviders]
+  )
+  latestProvidersSnapshotRef.current = providerSnapshotText
 
   const enqueueConfigWrite = useCallback((operation: () => Promise<void>): Promise<void> => {
     const operationPromise = configWriteChainRef.current.then(operation)
@@ -857,7 +861,7 @@ export function useModelConfig() {
   // 监听 apiProviders 变化，防抖自动保存
   useEffect(() => {
     if (initialLoadRef.current) return
-    const snapshot = JSON.stringify(apiProviders.map(cleanProviderData))
+    const snapshot = providerSnapshotText
     if (providersSnapshotRef.current === null) {
       providersSnapshotRef.current = snapshot
       return
@@ -883,7 +887,7 @@ export function useModelConfig() {
         }
       }
     }
-  }, [apiProviders, autoSaveProviders, initialLoadRef])
+  }, [apiProviders, autoSaveProviders, initialLoadRef, providerSnapshotText])
 
   // 一键删除所有无效模型引用
   const handleRemoveInvalidRefs = useCallback(() => {
@@ -1567,7 +1571,7 @@ export function useModelConfig() {
   }, [deleteConfirmState, saveProviders, toast, updateProviderSavingCount])
 
   const handleCancelDeleteProviderImpact = useCallback(() => {
-    const currentSnapshot = JSON.stringify(apiProviders.map(cleanProviderData))
+    const currentSnapshot = providerSnapshotText
     const pendingSnapshot = JSON.stringify(
       deleteConfirmState.pendingProviders.map(cleanProviderData)
     )
@@ -1591,7 +1595,7 @@ export function useModelConfig() {
       context: 'auto',
       oldProviders: [],
     })
-  }, [apiProviders, deleteConfirmState, syncProviderState])
+  }, [deleteConfirmState, providerSnapshotText, syncProviderState])
 
   // ---- 提供商连接测试 ----
   const handleTestProviderConnection = useCallback(
