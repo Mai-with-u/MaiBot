@@ -1,10 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 from io import BytesIO
-from typing import Any, Callable, List, Optional, Protocol, Tuple, cast
+from pathlib import Path
 from PIL import Image
+from sqlalchemy import Table, create_engine
+from sqlalchemy.orm import class_mapper
+from sqlmodel import Session, SQLModel
 from types import SimpleNamespace
+from typing import Any, Callable, Iterator, List, Optional, Protocol, Tuple, cast
 from unittest.mock import patch
 
 import base64
@@ -17,6 +22,7 @@ from src.common.data_models.message_component_data_model import (
     MessageSequence,
     TextComponent,
 )
+from src.common.database.database_model import ImageType, Images
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
     ContextContentPart,
@@ -24,12 +30,14 @@ from src.llm_models.payload_content.context_item import (
     ContextItem,
     ContextItemBuilder,
     ContextItemMeta,
+    ContextTextPart,
     FunctionCallOutputItem,
     SystemMessageItem,
     UserMessageItem,
 )
 from src.maisaka.context import messages as context
 from src.maisaka.context.messages import LLMContextMessage
+from src.maisaka.visual import deferred_images
 from src.maisaka.visual.deferred_images import (
     append_context_image,
     defer_context_image_encoding,
@@ -316,3 +324,252 @@ def test_deferred_image_variants_keep_source_and_skip_discarded_work(limit):
         with Image.open(BytesIO(base64.b64decode(part.image_base64, validate=True))) as image:
             sizes.append(image.size)
     assert sizes == ([(8, 8), (4, 4), (2, 2)] if limit else [])
+
+
+def _images_table() -> Table:
+    table = class_mapper(Images).local_table
+    if not isinstance(table, Table):
+        raise TypeError("Images 没有映射到 SQL 表")
+    return table
+
+
+def _make_memory_images_session(records: List[Images]) -> Callable[..., Any]:
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine, tables=[_images_table()])
+    with Session(engine) as seed_session:
+        for record in records:
+            seed_session.add(record)
+        seed_session.commit()
+
+    @contextmanager
+    def _session(*_args: Any, **_kwargs: Any) -> Iterator[Session]:
+        with Session(engine) as session:
+            yield session
+
+    return _session
+
+
+def test_planner_degrades_missing_and_corrupt_stored_visuals(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from src.common.utils import image_path as image_path_module
+    from src.config.config import global_config
+    from src.maisaka.chat_loop_service import MaisakaChatLoopService
+
+    monkeypatch.setattr(global_config.visual, "max_image_num", 10)
+    monkeypatch.setattr(image_path_module, "PROJECT_ROOT", tmp_path.resolve())
+    deferred_images.visual_byte_cache._items.clear()
+    deferred_images.visual_byte_cache._total_bytes = 0
+
+    corrupt_file = tmp_path / "data" / "emoji" / "corrupt.gif"
+    corrupt_file.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_file.write_bytes(b"not-a-valid-image")
+
+    records = [
+        Images(
+            image_hash="no-file-image",
+            description="[图片：一只橘猫]",
+            image_type=ImageType.IMAGE,
+            full_path="data/images/cleaned.png",
+            no_file_flag=True,
+        ),
+        Images(
+            image_hash="deleted-disk-emoji",
+            description="震惊",
+            image_type=ImageType.EMOJI,
+            full_path="data/emoji/missing.png",
+            no_file_flag=False,
+        ),
+        Images(
+            image_hash="corrupt-disk-emoji",
+            description="",
+            image_type=ImageType.EMOJI,
+            full_path="data/emoji/corrupt.gif",
+            no_file_flag=False,
+        ),
+        Images(
+            image_hash="outside-path-image",
+            description="",
+            image_type=ImageType.IMAGE,
+            full_path="/outside/root/moved.png",
+            no_file_flag=False,
+        ),
+    ]
+    valid_bytes = image_bytes()
+    entries = cast(
+        List[LLMContextMessage],
+        [
+            context.ContentContextMessage(
+                raw_message=MessageSequence([EmojiComponent(binary_hash="missing-db-emoji", content="", binary_data=b"")]),
+                visible_text="m1",
+                timestamp=datetime(2026, 12, 8, 8, 0, 0),
+            ),
+            context.ContentContextMessage(
+                raw_message=MessageSequence([
+                    ImageComponent(binary_hash="no-file-image", content="[图片：一只橘猫]", binary_data=b"")
+                ]),
+                visible_text="m2",
+                timestamp=datetime(2026, 12, 8, 8, 0, 1),
+            ),
+            context.ContentContextMessage(
+                raw_message=MessageSequence([
+                    EmojiComponent(binary_hash="deleted-disk-emoji", content="[表情包: 震惊]", binary_data=b"")
+                ]),
+                visible_text="m3",
+                timestamp=datetime(2026, 12, 8, 8, 0, 2),
+            ),
+            context.ContentContextMessage(
+                raw_message=MessageSequence([
+                    EmojiComponent(binary_hash="corrupt-disk-emoji", content="", binary_data=b"")
+                ]),
+                visible_text="m4",
+                timestamp=datetime(2026, 12, 8, 8, 0, 3),
+            ),
+            context.ContentContextMessage(
+                raw_message=MessageSequence([
+                    ImageComponent(binary_hash="outside-path-image", content="", binary_data=b"")
+                ]),
+                visible_text="m5",
+                timestamp=datetime(2026, 12, 8, 8, 0, 4),
+            ),
+            context.ContentContextMessage(
+                raw_message=MessageSequence([ImageComponent(binary_hash="valid-in-mem", content="", binary_data=valid_bytes)]),
+                visible_text="m6",
+                timestamp=datetime(2026, 12, 8, 8, 0, 5),
+            ),
+        ],
+    )
+
+    service = MaisakaChatLoopService(chat_system_prompt="system")
+    with patch("src.common.database.database.get_db_session", _make_memory_images_session(records)):
+        built_items, history_count = service._build_request_messages(entries, enable_visual_message=True)
+
+    assert history_count == len(entries)
+    history_items = built_items[1 : history_count + 1]
+    assert _parts(history_items[0]) == (ContextTextPart("[表情包]"),)
+    assert _parts(history_items[1]) == (ContextTextPart("[图片：一只橘猫]"),)
+    assert _parts(history_items[2]) == (ContextTextPart("[表情包: 震惊]"),)
+    assert _parts(history_items[3]) == (ContextTextPart("[表情包]"),)
+    assert _parts(history_items[4]) == (ContextTextPart("[图片]"),)
+    assert any(isinstance(part, ContextImagePart) for part in _parts(history_items[5]))
+
+
+def test_replyer_degrades_missing_visual_through_transform_context_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator
+    from src.config.config import global_config
+
+    monkeypatch.setattr(global_config.visual, "max_image_num", 5)
+    monkeypatch.setattr(global_config.visual, "image_quality", "normal")
+    deferred_images.visual_byte_cache._items.clear()
+    deferred_images.visual_byte_cache._total_bytes = 0
+
+    service = object.__new__(BaseMaisakaReplyGenerator)
+    service.chat_stream = cast(Optional[BotChatSession], SimpleNamespace(session_id="test", is_group_session=True))
+    monkeypatch.setattr(service, "_is_replyer_filtered_history_message", lambda message: False)
+    monkeypatch.setattr(service, "_select_reply_prompt_name", lambda **kwargs: "test")
+    monkeypatch.setattr(service, "_build_personality_prompt", lambda: "persona")
+    monkeypatch.setattr(service, "_build_reply_template_context", lambda **kwargs: {})
+    monkeypatch.setattr(
+        service,
+        "_load_prompt",
+        lambda name, **kwargs: kwargs["identity"] if "identity" in kwargs else kwargs["dialogue_prompt"] + "\nreply",
+        raising=False,
+    )
+    monkeypatch.setattr(service, "_render_reply_history_line", lambda message, history_by_id: message.visible_text)
+
+    valid_bytes = image_bytes()
+    entries = cast(
+        List[LLMContextMessage],
+        [
+            context.ContentContextMessage(
+                raw_message=MessageSequence([
+                    TextComponent("look"),
+                    EmojiComponent(binary_hash="replyer-missing-emoji", content="[表情包: 大笑]", binary_data=b""),
+                    ImageComponent(binary_hash="replyer-valid-image", content="", binary_data=valid_bytes),
+                ]),
+                visible_text="message",
+                timestamp=datetime(2026, 12, 8, 8, 10, 0),
+            )
+        ],
+    )
+
+    with patch("src.common.database.database.get_db_session", _make_memory_images_session([])):
+        built_items = service._build_request_messages(
+            entries,
+            reply_message=None,
+            reply_reason="reason",
+            enable_visual_message=True,
+            prompt_profile="mai_replier",
+        )
+
+    user_parts = _parts(built_items[1])
+    image_parts = [part for part in user_parts if isinstance(part, ContextImagePart)]
+    text_parts = [part.text for part in user_parts if isinstance(part, ContextTextPart)]
+    assert len(image_parts) == 1
+    assert any("[表情包: 大笑]" in text for text in text_parts)
+
+
+def test_immediate_mode_and_focus_checkpoint_degrade_missing_or_corrupt_visuals() -> None:
+    from src.maisaka.focus.context import serialize_message
+
+    deferred_images.visual_byte_cache._items.clear()
+    deferred_images.visual_byte_cache._total_bytes = 0
+
+    missing_emoji_msg = context.ContentContextMessage(
+        raw_message=MessageSequence([EmojiComponent(binary_hash="focus-missing-emoji", content="", binary_data=b"")]),
+        visible_text="[表情包]",
+        timestamp=datetime(2026, 12, 8, 8, 20, 0),
+    )
+    corrupt_in_mem_emoji = context.ContentContextMessage(
+        raw_message=MessageSequence([
+            EmojiComponent(binary_hash="corrupt-in-mem", content="[表情包: 坏图]", binary_data=b"broken-bytes")
+        ]),
+        visible_text="[表情包: 坏图]",
+        timestamp=datetime(2026, 12, 8, 8, 20, 1),
+    )
+
+    with patch("src.common.database.database.get_db_session", _make_memory_images_session([])):
+        items = context.build_context_items_from_history_entry(missing_emoji_msg, limit_emoji_size=True)
+        record = serialize_message(missing_emoji_msg)
+        corrupt_items = context.build_context_items_from_history_entry(corrupt_in_mem_emoji, limit_emoji_size=True)
+
+    assert _parts(items[0]) == (ContextTextPart("[表情包]"),)
+    assert record["kind"] == "internal"
+    assert _parts(corrupt_items[0]) == (ContextTextPart("[表情包: 坏图]"),)
+
+
+def test_deferred_fallback_never_produces_empty_item_and_deduplicates_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deferred_images._warned_failures.clear()
+    warnings: List[str] = []
+    debugs: List[str] = []
+    monkeypatch.setattr(deferred_images.logger, "warning", lambda msg: warnings.append(str(msg)))
+    monkeypatch.setattr(deferred_images.logger, "debug", lambda msg: debugs.append(str(msg)))
+
+    @defer_context_image_encoding(_keep_items)
+    def build_missing_only() -> List[ContextItem]:
+        builder = ContextItemBuilder()
+        append_context_image(builder, lambda: (_ for _ in ()).throw(ValueError("missing hash: test-dedup")))
+        return _context_items(builder.build())
+
+    first = build_missing_only()
+    second = build_missing_only()
+
+    assert _parts(first[0]) == (ContextTextPart("[图片]"),)
+    assert _parts(second[0]) == (ContextTextPart("[图片]"),)
+    assert len(warnings) == 1
+    assert len(debugs) == 1
+
+
+def test_unexpected_runtime_error_is_not_swallowed() -> None:
+    @defer_context_image_encoding(_keep_items)
+    def build_bug() -> List[ContextItem]:
+        builder = ContextItemBuilder()
+        append_context_image(
+            builder,
+            lambda: (_ for _ in ()).throw(RuntimeError("unexpected bug")),
+            fallback_text="[图片]",
+        )
+        return _context_items(builder.build())
+
+    with pytest.raises(RuntimeError, match="unexpected bug"):
+        build_bug()

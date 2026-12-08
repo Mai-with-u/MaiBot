@@ -152,12 +152,13 @@ def _append_emoji_component(
     limit_emoji_size: bool = False,
 ) -> bool:
     """将表情组件追加到 LLM 消息构建器。"""
+    fallback_text = component.content.strip() or "[表情包]"
     if enable_visual_message and limit_emoji_size and component.binary_data:
         def encode_emoji() -> Tuple[str, str]:
             part = emoji_image_cache.get(component.binary_hash, component.binary_data)
             return part.image_format, part.image_base64
 
-        append_context_image(builder, encode_emoji)
+        append_context_image(builder, encode_emoji, fallback_text=fallback_text)
         return True
 
     if enable_visual_message and component.binary_hash and not component.binary_data:
@@ -166,21 +167,21 @@ def _append_emoji_component(
         append_context_image(
             builder,
             lambda: _encode_stored_emoji(component, limit_emoji_size=limit_emoji_size),
+            fallback_text=fallback_text,
         )
         return True
 
     image_format = _guess_image_format(component.binary_data)
     if enable_visual_message and image_format and component.binary_data:
         builder.add_text_content("[消息类型]表情包")
-        append_context_image(builder, lambda: _encode_image_for_context(component.binary_data, image_format))
+        append_context_image(
+            builder,
+            lambda: _encode_image_for_context(component.binary_data, image_format),
+            fallback_text=fallback_text,
+        )
         return True
 
-    normalized_content = component.content.strip()
-    if normalized_content:
-        builder.add_text_content(normalized_content)
-        return True
-
-    builder.add_text_content("[表情包]")
+    builder.add_text_content(fallback_text)
     return True
 
 
@@ -192,6 +193,7 @@ def _append_image_component(
     max_image_side: Optional[int] = None,
 ) -> bool:
     """将图片组件追加到 LLM 消息构建器。"""
+    fallback_text = component.content.strip() or "[图片]"
     if enable_visual_message and component.binary_hash and not component.binary_data:
         def encode_stored_image() -> Tuple[str, str]:
             image_bytes = visual_byte_cache.load_kind(component.binary_hash, kind="image")
@@ -200,13 +202,15 @@ def _append_image_component(
                 raise ValueError(f"无法识别图片格式: {component.binary_hash}")
             return _encode_image_for_context(image_bytes, stored_format, max_image_side)
 
-        append_context_image(builder, encode_stored_image)
+        append_context_image(builder, encode_stored_image, fallback_text=fallback_text)
         return True
 
     image_format = _guess_image_format(component.binary_data)
     if enable_visual_message and image_format and component.binary_data:
         append_context_image(
-            builder, lambda: _encode_image_for_context(component.binary_data, image_format, max_image_side)
+            builder,
+            lambda: _encode_image_for_context(component.binary_data, image_format, max_image_side),
+            fallback_text=fallback_text,
         )
         return True
 
