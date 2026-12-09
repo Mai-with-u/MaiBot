@@ -26,6 +26,7 @@ vi.mock('reactflow', () => ({
     nodeTypes = {},
     onNodeClick,
     onEdgeClick,
+    onlyRenderVisibleElements,
     children,
   }: {
     nodes?: Array<{
@@ -43,13 +44,16 @@ vi.mock('reactflow', () => ({
     }>
     nodeTypes?: Record<
       string,
-      (props: { data: { label?: string; content?: string; type?: string; layout?: string } }) => React.ReactNode
+      (props: {
+        data: { label?: string; content?: string; type?: string; layout?: string }
+      }) => React.ReactNode
     >
     onNodeClick?: (event: React.MouseEvent, node: { id: string }) => void
     onEdgeClick?: (event: React.MouseEvent, edge: { source: string; target: string }) => void
+    onlyRenderVisibleElements?: boolean
     children?: React.ReactNode
   }) => (
-    <div data-testid="react-flow">
+    <div data-testid="react-flow" data-only-visible={onlyRenderVisibleElements ? '1' : '0'}>
       <div data-testid="react-flow-counts">{`nodes:${nodes.length},edges:${edges.length}`}</div>
       {children}
       {nodes.map((node) => {
@@ -104,7 +108,7 @@ function renderGraph(
     loading?: boolean
     onNodeClick?: (event: React.MouseEvent, node: { id: string }) => void
     onEdgeClick?: (event: React.MouseEvent, edge: { source: string; target: string }) => void
-  } = {},
+  } = {}
 ) {
   return render(
     <GraphVisualization
@@ -112,7 +116,7 @@ function renderGraph(
       loading={options.loading}
       onNodeClick={options.onNodeClick ?? vi.fn()}
       onEdgeClick={options.onEdgeClick ?? vi.fn()}
-    />,
+    />
   )
 }
 
@@ -121,7 +125,7 @@ function emptyEvidenceGraph() {
 }
 
 function makeRelation(
-  overrides: Partial<MemoryGraphRelationDetailPayload> = {},
+  overrides: Partial<MemoryGraphRelationDetailPayload> = {}
 ): MemoryGraphRelationDetailPayload {
   return {
     hash: 'rel-1',
@@ -138,7 +142,7 @@ function makeRelation(
 }
 
 function makeParagraph(
-  overrides: Partial<MemoryGraphParagraphDetailPayload> = {},
+  overrides: Partial<MemoryGraphParagraphDetailPayload> = {}
 ): MemoryGraphParagraphDetailPayload {
   return {
     hash: 'p-1',
@@ -155,7 +159,7 @@ function makeParagraph(
 }
 
 function makeNodeDetail(
-  overrides: Partial<MemoryGraphNodeDetailPayload> = {},
+  overrides: Partial<MemoryGraphNodeDetailPayload> = {}
 ): MemoryGraphNodeDetailPayload {
   return {
     success: true,
@@ -191,7 +195,7 @@ function makeSelectedEdge(): SelectedEdgeData {
 }
 
 function makeEdgeDetail(
-  overrides: Partial<MemoryGraphEdgeDetailPayload> = {},
+  overrides: Partial<MemoryGraphEdgeDetailPayload> = {}
 ): MemoryGraphEdgeDetailPayload {
   return {
     success: true,
@@ -214,7 +218,10 @@ function makeEdgeDetail(
 
 describe('GraphVisualization', () => {
   it('loading 时不渲染画布', () => {
-    renderGraph({ nodes: [{ id: 'a', type: 'entity', content: 'A' }], edges: [] }, { loading: true })
+    renderGraph(
+      { nodes: [{ id: 'a', type: 'entity', content: 'A' }], edges: [] },
+      { loading: true }
+    )
 
     expect(screen.queryByTestId('react-flow')).not.toBeInTheDocument()
     expect(screen.queryByRole('img')).not.toBeInTheDocument()
@@ -223,9 +230,12 @@ describe('GraphVisualization', () => {
   it('空图谱仍渲染 0 节点 0 边的无障碍文案', () => {
     renderGraph({ nodes: [], edges: [] })
 
-    expect(screen.getByRole('img', { name: '知识图谱可视化，共 0 个节点，0 条关系' })).toBeInTheDocument()
+    expect(
+      screen.getByRole('img', { name: '知识图谱可视化，共 0 个节点，0 条关系' })
+    ).toBeInTheDocument()
     expect(screen.getByText('知识图谱包含 0 个节点和 0 条关系。')).toBeInTheDocument()
     expect(screen.getByTestId('react-flow-counts')).toHaveTextContent('nodes:0,edges:0')
+    expect(screen.getByTestId('react-flow')).toHaveAttribute('data-only-visible', '1')
     expect(screen.getByTestId('react-flow-background')).toBeInTheDocument()
     expect(screen.getByTestId('react-flow-controls')).toBeInTheDocument()
   })
@@ -244,12 +254,16 @@ describe('GraphVisualization', () => {
       ],
     })
 
-    expect(screen.getByRole('img', { name: '知识图谱可视化，共 3 个节点，3 条关系' })).toBeInTheDocument()
+    expect(
+      screen.getByRole('img', { name: '知识图谱可视化，共 3 个节点，3 条关系' })
+    ).toBeInTheDocument()
     expect(screen.getByTestId('flow-node-alpha')).toHaveAttribute('data-layout', '')
     expect(screen.getByTestId('flow-node-alpha')).toHaveTextContent('AlphaEntityN...')
     expect(screen.getByTestId('flow-node-rel-1')).toHaveAttribute('data-node-type', 'relation')
     expect(screen.getByTestId('flow-node-rel-1')).toHaveTextContent('knows-about-...')
-    expect(within(screen.getByTestId('flow-node-alpha')).getByTestId('handle-target')).toBeInTheDocument()
+    expect(
+      within(screen.getByTestId('flow-node-alpha')).getByTestId('handle-target')
+    ).toBeInTheDocument()
 
     const labeled = screen.getByTestId('flow-edge-edge-0')
     expect(labeled).toHaveAttribute('data-label', '关联')
@@ -277,7 +291,7 @@ describe('GraphVisualization', () => {
         ],
         edges: [{ source: 'alpha', target: 'beta', weight: 1, label: '关联' }],
       },
-      { onNodeClick, onEdgeClick },
+      { onNodeClick, onEdgeClick }
     )
 
     await user.click(screen.getByTestId('flow-node-alpha'))
@@ -310,6 +324,9 @@ describe('GraphVisualization', () => {
       ],
     })
 
+    expect(screen.getByTestId('flow-node-rel-a').innerHTML).not.toContain('backdrop-blur')
+    expect(screen.getByTestId('flow-node-para-1').innerHTML).not.toContain('backdrop-blur')
+    expect(screen.getByTestId('flow-node-ent-1').innerHTML).not.toContain('backdrop-blur')
     expect(screen.getByTestId('flow-node-rel-a')).toHaveAttribute('data-layout', 'evidence')
     expect(screen.getByTestId('flow-node-para-1')).toHaveAttribute('data-node-type', 'paragraph')
     expect(screen.getByTestId('flow-node-ent-1')).toHaveAttribute('data-node-type', 'entity')
@@ -368,17 +385,58 @@ describe('GraphVisualization', () => {
     expect(screen.getByTestId('react-flow-counts')).toHaveTextContent('nodes:6,edges:5')
     expect(screen.getByTestId('flow-node-e-4')).toHaveTextContent('E4')
   })
+
+  it('同时带动画的边最多 30 条', () => {
+    const count = 40
+    renderGraph({
+      nodes: Array.from({ length: count }, (_, index) => ({
+        id: `n-${index}`,
+        type: 'entity' as const,
+        content: `N${index}`,
+      })),
+      edges: Array.from({ length: count - 1 }, (_, index) => ({
+        source: `n-${index}`,
+        target: `n-${index + 1}`,
+        weight: 12,
+      })),
+    })
+
+    const animated = Array.from({ length: count - 1 }, (_, index) =>
+      screen.getByTestId(`flow-edge-edge-${index}`).getAttribute('data-animated')
+    )
+    expect(animated.filter((value) => value === '1')).toHaveLength(30)
+    expect(animated.filter((value) => value === '0')).toHaveLength(count - 1 - 30)
+  })
+
+  it('证据图同时带动画的边最多 30 条', () => {
+    renderGraph({
+      nodes: [
+        { id: 'p', type: 'paragraph', content: 'P' },
+        ...Array.from({ length: 40 }, (_, index) => ({
+          id: `e-${index}`,
+          type: 'entity' as const,
+          content: `E${index}`,
+        })),
+      ],
+      edges: Array.from({ length: 40 }, (_, index) => ({
+        source: 'p',
+        target: `e-${index}`,
+        weight: 1,
+        kind: 'mentions' as const,
+      })),
+    })
+
+    const animated = Array.from({ length: 40 }, (_, index) =>
+      screen.getByTestId(`flow-edge-edge-${index}`).getAttribute('data-animated')
+    )
+    expect(animated.filter((value) => value === '1')).toHaveLength(30)
+  })
 })
 
 describe('NodeDetailDialog', () => {
   it('未选中实体时展示空态', () => {
     render(
-      <NodeDetailDialog
-        open
-        onOpenChange={vi.fn()}
-        selectedNodeData={null}
-        nodeDetail={null}
-      />,
+      <NodeDetailDialog open onOpenChange={vi.fn()} selectedNodeData={null} nodeDetail={null} />
     )
 
     expect(screen.getByRole('dialog', { name: '实体详情' })).toHaveTextContent('尚未选中实体。')
@@ -391,7 +449,7 @@ describe('NodeDetailDialog', () => {
         onOpenChange={vi.fn()}
         selectedNodeData={{ id: 'alpha', type: 'entity', content: 'Alpha' }}
         nodeDetail={null}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '实体详情' })
@@ -411,7 +469,7 @@ describe('NodeDetailDialog', () => {
         selectedNodeData={{ id: 'rel-1', type: 'relation', content: '关联节点' }}
         nodeDetail={null}
         loading
-      />,
+      />
     )
 
     expect(screen.getByRole('status', { name: '加载中' })).toBeInTheDocument()
@@ -449,7 +507,7 @@ describe('NodeDetailDialog', () => {
         onDeleteEntity={onDeleteEntity}
         onDeleteRelation={onDeleteRelation}
         onDeleteParagraph={onDeleteParagraph}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '实体详情' })
@@ -499,7 +557,10 @@ describe('NodeDetailDialog', () => {
     view.rerender(<NodeDetailDialog open={false} onOpenChange={vi.fn()} {...props} />)
     view.rerender(<NodeDetailDialog open onOpenChange={vi.fn()} {...props} />)
 
-    expect(screen.getByLabelText('删除该实体相关证据段落')).toHaveAttribute('data-state', 'unchecked')
+    expect(screen.getByLabelText('删除该实体相关证据段落')).toHaveAttribute(
+      'data-state',
+      'unchecked'
+    )
     await user.click(screen.getByRole('button', { name: '删除实体' }))
     expect(onDeleteEntity).toHaveBeenCalledWith({ includeParagraphs: false })
   })
@@ -508,12 +569,7 @@ describe('NodeDetailDialog', () => {
 describe('EdgeDetailDialog', () => {
   it('未选中关系时展示空态', () => {
     render(
-      <EdgeDetailDialog
-        open
-        onOpenChange={vi.fn()}
-        selectedEdgeData={null}
-        edgeDetail={null}
-      />,
+      <EdgeDetailDialog open onOpenChange={vi.fn()} selectedEdgeData={null} edgeDetail={null} />
     )
 
     expect(screen.getByRole('dialog', { name: '关系详情' })).toHaveTextContent('尚未选中关系。')
@@ -528,7 +584,7 @@ describe('EdgeDetailDialog', () => {
         onOpenChange={onOpenChange}
         selectedEdgeData={makeSelectedEdge()}
         edgeDetail={null}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '关系详情' })
@@ -555,7 +611,7 @@ describe('EdgeDetailDialog', () => {
         loading
         onOpenEvidence={vi.fn()}
         onDeleteEdgeGroup={onDeleteEdgeGroup}
-      />,
+      />
     )
 
     expect(screen.getByRole('status', { name: '加载中' })).toBeInTheDocument()
@@ -570,7 +626,7 @@ describe('EdgeDetailDialog', () => {
         onDeleteEdgeGroup={onDeleteEdgeGroup}
         onDeleteRelation={vi.fn()}
         onDeleteParagraph={vi.fn()}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '关系详情' })
@@ -591,13 +647,7 @@ describe('EdgeDetailDialog', () => {
 
 describe('RelationDetailDialog', () => {
   it('relation 为空时不渲染', () => {
-    render(
-      <RelationDetailDialog
-        open
-        onOpenChange={vi.fn()}
-        relation={null}
-      />,
-    )
+    render(<RelationDetailDialog open onOpenChange={vi.fn()} relation={null} />)
 
     expect(screen.queryByRole('dialog', { name: '关系明细' })).not.toBeInTheDocument()
   })
@@ -613,7 +663,7 @@ describe('RelationDetailDialog', () => {
         relation={makeRelation({ predicate: '' })}
         metadata={{ predicate: '认识' }}
         onDeleteRelation={onDeleteRelation}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '关系明细' })
@@ -626,7 +676,10 @@ describe('RelationDetailDialog', () => {
 
     await user.click(screen.getByLabelText('同时删除支撑该关系的段落'))
     await user.click(screen.getByRole('button', { name: '删除这条关系' }))
-    expect(onDeleteRelation).toHaveBeenLastCalledWith(expect.objectContaining({ hash: 'rel-1' }), true)
+    expect(onDeleteRelation).toHaveBeenLastCalledWith(
+      expect.objectContaining({ hash: 'rel-1' }),
+      true
+    )
 
     await user.click(within(dialog).getByRole('button', { name: '关闭' }))
     expect(onOpenChange).toHaveBeenCalledWith(false)
@@ -638,7 +691,7 @@ describe('RelationDetailDialog', () => {
         open
         onOpenChange={vi.fn()}
         relation={makeRelation({ predicate: '' })}
-      />,
+      />
     )
 
     expect(screen.getByRole('dialog', { name: '关系明细' })).toHaveTextContent('未命名谓词')
@@ -648,13 +701,7 @@ describe('RelationDetailDialog', () => {
 
 describe('ParagraphDetailDialog', () => {
   it('paragraph 为空时不渲染', () => {
-    render(
-      <ParagraphDetailDialog
-        open
-        onOpenChange={vi.fn()}
-        paragraph={null}
-      />,
-    )
+    render(<ParagraphDetailDialog open onOpenChange={vi.fn()} paragraph={null} />)
 
     expect(screen.queryByRole('dialog', { name: '段落明细' })).not.toBeInTheDocument()
   })
@@ -675,7 +722,7 @@ describe('ParagraphDetailDialog', () => {
         })}
         metadata={{ source: 'memo', updated_at: 1_710_000_000 }}
         onDeleteParagraph={onDeleteParagraph}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '段落明细' })
@@ -701,7 +748,7 @@ describe('ParagraphDetailDialog', () => {
           updated_at: Number.POSITIVE_INFINITY,
           entities: [],
         })}
-      />,
+      />
     )
 
     const dialog = screen.getByRole('dialog', { name: '段落明细' })

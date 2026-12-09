@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Protocol, Tuple, cast
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -33,6 +33,17 @@ from src.services.memory_service import MemorySearchResult, memory_service
 router = APIRouter(prefix="/memory", tags=["memory"])
 
 logger = get_logger("webui.memory")
+
+
+class _ChatNameSource(Protocol):
+    session_id: str
+    platform: str
+    group_id: Optional[str]
+    group_name: Optional[str]
+    user_id: Optional[str]
+    user_nickname: Optional[str]
+    user_cardname: Optional[str]
+    account_id: Optional[str]
 compat_router = APIRouter(prefix="/api", tags=["memory-compat"])
 STAGING_ROOT: Optional[Path] = None
 
@@ -387,7 +398,7 @@ def _get_chat_name_from_latest_message(message: Optional[dict[str, Any]]) -> Opt
     return f"{private_name}的私聊" if private_name else None
 
 
-def _get_chat_name(chat_session: ChatSession, latest_messages: dict[str, dict[str, Any]]) -> str:
+def _get_chat_name(chat_session: _ChatNameSource, latest_messages: dict[str, dict[str, Any]]) -> str:
     chat_id = str(chat_session.session_id or "").strip()
     try:
         if name := _chat_manager.get_session_name(chat_id):
@@ -421,13 +432,13 @@ def _prefetch_latest_messages_by_session(db_session: Any, session_ids: list[str]
     # 只取每个聊天流时间戳最大的一条消息（SQLite 对唯一 max 聚合的裸列取值来自命中行），
     # 原写法把会话内全部消息拉回 Python 再逐行丢弃，大聊天流会拖回几十万行
     statement = (
-        select(
-            Messages.session_id,
-            Messages.group_id,
-            Messages.group_name,
-            Messages.user_id,
-            Messages.user_cardname,
-            Messages.user_nickname,
+        cast(Any, select)(
+            col(Messages.session_id),
+            col(Messages.group_id),
+            col(Messages.group_name),
+            col(Messages.user_id),
+            col(Messages.user_cardname),
+            col(Messages.user_nickname),
             func.max(col(Messages.timestamp)).label("max_timestamp"),
         )
         .where(col(Messages.session_id).in_(session_ids))
@@ -468,7 +479,7 @@ def _validate_import_chat_id(payload: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def _find_real_chat_session(chat_id: str) -> Optional[ChatSession]:
+def _find_real_chat_session(chat_id: str) -> Optional[_ChatNameSource]:
     token = str(chat_id or "").strip()
     if not token:
         return None
@@ -611,7 +622,7 @@ def _resolve_memory_correction_chat_id(chat_id: str) -> str:
     return str(best_rows[0].session_id or raw_chat_id).strip()
 
 
-def _timeline_chat_from_session(chat_session: ChatSession) -> MemoryTimelineChat:
+def _timeline_chat_from_session(chat_session: _ChatNameSource) -> MemoryTimelineChat:
     chat_id = str(chat_session.session_id or "").strip()
     latest_messages: dict[str, dict[str, Any]] = {}
     try:
@@ -1064,14 +1075,14 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
     if unresolved:
         for chunk in _iter_token_chunks(sorted(unresolved)):
             placeholders = ",".join("?" for _ in chunk)
-            like_clauses = " OR ".join("payload_json LIKE ?" for _ in chunk)
+            like_clauses = " OR ".join("payload_json LIKE ? ESCAPE '\\'" for _ in chunk)
             rows = _query_memory_rows(
                 f"""
                 SELECT payload_json, operation_id, created_at, id
                 FROM delete_operation_items
                 WHERE {like_clauses}
                 """,
-                tuple(chunk),
+                tuple(_memory_like_pattern(token) for token in chunk),
             )
             for row in rows:
                 payload = row.get("payload_json")
@@ -1323,20 +1334,27 @@ def _memory_records_search(
     if "entity" in selected_types:
         rows_by_type["entity"] = _query_memory_records(
             """
+            WITH top_entities AS (
+                SELECT e.hash, e.name, e.appearance_count, e.vector_index, e.created_at, e.metadata, e.is_deleted
+                FROM entities e
+                WHERE (? = 1 OR COALESCE(e.is_deleted, 0) = 0)
+                  AND (? = '' OR LOWER(COALESCE(e.name, '')) LIKE ? ESCAPE '\\'
+                       OR LOWER(COALESCE(e.hash, '')) LIKE ? ESCAPE '\\')
+                ORDER BY e.appearance_count DESC, e.created_at DESC
+                LIMIT ?
+            )
             SELECT e.hash, e.name, e.appearance_count, e.vector_index, e.created_at, e.metadata, e.is_deleted,
-                   (
-                       SELECT COUNT(DISTINCT pe.paragraph_hash)
-                       FROM paragraph_entities pe
-                       JOIN paragraphs p ON p.hash = pe.paragraph_hash
-                       WHERE pe.entity_hash = e.hash
-                         AND COALESCE(p.is_deleted, 0) = 0
-                   ) AS active_evidence_count
-            FROM entities e
-            WHERE (? = 1 OR COALESCE(e.is_deleted, 0) = 0)
-              AND (? = '' OR LOWER(COALESCE(e.name, '')) LIKE ? ESCAPE '\\'
-                   OR LOWER(COALESCE(e.hash, '')) LIKE ? ESCAPE '\\')
+                   COALESCE(agg.active_evidence_count, 0) AS active_evidence_count
+            FROM top_entities e
+            LEFT JOIN (
+                SELECT pe.entity_hash, COUNT(DISTINCT pe.paragraph_hash) AS active_evidence_count
+                FROM paragraph_entities pe
+                JOIN paragraphs p ON p.hash = pe.paragraph_hash
+                WHERE COALESCE(p.is_deleted, 0) = 0
+                  AND pe.entity_hash IN (SELECT hash FROM top_entities)
+                GROUP BY pe.entity_hash
+            ) agg ON agg.entity_hash = e.hash
             ORDER BY e.appearance_count DESC, e.created_at DESC
-            LIMIT ?
             """,
             (int(include_inactive), keyword, pattern, pattern, limit),
         )
@@ -2984,20 +3002,6 @@ def _load_import_chat_targets() -> ImportChatTargetsResponse:
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"获取导入聊天流失败: {exc}") from exc
 
-
-async def _import_chat_targets() -> ImportChatTargetsResponse:
-    # 同步查库放到工作线程，避免阻塞 WebUI 事件循环
-    return await asyncio.to_thread(_load_import_chat_targets)
-
-
-async def _graph_get(limit: int) -> dict:
-    return await memory_service.graph_admin(action="get_graph", limit=limit)
-
-
-async def _graph_search(query: str, limit: int) -> dict:
-    return await memory_service.graph_admin(action="search", query=query, limit=limit)
-
-
 async def _graph_get_node_detail(
     node_id: str,
     *,
@@ -3065,7 +3069,8 @@ async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: 
     token = str(paragraph_hash or "").strip()
     if not token:
         raise HTTPException(status_code=400, detail="paragraph_hash 不能为空")
-    rows = _query_memory_rows(
+    rows = await asyncio.to_thread(
+        _query_memory_rows,
         """
         SELECT hash, content, source, created_at, updated_at, metadata, is_deleted, deleted_at
         FROM paragraphs
@@ -3083,7 +3088,8 @@ async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: 
 
     entity_rows = [
         dict(row)
-        for row in _query_memory_rows(
+        for row in await asyncio.to_thread(
+            _query_memory_rows,
             """
             SELECT e.hash, e.name, pe.mention_count
             FROM paragraph_entities pe
@@ -3096,7 +3102,8 @@ async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: 
     ]
     relation_rows = [
         dict(row)
-        for row in _query_memory_rows(
+        for row in await asyncio.to_thread(
+            _query_memory_rows,
             """
             SELECT r.hash, r.subject, r.predicate, r.object, r.confidence
             FROM paragraph_relations pr
@@ -3191,81 +3198,9 @@ async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: 
         },
     }
 
-
-async def _graph_create_node(payload: NodeRequest) -> dict:
-    return await memory_service.graph_admin(
-        action="create_node",
-        name=payload.name,
-        reason=payload.reason,
-        updated_by=payload.updated_by,
-    )
-
-
-async def _graph_delete_node(payload: NodeRequest) -> dict:
-    return await memory_service.graph_admin(
-        action="delete_node",
-        name=payload.name,
-        reason=payload.reason,
-        updated_by=payload.updated_by,
-    )
-
-
-async def _graph_rename_node(payload: NodeRenameRequest) -> dict:
-    return await memory_service.graph_admin(
-        action="rename_node",
-        old_name=payload.old_name,
-        new_name=payload.new_name,
-        reason=payload.reason,
-        updated_by=payload.updated_by,
-    )
-
-
-async def _graph_create_edge(payload: EdgeCreateRequest) -> dict:
-    return await memory_service.graph_admin(
-        action="create_edge",
-        subject=payload.subject,
-        predicate=payload.predicate,
-        object=payload.object,
-        confidence=payload.confidence,
-        reason=payload.reason,
-        updated_by=payload.updated_by,
-    )
-
-
-async def _graph_delete_edge(payload: EdgeDeleteRequest) -> dict:
-    return await memory_service.graph_admin(
-        action="delete_edge",
-        hash=payload.hash,
-        subject=payload.subject,
-        object=payload.object,
-        reason=payload.reason,
-        updated_by=payload.updated_by,
-    )
-
-
-async def _graph_update_edge_weight(payload: EdgeWeightRequest) -> dict:
-    return await memory_service.graph_admin(
-        action="update_edge_weight",
-        hash=payload.hash,
-        subject=payload.subject,
-        object=payload.object,
-        weight=payload.weight,
-        reason=payload.reason,
-        updated_by=payload.updated_by,
-    )
-
-
 async def _source_list() -> dict:
-    return _decorate_memory_sources(await memory_service.source_admin(action="list"))
-
-
-async def _source_delete(payload: SourceDeleteRequest) -> dict:
-    return await memory_service.source_admin(action="delete", source=payload.source)
-
-
-async def _source_batch_delete(payload: SourceBatchDeleteRequest) -> dict:
-    return await memory_service.source_admin(action="batch_delete", sources=payload.sources)
-
+    raw = await memory_service.source_admin(action="list")
+    return await asyncio.to_thread(_decorate_memory_sources, raw)
 
 async def _query_aggregate(
     query: str,
@@ -3300,13 +3235,17 @@ async def _episode_list(
     time_start: float | None,
     time_end: float | None,
 ) -> dict:
-    clean_person_id = str(person_id or "").strip()
-    if not clean_person_id and str(platform or "").strip() and str(user_id or "").strip():
-        clean_person_id = resolve_person_id_for_memory(
-            platform=str(platform or "").strip(),
-            user_id=str(user_id or "").strip(),
-            strict_known=False,
-        )
+    def resolve_person() -> str:
+        resolved_person_id = str(person_id or "").strip()
+        if not resolved_person_id and str(platform or "").strip() and str(user_id or "").strip():
+            resolved_person_id = resolve_person_id_for_memory(
+                platform=str(platform or "").strip(),
+                user_id=str(user_id or "").strip(),
+                strict_known=False,
+            )
+        return resolved_person_id
+
+    clean_person_id = await asyncio.to_thread(resolve_person)
 
     payload = await memory_service.episode_admin(
         action="list",
@@ -3320,12 +3259,14 @@ async def _episode_list(
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return payload
 
+    person_ids = [_episode_person_id(item) for item in payload["items"] if isinstance(item, dict)]
+    identities = await asyncio.to_thread(_get_person_identities, person_ids)
     items = []
     for item in payload["items"]:
         if not isinstance(item, dict):
             items.append(item)
             continue
-        items.append(_enrich_episode_person_name(item))
+        items.append(_enrich_episode_person_name(item, identities))
 
     payload = dict(payload)
     payload["items"] = items
@@ -3336,34 +3277,8 @@ async def _episode_get(episode_id: str) -> dict:
     payload = await memory_service.episode_admin(action="get", episode_id=episode_id)
     if isinstance(payload, dict) and isinstance(payload.get("episode"), dict):
         payload = dict(payload)
-        payload["episode"] = _enrich_episode_person_name(payload["episode"])
+        payload["episode"] = await asyncio.to_thread(_enrich_episode_person_name, payload["episode"])
     return payload
-
-
-async def _episode_rebuild(payload: EpisodeRebuildRequest) -> dict:
-    return await memory_service.episode_admin(
-        action="rebuild",
-        source=payload.source,
-        sources=payload.sources,
-        all=payload.all,
-    )
-
-
-async def _episode_status(limit: int) -> dict:
-    return await memory_service.episode_admin(action="status", limit=limit)
-
-
-async def _episode_migration_backfill(dry_run: bool) -> dict:
-    return await memory_service.episode_admin(action="discard_migration_backfill", dry_run=dry_run)
-
-
-async def _episode_process_pending(payload: EpisodeProcessPendingRequest) -> dict:
-    return await memory_service.episode_admin(
-        action="process_sources",
-        limit=payload.limit,
-        max_retry=payload.max_retry,
-    )
-
 
 async def _profile_query(
     *,
@@ -3376,11 +3291,15 @@ async def _profile_query(
 ) -> dict:
     clean_person_id = str(person_id or "").strip()
     if not clean_person_id and str(platform or "").strip() and str(user_id or "").strip():
-        clean_person_id = resolve_person_id_for_memory(
-            platform=str(platform or "").strip(),
-            user_id=str(user_id or "").strip(),
-            strict_known=False,
+        clean_person_id = await asyncio.to_thread(
+            lambda: resolve_person_id_for_memory(
+                platform=str(platform or "").strip(),
+                user_id=str(user_id or "").strip(),
+                strict_known=False,
+            )
         )
+    if not clean_person_id and str(person_keyword or "").strip() and _get_memory_metadata_store() is not None:
+        clean_person_id = await asyncio.to_thread(_resolve_exact_person_id_from_alias_overrides, person_keyword)
     return await memory_service.profile_admin(
         action="query",
         person_id=clean_person_id,
@@ -3428,6 +3347,22 @@ def _get_person_identities(person_ids: list[str]) -> dict[str, dict[str, Any]]:
     return identities
 
 
+def _episode_person_id(item: dict) -> str:
+    item_person_id = str(item.get("person_id", "") or "").strip()
+    if item_person_id:
+        return item_person_id
+    participants = item.get("participants")
+    if isinstance(participants, list):
+        for participant in participants:
+            if isinstance(participant, dict):
+                candidate = str(participant.get("person_id", "") or participant.get("id", "") or "").strip()
+            else:
+                candidate = str(participant or "").strip()
+            if candidate:
+                return candidate
+    return ""
+
+
 def _get_person_name_for_person_id(person_id: str) -> str:
     clean_person_id = str(person_id or "").strip()
     if not clean_person_id:
@@ -3435,23 +3370,16 @@ def _get_person_name_for_person_id(person_id: str) -> str:
     return _get_person_identities([clean_person_id]).get(clean_person_id, {}).get("person_name", "")
 
 
-def _enrich_episode_person_name(item: dict) -> dict:
+def _enrich_episode_person_name(
+    item: dict, identities: Optional[dict[str, dict[str, Any]]] = None,
+) -> dict:
     enriched = dict(item)
-    item_person_id = str(enriched.get("person_id", "") or "").strip()
-
-    participants = enriched.get("participants")
-    if not item_person_id and isinstance(participants, list):
-        for participant in participants:
-            if isinstance(participant, dict):
-                candidate = str(participant.get("person_id", "") or participant.get("id", "") or "").strip()
-            else:
-                candidate = str(participant or "").strip()
-            if candidate:
-                item_person_id = candidate
-                break
-
+    item_person_id = _episode_person_id(enriched)
     enriched["person_id"] = item_person_id
-    enriched["person_name"] = _get_person_name_for_person_id(item_person_id)
+    if identities is not None and item_person_id in identities:
+        enriched["person_name"] = str(identities[item_person_id].get("person_name") or "")
+    else:
+        enriched["person_name"] = _get_person_name_for_person_id(item_person_id)
     return enriched
 
 
@@ -3466,7 +3394,7 @@ async def _profile_list(limit: int) -> dict:
         for item in payload["items"]
         if isinstance(item, dict)
     ]
-    identities = _get_person_identities(profile_person_ids)
+    identities = await asyncio.to_thread(_get_person_identities, profile_person_ids)
 
     items = []
     for item in payload["items"]:
@@ -3486,6 +3414,328 @@ async def _profile_list(limit: int) -> dict:
     return payload
 
 
+_PROFILE_SEARCH_LIST_CAP = 1_000_000
+
+
+def _profile_search_result(
+    items: list[dict[str, Any]],
+    *,
+    limit: int,
+    clean_person_id: str,
+    person_keyword: str,
+    platform: str,
+    user_id: str,
+) -> dict[str, Any]:
+    page = items[:limit]
+    return {
+        "success": True,
+        "items": page,
+        "count": len(page),
+        "query": {
+            "person_id": clean_person_id,
+            "person_keyword": person_keyword,
+            "platform": platform,
+            "user_id": user_id,
+        },
+    }
+
+
+def _load_profile_search_item(person_id: str) -> Optional[dict[str, Any]]:
+    """读取单人最新画像快照，字段与画像列表条目一致。"""
+
+    rows = _query_memory_records(
+        """
+        SELECT s.person_id, s.profile_version, s.profile_text, s.updated_at, s.expires_at, s.source_note
+        FROM person_profile_snapshots s
+        JOIN (
+            SELECT person_id, MAX(profile_version) AS max_version
+            FROM person_profile_snapshots
+            WHERE person_id = ?
+            GROUP BY person_id
+        ) latest
+          ON latest.person_id = s.person_id
+         AND latest.max_version = s.profile_version
+        LIMIT 1
+        """,
+        (person_id,),
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    override_rows = _query_memory_records(
+        """
+        SELECT person_id, override_text, updated_at, updated_by, source
+        FROM person_profile_overrides
+        WHERE person_id = ?
+        LIMIT 1
+        """,
+        (person_id,),
+    )
+    override = None
+    if override_rows:
+        override_row = override_rows[0]
+        override = {
+            "person_id": str(override_row.get("person_id") or ""),
+            "override_text": str(override_row.get("override_text") or ""),
+            "updated_at": override_row.get("updated_at"),
+            "updated_by": str(override_row.get("updated_by") or ""),
+            "source": str(override_row.get("source") or ""),
+        }
+    identity = _get_person_identities([person_id]).get(person_id, {})
+    return {
+        "person_id": str(row.get("person_id") or "").strip(),
+        "profile_version": int(row.get("profile_version") or 0),
+        "profile_text": str(row.get("profile_text") or ""),
+        "updated_at": row.get("updated_at"),
+        "expires_at": row.get("expires_at"),
+        "source_note": str(row.get("source_note") or ""),
+        "has_manual_override": bool(override),
+        "manual_override": override,
+        "person_name": identity.get("person_name", ""),
+        "user_nickname": identity.get("user_nickname", ""),
+        "group_cardname_list": identity.get("group_cardname_list", []),
+    }
+
+
+def _load_profile_search_items(person_ids: list[str]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for person_id in person_ids:
+        item = _load_profile_search_item(person_id)
+        if item is not None:
+            items.append(item)
+    return items
+
+
+def _get_person_profile_manual_aliases(person_ids: Optional[list[str]] = None) -> dict[str, list[str]]:
+    """批量读取人工维护的人物画像别名覆盖（person_profile_alias_overrides）。"""
+
+    if person_ids is not None:
+        clean_ids = [str(item or "").strip() for item in person_ids if str(item or "").strip()]
+        clean_ids = list(dict.fromkeys(clean_ids))
+        if not clean_ids:
+            return {}
+        rows: list[dict[str, Any]] = []
+        for chunk in _iter_token_chunks(clean_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            rows.extend(
+                _query_memory_rows(
+                    f"""
+                    SELECT person_id, aliases_json
+                    FROM person_profile_alias_overrides
+                    WHERE person_id IN ({placeholders})
+                    """,
+                    tuple(chunk),
+                )
+            )
+    else:
+        rows = _query_memory_rows(
+            """
+            SELECT person_id, aliases_json
+            FROM person_profile_alias_overrides
+            """
+        )
+
+    aliases_by_person: dict[str, list[str]] = {}
+    for row in rows:
+        pid = str(row.get("person_id") or "").strip()
+        if not pid:
+            continue
+        decoded = _decode_json_payload(row.get("aliases_json"), [])
+        if not isinstance(decoded, list):
+            continue
+        aliases = [str(alias).strip() for alias in decoded if isinstance(alias, str) and str(alias).strip()]
+        if aliases:
+            aliases_by_person[pid] = aliases
+    return aliases_by_person
+
+
+def _resolve_exact_person_id_from_alias_overrides(keyword: str) -> str:
+    """当人工别名覆盖精确命中唯一人物且与已知档案无同名冲突时，返回对应 person_id。"""
+
+    needle = str(keyword or "").strip()
+    if not needle:
+        return ""
+    folded = needle.casefold()
+    manual_aliases = _get_person_profile_manual_aliases()
+    override_candidates = {
+        pid
+        for pid, aliases in manual_aliases.items()
+        if pid.casefold() == folded or any(alias.casefold() == folded for alias in aliases)
+    }
+    if not override_candidates:
+        return ""
+
+    all_candidates = set(override_candidates)
+    for row in _query_memory_rows(
+        "SELECT DISTINCT person_id, alias FROM person_identity_aliases"
+    ):
+        pid = str(row.get("person_id") or "").strip()
+        alias = str(row.get("alias") or "").strip()
+        if pid and alias and alias.casefold() == folded:
+            all_candidates.add(pid)
+
+    try:
+        with get_db_session(auto_commit=False) as session:
+            statement = select(
+                PersonInfo.person_id,
+                PersonInfo.person_name,
+                PersonInfo.user_nickname,
+                PersonInfo.group_cardname,
+            )
+            for pid_raw, person_name, user_nickname, group_cardname in session.exec(statement):
+                pid = str(pid_raw or "").strip()
+                if not pid:
+                    continue
+                try:
+                    cardnames = parse_group_cardname_json(group_cardname) or []
+                except (json.JSONDecodeError, TypeError):
+                    cardnames = []
+                tokens = [
+                    pid,
+                    str(person_name or "").strip(),
+                    str(user_nickname or "").strip(),
+                    *(str(item.group_cardname or "").strip() for item in cardnames),
+                ]
+                if any(token and token.casefold() == folded for token in tokens):
+                    all_candidates.add(pid)
+    except Exception:
+        pass
+
+    return next(iter(all_candidates)) if len(all_candidates) == 1 else ""
+
+
+def _find_person_ids_by_identity_keyword(keyword: str) -> list[str]:
+    """按姓名、平台昵称、群名片及画像别名覆盖找出 person_id。"""
+
+    needle = str(keyword or "").strip().casefold()
+    if not needle:
+        return []
+    matched: list[str] = []
+    for pid, aliases in _get_person_profile_manual_aliases().items():
+        if needle in pid.casefold() or any(needle in alias.casefold() for alias in aliases):
+            matched.append(pid)
+
+    for row in _query_memory_rows(
+        "SELECT DISTINCT person_id, alias FROM person_identity_aliases"
+    ):
+        pid = str(row.get("person_id") or "").strip()
+        alias = str(row.get("alias") or "").strip()
+        if pid and alias and needle in alias.casefold():
+            matched.append(pid)
+
+    try:
+        with get_db_session(auto_commit=False) as session:
+            statement = select(
+                PersonInfo.person_id,
+                PersonInfo.person_name,
+                PersonInfo.user_nickname,
+                PersonInfo.group_cardname,
+            )
+            for person_id, person_name, user_nickname, group_cardname in session.exec(statement):
+                try:
+                    cardnames = parse_group_cardname_json(group_cardname) or []
+                except (json.JSONDecodeError, TypeError):
+                    cardnames = []
+                haystack = "\n".join(
+                    [
+                        str(person_name or ""),
+                        str(user_nickname or ""),
+                        "\n".join(item.group_cardname for item in cardnames),
+                    ]
+                ).casefold()
+                if needle not in haystack:
+                    continue
+                token = str(person_id or "").strip()
+                if token:
+                    matched.append(token)
+    except Exception:
+        pass
+    return list(dict.fromkeys(matched))
+
+
+def _score_profile_search_match(
+    item: dict[str, Any],
+    needle: str,
+    manual_aliases: list[str],
+    *,
+    pre_matched: bool = False,
+) -> int:
+    """对人物画像搜索命中结果按精确度分层打分，0 表示未命中。"""
+
+    item_person_id = str(item.get("person_id", "") or "").strip()
+    folded_id = item_person_id.casefold()
+    if folded_id == needle:
+        return 100
+
+    person_name = str(item.get("person_name", "") or "").strip()
+    user_nickname = str(item.get("user_nickname", "") or "").strip()
+    raw_cardnames = item.get("group_cardname_list")
+    group_cardnames = [
+        str(name or "").strip()
+        for name in (raw_cardnames if isinstance(raw_cardnames, list) else [])
+        if str(name or "").strip()
+    ]
+    raw_aliases = item.get("aliases")
+    snapshot_aliases = [
+        str(name or "").strip()
+        for name in (raw_aliases if isinstance(raw_aliases, list) else [])
+        if str(name or "").strip()
+    ]
+
+    primary_tokens = [token for token in (person_name, *manual_aliases) if token]
+    if any(token.casefold() == needle for token in primary_tokens):
+        return 95
+
+    secondary_tokens = [token for token in (user_nickname, *group_cardnames, *snapshot_aliases) if token]
+    if any(token.casefold() == needle for token in secondary_tokens):
+        return 90
+
+    identity_tokens = [*primary_tokens, *secondary_tokens]
+    if (folded_id and folded_id.startswith(needle)) or any(
+        token.casefold().startswith(needle) for token in identity_tokens
+    ):
+        return 80
+
+    if (folded_id and needle in folded_id) or any(needle in token.casefold() for token in identity_tokens):
+        return 70
+
+    if pre_matched:
+        return 55
+
+    override = item.get("manual_override")
+    override_text = ""
+    if isinstance(override, dict):
+        override_text = str(override.get("override_text", "") or override.get("text", "") or "")
+    elif isinstance(override, str):
+        override_text = override
+
+    content_haystack = "\n".join(
+        [
+            str(item.get("profile_text", "") or ""),
+            str(item.get("source_note", "") or ""),
+            override_text,
+        ]
+    ).casefold()
+    if needle in content_haystack:
+        return 40
+    return 0
+
+
+async def _profile_list_covering(minimum: int) -> dict:
+    """把画像列表从首轮窗口一次性放宽到上限，避免指数倍增重复查库。"""
+
+    fetch_limit = max(minimum, 1)
+    payload = await _profile_list(fetch_limit)
+    if (
+        isinstance(payload, dict)
+        and isinstance(payload.get("items"), list)
+        and len(payload["items"]) >= fetch_limit
+        and fetch_limit < _PROFILE_SEARCH_LIST_CAP
+    ):
+        payload = await _profile_list(_PROFILE_SEARCH_LIST_CAP)
+    return payload
+
+
 async def _profile_search(
     *,
     person_id: str,
@@ -3496,118 +3746,106 @@ async def _profile_search(
 ) -> dict:
     clean_person_id = str(person_id or "").strip()
     if not clean_person_id and str(platform or "").strip() and str(user_id or "").strip():
-        clean_person_id = resolve_person_id_for_memory(
+        clean_person_id = await asyncio.to_thread(
+            resolve_person_id_for_memory,
             platform=str(platform or "").strip(),
             user_id=str(user_id or "").strip(),
             strict_known=False,
         )
 
-    payload = await _profile_list(max(limit, 200))
+    keyword = str(person_keyword or "").strip().casefold()
+    matched_id_set: set[str] = set()
+    manual_aliases_by_person: dict[str, list[str]] = {}
+    if keyword and _get_memory_metadata_store() is not None:
+        manual_aliases_by_person = await asyncio.to_thread(
+            _get_person_profile_manual_aliases,
+            [clean_person_id] if clean_person_id else None,
+        )
+
+    def _item_score(item: dict[str, Any]) -> int:
+        item_person_id = str(item.get("person_id", "") or "").strip()
+        if clean_person_id and item_person_id != clean_person_id:
+            return 0
+        if not keyword:
+            return 1
+        return _score_profile_search_match(
+            item,
+            keyword,
+            manual_aliases_by_person.get(item_person_id, []),
+            pre_matched=item_person_id in matched_id_set,
+        )
+
+    if clean_person_id and _get_memory_metadata_store() is not None:
+        direct_items = await asyncio.to_thread(_load_profile_search_items, [clean_person_id])
+        return _profile_search_result(
+            [item for item in direct_items if _item_score(item) > 0],
+            limit=limit,
+            clean_person_id=clean_person_id,
+            person_keyword=person_keyword,
+            platform=platform,
+            user_id=user_id,
+        )
+
+    matched_ids: list[str] = []
+    if keyword:
+        matched_ids = await asyncio.to_thread(_find_person_ids_by_identity_keyword, keyword)
+        matched_id_set = set(matched_ids)
+        payload = await _profile_list_covering(max(limit, 200))
+    else:
+        fetch_limit = max(limit, 200)
+        payload = await _profile_list(fetch_limit)
+        if (
+            clean_person_id
+            and isinstance(payload, dict)
+            and isinstance(payload.get("items"), list)
+            and len(payload["items"]) >= fetch_limit
+            and not any(
+                isinstance(item, dict) and str(item.get("person_id", "") or "").strip() == clean_person_id
+                for item in payload["items"]
+            )
+        ):
+            payload = await _profile_list(_PROFILE_SEARCH_LIST_CAP)
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return payload
 
-    keyword = str(person_keyword or "").strip().lower()
+    scored_items: list[tuple[int, dict[str, Any]]] = []
+    for item in payload["items"]:
+        if not isinstance(item, dict):
+            continue
+        score = _item_score(item)
+        if score > 0:
+            scored_items.append((score, item))
 
-    def _matches(item: dict) -> bool:
-        if clean_person_id and str(item.get("person_id", "") or "").strip() != clean_person_id:
-            return False
-        if not keyword:
-            return True
+    present = {str(item.get("person_id") or "").strip() for _score, item in scored_items}
+    missing = [
+        candidate_id
+        for candidate_id in matched_ids
+        if candidate_id not in present and (not clean_person_id or candidate_id == clean_person_id)
+    ]
+    if missing and _get_memory_metadata_store() is not None:
+        for loaded_item in await asyncio.to_thread(_load_profile_search_items, missing):
+            score = _item_score(loaded_item)
+            if score > 0:
+                scored_items.append((score, loaded_item))
 
-        override = item.get("manual_override")
-        override_text = ""
-        if isinstance(override, dict):
-            override_text = str(override.get("override_text", "") or override.get("text", "") or "")
-        elif isinstance(override, str):
-            override_text = override
+    if keyword:
+        indexed_scored = [
+            (score, _safe_float(item.get("updated_at")) or 0.0, -index, item)
+            for index, (score, item) in enumerate(scored_items)
+        ]
+        indexed_scored.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
+        items = [entry[3] for entry in indexed_scored]
+    else:
+        items = [item for _score, item in scored_items]
 
-        # 群名片是用户最常用来指代某人的说法，必须参与命中
-        group_cardnames = item.get("group_cardname_list")
-        cardname_text = "\n".join(
-            str(name or "") for name in (group_cardnames if isinstance(group_cardnames, list) else [])
-        )
-
-        haystack = "\n".join(
-            [
-                str(item.get("person_id", "") or ""),
-                str(item.get("person_name", "") or ""),
-                str(item.get("user_nickname", "") or ""),
-                cardname_text,
-                str(item.get("profile_text", "") or ""),
-                str(item.get("source_note", "") or ""),
-                override_text,
-            ]
-        ).lower()
-        return keyword in haystack
-
-    items = [item for item in payload["items"] if isinstance(item, dict) and _matches(item)]
-    items = items[:limit]
-    return {
-        "success": True,
-        "items": items,
-        "count": len(items),
-        "query": {
-            "person_id": clean_person_id,
-            "person_keyword": person_keyword,
-            "platform": platform,
-            "user_id": user_id,
-        },
-    }
-
-
-async def _profile_set_override(payload: ProfileOverrideRequest) -> dict:
-    return await memory_service.profile_admin(
-        action="set_override",
-        person_id=payload.person_id,
-        override_text=payload.override_text,
-        updated_by=payload.updated_by,
-        source=payload.source,
-    )
-
-
-async def _profile_delete_override(person_id: str) -> dict:
-    return await memory_service.profile_admin(action="delete_override", person_id=person_id)
-
-
-async def _profile_get_aliases(person_id: str) -> dict:
-    return await memory_service.profile_admin(action="get_aliases", person_id=person_id)
-
-
-async def _profile_set_aliases(person_id: str, payload: ProfileAliasesRequest) -> dict:
-    return await memory_service.profile_admin(
-        action="set_aliases",
-        person_id=person_id,
-        aliases=payload.aliases,
-        updated_by=payload.updated_by,
-        source=payload.source,
-    )
-
-
-async def _profile_delete_aliases(person_id: str) -> dict:
-    return await memory_service.profile_admin(action="delete_aliases", person_id=person_id)
-
-
-async def _profile_evidence(person_id: str, limit: int, force_refresh: bool) -> dict:
-    return await memory_service.profile_admin(
-        action="evidence",
-        person_id=person_id,
+    return _profile_search_result(
+        items,
         limit=limit,
-        force_refresh=force_refresh,
+        clean_person_id=clean_person_id,
+        person_keyword=person_keyword,
+        platform=platform,
+        user_id=user_id,
     )
-
-
-async def _profile_correct_evidence(person_id: str, payload: ProfileEvidenceCorrectRequest) -> dict:
-    return await memory_service.profile_admin(
-        action="correct_evidence",
-        person_id=person_id,
-        evidence_type=payload.evidence_type,
-        hash=payload.hash,
-        requested_by=payload.requested_by,
-        reason=payload.reason,
-        refresh=payload.refresh,
-        limit=payload.limit,
-    )
-
 
 async def _feedback_list(limit: int, status: str, rollback_status: str, query: str) -> dict:
     statuses = [item.strip() for item in str(status or "").split(",") if item.strip()]
@@ -3620,70 +3858,22 @@ async def _feedback_list(limit: int, status: str, rollback_status: str, query: s
         query=query,
     )
 
-
-async def _feedback_get(task_id: int) -> dict:
-    return await memory_service.feedback_admin(action="get", task_id=task_id)
-
-
-async def _feedback_rollback(task_id: int, payload: FeedbackRollbackRequest) -> dict:
-    return await memory_service.feedback_admin(
-        action="rollback",
-        task_id=task_id,
-        requested_by=payload.requested_by,
-        reason=payload.reason,
-    )
-
-
-async def _runtime_save() -> dict:
-    return await memory_service.runtime_admin(action="save")
-
-
 async def _runtime_config() -> dict:
     payload = await memory_service.runtime_admin(action="get_config")
-    config = payload.get("config") if isinstance(payload.get("config"), dict) else {}
-    integration = config.get("integration") if isinstance(config.get("integration"), dict) else {}
+    raw_config = payload.get("config")
+    config = raw_config if isinstance(raw_config, dict) else {}
+    raw_integration = config.get("integration")
+    integration = raw_integration if isinstance(raw_integration, dict) else {}
     candidate_limit = integration.get("fuzzy_modify_candidate_limit")
     if candidate_limit is not None:
         payload["fuzzy_modify_candidate_limit"] = candidate_limit
     return payload
-
-
-async def _runtime_self_check(refresh: bool) -> dict:
-    return await memory_service.runtime_admin(action="refresh_self_check" if refresh else "self_check")
-
 
 async def _runtime_auto_save(enabled: bool | None = None) -> dict:
     if enabled is None:
         config = await memory_service.runtime_admin(action="get_config")
         return {"success": bool(config.get("success", False)), "auto_save": bool(config.get("auto_save", False))}
     return await memory_service.runtime_admin(action="set_auto_save", enabled=enabled)
-
-
-async def _runtime_rebuild_vectors(payload: VectorRebuildRequest) -> dict:
-    return await memory_service.runtime_admin(
-        action="rebuild_all_vectors",
-        timeout_ms=600000,
-        dry_run=payload.dry_run,
-        batch_size=payload.batch_size,
-        include_relations=payload.include_relations,
-    )
-
-
-async def _memory_config_schema() -> dict:
-    return {
-        "success": True,
-        "schema": a_memorix_host_service.get_config_schema(),
-        "path": str(a_memorix_host_service.get_config_path()),
-    }
-
-
-async def _memory_config_get() -> dict:
-    return {
-        "success": True,
-        "config": a_memorix_host_service.get_config(),
-        "path": str(a_memorix_host_service.get_config_path()),
-    }
-
 
 async def _memory_config_get_raw() -> dict:
     raw_payload = a_memorix_host_service.get_raw_config_with_meta()
@@ -3717,38 +3907,6 @@ async def _memory_config_update_raw(payload: MemoryRawConfigUpdateRequest) -> di
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-
-async def _maintenance_recycle_bin(limit: int) -> dict:
-    return await memory_service.get_recycle_bin(limit=limit)
-
-
-async def _maintenance_restore(payload: MaintainRequest) -> dict:
-    return (await memory_service.restore_memory(target=payload.target)).to_dict()
-
-
-async def _maintenance_reinforce(payload: MaintainRequest) -> dict:
-    # 使用同一强化实现并保留操作审计，时间线才能区分显式强化与新证据入库。
-    return await memory_service.v5_admin(
-        action="reinforce", target=payload.target, updated_by="webui", reason="WebUI 手动强化"
-    )
-
-
-async def _maintenance_freeze(payload: MaintainRequest) -> dict:
-    return (await memory_service.freeze_memory(target=payload.target)).to_dict()
-
-
-async def _maintenance_protect(payload: MaintainRequest) -> dict:
-    return (await memory_service.protect_memory(target=payload.target, hours=payload.hours)).to_dict()
-
-
-async def _v5_status(target: str, limit: int) -> dict:
-    return await memory_service.v5_admin(action="status", target=target, limit=limit)
-
-
-async def _v5_recycle_bin(limit: int) -> dict:
-    return await memory_service.v5_admin(action="recycle_bin", limit=limit)
-
-
 async def _v5_action(action: str, payload: V5ActionRequest) -> dict:
     kwargs: dict[str, Any] = {
         "target": payload.target,
@@ -3758,52 +3916,6 @@ async def _v5_action(action: str, payload: V5ActionRequest) -> dict:
     if payload.strength is not None:
         kwargs["strength"] = payload.strength
     return await memory_service.v5_admin(action=action, **kwargs)
-
-
-async def _delete_preview(payload: DeleteActionRequest) -> dict:
-    return await memory_service.delete_admin(action="preview", mode=payload.mode, selector=payload.selector)
-
-
-async def _delete_execute(payload: DeleteActionRequest) -> dict:
-    return await memory_service.delete_admin(
-        action="execute",
-        mode=payload.mode,
-        selector=payload.selector,
-        reason=payload.reason,
-        requested_by=payload.requested_by,
-    )
-
-
-async def _delete_restore(payload: DeleteRestoreRequest) -> dict:
-    return await memory_service.delete_admin(
-        action="restore",
-        mode=payload.mode,
-        selector=payload.selector,
-        operation_id=payload.operation_id,
-        reason=payload.reason,
-        requested_by=payload.requested_by,
-    )
-
-
-async def _delete_list(limit: int, mode: str) -> dict:
-    return await memory_service.delete_admin(action="list_operations", limit=limit, mode=mode)
-
-
-async def _delete_get(operation_id: str) -> dict:
-    return await memory_service.delete_admin(action="get_operation", operation_id=operation_id)
-
-
-async def _delete_purge(payload: DeletePurgeRequest) -> dict:
-    return await memory_service.delete_admin(
-        action="purge",
-        grace_hours=payload.grace_hours,
-        limit=payload.limit,
-    )
-
-
-async def _fact_create(payload: FactCreateRequest) -> dict:
-    return await memory_service.fact_admin(action="create", **payload.model_dump())
-
 
 async def _fact_update(claim_id: str, payload: FactUpdateRequest) -> dict:
     update_fields = payload.model_dump(exclude_unset=True)
@@ -3815,22 +3927,15 @@ async def _fact_update(claim_id: str, payload: FactUpdateRequest) -> dict:
         **update_fields,
     )
 
-
-async def _fact_change_status(action: str, claim_id: str, payload: FactStatusRequest) -> dict:
-    return await memory_service.fact_admin(
-        action=action,
-        claim_id=claim_id,
-        reason=payload.reason,
-        requested_by=payload.requested_by,
-    )
-
-
 async def _memory_correction_preview(payload: MemoryCorrectionPreviewRequest) -> dict:
-    resolved_chat_id = _resolve_memory_correction_chat_id(payload.chat_id)
+    resolved_chat_id = await asyncio.to_thread(_resolve_memory_correction_chat_id, payload.chat_id)
+    target_payload: Dict[str, Any] = (
+        {"targets": [target.model_dump() for target in payload.targets]} if payload.targets is not None else {}
+    )
     return await memory_service.memory_correction_admin(
         action="preview",
         request_text=payload.request_text,
-        **({"targets": [target.model_dump() for target in payload.targets]} if payload.targets is not None else {}),
+        **target_payload,
         scope=payload.scope,
         person_id=payload.person_id,
         person_keyword=payload.person_keyword,
@@ -3839,46 +3944,6 @@ async def _memory_correction_preview(payload: MemoryCorrectionPreviewRequest) ->
         requested_by=payload.requested_by,
         reason=payload.reason,
     )
-
-
-async def _memory_correction_execute(payload: MemoryCorrectionExecuteRequest) -> dict:
-    return await memory_service.memory_correction_admin(
-        action="execute",
-        plan_id=payload.plan_id,
-        confirmed=payload.confirmed,
-        requested_by=payload.requested_by,
-        reason=payload.reason,
-    )
-
-
-async def _memory_correction_rollback(plan_id: str, payload: MemoryCorrectionRollbackRequest) -> dict:
-    return await memory_service.memory_correction_admin(
-        action="rollback",
-        plan_id=plan_id,
-        requested_by=payload.requested_by,
-        reason=payload.reason,
-    )
-
-
-async def _fuzzy_modify_preview(payload: FuzzyModifyPreviewRequest) -> dict:
-    return await _memory_correction_preview(payload)
-
-
-async def _fuzzy_modify_execute(payload: FuzzyModifyExecuteRequest) -> dict:
-    return await _memory_correction_execute(payload)
-
-
-async def _fuzzy_modify_rollback(plan_id: str, payload: FuzzyModifyRollbackRequest) -> dict:
-    return await _memory_correction_rollback(plan_id, payload)
-
-
-async def _import_settings() -> dict:
-    return await memory_service.import_admin(action="get_settings")
-
-
-async def _import_path_aliases() -> dict:
-    return await memory_service.import_admin(action="get_path_aliases")
-
 
 async def _import_guide() -> dict:
     payload = await memory_service.import_admin(action="get_guide")
@@ -3900,11 +3965,6 @@ async def _import_guide() -> dict:
         "settings": settings or {},
     }
 
-
-async def _import_resolve_path(payload: dict[str, Any]) -> dict:
-    return await memory_service.import_admin(action="resolve_path", **_unwrap_payload(payload))
-
-
 async def _import_create(action: str, payload: dict[str, Any]) -> dict:
     return await memory_service.import_admin(action=action, **_validate_import_chat_id(_unwrap_payload(payload)))
 
@@ -3920,34 +3980,10 @@ async def _import_list(limit: int) -> dict:
     listing["settings"] = settings
     return listing
 
-
-async def _import_get(task_id: str, include_chunks: bool) -> dict:
-    return await memory_service.import_admin(action="get", task_id=task_id, include_chunks=include_chunks)
-
-
-async def _import_chunks(task_id: str, file_id: str, offset: int, limit: int) -> dict:
-    return await memory_service.import_admin(
-        action="get_chunks",
-        task_id=task_id,
-        file_id=file_id,
-        offset=offset,
-        limit=limit,
-    )
-
-
-async def _import_cancel(task_id: str) -> dict:
-    return await memory_service.import_admin(action="cancel", task_id=task_id)
-
-
 async def _import_retry(task_id: str, payload: dict[str, Any]) -> dict:
     raw = _unwrap_payload(payload)
     overrides = raw.get("overrides") if isinstance(raw.get("overrides"), dict) else raw
     return await memory_service.import_admin(action="retry_failed", task_id=task_id, overrides=overrides)
-
-
-async def _tuning_settings() -> dict:
-    return await memory_service.tuning_admin(action="get_settings")
-
 
 async def _tuning_profile() -> dict:
     profile = await memory_service.tuning_admin(action="get_profile")
@@ -3957,44 +3993,6 @@ async def _tuning_profile() -> dict:
         settings = await memory_service.tuning_admin(action="get_settings")
         profile["settings"] = settings.get("settings") if isinstance(settings.get("settings"), dict) else {}
     return profile
-
-
-async def _tuning_apply_profile(payload: TuningApplyProfileRequest) -> dict:
-    return await memory_service.tuning_admin(
-        action="apply_profile",
-        profile=payload.profile,
-        reason=payload.reason,
-        validate=payload.validate_result,
-    )
-
-
-async def _tuning_rollback_profile() -> dict:
-    return await memory_service.tuning_admin(action="rollback_profile")
-
-
-async def _tuning_export_profile() -> dict:
-    return await memory_service.tuning_admin(action="export_profile")
-
-
-async def _tuning_create_task(payload: dict[str, Any]) -> dict:
-    return await memory_service.tuning_admin(action="create_task", payload=_unwrap_payload(payload))
-
-
-async def _tuning_list_tasks(limit: int) -> dict:
-    return await memory_service.tuning_admin(action="list_tasks", limit=limit)
-
-
-async def _tuning_get_task(task_id: str, include_rounds: bool) -> dict:
-    return await memory_service.tuning_admin(action="get_task", task_id=task_id, include_rounds=include_rounds)
-
-
-async def _tuning_get_rounds(task_id: str, offset: int, limit: int) -> dict:
-    return await memory_service.tuning_admin(action="get_rounds", task_id=task_id, offset=offset, limit=limit)
-
-
-async def _tuning_cancel(task_id: str) -> dict:
-    return await memory_service.tuning_admin(action="cancel", task_id=task_id)
-
 
 async def _tuning_apply_best(task_id: str, payload: TuningApplyBestRequest | None = None) -> dict:
     body = payload or TuningApplyBestRequest()
@@ -4042,25 +4040,62 @@ async def _tuning_report(task_id: str, fmt: str) -> dict:
 
 
 async def _stage_upload_files(files: list[UploadFile]) -> tuple[Path, list[dict[str, Any]]]:
-    staging_root = _upload_staging_root()
-    staging_root.mkdir(parents=True, exist_ok=True)
-    staging_dir = staging_root / uuid.uuid4().hex
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    staged_files: list[dict[str, Any]] = []
+    payloads: list[tuple[str, bytes]] = []
     for index, upload in enumerate(files):
         filename = Path(upload.filename or f"upload_{index}.txt").name
-        target = staging_dir / f"{index:03d}_{filename}"
-        content = await upload.read()
-        target.write_bytes(content)
-        staged_files.append(
-            {
-                "filename": filename,
-                "staged_path": str(target.resolve()),
-                "size": len(content),
-            }
-        )
-    return staging_dir, staged_files
+        payloads.append((filename, await upload.read()))
 
+    def write_payloads() -> tuple[Path, list[dict[str, Any]]]:
+        staging_root = _upload_staging_root()
+        staging_root.mkdir(parents=True, exist_ok=True)
+        staging_dir = staging_root / uuid.uuid4().hex
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staged_files: list[dict[str, Any]] = []
+        for index, (filename, content) in enumerate(payloads):
+            target = staging_dir / f"{index:03d}_{filename}"
+            target.write_bytes(content)
+            staged_files.append(
+                {
+                    "filename": filename,
+                    "staged_path": str(target.resolve()),
+                    "size": len(content),
+                }
+            )
+        return staging_dir, staged_files
+
+    return await asyncio.to_thread(write_payloads)
+
+def _register_endpoints(
+    handler: Callable[..., Any],
+    *,
+    methods: list[str],
+    webui_paths: tuple[str, ...] = (),
+    compat_paths: tuple[str, ...] = (),
+    response_model: Any = None,
+    response_class: Any = None,
+    **extra: Any,
+) -> None:
+    """把同一个端点函数挂到 WebUI 路由和兼容路由的全部别名路径。"""
+
+    method_token = "_".join(method.lower() for method in methods)
+    for api_router, paths, scope in (
+        (router, webui_paths, "webui"),
+        (compat_router, compat_paths, "compat"),
+    ):
+        for path in paths:
+            path_token = path.strip("/").replace("{", "").replace("}", "").replace("/", "_")
+            operation_id = f"{scope}_{method_token}_{handler.__name__}_{path_token}"
+            kwargs: dict[str, Any] = {
+                "methods": list(methods),
+                "name": operation_id,
+                "operation_id": operation_id,
+                **extra,
+            }
+            if response_model is not None:
+                kwargs["response_model"] = response_model
+            if response_class is not None:
+                kwargs["response_class"] = response_class
+            api_router.add_api_route(path, handler, **kwargs)
 
 @router.get("/records/search")
 def search_memory_records(
@@ -4075,7 +4110,6 @@ def search_memory_records(
         limit=limit,
         include_inactive=include_inactive,
     )
-
 
 @router.get("/facts")
 async def list_memory_facts(
@@ -4093,31 +4127,25 @@ async def list_memory_facts(
         limit=limit,
     )
 
-
 @router.post("/facts")
 async def create_memory_fact(payload: FactCreateRequest):
-    return await _fact_create(payload)
-
+    return await memory_service.fact_admin(action='create', **payload.model_dump())
 
 @router.get("/facts/{claim_id}")
 async def get_memory_fact(claim_id: str):
     return await memory_service.fact_admin(action="get", claim_id=claim_id)
 
-
 @router.patch("/facts/{claim_id}")
 async def update_memory_fact(claim_id: str, payload: FactUpdateRequest):
     return await _fact_update(claim_id, payload)
 
-
 @router.post("/facts/{claim_id}/retract")
 async def retract_memory_fact(claim_id: str, payload: FactStatusRequest):
-    return await _fact_change_status("retract", claim_id, payload)
-
+    return await memory_service.fact_admin(action='retract', claim_id=claim_id, reason=payload.reason, requested_by=payload.requested_by)
 
 @router.post("/facts/{claim_id}/restore")
 async def restore_memory_fact(claim_id: str, payload: FactStatusRequest):
-    return await _fact_change_status("restore", claim_id, payload)
-
+    return await memory_service.fact_admin(action='restore', claim_id=claim_id, reason=payload.reason, requested_by=payload.requested_by)
 
 @router.get("/records/{record_type}/{record_id}")
 def get_memory_record_context(
@@ -4127,19 +4155,22 @@ def get_memory_record_context(
 ):
     return _memory_record_context(record_type, record_id, limit)
 
-
-@router.get("/graph")
 async def get_memory_graph(limit: int = Query(200, ge=1, le=5000)):
-    return await _graph_get(limit)
+    return await memory_service.graph_admin(action='get_graph', limit=limit)
 
+_register_endpoints(
+    get_memory_graph,
+    methods=["GET"],
+    webui_paths=("/graph",),
+    compat_paths=("/graph",),
+)
 
 @router.get("/graph/search")
 async def search_memory_graph(
     query: str = Query(..., min_length=1),
     limit: int = Query(50, ge=1, le=200),
 ):
-    return await _graph_search(query, limit)
-
+    return await memory_service.graph_admin(action='search', query=query, limit=limit)
 
 @router.get("/graph/node-detail")
 async def get_memory_graph_node_detail(
@@ -4155,7 +4186,6 @@ async def get_memory_graph_node_detail(
         evidence_node_limit=evidence_node_limit,
     )
 
-
 @router.get("/graph/edge-detail")
 async def get_memory_graph_edge_detail(
     source: str = Query(..., min_length=1),
@@ -4170,7 +4200,6 @@ async def get_memory_graph_edge_detail(
         evidence_node_limit=evidence_node_limit,
     )
 
-
 @router.get("/graph/paragraph-detail")
 async def get_memory_graph_paragraph_detail(
     paragraph_hash: str = Query(..., min_length=1),
@@ -4178,53 +4207,96 @@ async def get_memory_graph_paragraph_detail(
 ):
     return await _graph_get_paragraph_detail(paragraph_hash, evidence_node_limit)
 
-
-@router.post("/graph/node")
 async def create_memory_node(payload: NodeRequest):
-    return await _graph_create_node(payload)
+    return await memory_service.graph_admin(action='create_node', name=payload.name, reason=payload.reason, updated_by=payload.updated_by)
 
+_register_endpoints(
+    create_memory_node,
+    methods=["POST"],
+    webui_paths=("/graph/node",),
+    compat_paths=("/node",),
+)
 
-@router.delete("/graph/node")
 async def delete_memory_node(payload: NodeRequest):
-    return await _graph_delete_node(payload)
+    return await memory_service.graph_admin(action='delete_node', name=payload.name, reason=payload.reason, updated_by=payload.updated_by)
 
+_register_endpoints(
+    delete_memory_node,
+    methods=["DELETE"],
+    webui_paths=("/graph/node",),
+    compat_paths=("/node",),
+)
 
-@router.post("/graph/node/rename")
 async def rename_memory_node(payload: NodeRenameRequest):
-    return await _graph_rename_node(payload)
+    return await memory_service.graph_admin(action='rename_node', old_name=payload.old_name, new_name=payload.new_name, reason=payload.reason, updated_by=payload.updated_by)
 
+_register_endpoints(
+    rename_memory_node,
+    methods=["POST"],
+    webui_paths=("/graph/node/rename",),
+    compat_paths=("/node/rename",),
+)
 
-@router.post("/graph/edge")
 async def create_memory_edge(payload: EdgeCreateRequest):
-    return await _graph_create_edge(payload)
+    return await memory_service.graph_admin(action='create_edge', subject=payload.subject, predicate=payload.predicate, object=payload.object, confidence=payload.confidence, reason=payload.reason, updated_by=payload.updated_by)
 
+_register_endpoints(
+    create_memory_edge,
+    methods=["POST"],
+    webui_paths=("/graph/edge",),
+    compat_paths=("/edge",),
+)
 
-@router.delete("/graph/edge")
 async def delete_memory_edge(payload: EdgeDeleteRequest):
-    return await _graph_delete_edge(payload)
+    return await memory_service.graph_admin(action='delete_edge', hash=payload.hash, subject=payload.subject, object=payload.object, reason=payload.reason, updated_by=payload.updated_by)
 
+_register_endpoints(
+    delete_memory_edge,
+    methods=["DELETE"],
+    webui_paths=("/graph/edge",),
+    compat_paths=("/edge",),
+)
 
-@router.post("/graph/edge/weight")
 async def update_memory_edge_weight(payload: EdgeWeightRequest):
-    return await _graph_update_edge_weight(payload)
+    return await memory_service.graph_admin(action='update_edge_weight', hash=payload.hash, subject=payload.subject, object=payload.object, weight=payload.weight, reason=payload.reason, updated_by=payload.updated_by)
 
+_register_endpoints(
+    update_memory_edge_weight,
+    methods=["POST"],
+    webui_paths=("/graph/edge/weight",),
+    compat_paths=("/edge/weight",),
+)
 
-@router.get("/sources")
 async def list_memory_sources():
     return await _source_list()
 
+_register_endpoints(
+    list_memory_sources,
+    methods=["GET"],
+    webui_paths=("/sources",),
+    compat_paths=("/source/list",),
+)
 
-@router.post("/sources/delete")
 async def delete_memory_source(payload: SourceDeleteRequest):
-    return await _source_delete(payload)
+    return await memory_service.source_admin(action='delete', source=payload.source)
 
+_register_endpoints(
+    delete_memory_source,
+    methods=["POST"],
+    webui_paths=("/sources/delete",),
+    compat_paths=("/source/delete",),
+)
 
-@router.post("/sources/batch-delete")
 async def batch_delete_memory_sources(payload: SourceBatchDeleteRequest):
-    return await _source_batch_delete(payload)
+    return await memory_service.source_admin(action='batch_delete', sources=payload.sources)
 
+_register_endpoints(
+    batch_delete_memory_sources,
+    methods=["POST"],
+    webui_paths=("/sources/batch-delete",),
+    compat_paths=("/source/batch_delete",),
+)
 
-@router.get("/query/aggregate")
 async def query_memory_aggregate(
     query: str = Query(""),
     limit: int = Query(20, ge=1, le=200),
@@ -4242,8 +4314,13 @@ async def query_memory_aggregate(
         time_end=time_end,
     )
 
+_register_endpoints(
+    query_memory_aggregate,
+    methods=["GET"],
+    webui_paths=("/query/aggregate",),
+    compat_paths=("/query/aggregate",),
+)
 
-@router.get("/timeline", response_model=MemoryTimelineResponse)
 async def get_memory_timeline(
     chat_id: str = Query(..., min_length=1),
     time_start: float | None = Query(None),
@@ -4259,8 +4336,14 @@ async def get_memory_timeline(
         limit=limit,
     )
 
+_register_endpoints(
+    get_memory_timeline,
+    methods=["GET"],
+    webui_paths=("/timeline",),
+    compat_paths=("/timeline",),
+    response_model=MemoryTimelineResponse,
+)
 
-@router.get("/episodes")
 async def list_memory_episodes(
     query: str = Query(""),
     limit: int = Query(20, ge=1, le=200),
@@ -4282,38 +4365,73 @@ async def list_memory_episodes(
         time_end=time_end,
     )
 
+_register_endpoints(
+    list_memory_episodes,
+    methods=["GET"],
+    webui_paths=("/episodes",),
+    compat_paths=("/episodes",),
+)
 
-@router.get("/episodes/status")
 async def get_memory_episode_status(limit: int = Query(20, ge=1, le=200)):
-    return await _episode_status(limit)
+    return await memory_service.episode_admin(action='status', limit=limit)
 
+_register_endpoints(
+    get_memory_episode_status,
+    methods=["GET"],
+    webui_paths=("/episodes/status",),
+    compat_paths=("/episodes/status",),
+)
 
-@router.get("/episodes/migration-backfill")
 async def get_memory_episode_migration_backfill():
-    return await _episode_migration_backfill(dry_run=True)
+    return await memory_service.episode_admin(action='discard_migration_backfill', dry_run=True)
 
+_register_endpoints(
+    get_memory_episode_migration_backfill,
+    methods=["GET"],
+    webui_paths=("/episodes/migration-backfill",),
+    compat_paths=("/episodes/migration_backfill",),
+)
 
-@router.post("/episodes/migration-backfill/discard")
 async def discard_memory_episode_migration_backfill():
-    return await _episode_migration_backfill(dry_run=False)
+    return await memory_service.episode_admin(action='discard_migration_backfill', dry_run=False)
 
+_register_endpoints(
+    discard_memory_episode_migration_backfill,
+    methods=["POST"],
+    webui_paths=("/episodes/migration-backfill/discard",),
+    compat_paths=("/episodes/migration_backfill/discard",),
+)
 
-@router.get("/episodes/{episode_id}")
 async def get_memory_episode(episode_id: str):
     return await _episode_get(episode_id)
 
+_register_endpoints(
+    get_memory_episode,
+    methods=["GET"],
+    webui_paths=("/episodes/{episode_id}",),
+    compat_paths=("/episodes/{episode_id}",),
+)
 
-@router.post("/episodes/rebuild")
 async def rebuild_memory_episodes(payload: EpisodeRebuildRequest):
-    return await _episode_rebuild(payload)
+    return await memory_service.episode_admin(action='rebuild', source=payload.source, sources=payload.sources, all=payload.all)
 
+_register_endpoints(
+    rebuild_memory_episodes,
+    methods=["POST"],
+    webui_paths=("/episodes/rebuild",),
+    compat_paths=("/episodes/rebuild",),
+)
 
-@router.post("/episodes/process-pending")
 async def process_memory_episode_pending(payload: EpisodeProcessPendingRequest):
-    return await _episode_process_pending(payload)
+    return await memory_service.episode_admin(action='process_sources', limit=payload.limit, max_retry=payload.max_retry)
 
+_register_endpoints(
+    process_memory_episode_pending,
+    methods=["POST"],
+    webui_paths=("/episodes/process-pending",),
+    compat_paths=("/episodes/process_pending",),
+)
 
-@router.get("/profiles/query")
 async def query_memory_profile(
     person_id: str = Query(""),
     person_keyword: str = Query(""),
@@ -4331,13 +4449,23 @@ async def query_memory_profile(
         force_refresh=force_refresh,
     )
 
+_register_endpoints(
+    query_memory_profile,
+    methods=["GET"],
+    webui_paths=("/profiles/query",),
+    compat_paths=("/person_profile/query",),
+)
 
-@router.get("/profiles")
 async def list_memory_profiles(limit: int = Query(50, ge=1, le=200)):
     return await _profile_list(limit)
 
+_register_endpoints(
+    list_memory_profiles,
+    methods=["GET"],
+    webui_paths=("/profiles",),
+    compat_paths=("/person_profile/list",),
+)
 
-@router.get("/profiles/search")
 async def search_memory_profiles(
     person_id: str = Query(""),
     person_keyword: str = Query(""),
@@ -4353,31 +4481,44 @@ async def search_memory_profiles(
         limit=limit,
     )
 
+_register_endpoints(
+    search_memory_profiles,
+    methods=["GET"],
+    webui_paths=("/profiles/search",),
+    compat_paths=("/person_profile/search",),
+)
 
-@router.post("/profiles/override")
 async def set_memory_profile_override(payload: ProfileOverrideRequest):
-    return await _profile_set_override(payload)
+    return await memory_service.profile_admin(action='set_override', person_id=payload.person_id, override_text=payload.override_text, updated_by=payload.updated_by, source=payload.source)
 
+_register_endpoints(
+    set_memory_profile_override,
+    methods=["POST"],
+    webui_paths=("/profiles/override",),
+    compat_paths=("/person_profile/override",),
+)
 
-@router.delete("/profiles/override/{person_id}")
 async def delete_memory_profile_override(person_id: str):
-    return await _profile_delete_override(person_id)
+    return await memory_service.profile_admin(action='delete_override', person_id=person_id)
 
+_register_endpoints(
+    delete_memory_profile_override,
+    methods=["DELETE"],
+    webui_paths=("/profiles/override/{person_id}",),
+    compat_paths=("/person_profile/override/{person_id}",),
+)
 
 @router.get("/profiles/{person_id}/aliases")
 async def get_memory_profile_aliases(person_id: str):
-    return await _profile_get_aliases(person_id)
-
+    return await memory_service.profile_admin(action='get_aliases', person_id=person_id)
 
 @router.put("/profiles/{person_id}/aliases")
 async def set_memory_profile_aliases(person_id: str, payload: ProfileAliasesRequest):
-    return await _profile_set_aliases(person_id, payload)
-
+    return await memory_service.profile_admin(action='set_aliases', person_id=person_id, aliases=payload.aliases, updated_by=payload.updated_by, source=payload.source)
 
 @router.delete("/profiles/{person_id}/aliases")
 async def delete_memory_profile_aliases(person_id: str):
-    return await _profile_delete_aliases(person_id)
-
+    return await memory_service.profile_admin(action='delete_aliases', person_id=person_id)
 
 @router.get("/profiles/{person_id}/evidence")
 async def get_memory_profile_evidence(
@@ -4385,13 +4526,11 @@ async def get_memory_profile_evidence(
     limit: int = Query(12, ge=1, le=100),
     force_refresh: bool = Query(False),
 ):
-    return await _profile_evidence(person_id, limit, force_refresh)
-
+    return await memory_service.profile_admin(action='evidence', person_id=person_id, limit=limit, force_refresh=force_refresh)
 
 @router.post("/profiles/{person_id}/evidence/correct")
 async def correct_memory_profile_evidence(person_id: str, payload: ProfileEvidenceCorrectRequest):
-    return await _profile_correct_evidence(person_id, payload)
-
+    return await memory_service.profile_admin(action='correct_evidence', person_id=person_id, evidence_type=payload.evidence_type, hash=payload.hash, requested_by=payload.requested_by, reason=payload.reason, refresh=payload.refresh, limit=payload.limit)
 
 @router.get("/feedback-corrections")
 async def list_memory_feedback_corrections(
@@ -4402,81 +4541,107 @@ async def list_memory_feedback_corrections(
 ):
     return await _feedback_list(limit, status, rollback_status, query)
 
-
 @router.get("/feedback-corrections/{task_id}")
 async def get_memory_feedback_correction(task_id: int):
-    return await _feedback_get(task_id)
-
+    return await memory_service.feedback_admin(action='get', task_id=task_id)
 
 @router.post("/feedback-corrections/{task_id}/rollback")
 async def rollback_memory_feedback_correction(task_id: int, payload: FeedbackRollbackRequest):
-    return await _feedback_rollback(task_id, payload)
+    return await memory_service.feedback_admin(action='rollback', task_id=task_id, requested_by=payload.requested_by, reason=payload.reason)
 
-
-@router.post("/runtime/save")
 async def save_memory_runtime():
-    return await _runtime_save()
+    return await memory_service.runtime_admin(action='save')
 
+_register_endpoints(
+    save_memory_runtime,
+    methods=["POST"],
+    webui_paths=("/runtime/save",),
+    compat_paths=("/save",),
+)
 
 @router.get("/config/schema")
 async def get_memory_config_schema():
-    return await _memory_config_schema()
-
+    return {'success': True, 'schema': a_memorix_host_service.get_config_schema(), 'path': str(a_memorix_host_service.get_config_path())}
 
 @router.get("/config")
 async def get_memory_config():
-    return await _memory_config_get()
-
+    return {'success': True, 'config': a_memorix_host_service.get_config(), 'path': str(a_memorix_host_service.get_config_path())}
 
 @router.put("/config")
 async def update_memory_config(payload: MemoryConfigUpdateRequest):
     return await _memory_config_update(payload)
 
-
 @router.get("/config/raw")
 async def get_memory_config_raw():
     return await _memory_config_get_raw()
-
 
 @router.put("/config/raw")
 async def update_memory_config_raw(payload: MemoryRawConfigUpdateRequest):
     return await _memory_config_update_raw(payload)
 
-
-@router.get("/runtime/config")
 async def get_memory_runtime_config():
     return await _runtime_config()
 
+_register_endpoints(
+    get_memory_runtime_config,
+    methods=["GET"],
+    webui_paths=("/runtime/config",),
+    compat_paths=("/config",),
+)
 
-@router.get("/runtime/self-check")
 async def get_memory_runtime_self_check():
-    return await _runtime_self_check(False)
+    return await memory_service.runtime_admin(action="self_check")
 
+_register_endpoints(
+    get_memory_runtime_self_check,
+    methods=["GET"],
+    webui_paths=("/runtime/self-check",),
+    compat_paths=("/runtime/self_check",),
+)
 
-@router.post("/runtime/self-check/refresh")
 async def refresh_memory_runtime_self_check():
-    return await _runtime_self_check(True)
+    return await memory_service.runtime_admin(action="refresh_self_check")
 
+_register_endpoints(
+    refresh_memory_runtime_self_check,
+    methods=["POST"],
+    webui_paths=("/runtime/self-check/refresh",),
+    compat_paths=("/runtime/self_check/refresh",),
+)
 
-@router.get("/runtime/auto-save")
 async def get_memory_runtime_auto_save():
     return await _runtime_auto_save(None)
 
+_register_endpoints(
+    get_memory_runtime_auto_save,
+    methods=["GET"],
+    webui_paths=("/runtime/auto-save",),
+    compat_paths=("/config/auto_save",),
+)
 
-@router.post("/runtime/auto-save")
 async def set_memory_runtime_auto_save(payload: AutoSaveRequest):
     return await _runtime_auto_save(payload.enabled)
 
+_register_endpoints(
+    set_memory_runtime_auto_save,
+    methods=["POST"],
+    webui_paths=("/runtime/auto-save",),
+    compat_paths=("/config/auto_save",),
+)
 
-@router.post("/runtime/vectors/rebuild")
 async def rebuild_memory_runtime_vectors(payload: VectorRebuildRequest):
-    return await _runtime_rebuild_vectors(payload)
+    return await memory_service.runtime_admin(action='rebuild_all_vectors', timeout_ms=600000, dry_run=payload.dry_run, batch_size=payload.batch_size, include_relations=payload.include_relations)
 
+_register_endpoints(
+    rebuild_memory_runtime_vectors,
+    methods=["POST"],
+    webui_paths=("/runtime/vectors/rebuild",),
+    compat_paths=("/runtime/vectors/rebuild",),
+)
 
 @router.get("/runtime/vectors/spaces")
 async def list_memory_vector_spaces():
     return await memory_service.runtime_admin(action="list_vector_spaces")
-
 
 @router.delete("/runtime/vectors/spaces/{space_id}")
 async def delete_memory_vector_space(space_id: str):
@@ -4487,124 +4652,135 @@ async def delete_memory_vector_space(space_id: str):
         raise HTTPException(status_code=status, detail=error)
     return result
 
-
-@router.get("/maintenance/recycle-bin")
 async def get_memory_recycle_bin(limit: int = Query(50, ge=1, le=200)):
-    return await _maintenance_recycle_bin(limit)
+    return await memory_service.get_recycle_bin(limit=limit)
 
+_register_endpoints(
+    get_memory_recycle_bin,
+    methods=["GET"],
+    webui_paths=("/maintenance/recycle-bin",),
+    compat_paths=("/memory/recycle_bin",),
+)
 
-@router.post("/maintenance/restore")
 async def restore_memory_relation(payload: MaintainRequest):
-    return await _maintenance_restore(payload)
+    return (await memory_service.restore_memory(target=payload.target)).to_dict()
 
+_register_endpoints(
+    restore_memory_relation,
+    methods=["POST"],
+    webui_paths=("/maintenance/restore",),
+    compat_paths=("/memory/restore",),
+)
 
-@router.post("/maintenance/reinforce")
 async def reinforce_memory_relation(payload: MaintainRequest):
-    return await _maintenance_reinforce(payload)
+    # 使用同一强化实现并保留操作审计，时间线才能区分显式强化与新证据入库。
+    return await memory_service.v5_admin(action='reinforce', target=payload.target, updated_by='webui', reason='WebUI 手动强化')
 
+_register_endpoints(
+    reinforce_memory_relation,
+    methods=["POST"],
+    webui_paths=("/maintenance/reinforce",),
+    compat_paths=("/memory/reinforce",),
+)
 
-@router.post("/maintenance/freeze")
 async def freeze_memory_relation(payload: MaintainRequest):
-    return await _maintenance_freeze(payload)
+    return (await memory_service.freeze_memory(target=payload.target)).to_dict()
 
+_register_endpoints(
+    freeze_memory_relation,
+    methods=["POST"],
+    webui_paths=("/maintenance/freeze",),
+    compat_paths=("/memory/freeze",),
+)
 
-@router.post("/maintenance/protect")
 async def protect_memory_relation(payload: MaintainRequest):
-    return await _maintenance_protect(payload)
+    return (await memory_service.protect_memory(target=payload.target, hours=payload.hours)).to_dict()
 
+_register_endpoints(
+    protect_memory_relation,
+    methods=["POST"],
+    webui_paths=("/maintenance/protect",),
+    compat_paths=("/memory/protect",),
+)
 
 @router.get("/v5/status")
 async def get_memory_v5_status(
     target: str = Query(""),
     limit: int = Query(50, ge=1, le=200),
 ):
-    return await _v5_status(target, limit)
-
+    return await memory_service.v5_admin(action='status', target=target, limit=limit)
 
 @router.get("/v5/recycle-bin")
 async def get_memory_v5_recycle_bin(limit: int = Query(50, ge=1, le=200)):
-    return await _v5_recycle_bin(limit)
-
+    return await memory_service.v5_admin(action='recycle_bin', limit=limit)
 
 @router.post("/v5/reinforce")
 async def reinforce_memory_v5(payload: V5ActionRequest):
     return await _v5_action("reinforce", payload)
 
-
 @router.post("/v5/weaken")
 async def weaken_memory_v5(payload: V5ActionRequest):
     return await _v5_action("weaken", payload)
-
 
 @router.post("/v5/remember-forever")
 async def remember_forever_memory_v5(payload: V5ActionRequest):
     return await _v5_action("remember_forever", payload)
 
-
 @router.post("/v5/forget")
 async def forget_memory_v5(payload: V5ActionRequest):
     return await _v5_action("forget", payload)
-
 
 @router.post("/v5/restore")
 async def restore_memory_v5(payload: V5ActionRequest):
     return await _v5_action("restore", payload)
 
-
 @router.post("/delete/preview")
 async def preview_memory_delete(payload: DeleteActionRequest):
-    return await _delete_preview(payload)
-
+    return await memory_service.delete_admin(action='preview', mode=payload.mode, selector=payload.selector)
 
 @router.post("/delete/execute")
 async def execute_memory_delete(payload: DeleteActionRequest):
-    return await _delete_execute(payload)
-
+    return await memory_service.delete_admin(action='execute', mode=payload.mode, selector=payload.selector, reason=payload.reason, requested_by=payload.requested_by)
 
 @router.post("/delete/restore")
 async def restore_memory_delete(payload: DeleteRestoreRequest):
-    return await _delete_restore(payload)
-
+    return await memory_service.delete_admin(action='restore', mode=payload.mode, selector=payload.selector, operation_id=payload.operation_id, reason=payload.reason, requested_by=payload.requested_by)
 
 @router.get("/delete/operations")
 async def list_memory_delete_operations(
     limit: int = Query(50, ge=1, le=200),
     mode: str = Query(""),
 ):
-    return await _delete_list(limit, mode)
-
+    return await memory_service.delete_admin(action='list_operations', limit=limit, mode=mode)
 
 @router.get("/delete/operations/{operation_id}")
 async def get_memory_delete_operation(operation_id: str):
-    return await _delete_get(operation_id)
-
+    return await memory_service.delete_admin(action='get_operation', operation_id=operation_id)
 
 @router.post("/delete/purge")
 async def purge_memory_delete(payload: DeletePurgeRequest):
-    return await _delete_purge(payload)
+    return await memory_service.delete_admin(action='purge', grace_hours=payload.grace_hours, limit=payload.limit)
 
-
-@router.post("/fuzzy-modify/preview")
 async def preview_memory_fuzzy_modify(payload: FuzzyModifyPreviewRequest):
-    return await _fuzzy_modify_preview(payload)
-
-
-@router.post("/corrections/preview")
-async def preview_memory_correction(payload: MemoryCorrectionPreviewRequest):
     return await _memory_correction_preview(payload)
 
+_register_endpoints(
+    preview_memory_fuzzy_modify,
+    methods=["POST"],
+    webui_paths=("/fuzzy-modify/preview", "/corrections/preview"),
+    compat_paths=(),
+)
 
-@router.post("/fuzzy-modify/execute")
 async def execute_memory_fuzzy_modify(payload: FuzzyModifyExecuteRequest):
-    return await _fuzzy_modify_execute(payload)
+    return await memory_service.memory_correction_admin(action='execute', plan_id=payload.plan_id, confirmed=payload.confirmed, requested_by=payload.requested_by, reason=payload.reason)
 
+_register_endpoints(
+    execute_memory_fuzzy_modify,
+    methods=["POST"],
+    webui_paths=("/fuzzy-modify/execute", "/corrections/execute"),
+    compat_paths=(),
+)
 
-@router.post("/corrections/execute")
-async def execute_memory_correction(payload: MemoryCorrectionExecuteRequest):
-    return await _memory_correction_execute(payload)
-
-
-@router.get("/fuzzy-modify/plans")
 async def list_memory_fuzzy_modify_plans(
     limit: int = Query(50, ge=1, le=200),
     status: str = Query(""),
@@ -4617,67 +4793,78 @@ async def list_memory_fuzzy_modify_plans(
         scope=scope,
     )
 
+_register_endpoints(
+    list_memory_fuzzy_modify_plans,
+    methods=["GET"],
+    webui_paths=("/fuzzy-modify/plans", "/corrections/plans"),
+    compat_paths=(),
+)
 
-@router.get("/corrections/plans")
-async def list_memory_correction_plans(
-    limit: int = Query(50, ge=1, le=200),
-    status: str = Query(""),
-    scope: str = Query(""),
-):
-    return await memory_service.memory_correction_admin(
-        action="list",
-        limit=limit,
-        status=status,
-        scope=scope,
-    )
-
-
-@router.get("/fuzzy-modify/plans/{plan_id}")
 async def get_memory_fuzzy_modify_plan(plan_id: str):
     return await memory_service.memory_correction_admin(action="get", plan_id=plan_id)
 
+_register_endpoints(
+    get_memory_fuzzy_modify_plan,
+    methods=["GET"],
+    webui_paths=("/fuzzy-modify/plans/{plan_id}", "/corrections/plans/{plan_id}"),
+    compat_paths=(),
+)
 
-@router.get("/corrections/plans/{plan_id}")
-async def get_memory_correction_plan(plan_id: str):
-    return await memory_service.memory_correction_admin(action="get", plan_id=plan_id)
-
-
-@router.post("/fuzzy-modify/plans/{plan_id}/rollback")
 async def rollback_memory_fuzzy_modify_plan(plan_id: str, payload: FuzzyModifyRollbackRequest):
-    return await _fuzzy_modify_rollback(plan_id, payload)
+    return await memory_service.memory_correction_admin(action='rollback', plan_id=plan_id, requested_by=payload.requested_by, reason=payload.reason)
 
+_register_endpoints(
+    rollback_memory_fuzzy_modify_plan,
+    methods=["POST"],
+    webui_paths=("/fuzzy-modify/plans/{plan_id}/rollback", "/corrections/plans/{plan_id}/rollback"),
+    compat_paths=(),
+)
 
-@router.post("/corrections/plans/{plan_id}/rollback")
-async def rollback_memory_correction_plan(plan_id: str, payload: MemoryCorrectionRollbackRequest):
-    return await _memory_correction_rollback(plan_id, payload)
-
-
-@router.get("/import/settings")
 async def get_memory_import_settings():
-    return await _import_settings()
+    return await memory_service.import_admin(action='get_settings')
 
+_register_endpoints(
+    get_memory_import_settings,
+    methods=["GET"],
+    webui_paths=("/import/settings",),
+    compat_paths=("/import/settings",),
+)
 
-@router.get("/import/path-aliases")
 async def get_memory_import_path_aliases():
-    return await _import_path_aliases()
+    return await memory_service.import_admin(action='get_path_aliases')
 
+_register_endpoints(
+    get_memory_import_path_aliases,
+    methods=["GET"],
+    webui_paths=("/import/path-aliases",),
+    compat_paths=("/import/path_aliases",),
+)
 
 @router.get("/import/chat-targets", response_model=ImportChatTargetsResponse)
 async def get_memory_import_chat_targets():
-    return await _import_chat_targets()
+    # 同步查库放到工作线程，避免阻塞 WebUI 事件循环
+    return await asyncio.to_thread(_load_import_chat_targets)
 
-
-@router.get("/import/guide")
 async def get_memory_import_guide():
     return await _import_guide()
 
+_register_endpoints(
+    get_memory_import_guide,
+    methods=["GET"],
+    webui_paths=("/import/guide",),
+    compat_paths=("/import/guide",),
+)
 
-@router.post("/import/resolve-path")
 async def resolve_memory_import_path(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_resolve_path(payload)
+    return await memory_service.import_admin(action='resolve_path', **_unwrap_payload(payload))
 
+_register_endpoints(
+    resolve_memory_import_path,
+    methods=["POST"],
+    webui_paths=("/import/resolve-path",),
+    compat_paths=("/import/resolve_path",),
+)
 
-@router.post("/import/upload")
 async def create_memory_import_upload(
     files: list[UploadFile] = File(...),
     payload_json: str = Form("{}"),
@@ -4695,71 +4882,131 @@ async def create_memory_import_upload(
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
+_register_endpoints(
+    create_memory_import_upload,
+    methods=["POST"],
+    webui_paths=("/import/upload",),
+    compat_paths=("/import/upload", "/import/tasks/upload"),
+)
 
-@router.post("/import/paste")
 async def create_memory_import_paste(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_paste", payload)
+    return await memory_service.import_admin(action='create_paste', **_validate_import_chat_id(_unwrap_payload(payload)))
 
+_register_endpoints(
+    create_memory_import_paste,
+    methods=["POST"],
+    webui_paths=("/import/paste",),
+    compat_paths=("/import/paste", "/import/tasks/paste"),
+)
 
-@router.post("/import/raw-scan")
 async def create_memory_import_raw_scan(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_raw_scan", payload)
+    return await memory_service.import_admin(action='create_raw_scan', **_validate_import_chat_id(_unwrap_payload(payload)))
 
+_register_endpoints(
+    create_memory_import_raw_scan,
+    methods=["POST"],
+    webui_paths=("/import/raw-scan",),
+    compat_paths=("/import/raw_scan", "/import/tasks/raw_scan"),
+)
 
-@router.post("/import/lpmm-openie")
 async def create_memory_import_lpmm_openie(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_lpmm_openie", payload)
+    return await memory_service.import_admin(action='create_lpmm_openie', **_validate_import_chat_id(_unwrap_payload(payload)))
 
+_register_endpoints(
+    create_memory_import_lpmm_openie,
+    methods=["POST"],
+    webui_paths=("/import/lpmm-openie",),
+    compat_paths=("/import/lpmm_openie", "/import/tasks/lpmm_openie"),
+)
 
-@router.post("/import/lpmm-convert")
 async def create_memory_import_lpmm_convert(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_lpmm_convert", payload)
+    return await memory_service.import_admin(action='create_lpmm_convert', **_validate_import_chat_id(_unwrap_payload(payload)))
 
+_register_endpoints(
+    create_memory_import_lpmm_convert,
+    methods=["POST"],
+    webui_paths=("/import/lpmm-convert",),
+    compat_paths=("/import/lpmm_convert", "/import/tasks/lpmm_convert"),
+)
 
-@router.post("/import/temporal-backfill")
 async def create_memory_import_temporal_backfill(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_temporal_backfill", payload)
+    return await memory_service.import_admin(action='create_temporal_backfill', **_validate_import_chat_id(_unwrap_payload(payload)))
 
+_register_endpoints(
+    create_memory_import_temporal_backfill,
+    methods=["POST"],
+    webui_paths=("/import/temporal-backfill",),
+    compat_paths=("/import/temporal_backfill", "/import/tasks/temporal_backfill"),
+)
 
-@router.post("/import/maibot-migration")
 async def create_memory_import_maibot_migration(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_maibot_migration", payload)
+    return await memory_service.import_admin(action='create_maibot_migration', **_validate_import_chat_id(_unwrap_payload(payload)))
 
+_register_endpoints(
+    create_memory_import_maibot_migration,
+    methods=["POST"],
+    webui_paths=("/import/maibot-migration",),
+    compat_paths=("/import/maibot_migration", "/import/tasks/maibot_migration"),
+)
 
-@router.get("/import/tasks")
 async def list_memory_import_tasks(limit: int = Query(50, ge=1, le=200)):
     return await _import_list(limit)
 
+_register_endpoints(
+    list_memory_import_tasks,
+    methods=["GET"],
+    webui_paths=("/import/tasks",),
+    compat_paths=("/import/tasks",),
+)
 
-@router.get("/import/tasks/{task_id}")
 async def get_memory_import_task(task_id: str, include_chunks: bool = Query(False)):
-    return await _import_get(task_id, include_chunks)
+    return await memory_service.import_admin(action='get', task_id=task_id, include_chunks=include_chunks)
 
+_register_endpoints(
+    get_memory_import_task,
+    methods=["GET"],
+    webui_paths=("/import/tasks/{task_id}",),
+    compat_paths=("/import/tasks/{task_id}",),
+)
 
-@router.get("/import/tasks/{task_id}/chunks/{file_id}")
 async def get_memory_import_chunks(
     task_id: str,
     file_id: str,
     offset: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
 ):
-    return await _import_chunks(task_id, file_id, offset, limit)
+    return await memory_service.import_admin(action='get_chunks', task_id=task_id, file_id=file_id, offset=offset, limit=limit)
 
+_register_endpoints(
+    get_memory_import_chunks,
+    methods=["GET"],
+    webui_paths=("/import/tasks/{task_id}/chunks/{file_id}",),
+    compat_paths=("/import/tasks/{task_id}/chunks/{file_id}", "/import/tasks/{task_id}/files/{file_id}/chunks"),
+)
 
-@router.post("/import/tasks/{task_id}/cancel")
 async def cancel_memory_import_task(task_id: str):
-    return await _import_cancel(task_id)
+    return await memory_service.import_admin(action='cancel', task_id=task_id)
 
+_register_endpoints(
+    cancel_memory_import_task,
+    methods=["POST"],
+    webui_paths=("/import/tasks/{task_id}/cancel",),
+    compat_paths=("/import/tasks/{task_id}/cancel",),
+)
 
-@router.post("/import/tasks/{task_id}/retry")
 async def retry_memory_import_task(task_id: str, payload: dict[str, Any] = Body(default_factory=dict)):
     return await _import_retry(task_id, payload)
 
+_register_endpoints(
+    retry_memory_import_task,
+    methods=["POST"],
+    webui_paths=("/import/tasks/{task_id}/retry",),
+    compat_paths=("/import/tasks/{task_id}/retry", "/import/tasks/{task_id}/retry_failed"),
+)
 
 @router.post("/bundles/export")
 async def export_memory_bundle(payload: dict[str, Any] = Body(default_factory=dict)):
     return await memory_service.bundle_admin(action="export", timeout_ms=600000, **_unwrap_payload(payload))
-
 
 @router.post("/bundles/import")
 async def import_memory_bundle(
@@ -4788,11 +5035,9 @@ async def import_memory_bundle(
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
-
 @router.get("/bundles")
 async def list_memory_bundles(limit: int = Query(50, ge=1, le=200)):
     return await memory_service.bundle_admin(action="list", limit=limit)
-
 
 @router.get("/bundles/download/{file_name}", response_class=FileResponse)
 async def download_memory_bundle(file_name: str) -> FileResponse:
@@ -4806,18 +5051,15 @@ async def download_memory_bundle(file_name: str) -> FileResponse:
         filename=path.name,
     )
 
-
 @router.delete("/bundles/{installation_id}")
 async def uninstall_memory_bundle(installation_id: str):
     return await memory_service.bundle_admin(action="uninstall", installation_id=installation_id)
-
 
 @router.get("/images/status")
 async def get_image_memory_status():
     """读取图片索引空间、任务队列和图片语义记录的状态。"""
 
     return await memory_service.image_memory(action="status")
-
 
 @router.get("/images")
 async def list_image_memories(
@@ -4830,46 +5072,52 @@ async def list_image_memories(
         action="list", limit=limit, offset=offset, chat_id=chat_id
     )
 
-
 @router.get("/images/chats")
 async def list_image_memory_chats():
     """按聊天聚合图片资产数量，供按聊天浏览筛选；名称解析为真实聊天流名。"""
     payload = await memory_service.image_memory(action="list_chats")
-    items = []
+    rows = []
+    chat_ids: list[str] = []
     for row in payload.get("items") or []:
         chat_id = str(row.get("chat_id") or "").strip()
         if not chat_id:
             continue
-        chat_session = _find_real_chat_session(chat_id)
-        items.append(
-            {
-                "chat_id": chat_id,
-                "chat_name": _get_chat_name(chat_session, {}) if chat_session is not None else chat_id,
-                "asset_count": int(row.get("asset_count") or 0),
-            }
-        )
+        rows.append(row)
+        chat_ids.append(chat_id)
+    chat_names = await asyncio.to_thread(_resolve_source_chat_names, chat_ids)
+    items = [
+        {
+            "chat_id": chat_id,
+            "chat_name": chat_names.get(chat_id) or chat_id,
+            "asset_count": int(row.get("asset_count") or 0),
+        }
+        for row, chat_id in zip(rows, chat_ids, strict=True)
+    ]
     return {"success": True, "items": items}
-
 
 @router.get("/images/{asset_id}")
 async def get_image_memory(asset_id: str):
     payload = await memory_service.image_memory(action="get", asset_id=asset_id, chat_ids=None)
-    for occurrence in payload.get("occurrences") or []:
+    occurrences = payload.get("occurrences") or []
+    chat_ids = [
+        chat_id
+        for occurrence in occurrences
+        if (chat_id := str(occurrence.get("chat_id") or "").strip())
+    ]
+    chat_names = await asyncio.to_thread(_resolve_source_chat_names, chat_ids)
+    for occurrence in occurrences:
         chat_id = str(occurrence.get("chat_id") or "").strip()
         if not chat_id:
             occurrence["chat_name"] = "全局记忆"
             continue
-        chat_session = _find_real_chat_session(chat_id)
-        occurrence["chat_name"] = _get_chat_name(chat_session, {}) if chat_session is not None else chat_id
+        occurrence["chat_name"] = chat_names.get(chat_id) or chat_id
     return payload
-
 
 @router.get("/image-jobs")
 async def list_image_memory_jobs(
     limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0), status: str = "",
 ):
     return await memory_service.image_memory(action="jobs", limit=limit, offset=offset, status=status)
-
 
 @router.get("/image-writeback-jobs")
 def list_image_writeback_jobs(
@@ -4881,12 +5129,10 @@ def list_image_writeback_jobs(
         item['chat_name'] = _get_chat_name(session, {}) if session is not None else '来源聊天流已移除'
     return payload
 
-
 @router.post("/image-writeback-jobs/retry")
 def retry_image_writeback_jobs():
     count = memory_automation_service.image_writeback.retry_failed()
     return {'success': True, 'count': count}
-
 
 @router.post("/image-jobs/retry")
 async def retry_failed_image_memory_jobs():
@@ -4896,13 +5142,12 @@ async def retry_failed_image_memory_jobs():
         raise HTTPException(status_code=503, detail=str(result.get("error") or "图片任务重新排队失败"))
     return result
 
-
 @router.post("/images/{asset_id}/search")
 async def search_image_memories(
     asset_id: str, limit: int = Query(8, ge=1, le=100), threshold: float = Query(0.72, ge=-1, le=1),
     chat_id: Optional[str] = None,
 ):
-    if chat_id and _find_real_chat_session(chat_id) is None:
+    if chat_id and (await asyncio.to_thread(_find_real_chat_session, chat_id)) is None:
         raise HTTPException(status_code=400, detail="聊天流不存在")
     asset = await memory_service.image_memory(action="get", asset_id=asset_id, chat_ids=None)
     if not asset.get("success"):
@@ -4913,12 +5158,19 @@ async def search_image_memories(
     )
     if result.get("success") is False:
         raise HTTPException(status_code=502, detail=str(result.get("error") or "图片检索失败"))
-    for hit in result.get("hits") or []:
+    hits = result.get("hits") or []
+    chat_ids = [
+        token
+        for hit in hits
+        for occurrence in hit["occurrences"]
+        if (token := str(occurrence["chat_id"] or "").strip())
+    ]
+    chat_names = await asyncio.to_thread(_resolve_source_chat_names, chat_ids)
+    for hit in hits:
         for occurrence in hit["occurrences"]:
-            session = _find_real_chat_session(str(occurrence["chat_id"])) if occurrence["chat_id"] else None
-            occurrence["chat_name"] = _get_chat_name(session, {}) if session else "全局或来源已移除"
+            token = str(occurrence["chat_id"] or "").strip()
+            occurrence["chat_name"] = (chat_names.get(token) or "全局或来源已移除") if token else "全局或来源已移除"
     return {"success": True, **result}
-
 
 @router.get("/images/{asset_id}/content", response_class=FileResponse)
 def get_image_memory_content(asset_id: str) -> FileResponse:
@@ -4937,11 +5189,23 @@ def get_image_memory_content(asset_id: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="图片资产文件不存在") from exc
     return FileResponse(path=path, media_type=str(asset["mime_type"]))
 
-
 @router.post("/images/reindex")
 async def reindex_image_memories():
     return await memory_service.image_memory(action="process_jobs", timeout_ms=600000)
 
+def _load_backfill_message_records(
+    limit: int, before_id: Optional[int], upper_id: Optional[int],
+) -> list[Any]:
+    """在工作线程读取回填分页，避免同步 SQLite 占住 WebUI 事件循环。"""
+
+    statement = select(Messages)
+    if before_id is not None:
+        statement = statement.where(col(Messages.id) < before_id)
+    if upper_id is not None:
+        statement = statement.where(col(Messages.id) <= upper_id)
+    statement = statement.order_by(col(Messages.id).desc()).limit(limit)
+    with get_db_session(auto_commit=False) as session:
+        return list(session.exec(statement).all())
 
 @router.post("/images/backfill")
 async def backfill_image_memories(
@@ -4953,14 +5217,7 @@ async def backfill_image_memories(
     """按固定消息上界分页检查，预览不写入，执行时重新校验每张图片。"""
 
     # 旧消息的 is_picture 标志不一定覆盖嵌套转发，必须按持久化组件树逐条识别。
-    statement = select(Messages)
-    if before_id is not None:
-        statement = statement.where(col(Messages.id) < before_id)
-    if upper_id is not None:
-        statement = statement.where(col(Messages.id) <= upper_id)
-    statement = statement.order_by(col(Messages.id).desc()).limit(limit)
-    with get_db_session(auto_commit=False) as session:
-        records = list(session.exec(statement).all())
+    records = await asyncio.to_thread(_load_backfill_message_records, limit, before_id, upper_id)
     kernel = get_runtime_kernel()
     if kernel is None or kernel.image_memory_runtime is None:
         raise HTTPException(status_code=503, detail="图片记忆未启用")
@@ -4978,15 +5235,20 @@ async def backfill_image_memories(
             failed_ids.add(record.id)
             continue
         for component_path, component in iter_message_image_components(message.raw_message.components):
-            session = _find_real_chat_session(str(message.session_id))
+            chat_session = await asyncio.to_thread(_find_real_chat_session, str(message.session_id))
+            chat_name = (
+                await asyncio.to_thread(_get_chat_name, chat_session, {})
+                if chat_session
+                else "来源聊天流无法解析"
+            )
             item = {"record_id": record.id, "message_id": message.message_id, "component_path": component_path,
-                    "chat_name": _get_chat_name(session, {}) if session else "来源聊天流无法解析"}
+                    "chat_name": chat_name}
             category = "ready"
             try:
                 if not message.message_id:
                     category = "missing_source"
                     raise ValueError("缺少来源消息ID")
-                if session is None:
+                if chat_session is None:
                     category = "missing_chat"
                     raise ValueError("无法解析已注册的真实聊天流")
                 category = "missing_file"
@@ -4994,7 +5256,7 @@ async def backfill_image_memories(
                 if not component.binary_data:
                     raise FileNotFoundError("图片缓存不存在或无法读取")
                 category = "invalid_image"
-                inspected = runtime.asset_store.inspect(bytes(component.binary_data))
+                inspected = await asyncio.to_thread(runtime.asset_store.inspect, bytes(component.binary_data))
                 if inspected.frame_count > 1:
                     raise ValueError("仅支持静态图片")
                 category = "ready"
@@ -5026,11 +5288,9 @@ async def backfill_image_memories(
         "next_before_id": min(record_ids) if len(records) == limit and record_ids else None,
     }
 
-
 @router.delete("/images/occurrences/{occurrence_id}")
 async def delete_image_memory_occurrence(occurrence_id: str):
     return await memory_service.image_memory(action="delete_occurrence", occurrence_id=occurrence_id)
-
 
 @router.post("/images/observations")
 async def save_image_memory_observation(payload: ImageObservationRequest):
@@ -5044,545 +5304,134 @@ async def save_image_memory_observation(payload: ImageObservationRequest):
         evidence={"source": "webui"},
     )
 
-
 @router.delete("/images/links/{link_id}")
 async def delete_image_memory_link(link_id: str):
     return await memory_service.image_memory(action="unlink", link_id=link_id)
 
-
-@router.get("/retrieval_tuning/settings")
 async def get_memory_tuning_settings():
-    return await _tuning_settings()
+    return await memory_service.tuning_admin(action='get_settings')
 
+_register_endpoints(
+    get_memory_tuning_settings,
+    methods=["GET"],
+    webui_paths=("/retrieval_tuning/settings",),
+    compat_paths=("/retrieval_tuning/settings",),
+)
 
-@router.get("/retrieval_tuning/profile")
 async def get_memory_tuning_profile():
     return await _tuning_profile()
 
+_register_endpoints(
+    get_memory_tuning_profile,
+    methods=["GET"],
+    webui_paths=("/retrieval_tuning/profile",),
+    compat_paths=("/retrieval_tuning/profile",),
+)
 
-@router.post("/retrieval_tuning/profile/apply")
 async def apply_memory_tuning_profile(payload: TuningApplyProfileRequest):
-    return await _tuning_apply_profile(payload)
+    return await memory_service.tuning_admin(action='apply_profile', profile=payload.profile, reason=payload.reason, validate=payload.validate_result)
 
+_register_endpoints(
+    apply_memory_tuning_profile,
+    methods=["POST"],
+    webui_paths=("/retrieval_tuning/profile/apply",),
+    compat_paths=("/retrieval_tuning/profile/apply",),
+)
 
-@router.post("/retrieval_tuning/profile/rollback")
 async def rollback_memory_tuning_profile():
-    return await _tuning_rollback_profile()
+    return await memory_service.tuning_admin(action='rollback_profile')
 
+_register_endpoints(
+    rollback_memory_tuning_profile,
+    methods=["POST"],
+    webui_paths=("/retrieval_tuning/profile/rollback",),
+    compat_paths=("/retrieval_tuning/profile/rollback",),
+)
 
-@router.get("/retrieval_tuning/profile/export")
 async def export_memory_tuning_profile():
-    return await _tuning_export_profile()
+    return await memory_service.tuning_admin(action='export_profile')
 
+_register_endpoints(
+    export_memory_tuning_profile,
+    methods=["GET"],
+    webui_paths=("/retrieval_tuning/profile/export",),
+    compat_paths=("/retrieval_tuning/profile/export", "/retrieval_tuning/profile/export_toml"),
+)
 
-@router.post("/retrieval_tuning/tasks")
 async def create_memory_tuning_task(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _tuning_create_task(payload)
+    return await memory_service.tuning_admin(action='create_task', payload=_unwrap_payload(payload))
 
+_register_endpoints(
+    create_memory_tuning_task,
+    methods=["POST"],
+    webui_paths=("/retrieval_tuning/tasks",),
+    compat_paths=("/retrieval_tuning/tasks",),
+)
 
-@router.get("/retrieval_tuning/tasks")
 async def list_memory_tuning_tasks(limit: int = Query(50, ge=1, le=200)):
-    return await _tuning_list_tasks(limit)
+    return await memory_service.tuning_admin(action='list_tasks', limit=limit)
 
+_register_endpoints(
+    list_memory_tuning_tasks,
+    methods=["GET"],
+    webui_paths=("/retrieval_tuning/tasks",),
+    compat_paths=("/retrieval_tuning/tasks",),
+)
 
-@router.get("/retrieval_tuning/tasks/{task_id}")
 async def get_memory_tuning_task(task_id: str, include_rounds: bool = Query(False)):
-    return await _tuning_get_task(task_id, include_rounds)
+    return await memory_service.tuning_admin(action='get_task', task_id=task_id, include_rounds=include_rounds)
 
+_register_endpoints(
+    get_memory_tuning_task,
+    methods=["GET"],
+    webui_paths=("/retrieval_tuning/tasks/{task_id}",),
+    compat_paths=("/retrieval_tuning/tasks/{task_id}",),
+)
 
-@router.get("/retrieval_tuning/tasks/{task_id}/rounds")
 async def get_memory_tuning_rounds(
     task_id: str,
     offset: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
 ):
-    return await _tuning_get_rounds(task_id, offset, limit)
+    return await memory_service.tuning_admin(action='get_rounds', task_id=task_id, offset=offset, limit=limit)
 
+_register_endpoints(
+    get_memory_tuning_rounds,
+    methods=["GET"],
+    webui_paths=("/retrieval_tuning/tasks/{task_id}/rounds",),
+    compat_paths=("/retrieval_tuning/tasks/{task_id}/rounds",),
+)
 
-@router.post("/retrieval_tuning/tasks/{task_id}/cancel")
 async def cancel_memory_tuning_task(task_id: str):
-    return await _tuning_cancel(task_id)
+    return await memory_service.tuning_admin(action='cancel', task_id=task_id)
 
+_register_endpoints(
+    cancel_memory_tuning_task,
+    methods=["POST"],
+    webui_paths=("/retrieval_tuning/tasks/{task_id}/cancel",),
+    compat_paths=("/retrieval_tuning/tasks/{task_id}/cancel",),
+)
 
-@router.post("/retrieval_tuning/tasks/{task_id}/apply-best")
 async def apply_best_memory_tuning_profile(
     task_id: str,
     payload: TuningApplyBestRequest = Body(default_factory=TuningApplyBestRequest),
 ):
     return await _tuning_apply_best(task_id, payload)
 
+_register_endpoints(
+    apply_best_memory_tuning_profile,
+    methods=["POST"],
+    webui_paths=("/retrieval_tuning/tasks/{task_id}/apply-best",),
+    compat_paths=("/retrieval_tuning/tasks/{task_id}/apply_best", "/retrieval_tuning/tasks/{task_id}/apply-best"),
+)
 
-@router.get("/retrieval_tuning/tasks/{task_id}/report")
 async def get_memory_tuning_report(task_id: str, format: str = Query("md")):
     return await _tuning_report(task_id, format)
 
+_register_endpoints(
+    get_memory_tuning_report,
+    methods=["GET"],
+    webui_paths=("/retrieval_tuning/tasks/{task_id}/report",),
+    compat_paths=("/retrieval_tuning/tasks/{task_id}/report",),
+)
 
-@compat_router.get("/graph")
-async def compat_get_graph(limit: int = Query(200, ge=1, le=5000)):
-    return await _graph_get(limit)
-
-
-@compat_router.post("/node")
-async def compat_create_node(payload: NodeRequest):
-    return await _graph_create_node(payload)
-
-
-@compat_router.delete("/node")
-async def compat_delete_node(payload: NodeRequest):
-    return await _graph_delete_node(payload)
-
-
-@compat_router.post("/node/rename")
-async def compat_rename_node(payload: NodeRenameRequest):
-    return await _graph_rename_node(payload)
-
-
-@compat_router.post("/edge")
-async def compat_create_edge(payload: EdgeCreateRequest):
-    return await _graph_create_edge(payload)
-
-
-@compat_router.delete("/edge")
-async def compat_delete_edge(payload: EdgeDeleteRequest):
-    return await _graph_delete_edge(payload)
-
-
-@compat_router.post("/edge/weight")
-async def compat_update_edge_weight(payload: EdgeWeightRequest):
-    return await _graph_update_edge_weight(payload)
-
-
-@compat_router.get("/source/list")
-async def compat_list_sources():
-    return await _source_list()
-
-
-@compat_router.post("/source/delete")
-async def compat_delete_source(payload: SourceDeleteRequest):
-    return await _source_delete(payload)
-
-
-@compat_router.post("/source/batch_delete")
-async def compat_batch_delete_sources(payload: SourceBatchDeleteRequest):
-    return await _source_batch_delete(payload)
-
-
-@compat_router.get("/query/aggregate")
-async def compat_query_aggregate(
-    query: str = Query(""),
-    limit: int = Query(20, ge=1, le=200),
-    chat_id: str = Query(""),
-    person_id: str = Query(""),
-    time_start: float | None = Query(None),
-    time_end: float | None = Query(None),
-):
-    return await _query_aggregate(
-        query,
-        limit=limit,
-        chat_id=chat_id,
-        person_id=person_id,
-        time_start=time_start,
-        time_end=time_end,
-    )
-
-
-@compat_router.get("/timeline", response_model=MemoryTimelineResponse)
-async def compat_get_memory_timeline(
-    chat_id: str = Query(..., min_length=1),
-    time_start: float | None = Query(None),
-    time_end: float | None = Query(None),
-    types: str = Query(""),
-    limit: int = Query(100, ge=1, le=500),
-):
-    return await _memory_timeline(
-        chat_id=chat_id,
-        time_start=time_start,
-        time_end=time_end,
-        types=types,
-        limit=limit,
-    )
-
-
-@compat_router.get("/episodes")
-async def compat_list_episodes(
-    query: str = Query(""),
-    limit: int = Query(20, ge=1, le=200),
-    source: str = Query(""),
-    person_id: str = Query(""),
-    platform: str = Query(""),
-    user_id: str = Query(""),
-    time_start: float | None = Query(None),
-    time_end: float | None = Query(None),
-):
-    return await _episode_list(
-        query=query,
-        limit=limit,
-        source=source,
-        person_id=person_id,
-        platform=platform,
-        user_id=user_id,
-        time_start=time_start,
-        time_end=time_end,
-    )
-
-
-@compat_router.get("/episodes/status")
-async def compat_episode_status(limit: int = Query(20, ge=1, le=200)):
-    return await _episode_status(limit)
-
-
-@compat_router.get("/episodes/migration_backfill")
-async def compat_episode_migration_backfill():
-    return await _episode_migration_backfill(dry_run=True)
-
-
-@compat_router.post("/episodes/migration_backfill/discard")
-async def compat_discard_episode_migration_backfill():
-    return await _episode_migration_backfill(dry_run=False)
-
-
-@compat_router.get("/episodes/{episode_id}")
-async def compat_get_episode(episode_id: str):
-    return await _episode_get(episode_id)
-
-
-@compat_router.post("/episodes/rebuild")
-async def compat_rebuild_episodes(payload: EpisodeRebuildRequest):
-    return await _episode_rebuild(payload)
-
-
-@compat_router.post("/episodes/process_pending")
-async def compat_process_episode_pending(payload: EpisodeProcessPendingRequest):
-    return await _episode_process_pending(payload)
-
-
-@compat_router.get("/person_profile/query")
-async def compat_profile_query(
-    person_id: str = Query(""),
-    person_keyword: str = Query(""),
-    platform: str = Query(""),
-    user_id: str = Query(""),
-    limit: int = Query(12, ge=1, le=100),
-    force_refresh: bool = Query(False),
-):
-    return await _profile_query(
-        person_id=person_id,
-        person_keyword=person_keyword,
-        platform=platform,
-        user_id=user_id,
-        limit=limit,
-        force_refresh=force_refresh,
-    )
-
-
-@compat_router.get("/person_profile/list")
-async def compat_profile_list(limit: int = Query(50, ge=1, le=200)):
-    return await _profile_list(limit)
-
-
-@compat_router.get("/person_profile/search")
-async def compat_profile_search(
-    person_id: str = Query(""),
-    person_keyword: str = Query(""),
-    platform: str = Query(""),
-    user_id: str = Query(""),
-    limit: int = Query(50, ge=1, le=200),
-):
-    return await _profile_search(
-        person_id=person_id,
-        person_keyword=person_keyword,
-        platform=platform,
-        user_id=user_id,
-        limit=limit,
-    )
-
-
-@compat_router.post("/person_profile/override")
-async def compat_set_profile_override(payload: ProfileOverrideRequest):
-    return await _profile_set_override(payload)
-
-
-@compat_router.delete("/person_profile/override/{person_id}")
-async def compat_delete_profile_override(person_id: str):
-    return await _profile_delete_override(person_id)
-
-
-@compat_router.post("/save")
-async def compat_runtime_save():
-    return await _runtime_save()
-
-
-@compat_router.get("/config")
-async def compat_runtime_config():
-    return await _runtime_config()
-
-
-@compat_router.get("/runtime/self_check")
-async def compat_runtime_self_check():
-    return await _runtime_self_check(False)
-
-
-@compat_router.post("/runtime/self_check/refresh")
-async def compat_refresh_runtime_self_check():
-    return await _runtime_self_check(True)
-
-
-@compat_router.get("/config/auto_save")
-async def compat_runtime_auto_save():
-    return await _runtime_auto_save(None)
-
-
-@compat_router.post("/config/auto_save")
-async def compat_set_runtime_auto_save(payload: AutoSaveRequest):
-    return await _runtime_auto_save(payload.enabled)
-
-
-@compat_router.post("/runtime/vectors/rebuild")
-async def compat_rebuild_runtime_vectors(payload: VectorRebuildRequest):
-    return await _runtime_rebuild_vectors(payload)
-
-
-@compat_router.get("/memory/recycle_bin")
-async def compat_get_recycle_bin(limit: int = Query(50, ge=1, le=200)):
-    return await _maintenance_recycle_bin(limit)
-
-
-@compat_router.post("/memory/restore")
-async def compat_restore_memory(payload: MaintainRequest):
-    return await _maintenance_restore(payload)
-
-
-@compat_router.post("/memory/reinforce")
-async def compat_reinforce_memory(payload: MaintainRequest):
-    return await _maintenance_reinforce(payload)
-
-
-@compat_router.post("/memory/freeze")
-async def compat_freeze_memory(payload: MaintainRequest):
-    return await _maintenance_freeze(payload)
-
-
-@compat_router.post("/memory/protect")
-async def compat_protect_memory(payload: MaintainRequest):
-    return await _maintenance_protect(payload)
-
-
-@compat_router.get("/import/settings")
-async def compat_import_settings():
-    return await _import_settings()
-
-
-@compat_router.get("/import/path_aliases")
-async def compat_import_path_aliases():
-    return await _import_path_aliases()
-
-
-@compat_router.get("/import/guide")
-async def compat_import_guide():
-    return await _import_guide()
-
-
-@compat_router.post("/import/resolve_path")
-async def compat_import_resolve_path(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_resolve_path(payload)
-
-
-@compat_router.post("/import/upload")
-async def compat_import_upload(
-    files: list[UploadFile] = File(...),
-    payload_json: str = Form("{}"),
-):
-    return await create_memory_import_upload(files=files, payload_json=payload_json)
-
-
-@compat_router.post("/import/tasks/upload")
-async def compat_import_upload_task(
-    files: list[UploadFile] = File(...),
-    payload_json: str = Form("{}"),
-):
-    return await create_memory_import_upload(files=files, payload_json=payload_json)
-
-
-@compat_router.post("/import/paste")
-async def compat_import_paste(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_paste", payload)
-
-
-@compat_router.post("/import/tasks/paste")
-async def compat_import_paste_task(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_paste", payload)
-
-
-@compat_router.post("/import/raw_scan")
-async def compat_import_raw_scan(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_raw_scan", payload)
-
-
-@compat_router.post("/import/tasks/raw_scan")
-async def compat_import_raw_scan_task(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_raw_scan", payload)
-
-
-@compat_router.post("/import/lpmm_openie")
-async def compat_import_lpmm_openie(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_lpmm_openie", payload)
-
-
-@compat_router.post("/import/tasks/lpmm_openie")
-async def compat_import_lpmm_openie_task(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_lpmm_openie", payload)
-
-
-@compat_router.post("/import/lpmm_convert")
-async def compat_import_lpmm_convert(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_lpmm_convert", payload)
-
-
-@compat_router.post("/import/tasks/lpmm_convert")
-async def compat_import_lpmm_convert_task(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_lpmm_convert", payload)
-
-
-@compat_router.post("/import/temporal_backfill")
-async def compat_import_temporal_backfill(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_temporal_backfill", payload)
-
-
-@compat_router.post("/import/tasks/temporal_backfill")
-async def compat_import_temporal_backfill_task(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_temporal_backfill", payload)
-
-
-@compat_router.post("/import/maibot_migration")
-async def compat_import_maibot_migration(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_maibot_migration", payload)
-
-
-@compat_router.post("/import/tasks/maibot_migration")
-async def compat_import_maibot_migration_task(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_create("create_maibot_migration", payload)
-
-
-@compat_router.get("/import/tasks")
-async def compat_import_list(limit: int = Query(50, ge=1, le=200)):
-    return await _import_list(limit)
-
-
-@compat_router.get("/import/tasks/{task_id}")
-async def compat_import_get(task_id: str, include_chunks: bool = Query(False)):
-    return await _import_get(task_id, include_chunks)
-
-
-@compat_router.get("/import/tasks/{task_id}/chunks/{file_id}")
-async def compat_import_chunks(
-    task_id: str,
-    file_id: str,
-    offset: int = Query(0, ge=0),
-    limit: int = Query(50, ge=1, le=200),
-):
-    return await _import_chunks(task_id, file_id, offset, limit)
-
-
-@compat_router.get("/import/tasks/{task_id}/files/{file_id}/chunks")
-async def compat_import_file_chunks(
-    task_id: str,
-    file_id: str,
-    offset: int = Query(0, ge=0),
-    limit: int = Query(50, ge=1, le=200),
-):
-    return await _import_chunks(task_id, file_id, offset, limit)
-
-
-@compat_router.post("/import/tasks/{task_id}/cancel")
-async def compat_import_cancel(task_id: str):
-    return await _import_cancel(task_id)
-
-
-@compat_router.post("/import/tasks/{task_id}/retry")
-async def compat_import_retry(task_id: str, payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_retry(task_id, payload)
-
-
-@compat_router.post("/import/tasks/{task_id}/retry_failed")
-async def compat_import_retry_failed(task_id: str, payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _import_retry(task_id, payload)
-
-
-@compat_router.get("/retrieval_tuning/settings")
-async def compat_tuning_settings():
-    return await _tuning_settings()
-
-
-@compat_router.get("/retrieval_tuning/profile")
-async def compat_tuning_profile():
-    return await _tuning_profile()
-
-
-@compat_router.post("/retrieval_tuning/profile/apply")
-async def compat_apply_tuning_profile(payload: TuningApplyProfileRequest):
-    return await _tuning_apply_profile(payload)
-
-
-@compat_router.post("/retrieval_tuning/profile/rollback")
-async def compat_rollback_tuning_profile():
-    return await _tuning_rollback_profile()
-
-
-@compat_router.get("/retrieval_tuning/profile/export")
-async def compat_export_tuning_profile():
-    return await _tuning_export_profile()
-
-
-@compat_router.get("/retrieval_tuning/profile/export_toml")
-async def compat_export_tuning_profile_toml():
-    return await _tuning_export_profile()
-
-
-@compat_router.post("/retrieval_tuning/tasks")
-async def compat_create_tuning_task(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await _tuning_create_task(payload)
-
-
-@compat_router.get("/retrieval_tuning/tasks")
-async def compat_list_tuning_tasks(limit: int = Query(50, ge=1, le=200)):
-    return await _tuning_list_tasks(limit)
-
-
-@compat_router.get("/retrieval_tuning/tasks/{task_id}")
-async def compat_get_tuning_task(task_id: str, include_rounds: bool = Query(False)):
-    return await _tuning_get_task(task_id, include_rounds)
-
-
-@compat_router.get("/retrieval_tuning/tasks/{task_id}/rounds")
-async def compat_get_tuning_rounds(
-    task_id: str,
-    offset: int = Query(0, ge=0),
-    limit: int = Query(50, ge=1, le=200),
-):
-    return await _tuning_get_rounds(task_id, offset, limit)
-
-
-@compat_router.post("/retrieval_tuning/tasks/{task_id}/cancel")
-async def compat_cancel_tuning_task(task_id: str):
-    return await _tuning_cancel(task_id)
-
-
-@compat_router.post("/retrieval_tuning/tasks/{task_id}/apply_best")
-async def compat_apply_best_tuning_profile(
-    task_id: str,
-    payload: TuningApplyBestRequest = Body(default_factory=TuningApplyBestRequest),
-):
-    return await _tuning_apply_best(task_id, payload)
-
-
-@compat_router.post("/retrieval_tuning/tasks/{task_id}/apply-best")
-async def compat_apply_best_tuning_profile_kebab(
-    task_id: str,
-    payload: TuningApplyBestRequest = Body(default_factory=TuningApplyBestRequest),
-):
-    return await _tuning_apply_best(task_id, payload)
-
-
-@compat_router.get("/retrieval_tuning/tasks/{task_id}/report")
-async def compat_get_tuning_report(task_id: str, format: str = Query("md")):
-    return await _tuning_report(task_id, format)

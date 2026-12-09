@@ -189,26 +189,29 @@ export function SearchWorkspace({
     [recentSearchRoutes, searchItemMap, t]
   )
 
-  // 过滤搜索结果
-  const normalizedQuery = searchQuery.trim().toLowerCase()
-  const candidateItems = normalizedQuery
-    ? indexedItems
-    : [...recentSearchItems, ...searchItems].filter(
-        (item, index, all) => all.findIndex((candidate) => candidate.path === item.path) === index
-      )
-  const filteredItems = matchSearchItems(candidateItems, normalizedQuery, 80)
-
-  const recommendations = aiSearchItems.map(({ item, reason }) => ({
-    ...item,
-    description: reason || item.description,
-    category: t('search.aiRecommendation'),
-  }))
-  const recommendedIds = new Set(recommendations.map(({ id }) => id))
-  const visibleItems = (
-    inline
-      ? recommendations
-      : [...recommendations, ...filteredItems.filter(({ id }) => !recommendedIds.has(id))]
-  ).slice(0, 80)
+  // 过滤搜索结果。派生值单独记忆，手动 useCallback 的依赖才不会被当成可变值。
+  const normalizedQuery = useMemo(() => searchQuery.trim().toLowerCase(), [searchQuery])
+  const filteredItems = useMemo(() => {
+    const candidateItems = normalizedQuery
+      ? indexedItems
+      : [...recentSearchItems, ...searchItems].filter(
+          (item, index, all) => all.findIndex((candidate) => candidate.path === item.path) === index
+        )
+    return matchSearchItems(candidateItems, normalizedQuery, 80)
+  }, [indexedItems, normalizedQuery, recentSearchItems, searchItems])
+  const visibleItems = useMemo(() => {
+    const recommendations = aiSearchItems.map(({ item, reason }) => ({
+      ...item,
+      description: reason || item.description,
+      category: t('search.aiRecommendation'),
+    }))
+    const recommendedIds = new Set(recommendations.map(({ id }) => id))
+    return (
+      inline
+        ? recommendations
+        : [...recommendations, ...filteredItems.filter(({ id }) => !recommendedIds.has(id))]
+    ).slice(0, 80)
+  }, [aiSearchItems, filteredItems, inline, t])
 
   const runAISearch = useCallback(
     (allowWrite = allowPluginConfigWrite) => {

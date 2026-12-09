@@ -20,7 +20,14 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
 import { useToast } from '@/hooks/use-toast'
@@ -113,15 +120,19 @@ function getEpisodeId(item: MemoryEpisodeItemPayload | null | undefined): string
 }
 
 function getEpisodeTitle(item: MemoryEpisodeItemPayload): string {
-  return String(item.title ?? item.summary ?? item.content ?? getEpisodeId(item) ?? '未命名 Episode')
+  return String(
+    item.title ?? item.summary ?? item.content ?? getEpisodeId(item) ?? '未命名 Episode'
+  )
 }
 
 function formatTimestampInput(timestamp?: number): string {
-  return typeof timestamp === 'number' && Number.isFinite(timestamp) ? String(Math.floor(timestamp)) : ''
+  return typeof timestamp === 'number' && Number.isFinite(timestamp)
+    ? String(Math.floor(timestamp))
+    : ''
 }
 
 function getEpisodeParagraphs(
-  item: MemoryEpisodeItemPayload | MemoryEpisodeDetailPayload['episode'] | null | undefined,
+  item: MemoryEpisodeItemPayload | MemoryEpisodeDetailPayload['episode'] | null | undefined
 ): MemoryEpisodeParagraphPayload[] {
   const paragraphs = item?.paragraphs
   return Array.isArray(paragraphs) ? paragraphs : []
@@ -162,7 +173,8 @@ export function MemoryEpisodeManager({
   const [limit, setLimit] = useState('20')
   const [items, setItems] = useState<MemoryEpisodeItemPayload[]>([])
   const [status, setStatus] = useState<MemoryEpisodeStatusPayload | null>(null)
-  const [migrationBackfill, setMigrationBackfill] = useState<MemoryEpisodeMigrationBackfillPayload | null>(null)
+  const [migrationBackfill, setMigrationBackfill] =
+    useState<MemoryEpisodeMigrationBackfillPayload | null>(null)
   const [discardDialogOpen, setDiscardDialogOpen] = useState(false)
   const [selectedId, setSelectedId] = useState('')
   const [detail, setDetail] = useState<MemoryEpisodeDetailPayload | null>(null)
@@ -176,11 +188,21 @@ export function MemoryEpisodeManager({
   const [pendingMaxRetry, setPendingMaxRetry] = useState('3')
   const initialLoadedRef = useRef(false)
   const initialTargetKeyRef = useRef('')
-  const pendingInitialTargetRef = useRef<{ source: string; timeStart: string; timeEnd: string } | null>(null)
+  const pendingInitialTargetRef = useRef<{
+    source: string
+    timeStart: string
+    timeEnd: string
+  } | null>(null)
   const detailRequestIdRef = useRef(0)
 
-  const selectedEpisode = useMemo(() => detail?.episode ?? items.find((item) => getEpisodeId(item) === selectedId), [detail?.episode, items, selectedId])
-  const selectedEpisodeParagraphs = useMemo(() => getEpisodeParagraphs(selectedEpisode), [selectedEpisode])
+  const selectedEpisode = useMemo(
+    () => detail?.episode ?? items.find((item) => getEpisodeId(item) === selectedId),
+    [detail?.episode, items, selectedId]
+  )
+  const selectedEpisodeParagraphs = useMemo(
+    () => getEpisodeParagraphs(selectedEpisode),
+    [selectedEpisode]
+  )
   const failedItems = Array.isArray(status?.failed) ? status.failed : []
 
   const loadStatus = useCallback(async () => {
@@ -194,20 +216,30 @@ export function MemoryEpisodeManager({
       setStatus(null)
       toast({
         title: '加载 Episode 状态失败',
-        description: statusResult.status === 'rejected'
-          ? statusResult.reason instanceof Error ? statusResult.reason.message : String(statusResult.reason)
-          : statusResult.value.error || 'Episode 状态接口返回失败',
+        description:
+          statusResult.status === 'rejected'
+            ? statusResult.reason instanceof Error
+              ? statusResult.reason.message
+              : String(statusResult.reason)
+            : statusResult.value.error || 'Episode 状态接口返回失败',
         variant: 'destructive',
       })
     }
     const migrationPayload = migrationResult.status === 'fulfilled' ? migrationResult.value : null
-    if (migrationPayload?.success && migrationPayload.by_status && Array.isArray(migrationPayload.sample_sources)) {
+    if (
+      migrationPayload?.success &&
+      migrationPayload.by_status &&
+      Array.isArray(migrationPayload.sample_sources)
+    ) {
       setMigrationBackfill(migrationPayload)
     } else {
       setMigrationBackfill(null)
       let description = migrationPayload?.error || 'Episode 迁移历史任务接口返回的数据不完整'
       if (migrationResult.status === 'rejected') {
-        description = migrationResult.reason instanceof Error ? migrationResult.reason.message : String(migrationResult.reason)
+        description =
+          migrationResult.reason instanceof Error
+            ? migrationResult.reason.message
+            : String(migrationResult.reason)
       }
       toast({
         title: '加载迁移任务失败',
@@ -248,36 +280,51 @@ export function MemoryEpisodeManager({
     } finally {
       setLoading(false)
     }
-  }, [limit, loadStatus, personId, platform, query, showAdvancedPersonId, source, timeEnd, timeStart, toast, userId])
+  }, [
+    limit,
+    loadStatus,
+    personId,
+    platform,
+    query,
+    showAdvancedPersonId,
+    source,
+    timeEnd,
+    timeStart,
+    toast,
+    userId,
+  ])
 
-  const loadDetail = useCallback(async (episodeId: string) => {
-    const requestId = detailRequestIdRef.current + 1
-    detailRequestIdRef.current = requestId
-    if (!episodeId) {
+  const loadDetail = useCallback(
+    async (episodeId: string) => {
+      const requestId = detailRequestIdRef.current + 1
+      detailRequestIdRef.current = requestId
+      if (!episodeId) {
+        setDetail(null)
+        return
+      }
       setDetail(null)
-      return
-    }
-    setDetail(null)
-    setDetailLoading(true)
-    try {
-      const payload = await getMemoryEpisode(episodeId)
-      if (detailRequestIdRef.current === requestId) {
-        setDetail(payload)
+      setDetailLoading(true)
+      try {
+        const payload = await getMemoryEpisode(episodeId)
+        if (detailRequestIdRef.current === requestId) {
+          setDetail(payload)
+        }
+      } catch (error) {
+        if (detailRequestIdRef.current === requestId) {
+          toast({
+            title: '加载 Episode 详情失败',
+            description: error instanceof Error ? error.message : String(error),
+            variant: 'destructive',
+          })
+        }
+      } finally {
+        if (detailRequestIdRef.current === requestId) {
+          setDetailLoading(false)
+        }
       }
-    } catch (error) {
-      if (detailRequestIdRef.current === requestId) {
-        toast({
-          title: '加载 Episode 详情失败',
-          description: error instanceof Error ? error.message : String(error),
-          variant: 'destructive',
-        })
-      }
-    } finally {
-      if (detailRequestIdRef.current === requestId) {
-        setDetailLoading(false)
-      }
-    }
-  }, [toast])
+    },
+    [toast]
+  )
 
   useEffect(() => {
     if (initialLoadedRef.current) {
@@ -289,7 +336,12 @@ export function MemoryEpisodeManager({
 
   useEffect(() => {
     const targetKey = [initialEpisodeId, initialSource, initialTimeStart, initialTimeEnd].join('|')
-    if (!initialEpisodeId && !initialSource && initialTimeStart === undefined && initialTimeEnd === undefined) {
+    if (
+      !initialEpisodeId &&
+      !initialSource &&
+      initialTimeStart === undefined &&
+      initialTimeEnd === undefined
+    ) {
       return
     }
     if (targetKey === initialTargetKeyRef.current) {
@@ -323,9 +375,9 @@ export function MemoryEpisodeManager({
       return
     }
     if (
-      (pendingTarget.source && source !== pendingTarget.source)
-      || (pendingTarget.timeStart && timeStart !== pendingTarget.timeStart)
-      || (pendingTarget.timeEnd && timeEnd !== pendingTarget.timeEnd)
+      (pendingTarget.source && source !== pendingTarget.source) ||
+      (pendingTarget.timeStart && timeStart !== pendingTarget.timeStart) ||
+      (pendingTarget.timeEnd && timeEnd !== pendingTarget.timeEnd)
     ) {
       return
     }
@@ -458,7 +510,9 @@ export function MemoryEpisodeManager({
               <Search className="h-4 w-4" />
               Episode 查询
             </CardTitle>
-            <CardDescription>按平台账号、来源和时间范围查看情节记忆构建结果；person_id 查询放在高级入口。</CardDescription>
+            <CardDescription>
+              按平台账号、来源和时间范围查看情节记忆构建结果；person_id 查询放在高级入口。
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid gap-3 md:grid-cols-2">
@@ -473,35 +527,74 @@ export function MemoryEpisodeManager({
               </div>
               <div className="space-y-2">
                 <Label htmlFor="episode-user-id">用户账号</Label>
-                <Input id="episode-user-id" value={userId} onChange={(event) => setUserId(event.target.value)} placeholder="输入平台侧 user_id" />
+                <Input
+                  id="episode-user-id"
+                  value={userId}
+                  onChange={(event) => setUserId(event.target.value)}
+                  placeholder="输入平台侧 user_id"
+                />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="episode-query">关键词</Label>
-                <Input id="episode-query" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索摘要或内容" />
+                <Input
+                  id="episode-query"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="搜索摘要或内容"
+                />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="episode-source">来源</Label>
-                <Input id="episode-source" value={source} onChange={(event) => setSource(event.target.value)} placeholder="chat_summary:..." />
+                <Input
+                  id="episode-source"
+                  value={source}
+                  onChange={(event) => setSource(event.target.value)}
+                  placeholder="chat_summary:..."
+                />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="episode-limit">数量</Label>
-                <Input id="episode-limit" type="number" value={limit} onChange={(event) => setLimit(event.target.value)} />
+                <Input
+                  id="episode-limit"
+                  type="number"
+                  value={limit}
+                  onChange={(event) => setLimit(event.target.value)}
+                />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="episode-time-start">开始时间戳</Label>
-                <Input id="episode-time-start" value={timeStart} onChange={(event) => setTimeStart(event.target.value)} placeholder="可选" />
+                <Input
+                  id="episode-time-start"
+                  value={timeStart}
+                  onChange={(event) => setTimeStart(event.target.value)}
+                  placeholder="可选"
+                />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="episode-time-end">结束时间戳</Label>
-                <Input id="episode-time-end" value={timeEnd} onChange={(event) => setTimeEnd(event.target.value)} placeholder="可选" />
+                <Input
+                  id="episode-time-end"
+                  value={timeEnd}
+                  onChange={(event) => setTimeEnd(event.target.value)}
+                  placeholder="可选"
+                />
               </div>
             </div>
 
-            <Collapsible open={showAdvancedPersonId} onOpenChange={setShowAdvancedPersonId} className="rounded-lg border bg-muted/10">
+            <Collapsible
+              open={showAdvancedPersonId}
+              onOpenChange={setShowAdvancedPersonId}
+              className="bg-muted/10 rounded-lg border"
+            >
               <CollapsibleTrigger asChild>
                 <Button variant="ghost" className="flex h-10 w-full justify-between px-3">
                   <span>高级查询</span>
-                  <ChevronDown className={cn('h-4 w-4 transition-transform', showAdvancedPersonId && 'rotate-180')} />
+                  <ChevronDown
+                    className={cn(
+                      'h-4 w-4 transition-transform',
+                      showAdvancedPersonId && 'rotate-180'
+                    )}
+                  />
                 </Button>
               </CollapsibleTrigger>
               <CollapsibleContent className="space-y-2 border-t px-3 py-3">
@@ -522,7 +615,7 @@ export function MemoryEpisodeManager({
 
             <ScrollArea className="h-[420px]">
               <Table>
-                <TableHeader className="sticky top-0 bg-background">
+                <TableHeader className="bg-background sticky top-0">
                   <TableRow>
                     <TableHead>Episode</TableHead>
                     <TableHead>来源</TableHead>
@@ -530,32 +623,51 @@ export function MemoryEpisodeManager({
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {items.length > 0 ? items.map((item) => {
-                    const episodeId = getEpisodeId(item)
-                    return (
-                      <TableRow
-                        key={episodeId || getEpisodeTitle(item)}
-                        className={cn('cursor-pointer', selectedId === episodeId && 'bg-muted/60')}
-                        onClick={() => setSelectedId(episodeId)}
-                      >
-                        <TableCell>
-                          <div className="max-w-[280px] truncate font-medium">{getEpisodeTitle(item)}</div>
-                          {item.person_name || item.person_id ? (
-                            <div className="max-w-[280px] truncate text-xs text-muted-foreground">
-                              {String(item.person_name || item.person_id)}
-                              {item.person_name && item.person_id ? <span className="font-mono"> · {String(item.person_id)}</span> : null}
+                  {items.length > 0 ? (
+                    items.map((item) => {
+                      const episodeId = getEpisodeId(item)
+                      return (
+                        <TableRow
+                          key={episodeId || getEpisodeTitle(item)}
+                          className={cn(
+                            'cursor-pointer',
+                            selectedId === episodeId && 'bg-muted/60'
+                          )}
+                          onClick={() => setSelectedId(episodeId)}
+                        >
+                          <TableCell>
+                            <div className="max-w-[280px] truncate font-medium">
+                              {getEpisodeTitle(item)}
                             </div>
-                          ) : null}
-                          <div className="font-mono text-[11px] text-muted-foreground break-all">{episodeId || '-'}</div>
-                        </TableCell>
-                        <TableCell className="max-w-[180px] truncate">{String(item.source ?? '-')}</TableCell>
-                        <TableCell>{formatMemoryTime(item.updated_at ?? item.created_at)}</TableCell>
-                      </TableRow>
-                    )
-                  }) : (
+                            {item.person_name || item.person_id ? (
+                              <div className="text-muted-foreground max-w-[280px] truncate text-xs">
+                                {String(item.person_name || item.person_id)}
+                                {item.person_name && item.person_id ? (
+                                  <span className="font-mono"> · {String(item.person_id)}</span>
+                                ) : null}
+                              </div>
+                            ) : null}
+                            <div className="text-muted-foreground font-mono text-xs break-all">
+                              {episodeId || '-'}
+                            </div>
+                          </TableCell>
+                          <TableCell className="max-w-[180px] truncate">
+                            {String(item.source ?? '-')}
+                          </TableCell>
+                          <TableCell>
+                            {formatMemoryTime(item.updated_at ?? item.created_at)}
+                          </TableCell>
+                        </TableRow>
+                      )
+                    })
+                  ) : (
                     <TableRow>
-                      <TableCell colSpan={3} className="text-center text-muted-foreground">
-                        {loading ? <ThinkingIllustration size="sm" className="mx-auto" /> : '没有匹配的 Episode'}
+                      <TableCell colSpan={3} className="text-muted-foreground text-center">
+                        {loading ? (
+                          <ThinkingIllustration size="sm" className="mx-auto" />
+                        ) : (
+                          '没有匹配的 Episode'
+                        )}
                       </TableCell>
                     </TableRow>
                   )}
@@ -573,23 +685,42 @@ export function MemoryEpisodeManager({
             </CardHeader>
             <CardContent className="space-y-4">
               {detailLoading ? (
-                <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                <div className="text-muted-foreground flex items-center gap-2 text-sm">
                   <ThinkingIllustration size="sm" />
                 </div>
               ) : selectedEpisode ? (
                 <>
                   <div className="flex flex-wrap gap-2">
                     <Badge variant="outline">{getEpisodeId(selectedEpisode) || '无 ID'}</Badge>
-                    {selectedEpisode.source ? <Badge variant="secondary">{String(selectedEpisode.source)}</Badge> : null}
-                    {selectedEpisode.person_name ? <Badge>{String(selectedEpisode.person_name)}</Badge> : null}
-                    {selectedEpisode.person_id ? <Badge variant="outline">{String(selectedEpisode.person_id)}</Badge> : null}
+                    {selectedEpisode.source ? (
+                      <Badge variant="secondary">{String(selectedEpisode.source)}</Badge>
+                    ) : null}
+                    {selectedEpisode.person_name ? (
+                      <Badge>{String(selectedEpisode.person_name)}</Badge>
+                    ) : null}
+                    {selectedEpisode.person_id ? (
+                      <Badge variant="outline">{String(selectedEpisode.person_id)}</Badge>
+                    ) : null}
                   </div>
-                  <Textarea value={String(selectedEpisode.summary ?? selectedEpisode.content ?? '')} readOnly className="min-h-[120px]" />
-                  <Collapsible open={showRawEpisodePayload} onOpenChange={setShowRawEpisodePayload} className="rounded-lg border bg-muted/10">
+                  <Textarea
+                    value={String(selectedEpisode.summary ?? selectedEpisode.content ?? '')}
+                    readOnly
+                    className="min-h-[120px]"
+                  />
+                  <Collapsible
+                    open={showRawEpisodePayload}
+                    onOpenChange={setShowRawEpisodePayload}
+                    className="bg-muted/10 rounded-lg border"
+                  >
                     <CollapsibleTrigger asChild>
                       <Button variant="ghost" className="flex h-10 w-full justify-between px-3">
                         <span>原始响应 JSON</span>
-                        <ChevronDown className={cn('h-4 w-4 transition-transform', showRawEpisodePayload && 'rotate-180')} />
+                        <ChevronDown
+                          className={cn(
+                            'h-4 w-4 transition-transform',
+                            showRawEpisodePayload && 'rotate-180'
+                          )}
+                        />
                       </Button>
                     </CollapsibleTrigger>
                     <CollapsibleContent className="border-t">
@@ -601,23 +732,31 @@ export function MemoryEpisodeManager({
                   <div className="space-y-2">
                     <div className="text-sm font-medium">关联段落</div>
                     {selectedEpisodeParagraphs.length > 0 ? (
-                      <ScrollArea className="h-[220px] rounded-lg border bg-background/60">
-                        <div className="space-y-2 p-3">
+                      <ScrollArea className="h-[220px] rounded-md border">
+                        <div className="divide-border/60 divide-y">
                           {selectedEpisodeParagraphs.map((paragraph, index) => (
-                            <div key={String(paragraph.hash ?? index)} className="rounded-lg border bg-muted/20 p-3">
-                              <div className="font-mono text-[11px] text-muted-foreground break-all">{String(paragraph.hash ?? '-')}</div>
-                              <div className="mt-2 text-sm break-words">{String(paragraph.preview ?? paragraph.content ?? '')}</div>
+                            <div key={String(paragraph.hash ?? index)} className="p-3">
+                              <div className="text-muted-foreground font-mono text-xs break-all">
+                                {String(paragraph.hash ?? '-')}
+                              </div>
+                              <div className="mt-2 text-sm break-words">
+                                {String(paragraph.preview ?? paragraph.content ?? '')}
+                              </div>
                             </div>
                           ))}
                         </div>
                       </ScrollArea>
                     ) : (
-                      <div className="rounded-lg border border-dashed bg-muted/20 p-4 text-sm text-muted-foreground">当前详情没有段落明细。</div>
+                      <div className="bg-muted/20 text-muted-foreground rounded-lg border border-dashed p-4 text-sm">
+                        当前详情没有段落明细。
+                      </div>
                     )}
                   </div>
                 </>
               ) : (
-                <div className="rounded-lg border border-dashed bg-muted/20 p-6 text-center text-sm text-muted-foreground">选择一个 Episode 查看详情。</div>
+                <div className="bg-muted/20 text-muted-foreground rounded-lg border border-dashed p-6 text-center text-sm">
+                  选择一个 Episode 查看详情。
+                </div>
               )}
             </CardContent>
           </Card>
@@ -628,21 +767,27 @@ export function MemoryEpisodeManager({
                 <RotateCcw className="h-4 w-4" />
                 Episode 运维
               </CardTitle>
-              <CardDescription>重新生成指定来源的情景记忆，或处理后台尚未生成的 Episode 任务。</CardDescription>
+              <CardDescription>
+                重新生成指定来源的情景记忆，或处理后台尚未生成的 Episode 任务。
+              </CardDescription>
             </CardHeader>
             <CardContent className="space-y-5">
               {failedItems.length > 0 ? (
                 <Alert>
                   <AlertDescription>
-                    最近失败来源：{failedItems.slice(0, 3).map((item) => String(item.source ?? item.id ?? item.error ?? '未知')).join('、')}
+                    最近失败来源：
+                    {failedItems
+                      .slice(0, 3)
+                      .map((item) => String(item.source ?? item.id ?? item.error ?? '未知'))
+                      .join('、')}
                   </AlertDescription>
                 </Alert>
               ) : null}
 
-              <div className="space-y-3 rounded-lg border bg-muted/10 p-3">
+              <div className="bg-muted/10 space-y-3 rounded-lg border p-3">
                 <div>
                   <div className="text-sm font-medium">重新生成来源 Episode</div>
-                  <div className="mt-1 text-xs text-muted-foreground">
+                  <div className="text-muted-foreground mt-1 text-xs">
                     适用于导入内容变化、反馈纠错后，需要用来源下的段落替换旧 Episode 的场景。
                   </div>
                 </div>
@@ -666,8 +811,12 @@ export function MemoryEpisodeManager({
                     />
                   </div>
                 </div>
-                <label className="flex items-center gap-2 text-sm">
-                  <Checkbox checked={rebuildAll} onCheckedChange={(checked) => setRebuildAll(checked === true)} />
+                <label htmlFor="episode-rebuild-all" className="flex items-center gap-2 text-sm">
+                  <Checkbox
+                    id="episode-rebuild-all"
+                    checked={rebuildAll}
+                    onCheckedChange={(checked) => setRebuildAll(checked === true)}
+                  />
                   重新生成全部可用来源
                 </label>
                 <Button onClick={() => void submitRebuild()} disabled={actionLoading}>
@@ -676,10 +825,10 @@ export function MemoryEpisodeManager({
                 </Button>
               </div>
 
-              <div className="space-y-3 rounded-lg border bg-muted/10 p-3">
+              <div className="bg-muted/10 space-y-3 rounded-lg border p-3">
                 <div>
                   <div className="text-sm font-medium">处理来源重建任务</div>
-                  <div className="mt-1 text-xs text-muted-foreground">
+                  <div className="text-muted-foreground mt-1 text-xs">
                     适用于后台已有待重建来源时，手动推进这些来源生成 Episode。
                   </div>
                 </div>
@@ -708,7 +857,11 @@ export function MemoryEpisodeManager({
                       onChange={(event) => setPendingMaxRetry(event.target.value)}
                     />
                   </div>
-                  <Button variant="outline" onClick={() => void submitProcessPending()} disabled={actionLoading}>
+                  <Button
+                    variant="outline"
+                    onClick={() => void submitProcessPending()}
+                    disabled={actionLoading}
+                  >
                     <Play className="mr-2 h-4 w-4" />
                     处理来源重建任务
                   </Button>
@@ -726,21 +879,26 @@ export function MemoryEpisodeManager({
             丢弃升级迁移的历史任务
           </CardTitle>
           <CardDescription>
-            仅清理升级迁移留下的 Episode 来源任务，保留已经生成的 Episode。之后有新记忆写入时，仍会正常自动生成。
+            仅清理升级迁移留下的 Episode 来源任务，保留已经生成的
+            Episode。之后有新记忆写入时，仍会正常自动生成。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="text-sm">
             可丢弃 {migrationBackfill?.candidates ?? 0} 条迁移来源记录
-            {migrationBackfill?.active_skipped ? `，运行中暂不处理 ${migrationBackfill.active_skipped} 条` : ''}
+            {migrationBackfill?.active_skipped
+              ? `，运行中暂不处理 ${migrationBackfill.active_skipped} 条`
+              : ''}
           </div>
           {migrationBackfill ? (
-            <div className="text-xs text-muted-foreground">
-              待重建 {migrationBackfill.by_status.pending ?? 0}、已完成 {migrationBackfill.by_status.done ?? 0}、失败 {migrationBackfill.by_status.failed ?? 0}
+            <div className="text-muted-foreground text-xs">
+              待重建 {migrationBackfill.by_status.pending ?? 0}、已完成{' '}
+              {migrationBackfill.by_status.done ?? 0}、失败{' '}
+              {migrationBackfill.by_status.failed ?? 0}
             </div>
           ) : null}
           {migrationBackfill?.sample_sources.length ? (
-            <div className="break-all text-xs text-muted-foreground">
+            <div className="text-muted-foreground text-xs break-all">
               来源示例：{migrationBackfill.sample_sources.slice(0, 3).join('、')}
             </div>
           ) : null}
@@ -760,7 +918,8 @@ export function MemoryEpisodeManager({
           <AlertDialogHeader>
             <AlertDialogTitle>确认丢弃历史 Episode 任务</AlertDialogTitle>
             <AlertDialogDescription>
-              将丢弃 {migrationBackfill?.candidates ?? 0} 条升级迁移留下的来源任务。已有 Episode 和之后新写入的自动生成不受影响。
+              将丢弃 {migrationBackfill?.candidates ?? 0} 条升级迁移留下的来源任务。已有 Episode
+              和之后新写入的自动生成不受影响。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

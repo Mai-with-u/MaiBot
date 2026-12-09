@@ -1,7 +1,7 @@
 """远端桌宠传输：WebUI 循环拥有网络连接，业务始终在 Bot 主循环执行。"""
 
 from io import BytesIO
-from typing import Any, Awaitable, Callable, Dict, Tuple, TypeVar
+from typing import Any, Callable, Coroutine, Dict, Tuple, TypeVar
 
 from fastapi import WebSocket, WebSocketDisconnect
 from PIL import Image
@@ -19,6 +19,7 @@ import time
 from src.common.runtime_loop import get_main_loop, run_on_main_loop
 
 from .attachments import MAX_IMAGE_BYTES
+from .skins import SkinAssets
 
 PROTOCOL_VERSION = 1
 HEARTBEAT_INTERVAL = 20
@@ -30,7 +31,7 @@ MAX_RECENT_REQUESTS = 256
 T = TypeVar("T")
 
 
-async def on_main_loop(operation: Callable[[], Awaitable[T]]) -> T:
+async def on_main_loop(operation: Callable[[], Coroutine[Any, Any, T]]) -> T:
     """不允许运行时停止后退回 WebUI 循环继续修改桌宠状态。"""
     loop = get_main_loop()
     if loop is None or loop.is_closed() or not loop.is_running():
@@ -62,7 +63,9 @@ def validate_hello(event: Dict[str, Any]) -> Tuple[str, Dict[str, bool]]:
     capabilities = event.get("capabilities")
     if not isinstance(capabilities, dict) or type(capabilities.get("screen_read")) is not bool:
         raise ValueError("客户端必须明确声明 screen_read 能力")
-    return client_id, {"screen_read": capabilities["screen_read"]}
+    return client_id, {"screen_read": capabilities["screen_read"],
+                       "skin_assets": capabilities.get("skin_assets") is True,
+                       "skin_loading": capabilities.get("skin_loading") is True}
 
 
 def _text_field(payload: Dict[str, Any], name: str, *, limit: int, empty: bool = False) -> str:
@@ -93,7 +96,7 @@ def validate_event(event: Dict[str, Any]) -> None:
         if kind == "drag_started":
             for name in ("offset_x", "offset_y", "scale"):
                 value = event.get(name)
-                if type(value) not in (int, float) or not math.isfinite(value):
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                     raise ValueError(f"{name} 必须为有限数值")
             if not 0 < event["scale"] <= 20:
                 raise ValueError("scale 必须在 0～20 范围内")
@@ -186,8 +189,9 @@ class RemotePeer:
         self._closed = False
         self._requests = 0
         self._image_requests = 0
+        self.skin_assets: SkinAssets = {}
 
-    async def _on_socket_loop(self, operation: Callable[[], Awaitable[T]]) -> T:
+    async def _on_socket_loop(self, operation: Callable[[], Coroutine[Any, Any, T]]) -> T:
         if self._loop.is_closed() or not self._loop.is_running():
             raise ConnectionError("远端桌宠连接已关闭")
         if asyncio.get_running_loop() is self._loop:
@@ -253,7 +257,7 @@ class RecentRequests:
 
     async def execute(
         self, client_id: str, domain: str, request_id: str, payload: Dict[str, Any],
-        operation: Callable[[], Awaitable[T]],
+        operation: Callable[[], Coroutine[Any, Any, T]],
     ) -> T:
         validate_request_id(request_id)
         digest = await asyncio.to_thread(self._digest, payload)

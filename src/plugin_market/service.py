@@ -1,10 +1,13 @@
 """插件市场只读查询；不依赖 WebUI 服务启动或登录状态。"""
 
+from collections import OrderedDict
 from packaging.version import Version
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from threading import RLock
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 import asyncio
+import hashlib
 import json
 
 from src.common.git_source import GitSource
@@ -26,6 +29,40 @@ from .sources import download_source, fetch_information_file, load_source_settin
 from . import statistics
 
 logger = get_logger("plugin_market")
+_PARSED_CATALOG_LIMIT = 8
+_parsed_catalog_lock = RLock()
+_parsed_catalogs: "OrderedDict[Tuple[str, str, str], List[Dict[str, Any]]]" = OrderedDict()
+
+
+def _payload_token(cache_meta: Dict[str, Any], payload: str) -> str:
+    """优先使用缓存写入时的 etag；没有 etag 时用内容哈希区分不同快照。"""
+
+    etag = str(cache_meta.get("etag") or "")
+    if etag:
+        return etag
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _download_source_token() -> str:
+    source = download_source()
+    return f"{source.id}:{source.clone_prefix}"
+
+
+def _load_parsed_catalog(key: Tuple[str, str, str]) -> Optional[List[Dict[str, Any]]]:
+    with _parsed_catalog_lock:
+        plugins = _parsed_catalogs.get(key)
+        if plugins is None:
+            return None
+        _parsed_catalogs.move_to_end(key)
+        return plugins
+
+
+def _store_parsed_catalog(key: Tuple[str, str, str], plugins: List[Dict[str, Any]]) -> None:
+    with _parsed_catalog_lock:
+        _parsed_catalogs[key] = plugins
+        _parsed_catalogs.move_to_end(key)
+        while len(_parsed_catalogs) > _PARSED_CATALOG_LIMIT:
+            _parsed_catalogs.popitem(last=False)
 
 MarketSort = Literal[
     "name", "downloads", "likes", "rating", "downloads_growth_7d", "likes_growth_7d",
@@ -68,7 +105,10 @@ def _icon_url(icon: str, target: GitSource) -> str:
         "raw.githubusercontent.com": "/Mai-with-u/plugin-repo/",
         "cnb.cool": "/Mai-with-u/plugin-repo/-/git/raw/",
     }
-    prefix = prefixes.get(parsed.hostname)
+    hostname = parsed.hostname
+    if hostname is None:
+        return icon
+    prefix = prefixes.get(hostname)
     if prefix is None or not parsed.path.lower().startswith(prefix.lower()):
         return icon
     ref, separator, path = parsed.path[len(prefix):].partition("/")
@@ -131,17 +171,25 @@ def _catalog(items: List[Dict[str, Any]], index: Optional[PluginReleaseIndex] = 
 
 async def _snapshot(force_refresh: bool) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     source = (await asyncio.to_thread(load_source_settings)).information_source
-    details, index = await asyncio.gather(
-        fetch_information_file("plugin_details.json", source, force_refresh), _git_releases(source, force_refresh),
+    details, versions = await asyncio.gather(
+        fetch_information_file("plugin_details.json", source, force_refresh),
+        fetch_information_file("plugin_versions.json", source, force_refresh),
     )
+    details_token = _payload_token(details["cache"], details["data"])
+    versions_token = _payload_token(versions["cache"], versions["data"])
+    cache_key = (details_token, versions_token, await asyncio.to_thread(_download_source_token))
+    plugins = _load_parsed_catalog(cache_key)
+    if plugins is None:
+        def parse() -> List[Dict[str, Any]]:
+            index = parse_release_index(versions["data"])
+            items = json.loads(details["data"])
+            if not isinstance(items, list):
+                raise ValueError("插件市场列表响应格式不是列表")
+            return _catalog(items, index)
 
-    def parse() -> List[Dict[str, Any]]:
-        items = json.loads(details["data"])
-        if not isinstance(items, list):
-            raise ValueError("插件市场列表响应格式不是列表")
-        return _catalog(items, index)
-
-    return await asyncio.to_thread(parse), {
+        plugins = await asyncio.to_thread(parse)
+        _store_parsed_catalog(cache_key, plugins)
+    return plugins, {
         "source": source, "source_url": details["url"], "cache": details["cache"],
         "features": {"stats": True, "releases": True},
     }
@@ -222,7 +270,7 @@ async def search(request: MarketSearch) -> Dict[str, Any]:
 
 async def get_detail(plugin_id: str, force_refresh: bool = False) -> Dict[str, Any]:
     plugins, metadata = await _snapshot(force_refresh)
-    plugin = await asyncio.to_thread(_resolve, plugin_id, plugins)
+    plugin = dict(await asyncio.to_thread(_resolve, plugin_id, plugins))
     index = await _git_releases(metadata["source"], force_refresh)
     entry = next((item for item in index.plugins if item.id == plugin["marketplace_id"]), None)
     if entry is None:

@@ -46,7 +46,12 @@ export function useAutoSave(
   setHasUnsavedChanges: (hasChanges: boolean) => void,
   options: UseAutoSaveOptions = {}
 ): UseAutoSaveReturn {
-  const { debounceMs = 2000, onSaveSuccess, onSaveError, saveSection = updateBotConfigSection } = options
+  const {
+    debounceMs = 2000,
+    onSaveSuccess,
+    onSaveError,
+    saveSection = updateBotConfigSection,
+  } = options
   const sectionStatesRef = useRef(new Map<string, SectionSaveState>())
   const activeSaveCountRef = useRef(0)
   const isMountedRef = useRef(true)

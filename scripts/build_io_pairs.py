@@ -5,10 +5,10 @@ import re
 import sys
 import os
 from datetime import datetime
-from typing import Dict, Iterable, List, Optional, Tuple
-from src.common.data_models.database_data_model import DatabaseMessages
+from typing import Dict, Iterable, List, Optional, Tuple, cast
+from src.common.data_models.database_data_model import DatabaseMessages  # type: ignore[reportMissingImports]
 from src.common.message_repository import find_messages
-from src.chat.utils.chat_message_builder import build_readable_messages
+from src.chat.utils.chat_message_builder import build_readable_messages  # type: ignore[reportMissingImports]
 
 # 确保可从任意工作目录运行：将项目根目录加入 sys.path（scripts 的上一级）
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -76,11 +76,15 @@ def fetch_messages_between(
     platform: Optional[str] = None,
 ) -> List[DatabaseMessages]:
     """使用 find_messages 获取指定区间的消息，可选按 chat_info_platform 过滤。按时间升序返回。"""
-    filter_query: Dict[str, object] = {"time": {"$gt": start_ts, "$lt": end_ts}}
-    if platform:
-        filter_query["chat_info_platform"] = platform
-    # 当 limit==0 时，sort 生效，这里按时间升序
-    return find_messages(message_filter=filter_query, sort=[("time", 1)], limit=0)
+    # 旧过滤器是 time 的开区间；find_messages 用 after_time/before_time 表达同一边界。
+    found = find_messages(
+        platform=platform,
+        after_time=start_ts,
+        before_time=end_ts,
+        sort=[("time", 1)],
+        limit=0,
+    )
+    return cast(List[DatabaseMessages], found)
 
 
 def group_by_chat(messages: Iterable[DatabaseMessages]) -> Dict[str, List[DatabaseMessages]]:

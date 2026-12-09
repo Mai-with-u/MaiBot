@@ -20,7 +20,9 @@ describe('createJsonFieldHook', () => {
       placeholder: '{}',
     })
 
-    render(<JsonHook fieldPath="mcp.roots" onChange={vi.fn()} schema={fieldSchema} value={undefined} />)
+    render(
+      <JsonHook fieldPath="mcp.roots" onChange={vi.fn()} schema={fieldSchema} value={undefined} />
+    )
 
     expect(screen.getByDisplayValue(/"enabled": true/)).toBeInTheDocument()
     expect(screen.getByText('JSON 有效，修改会立即写回配置草稿。')).toBeInTheDocument()
@@ -86,7 +88,9 @@ describe('createJsonFieldHook', () => {
       placeholder: '[]',
     })
 
-    const { rerender } = render(<JsonHook fieldPath="section.json_field" onChange={vi.fn()} value={[]} />)
+    const { rerender } = render(
+      <JsonHook fieldPath="section.json_field" onChange={vi.fn()} value={[]} />
+    )
     expect(screen.getByText('json_field')).toBeInTheDocument()
     expect(screen.queryByText('JSON 字段说明')).not.toBeInTheDocument()
 
@@ -96,7 +100,7 @@ describe('createJsonFieldHook', () => {
         onChange={vi.fn()}
         schema={{ className: 'JsonClass', classDoc: '', fields: [] } satisfies ConfigSchema}
         value={[]}
-      />,
+      />
     )
     expect(screen.getByText('JsonClass')).toBeInTheDocument()
 
@@ -106,9 +110,9 @@ describe('createJsonFieldHook', () => {
         onChange={vi.fn()}
         schema={{ className: 'JsonClass', classDoc: '类文档标题', fields: [] }}
         value={[]}
-      />,
+      />
     )
-    expect(screen.getAllByText('类文档标题').length).toBeGreaterThan(1)
+    expect(screen.getByText('类文档标题')).toBeInTheDocument()
 
     rerender(
       <JsonHook
@@ -116,7 +120,7 @@ describe('createJsonFieldHook', () => {
         onChange={vi.fn()}
         schema={{ className: 'JsonClass', classDoc: '', uiLabel: 'UI 标题', fields: [] }}
         value={[]}
-      />,
+      />
     )
     expect(screen.getByText('UI 标题')).toBeInTheDocument()
 
@@ -126,7 +130,7 @@ describe('createJsonFieldHook', () => {
         onChange={vi.fn()}
         schema={{ ...fieldSchema, description: '' }}
         value={[]}
-      />,
+      />
     )
     expect(screen.getByText('Roots')).toBeInTheDocument()
   })
@@ -155,7 +159,7 @@ describe('createJsonFieldHook', () => {
         onChange={vi.fn()}
         schema={{ name: 'custom_json', type: 'object', label: '', required: false } as FieldSchema}
         value={[]}
-      />,
+      />
     )
     expect(screen.getByText('custom_json')).toBeInTheDocument()
     expect(screen.queryByText('JSON 字段说明')).not.toBeInTheDocument()
@@ -166,7 +170,7 @@ describe('createJsonFieldHook', () => {
         onChange={vi.fn()}
         schema={{ className: '', classDoc: '', fields: [] }}
         value={[]}
-      />,
+      />
     )
     expect(screen.getByText('JSON 配置')).toBeInTheDocument()
   })
@@ -178,7 +182,7 @@ describe('createJsonFieldHook', () => {
       placeholder: '{}',
     })
     const { rerender } = render(
-      <JsonHook fieldPath="mcp.roots" onChange={vi.fn()} schema={fieldSchema} value={{ a: 1 }} />,
+      <JsonHook fieldPath="mcp.roots" onChange={vi.fn()} schema={fieldSchema} value={{ a: 1 }} />
     )
 
     fireEvent.change(screen.getByPlaceholderText('{}'), {
@@ -187,7 +191,7 @@ describe('createJsonFieldHook', () => {
     expect(screen.getByText(/JSON 解析失败：/)).toBeInTheDocument()
 
     rerender(
-      <JsonHook fieldPath="mcp.roots" onChange={vi.fn()} schema={fieldSchema} value={{ a: 2 }} />,
+      <JsonHook fieldPath="mcp.roots" onChange={vi.fn()} schema={fieldSchema} value={{ a: 2 }} />
     )
     expect(screen.getByDisplayValue(/"a": 2/)).toBeInTheDocument()
     expect(screen.getByText('JSON 有效，修改会立即写回配置草稿。')).toBeInTheDocument()

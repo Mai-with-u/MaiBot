@@ -5,10 +5,11 @@ from tempfile import TemporaryDirectory
 from typing import Any, BinaryIO, Dict, List, Tuple
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 import asyncio
 import shutil
 import stat
+import tempfile
 
 from src.common.runtime_loop import run_on_main_loop
 from src.plugin_runtime.integration import get_plugin_runtime_manager
@@ -66,7 +67,7 @@ def _archive_entries(archive: ZipFile) -> List[Tuple[ZipInfo, PurePosixPath]]:
     return entries
 
 
-def install_zip_archive(source: BinaryIO) -> Dict[str, Any]:
+def install_zip_archive(source: BinaryIO, *, overwrite: bool = False) -> Dict[str, Any]:
     source.seek(0, 2)
     if source.tell() > MAX_ZIP_BYTES:
         raise HTTPException(status_code=413, detail="ZIP 文件不能超过 100 MB")
@@ -109,25 +110,59 @@ def install_zip_archive(source: BinaryIO) -> Dict[str, Any]:
             raise HTTPException(status_code=400, detail=f"插件校验失败：{'；'.join(validator.errors)}")
         with _reserve_plugin_operation(manifest.id, "install"):
             target, old_target = get_plugin_candidate_paths(manifest.id)
-            if target.exists() or old_target.exists() or resolve_mutable_plugin_path(manifest.id) is not None:
+            # 内置插件在这里抛 403；overwrite 也不能覆盖内置目录。
+            mutable_path = resolve_mutable_plugin_path(manifest.id)
+            existing_paths: List[Path] = []
+            seen_paths = set()
+            for path in (target, old_target, mutable_path):
+                if path is None or not path.exists():
+                    continue
+                resolved = path.resolve()
+                if resolved in seen_paths:
+                    continue
+                seen_paths.add(resolved)
+                existing_paths.append(path)
+            if existing_paths and not overwrite:
                 raise HTTPException(status_code=409, detail=f"插件 {manifest.id} 已安装，请先卸载后再从 ZIP 安装")
-            candidate.rename(target)
+            updated = bool(existing_paths)
+            if existing_paths:
+                backup_dir = Path(tempfile.mkdtemp(prefix=".zip-backup-", dir=plugins_root))
+                moved: List[Tuple[Path, Path]] = []
+                try:
+                    for index, orig_path in enumerate(existing_paths):
+                        moved_backup_path = backup_dir / f"{index}_{orig_path.name}"
+                        orig_path.rename(moved_backup_path)
+                        moved.append((orig_path, moved_backup_path))
+                    candidate.rename(target)
+                except Exception:
+                    for orig_path, moved_backup_path in reversed(moved):
+                        moved_backup_path.rename(orig_path)
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                    raise
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            else:
+                candidate.rename(target)
         return {
             "success": True,
             "plugin_id": manifest.id,
             "path": str(target),
-            "message": f"{manifest.name} 安装成功，请重启麦麦使其生效",
+            "updated": updated,
+            "message": (
+                f"{manifest.name} 更新成功，请重启麦麦使其生效"
+                if updated
+                else f"{manifest.name} 安装成功，请重启麦麦使其生效"
+            ),
         }
 
 
 @router.post("/install-zip")
-async def install_plugin_zip(file: UploadFile = File(...)):
+async def install_plugin_zip(file: UploadFile = File(...), overwrite: bool = Form(default=False)):
     """在线程池读取上传文件并解压，再在主循环同步插件目录索引。"""
     if not file.filename or not file.filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="请选择 ZIP 文件")
 
     async def publish() -> Dict[str, Any]:
-        result = await asyncio.to_thread(install_zip_archive, file.file)
+        result = await asyncio.to_thread(install_zip_archive, file.file, overwrite=overwrite)
         await run_on_main_loop(get_plugin_runtime_manager().refresh_plugin_catalog([Path(result["path"])]))
         return result
 

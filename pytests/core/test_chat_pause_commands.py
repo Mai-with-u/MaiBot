@@ -1,9 +1,11 @@
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 
 from src.chat.heart_flow.heartflow_manager import ChatPausedError, HeartflowManager
+from src.maisaka.runtime import MaisakaHeartFlowChatting
 from src.chat.message_receive import bot
 from src.chat.message_receive.chat_manager import BotChatSession, chat_manager
 from src.core.chat_pause import ChatPauseState
@@ -114,7 +116,7 @@ async def test_paused_runtime_cannot_be_created_and_existing_runtime_stops(comma
     _, _, state, _, _ = commands
     manager = HeartflowManager()
     chat = SimpleNamespace(chat_stream=chat_manager.sessions["group-id"], stop=AsyncMock())
-    manager.heartflow_chat_list["group-id"] = chat
+    manager.heartflow_chat_list["group-id"] = cast(MaisakaHeartFlowChatting, chat)
     state.set_type(True, True)
     with pytest.raises(ChatPausedError):
         await manager.get_or_create_heartflow_chat("group-id")

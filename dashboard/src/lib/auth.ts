@@ -24,7 +24,7 @@ export interface SetupStatus {
  */
 async function withAuthTimeout<T>(
   request: (signal: AbortSignal) => Promise<T>,
-  signal?: AbortSignal,
+  signal?: AbortSignal
 ): Promise<T> {
   const controller = new AbortController()
   const abort = () => controller.abort(signal?.reason)
@@ -70,11 +70,12 @@ export async function checkAuthStatus(signal?: AbortSignal): Promise<boolean> {
 export async function getAuthStatus(signal?: AbortSignal): Promise<AuthStatus> {
   try {
     const data = await withAuthTimeout(
-      (requestSignal) => authApi.get<AuthStatus>('/api/webui/auth/check', {
-        cache: 'no-store',
-        signal: requestSignal,
-      }),
-      signal,
+      (requestSignal) =>
+        authApi.get<AuthStatus>('/api/webui/auth/check', {
+          cache: 'no-store',
+          signal: requestSignal,
+        }),
+      signal
     )
     if (typeof data?.authenticated !== 'boolean') {
       throw new Error('认证接口返回了无效的登录状态')
@@ -99,10 +100,11 @@ export async function getAuthStatus(signal?: AbortSignal): Promise<AuthStatus> {
 export async function getSetupStatus(signal?: AbortSignal): Promise<SetupStatus | null> {
   try {
     return await withAuthTimeout(
-      (requestSignal) => authApi.get<SetupStatus>('/api/webui/setup/status', {
-        signal: requestSignal,
-      }),
-      signal,
+      (requestSignal) =>
+        authApi.get<SetupStatus>('/api/webui/setup/status', {
+          signal: requestSignal,
+        }),
+      signal
     )
   } catch {
     return null

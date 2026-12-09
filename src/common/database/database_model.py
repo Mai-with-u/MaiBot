@@ -1,9 +1,9 @@
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import Optional, cast
 from uuid import uuid4
 
-from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, Index, Integer, String, Text, UniqueConstraint, event
+from sqlalchemy import Boolean, Column, DateTime, Enum as SQLEnum, Float, Index, Integer, String, Table, Text, UniqueConstraint, event, inspect, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Mapper
 from sqlmodel import Field, LargeBinary, Relationship, SQLModel
@@ -59,7 +59,7 @@ class Messages(SQLModel, table=True):
     timestamp: datetime = Field(sa_column=Column(DateTime))  # 上游消息时间，保留原始精度
     received_at: Optional[datetime] = Field(default=None, sa_column=Column(DateTime, nullable=True, index=True))
     # 主程序实际接收时间，保留微秒；旧消息与出站消息不补造接收时间。
-    platform: str = Field(index=True, max_length=100)  # 顶层平台字段
+    platform: str = Field(max_length=100)  # 顶层平台字段
     account_id: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 机器人账号归属
     scope: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 路由作用域
     # 消息发送者信息
@@ -97,7 +97,7 @@ class ModelTaskUsage(SQLModel, table=True):
     __tablename__ = "model_task_usage"  # type: ignore
 
     # 与历史数据及统计查询保持本地无时区时间，避免依赖 SQLModel 的默认 UTC 类型。
-    bucket_time: datetime = Field(primary_key=True, index=True, sa_type=DateTime(timezone=False))
+    bucket_time: datetime = Field(primary_key=True, sa_type=DateTime(timezone=False))
     task_name: str = Field(primary_key=True, max_length=100)
     model_name: str = Field(primary_key=True, max_length=255)
     model_identifier: str = Field(primary_key=True, max_length=255)
@@ -160,6 +160,8 @@ class Images(SQLModel, table=True):
     query_count: int = Field(default=0)  # 被查询次数
     is_registered: bool = Field(default=False)  # 是否已经注册
     is_banned: bool = Field(default=False)  # 被手动禁用
+
+    is_locked: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})  # 禁止自动替换
 
     no_file_flag: bool = Field(default=False)  # 文件不存在标记，如果为True表示文件已经不存在，仅保留描述字段
 
@@ -245,7 +247,6 @@ class StatisticsMessageHourly(SQLModel, table=True):
     __tablename__ = "statistics_message_hourly"  # type: ignore
     __table_args__ = (
         UniqueConstraint("bucket_time", "chat_id", name="uq_statistics_message_hourly_bucket_chat"),
-        Index("ix_statistics_message_hourly_bucket_time", "bucket_time"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -263,7 +264,6 @@ class StatisticsToolHourly(SQLModel, table=True):
     __tablename__ = "statistics_tool_hourly"  # type: ignore
     __table_args__ = (
         UniqueConstraint("bucket_time", "tool_name", name="uq_statistics_tool_hourly_bucket_tool"),
-        Index("ix_statistics_tool_hourly_bucket_time", "bucket_time"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -284,7 +284,6 @@ class StatisticsModelHourly(SQLModel, table=True):
             "provider_name",
             name="uq_statistics_model_hourly_bucket_request_model_provider",
         ),
-        Index("ix_statistics_model_hourly_bucket_time", "bucket_time"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -320,7 +319,6 @@ class StatisticsUsageHourly(SQLModel, table=True):
             "session_id",
             name="uq_statistics_usage_hourly_dimensions",
         ),
-        Index("ix_statistics_usage_hourly_bucket_time", "bucket_time"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -349,7 +347,6 @@ class HighFrequencyTerm(SQLModel, table=True):
     __tablename__ = "high_frequency_terms"  # type: ignore
     __table_args__ = (
         UniqueConstraint("chat_id", "term", name="uq_high_frequency_terms_chat_term"),
-        Index("ix_high_frequency_terms_chat_id", "chat_id"),
         Index("ix_high_frequency_terms_chat_rank", "chat_id", "rank"),
         Index("ix_high_frequency_terms_updated_at", "updated_at"),
     )
@@ -415,6 +412,20 @@ class Jargon(SQLModel, table=True):
 
     id: Optional[int] = Field(default=None, primary_key=True)  # 自增主键
 
+    scope_kind: str = Field(default="chat")
+    scope_id: str = Field(default="")
+    baseline_id: Optional[int] = None
+    contributing_chats: Optional[str] = None  # 组词条的贡献聊天和合入前持有该词的聊天，JSON 数组
+    archived: bool = Field(default=False)
+    revision: int = Field(default=0)
+    __table_args__ = (
+        Index("ix_jargon_snapshot_term", "scope_id", text("lower(trim(content))"),
+              sqlite_where=text("scope_kind = 'snapshot'")),
+        Index("ix_jargon_term", text("lower(trim(content))")),
+        Index("ux_jargon_active_scope", "scope_kind", "scope_id", text("lower(trim(content))"),
+              unique=True, sqlite_where=text("archived = 0")),
+    )
+
     content: str = Field(index=True, max_length=255)  # 黑话内容
     evidence_messages: Optional[str] = Field(
         default=None, sa_column=Column(Text, nullable=True)
@@ -426,8 +437,9 @@ class Jargon(SQLModel, table=True):
     )  # 会话ID列表，格式为{"session_id": session_count, ...}
 
     count: int = Field(default=0)  # 使用次数
-    is_jargon: Optional[bool] = Field(default=False)  # 是否为黑话，False表示为无黑话
+    is_jargon: Optional[bool] = Field(default=None)  # None 待推断，True 是黑话，False 已判定为非黑话
     is_complete: bool = Field(default=False)  # 是否为已经完成全部推断（count > 100后不再推断）
+    allow_update: bool = Field(default=True, sa_column_kwargs={"server_default": "1"})
     is_global: bool = Field(default=False)  # 是否为全局黑话（独立于session_id_dict）
     last_inference_count: int = Field(default=0)  # 上一次进行推断时的count值，用于判断是否需要重新推断
     created_by: JargonCreatedBy = Field(
@@ -436,6 +448,54 @@ class Jargon(SQLModel, table=True):
     )  # 创建来源，AI 表示自动学习，MANUAL 表示手动创建
     created_timestamp: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime, index=True))
     updated_timestamp: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime, index=True))
+
+
+@event.listens_for(Jargon, "before_insert")
+def assign_jargon_scope(mapper: Mapper, connection: Connection, row: Jargon) -> None:
+    if row.is_global:
+        row.scope_kind, row.scope_id = "global", ""
+    elif row.scope_kind == "chat" and not row.scope_id:
+        sessions = json.loads(row.session_id_dict)
+        if len(sessions) != 1:
+            raise ValueError("聊天释义必须属于一个聊天")
+        row.scope_id = next(iter(sessions))
+
+
+class JargonSnapshotMember(SQLModel, table=True):
+    """退组时为一个聊天预留的逻辑词条 ID 区间；退出引用后仍保留区间以免复用。"""
+
+    __tablename__ = "jargon_snapshot_members"  # type: ignore[reportAssignmentType]
+    end_id: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
+    shift: int
+    snapshot: str = Field(index=True)
+    chat: Optional[str] = Field(default=None, unique=True)
+
+
+class JargonLearningRecord(SQLModel, table=True):
+    __tablename__ = "jargon_learning_records"  # type: ignore[reportAssignmentType]
+    id: Optional[int] = Field(default=None, primary_key=True)
+    content: str
+    session_id: Optional[str] = None
+    scope_kind: str
+    scope_id: str
+    evidence: Optional[str] = None
+    excerpt: str = ""
+    recorded_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
+
+
+class JargonDeferredLearning(SQLModel, table=True):
+    """冲突期间的学习记录，完成归属和推断检查后移出队列。"""
+
+    __tablename__ = "jargon_deferred_learning"  # type: ignore[reportAssignmentType]
+    record_id: int = Field(primary_key=True, foreign_key="jargon_learning_records.id", ondelete="CASCADE")
+    source_session_id: str = Field(index=True)
+    needs_dispatch: bool = True
+
+
+class JargonEvidenceLink(SQLModel, table=True):
+    __tablename__ = "jargon_evidence_links"  # type: ignore[reportAssignmentType]
+    jargon_id: int = Field(primary_key=True, foreign_key="jargons.id")
+    record_id: int = Field(primary_key=True, foreign_key="jargon_learning_records.id", index=True)
 
 
 class BinaryData(SQLModel, table=True):
@@ -452,25 +512,25 @@ class BinaryData(SQLModel, table=True):
 class Individual(SQLModel, table=True):
     """跨平台统一个体；平台账号通过 PersonInfo 归属于个体。"""
 
-    __tablename__ = "individuals"
+    __tablename__ = "individuals"  # type: ignore[reportAssignmentType]
 
     individual_id: str = Field(default_factory=lambda: uuid4().hex, primary_key=True)
     display_name: str
     is_known: bool = False
     profile_sources_json: str = "[]"
-    created_at: datetime = Field(default_factory=datetime.now)
+    created_at: datetime = Field(default_factory=datetime.now, sa_type=DateTime)
 
 
 class IndividualMergeEvent(SQLModel, table=True):
     """手动合并的成员归属快照，保留被合并个体的历史 ID。"""
 
-    __tablename__ = "individual_merge_events"
+    __tablename__ = "individual_merge_events"  # type: ignore[reportAssignmentType]
 
     id: Optional[int] = Field(default=None, primary_key=True)
     target_individual_id: str = Field(index=True)
     members_json: str
     profiles_json: str = "{}"
-    created_at: datetime = Field(default_factory=datetime.now)
+    created_at: datetime = Field(default_factory=datetime.now, sa_type=DateTime)
 
 
 class PersonInfo(SQLModel, table=True):
@@ -506,7 +566,7 @@ class PersonInfo(SQLModel, table=True):
 @event.listens_for(PersonInfo, "before_insert")
 def create_person_individual(mapper: Mapper, connection: Connection, person: PersonInfo) -> None:
     """所有 ORM 建档入口都在同一事务内创建默认个体。"""
-    table = Individual.__table__
+    table = cast(Table, inspect(Individual).local_table)
     existing = connection.execute(
         table.select().where(table.c.individual_id == person.individual_id)
     ).first()
@@ -568,7 +628,7 @@ class BotPlatformAccount(SQLModel, table=True):
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    platform: str = Field(index=True, max_length=100)
+    platform: str = Field(max_length=100)
     account_id: str = Field(index=True, max_length=255)
     disabled: bool = Field(default=False, index=True)
     first_seen_at: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime, nullable=False))

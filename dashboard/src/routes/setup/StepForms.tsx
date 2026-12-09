@@ -1,11 +1,18 @@
 import { Eye, EyeOff, Maximize2 } from 'lucide-react'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { useEffect, useMemo, useState } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from '@/components/ui/dialog'
 import { PasswordInput } from '@/components/ui/password-input'
 import { StatusLight } from '@/components/ui/status-light'
 import { Label } from '@/components/ui/label'
@@ -21,6 +28,7 @@ import { Slider } from '@/components/ui/slider'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTooltip } from '@/components/ui/info-tooltip'
+import { useMotion } from '@/lib/motion'
 import { validateToken } from '@/lib/token-validator'
 import { cn } from '@/lib/utils'
 import type { ModelListItem } from '@/lib/config-api'
@@ -153,7 +161,11 @@ interface PersonalityFormProps {
   onChange?: (config: PersonalityConfig) => void
 }
 
-export function PersonalityPresetSelect({ config, onChange, presetId }: {
+export function PersonalityPresetSelect({
+  config,
+  onChange,
+  presetId,
+}: {
   config: PersonalityConfig
   presetId: string
   onChange: (config: PersonalityConfig, presetId: string) => void
@@ -180,12 +192,15 @@ export function PersonalityPresetSelect({ config, onChange, presetId }: {
         onValueChange={(id) => {
           const preset = presets.find((item) => item.id === id)
           if (!preset) return
-          onChange({
-            ...config,
-            personality: preset.personality,
-            behavior_style: preset.behavior_style,
-            reply_style: preset.reply_style,
-          }, id)
+          onChange(
+            {
+              ...config,
+              personality: preset.personality,
+              behavior_style: preset.behavior_style,
+              reply_style: preset.reply_style,
+            },
+            id
+          )
         }}
       >
         <SelectTrigger id="personality-preset" className="w-48">
@@ -193,7 +208,9 @@ export function PersonalityPresetSelect({ config, onChange, presetId }: {
         </SelectTrigger>
         <SelectContent>
           {presets.map((preset) => (
-            <SelectItem key={preset.id} value={preset.id}>{preset.name}</SelectItem>
+            <SelectItem key={preset.id} value={preset.id}>
+              {preset.name}
+            </SelectItem>
           ))}
         </SelectContent>
       </Select>
@@ -203,7 +220,7 @@ export function PersonalityPresetSelect({ config, onChange, presetId }: {
 
 export function PersonalityForm({ config, onChange }: PersonalityFormProps) {
   const { t } = useTranslation()
-  const reducedMotion = useReducedMotion()
+  const { enabled, transitions } = useMotion()
   const fields = [
     { key: 'personality', translation: 'personality' },
     { key: 'behavior_style', translation: 'behaviorStyle' },
@@ -213,9 +230,11 @@ export function PersonalityForm({ config, onChange }: PersonalityFormProps) {
 
   return (
     <div
-      className={onChange
-        ? 'grid grid-cols-1 gap-4 md:grid-cols-2'
-        : 'custom-scrollbar h-[min(20rem,45dvh)] space-y-4 overflow-y-auto pr-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'}
+      className={
+        onChange
+          ? 'grid grid-cols-1 gap-4 md:grid-cols-2'
+          : 'custom-scrollbar focus-visible:outline-ring h-[min(20rem,45dvh)] space-y-4 overflow-y-auto pr-2 focus-visible:outline-2 focus-visible:outline-offset-2'
+      }
       role={onChange ? undefined : 'region'}
       aria-label={onChange ? undefined : t('setupPage.steps.personality.templateTitle')}
       tabIndex={onChange ? undefined : 0}
@@ -230,23 +249,28 @@ export function PersonalityForm({ config, onChange }: PersonalityFormProps) {
                 <h2 className="text-sm font-medium">{label}</h2>
                 <InfoTooltip content={description} label={description} />
               </div>
-              <p className="break-words whitespace-pre-wrap text-sm leading-relaxed">{config[key]}</p>
+              <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
+                {config[key]}
+              </p>
             </section>
           )
         }
         const placeholder = t(`setupPage.forms.personality.${translation}.placeholder`)
         const isFocused = focusedField === key
         return (
-          <div key={key} className={cn('min-w-0 space-y-1', key === 'reply_style' && 'md:col-span-2')}>
+          <div
+            key={key}
+            className={cn('min-w-0 space-y-1', key === 'reply_style' && 'md:col-span-2')}
+          >
             <div className="flex items-center justify-between gap-2">
               <AnimatePresence initial={false} mode="wait">
                 <motion.div
                   key={isFocused ? 'description' : 'label'}
                   className="flex min-w-0 items-center gap-2"
-                  initial={reducedMotion ? false : { opacity: 0, y: 3 }}
+                  initial={enabled ? { opacity: 0, y: 3 } : false}
                   animate={{ opacity: 1, y: 0 }}
-                  exit={reducedMotion ? undefined : { opacity: 0, y: -3 }}
-                  transition={{ duration: reducedMotion ? 0 : 0.1, ease: 'easeInOut' }}
+                  exit={enabled ? { opacity: 0, y: -3 } : undefined}
+                  transition={transitions.fast}
                 >
                   <Label htmlFor={key} className="leading-snug">
                     <span className="sr-only">{label}</span>
@@ -311,9 +335,13 @@ interface ApiProviderSetupFormProps {
   initialCustomMode?: boolean
 }
 
-export function ApiProviderSetupForm({ config, onChange, initialCustomMode = false }: ApiProviderSetupFormProps) {
+export function ApiProviderSetupForm({
+  config,
+  onChange,
+  initialCustomMode = false,
+}: ApiProviderSetupFormProps) {
   const { t } = useTranslation()
-  const reduceMotion = useReducedMotion()
+  const { duration } = useMotion()
   const [showApiKey, setShowApiKey] = useState(false)
   const [customMode, setCustomMode] = useState(initialCustomMode)
   const [selectedPreset, setSelectedPreset] = useState('deepseek')
@@ -323,19 +351,23 @@ export function ApiProviderSetupForm({ config, onChange, initialCustomMode = fal
   const providerPresets = PROVIDER_TEMPLATES.filter(
     (template) => template.id !== 'custom' && template.id !== 'mai_replier'
   )
-
-  useEffect(() => {
-    if (!config.provider_name && !config.base_url) return
-    const matched = providerPresets.find(
-      (template) => template.name === config.provider_name && template.base_url === config.base_url
-    )
-    if (matched) {
-      setSelectedPreset(matched.id)
-      setCustomMode(false)
-    } else {
-      setCustomMode(true)
+  const providerSignature = `${config.provider_name}\0${config.base_url}`
+  const [appliedProviderSignature, setAppliedProviderSignature] = useState<string | null>(null)
+  if (appliedProviderSignature !== providerSignature) {
+    setAppliedProviderSignature(providerSignature)
+    if (config.provider_name || config.base_url) {
+      const matched = providerPresets.find(
+        (template) =>
+          template.name === config.provider_name && template.base_url === config.base_url
+      )
+      if (matched) {
+        setSelectedPreset(matched.id)
+        setCustomMode(false)
+      } else {
+        setCustomMode(true)
+      }
     }
-  }, [config.base_url, config.provider_name])
+  }
 
   const selectPreset = (presetId: string) => {
     const preset = providerPresets.find((template) => template.id === presetId)
@@ -373,7 +405,10 @@ export function ApiProviderSetupForm({ config, onChange, initialCustomMode = fal
             >
               {!customMode ? (
                 <Select value={selectedPreset} onValueChange={selectPreset}>
-                  <SelectTrigger aria-label={t('setupPage.forms.apiProvider.presetSelect')} className="h-11 min-w-0 flex-1">
+                  <SelectTrigger
+                    aria-label={t('setupPage.forms.apiProvider.presetSelect')}
+                    className="h-11 min-w-0 flex-1"
+                  >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent position="popper" collisionPadding={12}>
@@ -407,7 +442,7 @@ export function ApiProviderSetupForm({ config, onChange, initialCustomMode = fal
           <motion.div
             initial={false}
             animate={{ width: customMode ? 64 : 80 }}
-            transition={{ duration: reduceMotion ? 0 : 0.2, ease: 'linear' }}
+            transition={{ duration: duration(0.2), ease: 'linear' }}
             className="shrink-0"
           >
             <Button
@@ -417,7 +452,9 @@ export function ApiProviderSetupForm({ config, onChange, initialCustomMode = fal
               className="h-11 w-full"
               onClick={customMode ? switchToPreset : switchToCustom}
             >
-              {customMode ? t('setupPage.forms.apiProvider.usePreset') : t('setupPage.forms.apiProvider.useCustom')}
+              {customMode
+                ? t('setupPage.forms.apiProvider.usePreset')
+                : t('setupPage.forms.apiProvider.useCustom')}
             </Button>
           </motion.div>
         </div>
@@ -477,14 +514,16 @@ export function ModelSetupForm({
 }: ModelSetupFormProps) {
   const { t } = useTranslation()
 
-  const reduceMotion = useReducedMotion()
+  const { enabled, transitions } = useMotion()
   const providerTemplate = findTemplateByBaseUrl(providerBaseUrl)
   const supportsThinkingSwitch = (identifier: string): boolean => {
     if (!identifier.trim()) return false
     if (providerTemplate?.id === 'deepseek') return true
     const format = resolveThinkingFormatForModel(providerTemplate, identifier)
-    return format?.kind === 'enable_thinking' ||
+    return (
+      format?.kind === 'enable_thinking' ||
       (format?.kind === 'thinking_type' && format.canDisable === true)
+    )
   }
 
   const inferThinkingEnabled = (modelIdentifier: string) => {
@@ -501,15 +540,16 @@ export function ModelSetupForm({
         {providerTemplate?.id === 'deepseek' && config[`${role}_thinking`] && (
           <motion.div
             key={`${role}-effort`}
-            initial={{ height: 0, opacity: 0 }}
+            initial={enabled ? { height: 0, opacity: 0 } : false}
             animate={{ height: 'auto', opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: reduceMotion ? 0 : 0.2, ease: 'easeInOut' }}
+            exit={enabled ? { height: 0, opacity: 0 } : undefined}
+            transition={transitions.collapse}
             className="overflow-hidden"
           >
             <div className="space-y-3 px-2 pt-1 pb-2">
               <Label htmlFor={`${role}_reasoning_effort`} className="flex justify-between text-sm">
-                <span>{t('setupPage.forms.modelSetup.effort.label')}</span><span>{labels[selected]}</span>
+                <span>{t('setupPage.forms.modelSetup.effort.label')}</span>
+                <span>{labels[selected]}</span>
               </Label>
               <Slider
                 id={`${role}_reasoning_effort`}
@@ -518,13 +558,20 @@ export function ModelSetupForm({
                 max={2}
                 step={1}
                 value={[selected]}
-                onValueChange={([value]) => onChange({
-                  ...config,
-                  [`${role}_reasoning_effort`]: efforts[value],
-                })}
+                onValueChange={([value]) =>
+                  onChange({
+                    ...config,
+                    [`${role}_reasoning_effort`]: efforts[value],
+                  })
+                }
               />
-              <div className="text-muted-foreground flex justify-between text-xs" aria-hidden="true">
-                {labels.map((label) => <span key={label}>{label}</span>)}
+              <div
+                className="text-muted-foreground flex justify-between text-xs"
+                aria-hidden="true"
+              >
+                {labels.map((label) => (
+                  <span key={label}>{label}</span>
+                ))}
               </div>
             </div>
           </motion.div>
@@ -540,8 +587,8 @@ export function ModelSetupForm({
         ...config,
         [`${role}_model_identifier`]: value,
         [`${role}_model_name`]: value,
-        [`${role}_thinking`]: providerTemplate?.id === 'deepseek'
-          ? role === 'replyer' : inferThinkingEnabled(value),
+        [`${role}_thinking`]:
+          providerTemplate?.id === 'deepseek' ? role === 'replyer' : inferThinkingEnabled(value),
         [`${role}_reasoning_effort`]: 'high',
       })
     const label = t(`setupPage.forms.modelSetup.${role}.identifier.label`)
@@ -562,9 +609,16 @@ export function ModelSetupForm({
           >
             {t('setupPage.forms.modelSetup.pickFromList')}
           </SelectTrigger>
-          <SelectContent position="popper" align="end" collisionPadding={12} className="max-w-[calc(100vw-24px)] font-mono">
+          <SelectContent
+            position="popper"
+            align="end"
+            collisionPadding={12}
+            className="max-w-[calc(100vw-24px)] font-mono"
+          >
             {models.map((model) => (
-              <SelectItem key={model.id} value={model.id}>{model.id}</SelectItem>
+              <SelectItem key={model.id} value={model.id}>
+                {model.id}
+              </SelectItem>
             ))}
           </SelectContent>
         </Select>
@@ -575,7 +629,9 @@ export function ModelSetupForm({
   return (
     <div className="space-y-4">
       {fetchStatus === 'loading' && (
-        <p role="status" className="text-muted-foreground text-sm">{t('setupPage.forms.modelSetup.fetching')}</p>
+        <p role="status" className="text-muted-foreground text-sm">
+          {t('setupPage.forms.modelSetup.fetching')}
+        </p>
       )}
       {fetchStatus === 'error' && (
         <p role="alert" className="text-destructive text-sm">
@@ -583,40 +639,42 @@ export function ModelSetupForm({
         </p>
       )}
       <div className={cn('grid min-w-0 gap-4', !role && 'md:grid-cols-2')}>
-        {(role ? [role] : ['planner', 'replyer'] as const).map((item) => (
-        <div key={item} className="min-w-0 space-y-3">
-          <div className="space-y-2">
-            <Label htmlFor={`${item}_model_identifier`} className={role ? 'sr-only' : 'flex items-center gap-1'}>
-              {t(`setupPage.forms.modelSetup.${item}.identifier.label`)}
-              {!role && (
-                <HelpTooltip
-                  content={t(`setupPage.forms.modelSetup.${item}.identifier.description`)}
-                  side="right"
-                />
-              )}
-            </Label>
-            {renderModelInput(item)}
-          </div>
-
-          {supportsThinkingSwitch(config[`${item}_model_identifier`]) && (
-            <div>
-              <div className="flex items-center justify-between gap-4 rounded-md bg-muted/40 p-2">
-                <Label htmlFor={`${item}_thinking`} className="text-sm font-medium">
-                  {t('setupPage.forms.modelSetup.enableThinking')}
-                </Label>
-                <Switch
-                  id={`${item}_thinking`}
-                  checked={config[`${item}_thinking`]}
-                  onCheckedChange={(checked) =>
-                    onChange({ ...config, [`${item}_thinking`]: checked })
-                  }
-                />
-              </div>
-              {renderThinkingEffort(item)}
+        {(role ? [role] : (['planner', 'replyer'] as const)).map((item) => (
+          <div key={item} className="min-w-0 space-y-3">
+            <div className="space-y-2">
+              <Label
+                htmlFor={`${item}_model_identifier`}
+                className={role ? 'sr-only' : 'flex items-center gap-1'}
+              >
+                {t(`setupPage.forms.modelSetup.${item}.identifier.label`)}
+                {!role && (
+                  <HelpTooltip
+                    content={t(`setupPage.forms.modelSetup.${item}.identifier.description`)}
+                    side="right"
+                  />
+                )}
+              </Label>
+              {renderModelInput(item)}
             </div>
-          )}
-        </div>
 
+            {supportsThinkingSwitch(config[`${item}_model_identifier`]) && (
+              <div>
+                <div className="bg-muted/40 flex items-center justify-between gap-4 rounded-md p-2">
+                  <Label htmlFor={`${item}_thinking`} className="text-sm font-medium">
+                    {t('setupPage.forms.modelSetup.enableThinking')}
+                  </Label>
+                  <Switch
+                    id={`${item}_thinking`}
+                    checked={config[`${item}_thinking`]}
+                    onCheckedChange={(checked) =>
+                      onChange({ ...config, [`${item}_thinking`]: checked })
+                    }
+                  />
+                </div>
+                {renderThinkingEffort(item)}
+              </div>
+            )}
+          </div>
         ))}
       </div>
     </div>

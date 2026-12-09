@@ -80,11 +80,27 @@ export interface FlowStepEvent {
     removed_count: number
     remaining_count: number
     learning: {
-      status: 'pending' | 'running' | 'waiting' | 'completed' | 'no_results' | 'skipped' | 'cancelled' | 'failed'
+      status:
+        | 'pending'
+        | 'running'
+        | 'waiting'
+        | 'completed'
+        | 'no_results'
+        | 'skipped'
+        | 'cancelled'
+        | 'failed'
       detail: string
       learners: {
         name: string
-        status: 'running' | 'waiting' | 'completed' | 'no_results' | 'skipped' | 'disabled' | 'failed' | 'cancelled'
+        status:
+          | 'running'
+          | 'waiting'
+          | 'completed'
+          | 'no_results'
+          | 'skipped'
+          | 'disabled'
+          | 'failed'
+          | 'cancelled'
         detail: string
         contents: string[]
       }[]
@@ -169,7 +185,7 @@ export interface MaisakaReplyPreview {
 }
 
 export interface MaisakaMessageMedia {
-  kind: 'image' | 'emoji'
+  kind: 'image' | 'emoji' | 'voice'
   hash: string
   text: string
   url: string
@@ -315,6 +331,7 @@ export interface PlannerFinalizedEvent {
   request: MaisakaRequestBlock | null
   planner: MaisakaPlannerBlock | null
   tools: MaisakaFinalizedToolResult[]
+  private_screen_tool_names?: string[]
   active_tool_call_id?: string
   interrupted?: boolean
   final_state: {

@@ -34,7 +34,9 @@ function BotDataTransferPage() {
     <TabsList aria-label={t('sidebar.menu.dataTransfer')} className="shrink-0">
       <TabsTrigger value="transfer">{t('dataManagement.transfer')}</TabsTrigger>
       <TabsTrigger value="chat-migration">聊天迁移</TabsTrigger>
-      {USER_DATA_MIGRATION_ENABLED && <TabsTrigger value="user-migration">用户数据灌注</TabsTrigger>}
+      {USER_DATA_MIGRATION_ENABLED && (
+        <TabsTrigger value="user-migration">用户数据灌注</TabsTrigger>
+      )}
       {(flags?.files || tab === 'files') && (
         <TabsTrigger value="files">{t('files.title')}</TabsTrigger>
       )}
@@ -85,14 +87,16 @@ function BotDataTransferPage() {
           <TabsContent value="chat-migration" className="mt-0">
             <ChatMigrationWorkspace headerActions={pageTabs} />
           </TabsContent>
-          {USER_DATA_MIGRATION_ENABLED && <TabsContent value="user-migration" className="mt-0 space-y-4">
-            {pageTabs}
-            <UserDataInjection
-              initialSource={source}
-              initialTarget={target}
-              fromMapping={fromMapping}
-            />
-          </TabsContent>}
+          {USER_DATA_MIGRATION_ENABLED && (
+            <TabsContent value="user-migration" className="mt-0 space-y-4">
+              {pageTabs}
+              <UserDataInjection
+                initialSource={source}
+                initialTarget={target}
+                fromMapping={fromMapping}
+              />
+            </TabsContent>
+          )}
           <TabsContent value="files" className="mt-0">
             <FilesPage headerActions={pageTabs} />
           </TabsContent>

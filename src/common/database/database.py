@@ -4,7 +4,7 @@ from typing import ContextManager, Generator, TYPE_CHECKING
 
 from rich.traceback import install
 from sqlalchemy import event
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel, Session, create_engine
@@ -39,11 +39,12 @@ def set_sqlite_pragma(dbapi_connection: "SQLite3Connection", connection_record):
     为每个新的数据库连接设置 SQLite PRAGMA。
     """
     cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA journal_mode=WAL")
-    cursor.execute("PRAGMA cache_size=-64000")  # 负值表示KB,64000KB = 64MB
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.execute("PRAGMA synchronous=NORMAL")
-    cursor.execute("PRAGMA busy_timeout=1000")  # 1秒超时
+    cursor.execute("PRAGMA busy_timeout=15000")
+    cursor.execute("PRAGMA cache_size=-16000")  # 16MB × max 8 conns = 128MB 上限
+    cursor.execute("PRAGMA temp_store=MEMORY")
+    cursor.execute("PRAGMA mmap_size=268435456")  # 256MB OS 共享只读映射
     cursor.close()
 
 
@@ -51,8 +52,10 @@ def set_sqlite_pragma(dbapi_connection: "SQLite3Connection", connection_record):
 engine = create_engine(
     DATABASE_URL,
     echo=False,
-    connect_args={"check_same_thread": False},
-    pool_pre_ping=True,
+    connect_args={"check_same_thread": False, "timeout": 15.0},
+    pool_size=4,
+    max_overflow=4,
+    pool_pre_ping=False,
 )
 
 # 创建会话工厂（使用 sqlmodel.Session）
@@ -94,7 +97,7 @@ _RUNTIME_PERFORMANCE_INDEXES = (
     (
         "ix_mai_messages_session_id_timestamp",
         "CREATE INDEX IF NOT EXISTS ix_mai_messages_session_id_timestamp "
-        "ON mai_messages (session_id, timestamp DESC)",
+        "ON mai_messages (session_id, timestamp)",
     ),
     # 统计优先使用实际接收时间，历史及出站消息使用上游时间。
     # 单列时间索引无法用于 COALESCE 的范围查询，需与统计查询匹配的表达式索引。
@@ -109,7 +112,69 @@ _RUNTIME_PERFORMANCE_INDEXES = (
         "CREATE INDEX IF NOT EXISTS ix_tool_records_tool_name_timestamp "
         "ON tool_records (tool_name, timestamp)",
     ),
+    (
+        "ix_mai_messages_reply_to",
+        "CREATE INDEX IF NOT EXISTS ix_mai_messages_reply_to "
+        "ON mai_messages (reply_to) WHERE reply_to IS NOT NULL",
+    ),
+    (
+        "ix_mai_messages_timestamp",
+        "CREATE INDEX IF NOT EXISTS ix_mai_messages_timestamp ON mai_messages (timestamp)",
+    ),
+    (
+        "ix_mai_messages_session_received_at",
+        "CREATE INDEX IF NOT EXISTS ix_mai_messages_session_received_at "
+        "ON mai_messages (session_id, received_at) WHERE received_at IS NOT NULL",
+    ),
+    (
+        "ix_mai_messages_session_ts_non_notice",
+        "CREATE INDEX IF NOT EXISTS ix_mai_messages_session_ts_non_notice "
+        "ON mai_messages (session_id, timestamp) WHERE message_id != 'notice'",
+    ),
+    (
+        "ix_expressions_session_id_style",
+        "CREATE INDEX IF NOT EXISTS ix_expressions_session_id_style ON expressions (session_id, style)",
+    ),
+    (
+        "ix_tool_records_session_timestamp",
+        "CREATE INDEX IF NOT EXISTS ix_tool_records_session_timestamp "
+        "ON tool_records (session_id, timestamp)",
+    ),
+    (
+        "ix_online_time_end_timestamp",
+        "CREATE INDEX IF NOT EXISTS ix_online_time_end_timestamp ON online_time (end_timestamp)",
+    ),
+    (
+        "ix_individuals_display_name",
+        "CREATE INDEX IF NOT EXISTS ix_individuals_display_name ON individuals (display_name)",
+    ),
+    (
+        "ix_jargons_snapshot_scope",
+        "CREATE INDEX IF NOT EXISTS ix_jargons_snapshot_scope "
+        "ON jargons (scope_id, lower(trim(content))) WHERE scope_kind = 'snapshot'",
+    ),
+    (
+        "ix_jargon_learning_records_scope",
+        "CREATE INDEX IF NOT EXISTS ix_jargon_learning_records_scope "
+        "ON jargon_learning_records (scope_kind, scope_id)",
+    ),
+    (
+        "ix_jargon_learning_records_session",
+        "CREATE INDEX IF NOT EXISTS ix_jargon_learning_records_session "
+        "ON jargon_learning_records (session_id)",
+    ),
 )
+
+
+def _drop_descending_session_timestamp_index(connection: Connection) -> None:
+    """旧库的 (session_id, timestamp DESC) 不会被 IF NOT EXISTS 覆盖，含 DESC 时才删掉重建。"""
+
+    row = connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='ix_mai_messages_session_id_timestamp'"
+    ).first()
+    if row is None or not row[0] or "DESC" not in row[0]:
+        return
+    connection.exec_driver_sql("DROP INDEX ix_mai_messages_session_id_timestamp")
 
 
 def ensure_runtime_performance_indexes() -> None:
@@ -121,6 +186,8 @@ def ensure_runtime_performance_indexes() -> None:
         with engine.begin() as connection:
             connection.exec_driver_sql("PRAGMA busy_timeout=30000")
             for index_name, statement in _RUNTIME_PERFORMANCE_INDEXES:
+                if index_name == "ix_mai_messages_session_id_timestamp":
+                    _drop_descending_session_timestamp_index(connection)
                 statement_start_time = perf_counter()
                 connection.exec_driver_sql(statement)
                 created_or_checked_indexes += 1
@@ -144,9 +211,10 @@ def initialize_database() -> None:
 
     当前初始化流程遵循以下顺序：
         1. 确保数据库目录存在；
-        2. 加载 SQLModel 模型定义；
-        3. 执行已注册的启动期迁移；
-        4. 兜底执行 ``create_all`` 确保当前模型定义已建表。
+        2. 将 journal_mode 设为 WAL（写在数据库文件上，只执行一次）；
+        3. 加载 SQLModel 模型定义；
+        4. 执行已注册的启动期迁移；
+        5. 兜底执行 ``create_all`` 确保当前模型定义已建表。
     """
     global _db_initialized
     if _db_initialized:
@@ -157,6 +225,8 @@ def initialize_database() -> None:
             return
 
         _DB_DIR.mkdir(parents=True, exist_ok=True)
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("PRAGMA journal_mode=WAL")
         import src.common.database.database_model  # noqa: F401
 
         migration_state = _migration_bootstrapper.prepare_database()

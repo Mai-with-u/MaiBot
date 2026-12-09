@@ -24,7 +24,8 @@ export function ObservationQuote({ text, editLabel, onEdit }: ObservationQuotePr
       setOverflowing(overflow > 1)
       if (overflow <= 1 || !content.firstChild) return
       // 将末尾移出右侧 2rem 渐变区，保证最后几个字也能完整读到。
-      const distance = overflow + 2 * parseFloat(getComputedStyle(document.documentElement).fontSize)
+      const distance =
+        overflow + 2 * parseFloat(getComputedStyle(document.documentElement).fontSize)
 
       // 以实际字宽为步长跳帧，避免平滑跑马灯；首尾停留，方便读完再循环。
       const range = document.createRange()
@@ -50,7 +51,9 @@ export function ObservationQuote({ text, editLabel, onEdit }: ObservationQuotePr
     observer.observe(viewport)
     observer.observe(content)
     measure()
-    void document.fonts.ready.then(() => { if (!disposed) measure() })
+    void document.fonts.ready.then(() => {
+      if (!disposed) measure()
+    })
     return () => {
       disposed = true
       observer.disconnect()
@@ -64,7 +67,9 @@ export function ObservationQuote({ text, editLabel, onEdit }: ObservationQuotePr
         <Pencil aria-hidden="true" />
       </button>
       <span ref={viewportRef} data-quote-viewport="true" data-overflow={overflowing} title={text}>
-        <span ref={textRef} data-quote-text="true">{text || '\u00a0'}</span>
+        <span ref={textRef} data-quote-text="true">
+          {text || '\u00a0'}
+        </span>
       </span>
     </p>
   )

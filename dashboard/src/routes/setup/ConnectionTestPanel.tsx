@@ -33,7 +33,13 @@ export function ConnectionTestPanel({
     <div className="border-border mt-4 space-y-3 border-t-2 pt-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-muted-foreground text-sm">{t('setupPage.connectionTest.hint')}</p>
-        <Button type="button" variant="outline" size="sm" onClick={onTest} disabled={disabled || testing}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={onTest}
+          disabled={disabled || testing}
+        >
           {testing ? (
             <>
               <div className="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
@@ -58,24 +64,35 @@ export function ConnectionTestPanel({
               <StatusLight
                 status={result.success ? 'on' : 'error'}
                 glow={false}
-                label={t(result.success ? 'setupPage.connectionTest.passed' : 'setupPage.connectionTest.failed')}
+                label={t(
+                  result.success
+                    ? 'setupPage.connectionTest.passed'
+                    : 'setupPage.connectionTest.failed'
+                )}
               />
               <div className="min-w-0">
-                <span className="font-medium">{t(`setupPage.connectionTest.roles.${result.role}`)}</span>
+                <span className="font-medium">
+                  {t(`setupPage.connectionTest.roles.${result.role}`)}
+                </span>
                 {' · '}
                 {result.success
                   ? t('setupPage.connectionTest.passedWithLatency', {
-                      latency: result.latencyMs != null ? `${(result.latencyMs / 1000).toFixed(2)}s` : '-',
+                      latency:
+                        result.latencyMs != null ? `${(result.latencyMs / 1000).toFixed(2)}s` : '-',
                     })
                   : t('setupPage.connectionTest.failed')}
                 {!result.success && result.error && (
-                  <p className="text-muted-foreground mt-0.5 line-clamp-3 break-all text-xs">{result.error}</p>
+                  <p className="text-muted-foreground mt-0.5 line-clamp-3 text-xs break-all">
+                    {result.error}
+                  </p>
                 )}
               </div>
             </li>
           ))}
           {state.results.some((result) => !result.success) && (
-            <li className="text-muted-foreground text-xs">{t('setupPage.connectionTest.canContinue')}</li>
+            <li className="text-muted-foreground text-xs">
+              {t('setupPage.connectionTest.canContinue')}
+            </li>
           )}
         </ul>
       )}

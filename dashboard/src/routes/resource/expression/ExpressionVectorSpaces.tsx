@@ -4,7 +4,14 @@ import { useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
 import { useToast } from '@/hooks/use-toast'
 import { deleteExpressionVectorSpace, getExpressionVectorSpaces } from '@/lib/expression-api'
 
@@ -35,7 +42,8 @@ export function ExpressionVectorSpaces() {
       ])
       toast({ title: '已删除未使用的向量库' })
     },
-    onError: (error) => toast({ title: '删除失败', description: error.message, variant: 'destructive' }),
+    onError: (error) =>
+      toast({ title: '删除失败', description: error.message, variant: 'destructive' }),
   })
 
   return (
@@ -50,10 +58,10 @@ export function ExpressionVectorSpaces() {
             <DialogTitle>表达向量库</DialogTitle>
           </DialogHeader>
           {spaces.data?.state && (
-            <p className="text-sm text-muted-foreground">{SYNC_STATES[spaces.data.state]}</p>
+            <p className="text-muted-foreground text-sm">{SYNC_STATES[spaces.data.state]}</p>
           )}
           {(spaces.error || spaces.data?.last_error) && (
-            <p className="break-words text-sm text-destructive">
+            <p className="text-destructive text-sm break-words">
               {spaces.error?.message || spaces.data?.last_error}
             </p>
           )}
@@ -74,19 +82,30 @@ export function ExpressionVectorSpaces() {
                 {spaces.data?.items.map((space) => (
                   <TableRow key={space.space_id}>
                     <TableCell className="max-w-64">
-                      <div className="truncate" title={space.embedding_fingerprint.model_identifier}>
-                        {space.embedding_fingerprint.model_identifier || space.embedding_fingerprint.model || '-'}
+                      <div
+                        className="truncate"
+                        title={space.embedding_fingerprint.model_identifier}
+                      >
+                        {space.embedding_fingerprint.model_identifier ||
+                          space.embedding_fingerprint.model ||
+                          '-'}
                       </div>
-                      <div className="truncate text-xs text-muted-foreground" title={space.embedding_fingerprint.base_url}>
+                      <div
+                        className="text-muted-foreground truncate text-xs"
+                        title={space.embedding_fingerprint.base_url}
+                      >
                         {space.embedding_fingerprint.provider || '-'}
-                        {space.embedding_fingerprint.base_url && ` · ${space.embedding_fingerprint.base_url}`}
+                        {space.embedding_fingerprint.base_url &&
+                          ` · ${space.embedding_fingerprint.base_url}`}
                       </div>
                     </TableCell>
                     <TableCell>{space.embedding_fingerprint.dimension || '-'}</TableCell>
                     <TableCell>{space.vector_count}</TableCell>
                     <TableCell>{(space.size_bytes / 1024 / 1024).toFixed(2)} MB</TableCell>
                     <TableCell className="whitespace-nowrap">
-                      {space.last_used_at ? new Date(space.last_used_at * 1000).toLocaleString() : '-'}
+                      {space.last_used_at
+                        ? new Date(space.last_used_at * 1000).toLocaleString()
+                        : '-'}
                     </TableCell>
                     <TableCell className="whitespace-nowrap">{SPACE_STATES[space.state]}</TableCell>
                     <TableCell className="text-right">
@@ -104,8 +123,12 @@ export function ExpressionVectorSpaces() {
                 ))}
                 {!spaces.data?.items.length && (
                   <TableRow>
-                    <TableCell colSpan={7} className="py-6 text-center text-muted-foreground">
-                      {spaces.isPending ? '正在读取向量库' : spaces.error ? '向量库读取失败' : '暂无向量库'}
+                    <TableCell colSpan={7} className="text-muted-foreground py-6 text-center">
+                      {spaces.isPending
+                        ? '正在读取向量库'
+                        : spaces.error
+                          ? '向量库读取失败'
+                          : '暂无向量库'}
                     </TableCell>
                   </TableRow>
                 )}

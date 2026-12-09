@@ -21,7 +21,9 @@ vi.mock('@/lib/memory-api', () => ({
 }))
 
 /** 构造一条回收站关系数据 */
-function makeItem(overrides: Partial<MemoryMaintenanceItemPayload> = {}): MemoryMaintenanceItemPayload {
+function makeItem(
+  overrides: Partial<MemoryMaintenanceItemPayload> = {}
+): MemoryMaintenanceItemPayload {
   return {
     hash: 'hash-a',
     subject: '张三',
@@ -47,12 +49,21 @@ beforeEach(() => {
 
   vi.mocked(memoryApi.getMemoryRecycleBin).mockResolvedValue({
     success: true,
-    items: [makeItem(), makeItem({ hash: 'hash-b', subject: '李四', text: '李四 讨厌 狗', source: undefined })],
+    items: [
+      makeItem(),
+      makeItem({ hash: 'hash-b', subject: '李四', text: '李四 讨厌 狗', source: undefined }),
+    ],
   })
-  vi.mocked(memoryApi.reinforceMemory).mockResolvedValue({ success: true, detail: '已强化 1 条关系' })
+  vi.mocked(memoryApi.reinforceMemory).mockResolvedValue({
+    success: true,
+    detail: '已强化 1 条关系',
+  })
   vi.mocked(memoryApi.freezeMemory).mockResolvedValue({ success: true, detail: '已冻结' })
   vi.mocked(memoryApi.protectMemory).mockResolvedValue({ success: true, detail: '已保护' })
-  vi.mocked(memoryApi.restoreMaintainedMemory).mockResolvedValue({ success: true, detail: '已恢复' })
+  vi.mocked(memoryApi.restoreMaintainedMemory).mockResolvedValue({
+    success: true,
+    detail: '已恢复',
+  })
 })
 
 afterEach(() => {
@@ -97,7 +108,7 @@ describe('MemoryMaintenanceManager 回收站列表', () => {
           title: '加载记忆回收站失败',
           description: '后端离线',
           variant: 'destructive',
-        }),
+        })
       )
     })
   })
@@ -140,7 +151,7 @@ describe('MemoryMaintenanceManager 维护操作', () => {
     fireEvent.click(screen.getByRole('button', { name: /执行强化/ }))
     await waitFor(() => {
       expect(toastMock).toHaveBeenCalledWith(
-        expect.objectContaining({ title: '缺少维护目标', variant: 'destructive' }),
+        expect.objectContaining({ title: '缺少维护目标', variant: 'destructive' })
       )
     })
     expect(memoryApi.reinforceMemory).not.toHaveBeenCalled()
@@ -160,7 +171,7 @@ describe('MemoryMaintenanceManager 维护操作', () => {
           title: '记忆强化完成',
           description: '已强化 1 条关系',
           variant: 'default',
-        }),
+        })
       )
     })
     // 操作成功后重新加载回收站
@@ -179,7 +190,7 @@ describe('MemoryMaintenanceManager 维护操作', () => {
           title: '记忆强化失败',
           description: '未命中关系',
           variant: 'destructive',
-        }),
+        })
       )
     })
   })
@@ -194,19 +205,15 @@ describe('MemoryMaintenanceManager 维护操作', () => {
     fireEvent.click(screen.getByRole('button', { name: /执行强化/ }))
 
     await waitFor(() => {
-      expect(toastMock).toHaveBeenCalledWith(
-        expect.objectContaining({ title: '记忆强化完成' }),
-      )
+      expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '记忆强化完成' }))
       expect(toastMock).toHaveBeenCalledWith(
         expect.objectContaining({
           title: '记忆强化已完成，但数据刷新失败',
           description: '列表刷新超时',
-        }),
+        })
       )
     })
-    expect(toastMock).not.toHaveBeenCalledWith(
-      expect.objectContaining({ title: '记忆强化失败' }),
-    )
+    expect(toastMock).not.toHaveBeenCalledWith(expect.objectContaining({ title: '记忆强化失败' }))
   })
 
   it('API 抛错时弹出失败 toast', async () => {
@@ -221,7 +228,7 @@ describe('MemoryMaintenanceManager 维护操作', () => {
           title: '记忆强化失败',
           description: '网络超时',
           variant: 'destructive',
-        }),
+        })
       )
     })
   })
@@ -237,7 +244,9 @@ describe('MemoryMaintenanceManager 维护操作', () => {
     fireEvent.change(screen.getByLabelText('维护目标'), { target: { value: 'hash-a' } })
 
     fireEvent.click(screen.getByRole('button', { name: /执行冻结/ }))
-    expect(confirmSpy).toHaveBeenCalledWith('确认冻结命中的记忆关系？冻结后关系会从活跃图谱中移除。')
+    expect(confirmSpy).toHaveBeenCalledWith(
+      '确认冻结命中的记忆关系？冻结后关系会从活跃图谱中移除。'
+    )
     expect(memoryApi.freezeMemory).not.toHaveBeenCalled()
 
     confirmSpy.mockReturnValue(true)
@@ -291,7 +300,7 @@ describe('MemoryMaintenanceManager 维护操作', () => {
     })
     await waitFor(() => {
       expect(toastMock).toHaveBeenCalledWith(
-        expect.objectContaining({ title: '记忆恢复完成', description: '已恢复' }),
+        expect.objectContaining({ title: '记忆恢复完成', description: '已恢复' })
       )
     })
   })

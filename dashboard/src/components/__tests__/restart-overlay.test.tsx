@@ -35,7 +35,7 @@ const makeState = (overrides: Partial<RestartState> = {}): RestartState => ({
 
 const makeContext = (
   state: RestartState,
-  overrides: Partial<RestartContextValue> = {},
+  overrides: Partial<RestartContextValue> = {}
 ): RestartContextValue => ({
   state,
   isRestarting: state.status !== 'idle',
@@ -67,7 +67,7 @@ describe('RestartOverlay（Provider 模式）', () => {
 
   it('restarting 状态显示标题、描述、进度与已用时间', () => {
     useRestartMock.mockReturnValue(
-      makeContext(makeState({ status: 'restarting', progress: 42, elapsedTime: 65 })),
+      makeContext(makeState({ status: 'restarting', progress: 42, elapsedTime: 65 }))
     )
 
     render(<RestartOverlay />)
@@ -118,7 +118,7 @@ describe('RestartOverlay（Provider 模式）', () => {
     useRestartMock.mockReturnValue(
       makeContext(makeState({ status: 'failed', progress: 55, error: '健康检查超时 (60/60)' }), {
         retryHealthCheck,
-      }),
+      })
     )
 
     render(<RestartOverlay onFailed={onFailed} />)
@@ -137,11 +137,11 @@ describe('RestartOverlay（Provider 模式）', () => {
   it('showAnimation=false 时不渲染背景动画粒子', () => {
     useRestartMock.mockReturnValue(makeContext(makeState()))
 
-    const { container, rerender } = render(<RestartOverlay />)
-    expect(container.querySelector('.animate-bounce')).not.toBeNull()
+    const { baseElement, rerender } = render(<RestartOverlay />)
+    expect(baseElement.querySelector('.animate-bounce')).not.toBeNull()
 
     rerender(<RestartOverlay showAnimation={false} />)
-    expect(container.querySelector('.animate-bounce')).toBeNull()
+    expect(baseElement.querySelector('.animate-bounce')).toBeNull()
   })
 })
 
@@ -179,7 +179,7 @@ describe('RestartOverlay（独立模式，无 Provider）', () => {
 
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/webui/system/status',
-      expect.objectContaining({ method: 'GET' }),
+      expect.objectContaining({ method: 'GET' })
     )
     expect(screen.getByText('restart.success')).toBeInTheDocument()
     expect(onComplete).toHaveBeenCalledTimes(1)

@@ -44,8 +44,10 @@ function RecentRatingItem({ item }: { item: RecentRating }) {
   const displayName = item.anonymous || !item.username ? '匿名用户' : item.username
 
   return (
-    <div data-plugin-rating-item="true" className="rounded-lg border bg-muted/50 p-3">
-      <div className={`flex flex-wrap items-center justify-between gap-2${item.comment ? ' mb-2' : ''}`}>
+    <div data-plugin-rating-item="true" className="bg-muted/50 rounded-lg border p-3">
+      <div
+        className={`flex flex-wrap items-center justify-between gap-2${item.comment ? 'mb-2' : ''}`}
+      >
         <div className="grid grid-cols-[5em_auto] items-center gap-2 text-sm">
           <span className="min-w-0 truncate font-medium" title={displayName}>
             {displayName}
@@ -56,18 +58,24 @@ function RecentRatingItem({ item }: { item: RecentRating }) {
                 <Star
                   key={star}
                   className={`h-3 w-3 ${
-                    star <= Number(item.rating) ? 'fill-yellow-400 text-yellow-400' : 'text-muted-foreground'
+                    star <= Number(item.rating)
+                      ? 'fill-yellow-400 text-yellow-400'
+                      : 'text-muted-foreground'
                   }`}
                 />
               ))}
             </div>
           )}
         </div>
-        <span className="ml-auto shrink-0 whitespace-nowrap text-xs text-muted-foreground">
+        <span className="text-muted-foreground ml-auto shrink-0 text-xs whitespace-nowrap">
           {new Date(item.created_at).toLocaleDateString()}
         </span>
       </div>
-      {item.comment && <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">{item.comment}</p>}
+      {item.comment && (
+        <p className="text-muted-foreground text-sm break-words whitespace-pre-wrap">
+          {item.comment}
+        </p>
+      )}
     </div>
   )
 }
@@ -97,6 +105,7 @@ function PluginStatsContent({
   const [savedAnonymous, setSavedAnonymous] = useState(false)
   const [identityReady, setIdentityReady] = useState(false)
   const [identityError, setIdentityError] = useState('')
+  const [identityFetchActive, setIdentityFetchActive] = useState(false)
   const [liked, setLiked] = useState(false)
   const [disliked, setDisliked] = useState(false)
   const [actionLoading, setActionLoading] = useState<'like' | 'dislike' | 'rating' | null>(null)
@@ -106,10 +115,7 @@ function PluginStatsContent({
   useEffect(() => {
     let cancelled = false
 
-    void Promise.all([
-      getPluginStats(pluginId),
-      getPluginUserState(pluginId),
-    ])
+    void Promise.all([getPluginStats(pluginId), getPluginUserState(pluginId)])
       .then(([statsData, userState]) => {
         if (cancelled) {
           return
@@ -149,10 +155,15 @@ function PluginStatsContent({
     }
   }, [pluginId])
 
+  const shouldLoadIdentity = isRatingDialogOpen && !loading && !identityReady
+  if (identityFetchActive !== shouldLoadIdentity) {
+    setIdentityFetchActive(shouldLoadIdentity)
+    if (shouldLoadIdentity) setIdentityError('')
+  }
+
   useEffect(() => {
     if (!isRatingDialogOpen || loading || identityReady) return
     let cancelled = false
-    setIdentityError('')
     void getPluginReviewIdentity()
       .then((identity) => {
         if (cancelled) return
@@ -165,7 +176,9 @@ function PluginStatsContent({
           setIdentityError(error instanceof Error ? error.message : '获取默认评论用户名失败')
         }
       })
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+    }
   }, [isRatingDialogOpen, loading, identityReady])
 
   const handleRatingDialogOpenChange = (open: boolean) => {
@@ -176,20 +189,24 @@ function PluginStatsContent({
   }
 
   const identityChanged = anonymous !== savedAnonymous || (!anonymous && username !== savedUsername)
-  const canSubmitReview = userRating > 0 || userComment !== savedUserComment ||
+  const canSubmitReview =
+    userRating > 0 ||
+    userComment !== savedUserComment ||
     (identityChanged && savedUserComment.trim().length > 0)
   const canSubmitIdentity = anonymous || (identityReady && username.trim().length > 0)
 
   const updateVoteStats = (result: VoteStatsResponse) => {
     setLiked(result.liked === true)
     setDisliked(result.disliked === true)
-    setStats((currentStats) => currentStats
-      ? {
-        ...currentStats,
-        likes: Number(result.likes ?? currentStats.likes),
-        dislikes: Number(result.dislikes ?? currentStats.dislikes),
-      }
-      : currentStats)
+    setStats((currentStats) =>
+      currentStats
+        ? {
+            ...currentStats,
+            likes: Number(result.likes ?? currentStats.likes),
+            dislikes: Number(result.dislikes ?? currentStats.dislikes),
+          }
+        : currentStats
+    )
   }
 
   const handleLike = async () => {
@@ -247,27 +264,30 @@ function PluginStatsContent({
     }
     if (!canSubmitIdentity) return
 
-    const ratingToSubmit = userRating > 0 && (userRating !== savedUserRating || !commentChanged)
-      ? userRating
-      : undefined
+    const ratingToSubmit =
+      userRating > 0 && (userRating !== savedUserRating || !commentChanged) ? userRating : undefined
     // 修改署名时同时提交现有评论，支持只有评论而没有星级的评价。
-    const commentToSubmit = commentChanged || (identityChanged && savedUserComment) ? userComment : undefined
+    const commentToSubmit =
+      commentChanged || (identityChanged && savedUserComment) ? userComment : undefined
 
     setActionLoading('rating')
-    const result = await ratePlugin(pluginId, ratingToSubmit, commentToSubmit, undefined, { username, anonymous })
+    const result = await ratePlugin(pluginId, ratingToSubmit, commentToSubmit, undefined, {
+      username,
+      anonymous,
+    })
     setActionLoading(null)
 
     if (result.success) {
-      const nextUserRating = result.user_rating === null
-        ? 0
-        : Number(result.user_rating ?? userRating)
-      const nextUserComment = typeof result.user_comment === 'string'
-        ? result.user_comment
-        : typeof result.comment === 'string'
-          ? result.comment
-          : commentToSubmit !== undefined
-            ? commentToSubmit
-            : userComment
+      const nextUserRating =
+        result.user_rating === null ? 0 : Number(result.user_rating ?? userRating)
+      const nextUserComment =
+        typeof result.user_comment === 'string'
+          ? result.user_comment
+          : typeof result.comment === 'string'
+            ? result.comment
+            : commentToSubmit !== undefined
+              ? commentToSubmit
+              : userComment
 
       setUserRating(nextUserRating)
       setSavedUserRating(nextUserRating)
@@ -276,21 +296,25 @@ function PluginStatsContent({
       setUsername(username.trim())
       setSavedUsername(username.trim())
       setSavedAnonymous(anonymous)
-      setStats((currentStats) => currentStats
-        ? {
-          ...currentStats,
-          rating: Number(result.rating ?? currentStats.rating),
-          rating_count: Number(result.rating_count ?? currentStats.rating_count),
-          comment_count: Number(result.comment_count ?? currentStats.comment_count),
-        }
-        : currentStats)
+      setStats((currentStats) =>
+        currentStats
+          ? {
+              ...currentStats,
+              rating: Number(result.rating ?? currentStats.rating),
+              rating_count: Number(result.rating_count ?? currentStats.rating_count),
+              comment_count: Number(result.comment_count ?? currentStats.comment_count),
+            }
+          : currentStats
+      )
       onRated?.()
       handleRatingDialogOpenChange(false)
       toast({ title: '评价已更新', description: '你的评分或评论已保存' })
       if (ratingOnly) return
       const refreshedStats = await getPluginStats(pluginId)
       if (refreshedStats) {
-        setStats((current) => current ? { ...current, recent_ratings: refreshedStats.recent_ratings } : refreshedStats)
+        setStats((current) =>
+          current ? { ...current, recent_ratings: refreshedStats.recent_ratings } : refreshedStats
+        )
       }
       return
     }
@@ -319,9 +343,11 @@ function PluginStatsContent({
         </DialogHeader>
 
         {loading ? (
-          <p role="status" className="py-4 text-sm text-muted-foreground">正在加载评价...</p>
+          <p role="status" className="text-muted-foreground py-4 text-sm">
+            正在加载评价...
+          </p>
         ) : loadError || !stats ? (
-          <p role="alert" className="py-4 text-sm text-destructive">
+          <p role="alert" className="text-destructive py-4 text-sm">
             {loadError || '暂时无法获取插件评价，请稍后重试'}
           </p>
         ) : (
@@ -344,9 +370,15 @@ function PluginStatsContent({
                   checked={anonymous}
                   onCheckedChange={(checked) => setAnonymous(checked === true)}
                 />
-                <label htmlFor="plugin-review-anonymous" className="text-sm">匿名评价（不发送用户名）</label>
+                <label htmlFor="plugin-review-anonymous" className="text-sm">
+                  匿名评价（不发送用户名）
+                </label>
               </div>
-              {identityError && !anonymous && <p role="alert" className="text-sm text-destructive">{identityError}</p>}
+              {identityError && !anonymous && (
+                <p role="alert" className="text-destructive text-sm">
+                  {identityError}
+                </p>
+              )}
             </div>
             <div className="flex flex-col items-center gap-2">
               <div className="flex gap-2">
@@ -367,7 +399,7 @@ function PluginStatsContent({
                   </button>
                 ))}
               </div>
-              <span className="text-sm text-muted-foreground">
+              <span className="text-muted-foreground text-sm">
                 {userRating === 0 && '点击星星进行评分'}
                 {userRating === 1 && '很差'}
                 {userRating === 2 && '一般'}
@@ -389,7 +421,7 @@ function PluginStatsContent({
                 rows={4}
                 maxLength={500}
               />
-              <div className="mt-1 text-right text-xs text-muted-foreground">
+              <div className="text-muted-foreground mt-1 text-right text-xs">
                 {userComment.length} / 500
               </div>
             </div>
@@ -402,7 +434,14 @@ function PluginStatsContent({
           </Button>
           <Button
             onClick={handleSubmitRating}
-            disabled={loading || !stats || !!loadError || actionLoading !== null || !canSubmitReview || !canSubmitIdentity}
+            disabled={
+              loading ||
+              !stats ||
+              !!loadError ||
+              actionLoading !== null ||
+              !canSubmitReview ||
+              !canSubmitIdentity
+            }
           >
             {actionLoading === 'rating' ? '提交中...' : '提交评价'}
           </Button>
@@ -417,7 +456,7 @@ function PluginStatsContent({
 
   if (loading) {
     return (
-      <div className="flex items-center gap-4 text-sm text-muted-foreground">
+      <div className="text-muted-foreground flex items-center gap-4 text-sm">
         <div className="flex items-center gap-1">
           <Download className="h-4 w-4" />
           <span>-</span>
@@ -436,12 +475,18 @@ function PluginStatsContent({
 
   if (compact) {
     return (
-      <div className="flex items-center gap-4 text-sm text-muted-foreground">
-        <div className="flex items-center gap-1" title={`下载量: ${stats.downloads.toLocaleString()}`}>
+      <div className="text-muted-foreground flex items-center gap-4 text-sm">
+        <div
+          className="flex items-center gap-1"
+          title={`下载量: ${stats.downloads.toLocaleString()}`}
+        >
           <Download className="h-4 w-4" />
           <span>{stats.downloads.toLocaleString()}</span>
         </div>
-        <div className="flex items-center gap-1" title={`评分: ${stats.rating.toFixed(1)} (${stats.rating_count} 条评分)`}>
+        <div
+          className="flex items-center gap-1"
+          title={`评分: ${stats.rating.toFixed(1)} (${stats.rating_count} 条评分)`}
+        >
           <Star className="h-4 w-4 fill-yellow-400 text-yellow-400" />
           <span>{stats.rating.toFixed(1)}</span>
         </div>
@@ -453,41 +498,46 @@ function PluginStatsContent({
     )
   }
 
-  const hasFourDigitCount = [stats.downloads, stats.rating_count, stats.likes, stats.dislikes]
-    .some((count) => count >= 1000)
+  const hasFourDigitCount = [stats.downloads, stats.rating_count, stats.likes, stats.dislikes].some(
+    (count) => count >= 1000
+  )
 
   // 评分与评论分流：评论及其星级、回复由独立服务读取，仅有评分的进入「最近评分」。
   const recentRatings = stats.recent_ratings ?? []
-  const recentRatingOnly = recentRatings.filter((item) => item.rating != null && !item.comment?.trim())
+  const recentRatingOnly = recentRatings.filter(
+    (item) => item.rating != null && !item.comment?.trim()
+  )
 
   return (
     <div className="space-y-4">
       <div
         data-plugin-stat-tiles="true"
-        className={hasFourDigitCount ? 'grid grid-cols-2 gap-4' : 'grid grid-cols-2 gap-4 sm:grid-cols-4'}
+        className={
+          hasFourDigitCount ? 'grid grid-cols-2 gap-4' : 'grid grid-cols-2 gap-4 sm:grid-cols-4'
+        }
       >
         <DataPanel data-plugin-stat-tile="true" className="flex flex-col items-center p-3">
-          <Download className="mb-1 h-5 w-5 text-muted-foreground" />
+          <Download className="text-muted-foreground mb-1 h-5 w-5" />
           <span className="text-2xl font-bold">{stats.downloads.toLocaleString()}</span>
-          <span className="text-xs text-muted-foreground">下载量</span>
+          <span className="text-muted-foreground text-xs">下载量</span>
         </DataPanel>
 
         <DataPanel data-plugin-stat-tile="true" className="flex flex-col items-center p-3">
           <Star className="mb-1 h-5 w-5 fill-yellow-400 text-yellow-400" />
           <span className="text-2xl font-bold">{stats.rating.toFixed(1)}</span>
-          <span className="text-xs text-muted-foreground">{stats.rating_count} 条评分</span>
+          <span className="text-muted-foreground text-xs">{stats.rating_count} 条评分</span>
         </DataPanel>
 
         <DataPanel data-plugin-stat-tile="true" className="flex flex-col items-center p-3">
           <ThumbsUp className="mb-1 h-5 w-5 text-green-500" />
           <span className="text-2xl font-bold">{stats.likes}</span>
-          <span className="text-xs text-muted-foreground">点赞</span>
+          <span className="text-muted-foreground text-xs">点赞</span>
         </DataPanel>
 
         <DataPanel data-plugin-stat-tile="true" className="flex flex-col items-center p-3">
           <ThumbsDown className="mb-1 h-5 w-5 text-red-500" />
           <span className="text-2xl font-bold">{stats.dislikes}</span>
-          <span className="text-xs text-muted-foreground">点踩</span>
+          <span className="text-muted-foreground text-xs">点踩</span>
         </DataPanel>
       </div>
 
@@ -520,7 +570,9 @@ function PluginStatsContent({
 
       {recentRatingOnly.length > 0 && (
         <div className="space-y-2">
-          <h4 data-plugin-stats-heading="true" className="text-sm font-semibold">最近评分</h4>
+          <h4 data-plugin-stats-heading="true" className="text-sm font-semibold">
+            最近评分
+          </h4>
           <div className="space-y-3">
             {recentRatingOnly.map((item, index) => (
               <RecentRatingItem key={`${item.user_id}-${item.created_at}-${index}`} item={item} />

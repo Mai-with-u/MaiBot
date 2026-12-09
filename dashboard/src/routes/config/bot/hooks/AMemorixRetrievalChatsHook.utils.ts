@@ -19,7 +19,10 @@ export interface RetrievalChatsCopy {
 
 const formatChatTarget = (chat: ChatStream): string => {
   const suffix = chat.chat_type === 'group' ? '群聊' : '私聊'
-  const name = formatChatDisplayName(chat.display_name || chat.target_id || chat.session_id, chat.account_id)
+  const name = formatChatDisplayName(
+    chat.display_name || chat.target_id || chat.session_id,
+    chat.account_id
+  )
   return `${name} (${suffix} · ${chat.platform})`
 }
 
@@ -38,7 +41,9 @@ export const buildAMemorixRetrievalChatTokenOptions = (
       description: `${chat.platform}:${chat.target_id || sessionId} · ${sessionId}`,
     })
   })
-  return Array.from(optionMap.values()).sort((left, right) => left.label.localeCompare(right.label, 'zh-CN'))
+  return Array.from(optionMap.values()).sort((left, right) =>
+    left.label.localeCompare(right.label, 'zh-CN')
+  )
 }
 
 export const resolveAMemorixRetrievalChatsCopy = (fieldPath: string): RetrievalChatsCopy => {

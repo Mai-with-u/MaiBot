@@ -3,10 +3,11 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
-from typing import List
+from typing import List, Optional
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageGrab
 import hashlib
 import sys
+import threading
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,62 @@ class DesktopScreenshot:
     digest: str
 
 
+SCREEN_ENCODE_MSE_THRESHOLD = 4.0
+_THUMBNAIL_SIZE = (320, 180)
+
+
+def _thumbnail_mse(before: Image.Image, after: Image.Image) -> float:
+    with ImageChops.difference(before, after) as diff:
+        histogram = diff.histogram()
+    pixels = before.width * before.height
+    channels = len(histogram) // 256
+    total = 0
+    for channel in range(channels):
+        offset = channel * 256
+        for value, count in enumerate(histogram[offset:offset + 256]):
+            if count:
+                total += count * value * value
+    return total / (pixels * channels)
+
+
+class ScreenshotEncoder:
+    """整屏 PNG 之前先比 320×180 缩略图；均方误差低于阈值则复用上一帧。"""
+
+    def __init__(self, mse_threshold: float = SCREEN_ENCODE_MSE_THRESHOLD) -> None:
+        self._mse_threshold = mse_threshold
+        self._lock = threading.Lock()
+        self._thumb: Optional[Image.Image] = None
+        self._previous: Optional[DesktopScreenshot] = None
+
+    def encode(self, image: Image.Image, captured_at: str) -> DesktopScreenshot:
+        thumb = image.resize(_THUMBNAIL_SIZE, Image.Resampling.BILINEAR)
+        if thumb.mode != "RGB":
+            converted = thumb.convert("RGB")
+            thumb.close()
+            thumb = converted
+        stored = False
+        try:
+            with self._lock:
+                if self._previous is not None and self._thumb is not None and _thumbnail_mse(self._thumb, thumb) < self._mse_threshold:
+                    return self._previous
+                buffer = BytesIO()
+                image.save(buffer, format="PNG")
+                data = buffer.getvalue()
+                shot = DesktopScreenshot(data, captured_at, image.width, image.height, hashlib.sha256(data).hexdigest())
+                if self._thumb is not None:
+                    self._thumb.close()
+                self._thumb = thumb
+                self._previous = shot
+                stored = True
+                return shot
+        finally:
+            if not stored:
+                thumb.close()
+
+
+_capture_encoder = ScreenshotEncoder()
+
+
 def capture_desktop() -> DesktopScreenshot:
     if sys.platform != "win32":
         raise RuntimeError("本机桌面读取目前仅支持 Windows")
@@ -27,10 +84,7 @@ def capture_desktop() -> DesktopScreenshot:
     try:
         # 限制多模态输入尺寸，保留常见桌面文字；缩放和编码不占用事件循环。
         image.thumbnail((1920, 1920), Image.Resampling.LANCZOS)
-        buffer = BytesIO()
-        image.save(buffer, format="PNG")
-        data = buffer.getvalue()
-        return DesktopScreenshot(data, captured_at, image.width, image.height, hashlib.sha256(data).hexdigest())
+        return _capture_encoder.encode(image, captured_at)
     finally:
         image.close()
 

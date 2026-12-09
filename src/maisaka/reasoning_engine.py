@@ -5,7 +5,7 @@ from binascii import Error as BinasciiError
 from dataclasses import dataclass, field
 from datetime import datetime
 from html import escape
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 import asyncio
 import difflib
@@ -13,13 +13,17 @@ import json
 import time
 import uuid
 
+from src.A_memorix.core.retrieval.dual_path import summarize_retrieval_logs
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import (
+    AtComponent,
     EmojiComponent,
+    FileComponent,
     ImageComponent,
     MessageSequence,
     TextComponent,
+    VoiceComponent,
 )
 from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
@@ -34,25 +38,29 @@ from src.core.tooling import (
 )
 from src.llm_models.exceptions import ReqAbortException, RespNotOkException
 from src.llm_models.model_client.adapter_base import await_task_with_interrupt
+from src.llm_models.request_privacy import suppress_request_snapshots
 from src.llm_models.payload_content.context_item import (
     ContextImagePart,
     ContextItemBuilder,
     ContextItemMeta,
+    ModelOutputItem,
     RoleType,
     UserMessageItem,
     replace_output_projection,
 )
-from src.llm_models.payload_content.tool_option import ToolCall
+from src.llm_models.payload_content.tool_option import ToolCall, ToolDefinitionInput
 from src.services import database_service as database_api
 from src.services.bot_account_service import is_bot_self
 from src.maisaka.display.display_utils import format_tool_call_for_display
 from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
 from src.maisaka.display.reasoning_steps import reasoning_trace_id
+from src.maisaka.turn_trigger.gates import TurnTrigger, WaitTimeoutTrigger
 from src.maisaka.utils.tool_post_execution import handle_tool_post_execution_effects
 from src.maisaka.utils.tool_record_payload import build_tool_record_payload, normalize_tool_record_value
 
 from src.maisaka.builtin_tool import (
     build_builtin_tool_handlers as build_split_builtin_tool_handlers,
+    get_blocked_builtin_tools,
     get_builtin_tool_visibility,
     is_builtin_tool_in_action_stage,
 )
@@ -64,12 +72,16 @@ from src.maisaka.visual.chat_history_refresher import (
     has_pending_image_recognition,
     log_pending_image_recognition_before_text_planner,
     refresh_chat_history_visual_placeholders,
+    subscribe_image_recognition_wake,
+    unsubscribe_image_recognition_wake,
 )
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.reply import execute_reply
 from src.maisaka.context.messages import (
     ComplexSessionMessage,
+    ContentContextMessage,
     LLMContextMessage,
+    ModelOutputContextMessage,
     ReferenceMessage,
     SessionBackedMessage,
     ToolResultMediaMessage,
@@ -107,6 +119,62 @@ logger = get_logger("maisaka_reasoning_engine")
 HISTORY_DEFERRED_TOOL_RESULT_NAMES = {"wait"}
 TOOL_RESULT_MEDIA_TYPES = {"image", "audio", "resource_link", "resource", "binary"}
 STOP_AFTER_EXECUTION_PAUSE_REASON = "stop_after_execution"
+MAX_IDENTICAL_TOOL_CALLS_PER_TURN = 2
+_FORCE_REPLY_TOOL_NAMES = {"reply", "wait"}
+
+
+def _tool_definition_name(definition: ToolDefinitionInput) -> str:
+    if isinstance(definition, dict):
+        return str(definition.get("name") or "")
+    return definition.name
+
+
+def has_llm_context_content(
+    messages: LLMContextMessage | Sequence[LLMContextMessage],
+    *,
+    enable_visual_message: bool = True,
+) -> bool:
+    """判断消息能否进入模型上下文。只检查文本和组件类型，不解码图片。"""
+
+    del enable_visual_message
+    if isinstance(messages, LLMContextMessage):
+        return _message_has_llm_context_content(messages)
+    return any(_message_has_llm_context_content(message) for message in messages)
+
+
+def _message_has_llm_context_content(message: LLMContextMessage) -> bool:
+    if isinstance(message, ComplexSessionMessage):
+        return bool(message.prompt_text.strip())
+    if isinstance(message, (ModelOutputContextMessage, ToolResultMessage)):
+        return True
+    if isinstance(message, ReferenceMessage):
+        return bool(message.processed_plain_text.strip())
+    if isinstance(message, ContentContextMessage):
+        return _sequence_has_llm_context_content(message.raw_message, message.processed_plain_text)
+    return bool(message.processed_plain_text.strip())
+
+
+def _sequence_has_llm_context_content(message_sequence: MessageSequence, fallback_text: str) -> bool:
+    for component in message_sequence.components:
+        if isinstance(component, TextComponent):
+            if component.text.strip():
+                return True
+            continue
+        if isinstance(component, (EmojiComponent, ImageComponent, VoiceComponent, FileComponent)):
+            return True
+        if isinstance(component, AtComponent):
+            target_name = (
+                component.target_user_cardname or component.target_user_nickname or component.target_user_id
+            )
+            if f"@{target_name}".strip():
+                return True
+    return bool(fallback_text.strip())
+
+
+def _canonical_tool_call_key(tool_name: str, arguments: Dict[str, Any]) -> Tuple[str, str]:
+    """规范化工具名和参数，作为本轮重复调用计数的键。"""
+
+    return tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,9 +210,12 @@ class CycleRuntimeState:
     reply_target_message: Optional[SessionMessage] = None
     planner_extra_lines: list[str] = field(default_factory=list)
     planner_interrupted: bool = False
+    private_screen: bool = False
+    private_screen_tool_names: list[str] = field(default_factory=list)
     cycle_end: CycleEnd = field(default_factory=lambda: CycleEnd("continue", "本轮思考完成，继续后续内部轮次。"))
     tool_result_summaries: list[str] = field(default_factory=list)
     tool_monitor_results: list[dict[str, Any]] = field(default_factory=list)
+    reply_delivery_notice: str = ""
     # 本轮调用者：触发本轮的真人消息，请求模型前固定，插件工具据此拿到 user_id；没有真人触发时为空。
     caller_message: Optional[SessionMessage] = None
 
@@ -167,6 +238,9 @@ class MaisakaReasoningEngine:
         self._active_logical_turn_id: str | None = None
 
         self._turn_passive_replyer: Optional[bool] = None
+        self._turn_tool_call_counts: Dict[Tuple[str, str], int] = {}
+        self._force_reply_without_tools = False
+        self._turn_has_visible_reply = False
 
     @property
     def passive_replyer_enabled(self) -> bool:
@@ -203,7 +277,10 @@ class MaisakaReasoningEngine:
         deferred_tools_reminder: str = "",
         injected_user_messages: Optional[list[str]] = None,
         tail_user_messages: Optional[list[str]] = None,
-        tool_definitions: Optional[list[dict[str, Any]]] = None,
+        tool_definitions: Optional[Sequence[ToolDefinitionInput]] = None,
+        selected_history: Optional[list[LLMContextMessage]] = None,
+        selection_reason: Optional[str] = None,
+        on_private_screen: Callable[[], None] | None = None,
     ) -> Any:
         """运行一轮可被新消息打断的主 planner 请求。"""
 
@@ -216,16 +293,21 @@ class MaisakaReasoningEngine:
                 or global_config.chat.reply_timing.planner_message_steering
             ) and self._runtime._has_pending_messages():
                 # 覆盖整理上下文到绑定中断标记之间收到消息的窗口。
-                interrupt_flag.set()
+                self._runtime._planner_interrupt.request()
             planner_task = asyncio.create_task(
                 self._runtime._chat_loop_service.chat_loop_step(
                     self._runtime._chat_history,
+                    screen_observations=self._runtime.desktop_screen_observations,
+                    on_private_screen=on_private_screen,
                     deferred_tools_reminder=deferred_tools_reminder,
                     injected_user_messages=injected_user_messages,
                     tail_user_messages=tail_user_messages,
                     tool_definitions=tool_definitions,
                     max_context_size=self._runtime._max_context_size,
                     logical_turn_id=self._active_logical_turn_id,
+                    preselected_history=None
+                    if selected_history is None
+                    else (selected_history, selection_reason or ""),
                 )
             )
             # 在完整请求期间监听中断，流暂时没有数据时也能取消，不采用迟到的输出。
@@ -234,7 +316,10 @@ class MaisakaReasoningEngine:
             self._runtime._planner_interrupt.unbind(interrupt_flag)
             self._runtime._chat_loop_service.set_interrupt_flag(None)
 
-    async def _build_action_tool_definitions(self) -> tuple[list[dict[str, Any]], str]:
+    async def _build_action_tool_definitions(
+        self,
+        selected_history: Optional[list[LLMContextMessage]] = None,
+    ) -> tuple[list[ToolDefinitionInput], str]:
         """构造 Action Loop 阶段可见的工具定义与 deferred tools 提示。"""
 
         if self._runtime._tool_registry is None:
@@ -263,21 +348,45 @@ class MaisakaReasoningEngine:
             deferred_tool_specs.append(tool_spec)
 
         self._runtime.update_deferred_tool_specs(deferred_tool_specs)
-        selected_history, _ = self._runtime._chat_loop_service.select_llm_context_messages(
-            self._runtime._chat_history,
-            request_kind="planner",
-            max_context_size=self._runtime._max_context_size,
-            is_group_chat=self._runtime.chat_stream.is_group_session,
-        )
+        if global_config.capabilities.load_all_tools:
+            active_specs = [*visible_builtin_tool_specs, *deferred_tool_specs]
+            self._runtime.set_current_action_tool_names([spec.name for spec in active_specs])
+            return [spec.to_llm_definition() for spec in active_specs], ""
+
+        if selected_history is None:
+            selected_history, _ = self._runtime._chat_loop_service.select_llm_context_messages(
+                self._runtime._chat_history,
+                request_kind="planner",
+                max_context_size=self._runtime._max_context_size,
+                is_group_chat=self._runtime.chat_stream.is_group_session,
+            )
         self._runtime.sync_discovered_deferred_tools_with_context(selected_history)
         discovered_deferred_tool_specs = self._runtime.get_discovered_deferred_tool_specs()
         active_specs = [*visible_builtin_tool_specs, *discovered_deferred_tool_specs]
         self._runtime.set_current_action_tool_names([spec.name for spec in active_specs])
-        definitions = [spec.to_llm_definition() for spec in visible_builtin_tool_specs]
+        if global_config.capabilities.tool_search_inject_top_level:
+            definitions = [spec.to_llm_definition() for spec in active_specs]
+        else:
+            definitions = [spec.to_llm_definition() for spec in visible_builtin_tool_specs]
         return (
             definitions,
             self._runtime.build_deferred_tools_reminder(),
         )
+
+    def _limit_tools_for_forced_reply(
+        self, definitions: List[ToolDefinitionInput]
+    ) -> List[ToolDefinitionInput]:
+        """重复调用熔断或最后一轮时只留回复手段，避免继续空转。"""
+
+        if not self._force_reply_without_tools:
+            return definitions
+        if self.passive_replyer_enabled:
+            return []
+        return [
+            definition
+            for definition in definitions
+            if _tool_definition_name(definition) in _FORCE_REPLY_TOOL_NAMES
+        ]
 
     async def _build_planner_injected_user_messages(
         self,
@@ -301,14 +410,22 @@ class MaisakaReasoningEngine:
                 return ""
 
         async def build_profile_messages() -> list[str]:
+            started = time.perf_counter()
             try:
-                return await build_person_profile_injection_messages(
-                    anchor_message=profile_message,
-                    pending_messages=source_messages,
-                )
+                with summarize_retrieval_logs() as retrieval:
+                    profile_messages = await build_person_profile_injection_messages(
+                        anchor_message=profile_message,
+                        pending_messages=source_messages,
+                    )
             except Exception as exc:
                 logger.debug(f"{self._runtime.log_prefix} 人物画像自动注入失败，已跳过: {exc}")
                 return []
+            if retrieval.query_count:
+                logger.info(
+                    f"{self._runtime.log_prefix} 人物画像自动注入准备完成，"
+                    f"按别名检索 {retrieval.query_count} 次，耗时 {time.perf_counter() - started:.2f} 秒"
+                )
+            return profile_messages
 
         async def build_image_memory_message() -> str:
             try:
@@ -371,17 +488,22 @@ class MaisakaReasoningEngine:
             injected_messages.append(image_memory_message)
         return injected_messages
 
-    def _refresh_jargon_reference_message(self) -> Optional[ReferenceMessage]:
+    async def _refresh_jargon_reference_message(
+        self,
+        selected_history: Optional[list[LLMContextMessage]] = None,
+    ) -> Optional[ReferenceMessage]:
         """基于当前 planner 上下文刷新黑话参考消息。"""
 
         existing_jargon_contents = extract_jargon_reference_contents(self._runtime._chat_history)
-        selected_history, _ = self._runtime._chat_loop_service.select_llm_context_messages(
-            self._runtime._chat_history,
-            request_kind="planner",
-            max_context_size=self._runtime._max_context_size,
-            is_group_chat=self._runtime.chat_stream.is_group_session,
-        )
-        reference_message = build_jargon_reference_message(
+        if selected_history is None:
+            selected_history, _ = self._runtime._chat_loop_service.select_llm_context_messages(
+                self._runtime._chat_history,
+                request_kind="planner",
+                max_context_size=self._runtime._max_context_size,
+                is_group_chat=self._runtime.chat_stream.is_group_session,
+            )
+        reference_message = await asyncio.to_thread(
+            build_jargon_reference_message,
             session_id=str(self._runtime.session_id or ""),
             context_messages=selected_history,
             excluded_contents=existing_jargon_contents,
@@ -417,7 +539,11 @@ class MaisakaReasoningEngine:
         # Planner 时间从防抖后的输入批次开始，包含上下文准备、模型请求，直到工具选定。
         # 这段时间内的新消息必须先穿过防抖；旧的等待/静默决策不能盖过已就绪的新输入。
         waiting_decision = not response.tool_calls and not (self.passive_replyer_enabled and self._get_planner_content(response))
-        waiting_decision = waiting_decision or any(call.func_name == "wait" for call in response.tool_calls or [])
+        wait_calls = [call for call in response.tool_calls or [] if call.func_name == "wait"]
+        wait_context = self._build_tool_availability_context() if wait_calls else None
+        if wait_calls and "wait" in get_blocked_builtin_tools(wait_context):
+            wait_calls = []
+        waiting_decision = waiting_decision or bool(wait_calls)
         if waiting_decision and self._runtime._has_pending_messages():
             await self._runtime._wait_for_message_quiet_period()
             if self._runtime._has_pending_messages():
@@ -435,7 +561,9 @@ class MaisakaReasoningEngine:
         # 无参数 wait 是终止信号，不是供下一轮参考的工具交互。
         # 在写入整段模型输出和执行同批工具前截断，避免留下孤立调用、
         # 参数错误或与终止意图冲突的正文；监控仍保留本轮 Planner 输出。
-        if any(tool_call.func_name == "wait" and not tool_call.args for tool_call in response.tool_calls or []):
+        if any(not call.args for call in wait_calls) and "wait" not in get_blocked_builtin_tools(wait_context):
+            if response.private_screen:
+                state.private_screen_tool_names.append("wait")
             self._end_planner_no_tool_cycle(planner_extra_lines, status_line="状态：已结束本轮思考")
             state.cycle_end = self._cycle_end_for_pause_tool("wait:end")
             state.tool_result_summaries = []
@@ -447,7 +575,7 @@ class MaisakaReasoningEngine:
         if (response.tool_calls or not self.passive_replyer_enabled) and self._should_replace_reasoning(planner_content):
             planner_content = "我应该根据我上面思考的内容进行反思，重新思考我下一步的行动，我需要分析当前场景，对话，然后直接输出我的想法："
             replaced_items = replace_output_projection(
-                response.output_items,
+                cast(Sequence[ModelOutputItem], response.output_items),
                 content=planner_content,
                 replace_content=True,
             )
@@ -514,15 +642,19 @@ class MaisakaReasoningEngine:
         target = state.reply_target_message
         arguments = {
             "msg_id": target.message_id if target is not None else "",
-            "chat_anlyze": content,
+            "reply_intent": content,
         }
+        private = state.response is not None and state.response.private_screen
         self._runtime._update_stage_status("Replyer", "根据 Planner 正文生成可见回复")
         tool_ctx = BuiltinToolRuntimeContext(self, self._runtime)
         if target is None:
-            result = tool_ctx.build_failure_result("reply", "Planner 请求快照中没有可回复的真实消息。")
+            result = tool_ctx.build_failure_result("reply", "没有可回复的真实消息。")
         else:
             try:
-                snapshot = self._runtime._chat_loop_service.planner_request_snapshot
+                snapshot = (
+                    state.response.private_reply_snapshot if state.response is not None and private
+                    else self._runtime._chat_loop_service.planner_request_snapshot
+                )
 
                 async def supplement_runner() -> ReplySupplement:
                     if snapshot is None:
@@ -531,20 +663,32 @@ class MaisakaReasoningEngine:
                         snapshot, content, self._runtime.session_id, self._runtime.chat_stream.is_group_session,
                     )
 
-                result = await execute_reply(
-                    tool_ctx, arguments, call_id=execution_id, target_message=target,
-                    supplement_runner=supplement_runner,
-                )
+                if private:
+                    state.private_screen_tool_names.append("reply")
+                    await self._emit_planner_progress(cycle_detail, state, [])
+                    with suppress_request_snapshots():
+                        result = await execute_reply(
+                            tool_ctx, arguments, call_id=execution_id, target_message=target,
+                            supplement_runner=supplement_runner if snapshot is not None else None,
+                        )
+                else:
+                    result = await execute_reply(
+                        tool_ctx, arguments, call_id=execution_id, target_message=target,
+                        supplement_runner=supplement_runner,
+                    )
             except Exception as exc:
                 # 直接执行不再经过 ToolRegistry 的异常边界；记录完整异常并结束，不能重新发送。
                 logger.exception(f"{self._runtime.log_prefix} Planner 正文触发回复异常")
                 result = tool_ctx.build_failure_result("reply", f"回复执行异常：{type(exc).__name__}: {exc}")
-        await self._record_tool_execution_effects(
-            ToolInvocation(tool_name="reply", arguments=arguments, call_id=execution_id,
-                           session_id=self._runtime.session_id, stream_id=self._runtime.session_id,
-                           reasoning=content, metadata={"source": "planner_text"}),
-            result, None,
-        )
+        if result.success:
+            self._turn_has_visible_reply = True
+        if not private:
+            await self._record_tool_execution_effects(
+                ToolInvocation(tool_name="reply", arguments=arguments, call_id=execution_id,
+                               session_id=self._runtime.session_id, stream_id=self._runtime.session_id,
+                               reasoning=content, metadata={"source": "planner_text"}),
+                result, None,
+            )
         ended_at = time.time()
         cycle_detail.time_records["replyer"] = ended_at - started_at
         # 正文触发没有 FunctionCallItem，显式保留来源供回复记录反向跳转。
@@ -574,6 +718,13 @@ class MaisakaReasoningEngine:
             }
         ]
         if result.success:
+            failed_items = result.metadata.get("reply_supplement", {}).get("failed_items", [])
+            if failed_items:
+                failed_content = "、".join(dict.fromkeys(failed_items))
+                state.reply_delivery_notice = (
+                    "上一轮回复正文已发送，部分补充内容未发送。" if private
+                    else f"上一轮回复正文已发送，未发送的补充内容：{failed_content}。"
+                )
             state.cycle_end = CycleEnd("planner_reply_end", "回复完成，已结束本轮思考。")
         else:
             logger.error(f"{self._runtime.log_prefix} Planner 正文触发回复失败：{summary}")
@@ -590,6 +741,7 @@ class MaisakaReasoningEngine:
 
         response = state.response
         assert response is not None
+        inspect_content = not response.private_screen
         await emit_planner_snapshot(
             event_type="planner.progress",
             session_id=self._runtime.session_id,
@@ -597,11 +749,11 @@ class MaisakaReasoningEngine:
             planner_request_messages=None,
             planner_selected_history_count=None,
             planner_tool_count=None,
-            planner_content=response.content,
-            planner_reasoning=response.reasoning,
+            planner_content=response.content if inspect_content else None,
+            planner_reasoning=response.reasoning if inspect_content else None,
             planner_model_name=response.model_name,
-            planner_tool_calls=response.tool_calls,
-            planner_native_tool_calls=response.native_tool_calls,
+            planner_tool_calls=response.tool_calls if inspect_content else None,
+            planner_native_tool_calls=response.native_tool_calls if inspect_content else None,
             planner_prompt_tokens=response.prompt_tokens,
             planner_completion_tokens=response.completion_tokens,
             planner_total_tokens=response.total_tokens,
@@ -612,10 +764,17 @@ class MaisakaReasoningEngine:
             planner_prompt_cache_hit_tokens=response.prompt_cache_hit_tokens,
             planner_prompt_cache_miss_tokens=response.prompt_cache_miss_tokens,
             planner_context_sections=None,
-            tools=tools,
-            active_tool_call_id=active_tool_call_id,
+            tools=tools if inspect_content else None,
+            active_tool_call_id=active_tool_call_id if inspect_content else "",
             run_id=self._runtime._monitor_run_id,
+            private_screen_tool_names=None if inspect_content else self._private_tool_names(state),
         )
+
+    @staticmethod
+    def _private_tool_names(state: CycleRuntimeState) -> list[str]:
+        response = state.response
+        native_names = [call.tool_type for call in response.native_tool_calls] if response is not None else []
+        return [*native_names, *state.private_screen_tool_names]
 
     async def _emit_flow_step(
         self, step: str, title: str, detail: str, *, cycle_id: Optional[int] = None
@@ -629,6 +788,26 @@ class MaisakaReasoningEngine:
             step=step,
             title=title,
             detail=detail,
+        )
+
+    def _select_shared_planner_history(self) -> tuple[Optional[list[LLMContextMessage]], Optional[str]]:
+        """本轮只选择一次上下文；测试用的未初始化运行时保持原路径。"""
+
+        runtime = self._runtime
+        if not hasattr(runtime, "_chat_loop_service") or not hasattr(runtime, "_chat_history"):
+            return None, None
+        chat_loop_service = runtime._chat_loop_service
+        if not hasattr(chat_loop_service, "select_llm_context_messages"):
+            return None, None
+        is_group_chat = False
+        if hasattr(runtime, "chat_stream"):
+            is_group_chat = bool(runtime.chat_stream.is_group_session)
+        max_context_size = runtime._max_context_size if hasattr(runtime, "_max_context_size") else None
+        return chat_loop_service.select_llm_context_messages(
+            runtime._chat_history,
+            request_kind="planner",
+            max_context_size=max_context_size,
+            is_group_chat=is_group_chat,
         )
 
     async def _run_planner_request(
@@ -645,18 +824,38 @@ class MaisakaReasoningEngine:
         planner_started_at = time.time()
         state.planner_started_at = planner_started_at
         context_started = time.perf_counter()
-        self._runtime._update_stage_status("组织上下文", "正在准备：可用工具", round_text=round_text)
-        action_tool_definitions, deferred_tools_reminder = await self._build_action_tool_definitions()
-        context_timings = {"可用工具": time.perf_counter() - context_started}
-        self._runtime._update_stage_status("组织上下文", "正在准备：黑话参考", round_text=round_text)
-        jargon_started = time.perf_counter()
-        try:
-            jargon_reference_message = self._refresh_jargon_reference_message()
-            if jargon_reference_message is not None:
-                logger.debug(f"{self._runtime.log_prefix} 已刷新黑话参考消息")
-        except Exception as exc:
-            logger.debug(f"{self._runtime.log_prefix} 黑话参考消息刷新失败，已跳过: {exc}")
-        context_timings["黑话参考"] = time.perf_counter() - jargon_started
+        context_timings: Dict[str, float] = {}
+        selected_history, selection_reason = self._select_shared_planner_history()
+
+        async def prepare_tools() -> tuple[list[ToolDefinitionInput], str]:
+            self._runtime._update_stage_status("组织上下文", "正在准备：可用工具", round_text=round_text)
+            started = time.perf_counter()
+            try:
+                return await self._build_action_tool_definitions(selected_history=selected_history)
+            finally:
+                context_timings["可用工具"] = time.perf_counter() - started
+
+        async def prepare_jargon() -> Optional[ReferenceMessage]:
+            self._runtime._update_stage_status("组织上下文", "正在准备：黑话参考", round_text=round_text)
+            started = time.perf_counter()
+            try:
+                message = await self._refresh_jargon_reference_message(selected_history=selected_history)
+                if message is not None:
+                    logger.debug(f"{self._runtime.log_prefix} 已刷新黑话参考消息")
+                return message
+            except Exception as exc:
+                logger.debug(f"{self._runtime.log_prefix} 黑话参考消息刷新失败，已跳过: {exc}")
+                return None
+            finally:
+                context_timings["黑话参考"] = time.perf_counter() - started
+
+        (action_tool_definitions, deferred_tools_reminder), jargon_reference_message = await asyncio.gather(
+            prepare_tools(),
+            prepare_jargon(),
+        )
+        action_tool_definitions = self._limit_tools_for_forced_reply(action_tool_definitions)
+        if jargon_reference_message is not None and selected_history is not None:
+            selected_history = [*selected_history, jargon_reference_message]
         injected_user_messages = await self._build_planner_injected_user_messages(
             profile_message=trigger_message,
             source_messages=source_messages,
@@ -664,7 +863,8 @@ class MaisakaReasoningEngine:
             context_timings=context_timings,
         )
         if not resolve_enable_visual_planner():
-            log_pending_image_recognition_before_text_planner(
+            await asyncio.to_thread(
+                log_pending_image_recognition_before_text_planner,
                 self._runtime._chat_history,
                 log_prefix=self._runtime.log_prefix,
             )
@@ -696,11 +896,17 @@ class MaisakaReasoningEngine:
                 ),
                 None,
             )
+            def mark_private_screen() -> None:
+                state.private_screen = True
+
             response = await self._run_interruptible_planner(
+                on_private_screen=mark_private_screen,
                 deferred_tools_reminder=deferred_tools_reminder,
                 injected_user_messages=injected_user_messages or None,
                 tail_user_messages=build_consecutive_wait_reminders(self._runtime._consecutive_wait_count),
                 tool_definitions=action_tool_definitions,
+                selected_history=selected_history,
+                selection_reason=selection_reason,
             )
         finally:
             state.planner_ended_at = time.time()
@@ -715,18 +921,19 @@ class MaisakaReasoningEngine:
         round_text: str,
         current_stage_started_at: float,
         action_tool_count: int,
+        private_screen: bool = False,
     ) -> PlannerInterruptResult:
         """处理 Planner 流式请求被新消息打断后的监控响应与重试消息。"""
 
         self._runtime._update_stage_status(
             "Planner 已打断",
-            str(exc) or "收到外部中断信号",
+            "收到外部中断信号" if private_screen else str(exc) or "收到外部中断信号",
             round_text=round_text,
         )
         interrupted_at = time.time()
         interrupted_text = "Planner 收到新消息，开始重新决策"
         partial_output = exc.partial_output
-        partial_text = partial_output.display_text() if partial_output is not None else ""
+        partial_text = partial_output.display_text() if partial_output is not None and not private_screen else ""
         if partial_text:
             interrupted_text = f"[Planner 已被新消息打断，以下为未完成输出]\n\n{partial_text}"
         else:
@@ -748,6 +955,7 @@ class MaisakaReasoningEngine:
             total_tokens=0,
             model_name=partial_output.model_name if partial_output is not None else "",
             prompt_section=None,
+            private_screen=private_screen,
         )
         if partial_text:
             # 保留被打断的分析，并先于下面接入的新消息写入上下文。
@@ -851,27 +1059,46 @@ class MaisakaReasoningEngine:
 
     async def _prepare_turn_start_context(
         self,
-        queued_trigger: Literal["message", "timeout", "proactive"],
+        queued_trigger: TurnTrigger,
     ) -> TurnStartContext:
         """消费触发信号并准备本轮初始消息与触发消息。"""
 
-        message_triggered, timeout_triggered, proactive_triggered = self._drain_ready_turn_triggers(queued_trigger)
+        message_triggered, timeout_triggered, proactive_triggered, screen_trigger = self._drain_ready_turn_triggers(
+            queued_trigger
+        )
+        proactive_triggered = proactive_triggered or screen_trigger is not None
         silence_triggered = self._runtime._message_turn_scheduler.consume_silence_trigger()
         silent_reply_frequency = self._runtime._is_reply_frequency_silent()
 
+        # 定时信号入队后，最后一轮可能才完成记账。
+        timeout_triggered = timeout_triggered and self._runtime._message_turn_scheduler.allows_timed_wakeup
+        if not (message_triggered or timeout_triggered or proactive_triggered or silence_triggered):
+            return TurnStartContext([], None, False, False, silent_reply_frequency)
+
         if (
             self._runtime._agent_state == self._runtime._STATE_WAIT
-            and not (timeout_triggered or proactive_triggered or silence_triggered)
-            and not silent_reply_frequency
+            and not (proactive_triggered or silence_triggered)
             and not (
                 message_triggered
                 and self._runtime._has_pending_messages()
                 and self._runtime._message_turn_scheduler.accepted_wait_started_at == self._runtime._pending_wait_started_at
             )
         ):
-            self._runtime._mark_message_turn_unscheduled()
-            logger.debug(f"{self._runtime.log_prefix} 当前仍处于 wait 状态，忽略消息触发并继续等待超时")
-            return TurnStartContext([], None, timeout_triggered, proactive_triggered, silent_reply_frequency)
+            if timeout_triggered:
+                if not self._runtime._message_turn_scheduler.accept_wait_timeout():
+                    self._runtime._chat_history.append(
+                        self._build_wait_completed_message(has_new_messages=self._runtime._has_pending_messages())
+                    )
+                    self._runtime._end_planner_continuation()
+                    self._runtime._enter_stop_state()
+                    self._runtime._update_stage_status("空闲", "定时等待结束，本次未唤醒思考")
+                    if message_triggered:
+                        self._runtime._mark_message_turn_unscheduled()
+                    return TurnStartContext([], None, False, False, silent_reply_frequency)
+            elif not silent_reply_frequency:
+                self._runtime._mark_message_turn_unscheduled()
+                logger.debug(f"{self._runtime.log_prefix} 当前仍处于 wait 状态，忽略消息触发并继续等待超时")
+                return TurnStartContext([], None, False, False, silent_reply_frequency)
 
         if self._runtime._has_pending_messages():
             # 消息、timeout、主动任务都可能带走消息缓存，不能绕过当前批次的防抖等待。
@@ -894,7 +1121,7 @@ class MaisakaReasoningEngine:
             await self._ingest_messages(cached_messages)
             trigger_message = cached_messages[-1]
         elif proactive_triggered:
-            trigger_message = self._runtime._consume_proactive_trigger_message()
+            trigger_message = self._runtime._consume_proactive_trigger_message() or screen_trigger
             proactive_logical_turn_id = self._runtime._consume_proactive_logical_turn_id()
             if trigger_message is None:
                 logger.warning(f"{self._runtime.log_prefix} 主动触发缺少对应的触发消息，跳过本轮")
@@ -926,6 +1153,7 @@ class MaisakaReasoningEngine:
                 logger.warning(f"{self._runtime.log_prefix} wait 超时后没有可复用的触发消息，跳过本轮")
                 return TurnStartContext([], None, timeout_triggered, proactive_triggered, silent_reply_frequency)
             logger.info(f"{self._runtime.log_prefix} 等待结束，再看一眼！")
+            self._runtime._enter_running_state()
             wait_message = self._build_wait_completed_message(has_new_messages=False)
             continuation_logical_turn_id = wait_message.logical_turn_id
             self._runtime._chat_history.append(wait_message)
@@ -952,33 +1180,51 @@ class MaisakaReasoningEngine:
         """渲染并广播一次内部循环的收尾信息。"""
 
         completed_cycle = await self._end_cycle(cycle_detail)
+        if state.reply_delivery_notice:
+            self._runtime._chat_history.append(ReferenceMessage(
+                content=state.reply_delivery_notice, timestamp=datetime.now(), display_prefix="[回复发送回执]",
+            ))
         cycle_end = state.cycle_end
         if state.response is not None and not state.planner_interrupted and cycle_end.reason not in {
             "cycle_error", "cancelled",
         }:
             self._runtime._message_turn_scheduler.record_planner_run()
-        if round_index + 1 >= self._runtime._max_internal_rounds and cycle_end.reason in {
-            "continue",
-            "tool_continue",
-        }:
-            cycle_end = self._cycle_end_for_max_rounds(self._runtime._max_internal_rounds)
+        if round_index + 1 >= self._runtime._max_internal_rounds:
+            if (
+                cycle_end.reason == "tool_pause:wait" and self._runtime.scene.is_group
+                and self._runtime._has_pending_wait_tool_call()
+            ):
+                # 在最后一轮闭合 wait 回执，避免超时后重新领取一整回合的额度。
+                self._runtime._chat_history.append(
+                    self._build_wait_completed_message(has_new_messages=self._runtime._has_pending_messages())
+                )
+                self._runtime._end_planner_continuation()
+                self._runtime._enter_stop_state()
+                cycle_end = self._cycle_end_for_max_rounds(self._runtime._max_internal_rounds)
+            elif cycle_end.reason in {"continue", "tool_continue"}:
+                cycle_end = self._cycle_end_for_max_rounds(self._runtime._max_internal_rounds)
 
         response = state.response
+        private = state.private_screen or (response is not None and response.private_screen)
+        inspect_content = response is not None and not private
+        visible_response = response if inspect_content else None
+        tool_records = [] if private else state.tool_monitor_results
         # 记录先在线程中保存并回填监控数据，终端开关仅影响后续打印。
         tool_prompt_panels = await asyncio.to_thread(
-            self._runtime._prepare_tool_prompt_records, state.tool_monitor_results
+            self._runtime._prepare_tool_prompt_records, tool_records
         )
-        self._runtime._render_context_usage_panel(
+        await asyncio.to_thread(
+            self._runtime._render_context_usage_panel,
             tool_prompt_panels=tool_prompt_panels,
             cycle_id=cycle_detail.cycle_id,
             time_records=dict(completed_cycle.time_records),
             planner_selected_history_count=response.selected_history_count if response is not None else None,
             planner_prompt_tokens=response.prompt_tokens if response is not None else None,
             planner_model_name=response.model_name if response is not None else None,
-            planner_response=(response.content or "") if response is not None else "",
-            planner_tool_calls=response.tool_calls if response is not None else None,
-            planner_tool_results=state.tool_result_summaries,
-            planner_tool_detail_results=state.tool_monitor_results,
+            planner_response=(visible_response.content or "") if visible_response is not None else "",
+            planner_tool_calls=visible_response.tool_calls if visible_response is not None else None,
+            planner_tool_results=[] if private else state.tool_result_summaries,
+            planner_tool_detail_results=tool_records,
             planner_prompt_section=response.prompt_section if response is not None else None,
             planner_extra_lines=state.planner_extra_lines,
         )
@@ -987,14 +1233,14 @@ class MaisakaReasoningEngine:
             session_id=self._runtime.session_id,
             cycle_id=cycle_detail.cycle_id,
             run_id=self._runtime._monitor_run_id,
-            planner_request_messages=response.request_messages if response is not None else None,
+            planner_request_messages=visible_response.request_messages if visible_response is not None else None,
             planner_selected_history_count=response.selected_history_count if response is not None else None,
             planner_tool_count=response.tool_count if response is not None else None,
-            planner_content=response.content if response is not None else None,
-            planner_reasoning=response.reasoning if response is not None else None,
+            planner_content=visible_response.content if visible_response is not None else None,
+            planner_reasoning=visible_response.reasoning if visible_response is not None else None,
             planner_model_name=response.model_name if response is not None else None,
-            planner_tool_calls=response.tool_calls if response is not None else None,
-            planner_native_tool_calls=response.native_tool_calls if response is not None else None,
+            planner_tool_calls=visible_response.tool_calls if visible_response is not None else None,
+            planner_native_tool_calls=visible_response.native_tool_calls if visible_response is not None else None,
             planner_prompt_tokens=response.prompt_tokens if response is not None else None,
             planner_completion_tokens=response.completion_tokens if response is not None else None,
             planner_total_tokens=response.total_tokens if response is not None else None,
@@ -1005,12 +1251,13 @@ class MaisakaReasoningEngine:
             planner_prompt_cache_hit_tokens=response.prompt_cache_hit_tokens if response is not None else None,
             planner_prompt_cache_miss_tokens=response.prompt_cache_miss_tokens if response is not None else None,
             planner_context_sections=list(response.context_sections) if response is not None else None,
-            tools=state.tool_monitor_results,
+            tools=tool_records,
             time_records=dict(completed_cycle.time_records),
             agent_state=self._runtime._agent_state,
             planner_interrupted=state.planner_interrupted,
             end_reason=cycle_end.reason,
-            end_detail=cycle_end.detail,
+            end_detail="" if private else cycle_end.detail,
+            private_screen_tool_names=self._private_tool_names(state) if private else None,
         )
         self._runtime._message_turn_scheduler.record_cycle_result(cycle_end.reason)
         return cycle_end
@@ -1039,13 +1286,16 @@ class MaisakaReasoningEngine:
 
                 trace_token = reasoning_trace_id.set(uuid.uuid4().hex)
                 try:
-                    self._runtime._message_turn_scheduler.start_planner_turn()
                     self._turn_passive_replyer = global_config.experimental.passive_replyer
                     self._runtime._chat_loop_service.passive_replyer_override = self._turn_passive_replyer
                     self._active_logical_turn_id = turn_start_context.logical_turn_id or uuid.uuid4().hex
+                    round_index = self._runtime._message_turn_scheduler.start_planner_turn(self._active_logical_turn_id)
+                    self._runtime._planner_interrupt.start_turn(is_group=self._runtime.chat_stream.is_group_session)
                     if force_continue_reason := self._runtime._consume_forced_turn_reason():
                         logger.info(f"{self._runtime.log_prefix} {force_continue_reason}")
-                    round_index = 0
+                    self._turn_tool_call_counts = {}
+                    self._force_reply_without_tools = False
+                    self._turn_has_visible_reply = False
                     while round_index < self._runtime._max_internal_rounds:
                         # 工具执行或整理上下文期间收到的消息，在下一次模型请求前补齐。
                         pending_round_messages = await self._ingest_pending_messages() if round_index > 0 else []
@@ -1053,6 +1303,12 @@ class MaisakaReasoningEngine:
                             cached_messages = pending_round_messages
                             trigger_message = pending_round_messages[-1]
                             caller_message = self._caller_anchor(trigger_message)
+                        if (
+                            round_index == self._runtime._max_internal_rounds - 1
+                            and self._turn_tool_call_counts
+                            and not self._turn_has_visible_reply
+                        ):
+                            self._force_reply_without_tools = True
 
                         cycle_detail, round_text = await self._start_cycle_round(round_index)
                         state = CycleRuntimeState(caller_message=caller_message)
@@ -1074,8 +1330,11 @@ class MaisakaReasoningEngine:
                             #     f"回合={round_index + 1} "
                             #     f"耗时={cycle_detail.time_records['planner']:.3f} 秒"
                             # )
+                            planner_response = state.response
+                            if planner_response is None:
+                                raise RuntimeError("Planner 响应缺失")
                             should_break_after_action = await self._handle_planner_response_actions(
-                                response=state.response,
+                                response=planner_response,
                                 cycle_detail=cycle_detail,
                                 state=state,
                                 planner_extra_lines=state.planner_extra_lines,
@@ -1092,6 +1351,7 @@ class MaisakaReasoningEngine:
                                 round_text=round_text,
                                 current_stage_started_at=state.current_stage_started_at,
                                 action_tool_count=state.action_tool_count,
+                                private_screen=state.private_screen,
                             )
                             state.response = interrupt_result.response
                             state.planner_extra_lines = interrupt_result.extra_lines
@@ -1183,31 +1443,30 @@ class MaisakaReasoningEngine:
 
     def _drain_ready_turn_triggers(
         self,
-        queued_trigger: Literal["message", "timeout", "proactive"],
-    ) -> tuple[bool, bool, bool]:
+        queued_trigger: TurnTrigger,
+    ) -> tuple[bool, bool, bool, Optional[SessionMessage]]:
         """合并当前已就绪的消息触发信号。"""
 
-        message_triggered = queued_trigger == "message"
-        timeout_triggered = queued_trigger == "timeout"
-        proactive_triggered = queued_trigger == "proactive"
+        message_triggered = timeout_triggered = proactive_triggered = False
+        screen_trigger = None
 
         while True:
+            if queued_trigger == "message":
+                message_triggered = True
+            elif queued_trigger == "proactive":
+                proactive_triggered = True
+            elif queued_trigger == "desktop_pet_screen":
+                screen_trigger = self._runtime.consume_desktop_screen_wake()
+            elif isinstance(queued_trigger, WaitTimeoutTrigger):
+                # 已结束的 wait 即使还有信号排队，也不能唤醒或结束后来的 wait。
+                if queued_trigger.tool_call_id == self._runtime._pending_wait_tool_call_id:
+                    timeout_triggered = True
             try:
-                next_trigger = self._runtime._internal_turn_queue.get_nowait()
+                queued_trigger = self._runtime._internal_turn_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
 
-            if next_trigger == "message":
-                message_triggered = True
-                continue
-            if next_trigger == "timeout":
-                timeout_triggered = True
-                continue
-            if next_trigger == "proactive":
-                proactive_triggered = True
-                continue
-
-        return message_triggered, timeout_triggered, proactive_triggered
+        return message_triggered, timeout_triggered, proactive_triggered, screen_trigger
 
     def _build_wait_completed_message(self, *, has_new_messages: bool) -> ToolResultMessage | WaitCompletedMessage:
         """独立 wait 补齐工具结果，reply 后的等待只追加上下文提醒。"""
@@ -1257,7 +1516,7 @@ class MaisakaReasoningEngine:
             is_self_message=source_kind == "guided_reply",
         )
         if contains_complex_message(source_sequence):
-            return ComplexSessionMessage.from_session_message(
+            return ComplexSessionMessage.from_complex_session_message(
                 message,
                 planner_prefix=planner_prefix,
                 visible_text=visible_text,
@@ -1286,25 +1545,10 @@ class MaisakaReasoningEngine:
             await self._hydrate_visual_components(message_sequence.components)
         return message_sequence
 
-    async def _hydrate_visual_components(self, planner_components: list[object]) -> None:
-        """在 Maisaka 真正需要图片或表情时，按需回填二进制数据。"""
-        load_tasks: list[asyncio.Task[None]] = []
-        for component in planner_components:
-            if isinstance(component, ImageComponent) and not component.binary_data:
-                load_tasks.append(asyncio.create_task(component.load_image_binary()))
-                continue
-            if isinstance(component, EmojiComponent) and not component.binary_data:
-                load_tasks.append(asyncio.create_task(component.load_emoji_binary()))
+    async def _hydrate_visual_components(self, planner_components: Sequence[object]) -> None:
+        """历史组件保持 hash 与文本；保留下来的图片在编码时再按 64MB 预算读盘。"""
 
-        if not load_tasks:
-            return
-
-        results = await asyncio.gather(*load_tasks, return_exceptions=True)
-        for result in results:
-            if isinstance(result, Exception):
-                logger.warning(
-                    f"{self._runtime.log_prefix} 回填图片或表情二进制数据失败，Maisaka 将退化为文本占位: {result}"
-                )
+        del planner_components
 
     async def _refresh_chat_history_visual_placeholders(
         self,
@@ -1320,14 +1564,26 @@ class MaisakaReasoningEngine:
         if wait_seconds <= 0:
             return refreshed_count
 
+        wake_event = asyncio.Event()
+        subscribe_image_recognition_wake(wake_event)
         deadline = time.monotonic() + wait_seconds
-        while await asyncio.to_thread(has_pending_image_recognition, history):
-            remaining_seconds = deadline - time.monotonic()
-            if remaining_seconds <= 0:
-                break
-
-            await asyncio.sleep(min(0.2, remaining_seconds))
-            refreshed_count += await self._refresh_chat_history_visual_placeholders_once(history)
+        try:
+            while True:
+                if not await asyncio.to_thread(has_pending_image_recognition, history):
+                    break
+                remaining_seconds = deadline - time.monotonic()
+                if remaining_seconds <= 0:
+                    break
+                wake_event.clear()
+                if not await asyncio.to_thread(has_pending_image_recognition, history):
+                    break
+                try:
+                    await asyncio.wait_for(wake_event.wait(), timeout=remaining_seconds)
+                except TimeoutError:
+                    break
+                refreshed_count += await self._refresh_chat_history_visual_placeholders_once(history)
+        finally:
+            unsubscribe_image_recognition_wake(wake_event)
 
         refreshed_count += await self._refresh_chat_history_visual_placeholders_once(history)
         return refreshed_count
@@ -1737,12 +1993,15 @@ class MaisakaReasoningEngine:
         if not isinstance(normalized_metadata, dict):
             normalized_metadata = {}
 
+        logical_turn_id = self._active_logical_turn_id
+        if logical_turn_id is None:
+            raise ValueError(f"工具结果必须具有 logical_turn_id: {tool_call.call_id}")
         self._runtime._chat_history.append(
             ToolResultMessage(
                 content=history_content,
                 timestamp=datetime.now(),
                 tool_call_id=tool_call.call_id,
-                logical_turn_id=self._active_logical_turn_id,
+                logical_turn_id=logical_turn_id,
                 tool_name=tool_call.func_name,
                 success=result.success,
                 metadata=normalized_metadata,
@@ -1954,7 +2213,10 @@ class MaisakaReasoningEngine:
         """将 tool result 中的媒体项拆分为紧跟其后的 user context message。"""
 
         for message in self._build_tool_result_media_messages(tool_call, result):
-            self._schedule_tool_result_media_image_recognition(message.raw_message, message.message_id)
+            media_index = message.message_id
+            if not media_index:
+                raise ValueError("工具媒体缺少消息编号")
+            self._schedule_tool_result_media_image_recognition(message.raw_message, media_index)
             self._runtime._chat_history.append(message)
 
     def _build_tool_result_media_messages(
@@ -2157,6 +2419,30 @@ class MaisakaReasoningEngine:
                 monitor_result["images"] = images
         tool_monitor_results.append(monitor_result)
 
+    def _block_repeated_tool_call(self, invocation: ToolInvocation) -> Optional[ToolExecutionResult]:
+        """同一轮次里，相同工具和参数最多真正执行两次。"""
+
+        if not isinstance(invocation, ToolInvocation) or invocation.tool_name in _FORCE_REPLY_TOOL_NAMES:
+            return None
+        call_key = _canonical_tool_call_key(invocation.tool_name, invocation.arguments)
+        count = self._turn_tool_call_counts.get(call_key, 0) + 1
+        self._turn_tool_call_counts[call_key] = count
+        if count <= MAX_IDENTICAL_TOOL_CALLS_PER_TURN:
+            return None
+        self._force_reply_without_tools = True
+        logger.warning(
+            f"{self._runtime.log_prefix} 相同参数重复调用已熔断: "
+            f"工具={invocation.tool_name} 次数={count} 上限={MAX_IDENTICAL_TOOL_CALLS_PER_TURN}"
+        )
+        return ToolExecutionResult(
+            tool_name=invocation.tool_name,
+            success=False,
+            content=(
+                f"本轮已连续使用相同参数调用 {invocation.tool_name} 超过上限，"
+                "请勿重复查询；请立即根据现有信息回复用户，或调用 wait 结束本轮。"
+            ),
+        )
+
     async def _handle_tool_calls(
         self,
         tool_calls: list[ToolCall],
@@ -2177,6 +2463,7 @@ class MaisakaReasoningEngine:
 
         tool_result_summaries: list[str] = []
         tool_monitor_results: list[dict[str, Any]] = []
+        private = state.response is not None and state.response.private_screen
         deferred_post_history_messages: list[LLMContextMessage] = []
         should_stop_after_execution = False
         reply_pause = ""
@@ -2195,7 +2482,8 @@ class MaisakaReasoningEngine:
                     error_message="统一工具注册表尚未初始化。",
                 )
                 tool_ended_at = time.time()
-                await self._record_tool_execution_effects(invocation, result, None)
+                if not private:
+                    await self._record_tool_execution_effects(invocation, result, None)
                 self._append_tool_execution_result(tool_call, result)
                 await self._append_tool_display_results(
                     tool_result_summaries=tool_result_summaries,
@@ -2227,6 +2515,7 @@ class MaisakaReasoningEngine:
             )
             tool_started_at = time.time()
             is_unexpanded_tool = not self._runtime.is_action_tool_currently_available(invocation.tool_name)
+            repeat_block = self._block_repeated_tool_call(invocation) if not reply_pause else None
             if reply_pause:
                 # 同批调用都必须有回执，但回复要求结束后不能再执行其余工具。
                 result = ToolExecutionResult(
@@ -2238,12 +2527,22 @@ class MaisakaReasoningEngine:
                     tool_name="reply", success=False,
                     error_message="被动式 replyer 不调用 reply；决定发言时请直接输出回复指导，不要调用工具。",
                 )
+            elif repeat_block is not None:
+                result = repeat_block
             else:
-                result = await self._runtime._tool_registry.invoke(invocation, execution_context)
+                if private:
+                    if invocation.tool_name in tool_spec_map:
+                        state.private_screen_tool_names.append(invocation.tool_name)
+                        await self._emit_planner_progress(cycle_detail, state, [])
+                    with suppress_request_snapshots():
+                        result = await self._runtime._tool_registry.invoke(invocation, execution_context)
+                else:
+                    result = await self._runtime._tool_registry.invoke(invocation, execution_context)
             tool_ended_at = time.time()
             if invocation.tool_name != "wait":
                 self._runtime._reset_consecutive_wait_count(f"tool:{invocation.tool_name}")
             if result.success and invocation.tool_name == "reply" and not self.passive_replyer_enabled:
+                self._turn_has_visible_reply = True
                 after_reply = result.metadata.get("after_reply", "continue")
                 if after_reply == "wait":
                     reply_pause = after_reply
@@ -2252,11 +2551,12 @@ class MaisakaReasoningEngine:
             if is_unexpanded_tool and not result.success:
                 result = self._append_deferred_tool_parameter_hint(result)
             tool_duration_ms = (tool_ended_at - tool_started_at) * 1000
-            await self._record_tool_execution_effects(
-                invocation,
-                result,
-                tool_spec_map.get(invocation.tool_name),
-            )
+            if not private:
+                await self._record_tool_execution_effects(
+                    invocation,
+                    result,
+                    tool_spec_map.get(invocation.tool_name),
+                )
             # 超长结果先交给子代理按当前意图整理，Planner 历史里只留整理后的结论
             condensed_content: str | None = None
             raw_history_content = result.get_history_content()

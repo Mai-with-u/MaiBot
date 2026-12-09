@@ -1,7 +1,8 @@
-import * as React from "react"
-import * as PopoverPrimitive from "@radix-ui/react-popover"
+import * as React from 'react'
+import * as PopoverPrimitive from '@radix-ui/react-popover'
 
-import { cn } from "@/lib/utils"
+import { MotionFloating } from '@/components/motion'
+import { cn } from '@/lib/utils'
 
 const Popover = PopoverPrimitive.Root
 
@@ -12,29 +13,51 @@ const PopoverAnchor = PopoverPrimitive.Anchor
 const PopoverContent = React.forwardRef<
   React.ElementRef<typeof PopoverPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Content>
->(({ className, align = "center", sideOffset = 4, onWheel, onTouchMove, ...props }, ref) => (
-  <PopoverPrimitive.Portal>
-    <PopoverPrimitive.Content
-      ref={ref}
-      data-dashboard-floating-content="true"
-      align={align}
-      sideOffset={sideOffset}
-      className={cn(
-        "z-[60] w-72 rounded-md border bg-popover p-4 text-popover-foreground shadow-md outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 origin-[--radix-popover-content-transform-origin]",
-        className
-      )}
-      onWheel={(event) => {
-        onWheel?.(event)
-        event.stopPropagation()
-      }}
-      onTouchMove={(event) => {
-        onTouchMove?.(event)
-        event.stopPropagation()
-      }}
-      {...props}
-    />
-  </PopoverPrimitive.Portal>
-))
+>(
+  (
+    {
+      className,
+      children,
+      align = 'center',
+      sideOffset = 4,
+      collisionPadding = 16,
+      onWheel,
+      onTouchMove,
+      ...props
+    },
+    ref
+  ) => (
+    <PopoverPrimitive.Portal>
+      <PopoverPrimitive.Content
+        ref={ref}
+        align={align}
+        sideOffset={sideOffset}
+        collisionPadding={collisionPadding}
+        asChild
+        {...props}
+      >
+        <MotionFloating
+          variant="popover"
+          data-dashboard-floating-content="true"
+          className={cn(
+            'bg-popover text-popover-foreground z-[60] w-72 origin-[var(--radix-popover-content-transform-origin)] rounded-md border p-4 shadow-md outline-none',
+            className
+          )}
+          onWheel={(event) => {
+            onWheel?.(event)
+            event.stopPropagation()
+          }}
+          onTouchMove={(event) => {
+            onTouchMove?.(event)
+            event.stopPropagation()
+          }}
+        >
+          {children}
+        </MotionFloating>
+      </PopoverPrimitive.Content>
+    </PopoverPrimitive.Portal>
+  )
+)
 PopoverContent.displayName = PopoverPrimitive.Content.displayName
 
 export { Popover, PopoverTrigger, PopoverContent, PopoverAnchor }

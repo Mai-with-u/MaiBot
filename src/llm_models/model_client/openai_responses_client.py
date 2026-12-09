@@ -666,7 +666,6 @@ async def _consume_response_stream(
     return completed_response
 
 
-@client_registry.register_client_class(RESPONSES_CLIENT_TYPE)
 class OpenAIResponsesClient(OpenaiClient):
     """使用 OpenAI Responses API 的客户端。"""
 
@@ -820,3 +819,6 @@ class OpenAIResponsesClient(OpenaiClient):
             trace_context=request.trace_context,
         )
         attach_request_snapshot(error, snapshot_path)
+
+
+client_registry.register_client_class(RESPONSES_CLIENT_TYPE)(OpenAIResponsesClient)

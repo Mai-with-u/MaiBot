@@ -12,7 +12,8 @@ function BuiltinPet({ className, mood }: { className?: string; mood: DesktopPetM
   const ink = '#1d1d1b'
   const leaf = '#8dc85c'
   const leafPath = 'M-4 0C-13 -4 -18 -18 -14 -29C-10 -43 10 -43 14 -29C18 -18 13 -4 4 0Q0 2 -4 0Z'
-  const body = 'M39 96C39 68 72 48 128 44C174 41 201 64 201 93C201 124 172 141 127 141C74 141 39 124 39 96Z'
+  const body =
+    'M39 96C39 68 72 48 128 44C174 41 201 64 201 93C201 124 172 141 127 141C74 141 39 124 39 96Z'
   return (
     <svg
       // 四周留出余量，浮动和摇摆时不被裁掉
@@ -49,14 +50,22 @@ function BuiltinPet({ className, mood }: { className?: string; mood: DesktopPetM
             <circle cx={x} cy="85" r="4.6" fill={ink} />
           </g>
         ))}
-        <path d="M148.6 102H166L157.3 112.4Z" fill={ink} stroke={ink} strokeWidth="1.4" strokeLinejoin="round" />
+        <path
+          d="M148.6 102H166L157.3 112.4Z"
+          fill={ink}
+          stroke={ink}
+          strokeWidth="1.4"
+          strokeLinejoin="round"
+        />
       </g>
     </svg>
   )
 }
 
 function prefersReducedMotion() {
-  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  return (
+    typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  )
 }
 
 /** 按状态取皮肤里对应的动画：先看皮肤的状态映射，再找同名动画，最后用第一个有帧的动画。 */
@@ -142,7 +151,8 @@ function SkinAnimation({
             if (motion === 'hop') context.translate(0, -Math.abs(Math.sin(phase)) * 8)
             if (motion === 'sway') context.rotate(Math.sin(phase) * 0.035)
             if (motion === 'shake') context.translate(Math.sin((now - started) / 40) * 3, 0)
-            if (motion === 'pulse') context.scale(1 + Math.sin(phase) * 0.025, 1 - Math.sin(phase) * 0.025)
+            if (motion === 'pulse')
+              context.scale(1 + Math.sin(phase) * 0.025, 1 - Math.sin(phase) * 0.025)
             context.translate(-element.width / 2, -element.height)
           }
           context.drawImage(
@@ -172,7 +182,16 @@ function SkinAnimation({
 
   // 读不到皮肤、或皮肤里没有可播的动画时退回内置形象
   if (failed || (skin && !animation)) return <BuiltinPet className={className} mood={mood} />
-  return <canvas ref={canvas} width={320} height={240} className={className} role="img" aria-label="桌宠形象" />
+  return (
+    <canvas
+      ref={canvas}
+      width={320}
+      height={240}
+      className={className}
+      role="img"
+      aria-label="桌宠形象"
+    />
+  )
 }
 
 /** 桌宠形象预览：内置麦麦用 SVG 加样式动画，其它皮肤播放自带帧动画；读不到皮肤时退回内置形象。 */

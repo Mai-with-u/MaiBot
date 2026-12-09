@@ -89,8 +89,10 @@ async def test_file_notifications_wait_for_file_transaction_without_blocking_cal
         await asyncio.wait_for(catalog._handle_changes([FileChange(Change.modified, path / "config.toml")]), 0.5)
         await asyncio.sleep(0)
         assert catalog.entries[0].enabled is True
-        assert not catalog._refresh_task.done()
-    await catalog._refresh_task
+        refresh_task = catalog._refresh_task
+        assert refresh_task is not None
+        assert not refresh_task.done()
+    await refresh_task
     assert catalog.entries[0].enabled is False
 
 
@@ -226,9 +228,13 @@ async def test_metadata_watcher_tracks_directory_move_and_stops_cleanly(tmp_path
         path = _write_plugin(tmp_path, "demo", "test.demo")
         # 使用确定的目录事件，覆盖整体移入时没有逐文件事件的安装方式。
         await catalog._handle_changes([FileChange(Change.added, path)])
-        await catalog._refresh_task
+        refresh_task = catalog._refresh_task
+        assert refresh_task is not None
+        await refresh_task
         assert [entry.plugin_id for entry in catalog.entries] == ["test.demo"]
-        assert catalog._watcher.running
+        watcher = catalog._watcher
+        assert watcher is not None
+        assert watcher.running
     finally:
         await catalog.stop()
     assert catalog._watcher is None

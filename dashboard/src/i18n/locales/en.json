@@ -298,7 +298,10 @@
       "agent": "Independent Agent",
       "localChat": "Local Chat",
       "settings": "WebUI Settings"
-    }
+    },
+    "restartConfirmTitle": "Restart MaiBot",
+    "restartConfirmDescription": "Connections will briefly drop while configuration reloads. Restart now?",
+    "restartConfirmAction": "Restart"
   },
   "statisticsPage": {
     "title": "Detailed Statistics",
@@ -705,7 +708,7 @@
       "newVirtual": "New virtual identity chat",
       "observedAvatarAlt": "{{name}}'s avatar",
       "observedBadge": "Observe",
-      "observedChats": "Mai's chat streams",
+      "observedChats": "{{name}}'s chat streams",
       "openSettings": "Open chat settings for {{name}}",
       "online": "Online",
       "searchPlaceholder": "Search chats…",
@@ -737,7 +740,12 @@
       "user": "Select user"
     },
     "media": {
-      "audioUnsupported": "Your browser does not support audio playback",
+      "playVoice": "Play voice message",
+      "pauseVoice": "Pause voice message",
+      "voiceProgress": "Playback position",
+      "voiceOptions": "Voice message options",
+      "playbackSpeed": "Playback speed",
+      "voicePlaybackFailed": "Unable to play this audio",
       "emoji": "Emoji",
       "face": "[Face: {{data}}]",
       "file": "[File: {{data}}]",
@@ -1164,7 +1172,7 @@
       "buildTool": "Build Tool",
       "openSourceThanks": "Open Source Libraries",
       "openSourceLicense": "Open Source License",
-      "openSourceDesc": "This project is open source on GitHub. Give us a Star ⭐!",
+      "openSourceDesc": "This project is open source on GitHub. Give us a Star!",
       "visitGitHub": "Visit GitHub",
       "appDesc": "A modern Web management interface for MaiBot",
       "maimaiCore": "MaiBot Core",
@@ -1644,19 +1652,19 @@
   "restart": {
     "preparing": "Preparing to restart",
     "preparingDesc": "Sending restart request...",
-    "preparingTip": "🔄 Preparing to restart MaiBot...",
+    "preparingTip": "Preparing to restart MaiBot...",
     "restarting": "Restarting MaiBot",
     "restartingDesc": "Please wait, MaiBot is restarting...",
-    "restartingTip": "🔄 Config saved, restarting main process...",
+    "restartingTip": "Config saved, restarting main process...",
     "checking": "Checking service status",
     "checkingDesc": "Waiting for service to recover... ({{current}}/{{max}})",
-    "checkingTip": "⏳ Waiting for service to recover, do not close this page...",
+    "checkingTip": "Waiting for service to recover, do not close this page...",
     "success": "Restart successful",
     "successDesc": "Redirecting to login page...",
-    "successTip": "✅ Config applied, service is running normally",
+    "successTip": "Config applied, service is running normally",
     "failed": "Restart timed out",
     "failedDesc": "Service failed to recover within the expected time",
-    "failedTip": "⚠️ If unresponsive for a long time, try restarting manually",
+    "failedTip": "If unresponsive for a long time, try restarting manually",
     "refreshPage": "Refresh page",
     "retryCheck": "Retry check",
     "elapsed": "Elapsed:"
@@ -2430,7 +2438,7 @@
       },
       "talkValue": {
         "title": "Group viewing frequency",
-        "content": "The base probability of checking a debounced message batch with Planner. Activation enables continuous checks until the internal budget is exhausted, followed by recovery over 16 decisions. This is not the reply probability."
+        "content": "Each batch of ordinary group messages has this chance to start a Planner run. The run continues until it finishes or waits. New messages during a wait and the expiry of a wait timer both use the current probability. Each timer gets one chance to wake the Planner."
       },
       "plugins": {
         "title": "Plugin market",

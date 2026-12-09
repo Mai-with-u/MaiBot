@@ -32,4 +32,6 @@ const initialState: ThemeProviderState = {
 }
 
 export const ThemeProviderContext = createContext<ThemeProviderState>(initialState)
-export const DashboardStylePreviewContext = createContext<(style: DashboardStyle | null) => void>(() => {})
+export const DashboardStylePreviewContext = createContext<(style: DashboardStyle | null) => void>(
+  () => {}
+)

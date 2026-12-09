@@ -1,7 +1,9 @@
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
+from src.llm_models.utils_model import LLMOrchestrator
 from src.services.embedding_service import EmbeddingServiceClient
 
 
@@ -24,9 +26,13 @@ async def test_embed_texts_can_return_parallel_item_failures_in_input_order(monk
         return_exceptions=True,
     )
 
-    assert results[0].embedding == [5.0]
+    first = results[0]
+    assert not isinstance(first, BaseException)
+    assert first.embedding == [5.0]
     assert isinstance(results[1], ValueError)
-    assert results[2].embedding == [4.0]
+    last = results[2]
+    assert not isinstance(last, BaseException)
+    assert last.embedding == [4.0]
 
 
 @pytest.mark.asyncio
@@ -61,7 +67,7 @@ async def test_embed_image_dispatches_binary_and_preserves_protocol() -> None:
             request_protocol_hash="protocol-test",
         )
 
-    client._orchestrator = SimpleNamespace(get_image_embedding=fake_get_image_embedding)
+    client._orchestrator = cast(LLMOrchestrator, SimpleNamespace(get_image_embedding=fake_get_image_embedding))
 
     result = await client.embed_image(
         b"image-payload",

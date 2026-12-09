@@ -9,7 +9,9 @@
 :root[data-desktop-embedded='true'] [data-observation-brand='true'] {
   justify-content: flex-end;
 }
-:root[data-desktop-embedded='true'] [data-observation-sidebar='true'][data-collapsed='true'] [data-observation-brand='true'] {
+:root[data-desktop-embedded='true']
+  [data-observation-sidebar='true'][data-collapsed='true']
+  [data-observation-brand='true'] {
   justify-content: center;
 }
 

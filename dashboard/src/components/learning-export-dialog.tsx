@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Upload } from 'lucide-react'
+import { Check, ChevronsUpDown, Upload } from 'lucide-react'
 import { useState } from 'react'
 
 import { Button } from '@/components/ui/button'
@@ -30,6 +30,7 @@ type ExportScope = 'selected' | 'all' | 'chat' | 'group'
 export interface LearningExportOptions {
   ids?: number[]
   chatIds?: string[]
+  groupId?: string
   includeChatInfo: boolean
 }
 
@@ -37,7 +38,13 @@ interface LearningExportDialogProps {
   kind: 'expression' | 'jargon'
   selectedIds: Set<number>
   chats: { id: string; name: string; targetId?: string | null }[]
-  groups: { id: string | number; name: string; chatIds: string[]; isGlobal: boolean; details: string }[]
+  groups: {
+    id: string | number
+    name: string
+    chatIds: string[]
+    isGlobal: boolean
+    details: string
+  }[]
   loading: boolean
   error: boolean
   onRetry: () => void
@@ -81,7 +88,7 @@ export function LearningExportDialog({
           id: String(item.id),
           label: `${item.name}${item.isGlobal ? '（全部聊天）' : `（${item.chatIds.length} 个聊天）`}`,
           keywords: [item.name, ...item.chatIds],
-          disabled: !item.isGlobal && item.chatIds.length === 0,
+          disabled: kind !== 'jargon' && !item.isGlobal && item.chatIds.length === 0,
           details: item.details,
         }))
   const selectedTargetId = scope === 'chat' ? chatId : groupId
@@ -90,7 +97,8 @@ export function LearningExportDialog({
   const invalid =
     (scope === 'selected' && selectedIds.size === 0) ||
     (scope === 'chat' && !chat) ||
-    (scope === 'group' && (!group || (!group.isGlobal && group.chatIds.length === 0))) ||
+    (scope === 'group' &&
+      (!group || (kind !== 'jargon' && !group.isGlobal && group.chatIds.length === 0))) ||
     (needsTargets && (loading || error))
 
   const handleExport = async () => {
@@ -98,6 +106,7 @@ export function LearningExportDialog({
     setExporting(true)
     try {
       const result = await onExport({
+        ...(kind === 'jargon' && scope === 'group' && { groupId }),
         ids: scope === 'selected' ? Array.from(selectedIds) : undefined,
         chatIds:
           scope === 'chat'
@@ -190,12 +199,15 @@ export function LearningExportDialog({
                         aria-expanded={targetPickerOpen}
                         title={selectedTarget?.details}
                         aria-label={scope === 'chat' ? '选择导出聊天' : '选择导出共享组'}
-                        className="w-full justify-between font-normal"
+                        className="group w-full justify-between gap-2 font-normal"
                       >
                         <span className="min-w-0 truncate">
                           {selectedTarget?.label ?? (scope === 'chat' ? '选择聊天' : '选择共享组')}
                         </span>
-                        <ChevronDown className="h-4 w-4 shrink-0 opacity-50" />
+                        <ChevronsUpDown
+                          strokeWidth={1.75}
+                          className="text-muted-foreground/70 group-hover:text-foreground/80 size-3.5 shrink-0 transition-colors"
+                        />
                       </Button>
                     </PopoverTrigger>
                     <PopoverContent
@@ -231,7 +243,9 @@ export function LearningExportDialog({
                                   {/* cmdk 会覆盖行上的 onPointerMove，提示触发器放在内部以保留悬停事件。 */}
                                   <TooltipTrigger asChild>
                                     <span className="flex w-full min-w-0 items-center gap-2 px-2 py-1.5">
-                                      <span className="min-w-0 flex-1 break-words">{item.label}</span>
+                                      <span className="min-w-0 flex-1 break-words">
+                                        {item.label}
+                                      </span>
                                       {item.id === selectedTargetId && (
                                         <Check className="h-4 w-4 shrink-0" />
                                       )}

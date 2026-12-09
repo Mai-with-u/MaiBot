@@ -528,6 +528,9 @@ class ComponentRegistry:
         # 按插件索引
         self._by_plugin: Dict[str, List[ComponentEntry]] = {}
         self._hook_spec_registry = hook_spec_registry
+        self._sorted_event_handlers: Dict[str, Tuple[EventHandlerEntry, ...]] = {}
+        self._sorted_hook_handlers: Dict[str, Tuple[HookHandlerEntry, ...]] = {}
+        self._enabled_hook_names: Optional[Set[str]] = None
 
     @staticmethod
     def _normalize_action_metadata(metadata: Dict[str, Any]) -> None:
@@ -563,12 +566,20 @@ class ComponentRegistry:
         normalized_value = str(component_type or "").strip().upper()
         return ComponentTypes(normalized_value)
 
+    def _invalidate_handler_caches(self) -> None:
+        """注册、注销或启停后丢弃预排序缓存。"""
+
+        self._sorted_event_handlers.clear()
+        self._sorted_hook_handlers.clear()
+        self._enabled_hook_names = None
+
     def clear(self) -> None:
         """清空全部组件注册状态。"""
         self._components.clear()
         for type_dict in self._by_type.values():
             type_dict.clear()
         self._by_plugin.clear()
+        self._invalidate_handler_caches()
 
     def _validate_hook_handler_entry(self, component: HookHandlerEntry) -> None:
         """校验 HookHandler 是否满足已注册的 Hook 规格。
@@ -765,6 +776,7 @@ class ComponentRegistry:
         self._by_plugin.setdefault(component.plugin_id, []).append(component)
         if isinstance(component, ToolEntry) and component.is_legacy_action:
             logger.warning(f"插件 {component.plugin_id} 的组件 {component.name} 仍在使用已弃用的 Action，请迁移到 Tool")
+        self._invalidate_handler_caches()
 
     # ====== 注册 / 注销 ======
     def register_component(
@@ -867,6 +879,7 @@ class ComponentRegistry:
             self._components.pop(comp.full_name, None)
             if type_dict := self._by_type.get(comp.component_type):
                 type_dict.pop(comp.full_name, None)
+        self._invalidate_handler_caches()
         return len(comps)
 
     # ====== 启用 / 禁用 ======
@@ -920,6 +933,7 @@ class ComponentRegistry:
                 comp.disabled_session.add(session_id)
         else:
             comp.enabled = enabled
+        self._invalidate_handler_caches()
         return True
 
     def set_component_enabled(self, full_name: str, enabled: bool, session_id: Optional[str] = None) -> bool:
@@ -955,6 +969,7 @@ class ComponentRegistry:
                     comp.disabled_session.add(session_id)
             else:
                 comp.enabled = enabled
+        self._invalidate_handler_caches()
         return len(comps)
 
     def get_component(self, full_name: str) -> Optional[ComponentEntry]:
@@ -1062,16 +1077,38 @@ class ComponentRegistry:
         Returns:
             handlers (List[EventHandlerEntry]): 符合条件的 EventHandler 组件列表，按 weight 降序排序
         """
+        handlers = [
+            handler
+            for handler in self._sorted_event_handlers_for(event_type)
+            if not enabled_only or self.check_component_enabled(handler, session_id)
+        ]
+        return handlers
+
+    def _sorted_event_handlers_for(self, event_type: str) -> Tuple[EventHandlerEntry, ...]:
+        """返回某个事件类型的预排序处理器，注册变化前复用同一元组。"""
+
+        cached = self._sorted_event_handlers.get(event_type)
+        if cached is not None:
+            return cached
         handlers: List[EventHandlerEntry] = []
         for comp in self._by_type.get(ComponentTypes.EVENT_HANDLER, {}).values():
-            if enabled_only and not self.check_component_enabled(comp, session_id):
-                continue
-            if not isinstance(comp, EventHandlerEntry):
-                continue
-            if comp.event_type == event_type:
+            if isinstance(comp, EventHandlerEntry) and comp.event_type == event_type:
                 handlers.append(comp)
-        handlers.sort(key=lambda c: c.weight, reverse=True)
-        return handlers
+        handlers.sort(key=lambda handler: handler.weight, reverse=True)
+        cached = tuple(handlers)
+        self._sorted_event_handlers[event_type] = cached
+        return cached
+
+    def has_enabled_hook_handler(self, hook_name: str) -> bool:
+        """O(1) 判断该 Hook 是否有全局启用的处理器。"""
+
+        if self._enabled_hook_names is None:
+            enabled_names: Set[str] = set()
+            for comp in self._by_type.get(ComponentTypes.HOOK_HANDLER, {}).values():
+                if isinstance(comp, HookHandlerEntry) and comp.enabled:
+                    enabled_names.add(comp.hook)
+            self._enabled_hook_names = enabled_names
+        return hook_name in self._enabled_hook_names
 
     def get_hook_handlers(
         self, hook_name: str, *, enabled_only: bool = True, session_id: Optional[str] = None
@@ -1086,16 +1123,33 @@ class ComponentRegistry:
         Returns:
             List[HookHandlerEntry]: 符合条件的 HookHandler 组件列表。
         """
+        return [
+            handler
+            for handler in self._sorted_hook_handlers_for(hook_name)
+            if not enabled_only or self.check_component_enabled(handler, session_id)
+        ]
+
+    def _sorted_hook_handlers_for(self, hook_name: str) -> Tuple[HookHandlerEntry, ...]:
+        """返回某个 Hook 的预排序处理器，注册变化前复用同一元组。"""
+
+        cached = self._sorted_hook_handlers.get(hook_name)
+        if cached is not None:
+            return cached
         handlers: List[HookHandlerEntry] = []
         for comp in self._by_type.get(ComponentTypes.HOOK_HANDLER, {}).values():
-            if enabled_only and not self.check_component_enabled(comp, session_id):
-                continue
-            if not isinstance(comp, HookHandlerEntry):
-                continue
-            if comp.hook == hook_name:
+            if isinstance(comp, HookHandlerEntry) and comp.hook == hook_name:
                 handlers.append(comp)
-        handlers.sort(key=lambda comp: (self._get_hook_mode_rank(comp.mode), self._get_hook_order_rank(comp.order), comp.plugin_id, comp.name))
-        return handlers
+        handlers.sort(
+            key=lambda comp: (
+                self._get_hook_mode_rank(comp.mode),
+                self._get_hook_order_rank(comp.order),
+                comp.plugin_id,
+                comp.name,
+            )
+        )
+        cached = tuple(handlers)
+        self._sorted_hook_handlers[hook_name] = cached
+        return cached
 
     @staticmethod
     def _get_hook_mode_rank(mode: str) -> int:

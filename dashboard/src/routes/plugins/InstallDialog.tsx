@@ -1,9 +1,22 @@
 import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Progress } from '@/components/ui/progress'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { AlertCircle, CheckCircle2, Download, Loader2 } from 'lucide-react'
 
@@ -20,28 +33,44 @@ interface InstallDialogProps {
   onInstall: (target: string) => void
 }
 
-export function InstallDialog({ open, plugin, loadProgress, onOpenChange, onInstall, onDependenciesChanged }: InstallDialogProps) {
+export function InstallDialog({
+  open,
+  plugin,
+  loadProgress,
+  onOpenChange,
+  onInstall,
+  onDependenciesChanged,
+}: InstallDialogProps) {
   const [sourceSettingsOpen, setSourceSettingsOpen] = useState(false)
   const [selectedBranch, setSelectedBranch] = useState('main')
   const [customBranch, setCustomBranch] = useState('')
   const [branchInputMode, setBranchInputMode] = useState<'preset' | 'custom'>('preset')
   const [showAdvancedOptions, setShowAdvancedOptions] = useState(false)
-  const [releaseSelection, setReleaseSelection] = useState<{ pluginId: string; version: string } | null>(null)
+  const [releaseSelection, setReleaseSelection] = useState<{
+    pluginId: string
+    version: string
+  } | null>(null)
   const releaseCatalog = plugin?.releases
   const isReleaseInstall = releaseCatalog?.mode === 'releases'
   // 每个插件默认使用推荐版本，切换插件时不沿用其他插件的版本选择。
-  const selectedVersion = releaseSelection?.pluginId === plugin?.id
-    ? releaseSelection?.version ?? ''
-    : releaseCatalog?.recommended_version ?? ''
-  const selectedRelease = releaseCatalog?.versions.find((release) => release.version === selectedVersion)
-  const canInstallRelease = !releaseCatalog?.sync_error && !!selectedRelease?.compatible && !selectedRelease.yanked
-  const installProgress = loadProgress?.operation === 'install' && loadProgress.plugin_id === plugin?.id
-    ? loadProgress
-    : null
+  const selectedVersion =
+    releaseSelection?.pluginId === plugin?.id
+      ? (releaseSelection?.version ?? '')
+      : (releaseCatalog?.recommended_version ?? '')
+  const selectedRelease = releaseCatalog?.versions.find(
+    (release) => release.version === selectedVersion
+  )
+  const canInstallRelease =
+    !releaseCatalog?.sync_error && !!selectedRelease?.compatible && !selectedRelease.yanked
+  const installProgress =
+    loadProgress?.operation === 'install' && loadProgress.plugin_id === plugin?.id
+      ? loadProgress
+      : null
   const [lastInstallProgress, setLastInstallProgress] = useState<PluginLoadProgress | null>(null)
   const displayedProgress = installProgress ?? lastInstallProgress
   const isInstalling = displayedProgress?.stage === 'loading'
-  const installFinished = displayedProgress?.stage === 'success' || displayedProgress?.stage === 'error'
+  const installFinished =
+    displayedProgress?.stage === 'success' || displayedProgress?.stage === 'error'
   const progressDetail = displayedProgress ? getPluginProgressDetail(displayedProgress) : null
 
   useEffect(() => {
@@ -74,7 +103,7 @@ export function InstallDialog({ open, plugin, loadProgress, onOpenChange, onInst
       return
     }
     const branch = branchInputMode === 'custom' ? customBranch : selectedBranch
-    
+
     if (!branch || branch.trim() === '') {
       return
     }
@@ -83,62 +112,74 @@ export function InstallDialog({ open, plugin, loadProgress, onOpenChange, onInst
   }
 
   return (
-    <Dialog open={open} onOpenChange={(nextOpen) => {
-      if (!nextOpen && isInstalling) {
-        return
-      }
-      onOpenChange(nextOpen)
-    }}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && isInstalling) {
+          return
+        }
+        onOpenChange(nextOpen)
+      }}
+    >
       <DialogContent
         preventOutsideClose={isInstalling}
         hideCloseButton={isInstalling}
-        className="data-[state=open]:animate-none data-[state=closed]:animate-none"
+        className="data-[state=closed]:animate-none data-[state=open]:animate-none"
         overlayClassName="data-[state=open]:animate-none data-[state=closed]:animate-none"
       >
         <DialogHeader>
           <DialogTitle>安装插件</DialogTitle>
-          <DialogDescription>
-            安装 {plugin?.manifest.name}
-          </DialogDescription>
+          <DialogDescription>安装 {plugin?.manifest.name}</DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4">
           {/* 基本信息 */}
           <div>
-            <p className="text-sm text-muted-foreground">
-              版本: {isReleaseInstall ? selectedRelease?.version || '未选择' : plugin?.manifest.version}
+            <p className="text-muted-foreground text-sm">
+              版本:{' '}
+              {isReleaseInstall ? selectedRelease?.version || '未选择' : plugin?.manifest.version}
             </p>
-            <p className="text-sm text-muted-foreground">
-              作者: {typeof plugin?.manifest.author === 'string' 
-                ? plugin.manifest.author 
+            <p className="text-muted-foreground text-sm">
+              作者:{' '}
+              {typeof plugin?.manifest.author === 'string'
+                ? plugin.manifest.author
                 : plugin?.manifest.author?.name}
             </p>
           </div>
 
           {isReleaseInstall ? (
             <div className="space-y-2">
-              <label htmlFor="plugin-install-version" className="text-sm font-medium">安装版本</label>
-              <select
-                id="plugin-install-version"
-                data-dashboard-select-trigger="true"
-                className="bg-background flex h-9 w-full rounded-md border border-input px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50"
-                value={selectedVersion}
+              <label htmlFor="plugin-install-version" className="text-sm font-medium">
+                安装版本
+              </label>
+              <Select
+                value={selectedVersion || undefined}
                 disabled={isInstalling}
-                onChange={(event) => {
-                  if (plugin) setReleaseSelection({ pluginId: plugin.id, version: event.target.value })
+                onValueChange={(version) => {
+                  if (plugin) setReleaseSelection({ pluginId: plugin.id, version })
                 }}
               >
-                {!selectedVersion && <option value="" disabled>选择兼容版本</option>}
-                {releaseCatalog.versions.map((release) => (
-                  <option key={release.version} value={release.version} disabled={release.yanked || !release.compatible}>
-                    v{release.version}
-                    {release.version === releaseCatalog.recommended_version ? '（推荐）' : ''}
-                    {release.prerelease ? '（预发布）' : ''}
-                    {release.yanked ? '（已撤回）' : !release.compatible ? '（不兼容）' : ''}
-                  </option>
-                ))}
-              </select>
-              {!canInstallRelease && <p className="text-sm text-destructive">请选择可用的兼容版本</p>}
+                <SelectTrigger id="plugin-install-version">
+                  <SelectValue placeholder="选择兼容版本" />
+                </SelectTrigger>
+                <SelectContent>
+                  {releaseCatalog.versions.map((release) => (
+                    <SelectItem
+                      key={release.version}
+                      value={release.version}
+                      disabled={release.yanked || !release.compatible}
+                    >
+                      v{release.version}
+                      {release.version === releaseCatalog.recommended_version ? '（推荐）' : ''}
+                      {release.prerelease ? '（预发布）' : ''}
+                      {release.yanked ? '（已撤回）' : !release.compatible ? '（不兼容）' : ''}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {!canInstallRelease && (
+                <p className="text-destructive text-sm">请选择可用的兼容版本</p>
+              )}
             </div>
           ) : (
             <>
@@ -151,7 +192,7 @@ export function InstallDialog({ open, plugin, loadProgress, onOpenChange, onInst
                 />
                 <label
                   htmlFor="advanced-options"
-                  className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
+                  className="text-sm leading-none font-medium peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
                 >
                   高级选项
                 </label>
@@ -159,15 +200,22 @@ export function InstallDialog({ open, plugin, loadProgress, onOpenChange, onInst
 
               {/* 高级选项内容 */}
               {showAdvancedOptions && (
-                <div className="space-y-4 p-4 border rounded-lg">
+                <div className="space-y-4 rounded-lg border p-4">
                   <div className="space-y-2">
                     {/* eslint-disable-next-line jsx-a11y/label-has-associated-control -- section heading above Tabs, not a form label */}
                     <label className="text-sm font-medium">分支选择</label>
 
-                    <Tabs value={branchInputMode} onValueChange={(value) => setBranchInputMode(value as 'preset' | 'custom')}>
+                    <Tabs
+                      value={branchInputMode}
+                      onValueChange={(value) => setBranchInputMode(value as 'preset' | 'custom')}
+                    >
                       <TabsList className="grid w-full grid-cols-2">
-                        <TabsTrigger value="preset" className="text-xs">预设分支</TabsTrigger>
-                        <TabsTrigger value="custom" className="text-xs">自定义分支</TabsTrigger>
+                        <TabsTrigger value="preset" className="text-xs">
+                          预设分支
+                        </TabsTrigger>
+                        <TabsTrigger value="custom" className="text-xs">
+                          自定义分支
+                        </TabsTrigger>
                       </TabsList>
 
                       {/* 预设分支选择 */}
@@ -191,15 +239,15 @@ export function InstallDialog({ open, plugin, loadProgress, onOpenChange, onInst
 
                       {/* 自定义分支输入 */}
                       {branchInputMode === 'custom' && (
-                        <div className="space-y-2 mt-3">
+                        <div className="mt-3 space-y-2">
                           <input
                             type="text"
-                            className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                            className="border-input bg-background ring-offset-background placeholder:text-muted-foreground focus-visible:ring-ring flex h-10 w-full rounded-md border px-3 py-2 text-sm file:border-0 file:bg-transparent file:text-sm file:font-medium focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
                             placeholder="输入分支名称，例如: feature/new-feature"
                             value={customBranch}
                             onChange={(e) => setCustomBranch(e.target.value)}
                           />
-                          <p className="text-xs text-muted-foreground">
+                          <p className="text-muted-foreground text-xs">
                             输入 Git 分支名称、标签或提交哈希
                           </p>
                         </div>
@@ -210,21 +258,21 @@ export function InstallDialog({ open, plugin, loadProgress, onOpenChange, onInst
               )}
 
               {!showAdvancedOptions && (
-                <p className="text-sm text-muted-foreground">
-                  将从默认分支 (main) 安装插件
-                </p>
+                <p className="text-muted-foreground text-sm">将从默认分支 (main) 安装插件</p>
               )}
             </>
           )}
 
           {displayedProgress && (
-            <div className={`space-y-3 rounded-lg border p-3 ${
-              displayedProgress.stage === 'success'
-                ? 'border-green-200 bg-green-50 dark:border-green-900 dark:bg-green-950/20'
-                : displayedProgress.stage === 'error'
-                  ? 'border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/20'
-                  : 'bg-muted/50'
-            }`}>
+            <div
+              className={`space-y-3 rounded-lg border p-3 ${
+                displayedProgress.stage === 'success'
+                  ? 'border-green-200 bg-green-50 dark:border-green-900 dark:bg-green-950/20'
+                  : displayedProgress.stage === 'error'
+                    ? 'border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/20'
+                    : 'bg-muted/50'
+              }`}
+            >
               <div className="flex items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-2">
                   {displayedProgress.stage === 'loading' ? (
@@ -234,22 +282,28 @@ export function InstallDialog({ open, plugin, loadProgress, onOpenChange, onInst
                   ) : (
                     <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
                   )}
-                  <span className={`text-sm font-medium ${
-                    displayedProgress.stage === 'success'
-                      ? 'text-green-700 dark:text-green-300'
-                      : displayedProgress.stage === 'error'
-                        ? 'text-red-700 dark:text-red-300'
-                        : ''
-                  }`}>
+                  <span
+                    className={`text-sm font-medium ${
+                      displayedProgress.stage === 'success'
+                        ? 'text-green-700 dark:text-green-300'
+                        : displayedProgress.stage === 'error'
+                          ? 'text-red-700 dark:text-red-300'
+                          : ''
+                    }`}
+                  >
                     {displayedProgress.stage === 'loading' && '正在安装'}
                     {displayedProgress.stage === 'success' && '安装完成'}
                     {displayedProgress.stage === 'error' && '安装失败'}
                   </span>
                 </div>
                 {displayedProgress.stage !== 'error' && (
-                  <span className={`shrink-0 text-sm font-medium ${
-                    displayedProgress.stage === 'success' ? 'text-green-700 dark:text-green-300' : ''
-                  }`}>
+                  <span
+                    className={`shrink-0 text-sm font-medium ${
+                      displayedProgress.stage === 'success'
+                        ? 'text-green-700 dark:text-green-300'
+                        : ''
+                    }`}
+                  >
                     {displayedProgress.progress}%
                   </span>
                 )}
@@ -260,36 +314,32 @@ export function InstallDialog({ open, plugin, loadProgress, onOpenChange, onInst
                   className={`h-2 ${displayedProgress.stage === 'success' ? '[&>div]:bg-green-500' : ''}`}
                 />
               )}
-              <p className={`break-words text-sm ${
-                displayedProgress.stage === 'success'
-                  ? 'text-green-600 dark:text-green-400'
-                  : displayedProgress.stage === 'error'
-                    ? 'text-red-600 dark:text-red-400'
-                    : 'text-muted-foreground'
-              }`}>
+              <p
+                className={`text-sm break-words ${
+                  displayedProgress.stage === 'success'
+                    ? 'text-green-600 dark:text-green-400'
+                    : displayedProgress.stage === 'error'
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-muted-foreground'
+                }`}
+              >
                 {displayedProgress.stage === 'error'
-                  ? (displayedProgress.error || displayedProgress.message || '操作失败')
+                  ? displayedProgress.error || displayedProgress.message || '操作失败'
                   : displayedProgress.message}
               </p>
-              <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground">
+              <div className="text-muted-foreground grid grid-cols-2 gap-2 text-xs">
                 <div>插件 ID：{displayedProgress.plugin_id || plugin?.id}</div>
                 <div>分支：{branchInputMode === 'custom' ? customBranch : selectedBranch}</div>
               </div>
               {progressDetail && (
-                <div className="break-words text-xs text-muted-foreground">
-                  {progressDetail}
-                </div>
+                <div className="text-muted-foreground text-xs break-words">{progressDetail}</div>
               )}
             </div>
           )}
         </div>
 
         <DialogFooter>
-          <Button
-            variant="outline"
-            onClick={() => onOpenChange(false)}
-            disabled={isInstalling}
-          >
+          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={isInstalling}>
             {installFinished ? '关闭' : '取消'}
           </Button>
           {displayedProgress?.stage === 'error' && (
@@ -298,11 +348,14 @@ export function InstallDialog({ open, plugin, loadProgress, onOpenChange, onInst
             </Button>
           )}
           {displayedProgress?.stage !== 'success' && (
-            <Button onClick={handleInstall} disabled={isInstalling || (isReleaseInstall && !canInstallRelease)}>
+            <Button
+              onClick={handleInstall}
+              disabled={isInstalling || (isReleaseInstall && !canInstallRelease)}
+            >
               {isInstalling ? (
-                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               ) : (
-                <Download className="h-4 w-4 mr-2" />
+                <Download className="mr-2 h-4 w-4" />
               )}
               {isInstalling ? '安装中' : displayedProgress?.stage === 'error' ? '重试' : '安装'}
             </Button>

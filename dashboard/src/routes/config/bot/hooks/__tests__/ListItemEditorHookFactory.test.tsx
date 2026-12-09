@@ -89,7 +89,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={[]}
-      />,
+      />
     )
 
     expect(screen.getByText('尚未添加任何条目，点击下方按钮新增。')).toBeInTheDocument()
@@ -107,8 +107,12 @@ describe('createListItemEditorHook', () => {
       copiedList: ['a'],
       copiedObject: { k: 1 },
     })
-    expect(added.copiedList).not.toBe(itemSchema.fields.find((field) => field.name === 'copiedList')?.default)
-    expect(added.copiedObject).not.toBe(itemSchema.fields.find((field) => field.name === 'copiedObject')?.default)
+    expect(added.copiedList).not.toBe(
+      itemSchema.fields.find((field) => field.name === 'copiedList')?.default
+    )
+    expect(added.copiedObject).not.toBe(
+      itemSchema.fields.find((field) => field.name === 'copiedObject')?.default
+    )
   })
 
   it('无 fields 的 schema 添加空对象，并支持删除与单字段修改', async () => {
@@ -127,7 +131,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={emptySchema}
         value={[]}
-      />,
+      />
     )
 
     await user.click(screen.getByRole('button', { name: '添加空项' }))
@@ -141,10 +145,12 @@ describe('createListItemEditorHook', () => {
         nestedSchema={{
           className: 'Named',
           classDoc: '',
-          fields: [{ name: 'title', type: 'string', label: '标题', description: '', required: false }],
+          fields: [
+            { name: 'title', type: 'string', label: '标题', description: '', required: false },
+          ],
         }}
         value={[{ title: '旧标题' }]}
-      />,
+      />
     )
 
     fireEvent.change(screen.getByDisplayValue('旧标题'), { target: { value: '新标题' } })
@@ -186,7 +192,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={[{ title: '行内', kind: 'alpha', enabled: true }]}
-      />,
+      />
     )
 
     expect(screen.getByDisplayValue('行内')).toBeInTheDocument()
@@ -209,7 +215,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={[{ title: '行内', kind: 'alpha', enabled: true, nested: { keep: true } }]}
-      />,
+      />
     )
     await user.click(screen.getByRole('button', { name: '写入嵌套' }))
     expect(onChange.mock.calls.at(-1)?.[0][0].nested).toMatchObject({ keep: true, path: 'deep' })
@@ -233,7 +239,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={[]}
-      />,
+      />
     )
 
     expect(screen.getByText('已折叠')).toBeInTheDocument()
@@ -250,7 +256,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={[]}
-      />,
+      />
     )
     expect(screen.queryByRole('button', { name: '展开列表' })).not.toBeInTheDocument()
   })
@@ -293,7 +299,7 @@ describe('createListItemEditorHook', () => {
         schema={undefined}
         nestedSchema={itemSchema}
         value={['skip', { title: '对象' }]}
-      />,
+      />
     )
 
     expect(screen.getByText('list')).toBeInTheDocument()
@@ -313,7 +319,7 @@ describe('createListItemEditorHook', () => {
     const ListHook = createListItemEditorHook({ addButtonPlacement: 'none' })
 
     const { rerender } = render(
-      <ListHook fieldPath="cfg.items" onChange={vi.fn()} nestedSchema={itemSchema} value={[]} />,
+      <ListHook fieldPath="cfg.items" onChange={vi.fn()} nestedSchema={itemSchema} value={[]} />
     )
     expect(screen.getByText('items')).toBeInTheDocument()
 
@@ -324,7 +330,7 @@ describe('createListItemEditorHook', () => {
         schema={{ className: 'OnlyClass', classDoc: '', fields: [] }}
         nestedSchema={itemSchema}
         value={[]}
-      />,
+      />
     )
     expect(screen.getByText('OnlyClass')).toBeInTheDocument()
 
@@ -335,9 +341,9 @@ describe('createListItemEditorHook', () => {
         schema={{ className: 'OnlyClass', classDoc: '文档标题', fields: [] }}
         nestedSchema={itemSchema}
         value={[]}
-      />,
+      />
     )
-    expect(screen.getAllByText('文档标题').length).toBeGreaterThan(1)
+    expect(screen.getByText('文档标题')).toBeInTheDocument()
 
     rerender(
       <ListHook
@@ -346,7 +352,7 @@ describe('createListItemEditorHook', () => {
         schema={{ className: '', classDoc: '', uiLabel: '界面标题', fields: [] }}
         nestedSchema={itemSchema}
         value={[]}
-      />,
+      />
     )
     expect(screen.getByText('界面标题')).toBeInTheDocument()
   })
@@ -359,7 +365,16 @@ describe('createListItemEditorHook', () => {
       fallbackNestedSchema: {
         className: 'Fallback',
         classDoc: '',
-        fields: [{ name: 'name', type: 'string', label: '名称', description: '', required: false, default: 'x' }],
+        fields: [
+          {
+            name: 'name',
+            type: 'string',
+            label: '名称',
+            description: '',
+            required: false,
+            default: 'x',
+          },
+        ],
       },
     })
 
@@ -372,7 +387,13 @@ describe('createListItemEditorHook', () => {
     const ListHook = createListItemEditorHook()
 
     const { rerender } = render(
-      <ListHook fieldPath="demo.items" onChange={vi.fn()} schema={fieldSchema} nestedSchema={itemSchema} value={undefined} />,
+      <ListHook
+        fieldPath="demo.items"
+        onChange={vi.fn()}
+        schema={fieldSchema}
+        nestedSchema={itemSchema}
+        value={undefined}
+      />
     )
     expect(screen.getByText('尚未添加任何条目，点击下方按钮新增。')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '添加一项' })).toBeInTheDocument()
@@ -384,7 +405,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={{ not: 'array' }}
-      />,
+      />
     )
     expect(screen.getByText('尚未添加任何条目，点击下方按钮新增。')).toBeInTheDocument()
 
@@ -395,7 +416,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={[[1, 2], 'skip', null]}
-      />,
+      />
     )
     expect(screen.getByText('条目 1')).toBeInTheDocument()
     expect(screen.getByText('条目 2')).toBeInTheDocument()
@@ -410,10 +431,38 @@ describe('createListItemEditorHook', () => {
       className: 'Defaults',
       classDoc: '',
       fields: [
-        { name: 'flag', type: 'boolean', label: '开关', description: '', required: false, default: true },
-        { name: 'zero', type: 'integer', label: '零', description: '', required: false, default: 0 },
-        { name: 'blank', type: 'string', label: '空串', description: '', required: false, default: '' },
-        { name: 'maybe', type: 'string', label: '可空', description: '', required: false, default: null },
+        {
+          name: 'flag',
+          type: 'boolean',
+          label: '开关',
+          description: '',
+          required: false,
+          default: true,
+        },
+        {
+          name: 'zero',
+          type: 'integer',
+          label: '零',
+          description: '',
+          required: false,
+          default: 0,
+        },
+        {
+          name: 'blank',
+          type: 'string',
+          label: '空串',
+          description: '',
+          required: false,
+          default: '',
+        },
+        {
+          name: 'maybe',
+          type: 'string',
+          label: '可空',
+          description: '',
+          required: false,
+          default: null,
+        },
         { name: 'choice', type: 'select', label: '选项', description: '', required: false },
         { name: 'note', type: 'textarea', label: '备注', description: '', required: false },
       ],
@@ -426,7 +475,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={{ className: 'Bare', classDoc: '' } as ConfigSchema}
         value={[]}
-      />,
+      />
     )
     await user.click(screen.getByRole('button', { name: '添加默认项' }))
     expect(onChange).toHaveBeenLastCalledWith([{}])
@@ -438,7 +487,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={defaultSchema}
         value={[]}
-      />,
+      />
     )
     await user.click(screen.getByRole('button', { name: '添加默认项' }))
     expect(onChange).toHaveBeenLastCalledWith([
@@ -486,7 +535,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={[{ tags: ['keep'], title: 't' }]}
-      />,
+      />
     )
 
     await user.click(screen.getByRole('button', { name: '覆盖数组中间层' }))
@@ -524,7 +573,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={[{ title: '仅标题', enabled: true, kind: 'alpha' }]}
-      />,
+      />
     )
 
     expect(screen.getByDisplayValue('仅标题')).toBeInTheDocument()
@@ -548,7 +597,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={[{ title: '行内', enabled: false }]}
-      />,
+      />
     )
 
     expect(screen.getByText('启用')).toBeInTheDocument()
@@ -572,7 +621,7 @@ describe('createListItemEditorHook', () => {
         schema={fieldSchema}
         nestedSchema={itemSchema}
         value={[]}
-      />,
+      />
     )
 
     expect(screen.getByText('当前配置已折叠，可手动展开查看或编辑。')).toBeInTheDocument()
@@ -589,7 +638,7 @@ describe('createListItemEditorHook', () => {
     const ListHook = createListItemEditorHook({ addButtonPlacement: 'none' })
 
     const { rerender, container } = render(
-      <ListHook fieldPath="" onChange={vi.fn()} nestedSchema={itemSchema} value={[]} />,
+      <ListHook fieldPath="" onChange={vi.fn()} nestedSchema={itemSchema} value={[]} />
     )
     // "".split('.').at(-1) 是 ""，不会走到 ?? '列表配置'
     expect(container.querySelector('[data-dashboard-card-title="true"]')).toHaveTextContent('')
@@ -601,7 +650,7 @@ describe('createListItemEditorHook', () => {
         schema={{ className: '', classDoc: '', uiLabel: '', fields: [] }}
         nestedSchema={itemSchema}
         value={[]}
-      />,
+      />
     )
     expect(container.querySelector('[data-dashboard-card-title="true"]')).toHaveTextContent('')
 
@@ -611,7 +660,7 @@ describe('createListItemEditorHook', () => {
         onChange={vi.fn()}
         nestedSchema={itemSchema}
         value={[]}
-      />,
+      />
     )
     expect(screen.getByText('列表配置')).toBeInTheDocument()
 
@@ -622,13 +671,11 @@ describe('createListItemEditorHook', () => {
         schema={{ className: '', classDoc: '', uiLabel: '', fields: [] }}
         nestedSchema={itemSchema}
         value={[]}
-      />,
+      />
     )
     expect(screen.getByText('列表配置')).toBeInTheDocument()
 
-    rerender(
-      <ListHook fieldPath="" onChange={vi.fn()} schema={fieldSchema} value={[]} />,
-    )
+    rerender(<ListHook fieldPath="" onChange={vi.fn()} schema={fieldSchema} value={[]} />)
     expect(screen.getByText('条目列表')).toBeInTheDocument()
     expect(screen.getByText('未获取到子配置 schema，无法渲染富编辑器。')).toBeInTheDocument()
   })
@@ -650,10 +697,12 @@ describe('createListItemEditorHook', () => {
         nestedSchema={{
           className: 'Named',
           classDoc: '',
-          fields: [{ name: 'title', type: 'string', label: '标题', description: '', required: false }],
+          fields: [
+            { name: 'title', type: 'string', label: '标题', description: '', required: false },
+          ],
         }}
         value={[{ title: '可删' }]}
-      />,
+      />
     )
 
     expect(screen.getByText('本地化列表')).toBeInTheDocument()

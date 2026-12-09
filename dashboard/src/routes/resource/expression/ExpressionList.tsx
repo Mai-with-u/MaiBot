@@ -1,5 +1,5 @@
 import { Edit, ListFilter, Star, Trash2 } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { DataPagination } from '@/components/ui/data-pagination'
@@ -20,9 +20,27 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { VirtualList } from '@/components/ui/virtual-list'
 import { cn } from '@/lib/utils'
 
 import type { Expression } from '@/types/expression'
+
+/** 不超过此条数时保持原列表 DOM。jsdom 行高为 0，虚拟列表测不出可视区。 */
+const VIRTUAL_LIST_THRESHOLD = 50
+
+/** 学习页只在 lg 以上被网格行锁死高度；更窄时整页滚动，不能改成零高度的 flex 视口。 */
+function useLgFixedViewport() {
+  const query = '(min-width: 1024px)'
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches)
+  useEffect(() => {
+    const media = window.matchMedia(query)
+    const onChange = () => setMatches(media.matches)
+    onChange()
+    media.addEventListener('change', onChange)
+    return () => media.removeEventListener('change', onChange)
+  }, [])
+  return matches
+}
 
 type ReviewFilter = 'all' | 'user_checked' | 'unchecked'
 
@@ -71,6 +89,7 @@ export function ExpressionList({
   onPageSizeChange?: (newPageSize: number) => void
 }) {
   const [updatingReviewIds, setUpdatingReviewIds] = useState<Set<number>>(new Set())
+  const fixedViewport = useLgFixedViewport()
 
   const getChatName = (expression: Expression): string => {
     return expression.chat_name || chatNameMap.get(expression.chat_id) || expression.chat_id
@@ -96,30 +115,22 @@ export function ExpressionList({
     }
   }
 
-  return (
-    <PageFrame
-      desktopOnly
-      data-expression-browser-panel="true"
-      className={cn('flex min-h-0 min-w-0 flex-col', className)}
-    >
-      {toolbar}
-      {/* 桌面端表格视图 */}
-      <DataPanel
-        padding="none"
-        inset
-        data-expression-table-viewport="true"
-        className="hidden min-h-0 flex-1 overflow-auto md:block"
-      >
-        <Table density="compact" className="table-fixed" aria-label="表达方式列表">
-          <colgroup>
-            <col className="w-11" />
-            <col className={hideChatColumn ? 'w-[36%]' : 'w-[28%]'} />
-            <col />
-            {!hideChatColumn && <col className="w-[18%]" />}
-            <col className="w-24" />
-            <col className="w-24" />
-          </colgroup>
-          <TableHeader>
+  const virtualDesktop =
+    fixedViewport && !loading && expressions.length > VIRTUAL_LIST_THRESHOLD
+
+  const renderColGroup = () => (
+    <colgroup>
+      <col className="w-11" />
+      <col className={hideChatColumn ? 'w-[36%]' : 'w-[28%]'} />
+      <col />
+      {!hideChatColumn && <col className="w-[18%]" />}
+      <col className="w-24" />
+      <col className="w-24" />
+    </colgroup>
+  )
+
+  const renderTableHeader = () => (
+    <TableHeader>
             <TableRow>
               <TableHead>
                 <Checkbox
@@ -173,101 +184,160 @@ export function ExpressionList({
               </TableHead>
             </TableRow>
           </TableHeader>
-          <TableBody>
-            {loading ? (
-              <TableRow>
-                <TableCell
-                  colSpan={tableColSpan}
-                  className="text-muted-foreground py-8 text-center"
+  )
+
+  const renderDesktopRow = (expression: Expression) => (
+    <TableRow key={expression.id}>
+      <TableCell>
+        <Checkbox
+          size="sm"
+          aria-label={`选择表达方式：${expression.situation}`}
+          checked={selectedIds.has(expression.id)}
+          onCheckedChange={() => onToggleSelect(expression.id)}
+        />
+      </TableCell>
+      <TableCell className="truncate" title={expression.situation}>
+        {expression.situation}
+      </TableCell>
+      <TableCell title={expression.style}>
+        <span
+          data-expression-style="true"
+          className="bg-muted/50 inline-block max-w-full truncate rounded-sm px-2 py-0.5 align-middle"
+        >
+          {expression.style}
+        </span>
+      </TableCell>
+      {!hideChatColumn && (
+        <TableCell
+          className="text-muted-foreground truncate"
+          title={getChatName(expression)}
+          style={{ wordBreak: 'keep-all' }}
+        >
+          <span className="block overflow-hidden text-ellipsis whitespace-nowrap">
+            {getChatName(expression)}
+          </span>
+        </TableCell>
+      )}
+      <TableCell>
+        <Button
+          variant={isUserApproved(expression) ? 'outline' : 'ghost'}
+          aria-pressed={isUserApproved(expression)}
+          size="icon-xs"
+          onClick={() => handleToggleReviewStatus(expression)}
+          disabled={updatingReviewIds.has(expression.id)}
+          title={isUserApproved(expression) ? '取消精选' : '精选'}
+          aria-label={isUserApproved(expression) ? '取消精选' : '精选'}
+          className={isUserApproved(expression) ? '' : 'text-muted-foreground'}
+        >
+          <Star className={isUserApproved(expression) ? 'text-orange-500' : ''} />
+        </Button>
+      </TableCell>
+      <TableCell className="text-right">
+        <div className="flex justify-end gap-1">
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            className="text-muted-foreground/50 hover:text-foreground focus-visible:text-foreground"
+            onClick={() => onEdit(expression)}
+            title="编辑"
+            aria-label="编辑"
+          >
+            <Edit className="h-4 w-4" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            className="text-muted-foreground/50 hover:text-destructive focus-visible:text-destructive"
+            onClick={() => onDelete(expression)}
+            title="删除"
+            aria-label="删除"
+          >
+            <Trash2 className="h-4 w-4" />
+          </Button>
+        </div>
+      </TableCell>
+    </TableRow>
+  )
+
+  return (
+    <PageFrame
+      desktopOnly
+      data-expression-browser-panel="true"
+      className={cn('flex min-h-0 min-w-0 flex-col', className)}
+    >
+      {toolbar}
+      {/* 桌面端表格视图 */}
+      <DataPanel
+        padding="none"
+        inset
+        data-expression-table-viewport="true"
+        className={
+          virtualDesktop
+            ? 'hidden min-h-0 flex-1 flex-col overflow-hidden md:flex'
+            : 'hidden min-h-0 flex-1 overflow-auto md:block'
+        }
+      >
+        {virtualDesktop ? (
+          <div
+            data-dashboard-table-wrapper="true"
+            data-table-density="compact"
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <div className="shrink-0 overflow-y-auto [scrollbar-gutter:stable]">
+              <table
+                data-dashboard-table="true"
+                className="w-full table-fixed caption-bottom text-sm"
+                aria-label="表达方式列表"
+              >
+                {renderColGroup()}
+                {renderTableHeader()}
+              </table>
+            </div>
+            <VirtualList
+              className="[scrollbar-gutter:stable]"
+              items={expressions}
+              getKey={(expression) => String(expression.id)}
+              estimateSize={() => 44}
+              renderItem={(expression) => (
+                <table
+                  data-dashboard-table="true"
+                  className="w-full table-fixed caption-bottom text-sm"
                 >
-                  <ThinkingIllustration size="sm" className="mx-auto" />
-                </TableCell>
-              </TableRow>
-            ) : expressions.length === 0 ? (
-              <TableRow>
-                <TableCell
-                  colSpan={tableColSpan}
-                  className="text-muted-foreground py-8 text-center"
-                >
-                  暂无数据
-                </TableCell>
-              </TableRow>
-            ) : (
-              expressions.map((expression) => (
-                <TableRow key={expression.id}>
-                  <TableCell>
-                    <Checkbox
-                      size="sm"
-                      aria-label={`选择表达方式：${expression.situation}`}
-                      checked={selectedIds.has(expression.id)}
-                      onCheckedChange={() => onToggleSelect(expression.id)}
-                    />
-                  </TableCell>
-                  <TableCell className="truncate" title={expression.situation}>
-                    {expression.situation}
-                  </TableCell>
-                  <TableCell title={expression.style}>
-                    <span
-                      data-expression-style="true"
-                      className="bg-muted/30 inline-block max-w-full truncate border-l-2 border-orange-500/80 px-2 py-0.5 align-middle"
-                    >
-                      {expression.style}
-                    </span>
-                  </TableCell>
-                  {!hideChatColumn && (
-                    <TableCell
-                      className="text-muted-foreground truncate"
-                      title={getChatName(expression)}
-                      style={{ wordBreak: 'keep-all' }}
-                    >
-                      <span className="block overflow-hidden text-ellipsis whitespace-nowrap">
-                        {getChatName(expression)}
-                      </span>
-                    </TableCell>
-                  )}
-                  <TableCell>
-                    <Button
-                      variant={isUserApproved(expression) ? 'outline' : 'ghost'}
-                      aria-pressed={isUserApproved(expression)}
-                      size="icon-xs"
-                      onClick={() => handleToggleReviewStatus(expression)}
-                      disabled={updatingReviewIds.has(expression.id)}
-                      title={isUserApproved(expression) ? '取消精选' : '精选'}
-                      aria-label={isUserApproved(expression) ? '取消精选' : '精选'}
-                      className={isUserApproved(expression) ? '' : 'text-muted-foreground'}
-                    >
-                      <Star className={isUserApproved(expression) ? 'text-orange-500' : ''} />
-                    </Button>
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <div className="flex justify-end gap-1">
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        className="text-muted-foreground/50 hover:text-foreground focus-visible:text-foreground"
-                        onClick={() => onEdit(expression)}
-                        title="编辑"
-                        aria-label="编辑"
-                      >
-                        <Edit className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        className="text-muted-foreground/50 hover:text-destructive focus-visible:text-destructive"
-                        onClick={() => onDelete(expression)}
-                        title="删除"
-                        aria-label="删除"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
-                    </div>
+                  {renderColGroup()}
+                  <tbody>{renderDesktopRow(expression)}</tbody>
+                </table>
+              )}
+            />
+          </div>
+        ) : (
+          <Table density="compact" className="table-fixed" aria-label="表达方式列表">
+            {renderColGroup()}
+            {renderTableHeader()}
+            <TableBody>
+              {loading ? (
+                <TableRow>
+                  <TableCell
+                    colSpan={tableColSpan}
+                    className="text-muted-foreground py-8 text-center"
+                  >
+                    <ThinkingIllustration size="sm" className="mx-auto" />
                   </TableCell>
                 </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
+              ) : expressions.length === 0 ? (
+                <TableRow>
+                  <TableCell
+                    colSpan={tableColSpan}
+                    className="text-muted-foreground py-8 text-center"
+                  >
+                    暂无数据
+                  </TableCell>
+                </TableRow>
+              ) : (
+                expressions.map((expression) => renderDesktopRow(expression))
+              )}
+            </TableBody>
+          </Table>
+        )}
       </DataPanel>
 
       {/* 移动端卡片视图 */}

@@ -1,11 +1,16 @@
 import { describe, expect, it, vi } from 'vitest'
 import { uploadPluginWebUI } from '@/lib/plugin-webui'
 
-vi.mock('@/lib/api-base', () => ({
-  resolveApiPath: async (path: string) => path,
-  onBackendUrlChanged: () => () => {},
-  getApiBaseUrl: async () => '',
-}))
+vi.mock('@/lib/api-base', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api-base')>()
+  return {
+    ...actual,
+    resolveApiPath: async (path: string) => path,
+    onBackendUrlChanged: () => () => {},
+    getApiBaseUrl: async () => '',
+    getControlApiBaseUrl: async () => '',
+  }
+})
 
 describe('multipart transport', () => {
   it('sends actual file bytes in FormData with authenticated cookie transport', async () => {
@@ -30,11 +35,20 @@ describe('multipart transport', () => {
     vi.stubGlobal('XMLHttpRequest', FakeXHR)
     try {
       const progress = vi.fn()
-      const result = await uploadPluginWebUI('test.plugin', 'images', 'add', new File(['bytes'], 'x.png'), {}, progress)
+      const result = await uploadPluginWebUI(
+        'test.plugin',
+        'images',
+        'add',
+        new File(['bytes'], 'x.png'),
+        {},
+        progress
+      )
       expect(result).toEqual({ id: 'image' })
       expect((body as unknown as FormData).get('file')).toBeInstanceOf(File)
       expect((body as unknown as FormData).get('args')).toBe('{}')
       expect(progress).toHaveBeenCalledWith(50)
-    } finally { vi.unstubAllGlobals() }
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

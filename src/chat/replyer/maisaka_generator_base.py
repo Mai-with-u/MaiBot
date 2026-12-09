@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field, replace
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 import asyncio
 import random
@@ -29,12 +29,14 @@ from src.common.utils.utils_config import ChatConfigUtils
 from src.config.config import global_config
 from src.config.model_configs import ModelInfo
 from src.llm_models.exceptions import LLMRequestError
+from src.llm_models.model_client.base_client import GenerationAttempt
 from src.llm_models.payload_content.context_item import (
     CONTEXT_ITEM_SCHEMA_VERSION,
     AssistantMessageItem,
     ContextItem,
     ContextItemBuilder,
     ContextTextPart,
+    ModelOutputItem,
     ReasoningItem,
     RoleType,
     SystemMessageItem,
@@ -51,6 +53,7 @@ from src.maisaka.context.messages import (
     SessionBackedMessage,
 )
 from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
+from src.llm_models.request_privacy import request_snapshots_suppressed
 from src.maisaka.scenes.base import ChatScene
 from src.maisaka.scenes.factory import get_scene, get_session_scene
 from src.maisaka.visual.deferred_images import defer_context_image_encoding
@@ -70,6 +73,10 @@ from .reply_prompt import ChatReplyPromptMixin
 logger = get_logger("replyer")
 
 REPLYER_MAX_HOOK_RETRIES = 3
+
+
+def _select_context_items(items: List[ContextItem]) -> List[ContextItem]:
+    return items
 
 
 @dataclass
@@ -316,9 +323,8 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                 f"当前文字回复后还会另外发送图片{self._join_chinese_items(image_targets)}。"
             )
 
-        raw_emoji = str(reply_tool_args.get("attach_emoji") or "").strip()
-        if raw_emoji:
-            lines.append(f"当前文字回复后还会单独发送已选中的第 {raw_emoji} 号表情包，无需在正文中输出序号。")
+        if reply_tool_args.get("attach_emoji"):
+            lines.append("当前文字回复后还会单独发送一张配套表情包，无需在正文中描写表情包或输出编号。")
 
         if not lines:
             return ""
@@ -401,6 +407,14 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
             return ""
         return self._load_prompt("reply_conversation_analysis", chat_anlyze=thought).strip()
 
+    def _build_reply_intent_message(self, reply_intent: str) -> str:
+        """把本轮回复意图格式化为独立参考段。"""
+
+        intent = reply_intent.strip()
+        if not intent:
+            return ""
+        return self._load_prompt("reply_intent_guidance", reply_intent=intent).strip()
+
 
 
 
@@ -412,7 +426,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                 return "mai_replier"
         return "reply"
 
-    @defer_context_image_encoding(lambda items: items)
+    @defer_context_image_encoding(_select_context_items)
     def _build_request_messages(
         self,
         chat_history: List[LLMContextMessage],
@@ -460,8 +474,13 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
     ) -> List[ContextItem]:
         """触发 replyer 模型请求前 Hook，允许插件按 Item 改写请求。"""
 
+        runtime_manager = self._get_runtime_manager()
+        has_hook_handlers = getattr(runtime_manager, "has_hook_handlers", None)
+        if callable(has_hook_handlers) and not has_hook_handlers("maisaka.replyer.before_model_request"):
+            return request_messages
+
         try:
-            hook_result = await self._get_runtime_manager().invoke_hook(
+            hook_result = await runtime_manager.invoke_hook(
                 "maisaka.replyer.before_model_request",
                 items=serialize_prompt_items(request_messages),
                 item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,
@@ -576,12 +595,92 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         return list(generation_result.output_items)
 
     @staticmethod
-    def _serialize_generation_attempts(generation_result: LLMResponseResult) -> List[Dict[str, Any]]:
+    def _build_attempt_trace_snapshot(generation_result: LLMResponseResult) -> Optional[Dict[str, Any]]:
+        """把单次响应的 GenerationTrace 转换为可嵌入 attempt 的诊断字典。"""
+
+        trace = generation_result.generation_trace
+        if trace is None:
+            return None
+
+        from src.llm_models.request_snapshot import sanitize_diagnostic_url
+
+        return {
+            "provider": trace.provider,
+            "endpoint": sanitize_diagnostic_url(trace.endpoint),
+            "model": trace.model,
+            "response_id": trace.response_id,
+            "status": trace.status,
+            "prompt_tokens": trace.prompt_tokens,
+            "completion_tokens": trace.completion_tokens,
+            "total_tokens": trace.total_tokens,
+            "prompt_cache_hit_tokens": trace.prompt_cache_hit_tokens,
+            "prompt_cache_miss_tokens": trace.prompt_cache_miss_tokens,
+            "output_item_ids": list(trace.output_item_ids),
+        }
+
+    @classmethod
+    def _record_attempt_snapshots(
+        cls,
+        attempt_snapshots: Dict[str, Dict[str, Any]],
+        attempts: Sequence[GenerationAttempt],
+        *,
+        request_messages: Sequence[ContextItem],
+        generation_result: LLMResponseResult,
+    ) -> None:
+        """按 attempt_id 保存本轮调用的请求、原始输出和 trace 快照。"""
+
+        if not attempts:
+            return
+
+        snapshot: Dict[str, Any] = {
+            "request_items": tuple(request_messages),
+            "output_items": tuple(generation_result.output_items),
+        }
+        trace_snapshot = cls._build_attempt_trace_snapshot(generation_result)
+        if trace_snapshot is not None:
+            snapshot["trace"] = trace_snapshot
+
+        for attempt in attempts:
+            attempt_snapshots[attempt.attempt_id] = dict(snapshot)
+
+    @staticmethod
+    def _serialize_generation_attempts(
+        generation_result: LLMResponseResult,
+        attempt_snapshots: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
         """将完整 Provider 调用链转换为可进入监控详情的普通字典。"""
 
         from src.llm_models.request_snapshot import serialize_generation_attempt
 
-        return [serialize_generation_attempt(attempt) for attempt in generation_result.generation_attempts]
+        attempts = generation_result.generation_attempts
+        # 仅在多轮/多 attempt 调用时内联单次快照，单轮调用复用顶层 request_items/output_items 避免重复膨胀。
+        include_per_attempt_snapshots = bool(attempt_snapshots) and len(attempts) > 1
+        serialized: List[Dict[str, Any]] = []
+        serialized_request_cache: Dict[int, List[Dict[str, Any]]] = {}
+        serialized_output_cache: Dict[int, List[Dict[str, Any]]] = {}
+
+        for attempt in attempts:
+            payload = serialize_generation_attempt(attempt)
+            if include_per_attempt_snapshots and attempt_snapshots is not None:
+                snapshot = attempt_snapshots.get(attempt.attempt_id)
+                if snapshot is not None:
+                    req_items = snapshot["request_items"]
+                    req_cache_key = id(req_items)
+                    if req_cache_key not in serialized_request_cache:
+                        serialized_request_cache[req_cache_key] = serialize_context_items_snapshot(req_items)
+                    payload["request_items"] = serialized_request_cache[req_cache_key]
+
+                    out_items = snapshot["output_items"]
+                    out_cache_key = id(out_items)
+                    if out_cache_key not in serialized_output_cache:
+                        serialized_output_cache[out_cache_key] = serialize_context_items_snapshot(out_items)
+                    payload["output_items"] = serialized_output_cache[out_cache_key]
+
+                    if "trace" in snapshot:
+                        payload["trace"] = dict(snapshot["trace"])
+            serialized.append(payload)
+
+        return serialized
 
     async def _continue_reasoning_only_response(
         self,
@@ -678,9 +777,9 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         self, result: ReplyGenerationResult, *, stream_id: Optional[str], reply_reason: str
     ) -> None:
         """在持久化边界统一收集图片，返回给监控的数据不携带大块图片编码。"""
-        if not global_config.debug.save_maisaka_reasoning:
+        if not global_config.debug.save_maisaka_reasoning or request_snapshots_suppressed():
             return
-        if result.request_messages or result.output_items:
+        if result.request_messages or result.output_items or result.generation_attempts:
             # 同一次保存收集请求和输出图片，监控结果只保留已提交保存的图片引用。
             preview = PromptCLIVisualizer.build_prompt_preview_access(
                 result.request_messages,
@@ -695,6 +794,9 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
             result.prompt_html_uri = preview.preview_web_uri
             result.request_messages = preview.payload["request_items"]
             result.output_items = preview.payload["output_items"]
+            sanitized_attempts = preview.payload.get("generation_attempts")
+            if isinstance(sanitized_attempts, list):
+                result.generation_attempts = sanitized_attempts
 
     @staticmethod
     async def _persist_super_creative_stage(
@@ -708,7 +810,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         duration_ms: float,
     ) -> None:
         """独立保存每个阶段的模型输入与输出，保留翻译失败或 Hook 重试前的记录。"""
-        if not global_config.debug.save_maisaka_reasoning:
+        if not global_config.debug.save_maisaka_reasoning or request_snapshots_suppressed():
             return
         preview = await asyncio.to_thread(
             PromptCLIVisualizer.build_prompt_preview_access,
@@ -771,7 +873,8 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         # 文言文本身属于中文，需明确译成白话，避免通用指令将其原样返回。
         instruction = CLASSICAL_TRANSLATION_INSTRUCTION if language == "zh-classical" else TRANSLATION_INSTRUCTION
         prompt = instruction + source_text
-        items = [ContextItemBuilder().set_role(RoleType.User).add_text_content(prompt).build()]
+        items: List[ContextItem] = []
+        items.append(ContextItemBuilder().set_role(RoleType.User).add_text_content(prompt).build())
 
         async def translation_context_factory(
             _client: object, _model_info: Optional[ModelInfo] = None,
@@ -875,6 +978,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         hook_rewrite_events: List[Dict[str, str]] = []
         retry_count = 0
         all_generation_attempts = []
+        attempt_snapshots: Dict[str, Dict[str, Any]] = {}
         aggregate_prompt_tokens = 0
         aggregate_completion_tokens = 0
         aggregate_total_tokens = 0
@@ -1038,6 +1142,12 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                 aggregate_prompt_tokens += generation_result.prompt_tokens
                 aggregate_completion_tokens += generation_result.completion_tokens
                 aggregate_total_tokens += generation_result.total_tokens
+                self._record_attempt_snapshots(
+                    attempt_snapshots,
+                    generation_result.generation_attempts,
+                    request_messages=request_messages,
+                    generation_result=generation_result,
+                )
 
                 if (
                     reasoning_continuation_count == 0
@@ -1060,6 +1170,16 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                             generation_options,
                             model_name=generation_result.model_name.strip() or active_model_name,
                         ),
+                    )
+                    self._record_attempt_snapshots(
+                        attempt_snapshots,
+                        [
+                            attempt
+                            for attempt in generation_result.generation_attempts
+                            if attempt.workflow_purpose == "replyer.reasoning_continuation"
+                        ],
+                        request_messages=request_messages,
+                        generation_result=generation_result,
                     )
                     prompt_preview = PromptCLIVisualizer.build_prompt_dump_text(request_messages)
                     aggregate_prompt_tokens += generation_result.prompt_tokens
@@ -1103,6 +1223,12 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                         replace(attempt, workflow_purpose="replyer.translation", workflow_attempt=retry_count + 1)
                         for attempt in translated.generation_attempts
                     )
+                    self._record_attempt_snapshots(
+                        attempt_snapshots,
+                        translated.generation_attempts,
+                        request_messages=translation_messages,
+                        generation_result=translated,
+                    )
                     await self._persist_super_creative_stage(
                         result, stage="replyer_translation", chat_id=preview_chat_id, selection_reason=preview_reason,
                         request_messages=translation_messages, response=translated,
@@ -1130,6 +1256,12 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                     logger.error(f"Maisaka 回复器调用失败: {exc}")
                 else:
                     logger.exception("Maisaka 回复器调用失败")
+                if all_generation_attempts:
+                    failed_result = LLMResponseResult(generation_attempts=tuple(all_generation_attempts))
+                    result.generation_attempts = self._serialize_generation_attempts(
+                        failed_result,
+                        attempt_snapshots=attempt_snapshots,
+                    )
                 result.error_message = str(exc)
                 result.metrics = GenerationMetrics(
                     prompt_ms=prompt_ms,
@@ -1185,11 +1317,14 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
             if isinstance(raw_output_items, list) and raw_output_items != serialized_output_items:
                 try:
                     final_output_items = tuple(
-                        deserialize_prompt_items(
-                            raw_output_items,
-                            item_schema_version=after_response_kwargs.get("item_schema_version"),
-                            mode=ContextProtocolMode.MODEL_OUTPUT,
-                            original_items=generation_result.output_items,
+                        cast(
+                            Sequence[ModelOutputItem],
+                            deserialize_prompt_items(
+                                raw_output_items,
+                                item_schema_version=after_response_kwargs.get("item_schema_version"),
+                                mode=ContextProtocolMode.MODEL_OUTPUT,
+                                original_items=generation_result.output_items,
+                            ),
                         )
                     )
                     response_text = get_response_text(final_output_items).strip()
@@ -1331,7 +1466,10 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         generation_result.generation_attempts = tuple(all_generation_attempts)
         result.success = bool(response_text)
         result.output_items = serialize_context_items_snapshot(generation_result.output_items)
-        result.generation_attempts = self._serialize_generation_attempts(generation_result)
+        result.generation_attempts = self._serialize_generation_attempts(
+            generation_result,
+            attempt_snapshots=attempt_snapshots,
+        )
         result.completion = LLMCompletionResult(
             request_prompt=prompt_preview,
             response_text=response_text,
@@ -1400,8 +1538,11 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
             logger.warning(result.error_message)
             return await finalize(False)
 
+        elapsed_ms = result.metrics.overall_ms
+        if elapsed_ms is None:
+            raise RuntimeError("回复生成耗时缺失")
         logger.info(
-            f"回复生成完成 耗时={result.metrics.overall_ms / 1000:.2f}s "
+            f"回复生成完成 耗时={elapsed_ms / 1000:.2f}s "
             f"重生成={retry_count} 续写={reasoning_continuation_count} "
             f"已选表达={result.selected_expression_ids!r}"
         )

@@ -328,7 +328,6 @@
   color: var(--mil-on-ink);
 }
 
-
 :root[data-dashboard-style='millennium'] [data-task-board-label] > b,
 :root[data-dashboard-style='millennium'] [data-task-board-more] > b {
   font-family: var(--mil-font-mono, 'Departure Mono', monospace);
@@ -340,9 +339,26 @@
   border-color: var(--mil-lo);
 }
 
-:root[data-dashboard-style='millennium'] :is([data-task-card-foot], [data-task-row], [data-task-order] > li),
+:root[data-dashboard-style='millennium']
+  :is([data-task-card-foot], [data-task-row], [data-task-order] > li),
 :root[data-dashboard-style='millennium'] [data-task-board-list]::after {
   border-color: var(--mil-lo);
+}
+
+/* ---------- 现代桌面 ---------- */
+:root[data-dashboard-style='modern'] :is([data-task-board-label], [data-task-board-more]) > b {
+  display: none;
+}
+
+@media (min-width: 1024px) {
+  :root[data-dashboard-style='modern'] [data-task-editor-head] {
+    border-bottom-width: 1px;
+  }
+
+  :root[data-dashboard-style='modern'] [data-task-guide-step] > i,
+  :root[data-dashboard-style='modern'] [data-task-card='empty'] {
+    border-width: 1px;
+  }
 }
 
 /* ---------- 未来复古 ---------- */

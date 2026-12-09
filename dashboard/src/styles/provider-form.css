@@ -38,7 +38,9 @@
 /* 跟随模板的字段保持原位，从锁定到可填只过渡底色，不整块跳动。 */
 [data-provider-connection] [data-form-row] input,
 [data-provider-connection] [data-form-row] button[role='combobox'] {
-  transition: background-color 220ms ease-out, color 220ms ease-out;
+  transition:
+    background-color 220ms ease-out,
+    color 220ms ease-out;
 }
 
 [data-provider-locked] {
@@ -50,7 +52,9 @@
   display: inline-block;
   max-width: 6em;
   overflow: hidden;
-  transition: max-width 220ms ease-out, opacity 180ms ease-out;
+  transition:
+    max-width 220ms ease-out,
+    opacity 180ms ease-out;
 }
 
 [data-provider-template-tag='hidden'] {

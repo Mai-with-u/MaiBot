@@ -9,7 +9,9 @@ export function InspectorSection({ title, meta }: { title: ReactNode; meta?: Rea
   return (
     <div data-rows-group="true" className="flex items-center gap-2">
       <span>{title}</span>
-      {meta !== undefined && <span className="ml-auto font-mono font-normal tracking-normal">{meta}</span>}
+      {meta !== undefined && (
+        <span className="ml-auto font-normal tracking-normal tabular-nums">{meta}</span>
+      )}
     </div>
   )
 }
@@ -17,7 +19,10 @@ export function InspectorSection({ title, meta }: { title: ReactNode; meta?: Rea
 /** 检查器数据屏里的一行，行与行之间是虚线 */
 export function InspectorRow({ children, className }: { children: ReactNode; className?: string }) {
   return (
-    <div data-rows-row="true" className={cn('flex min-w-0 items-center gap-2.5 px-3 py-2 text-xs', className)}>
+    <div
+      data-rows-row="true"
+      className={cn('flex min-w-0 items-center gap-2.5 px-3 py-2 text-xs', className)}
+    >
       {children}
     </div>
   )

@@ -5,9 +5,11 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+import errno
 import json
 import os
 import shutil
+import tempfile
 import tomlkit
 import zipfile
 
@@ -79,6 +81,24 @@ def _target(bot: BotRecord, host: Path, name: str) -> Path:
     return target
 
 
+def _replace_file(source: Path, target: Path) -> None:
+    try:
+        os.replace(source, target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        descriptor, name = tempfile.mkstemp(dir=target.parent)
+        os.close(descriptor)
+        temporary = Path(name)
+        try:
+            shutil.copyfile(source, temporary)
+            os.replace(temporary, target)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        source.unlink(missing_ok=True)
+
+
 def recover_import(bot: BotRecord, host: Path) -> None:
     journal = bot.directory / "temp" / "data-import" / "transaction.json"
     if not journal.exists():
@@ -93,7 +113,7 @@ def recover_import(bot: BotRecord, host: Path) -> None:
         if entry["existed"]:
             if backup.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(backup, target)
+                _replace_file(backup, target)
         elif not staged.exists():
             target.unlink(missing_ok=True)
     journal.unlink()
@@ -188,7 +208,7 @@ def import_archive(bot: BotRecord, host: Path, service: Any, archive_path: Path,
                 if record["delete"]:
                     target.unlink()
                 else:
-                    os.replace(work / "prepared" / str(index), target)
+                    _replace_file(work / "prepared" / str(index), target)
                 job.processed_files = index + 1
                 job.progress = int(100 * job.processed_files / max(1, job.total_files))
             # 保留原始文件与清单，便于用户检查；不把旧包导入任务误报为全工作区恢复。

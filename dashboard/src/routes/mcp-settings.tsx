@@ -236,7 +236,7 @@ const MCPRootItemsEditor: FieldHookComponent = ({ value, onChange }) => {
       <div className="flex items-center justify-between gap-3">
         <div>
           <p className="text-sm font-medium">允许访问的 Roots</p>
-          <p className="text-xs text-muted-foreground">只向 MCP 服务暴露确实需要访问的目录。</p>
+          <p className="text-muted-foreground text-xs">只向 MCP 服务暴露确实需要访问的目录。</p>
         </div>
         <Button
           type="button"
@@ -249,14 +249,14 @@ const MCPRootItemsEditor: FieldHookComponent = ({ value, onChange }) => {
         </Button>
       </div>
       {roots.length === 0 ? (
-        <div className="rounded-md border border-dashed p-4 text-center text-xs text-muted-foreground">
+        <div className="text-muted-foreground rounded-md border border-dashed p-4 text-center text-xs">
           尚未暴露任何 Root。
         </div>
       ) : (
         roots.map((root, index) => (
           <div
             key={`${root.uri}-${index}`}
-            className="grid gap-2 rounded-md border bg-muted/20 p-3 md:grid-cols-[auto_1fr_1fr_auto]"
+            className="bg-muted/20 grid gap-2 rounded-md border p-3 md:grid-cols-[auto_1fr_1fr_auto]"
           >
             <Switch
               checked={root.enabled}
@@ -285,7 +285,7 @@ const MCPRootItemsEditor: FieldHookComponent = ({ value, onChange }) => {
               <Trash2 className="h-4 w-4" />
             </Button>
             {root.enabled && !root.uri.trim() && (
-              <p className="text-xs text-destructive md:col-start-3">启用的 Root 必须填写 URI</p>
+              <p className="text-destructive text-xs md:col-start-3">启用的 Root 必须填写 URI</p>
             )}
           </div>
         ))
@@ -430,15 +430,13 @@ function MCPServersBlockEditor({
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <Server className="h-5 w-5 text-muted-foreground" />
+              <Server className="text-muted-foreground h-5 w-5" />
               <CardTitle className="text-lg">MCP 服务</CardTitle>
               <Badge variant="secondary" className="text-xs">
                 {servers.length} 个
               </Badge>
             </div>
-            <CardDescription>
-              连接本地或远程工具服务，保存后即可供麦麦调用。
-            </CardDescription>
+            <CardDescription>连接本地或远程工具服务，保存后即可供麦麦调用。</CardDescription>
           </div>
           <Button type="button" size="sm" onClick={addServer}>
             <Plus className="mr-1 h-4 w-4" />
@@ -448,7 +446,7 @@ function MCPServersBlockEditor({
       </CardHeader>
       <CardContent className="space-y-3">
         {servers.length === 0 ? (
-          <div className="rounded-lg border border-dashed bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
+          <div className="bg-muted/20 text-muted-foreground rounded-lg border border-dashed px-4 py-8 text-center text-sm">
             尚未配置 MCP 服务。添加一个服务后，MaiSaka 可以调用它暴露的工具。
           </div>
         ) : (
@@ -460,8 +458,11 @@ function MCPServersBlockEditor({
             const currentStatus = runtimeStatus?.servers.find((item) => item.name === server.name)
 
             return (
-              <Card key={key} variant="flat" className="bg-muted/20">
-                <CardHeader className="space-y-3 px-4 py-3">
+              <div
+                key={key}
+                className="border-border/60 bg-muted/20 space-y-4 rounded-md border p-4"
+              >
+                <div className="space-y-3">
                   <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
                     <div className="flex min-w-0 flex-1 items-center gap-3">
                       <Switch
@@ -478,14 +479,14 @@ function MCPServersBlockEditor({
                       </div>
                       <Badge
                         variant={server.enabled ? 'default' : 'secondary'}
-                        className="shrink-0 text-[10px]"
+                        className="shrink-0 text-xs"
                       >
                         {server.enabled ? '启用' : '禁用'}
                       </Badge>
                       {currentStatus && (
                         <Badge
                           variant={currentStatus.connected ? 'secondary' : 'destructive'}
-                          className="shrink-0 text-[10px]"
+                          className="shrink-0 text-xs"
                           title={currentStatus.error || undefined}
                         >
                           {currentStatus.connected
@@ -524,7 +525,7 @@ function MCPServersBlockEditor({
                         type="button"
                         variant="ghost"
                         size="icon"
-                        className="h-8 w-8 text-destructive hover:text-destructive"
+                        className="text-destructive hover:text-destructive h-8 w-8"
                         onClick={() => removeServer(index)}
                         title="删除服务"
                       >
@@ -532,11 +533,11 @@ function MCPServersBlockEditor({
                       </Button>
                     </div>
                   </div>
-                </CardHeader>
-                <CardContent className="space-y-4 px-4 pb-4 pt-0">
+                </div>
+                <div className="space-y-4">
                   <div className="grid gap-3 md:grid-cols-[12rem_1fr]">
                     <div className="space-y-1.5">
-                      <span className="text-xs font-medium text-muted-foreground">传输方式</span>
+                      <span className="text-muted-foreground text-xs font-medium">传输方式</span>
                       <Select
                         value={server.transport}
                         onValueChange={(transport) =>
@@ -555,7 +556,7 @@ function MCPServersBlockEditor({
                     </div>
                     {server.transport === 'stdio' ? (
                       <div className="space-y-1.5">
-                        <span className="text-xs font-medium text-muted-foreground">启动命令</span>
+                        <span className="text-muted-foreground text-xs font-medium">启动命令</span>
                         <Input
                           value={server.command}
                           onChange={(event) => updateServer(index, { command: event.target.value })}
@@ -564,7 +565,7 @@ function MCPServersBlockEditor({
                       </div>
                     ) : (
                       <div className="space-y-1.5">
-                        <span className="text-xs font-medium text-muted-foreground">服务 URL</span>
+                        <span className="text-muted-foreground text-xs font-medium">服务 URL</span>
                         <Input
                           value={server.url}
                           onChange={(event) => updateServer(index, { url: event.target.value })}
@@ -577,7 +578,7 @@ function MCPServersBlockEditor({
                   {server.transport === 'stdio' ? (
                     <div className="grid gap-3 lg:grid-cols-2">
                       <div className="space-y-1.5">
-                        <span className="text-xs font-medium text-muted-foreground">命令参数</span>
+                        <span className="text-muted-foreground text-xs font-medium">命令参数</span>
                         <Textarea
                           value={server.args.join('\n')}
                           onChange={(event) =>
@@ -593,7 +594,7 @@ function MCPServersBlockEditor({
                         />
                       </div>
                       <div className="space-y-1.5">
-                        <span className="text-xs font-medium text-muted-foreground">环境变量</span>
+                        <span className="text-muted-foreground text-xs font-medium">环境变量</span>
                         <KeyValueEditor
                           value={server.env}
                           onChange={(env) => updateServer(index, { env: asStringMap(env) })}
@@ -604,7 +605,7 @@ function MCPServersBlockEditor({
                     <div className="space-y-3">
                       <div className="grid gap-3 md:grid-cols-2">
                         <div className="space-y-1.5">
-                          <span className="text-xs font-medium text-muted-foreground">
+                          <span className="text-muted-foreground text-xs font-medium">
                             认证模式
                           </span>
                           <Select
@@ -624,7 +625,7 @@ function MCPServersBlockEditor({
                         </div>
                         {server.authorization.mode === 'bearer' && (
                           <div className="space-y-1.5">
-                            <span className="text-xs font-medium text-muted-foreground">
+                            <span className="text-muted-foreground text-xs font-medium">
                               Bearer Token
                             </span>
                             <Input
@@ -639,7 +640,7 @@ function MCPServersBlockEditor({
                         )}
                       </div>
                       <div className="space-y-1.5">
-                        <span className="text-xs font-medium text-muted-foreground">
+                        <span className="text-muted-foreground text-xs font-medium">
                           请求 Headers
                         </span>
                         <KeyValueEditor
@@ -657,7 +658,7 @@ function MCPServersBlockEditor({
                   >
                     {server.transport !== 'stdio' && (
                       <div className="space-y-1.5">
-                        <span className="text-xs font-medium text-muted-foreground">
+                        <span className="text-muted-foreground text-xs font-medium">
                           HTTP 请求超时（秒）
                         </span>
                         <Input
@@ -674,7 +675,7 @@ function MCPServersBlockEditor({
                       </div>
                     )}
                     <div className="space-y-1.5">
-                      <span className="text-xs font-medium text-muted-foreground">
+                      <span className="text-muted-foreground text-xs font-medium">
                         会话读取超时（秒）
                       </span>
                       <Input
@@ -692,7 +693,7 @@ function MCPServersBlockEditor({
                   </div>
 
                   {errors.length > 0 && (
-                    <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                    <div className="border-destructive/40 bg-destructive/5 text-destructive rounded-md border px-3 py-2 text-xs">
                       {errors.join('；')}
                     </div>
                   )}
@@ -730,8 +731,8 @@ function MCPServersBlockEditor({
                       )}
                     </div>
                   )}
-                </CardContent>
-              </Card>
+                </div>
+              </div>
             )
           })
         )}
@@ -753,6 +754,7 @@ export function MCPExtensionList({
     queryKey: ['mcp-status'],
     queryFn: getMCPStatus,
     refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
   })
   const payload = config.data as Record<string, unknown> | undefined
   const fullConfig = (payload?.config ?? payload) as Record<string, unknown> | undefined
@@ -825,7 +827,7 @@ export function MCPExtensionList({
                     onEdit()
                   }
                 }}
-                className={`hover:bg-muted/55 focus-visible:bg-muted/55 relative flex cursor-pointer flex-col justify-between gap-2 py-2.5 transition-all duration-150 ease-out hover:-translate-y-0.5 hover:shadow-md focus-visible:-translate-y-0.5 focus-visible:shadow-md focus-visible:outline-none sm:min-h-0 sm:flex-row sm:items-center sm:gap-3 sm:px-2 sm:py-3 ${!enabled ? 'opacity-70' : ''}`}
+                className={`hover:bg-muted/55 focus-visible:bg-muted/55 relative flex cursor-pointer flex-col justify-between gap-2 py-2.5 transition-colors duration-150 ease-out focus-visible:outline-none sm:min-h-0 sm:flex-row sm:items-center sm:gap-3 sm:px-2 sm:py-3 ${!enabled ? 'opacity-70' : ''}`}
               >
                 <div className="flex min-w-0 items-start gap-3 sm:items-center">
                   <span
@@ -837,11 +839,11 @@ export function MCPExtensionList({
                     <div className="bg-muted flex h-12 w-12 items-center justify-center rounded-lg sm:h-10 sm:w-10">
                       <Server className="text-muted-foreground h-5 w-5" />
                     </div>
-                    <span className="text-muted-foreground text-[0.65rem] leading-none">MCP</span>
+                    <span className="text-muted-foreground text-xs leading-none">MCP</span>
                   </div>
                   <div className="min-w-0 flex-1 space-y-2 sm:space-y-1">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <h3 className="min-w-0 break-words text-sm font-medium leading-snug sm:truncate sm:text-base">
+                      <h3 className="min-w-0 text-sm leading-snug font-medium break-words sm:truncate sm:text-base">
                         {server.name}
                       </h3>
                       <Badge variant="outline" className="flex-shrink-0 text-xs">
@@ -881,6 +883,7 @@ export function MCPSettingsPage({ onBack }: { onBack?: () => void }) {
     queryKey: ['mcp-status'],
     queryFn: getMCPStatus,
     refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
   })
 
   useEffect(() => {
@@ -985,8 +988,9 @@ export function MCPSettingsPage({ onBack }: { onBack?: () => void }) {
                           ),
                           nested: nestedSchema.nested
                             ? Object.fromEntries(
-                                Object.entries(nestedSchema.nested)
-                                  .filter(([nestedKey]) => nestedKey !== 'elicitation')
+                                Object.entries(nestedSchema.nested).filter(
+                                  ([nestedKey]) => nestedKey !== 'elicitation'
+                                )
                               )
                             : undefined,
                         },
@@ -1033,9 +1037,6 @@ export function MCPSettingsPage({ onBack }: { onBack?: () => void }) {
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="min-w-0">
             <h1 className="text-xl font-bold sm:text-2xl md:text-3xl">MCP 设置</h1>
-            <p className="text-muted-foreground mt-1 text-xs sm:text-sm">
-              管理 MCP 客户端能力与服务器连接配置
-            </p>
           </div>
           <div className="flex gap-2">
             <Button

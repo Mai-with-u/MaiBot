@@ -8,10 +8,7 @@ import { MEMORY_CORRECTION_FETCH_LIMIT } from '../../constants'
 import { useMemoryCorrection } from '../useMemoryCorrection'
 import type { UseMemoryCorrectionOptions } from '../useMemoryCorrection'
 
-import type {
-  MemoryCorrectionPlanPayload,
-  MemoryRuntimeConfigPayload,
-} from '@/lib/memory-api'
+import type { MemoryCorrectionPlanPayload, MemoryRuntimeConfigPayload } from '@/lib/memory-api'
 
 const toastMock = vi.hoisted(() => vi.fn())
 
@@ -31,7 +28,7 @@ vi.mock('@/lib/memory-api', () => ({
 import * as memoryApi from '@/lib/memory-api'
 
 function makePlan(
-  overrides: Partial<MemoryCorrectionPlanPayload> = {},
+  overrides: Partial<MemoryCorrectionPlanPayload> = {}
 ): MemoryCorrectionPlanPayload {
   return {
     plan_id: 'plan-1',
@@ -73,7 +70,7 @@ function makePlan(
 }
 
 function makeRuntime(
-  overrides: Partial<MemoryRuntimeConfigPayload> = {},
+  overrides: Partial<MemoryRuntimeConfigPayload> = {}
 ): MemoryRuntimeConfigPayload {
   return {
     success: true,
@@ -117,7 +114,7 @@ async function waitForSelectedPlan(
       selectedPlanLoading: boolean
     }
   },
-  planId: string,
+  planId: string
 ) {
   await waitFor(() => {
     expect(result.current.selectedPlanId).toBe(planId)
@@ -193,9 +190,7 @@ describe('useMemoryCorrection 主路径', () => {
       await result.current.submitPreview()
     })
     expect(memoryApi.previewMemoryCorrection).not.toHaveBeenCalled()
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '缺少修正内容' }),
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '缺少修正内容' }))
 
     toastMock.mockClear()
     act(() => result.current.setRequestText('  改城市  '))
@@ -203,9 +198,7 @@ describe('useMemoryCorrection 主路径', () => {
       await result.current.submitPreview()
     })
     expect(memoryApi.previewMemoryCorrection).not.toHaveBeenCalled()
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '缺少人物定位信息' }),
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '缺少人物定位信息' }))
   })
 
   it('预览成功后选中新计划并刷新详情', async () => {
@@ -262,7 +255,7 @@ describe('useMemoryCorrection 主路径', () => {
       expect.objectContaining({
         title: '已生成记忆修正预览',
         description: '计划 plan-new 等待确认',
-      }),
+      })
     )
     expect(memoryApi.getMemoryCorrectionPlan).toHaveBeenCalledWith('plan-new')
   })
@@ -295,7 +288,7 @@ describe('useMemoryCorrection 主路径', () => {
       expect.objectContaining({
         title: '记忆修正已执行',
         description: '计划 plan-1 已写入执行结果',
-      }),
+      })
     )
   })
 
@@ -327,7 +320,7 @@ describe('useMemoryCorrection 主路径', () => {
       expect.objectContaining({
         title: '记忆修正已回滚',
         description: '计划 plan-1 的回滚结果已写入日志',
-      }),
+      })
     )
   })
 
@@ -365,7 +358,7 @@ describe('useMemoryCorrection 失败路径', () => {
     })
     const missing = renderCorrection()
     await waitFor(() =>
-      expect(missing.result.current.selectedPlanError).toBe('未能加载记忆修正计划详情'),
+      expect(missing.result.current.selectedPlanError).toBe('未能加载记忆修正计划详情')
     )
     missing.unmount()
 
@@ -383,6 +376,7 @@ describe('useMemoryCorrection 失败路径', () => {
     await waitForSelectedPlan(result, 'plan-1')
     act(() => {
       result.current.setRequestText('改')
+      result.current.setPersonLookupMode('id')
       result.current.setPersonId('p')
     })
     await act(async () => {
@@ -396,7 +390,7 @@ describe('useMemoryCorrection 失败路径', () => {
         title: '生成记忆修正预览失败',
         description: '生成记忆修正预览失败',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -406,6 +400,7 @@ describe('useMemoryCorrection 失败路径', () => {
     vi.mocked(memoryApi.getMemoryCorrectionPlan).mockRejectedValue(new Error('同步超时'))
     act(() => {
       result.current.setRequestText('改')
+      result.current.setPersonLookupMode('id')
       result.current.setPersonId('p')
     })
     await act(async () => {
@@ -417,7 +412,7 @@ describe('useMemoryCorrection 失败路径', () => {
         title: '预览已生成，但界面同步失败',
         description: '同步超时',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -432,7 +427,7 @@ describe('useMemoryCorrection 失败路径', () => {
       expect.objectContaining({
         title: '执行已完成，但界面同步未完全成功',
         description: '来源刷新失败',
-      }),
+      })
     )
     syncFail.unmount()
 
@@ -450,7 +445,7 @@ describe('useMemoryCorrection 失败路径', () => {
       expect.objectContaining({
         title: '执行记忆修正失败',
         description: '执行记忆修正失败',
-      }),
+      })
     )
     expect(failed.result.current.executingPlanId).toBe('')
   })
@@ -471,7 +466,7 @@ describe('useMemoryCorrection 失败路径', () => {
       expect.objectContaining({
         title: '执行已完成，但详情同步失败',
         description: '详情丢了',
-      }),
+      })
     )
   })
 
@@ -486,7 +481,7 @@ describe('useMemoryCorrection 失败路径', () => {
       expect.objectContaining({
         title: '回滚已完成，但界面同步未完全成功',
         description: '运行时刷新失败',
-      }),
+      })
     )
     syncFail.unmount()
 
@@ -504,7 +499,7 @@ describe('useMemoryCorrection 失败路径', () => {
       expect.objectContaining({
         title: '回滚记忆修正失败',
         description: '回滚记忆修正失败',
-      }),
+      })
     )
 
     vi.mocked(memoryApi.rollbackMemoryCorrectionPlan).mockRejectedValue('x')
@@ -516,7 +511,7 @@ describe('useMemoryCorrection 失败路径', () => {
       expect.objectContaining({
         title: '回滚记忆修正失败',
         description: '未知错误',
-      }),
+      })
     )
   })
 })

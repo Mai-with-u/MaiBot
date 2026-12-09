@@ -304,7 +304,7 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
       )}
 
       <Card className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        <CardHeader className="shrink-0 space-y-0 gap-2 border-b pb-3 sm:flex-row sm:items-center sm:justify-between">
+        <CardHeader className="shrink-0 gap-2 space-y-0 border-b pb-3 sm:flex-row sm:items-center sm:justify-between">
           <CardTitle className="sr-only">已记住的图片</CardTitle>
           <Stats stats={status?.stats} onOpenMaintenance={() => setMaintenanceOpen(true)} />
           <Select value={chatId || 'all'} onValueChange={handleChatFilterChange}>
@@ -333,7 +333,10 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
               </AlertDescription>
             </Alert>
           )}
-          <div key={`${chatId}:${offset}`} className="@container h-[60dvh] min-h-0 flex-none overflow-auto overscroll-contain pr-1 lg:h-auto lg:flex-1">
+          <div
+            key={`${chatId}:${offset}`}
+            className="@container h-[60dvh] min-h-0 flex-none overflow-auto overscroll-contain pr-1 lg:h-auto lg:flex-1"
+          >
             {loading ? (
               <div className="text-muted-foreground flex h-full items-center justify-center text-sm">
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -384,7 +387,9 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
                       <span className="min-w-0 truncate" title={`${item.width} × ${item.height}`}>
                         {item.width} × {item.height}
                       </span>
-                      <span className="shrink-0 whitespace-nowrap">{formatBytes(item.byte_size)}</span>
+                      <span className="shrink-0 whitespace-nowrap">
+                        {formatBytes(item.byte_size)}
+                      </span>
                     </div>
                   </button>
                 ))}
@@ -446,13 +451,15 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
                           alt="选中的图片记忆"
                           className={
                             isPortrait
-                              ? 'bg-muted max-h-72 w-full rounded-lg object-contain sm:max-w-[45%] sm:self-start sm:w-auto'
+                              ? 'bg-muted max-h-72 w-full rounded-lg object-contain sm:w-auto sm:max-w-[45%] sm:self-start'
                               : 'bg-muted max-h-64 w-full rounded-lg object-contain'
                           }
                         />
                         <div className={isPortrait ? 'min-w-0 flex-1 space-y-4' : 'space-y-4'}>
                           <details className="space-y-1 text-xs">
-                            <summary className="text-muted-foreground cursor-pointer">文件信息</summary>
+                            <summary className="text-muted-foreground cursor-pointer">
+                              文件信息
+                            </summary>
                             <div className="font-mono break-all">{detail.asset.content_hash}</div>
                             <div className="text-muted-foreground">
                               {detail.asset.mime_type} · {formatBytes(detail.asset.byte_size)} ·{' '}
@@ -460,184 +467,189 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
                             </div>
                           </details>
                           <section className="space-y-2">
-                    <h3 className="text-sm font-semibold">图片来自哪里</h3>
-                    {(detail.occurrences ?? []).map((occurrence) => (
-                      <div
-                        key={occurrence.occurrence_id}
-                        className="border-border/70 rounded-lg border p-3 text-xs"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <div className="font-medium">
-                              {occurrence.chat_name ||
-                                (occurrence.scope_type === 'global'
-                                  ? '全局记忆'
-                                  : '来源聊天已不可用')}
-                            </div>
-                            <div className="text-muted-foreground mt-1">
-                              {formatTime(occurrence.occurred_at)}
-                            </div>
-                            {occurrence.message_id && (
-                              <details className="text-muted-foreground mt-1 break-all">
-                                <summary className="cursor-pointer">来源记录信息</summary>
-                                消息 {occurrence.message_id} · {occurrence.component_path}
-                              </details>
-                            )}
-                          </div>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            aria-label="删除图片出现记录"
-                            onClick={() => void removeOccurrence(occurrence.occurrence_id)}
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </Button>
-                        </div>
-                      </div>
-                    ))}
-                    {(detail.occurrences ?? []).length === 0 && (
-                      <div className="text-muted-foreground text-xs">没有可见的出现记录</div>
-                    )}
-                  </section>
-                  <section className="space-y-2">
-                    <h3 className="text-sm font-semibold">麦麦记住的说明</h3>
-                    {(detail.observations ?? []).map((observation) => (
-                      <div
-                        key={observation.observation_id}
-                        className="bg-muted/35 rounded-lg p-3 text-sm"
-                      >
-                        {editingObservationId === observation.observation_id ? (
-                          <div className="space-y-2">
-                            <p className="text-muted-foreground text-xs">
-                              原说明：{observation.text}
-                            </p>
-                            <Textarea
-                              aria-label="修正后的图片说明"
-                              rows={4}
-                              value={observationText}
-                              onChange={(event) => setObservationText(event.target.value)}
-                              disabled={savingSemantic}
-                            />
-                            <p className="text-muted-foreground text-xs">
-                              本次只修改图片说明，不会自动改写关联知识。保存后请检查下方关联记忆。
-                            </p>
-                            <Button
-                              size="sm"
-                              aria-label="保存图片认知修正"
-                              disabled={savingSemantic || !observationText.trim()}
-                              onClick={() =>
-                                void saveObservation(
-                                  observation.occurrence_id,
-                                  observation.observation_id,
-                                  observationText
-                                )
-                              }
-                            >
-                              <Check className="h-4 w-4" />
-                              保存说明
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              disabled={savingSemantic}
-                              aria-label="取消修正"
-                              onClick={() => setEditingObservationId('')}
-                            >
-                              <X className="h-4 w-4" />
-                              取消
-                            </Button>
-                          </div>
-                        ) : (
-                          <>
-                            <div>{observation.text}</div>
-                            <div className="mt-2 flex items-center justify-between gap-2">
-                              <div className="text-muted-foreground text-xs">
-                                {observation.source_kind === 'model_description'
-                                  ? '自动识别'
-                                  : '人工或导入说明'}{' '}
-                                · {observation.confirm_status === 'confirmed' ? '已确认' : '待核对'}
+                            <h3 className="text-sm font-semibold">图片来自哪里</h3>
+                            {(detail.occurrences ?? []).map((occurrence) => (
+                              <div
+                                key={occurrence.occurrence_id}
+                                className="border-border/70 rounded-lg border p-3 text-xs"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div>
+                                    <div className="font-medium">
+                                      {occurrence.chat_name ||
+                                        (occurrence.scope_type === 'global'
+                                          ? '全局记忆'
+                                          : '来源聊天已不可用')}
+                                    </div>
+                                    <div className="text-muted-foreground mt-1">
+                                      {formatTime(occurrence.occurred_at)}
+                                    </div>
+                                    {occurrence.message_id && (
+                                      <details className="text-muted-foreground mt-1 break-all">
+                                        <summary className="cursor-pointer">来源记录信息</summary>
+                                        消息 {occurrence.message_id} · {occurrence.component_path}
+                                      </details>
+                                    )}
+                                  </div>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label="删除图片出现记录"
+                                    onClick={() => void removeOccurrence(occurrence.occurrence_id)}
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </Button>
+                                </div>
                               </div>
-                              <div className="flex gap-1">
-                                {observation.confirm_status !== 'confirmed' && (
+                            ))}
+                            {(detail.occurrences ?? []).length === 0 && (
+                              <div className="text-muted-foreground text-xs">
+                                没有可见的出现记录
+                              </div>
+                            )}
+                          </section>
+                          <section className="space-y-2">
+                            <h3 className="text-sm font-semibold">麦麦记住的说明</h3>
+                            {(detail.observations ?? []).map((observation) => (
+                              <div
+                                key={observation.observation_id}
+                                className="bg-muted/35 rounded-lg p-3 text-sm"
+                              >
+                                {editingObservationId === observation.observation_id ? (
+                                  <div className="space-y-2">
+                                    <p className="text-muted-foreground text-xs">
+                                      原说明：{observation.text}
+                                    </p>
+                                    <Textarea
+                                      aria-label="修正后的图片说明"
+                                      rows={4}
+                                      value={observationText}
+                                      onChange={(event) => setObservationText(event.target.value)}
+                                      disabled={savingSemantic}
+                                    />
+                                    <p className="text-muted-foreground text-xs">
+                                      本次只修改图片说明，不会自动改写关联知识。保存后请检查下方关联记忆。
+                                    </p>
+                                    <Button
+                                      size="sm"
+                                      aria-label="保存图片认知修正"
+                                      disabled={savingSemantic || !observationText.trim()}
+                                      onClick={() =>
+                                        void saveObservation(
+                                          observation.occurrence_id,
+                                          observation.observation_id,
+                                          observationText
+                                        )
+                                      }
+                                    >
+                                      <Check className="h-4 w-4" />
+                                      保存说明
+                                    </Button>
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      disabled={savingSemantic}
+                                      aria-label="取消修正"
+                                      onClick={() => setEditingObservationId('')}
+                                    >
+                                      <X className="h-4 w-4" />
+                                      取消
+                                    </Button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <div>{observation.text}</div>
+                                    <div className="mt-2 flex items-center justify-between gap-2">
+                                      <div className="text-muted-foreground text-xs">
+                                        {observation.source_kind === 'model_description'
+                                          ? '自动识别'
+                                          : '人工或导入说明'}{' '}
+                                        ·{' '}
+                                        {observation.confirm_status === 'confirmed'
+                                          ? '已确认'
+                                          : '待核对'}
+                                      </div>
+                                      <div className="flex gap-1">
+                                        {observation.confirm_status !== 'confirmed' && (
+                                          <Button
+                                            variant="ghost"
+                                            size="sm"
+                                            disabled={savingSemantic}
+                                            onClick={() =>
+                                              void saveObservation(
+                                                observation.occurrence_id,
+                                                observation.observation_id,
+                                                observation.text
+                                              )
+                                            }
+                                          >
+                                            <Check className="mr-1 h-3.5 w-3.5" />
+                                            说明正确
+                                          </Button>
+                                        )}
+                                        <Button
+                                          variant="ghost"
+                                          size="sm"
+                                          onClick={() => {
+                                            setEditingObservationId(observation.observation_id)
+                                            setObservationText(observation.text)
+                                          }}
+                                        >
+                                          <Pencil className="mr-1 h-3.5 w-3.5" />
+                                          说明有误
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            ))}
+                            {(detail.observations ?? []).length === 0 && (
+                              <div className="text-muted-foreground text-xs">
+                                这张图片还没有说明。识别完成后会显示在这里。
+                              </div>
+                            )}
+                          </section>
+                          <section className="space-y-2">
+                            <h3 className="text-sm font-semibold">关联记忆</h3>
+                            {(detail.links ?? []).map((link) => (
+                              <div
+                                key={link.link_id}
+                                className="border-border/70 rounded-lg border p-3 text-sm"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div>
+                                    <div>{link.memory?.content ?? '关联内容暂时无法读取'}</div>
+                                    <details className="text-muted-foreground mt-1 text-xs">
+                                      <summary className="cursor-pointer">关联记录信息</summary>
+                                      {link.link_kind} · {link.target_type}
+                                      <p>{link.target_id}</p>
+                                    </details>
+                                    {link.evidence_json && (
+                                      <details className="mt-2 text-xs">
+                                        <summary>关联证据</summary>
+                                        <pre className="break-all whitespace-pre-wrap">
+                                          {link.evidence_json}
+                                        </pre>
+                                      </details>
+                                    )}
+                                  </div>
                                   <Button
                                     variant="ghost"
                                     size="sm"
-                                    disabled={savingSemantic}
-                                    onClick={() =>
-                                      void saveObservation(
-                                        observation.occurrence_id,
-                                        observation.observation_id,
-                                        observation.text
-                                      )
-                                    }
+                                    aria-label="删除图片记忆关联"
+                                    onClick={() => void removeLink(link.link_id)}
                                   >
-                                    <Check className="mr-1 h-3.5 w-3.5" />
-                                    说明正确
+                                    <Link2Off className="h-4 w-4" />
+                                    取消关联
                                   </Button>
-                                )}
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  onClick={() => {
-                                    setEditingObservationId(observation.observation_id)
-                                    setObservationText(observation.text)
-                                  }}
-                                >
-                                  <Pencil className="mr-1 h-3.5 w-3.5" />
-                                  说明有误
-                                </Button>
+                                </div>
                               </div>
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    ))}
-                    {(detail.observations ?? []).length === 0 && (
-                      <div className="text-muted-foreground text-xs">
-                        这张图片还没有说明。识别完成后会显示在这里。
-                      </div>
-                    )}
-                  </section>
-                  <section className="space-y-2">
-                    <h3 className="text-sm font-semibold">关联记忆</h3>
-                    {(detail.links ?? []).map((link) => (
-                      <div
-                        key={link.link_id}
-                        className="border-border/70 rounded-lg border p-3 text-sm"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <div>{link.memory?.content ?? '关联内容暂时无法读取'}</div>
-                            <details className="text-muted-foreground mt-1 text-xs">
-                              <summary className="cursor-pointer">关联记录信息</summary>
-                              {link.link_kind} · {link.target_type}
-                              <p>{link.target_id}</p>
-                            </details>
-                            {link.evidence_json && (
-                              <details className="mt-2 text-xs">
-                                <summary>关联证据</summary>
-                                <pre className="break-all whitespace-pre-wrap">
-                                  {link.evidence_json}
-                                </pre>
-                              </details>
+                            ))}
+                            {(detail.links ?? []).length === 0 && (
+                              <div className="text-muted-foreground text-xs">暂无关联记忆</div>
                             )}
-                          </div>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            aria-label="删除图片记忆关联"
-                            onClick={() => void removeLink(link.link_id)}
-                          >
-                            <Link2Off className="h-4 w-4" />
-                            取消关联
-                          </Button>
-                        </div>
-                      </div>
-                    ))}
-                    {(detail.links ?? []).length === 0 && (
-                      <div className="text-muted-foreground text-xs">暂无关联记忆</div>
-                    )}
-                  </section>
+                          </section>
                         </div>
                       </div>
                     </>
@@ -660,7 +672,9 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
         <DialogContent className="max-h-[85vh] [--dialog-width:64rem]">
           <DialogHeader>
             <DialogTitle>图片记忆高级维护</DialogTitle>
-            <DialogDescription className="sr-only">历史图片回填、失败任务与索引诊断。</DialogDescription>
+            <DialogDescription className="sr-only">
+              历史图片回填、失败任务与索引诊断。
+            </DialogDescription>
           </DialogHeader>
           <DialogBody>
             <ImageMaintenancePanel status={status} onRefresh={loadPage} />

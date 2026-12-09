@@ -1,9 +1,20 @@
+import { ChevronRight } from 'lucide-react'
 import { useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { BoardModule, BoardRule, BoardScreen } from '@/components/ui/board'
+import { MotionCollapse } from '@/components/motion'
+import { BoardGrid, BoardModule, BoardRule, BoardScreen } from '@/components/ui/board'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
+import { cn } from '@/lib/utils'
 
 import {
   costPerMillionTokens,
@@ -144,14 +155,21 @@ export function DetailSection({
   return (
     <>
       <BoardRule code="DETAIL">
-        <span data-board-label="true">{t('statisticsPage.sections.breakdowns')}</span>
-        <label className="flex items-center gap-1.5 text-xs">
-          <input
-            type="checkbox"
+        <span data-board-label="true" className="shrink-0 whitespace-nowrap">
+          {t('statisticsPage.sections.breakdowns')}
+        </span>
+        <label
+          htmlFor="stats-hide-embedding"
+          data-stats-toggle-pill="true"
+          className="border-border/70 bg-muted/45 text-foreground hover:bg-muted/75 inline-flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-colors"
+        >
+          <Checkbox
+            id="stats-hide-embedding"
+            size="sm"
             checked={hideEmbedding}
-            onChange={(event) => setHideEmbedding(event.target.checked)}
+            onCheckedChange={(checked) => setHideEmbedding(checked === true)}
           />
-          {t('statisticsPage.detail.hideEmbedding')}
+          <span>{t('statisticsPage.detail.hideEmbedding')}</span>
         </label>
         <OptionSwitch
           label={t('statisticsPage.detail.columnGroups')}
@@ -164,9 +182,8 @@ export function DetailSection({
           multiple={groups}
         />
       </BoardRule>
-      <div data-stats-tables="true">
+      <BoardGrid>
         <DetailTable
-          id="primary"
           initialDimension="models"
           period={period}
           locale={locale}
@@ -174,22 +191,12 @@ export function DetailSection({
           hideEmbedding={hideEmbedding}
           filterRequest={filterRequest}
         />
-        <DetailTable
-          id="secondary"
-          initialDimension="modules"
-          period={period}
-          locale={locale}
-          groups={groups}
-          hideEmbedding={hideEmbedding}
-          filterRequest={null}
-        />
-      </div>
+      </BoardGrid>
     </>
   )
 }
 
 function DetailTable({
-  id,
   initialDimension,
   period,
   locale,
@@ -197,7 +204,6 @@ function DetailTable({
   hideEmbedding,
   filterRequest,
 }: {
-  id: string
   initialDimension: DetailDimension
   period: DetailedStatisticsPeriod
   locale: string
@@ -218,7 +224,11 @@ function DetailTable({
   // 收到新的筛选请求时在渲染期同步状态，避免先渲染旧筛选再闪一下
   if (filterRequest && filterRequest.seq !== handledSeq) {
     setHandledSeq(filterRequest.seq)
-    setState((current) => ({ ...current, dimension: filterRequest.dimension, query: filterRequest.name }))
+    setState((current) => ({
+      ...current,
+      dimension: filterRequest.dimension,
+      query: filterRequest.name,
+    }))
     setExpanded(new Set())
   }
 
@@ -226,7 +236,9 @@ function DetailTable({
   const rows = useMemo(() => {
     const keyword = state.query.trim().toLowerCase()
     const filtered = allRows.filter(
-      (row) => (!hideEmbedding || !row.is_embedding) && (!keyword || row.name.toLowerCase().includes(keyword))
+      (row) =>
+        (!hideEmbedding || !row.is_embedding) &&
+        (!keyword || row.name.toLowerCase().includes(keyword))
     )
     return [...filtered].sort((left, right) => {
       const a = sortValue(left, state.sortKey)
@@ -239,13 +251,14 @@ function DetailTable({
     })
   }, [allRows, hideEmbedding, state.query, state.sortKey, state.ascending])
 
-  const maxima = useMemo(
-    () => ({
-      requests: Math.max(0, ...allRows.map((row) => row.request_count)),
-      cost: Math.max(0, ...allRows.map((row) => row.total_cost)),
-    }),
-    [allRows]
-  )
+  const filteredChats = useMemo(() => {
+    const keyword = state.query.trim().toLowerCase()
+    return period.chats
+      .filter((chat) => !keyword || chat.name.toLowerCase().includes(keyword))
+      .sort((a, b) => b.message_count - a.message_count)
+  }, [period.chats, state.query])
+
+  const maxCost = useMemo(() => Math.max(0, ...allRows.map((row) => row.total_cost)), [allRows])
   const totalCost = allRows.reduce((sum, row) => sum + row.total_cost, 0)
   const columns = COLUMNS.filter((column) => column.group === null || groups.has(column.group))
 
@@ -271,15 +284,15 @@ function DetailTable({
 
   return (
     <BoardModule
-      code={id === 'primary' ? 'TABLE A' : 'TABLE B'}
+      code="TABLE"
       title={t(`statisticsPage.breakdowns.${state.dimension}`)}
       span={12}
       spanNarrow={12}
-      tone={id === 'primary' ? 0 : 1}
+      tone={0}
       actions={
         <span data-board-label="true">
           {t('statisticsPage.detail.rowCount', {
-            shown: state.dimension === 'chats' ? period.chats.length : rows.length,
+            shown: state.dimension === 'chats' ? filteredChats.length : rows.length,
             total: state.dimension === 'chats' ? period.chats.length : allRows.length,
           })}
         </span>
@@ -294,25 +307,26 @@ function DetailTable({
               setState((current) => ({ ...current, dimension }))
               setExpanded(new Set())
             }}
-            options={DIMENSIONS.map((value) => ({ value, label: t(`statisticsPage.breakdowns.${value}`) }))}
+            options={DIMENSIONS.map((value) => ({
+              value,
+              label: t(`statisticsPage.breakdowns.${value}`),
+            }))}
           />
-          {(
-            <Input
-              value={state.query}
-              onChange={(event) => setState((current) => ({ ...current, query: event.target.value }))}
-              placeholder={t('statisticsPage.detail.search')}
-              aria-label={t('statisticsPage.detail.search')}
-              className="h-8 w-52"
-            />
-          )}
+          <Input
+            value={state.query}
+            onChange={(event) => setState((current) => ({ ...current, query: event.target.value }))}
+            placeholder={t('statisticsPage.detail.search')}
+            aria-label={t('statisticsPage.detail.search')}
+            className="h-8 w-52"
+          />
         </div>
         {state.dimension === 'chats' ? (
-          <ChatRows period={period} locale={locale} query={state.query} />
+          <ChatRows chats={filteredChats} locale={locale} />
         ) : rows.length === 0 ? (
           <EmptyState />
         ) : (
-          <div data-stats-table-wrap="true">
-            <Table className="min-w-[760px]">
+          <div data-stats-table-wrap="true" className="overflow-x-auto">
+            <Table className="w-full min-w-[700px]">
               <TableHeader>
                 <TableRow>
                   {columns.map((column) => {
@@ -322,9 +336,13 @@ function DetailTable({
                         key={column.key}
                         data-sticky-name={column.key === 'name' ? 'true' : undefined}
                         aria-sort={active ? (state.ascending ? 'ascending' : 'descending') : 'none'}
-                        className="whitespace-nowrap"
+                        className="px-3 whitespace-nowrap"
                       >
-                        <button type="button" className="inline-flex items-center gap-1" onClick={() => sortBy(column.key)}>
+                        <button
+                          type="button"
+                          className="inline-flex cursor-pointer items-center gap-1"
+                          onClick={() => sortBy(column.key)}
+                        >
                           {t(`statisticsPage.columns.${column.key}`)}
                           {active && <span aria-hidden="true">{state.ascending ? '▲' : '▼'}</span>}
                         </button>
@@ -344,7 +362,7 @@ function DetailTable({
                       index={allRows.indexOf(row)}
                       columns={columns}
                       open={open}
-                      maxima={maxima}
+                      maxCost={maxCost}
                       totalCost={totalCost}
                       locale={locale}
                       onToggle={() =>
@@ -362,7 +380,11 @@ function DetailTable({
               <tfoot>
                 <TableRow>
                   {columns.map((column) => (
-                    <TableCell key={column.key} data-sticky-name={column.key === 'name' ? 'true' : undefined} className="font-semibold">
+                    <TableCell
+                      key={column.key}
+                      data-sticky-name={column.key === 'name' ? 'true' : undefined}
+                      className="px-3 font-semibold whitespace-nowrap tabular-nums"
+                    >
                       {footerCell(column.key, totals, rows.length, locale, t)}
                     </TableCell>
                   ))}
@@ -378,7 +400,15 @@ function DetailTable({
 
 function footerCell(
   key: SortKey,
-  totals: { requests: number; tokens: number; cost: number; hit: number; miss: number; attempts: number; failures: number },
+  totals: {
+    requests: number
+    tokens: number
+    cost: number
+    hit: number
+    miss: number
+    attempts: number
+    failures: number
+  },
   count: number,
   locale: string,
   t: (key: string, options?: Record<string, unknown>) => string
@@ -391,7 +421,9 @@ function footerCell(
     case 'tokens':
       return formatNumber(totals.tokens, locale)
     case 'cacheRate':
-      return totals.hit + totals.miss > 0 ? formatPercent(totals.hit / (totals.hit + totals.miss)) : 'N/A'
+      return totals.hit + totals.miss > 0
+        ? formatPercent(totals.hit / (totals.hit + totals.miss))
+        : 'N/A'
     case 'cost':
       return formatCurrency(totals.cost, locale)
     case 'failureRate':
@@ -401,7 +433,9 @@ function footerCell(
       return unit === null ? 'N/A' : formatCurrency(unit, locale)
     }
     case 'costPerCall':
-      return totals.requests > 0 ? formatCurrency((totals.cost / totals.requests) * 1000, locale) : 'N/A'
+      return totals.requests > 0
+        ? formatCurrency((totals.cost / totals.requests) * 1000, locale)
+        : 'N/A'
     default:
       return ''
   }
@@ -420,7 +454,7 @@ function DetailRow({
   index,
   columns,
   open,
-  maxima,
+  maxCost,
   totalCost,
   locale,
   onToggle,
@@ -429,7 +463,7 @@ function DetailRow({
   index: number
   columns: Column[]
   open: boolean
-  maxima: { requests: number; cost: number }
+  maxCost: number
   totalCost: number
   locale: string
   onToggle: () => void
@@ -440,22 +474,30 @@ function DetailRow({
   const cells: Record<SortKey, ReactNode> = {
     name: (
       <span className="inline-flex items-center gap-2">
+        <ChevronRight
+          aria-hidden="true"
+          className={cn(
+            'text-muted-foreground/70 size-3.5 shrink-0 transition-transform duration-150',
+            open && 'text-foreground rotate-90'
+          )}
+        />
         <Swatch color={seriesColor(index)} />
-        <span className="max-w-64 truncate font-medium" title={row.name}>
+        <span className="max-w-48 truncate font-medium xl:max-w-60" title={row.name}>
           {row.name}
         </span>
-        {row.is_embedding && <span className="text-muted-foreground text-xs">{t('statisticsPage.detail.embeddingTag')}</span>}
+        {row.is_embedding && (
+          <span className="text-muted-foreground text-xs">
+            {t('statisticsPage.detail.embeddingTag')}
+          </span>
+        )}
         {!row.is_embedding && row.total_cost === 0 && row.request_count > 0 && (
-          <span className="text-muted-foreground text-xs">{t('statisticsPage.detail.freeTag')}</span>
+          <span className="text-muted-foreground text-xs">
+            {t('statisticsPage.detail.freeTag')}
+          </span>
         )}
       </span>
     ),
-    requests: (
-      <>
-        <span className="tabular-nums">{formatNumber(row.request_count, locale)}</span>
-        <MiniBar ratio={maxima.requests > 0 ? row.request_count / maxima.requests : 0} />
-      </>
-    ),
+    requests: <span className="tabular-nums">{formatNumber(row.request_count, locale)}</span>,
     tokens: (
       <>
         <span className="tabular-nums">{formatNumber(row.total_tokens, locale)}</span>
@@ -468,21 +510,25 @@ function DetailRow({
       row.cache_hit_rate === null ? (
         <span className="text-muted-foreground">N/A</span>
       ) : (
-        <>
-          <span className="tabular-nums">{formatPercent(row.cache_hit_rate)}</span>
-          <MiniBar ratio={row.cache_hit_rate} alert={row.cache_hit_rate < 0.3} />
-        </>
+        <span
+          className="tabular-nums"
+          data-stats-alert-text={row.cache_hit_rate < 0.3 ? 'true' : undefined}
+        >
+          {formatPercent(row.cache_hit_rate)}
+        </span>
       ),
     cost:
       row.total_cost === 0 ? (
         <span className="text-muted-foreground tabular-nums">{formatCurrency(0, locale)}</span>
       ) : (
         <>
-          <span className="font-semibold tabular-nums">{formatCurrency(row.total_cost, locale)}</span>
+          <span className="font-semibold tabular-nums">
+            {formatCurrency(row.total_cost, locale)}
+          </span>
           <span className="text-muted-foreground ml-1.5 text-xs tabular-nums">
             {formatPercent(totalCost > 0 ? row.total_cost / totalCost : null)}
           </span>
-          <MiniBar ratio={maxima.cost > 0 ? row.total_cost / maxima.cost : 0} />
+          <MiniBar ratio={maxCost > 0 ? row.total_cost / maxCost : 0} />
         </>
       ),
     failureRate:
@@ -497,7 +543,9 @@ function DetailRow({
             {formatPercent(rate)}
           </span>
           <div className="text-muted-foreground text-xs tabular-nums">
-            {t('statisticsPage.detail.failureCount', { value: formatNumber(row.failure_count ?? 0, locale) })}
+            {t('statisticsPage.detail.failureCount', {
+              value: formatNumber(row.failure_count ?? 0, locale),
+            })}
           </div>
         </>
       ),
@@ -506,10 +554,14 @@ function DetailRow({
         {row.avg_time_cost.toFixed(1)}s ± {row.std_time_cost.toFixed(1)}
       </span>
     ),
-    unitCost: <span className="tabular-nums">{unit === null ? 'N/A' : formatCurrency(unit, locale)}</span>,
+    unitCost: (
+      <span className="tabular-nums">{unit === null ? 'N/A' : formatCurrency(unit, locale)}</span>
+    ),
     costPerCall: (
       <span className="tabular-nums">
-        {row.request_count > 0 ? formatCurrency((row.total_cost / row.request_count) * 1000, locale) : 'N/A'}
+        {row.request_count > 0
+          ? formatCurrency((row.total_cost / row.request_count) * 1000, locale)
+          : 'N/A'}
       </span>
     ),
     callsPerReply: (
@@ -531,7 +583,7 @@ function DetailRow({
           <TableCell
             key={column.key}
             data-sticky-name={column.key === 'name' ? 'true' : undefined}
-            className="whitespace-nowrap"
+            className="px-3 whitespace-nowrap"
           >
             {column.generationOnly && row.is_embedding ? (
               <span className="text-muted-foreground">—</span>
@@ -541,56 +593,59 @@ function DetailRow({
           </TableCell>
         ))}
       </TableRow>
-      {open && (
-        <TableRow>
-          <TableCell colSpan={columns.length}>
-            <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-6">
-              {[
-                [t('statisticsPage.table.inputTokens'), formatNumber(row.input_tokens, locale)],
-                [t('statisticsPage.table.outputTokens'), formatNumber(row.output_tokens, locale)],
-                [t('statisticsPage.table.cacheHitTokens'), formatNumber(row.cache_hit_tokens, locale)],
-                [t('statisticsPage.table.cacheMissTokens'), formatNumber(row.cache_miss_tokens, locale)],
-                [
-                  t('statisticsPage.table.tokensPerCall'),
-                  row.avg_tokens_per_call === null ? 'N/A' : formatNumber(row.avg_tokens_per_call, locale),
-                ],
-                [
-                  t('statisticsPage.detail.attemptsFailures'),
-                  row.attempt_count === null
-                    ? 'N/A'
-                    : `${formatNumber(row.failure_count ?? 0, locale)} / ${formatNumber(row.attempt_count, locale)}`,
-                ],
-              ].map(([label, value]) => (
-                <div key={label}>
-                  <dt className="text-muted-foreground">{label}</dt>
-                  <dd className="mt-0.5 text-sm tabular-nums">{value}</dd>
-                </div>
-              ))}
-            </dl>
-          </TableCell>
-        </TableRow>
-      )}
+      <tr
+        aria-hidden={!open}
+        className={open ? 'border-border/60 bg-muted/20 border-b' : 'border-0'}
+      >
+        <td colSpan={columns.length} className="p-0">
+          <MotionCollapse open={open}>
+            <div className="px-4 py-3">
+              <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-6">
+                {[
+                  [t('statisticsPage.table.inputTokens'), formatNumber(row.input_tokens, locale)],
+                  [t('statisticsPage.table.outputTokens'), formatNumber(row.output_tokens, locale)],
+                  [
+                    t('statisticsPage.table.cacheHitTokens'),
+                    formatNumber(row.cache_hit_tokens, locale),
+                  ],
+                  [
+                    t('statisticsPage.table.cacheMissTokens'),
+                    formatNumber(row.cache_miss_tokens, locale),
+                  ],
+                  [
+                    t('statisticsPage.table.tokensPerCall'),
+                    row.avg_tokens_per_call === null
+                      ? 'N/A'
+                      : formatNumber(row.avg_tokens_per_call, locale),
+                  ],
+                  [
+                    t('statisticsPage.detail.attemptsFailures'),
+                    row.attempt_count === null
+                      ? 'N/A'
+                      : `${formatNumber(row.failure_count ?? 0, locale)} / ${formatNumber(row.attempt_count, locale)}`,
+                  ],
+                ].map(([label, value]) => (
+                  <div key={label}>
+                    <dt className="text-muted-foreground">{label}</dt>
+                    <dd className="mt-0.5 text-sm font-medium whitespace-nowrap tabular-nums">
+                      {value}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          </MotionCollapse>
+        </td>
+      </tr>
     </>
   )
 }
 
-function ChatRows({
-  period,
-  locale,
-  query,
-}: {
-  period: DetailedStatisticsPeriod
-  locale: string
-  query: string
-}) {
+function ChatRows({ chats, locale }: { chats: DetailedStatisticsPeriod['chats']; locale: string }) {
   const { t } = useTranslation()
-  const keyword = query.trim().toLowerCase()
-  const chats = period.chats
-    .filter((chat) => !keyword || chat.name.toLowerCase().includes(keyword))
-    .sort((a, b) => b.message_count - a.message_count)
   if (chats.length === 0) return <EmptyState />
   return (
-    <div data-stats-table-wrap="true">
+    <div data-stats-table-wrap="true" className="overflow-x-auto">
       <Table>
         <TableHeader>
           <TableRow>
@@ -601,8 +656,12 @@ function ChatRows({
         <TableBody>
           {chats.map((chat) => (
             <TableRow key={chat.name}>
-              <TableCell className="break-words font-medium [overflow-wrap:anywhere]">{chat.name}</TableCell>
-              <TableCell className="text-right tabular-nums">{formatNumber(chat.message_count, locale)}</TableCell>
+              <TableCell className="font-medium [overflow-wrap:anywhere] break-words">
+                {chat.name}
+              </TableCell>
+              <TableCell className="text-right tabular-nums">
+                {formatNumber(chat.message_count, locale)}
+              </TableCell>
             </TableRow>
           ))}
         </TableBody>

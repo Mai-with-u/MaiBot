@@ -60,6 +60,7 @@ vi.mock('@/lib/system-api', () => ({
   getLocalCacheImages: vi.fn(),
   getLocalCacheLogDirectories: vi.fn(),
   getLocalCacheStats: vi.fn(),
+  previewLocalCacheDatabaseCleanup: vi.fn(),
   vacuumLocalCacheDatabase: vi.fn(),
 }))
 
@@ -315,6 +316,10 @@ beforeEach(() => {
     (target, relativePath) => `/preview/${target}/${relativePath}`
   )
   vi.mocked(systemApi.cleanupLocalCache).mockResolvedValue(makeCleanupResult())
+  vi.mocked(systemApi.previewLocalCacheDatabaseCleanup).mockResolvedValue({
+    total_records: 0,
+    per_table: { messages: 0 },
+  })
   vi.mocked(systemApi.deleteLocalCacheImage).mockResolvedValue(makeCleanupResult())
   vi.mocked(systemApi.deleteLocalCacheImagesByDateRange).mockResolvedValue(makeCleanupResult())
   vi.mocked(systemApi.deleteLocalCacheImagesOlderThanRecentDays).mockResolvedValue(
@@ -648,11 +653,15 @@ describe('LocalCacheTab 特征化', () => {
     expect(screen.getByText('空')).toBeInTheDocument()
 
     // 空目录行的清理按钮不可用
-    const emptyRow = screen.getByText('/app/logs/app').closest('.rounded-md') as HTMLElement
+    const emptyRow = screen
+      .getByText('/app/logs/app')
+      .closest('[data-log-directory-row="true"]') as HTMLElement
     expect(within(emptyRow).getByRole('button', { name: '清理' })).toBeDisabled()
 
     // 根目录行确认清理后按相对路径调用接口
-    const rootRow = screen.getByText('/app/logs').closest('.rounded-md') as HTMLElement
+    const rootRow = screen
+      .getByText('/app/logs')
+      .closest('[data-log-directory-row="true"]') as HTMLElement
     await user.click(within(rootRow).getByRole('button', { name: '清理' }))
     const alert = await screen.findByRole('alertdialog')
     expect(within(alert).getByText('确认清理logs？')).toBeInTheDocument()
@@ -986,6 +995,67 @@ describe('LocalCacheTab 特征化', () => {
         database_mode: 'all',
         older_than_days: undefined,
         vacuum_after_cleanup: true,
+      })
+    )
+  })
+
+  it('数据库清理：按天预览为 0 时提示覆盖全部记录，有可删行时展示预计删除条数', async () => {
+    vi.mocked(systemApi.previewLocalCacheDatabaseCleanup).mockResolvedValue({
+      total_records: 0,
+      per_table: { mai_messages: 0 },
+    })
+    const user = userEvent.setup({ pointerEventsCheck: 0 })
+    await renderTab()
+    await screen.findByText('messages')
+
+    await user.click(screen.getByRole('button', { name: '清理记录' }))
+    const alert = await screen.findByRole('alertdialog')
+    expect(within(alert).queryByText(/本次清理将删除 0 条数据/)).not.toBeInTheDocument()
+
+    await user.click(within(alert).getAllByRole('checkbox')[1])
+
+    expect(await within(alert).findByText(/本次清理将删除 0 条数据/)).toBeInTheDocument()
+    expect(within(alert).getByText(/保留最近 90 天覆盖了全部现有记录/)).toBeInTheDocument()
+    expect(systemApi.previewLocalCacheDatabaseCleanup).toHaveBeenCalledWith(['messages'], {
+      database_mode: 'older_than_days',
+      older_than_days: 90,
+    })
+
+    vi.mocked(systemApi.previewLocalCacheDatabaseCleanup).mockResolvedValue({
+      total_records: 42,
+      per_table: { mai_messages: 42 },
+    })
+    await user.click(within(alert).getAllByRole('checkbox')[1])
+    await user.click(within(alert).getAllByRole('checkbox')[1])
+
+    expect(await within(alert).findByText(/预计删除 42 条记录/)).toBeInTheDocument()
+    expect(within(alert).queryByText(/本次清理将删除 0 条数据/)).not.toBeInTheDocument()
+  })
+
+  it('数据库清理完成时 toast 展示各表删除行数', async () => {
+    vi.mocked(systemApi.cleanupLocalCache).mockResolvedValue(
+      makeCleanupResult({
+        target: 'database_logs',
+        message: '数据库记录已清理',
+        removed_files: 0,
+        removed_bytes: 0,
+        removed_records: 42,
+        removed_by_table: { mai_messages: 40, model_task_usage: 2 },
+      })
+    )
+    const user = userEvent.setup()
+    await renderTab()
+    await screen.findByText('messages')
+
+    await user.click(screen.getByRole('button', { name: '清理记录' }))
+    const alert = await screen.findByRole('alertdialog')
+    await user.click(within(alert).getAllByRole('checkbox')[1])
+    await user.click(within(alert).getByRole('button', { name: '确认清理' }))
+
+    await waitFor(() =>
+      expect(toastMock).toHaveBeenCalledWith({
+        title: '数据库记录已清理',
+        description: '移除 42 条记录（mai_messages 40 条，model_task_usage 2 条）。',
       })
     )
   })

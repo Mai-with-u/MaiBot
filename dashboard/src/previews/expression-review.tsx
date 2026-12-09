@@ -4,7 +4,13 @@ import { Download, Plus } from 'lucide-react'
 import { ChatScopeFilterPanel } from '@/components/chat-scope-filter-panel'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { SwitchField } from '@/components/ui/switch'
 import {
   DataBrowserHeader,
@@ -115,9 +121,13 @@ export function ExpressionReview() {
               trailing: <ExpressionScopeStatus enableLearning="on" useExpression="on" />,
             }))}
             footer={
-              <label className="flex items-center justify-between gap-2 text-xs">
+              <label
+                htmlFor="expression-review-legacy"
+                className="flex items-center justify-between gap-2 text-xs"
+              >
                 显示旧格式
                 <Checkbox
+                  id="expression-review-legacy"
                   size="sm"
                   checked={legacy}
                   onCheckedChange={(value) => setLegacy(value === true)}

@@ -2,19 +2,8 @@ import { useCallback, useMemo, useState, type CSSProperties, type ReactNode } fr
 import { ChevronDown, ChevronUp, CircleAlert, Plus, Trash2 } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from '@/components/ui/tooltip'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { DynamicConfigForm } from '@/components/dynamic-form/DynamicConfigForm'
 import { useInConfigSectionDialog } from '@/components/dynamic-form/config-section-dialog-context'
 import { fieldTitleClassName } from '@/components/dynamic-form/fieldStyle'
@@ -29,8 +18,10 @@ import type { ConfigSchema, FieldSchema } from '@/types/config-schema'
  * 适用于 `List[ConfigBase]` 类型字段（schema.nested 中存在对应子配置类）。
  */
 export interface ListItemEditorOptions {
-  /** 用于生成每个 item 的标题，如 `${index+1} · ${item.platform}` */
+  /** 用于生成每个 item 的标题文本（用于无障碍标签和默认展示） */
   itemTitle?: (item: Record<string, unknown>, index: number) => string
+  /** 可选的富标题渲染，覆盖默认的单行字符串展示 */
+  renderItemTitle?: (item: Record<string, unknown>, index: number) => ReactNode
   /** 添加按钮文案 */
   addLabel?: string
   /** 顶部辅助说明 */
@@ -57,7 +48,7 @@ export interface ListItemEditorOptions {
   collapseButtonDisplay?: 'text' | 'icon'
   normalizeItems?: (
     items: Record<string, unknown>[],
-    context?: { addedIndex?: number; changedIndex?: number; changedField?: string },
+    context?: { addedIndex?: number; changedIndex?: number; changedField?: string }
   ) => Record<string, unknown>[]
   renderOverview?: (context: {
     items: Record<string, unknown>[]
@@ -65,7 +56,7 @@ export interface ListItemEditorOptions {
     onItemFieldChange: (index: number, fieldName: string, fieldValue: unknown) => void
     onItemsChange: (
       items: Record<string, unknown>[],
-      context?: { addedIndex?: number; changedIndex?: number },
+      context?: { addedIndex?: number; changedIndex?: number }
     ) => void
     onRemoveItem: (index: number) => void
   }) => ReactNode
@@ -76,7 +67,7 @@ export interface ListItemEditorOptions {
     onItemFieldChange: (index: number, fieldName: string, fieldValue: unknown) => void
     onItemsChange: (
       items: Record<string, unknown>[],
-      context?: { addedIndex?: number; changedIndex?: number },
+      context?: { addedIndex?: number; changedIndex?: number }
     ) => void
     onRemoveItem: (index: number) => void
     renderItemEditor: (item: Record<string, unknown>, index: number) => ReactNode
@@ -118,10 +109,7 @@ function buildDefaultItem(itemSchema: ConfigSchema | undefined): Record<string, 
       // 数组/对象需要做一次浅拷贝，避免多个 item 共享同一引用
       if (Array.isArray(field.default)) {
         next[field.name] = [...field.default]
-      } else if (
-        field.default !== null &&
-        typeof field.default === 'object'
-      ) {
+      } else if (field.default !== null && typeof field.default === 'object') {
         next[field.name] = { ...(field.default as Record<string, unknown>) }
       } else {
         next[field.name] = field.default
@@ -175,9 +163,7 @@ function setNested(target: Record<string, unknown>, path: string, value: unknown
   cursor[keys[keys.length - 1]] = value
 }
 
-export function createListItemEditorHook(
-  options: ListItemEditorOptions = {},
-): FieldHookComponent {
+export function createListItemEditorHook(options: ListItemEditorOptions = {}): FieldHookComponent {
   const ListItemEditorHook: FieldHookComponent = ({
     fieldPath,
     onChange,
@@ -192,15 +178,18 @@ export function createListItemEditorHook(
       return value.map((item) =>
         item && typeof item === 'object' && !Array.isArray(item)
           ? (item as Record<string, unknown>)
-          : {},
+          : {}
       )
     }, [value])
 
     const emitItems = useCallback(
-      (nextItems: Record<string, unknown>[], context?: { addedIndex?: number; changedIndex?: number; changedField?: string }) => {
+      (
+        nextItems: Record<string, unknown>[],
+        context?: { addedIndex?: number; changedIndex?: number; changedField?: string }
+      ) => {
         onChange?.(options.normalizeItems?.(nextItems, context) ?? nextItems)
       },
-      [onChange],
+      [onChange]
     )
 
     const handleAdd = useCallback(() => {
@@ -213,7 +202,7 @@ export function createListItemEditorHook(
         const next = [...items, { ...buildDefaultItem(effectiveNestedSchema), ...item }]
         emitItems(next, { addedIndex: next.length - 1 })
       },
-      [effectiveNestedSchema, emitItems, items],
+      [effectiveNestedSchema, emitItems, items]
     )
 
     const handleRemove = useCallback(
@@ -221,7 +210,7 @@ export function createListItemEditorHook(
         const next = items.filter((_, idx) => idx !== index)
         emitItems(next)
       },
-      [emitItems, items],
+      [emitItems, items]
     )
 
     const handleItemFieldChange = useCallback(
@@ -234,7 +223,7 @@ export function createListItemEditorHook(
         })
         emitItems(next, { changedIndex: index, changedField: fieldName })
       },
-      [emitItems, items],
+      [emitItems, items]
     )
 
     const effectiveEditorSchema = useMemo<ConfigSchema | undefined>(() => {
@@ -259,9 +248,7 @@ export function createListItemEditorHook(
           <DynamicConfigForm
             schema={effectiveEditorSchema}
             values={item}
-            onChange={(field, fieldValue) =>
-              handleItemFieldChange(index, field, fieldValue)
-            }
+            onChange={(field, fieldValue) => handleItemFieldChange(index, field, fieldValue)}
             basePath=""
             level={1}
           />
@@ -273,7 +260,7 @@ export function createListItemEditorHook(
         ...(options.fieldSchemaOverrides?.[field.name] ?? {}),
       })
       const fieldMap = new Map(
-        effectiveEditorSchema.fields.map((field) => [field.name, applyFieldOverride(field)]),
+        effectiveEditorSchema.fields.map((field) => [field.name, applyFieldOverride(field)])
       )
       const rowFieldNames = new Set(options.fieldRows.flat())
       const remainingFields = effectiveEditorSchema.fields
@@ -321,9 +308,7 @@ export function createListItemEditorHook(
             <DynamicConfigForm
               schema={buildRowSchema(remainingFields)}
               values={item}
-              onChange={(field, fieldValue) =>
-                handleItemFieldChange(index, field, fieldValue)
-              }
+              onChange={(field, fieldValue) => handleItemFieldChange(index, field, fieldValue)}
               basePath=""
               level={1}
             />
@@ -333,7 +318,9 @@ export function createListItemEditorHook(
     }
 
     const label = resolveLabel(schema, fieldPath)
-    const description = resolveDescription(schema)
+    const rawDescription = resolveDescription(schema)
+    const summaryText =
+      options.helperText || (rawDescription && rawDescription !== label ? rawDescription : '')
     const addButtonPlacement = options.addButtonPlacement ?? 'bottom'
     const shouldCollapse = options.collapseWhen?.({ parentValues }) ?? false
     const [manuallyExpanded, setManuallyExpanded] = useState(false)
@@ -348,13 +335,7 @@ export function createListItemEditorHook(
     }
 
     const addButton = (
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        onClick={handleAdd}
-        className="w-full"
-      >
+      <Button type="button" variant="outline" size="sm" onClick={handleAdd} className="w-full">
         <Plus className="mr-1 h-4 w-4" />
         {options.addLabel ?? '添加一项'}
       </Button>
@@ -373,102 +354,93 @@ export function createListItemEditorHook(
 
     const collapseControl = (
       <>
-            {shouldCollapse && options.collapseButtonDisplay === 'icon' && (
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                onClick={() => setManuallyExpanded((current) => !current)}
-                aria-label={collapseButtonLabel}
-                title={collapseButtonLabel}
-                className="inline-flex items-center justify-center"
-              >
-                {collapsed ? (
-                  <ChevronDown className="h-4 w-4" />
-                ) : (
-                  <ChevronUp className="h-4 w-4" />
-                )}
-              </Button>
-            )}
-            {shouldCollapse && options.collapseButtonDisplay !== 'icon' && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setManuallyExpanded((current) => !current)}
-                aria-label={collapseButtonLabel}
-                title={collapseButtonLabel}
-              >
-                {collapsed
-                  ? (options.expandLabel ?? '展开')
-                  : (options.collapseLabel ?? '折叠')}
-              </Button>
-            )}
+        {shouldCollapse && options.collapseButtonDisplay === 'icon' && (
+          <Button
+            type="button"
+            variant="outline"
+            size="icon"
+            onClick={() => setManuallyExpanded((current) => !current)}
+            aria-label={collapseButtonLabel}
+            title={collapseButtonLabel}
+            className="inline-flex items-center justify-center"
+          >
+            {collapsed ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
+          </Button>
+        )}
+        {shouldCollapse && options.collapseButtonDisplay !== 'icon' && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setManuallyExpanded((current) => !current)}
+            aria-label={collapseButtonLabel}
+            title={collapseButtonLabel}
+          >
+            {collapsed ? (options.expandLabel ?? '展开') : (options.collapseLabel ?? '折叠')}
+          </Button>
+        )}
       </>
     )
     const content = (
       <>
-          {collapsed ? (
-            <div className="rounded-md border border-dashed border-muted-foreground/25 bg-muted/10 p-4 text-sm text-muted-foreground">
-              {options.collapsedText ?? '当前配置已折叠，可手动展开查看或编辑。'}
-            </div>
-          ) : (
-            <>
-          {options.renderOverview?.({
-            items,
-            onAddItem: handleAddItem,
-            onItemFieldChange: handleItemFieldChange,
-            onItemsChange: emitItems,
-            onRemoveItem: handleRemove,
-          })}
-          {addButtonPlacement === 'top' && addButton}
-          {options.renderItems ? (
-            options.renderItems({
-              emptyText: options.emptyText ?? '尚未添加任何条目，点击下方按钮新增。',
+        {collapsed ? (
+          <div className="border-muted-foreground/25 bg-muted/10 text-muted-foreground rounded-md border border-dashed p-4 text-sm">
+            {options.collapsedText ?? '当前配置已折叠，可手动展开查看或编辑。'}
+          </div>
+        ) : (
+          <>
+            {options.renderOverview?.({
               items,
               onAddItem: handleAddItem,
               onItemFieldChange: handleItemFieldChange,
               onItemsChange: emitItems,
               onRemoveItem: handleRemove,
-              renderItemEditor,
-            })
-          ) : items.length === 0 ? (
-            <div className="rounded-md border border-dashed border-muted-foreground/25 bg-muted/10 p-6 text-center text-sm text-muted-foreground">
-              {options.emptyText ?? '尚未添加任何条目，点击下方按钮新增。'}
-            </div>
-          ) : (
-            items.map((item, index) => {
-              const title =
-                options.itemTitle?.(item, index) ?? `条目 ${index + 1}`
-              return (
-                <div
-                  key={index}
-                  className="space-y-3 rounded-lg border bg-card/40 p-4"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-sm font-semibold">
-                      <span className="truncate">{title}</span>
+            })}
+            {addButtonPlacement === 'top' && addButton}
+            {options.renderItems ? (
+              options.renderItems({
+                emptyText: options.emptyText ?? '尚未添加任何条目，点击下方按钮新增。',
+                items,
+                onAddItem: handleAddItem,
+                onItemFieldChange: handleItemFieldChange,
+                onItemsChange: emitItems,
+                onRemoveItem: handleRemove,
+                renderItemEditor,
+              })
+            ) : items.length === 0 ? (
+              <div className="border-muted-foreground/25 bg-muted/10 text-muted-foreground rounded-md border border-dashed p-6 text-center text-sm">
+                {options.emptyText ?? '尚未添加任何条目，点击下方按钮新增。'}
+              </div>
+            ) : (
+              items.map((item, index) => {
+                const title = options.itemTitle?.(item, index) ?? `条目 ${index + 1}`
+                const renderedTitle = options.renderItemTitle?.(item, index)
+                return (
+                  <div key={index} className="bg-card/40 space-y-3 rounded-lg border p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-sm font-semibold">
+                        {renderedTitle ?? <span className="truncate">{title}</span>}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="text-destructive hover:text-destructive"
+                        aria-label={`删除${title}`}
+                        title={`删除${title}`}
+                        onClick={() => handleRemove(index)}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
                     </div>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="text-destructive hover:text-destructive"
-                      aria-label={`删除${title}`}
-                      title={`删除${title}`}
-                      onClick={() => handleRemove(index)}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
+                    {renderItemEditor(item, index)}
                   </div>
-                  {renderItemEditor(item, index)}
-                </div>
-              )
-            })
-          )}
-          {addButtonPlacement === 'bottom' && addButton}
-            </>
-          )}
+                )
+              })
+            )}
+            {addButtonPlacement === 'bottom' && addButton}
+          </>
+        )}
       </>
     )
 
@@ -476,11 +448,10 @@ export function createListItemEditorHook(
       // 弹窗已经给出标题与外框，这里只保留说明和内容，避免卡片层层嵌套。
       return (
         <div className="space-y-4">
-          {(description || options.helperText || shouldCollapse) && (
+          {(summaryText || shouldCollapse) && (
             <div className="flex items-start gap-3">
-              <div className="min-w-0 flex-1 space-y-1 text-muted-foreground">
-                {description && <p className="whitespace-pre-line text-sm">{description}</p>}
-                {options.helperText && <p className="text-xs">{options.helperText}</p>}
+              <div className="text-muted-foreground min-w-0 flex-1">
+                {summaryText && <p className="text-xs whitespace-pre-line">{summaryText}</p>}
               </div>
               {collapseControl}
             </div>
@@ -495,7 +466,9 @@ export function createListItemEditorHook(
         <CardHeader className="space-y-2 pb-4">
           <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2">
-              <CardTitle className={fieldTitleClassName(schema, 'truncate text-base')}>{label}</CardTitle>
+              <CardTitle className={fieldTitleClassName(schema, 'truncate text-base')}>
+                {label}
+              </CardTitle>
               {options.infoText && (
                 <TooltipProvider delayDuration={150}>
                   <Tooltip>
@@ -503,7 +476,7 @@ export function createListItemEditorHook(
                       <button
                         type="button"
                         aria-label={`${label} 说明`}
-                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none"
                       >
                         <CircleAlert className="h-4 w-4" />
                       </button>
@@ -511,7 +484,7 @@ export function createListItemEditorHook(
                     <TooltipContent
                       side="right"
                       align="center"
-                      className="max-w-80 whitespace-pre-line bg-popover text-popover-foreground"
+                      className="bg-popover text-popover-foreground max-w-80 whitespace-pre-line"
                     >
                       {options.infoText}
                     </TooltipContent>
@@ -521,16 +494,11 @@ export function createListItemEditorHook(
             </div>
             {collapseControl}
           </div>
-          {description && (
-            <CardDescription className="whitespace-pre-line">{description}</CardDescription>
-          )}
-          {options.helperText && (
-            <p className="text-xs text-muted-foreground">{options.helperText}</p>
+          {summaryText && (
+            <CardDescription className="whitespace-pre-line">{summaryText}</CardDescription>
           )}
         </CardHeader>
-        <CardContent className="space-y-3">
-          {content}
-        </CardContent>
+        <CardContent className="space-y-3">{content}</CardContent>
       </Card>
     )
   }

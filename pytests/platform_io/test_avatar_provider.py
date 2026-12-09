@@ -108,3 +108,69 @@ async def test_legacy_send_driver_does_not_hide_account_scoped_avatar_provider(p
     result = await avatar_provider.query_adapter_avatar("custom", "person", "user", account_id="2")
     assert result["status"] == "available"
     assert provider[2].await_args.kwargs["plugin_id"] == "second"
+
+
+def _register_qq_driver(
+    provider,
+    plugin_id: str,
+    account_id: str,
+    *,
+    supports_send: bool,
+    bind_send: bool,
+):
+    broker, _registry, _invoke, supervisor = provider
+    driver = PluginPlatformDriver(
+        driver_id=plugin_id,
+        platform="qq",
+        supervisor=supervisor,
+        component_name="gateway",
+        supports_send=supports_send,
+        account_id=account_id,
+        scope="connection",
+        plugin_id=plugin_id,
+    )
+    broker.register_driver(driver)
+    if bind_send:
+        broker.bind_send_route(
+            RouteBinding(
+                route_key=driver.descriptor.route_key,
+                driver_id=driver.driver_id,
+                driver_kind=driver.descriptor.kind,
+            )
+        )
+    return driver
+
+
+@pytest.mark.asyncio
+async def test_receive_only_gateway_without_avatar_api_does_not_cause_ambiguity(provider):
+    registry = provider[1]
+    invoke = provider[2]
+    _register_qq_driver(provider, "qq_main", "main", supports_send=True, bind_send=True)
+    registry.register_api(
+        "adapter.avatar.get",
+        "qq_main",
+        {"public": True, "version": "1", "handler_name": "avatar"},
+    )
+    _register_qq_driver(provider, "qq_backfill", "backfill", supports_send=False, bind_send=False)
+    _register_qq_driver(provider, "qq_private", "private", supports_send=True, bind_send=True)
+    registry.register_api(
+        "adapter.avatar.get",
+        "qq_private",
+        {"public": False, "version": "1", "handler_name": "avatar"},
+    )
+
+    result = await avatar_provider.query_adapter_avatar("qq", "person", "user")
+
+    assert result == {"status": "available", "url": "https://example.com/avatar"}
+    assert invoke.await_args.kwargs["plugin_id"] == "qq_main"
+
+
+@pytest.mark.asyncio
+async def test_two_public_avatar_providers_still_raise_ambiguity(provider):
+    add_adapter(provider, "qq_main", "1")
+    add_adapter(provider, "qq_backup", "2")
+
+    with pytest.raises(ValueError) as exc_info:
+        await avatar_provider.query_adapter_avatar("custom", "person", "user")
+
+    assert str(exc_info.value) == "头像路由存在多个适配器，请指定 account_id 和 scope"

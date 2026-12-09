@@ -15,7 +15,7 @@ import {
   X,
   WandSparkles,
 } from 'lucide-react'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { AnimatePresence, motion } from 'motion/react'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import {
@@ -34,11 +34,18 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { TabsContent } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
 import { formatChatAccountLabel, formatChatDisplayName } from '@/lib/chat-display'
+import { useMotion } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 import type {
   MemoryCorrectionCandidatePayload,
@@ -84,7 +91,9 @@ function formatCorrectionScope(scope?: MemoryCorrectionScope): string {
   return (SCOPE_TEXT[key] ?? key) || '未知'
 }
 
-function getStatusVariant(status?: MemoryCorrectionStatus): 'default' | 'secondary' | 'destructive' | 'outline' {
+function getStatusVariant(
+  status?: MemoryCorrectionStatus
+): 'default' | 'secondary' | 'destructive' | 'outline' {
   switch (String(status ?? '').trim()) {
     case 'executed':
       return 'secondary'
@@ -133,19 +142,19 @@ function getOperationSummary(operation: MemoryCorrectionOperationPayload): strin
       if ('target_type' in operation && 'hash' in operation) {
         return `${operation.target_type}:${operation.hash}`
       }
-      return 'reason' in operation ? operation.reason ?? '' : ''
+      return 'reason' in operation ? (operation.reason ?? '') : ''
     case 'ingest_text':
       if ('text' in operation) {
         return operation.text
       }
-      return 'reason' in operation ? operation.reason ?? '' : ''
+      return 'reason' in operation ? (operation.reason ?? '') : ''
     case 'refresh_person_profile':
       if ('person_id' in operation) {
         return operation.person_id
       }
       return ''
     default:
-      return 'reason' in operation ? operation.reason ?? '' : ''
+      return 'reason' in operation ? (operation.reason ?? '') : ''
   }
 }
 
@@ -184,11 +193,19 @@ function getExecutionCascadeSummaryItems(plan: MemoryCorrectionPlanPayload | nul
   if (cascades.length === 0) {
     return []
   }
-  const inactive = cascades.reduce((sum, cascade) => sum + cascade.relations_marked_inactive.length, 0)
+  const inactive = cascades.reduce(
+    (sum, cascade) => sum + cascade.relations_marked_inactive.length,
+    0
+  )
   const stale = cascades.reduce((sum, cascade) => sum + cascade.relations_marked_stale.length, 0)
   const skipped = cascades.reduce((sum, cascade) => sum + cascade.relations_skipped.length, 0)
   const entities = cascades.reduce((sum, cascade) => sum + cascade.impacted_entities.length, 0)
-  return [`级联失效 ${inactive}`, `旧证据 ${stale}`, `保护跳过 ${skipped}`, `受影响实体 ${entities}`]
+  return [
+    `级联失效 ${inactive}`,
+    `旧证据 ${stale}`,
+    `保护跳过 ${skipped}`,
+    `受影响实体 ${entities}`,
+  ]
 }
 
 function getRollbackSummaryItems(plan: MemoryCorrectionPlanPayload | null): string[] {
@@ -214,7 +231,9 @@ function getChatUserIdLabel(chat: MemoryImportChatTargetPayload): string {
     return ''
   }
 
-  const platform = String(chat.platform ?? '').trim().toLowerCase()
+  const platform = String(chat.platform ?? '')
+    .trim()
+    .toLowerCase()
   if (platform === 'qq') {
     return `QQ ${userId}`
   }
@@ -259,13 +278,15 @@ function getChatTargetValueLabel(chat: MemoryImportChatTargetPayload | undefined
 
 function filterChatTargets(
   targets: MemoryImportChatTargetPayload[],
-  query: string,
+  query: string
 ): MemoryImportChatTargetPayload[] {
   const normalizedQuery = query.trim().toLowerCase()
   if (!normalizedQuery) {
     return targets.slice(0, 6)
   }
-  return targets.filter((chat) => getChatTargetSearchText(chat).includes(normalizedQuery)).slice(0, 8)
+  return targets
+    .filter((chat) => getChatTargetSearchText(chat).includes(normalizedQuery))
+    .slice(0, 8)
 }
 
 function renderCascadePreview(cascade?: MemoryCorrectionCascadePreviewPayload | null) {
@@ -273,53 +294,76 @@ function renderCascadePreview(cascade?: MemoryCorrectionCascadePreviewPayload | 
     return null
   }
   return (
-    <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
+    <div className="border-border/60 bg-muted/20 space-y-3 rounded-md border p-3">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-semibold">联动影响</span>
         {getCascadeSummaryItems(cascade).map((item) => (
-          <Badge key={item} variant="outline">{item}</Badge>
+          <Badge key={item} variant="outline">
+            {item}
+          </Badge>
         ))}
       </div>
       {cascade.relations.length > 0 ? (
-        <div className="grid gap-2">
+        <div className="divide-border/60 border-border/60 divide-y border-t">
           {cascade.relations.slice(0, 6).map((relation) => (
-            <div key={`${relation.paragraph_hash}:${relation.relation_hash}`} className="rounded-md border bg-background/70 p-2 text-xs">
+            <div
+              key={`${relation.paragraph_hash}:${relation.relation_hash}`}
+              className="py-2 text-xs"
+            >
               <div className="flex flex-wrap items-center gap-2">
                 <Badge variant={relation.action === 'skipped_protected' ? 'secondary' : 'outline'}>
                   {formatCascadeRelationAction(relation.action)}
                 </Badge>
-                <span className="break-words">{relation.subject} / {relation.predicate} / {relation.object}</span>
+                <span className="break-words">
+                  {relation.subject} / {relation.predicate} / {relation.object}
+                </span>
               </div>
-              <div className="mt-1 font-mono text-[11px] break-all text-muted-foreground">{relation.relation_hash}</div>
+              <div className="text-muted-foreground mt-1 font-mono text-xs break-all">
+                {relation.relation_hash}
+              </div>
             </div>
           ))}
         </div>
       ) : null}
       {cascade.entities.length > 0 ? (
-        <div className="text-xs text-muted-foreground">
-          受影响实体：{cascade.entities.slice(0, 8).map((entity) => entity.name || entity.entity_hash).join('、')}
+        <div className="text-muted-foreground text-xs">
+          受影响实体：
+          {cascade.entities
+            .slice(0, 8)
+            .map((entity) => entity.name || entity.entity_hash)
+            .join('、')}
         </div>
       ) : null}
     </div>
   )
 }
 
-function renderRollbackStaleMarks(title: string, items?: MemoryCorrectionStaleMarkRollbackPayload[]) {
+function renderRollbackStaleMarks(
+  title: string,
+  items?: MemoryCorrectionStaleMarkRollbackPayload[]
+) {
   if (!items || items.length === 0) {
     return null
   }
   return (
-    <div className="space-y-2">
+    <div className="space-y-1.5">
       <div className="text-xs font-semibold">{title}</div>
-      {items.slice(0, 5).map((item) => (
-        <div key={`${title}:${item.paragraph_hash}:${item.relation_hash}:${item.action}`} className="rounded-md border bg-background/70 p-2 text-[11px]">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="outline">{item.action}</Badge>
-            <span className="font-mono break-all">{item.paragraph_hash}</span>
+      <div className="divide-border/60 border-border/60 divide-y border-t">
+        {items.slice(0, 5).map((item) => (
+          <div
+            key={`${title}:${item.paragraph_hash}:${item.relation_hash}:${item.action}`}
+            className="py-2 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="outline">{item.action}</Badge>
+              <span className="font-mono break-all">{item.paragraph_hash}</span>
+            </div>
+            <div className="text-muted-foreground mt-1 font-mono break-all">
+              {item.relation_hash}
+            </div>
           </div>
-          <div className="mt-1 font-mono break-all text-muted-foreground">{item.relation_hash}</div>
-        </div>
-      ))}
+        ))}
+      </div>
     </div>
   )
 }
@@ -332,7 +376,11 @@ function canRollbackPlan(plan: MemoryCorrectionPlanPayload | null): boolean {
   return String(plan?.status ?? '') === 'executed'
 }
 
-function getPlanImpactSummary(plan: MemoryCorrectionPlanPayload | null, operationCount: number, candidateCount: number): string[] {
+function getPlanImpactSummary(
+  plan: MemoryCorrectionPlanPayload | null,
+  operationCount: number,
+  candidateCount: number
+): string[] {
   if (!plan) {
     return []
   }
@@ -346,18 +394,20 @@ function getPlanImpactSummary(plan: MemoryCorrectionPlanPayload | null, operatio
 
 function renderCandidate(candidate: MemoryCorrectionCandidatePayload) {
   return (
-    <div key={candidate.candidate_id} className="rounded-lg border bg-background/70 p-3">
+    <div key={candidate.candidate_id} className="p-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline">{candidate.target_type}</Badge>
-          {candidate.evidence_type ? <Badge variant="secondary">{candidate.evidence_type}</Badge> : null}
+          {candidate.evidence_type ? (
+            <Badge variant="secondary">{candidate.evidence_type}</Badge>
+          ) : null}
         </div>
-        <div className="text-[11px] text-muted-foreground">
+        <div className="text-muted-foreground text-xs tabular-nums">
           {typeof candidate.score === 'number' ? candidate.score.toFixed(3) : 'score -'}
         </div>
       </div>
       <div className="mt-2 text-sm break-words">{candidate.content || '无内容摘要'}</div>
-      <div className="mt-2 grid gap-1 text-[11px] text-muted-foreground">
+      <div className="text-muted-foreground mt-2 grid gap-1 text-xs">
         <div className="font-mono break-all">{candidate.hash}</div>
         <div className="break-all">来源：{candidate.source || '-'}</div>
       </div>
@@ -367,14 +417,16 @@ function renderCandidate(candidate: MemoryCorrectionCandidatePayload) {
 
 function renderOperation(operation: MemoryCorrectionOperationPayload, index: number) {
   return (
-    <div key={`${operation.action}:${index}`} className="rounded-lg border bg-background/70 p-3">
+    <div key={`${operation.action}:${index}`} className="p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Badge variant="outline">{getOperationLabel(operation)}</Badge>
         {'reason' in operation && operation.reason ? (
-          <span className="text-[11px] text-muted-foreground break-words">{operation.reason}</span>
+          <span className="text-muted-foreground text-xs break-words">{operation.reason}</span>
         ) : null}
       </div>
-      <div className="mt-2 text-sm break-words">{getOperationSummary(operation) || '无操作摘要'}</div>
+      <div className="mt-2 text-sm break-words">
+        {getOperationSummary(operation) || '无操作摘要'}
+      </div>
     </div>
   )
 }
@@ -429,7 +481,7 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
   } = correction
   const [executeDialogOpen, setExecuteDialogOpen] = useState(false)
   const [rollbackDialogOpen, setRollbackDialogOpen] = useState(false)
-  const reduceMotion = useReducedMotion()
+  const { enabled: motionEnabled, transitions: motionTransitions } = useMotion()
 
   const selectedChatTarget = useMemo(() => {
     const normalizedChatId = chatId.trim()
@@ -440,18 +492,27 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
   }, [chatId, chatTargets])
   const visibleChatTargets = useMemo(
     () => filterChatTargets(chatTargets, chatId),
-    [chatId, chatTargets],
+    [chatId, chatTargets]
   )
   const displayPlan = selectedPlan?.plan_id ? selectedPlan : null
   const displayPreview = displayPlan ? selectedPreview : null
-  const executingSelectedPlan = Boolean(displayPlan?.plan_id && executingPlanId === displayPlan.plan_id)
-  const rollingBackSelectedPlan = Boolean(displayPlan?.plan_id && rollingBackPlanId === displayPlan.plan_id)
+  const executingSelectedPlan = Boolean(
+    displayPlan?.plan_id && executingPlanId === displayPlan.plan_id
+  )
+  const rollingBackSelectedPlan = Boolean(
+    displayPlan?.plan_id && rollingBackPlanId === displayPlan.plan_id
+  )
   const selectedOperations = displayPreview?.operations ?? displayPlan?.plan?.operations ?? []
   const selectedCandidates = displayPreview?.candidates ?? []
-  const cascadePreview = displayPreview?.cascade_preview ?? displayPlan?.preview?.cascade_preview ?? null
+  const cascadePreview =
+    displayPreview?.cascade_preview ?? displayPlan?.preview?.cascade_preview ?? null
   const executionCascadeSummary = getExecutionCascadeSummaryItems(displayPlan)
   const rollbackSummary = getRollbackSummaryItems(displayPlan)
-  const impactSummary = getPlanImpactSummary(displayPlan, selectedOperations.length, selectedCandidates.length)
+  const impactSummary = getPlanImpactSummary(
+    displayPlan,
+    selectedOperations.length,
+    selectedCandidates.length
+  )
   const dialogSummary = [...impactSummary, ...getCascadeSummaryItems(cascadePreview)]
 
   return (
@@ -483,7 +544,10 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
               <div className="grid gap-3 lg:grid-cols-[220px_minmax(0,1fr)]">
                 <div className="space-y-2">
                   <Label>修正范围</Label>
-                  <Select value={scope} onValueChange={(value) => setScope(value as MemoryCorrectionScope)}>
+                  <Select
+                    value={scope}
+                    onValueChange={(value) => setScope(value as MemoryCorrectionScope)}
+                  >
                     <SelectTrigger>
                       <SelectValue placeholder="选择范围" />
                     </SelectTrigger>
@@ -499,10 +563,10 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                       <motion.div
                         key={personLookupMode}
                         className="w-full space-y-2"
-                        initial={reduceMotion ? false : { y: '100%' }}
+                        initial={motionEnabled ? { y: '100%' } : false}
                         animate={{ y: 0 }}
-                        exit={reduceMotion ? undefined : { y: '-100%' }}
-                        transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeInOut' }}
+                        exit={motionEnabled ? { y: '-100%' } : undefined}
+                        transition={motionTransitions.normal}
                       >
                         <Label htmlFor={`memory-correction-person-${personLookupMode}`}>
                           {personLookupMode === 'id' ? '人物 ID' : '人物关键词'}
@@ -515,7 +579,9 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                               ? setPersonId(event.target.value)
                               : setPersonKeyword(event.target.value)
                           }
-                          placeholder={personLookupMode === 'id' ? 'person_id' : '昵称 / 备注 / 名称'}
+                          placeholder={
+                            personLookupMode === 'id' ? 'person_id' : '昵称 / 备注 / 名称'
+                          }
                         />
                       </motion.div>
                     </AnimatePresence>
@@ -527,7 +593,9 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                     className="shrink-0"
                     aria-label={personLookupMode === 'id' ? '切换为人物关键词' : '切换为人物 ID'}
                     title={personLookupMode === 'id' ? '切换为人物关键词' : '切换为人物 ID'}
-                    onClick={() => setPersonLookupMode(personLookupMode === 'id' ? 'keyword' : 'id')}
+                    onClick={() =>
+                      setPersonLookupMode(personLookupMode === 'id' ? 'keyword' : 'id')
+                    }
                   >
                     <ArrowLeftRight className="h-4 w-4" />
                   </Button>
@@ -539,10 +607,10 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                   <Label htmlFor="memory-correction-chat-id">聊天流 ID / 名称</Label>
                   <div className="space-y-2">
                     <div className="relative">
-                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                      <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2" />
                       <Input
                         id="memory-correction-chat-id"
-                        className="pl-9 pr-9"
+                        className="pr-9 pl-9"
                         value={chatId}
                         onChange={(event) => setChatId(event.target.value)}
                         placeholder="输入聊天名、群号、QQ号或 session_id"
@@ -552,7 +620,7 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                           type="button"
                           variant="ghost"
                           size="icon"
-                          className="absolute right-1 top-1/2 h-7 w-7 -translate-y-1/2"
+                          className="absolute top-1/2 right-1 h-7 w-7 -translate-y-1/2"
                           onClick={() => setChatId('')}
                           aria-label="清空聊天流"
                         >
@@ -561,19 +629,23 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                       ) : null}
                     </div>
                     {selectedChatTarget ? (
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                        <Badge variant="secondary">{getChatTargetValueLabel(selectedChatTarget)}</Badge>
+                      <div className="text-muted-foreground flex flex-wrap items-center gap-2 text-xs">
+                        <Badge variant="secondary">
+                          {getChatTargetValueLabel(selectedChatTarget)}
+                        </Badge>
                         <span className="font-mono break-all">{selectedChatTarget.chat_id}</span>
                       </div>
                     ) : null}
-                    <div className="overflow-hidden rounded-md border bg-background">
+                    <div className="bg-background overflow-hidden rounded-md border">
                       {chatTargetsLoading ? (
-                        <div className="flex items-center gap-2 px-3 py-2 text-xs text-muted-foreground">
+                        <div className="text-muted-foreground flex items-center gap-2 px-3 py-2 text-xs">
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                           加载聊天流
                         </div>
                       ) : chatTargetsErrorText ? (
-                        <div className="px-3 py-2 text-xs text-destructive">{chatTargetsErrorText}</div>
+                        <div className="text-destructive px-3 py-2 text-xs">
+                          {chatTargetsErrorText}
+                        </div>
                       ) : visibleChatTargets.length > 0 ? (
                         <div className="max-h-48 overflow-y-auto">
                           {visibleChatTargets.map((chat) => {
@@ -583,16 +655,29 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                                 key={chat.chat_id}
                                 type="button"
                                 className={cn(
-                                  'flex w-full items-start gap-2 px-3 py-2 text-left text-sm transition-colors hover:bg-muted/70',
-                                  selected ? 'bg-muted' : '',
+                                  'hover:bg-muted/70 flex w-full items-start gap-2 px-3 py-2 text-left text-sm transition-colors',
+                                  selected ? 'bg-muted' : ''
                                 )}
                                 onClick={() => setChatId(chat.chat_id)}
                               >
-                                <Check className={cn('mt-0.5 h-4 w-4 shrink-0', selected ? 'opacity-100' : 'opacity-0')} />
+                                <Check
+                                  className={cn(
+                                    'mt-0.5 h-4 w-4 shrink-0',
+                                    selected ? 'opacity-100' : 'opacity-0'
+                                  )}
+                                />
                                 <span className="min-w-0 flex-1">
-                                  <span className="block truncate font-medium">{chat.chat_name || chat.chat_id}</span>
-                                  <span className="mt-0.5 block truncate text-xs text-muted-foreground">
-                                    {getChatTargetMetaParts(chat).join(' · ') || chat.chat_id}
+                                  <span className="block truncate font-medium">
+                                    {chat.chat_name || chat.chat_id}
+                                  </span>
+                                  <span className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                                    {getChatTargetMetaParts(chat).length > 0 ? (
+                                      getChatTargetMetaParts(chat).map((part) => (
+                                        <span key={part}>{part}</span>
+                                      ))
+                                    ) : (
+                                      <span>{chat.chat_id}</span>
+                                    )}
                                   </span>
                                 </span>
                               </button>
@@ -600,7 +685,9 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                           })}
                         </div>
                       ) : (
-                        <div className="px-3 py-2 text-xs text-muted-foreground">未匹配到聊天流，可继续手动填写</div>
+                        <div className="text-muted-foreground px-3 py-2 text-xs">
+                          未匹配到聊天流，可继续手动填写
+                        </div>
                       )}
                     </div>
                   </div>
@@ -614,7 +701,9 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                     max={candidateLimitMax ?? undefined}
                     value={candidateLimit}
                     onChange={(event) => setCandidateLimit(event.target.value)}
-                    placeholder={candidateLimitMax === null ? '按配置默认' : String(candidateLimitMax)}
+                    placeholder={
+                      candidateLimitMax === null ? '按配置默认' : String(candidateLimitMax)
+                    }
                   />
                 </div>
               </div>
@@ -693,30 +782,45 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
           <CardContent className="flex flex-1 flex-col space-y-3">
             {displayPlan ? (
               <>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                   <Badge variant={getStatusVariant(displayPlan.status)}>
                     {formatCorrectionStatus(displayPlan.status)}
                   </Badge>
-                  <Badge variant="outline">{formatCorrectionScope(displayPlan.scope)}</Badge>
-                  <Badge variant="secondary">置信度 {formatConfidence(displayPlan.confidence)}</Badge>
+                  <span className="text-muted-foreground text-xs">
+                    {formatCorrectionScope(displayPlan.scope)}
+                  </span>
+                  <span className="text-muted-foreground text-xs tabular-nums">
+                    置信度 {formatConfidence(displayPlan.confidence)}
+                  </span>
                   {displayPlan.executed_at ? (
-                    <Badge variant="outline">执行于 {formatTimestamp(displayPlan.executed_at)}</Badge>
+                    <span className="text-muted-foreground text-xs tabular-nums">
+                      执行于 {formatTimestamp(displayPlan.executed_at)}
+                    </span>
                   ) : null}
                 </div>
-                <div className="rounded-lg border bg-muted/20 p-3">
+                <div className="border-border/60 bg-muted/20 rounded-md border p-3">
                   <div className="text-sm font-medium break-words">{displayPlan.request_text}</div>
-                  <div className="mt-1.5 grid gap-0.5 text-xs text-muted-foreground">
-                    <div>人物：{displayPlan.target_person_id || displayPlan.preview?.person_keyword || '-'}</div>
+                  <div className="text-muted-foreground mt-1.5 grid gap-0.5 text-xs">
+                    <div>
+                      人物：
+                      {displayPlan.target_person_id || displayPlan.preview?.person_keyword || '-'}
+                    </div>
                     <div>聊天流：{displayPlan.target_chat_id || '-'}</div>
                     <div>创建时间：{formatTimestamp(displayPlan.created_at)}</div>
-                    <div>原因：{displayPlan.reason || displayPlan.plan?.reason || displayPlan.preview?.reason || '-'}</div>
+                    <div>
+                      原因：
+                      {displayPlan.reason ||
+                        displayPlan.plan?.reason ||
+                        displayPlan.preview?.reason ||
+                        '-'}
+                    </div>
                   </div>
                 </div>
 
                 {renderCascadePreview(cascadePreview)}
 
                 {selectedPlanLoading ? (
-                  <div className="rounded-lg border bg-background/60 p-4">
+                  <div className="py-2">
                     <ThinkingIllustration size="sm" />
                   </div>
                 ) : null}
@@ -732,13 +836,15 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                   <div className="space-y-2">
                     <div className="text-sm font-semibold">待执行操作</div>
                     <ScrollArea
-                      className="h-[280px] rounded-lg border 2xl:h-[320px]"
+                      className="h-[280px] rounded-md border 2xl:h-[320px]"
                       scrollbars="vertical"
                       viewportClassName="pointer-events-none"
                     >
-                      <div className="space-y-2 p-2.5">
-                        {selectedOperations.length > 0 ? selectedOperations.map(renderOperation) : (
-                          <div className="rounded-lg border border-dashed bg-muted/20 p-6 text-center text-sm text-muted-foreground">
+                      <div className="divide-border/60 divide-y">
+                        {selectedOperations.length > 0 ? (
+                          selectedOperations.map(renderOperation)
+                        ) : (
+                          <div className="text-muted-foreground p-6 text-center text-sm">
                             当前计划没有操作
                           </div>
                         )}
@@ -748,13 +854,15 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                   <div className="space-y-2">
                     <div className="text-sm font-semibold">定位候选</div>
                     <ScrollArea
-                      className="h-[280px] rounded-lg border 2xl:h-[320px]"
+                      className="h-[280px] rounded-md border 2xl:h-[320px]"
                       scrollbars="vertical"
                       viewportClassName="pointer-events-none"
                     >
-                      <div className="space-y-2 p-2.5">
-                        {selectedCandidates.length > 0 ? selectedCandidates.map(renderCandidate) : (
-                          <div className="rounded-lg border border-dashed bg-muted/20 p-6 text-center text-sm text-muted-foreground">
+                      <div className="divide-border/60 divide-y">
+                        {selectedCandidates.length > 0 ? (
+                          selectedCandidates.map(renderCandidate)
+                        ) : (
+                          <div className="text-muted-foreground p-6 text-center text-sm">
                             当前计划没有候选证据
                           </div>
                         )}
@@ -771,32 +879,45 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
                 ) : null}
 
                 {executionCascadeSummary.length > 0 ? (
-                  <div className="rounded-lg border bg-muted/20 p-3">
+                  <div className="border-border/60 bg-muted/20 rounded-md border p-3">
                     <div className="mb-1.5 text-sm font-semibold">执行联动结果</div>
                     <div className="flex flex-wrap gap-2">
                       {executionCascadeSummary.map((summary) => (
-                        <Badge key={summary} variant="outline">{summary}</Badge>
+                        <Badge key={summary} variant="outline">
+                          {summary}
+                        </Badge>
                       ))}
                     </div>
                   </div>
                 ) : null}
 
                 {displayPlan.execution?.rollback ? (
-                  <div className="space-y-2 rounded-lg border bg-muted/20 p-3">
+                  <div className="border-border/60 bg-muted/20 space-y-2 rounded-md border p-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-semibold">回滚结果</span>
                       {rollbackSummary.map((summary) => (
-                        <Badge key={summary} variant="outline">{summary}</Badge>
+                        <Badge key={summary} variant="outline">
+                          {summary}
+                        </Badge>
                       ))}
                     </div>
-                    {renderRollbackStaleMarks('删除的旧证据标记', displayPlan.execution.rollback.stale_marks_deleted)}
-                    {renderRollbackStaleMarks('恢复的旧证据标记', displayPlan.execution.rollback.stale_marks_restored)}
-                    {renderRollbackStaleMarks('跳过的旧证据标记', displayPlan.execution.rollback.stale_marks_skipped)}
+                    {renderRollbackStaleMarks(
+                      '删除的旧证据标记',
+                      displayPlan.execution.rollback.stale_marks_deleted
+                    )}
+                    {renderRollbackStaleMarks(
+                      '恢复的旧证据标记',
+                      displayPlan.execution.rollback.stale_marks_restored
+                    )}
+                    {renderRollbackStaleMarks(
+                      '跳过的旧证据标记',
+                      displayPlan.execution.rollback.stale_marks_skipped
+                    )}
                   </div>
                 ) : null}
               </>
             ) : (
-              <div className="flex min-h-[420px] items-center justify-center rounded-lg border border-dashed bg-muted/20 p-6 text-center text-sm text-muted-foreground">
+              <div className="bg-muted/20 text-muted-foreground flex min-h-[420px] items-center justify-center rounded-lg border border-dashed p-6 text-center text-sm">
                 生成预览或从历史计划中选择一项
               </div>
             )}
@@ -813,9 +934,9 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
             </CardTitle>
             <CardDescription>最近 {plans.length} 条记忆修正计划</CardDescription>
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <Clock3 className="h-3.5 w-3.5" />
-            第 {planPage} / {planPageCount} 页，每页 {MEMORY_CORRECTION_PAGE_SIZE} 条
+          <div className="text-muted-foreground flex flex-wrap items-center gap-2 text-xs">
+            <Clock3 className="h-3.5 w-3.5" />第 {planPage} / {planPageCount} 页，每页{' '}
+            {MEMORY_CORRECTION_PAGE_SIZE} 条
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -852,39 +973,49 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
           </div>
 
           <div className="grid gap-3 xl:grid-cols-2">
-            {pagedPlans.length > 0 ? pagedPlans.map((plan) => {
-              const isSelected = displayPlan?.plan_id === plan.plan_id
-              return (
-                <button
-                  key={plan.plan_id}
-                  type="button"
-                  onClick={() => setSelectedPlanId(plan.plan_id)}
-                  className={cn(
-                    'rounded-xl border p-4 text-left transition-colors',
-                    isSelected ? 'border-primary bg-primary/5 shadow-sm' : 'bg-muted/20 hover:border-primary/40 hover:bg-muted/40'
-                  )}
-                >
-                  <div className="flex flex-col gap-3">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Badge variant={getStatusVariant(plan.status)}>
-                          {formatCorrectionStatus(plan.status)}
-                        </Badge>
-                        <Badge variant="outline">{formatCorrectionScope(plan.scope)}</Badge>
+            {pagedPlans.length > 0 ? (
+              pagedPlans.map((plan) => {
+                const isSelected = displayPlan?.plan_id === plan.plan_id
+                return (
+                  <button
+                    key={plan.plan_id}
+                    type="button"
+                    onClick={() => setSelectedPlanId(plan.plan_id)}
+                    className={cn(
+                      'rounded-md border p-3.5 text-left transition-colors',
+                      isSelected
+                        ? 'border-primary bg-primary/5'
+                        : 'border-border/60 bg-muted/15 hover:border-primary/40 hover:bg-muted/30'
+                    )}
+                  >
+                    <div className="flex flex-col gap-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge variant={getStatusVariant(plan.status)}>
+                            {formatCorrectionStatus(plan.status)}
+                          </Badge>
+                          <Badge variant="outline">{formatCorrectionScope(plan.scope)}</Badge>
+                        </div>
+                        <div className="text-muted-foreground text-xs tabular-nums">
+                          {formatTimestamp(plan.created_at)}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-muted-foreground">{formatTimestamp(plan.created_at)}</div>
+                      <div className="text-sm font-medium break-words">
+                        {plan.request_text || '无修正内容'}
+                      </div>
+                      <div className="text-muted-foreground grid gap-1 text-xs">
+                        <div className="font-mono break-all">{plan.plan_id}</div>
+                        <div className="break-all">
+                          人物：{plan.target_person_id || plan.preview?.person_keyword || '-'}
+                        </div>
+                        <div className="break-all">聊天流：{plan.target_chat_id || '-'}</div>
+                      </div>
                     </div>
-                    <div className="text-sm font-medium break-words">{plan.request_text || '无修正内容'}</div>
-                    <div className="grid gap-1 text-xs text-muted-foreground">
-                      <div className="font-mono break-all">{plan.plan_id}</div>
-                      <div className="break-all">人物：{plan.target_person_id || plan.preview?.person_keyword || '-'}</div>
-                      <div className="break-all">聊天流：{plan.target_chat_id || '-'}</div>
-                    </div>
-                  </div>
-                </button>
-              )
-            }) : (
-              <div className="rounded-lg border border-dashed bg-muted/20 p-6 text-center text-sm text-muted-foreground xl:col-span-2">
+                  </button>
+                )
+              })
+            ) : (
+              <div className="bg-muted/20 text-muted-foreground rounded-lg border border-dashed p-6 text-center text-sm xl:col-span-2">
                 当前筛选条件下没有记忆修正计划
               </div>
             )}
@@ -899,7 +1030,7 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
             >
               上一页
             </Button>
-            <div className="text-xs text-muted-foreground">
+            <div className="text-muted-foreground text-xs">
               当前命中 {filteredPlans.length} 条记录
             </div>
             <Button
@@ -923,12 +1054,18 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
             </AlertDialogDescription>
           </AlertDialogHeader>
           {displayPlan ? (
-            <div className="space-y-3 rounded-lg border bg-muted/20 p-3 text-sm">
-              <div className="font-medium break-words">{displayPlan.request_text || '无修正内容'}</div>
-              <div className="font-mono text-[11px] break-all text-muted-foreground">{displayPlan.plan_id}</div>
+            <div className="bg-muted/20 space-y-3 rounded-lg border p-3 text-sm">
+              <div className="font-medium break-words">
+                {displayPlan.request_text || '无修正内容'}
+              </div>
+              <div className="text-muted-foreground font-mono text-xs break-all">
+                {displayPlan.plan_id}
+              </div>
               <div className="flex flex-wrap gap-2">
                 {dialogSummary.map((summary) => (
-                  <Badge key={summary} variant="outline">{summary}</Badge>
+                  <Badge key={summary} variant="outline">
+                    {summary}
+                  </Badge>
                 ))}
               </div>
             </div>
@@ -954,12 +1091,18 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
             </AlertDialogDescription>
           </AlertDialogHeader>
           {displayPlan ? (
-            <div className="space-y-3 rounded-lg border bg-muted/20 p-3 text-sm">
-              <div className="font-medium break-words">{displayPlan.request_text || '无修正内容'}</div>
-              <div className="font-mono text-[11px] break-all text-muted-foreground">{displayPlan.plan_id}</div>
+            <div className="bg-muted/20 space-y-3 rounded-lg border p-3 text-sm">
+              <div className="font-medium break-words">
+                {displayPlan.request_text || '无修正内容'}
+              </div>
+              <div className="text-muted-foreground font-mono text-xs break-all">
+                {displayPlan.plan_id}
+              </div>
               <div className="flex flex-wrap gap-2">
                 {dialogSummary.map((summary) => (
-                  <Badge key={summary} variant="outline">{summary}</Badge>
+                  <Badge key={summary} variant="outline">
+                    {summary}
+                  </Badge>
                 ))}
               </div>
             </div>

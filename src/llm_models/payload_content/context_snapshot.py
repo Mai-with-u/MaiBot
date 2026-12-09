@@ -255,7 +255,13 @@ def deserialize_context_item_snapshot(raw_item: Any) -> ContextItem:
         display_summary = raw_item.get("display_summary")
         action_type = raw_item.get("action_type")
         source_count = raw_item.get("source_count")
-        if not all(isinstance(value, str) for value in (provider_type, call_id, status, display_summary, action_type)):
+        if (
+            not isinstance(provider_type, str)
+            or not isinstance(call_id, str)
+            or not isinstance(status, str)
+            or not isinstance(display_summary, str)
+            or not isinstance(action_type, str)
+        ):
             raise ValueError("ProviderActivityItem 文本字段类型不合法")
         if not isinstance(source_count, int) or isinstance(source_count, bool):
             raise ValueError("ProviderActivityItem source_count 必须是整数")

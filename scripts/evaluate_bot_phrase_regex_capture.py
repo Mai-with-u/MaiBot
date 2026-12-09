@@ -5,9 +5,10 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, DefaultDict, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, DefaultDict, Dict, Iterable, List, Optional, Sequence, Set, Tuple, cast
 
 import asyncio
+import io
 import json
 import random
 import re
@@ -22,12 +23,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 try:
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8")
+    cast(io.TextIOWrapper, sys.stdout).reconfigure(encoding="utf-8")
+    cast(io.TextIOWrapper, sys.stderr).reconfigure(encoding="utf-8")
 except AttributeError:
     pass
 
-from analyze_bot_phrase_patterns import (  # noqa: E402
+from analyze_bot_phrase_patterns import (  # type: ignore[reportMissingImports]  # noqa: E402
     BotMessage,
     DEFAULT_BOT_CONFIG_PATH,
     DEFAULT_DB_PATH,
@@ -531,7 +532,7 @@ async def run_llm_experiment(
     stats = build_corpus_stats(experiment_messages)
     progress(f"实验集共 {len(experiment_messages)} 条，分为 {len(chunks)} 个 LLM 分块。")
 
-    from analyze_bot_phrase_patterns import build_chunk_prompt  # noqa: PLC0415
+    from analyze_bot_phrase_patterns import build_chunk_prompt  # type: ignore[reportMissingImports]  # noqa: PLC0415
 
     chunk_results = []
     for chunk in chunks:

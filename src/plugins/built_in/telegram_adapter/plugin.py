@@ -1,5 +1,6 @@
 from contextlib import suppress
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type
+from typing import Any, ClassVar, Dict, List, Optional, Set, Tuple, Type
+from weakref import WeakValueDictionary
 
 from maibot_sdk import API, ConfigWidget, ConfigWidgetState, HookHandler, MaiBotPlugin, MessageGateway, PluginConfigBase, Tool
 
@@ -33,7 +34,10 @@ MAX_GATEWAY_MESSAGE_BYTES = 16 * 1024 * 1024 - 64 * 1024
 
 def validate_message_size(message: Dict[str, Any]) -> None:
     # 宿主 IPC 每帧上限 16 MB，预留信封空间，避免大媒体让传输连接直接断开。
-    size = len(msgpack.packb(message, use_bin_type=True))
+    packed = msgpack.packb(message, use_bin_type=True)
+    if not isinstance(packed, (bytes, bytearray)):
+        raise TypeError("消息打包结果不是字节串")
+    size = len(packed)
     if size > MAX_GATEWAY_MESSAGE_BYTES:
         raise ValueError(
             f"消息 {message.get('message_id', '<未知>')} 转换后超过 MaiBot 网关的 16 MB 帧限制: {size} bytes"
@@ -42,6 +46,13 @@ def validate_message_size(message: Dict[str, Any]) -> None:
 
 class TelegramAdapterPlugin(MaiBotPlugin):
     config_model: ClassVar[Optional[Type[PluginConfigBase]]] = AdapterSettings
+
+    @property
+    def config(self) -> AdapterSettings:
+        settings = super().config
+        if not isinstance(settings, AdapterSettings):
+            raise TypeError("Telegram 适配器配置类型不正确")
+        return settings
 
     config_widgets: ClassVar[List[ConfigWidget]] = [
         ConfigWidget(id="connection", kind="status", label="Telegram 连接状态"),
@@ -75,10 +86,12 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         self._username = ""
         self._ready = False
         self._lifecycle_lock = asyncio.Lock()
-        self._send_lock = asyncio.Lock()
+        self._send_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self._avatar_lock = asyncio.Lock()
         self._avatar_relay = AvatarRelay()
         self._typing_tasks: Dict[Tuple[int, Optional[int]], asyncio.Task[None]] = {}
+        self._telegram_session_ids: Set[str] = set()
+        self._telegram_streams: Dict[str, Dict[str, Any]] = {}
 
     async def on_load(self) -> None:
         self._store = AdapterStore(self.ctx.paths.data_dir / "telegram.sqlite3")
@@ -89,6 +102,10 @@ class TelegramAdapterPlugin(MaiBotPlugin):
     async def on_unload(self) -> None:
         async with self._lifecycle_lock:
             await self._stop()
+        store = self._store
+        self._store = None
+        if store is not None:
+            await asyncio.to_thread(store.close)
 
     async def on_config_update(self, scope: str, config_data: Dict[str, Any], version: str) -> None:
         del version
@@ -134,6 +151,8 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         self._ready = ready and accepted
         if ready and not accepted:
             raise RuntimeError("MaiBot 未接受 Telegram 网关路由")
+        if self._ready:
+            await self._refresh_telegram_sessions()
 
     async def _run(self) -> None:
         settings = self.config.telegram
@@ -313,6 +332,46 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         )
         if not accepted:
             self.ctx.logger.info("MaiBot 未接收 Telegram 消息: %s", message["message_id"])
+            return
+        # 索引失败不能卡住已经接收的更新；错误留在日志里，回复 Hook 继续走内存集合。
+        try:
+            await self._refresh_telegram_sessions()
+        except Exception:
+            self.ctx.logger.exception("刷新 Telegram 会话索引失败")
+
+    def _remember_message_session(self, message: Dict[str, Any]) -> None:
+        session_id = str(message.get("session_id") or "")
+        if not session_id or message.get("platform") != PLATFORM:
+            return
+        message_info = message.get("message_info")
+        info = message_info if isinstance(message_info, dict) else {}
+        group_info = info.get("group_info")
+        group = group_info if isinstance(group_info, dict) else None
+        additional_config = info.get("additional_config")
+        config = additional_config if isinstance(additional_config, dict) else {}
+        is_group = group is not None
+        user_id = str(config.get("platform_io_target_user_id") or "")
+        if not is_group and not user_id:
+            user_info = info.get("user_info")
+            user = user_info if isinstance(user_info, dict) else {}
+            user_id = str(user.get("user_id") or "")
+        self._telegram_session_ids.add(session_id)
+        self._telegram_streams[session_id] = {
+            "session_id": session_id,
+            "platform": PLATFORM,
+            "account_id": str(message.get("account_id") or ""),
+            "scope": message.get("scope") or "",
+            "is_group_session": is_group,
+            "group_id": str(group.get("group_id") or "") if group is not None else "",
+            "user_id": user_id,
+        }
+
+    def _send_lock_for(self, chat_id: int) -> asyncio.Lock:
+        lock = self._send_locks.get(chat_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._send_locks[chat_id] = lock
+        return lock
 
     @HookHandler(
         "maisaka.replyer.before_request",
@@ -320,21 +379,26 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         description="选中 reply 并开始生成回复时显示 Telegram 输入状态",
         timeout_ms=3000,
     )
-    async def on_reply_generation(self, session_id: str = "", **kwargs: Any) -> Dict[str, Any]:
+    async def on_reply_generation(self, session_id: str = "", platform: str = "", **kwargs: Any) -> Dict[str, Any]:
         del kwargs
-        if not session_id or not self._ready or self._client is None:
+        if platform and platform != PLATFORM:
             return {"action": "continue"}
-        streams = await self._get_streams()
-        matches = [stream for stream in streams if stream["session_id"] == session_id]
-        if len(matches) != 1:
+        if not session_id or session_id not in self._telegram_session_ids:
             return {"action": "continue"}
-        stream = matches[0]
+        if not self._ready or self._client is None:
+            return {"action": "continue"}
+        stream = self._telegram_streams.get(session_id)
+        if stream is None:
+            return {"action": "continue"}
         if stream["platform"] != PLATFORM or stream["account_id"] != self._account_id or stream["scope"]:
             return {"action": "continue"}
         target_id = stream["group_id"] if stream["is_group_session"] else stream["user_id"]
         chat_id, thread_id = parse_group_id(target_id)
         self._start_typing(chat_id, thread_id, self._client)
         return {"action": "continue"}
+
+    async def _refresh_telegram_sessions(self) -> None:
+        await self._get_streams()
 
     async def _get_streams(self) -> List[Dict[str, Any]]:
         # SDK 已将 Host 的 success/streams 信封解包，成功时直接返回聊天流列表。
@@ -343,6 +407,13 @@ class TelegramAdapterPlugin(MaiBotPlugin):
             raise RuntimeError(f"查询聊天流失败: {streams['error']}")
         if not isinstance(streams, list):
             raise TypeError("SDK chat.get_all_streams 必须返回聊天流列表")
+        for stream in streams:
+            if not isinstance(stream, dict):
+                continue
+            known_id = str(stream.get("session_id") or "")
+            if known_id and stream.get("platform") == PLATFORM:
+                self._telegram_session_ids.add(known_id)
+                self._telegram_streams[known_id] = stream
         return streams
 
     def _start_typing(self, chat_id: int, thread_id: Optional[int], client: TelegramClient) -> None:
@@ -528,7 +599,14 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del route, metadata, kwargs
-        async with self._send_lock:
+        if not self._ready or self._client is None:
+            return {"success": False, "error": "Telegram 网关尚未就绪"}
+        try:
+            chat_id = outbound_target(message)
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+        self._remember_message_session(message)
+        async with self._send_lock_for(chat_id):
             if not self._ready or self._client is None:
                 return {"success": False, "error": "Telegram 网关尚未就绪"}
             client = self._client

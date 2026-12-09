@@ -35,6 +35,11 @@ from src.platform_io.manager import PlatformIOManager, get_platform_io_manager
 from .console import console
 
 
+def _is_missing_windows_console_error(exc: BaseException) -> bool:
+    """判断异常是否为 Windows 缺少原生控制台屏幕缓冲区导致的终端不可用。"""
+    return any(cls.__name__ == "NoConsoleScreenBufferError" for cls in type(exc).__mro__)
+
+
 class BotConsoleDriver(PlatformIODriver):
     """将 Bot 控制台平台的出站消息渲染到当前终端。"""
 
@@ -279,35 +284,51 @@ class BotConsole:
     async def run(self) -> None:
         """运行管理终端，直至任务取消、stdin 关闭或收到 ``exit()``。"""
 
-        prompt_session: PromptSession[str] = PromptSession(
-            completer=DynamicCompleter(self._create_completer),
-            complete_while_typing=False,
-            history=InMemoryHistory(),
-        )
+        if sys.stdin is None or not sys.stdin.isatty():
+            return
+        try:
+            prompt_session: PromptSession[str] = PromptSession(
+                completer=DynamicCompleter(self._create_completer),
+                complete_while_typing=False,
+                history=InMemoryHistory(),
+            )
+        except Exception as exc:
+            if not _is_missing_windows_console_error(exc):
+                raise
+            console.print(f"[muted]未检测到可用的 Windows 控制台缓冲区，已停用终端输入，Bot 将继续运行：{exc}[/muted]")
+            return
         await self.start()
         try:
             self._show_banner()
 
-            with patch_stdout(raw=True), redirect_console_logs(sys.stdout):
-                while True:
-                    try:
-                        raw_input = await prompt_session.prompt_async(
-                            ANSI("\x1b[1;36m> \x1b[0m")
-                        )
-                    except EOFError:
-                        console.print("\n[muted]终端输入已关闭[/muted]")
-                        return
+            try:
+                with patch_stdout(raw=True), redirect_console_logs(sys.stdout):
+                    while True:
+                        try:
+                            raw_input = await prompt_session.prompt_async(
+                                ANSI("\x1b[1;36m> \x1b[0m")
+                            )
+                        except EOFError:
+                            console.print("\n[muted]终端输入已关闭[/muted]")
+                            return
 
-                    text = raw_input.strip()
-                    if not text:
-                        continue
-                    if text.lower() == "exit()":
-                        console.print("[muted]终端输入已关闭，Bot 将继续运行[/muted]")
-                        return
-                    if text == "/help":
-                        self._show_help()
-                        continue
+                        text = raw_input.strip()
+                        if not text:
+                            continue
+                        if text.lower() == "exit()":
+                            console.print("[muted]终端输入已关闭，Bot 将继续运行[/muted]")
+                            return
+                        if text == "/help":
+                            self._show_help()
+                            continue
 
-                    await self._dispatch_input(text)
+                        await self._dispatch_input(text)
+            except Exception as exc:
+                if not _is_missing_windows_console_error(exc):
+                    raise
+                console.print(
+                    f"\n[muted]未检测到可用的 Windows 控制台缓冲区，已停用终端输入，Bot 将继续运行：{exc}[/muted]"
+                )
+                return
         finally:
             await self.close()

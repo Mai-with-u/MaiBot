@@ -45,15 +45,28 @@ export function ObservedConversationHoverCard({
   })
 
   return (
-    <Popover open={open} onOpenChange={(value) => { clearTimer(); setOpen(value) }}>
+    <Popover
+      open={open}
+      onOpenChange={(value) => {
+        clearTimer()
+        setOpen(value)
+      }}
+    >
       <PopoverAnchor asChild>
         <div
           data-conversation-hover-anchor="true"
-          onPointerEnter={(event) => { if (event.pointerType === 'mouse') schedule(true) }}
+          onPointerEnter={(event) => {
+            if (event.pointerType === 'mouse') schedule(true)
+          }}
           onPointerLeave={() => schedule(false)}
           onFocus={() => schedule(true)}
-          onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) schedule(false) }}
-          onClick={() => { clearTimer(); setOpen(false) }}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) schedule(false)
+          }}
+          onClickCapture={() => {
+            clearTimer()
+            setOpen(false)
+          }}
         >
           {children}
         </div>
@@ -70,21 +83,33 @@ export function ObservedConversationHoverCard({
         onPointerEnter={clearTimer}
         onPointerLeave={() => schedule(false)}
         onFocus={clearTimer}
-        onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) schedule(false) }}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) schedule(false)
+        }}
       >
         <div className="space-y-1">
-          <p className="break-words text-sm font-semibold">{name}</p>
+          <p className="text-sm font-semibold break-words">{name}</p>
           <p className="text-muted-foreground break-all">
-            {isFocus ? 'Focus 共享流' : <>
-              {platform ? `${platform} · ` : ''}{isGroupChat ? '群聊' : '私聊'}{targetId ? ` · ${targetId}` : ''}
-            </>}
+            {isFocus ? (
+              'Focus 共享流'
+            ) : (
+              <>
+                {platform ? `${platform} · ` : ''}
+                {isGroupChat ? '群聊' : '私聊'}
+                {targetId ? ` · ${targetId}` : ''}
+              </>
+            )}
           </p>
           <div>{status}</div>
         </div>
         {isFocus ? (
-          <p className="text-muted-foreground">组内消息统一进入同一个 Planner，由工具选择回复目标。</p>
+          <p className="text-muted-foreground">
+            组内消息统一进入同一个 Planner，由工具选择回复目标。
+          </p>
         ) : detail.isError ? (
-          <p role="alert" className="text-destructive">聊天流信息加载失败，请重新悬停重试。</p>
+          <p role="alert" className="text-destructive">
+            聊天流信息加载失败，请重新悬停重试。
+          </p>
         ) : detail.data ? (
           <dl className="space-y-2 border-y py-3">
             {(['expression', 'jargon'] as const).map((kind) => (
@@ -102,7 +127,9 @@ export function ObservedConversationHoverCard({
             </div>
           </dl>
         ) : (
-          <p role="status" className="text-muted-foreground">正在加载学习状态和查看频率…</p>
+          <p role="status" className="text-muted-foreground">
+            正在加载学习状态和查看频率…
+          </p>
         )}
         <div className="space-y-1">
           <p className="text-muted-foreground">最近消息</p>

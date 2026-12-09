@@ -33,10 +33,10 @@ export function SurveyQuestion({
   value,
   onChange,
   error,
-  disabled = false
+  disabled = false,
 }: SurveyQuestionProps) {
   const [hoverRating, setHoverRating] = useState<number | null>(null)
-  
+
   // 如果问题设置了只读，则禁用输入
   const isDisabled = disabled || question.readOnly
 
@@ -45,7 +45,7 @@ export function SurveyQuestion({
       case 'single':
         return (
           <RadioGroup
-            value={value as string || ''}
+            value={(value as string) || ''}
             onValueChange={onChange}
             disabled={isDisabled}
             className="space-y-2"
@@ -53,7 +53,7 @@ export function SurveyQuestion({
             {question.options?.map((option) => (
               <div key={option.id} className="flex items-center space-x-2">
                 <RadioGroupItem value={option.value} id={`${question.id}-${option.id}`} />
-                <Label 
+                <Label
                   htmlFor={`${question.id}-${option.id}`}
                   className="cursor-pointer font-normal"
                 >
@@ -73,20 +73,21 @@ export function SurveyQuestion({
                 <Checkbox
                   id={`${question.id}-${option.id}`}
                   checked={selectedValues.includes(option.value)}
-                  disabled={isDisabled || (
-                    question.maxSelections !== undefined &&
-                    selectedValues.length >= question.maxSelections &&
-                    !selectedValues.includes(option.value)
-                  )}
+                  disabled={
+                    isDisabled ||
+                    (question.maxSelections !== undefined &&
+                      selectedValues.length >= question.maxSelections &&
+                      !selectedValues.includes(option.value))
+                  }
                   onCheckedChange={(checked) => {
                     if (checked) {
                       onChange([...selectedValues, option.value])
                     } else {
-                      onChange(selectedValues.filter(v => v !== option.value))
+                      onChange(selectedValues.filter((v) => v !== option.value))
                     }
                   }}
                 />
-                <Label 
+                <Label
                   htmlFor={`${question.id}-${option.id}`}
                   className="cursor-pointer font-normal"
                 >
@@ -95,9 +96,7 @@ export function SurveyQuestion({
               </div>
             ))}
             {question.maxSelections && (
-              <p className="text-xs text-muted-foreground">
-                最多选择 {question.maxSelections} 项
-              </p>
+              <p className="text-muted-foreground text-xs">最多选择 {question.maxSelections} 项</p>
             )}
           </div>
         )
@@ -106,13 +105,13 @@ export function SurveyQuestion({
       case 'text':
         return (
           <Input
-            value={value as string || ''}
+            value={(value as string) || ''}
             onChange={(e) => onChange(e.target.value)}
             placeholder={question.placeholder || '请输入...'}
             disabled={isDisabled}
             readOnly={question.readOnly}
             maxLength={question.maxLength}
-            className={cn(question.readOnly && "bg-muted cursor-not-allowed")}
+            className={cn(question.readOnly && 'bg-muted cursor-not-allowed')}
           />
         )
 
@@ -120,18 +119,18 @@ export function SurveyQuestion({
         return (
           <div className="space-y-1">
             <Textarea
-              value={value as string || ''}
+              value={(value as string) || ''}
               onChange={(e) => onChange(e.target.value)}
               placeholder={question.placeholder || '请输入...'}
               disabled={isDisabled}
               readOnly={question.readOnly}
               maxLength={question.maxLength}
               rows={4}
-              className={cn(question.readOnly && "bg-muted cursor-not-allowed")}
+              className={cn(question.readOnly && 'bg-muted cursor-not-allowed')}
             />
             {question.maxLength && (
-              <p className="text-xs text-muted-foreground text-right">
-                {(value as string || '').length} / {question.maxLength}
+              <p className="text-muted-foreground text-right text-xs">
+                {((value as string) || '').length} / {question.maxLength}
               </p>
             )}
           </div>
@@ -148,8 +147,8 @@ export function SurveyQuestion({
                 type="button"
                 disabled={isDisabled}
                 className={cn(
-                  "p-1 transition-colors focus:outline-none focus:ring-2 focus:ring-ring rounded",
-                  isDisabled && "cursor-not-allowed opacity-50"
+                  'focus:ring-ring rounded p-1 transition-colors focus:ring-2 focus:outline-none',
+                  isDisabled && 'cursor-not-allowed opacity-50'
                 )}
                 onMouseEnter={() => !isDisabled && setHoverRating(star)}
                 onMouseLeave={() => setHoverRating(null)}
@@ -157,18 +156,16 @@ export function SurveyQuestion({
               >
                 <Star
                   className={cn(
-                    "h-6 w-6 transition-colors",
+                    'h-6 w-6 transition-colors',
                     star <= displayRating
-                      ? "fill-yellow-400 text-yellow-400"
-                      : "text-muted-foreground"
+                      ? 'fill-yellow-400 text-yellow-400'
+                      : 'text-muted-foreground'
                   )}
                 />
               </button>
             ))}
             {ratingValue > 0 && (
-              <span className="ml-2 text-sm text-muted-foreground">
-                {ratingValue} / 5
-              </span>
+              <span className="text-muted-foreground ml-2 text-sm">{ratingValue} / 5</span>
             )}
           </div>
         )
@@ -189,9 +186,9 @@ export function SurveyQuestion({
               step={step}
               disabled={isDisabled}
             />
-            <div className="flex justify-between text-xs text-muted-foreground">
+            <div className="text-muted-foreground flex justify-between text-xs">
               <span>{question.minLabel || min}</span>
-              <span className="font-medium text-foreground">{scaleValue}</span>
+              <span className="text-foreground font-medium">{scaleValue}</span>
               <span>{question.maxLabel || max}</span>
             </div>
           </div>
@@ -200,11 +197,7 @@ export function SurveyQuestion({
 
       case 'dropdown':
         return (
-          <Select
-            value={value as string || ''}
-            onValueChange={onChange}
-            disabled={isDisabled}
-          >
+          <Select value={(value as string) || ''} onValueChange={onChange} disabled={isDisabled}>
             <SelectTrigger>
               <SelectValue placeholder={question.placeholder || '请选择...'} />
             </SelectTrigger>
@@ -228,20 +221,16 @@ export function SurveyQuestion({
       <div className="space-y-1">
         <Label className="text-base font-medium">
           {question.title}
-          {question.required && (
-            <span className="text-destructive ml-1">*</span>
-          )}
+          {question.required && <span className="text-destructive ml-1">*</span>}
         </Label>
         {question.description && (
-          <p className="text-sm text-muted-foreground">{question.description}</p>
+          <p className="text-muted-foreground text-sm">{question.description}</p>
         )}
       </div>
-      
+
       {renderQuestion()}
-      
-      {error && (
-        <p className="text-sm text-destructive">{error}</p>
-      )}
+
+      {error && <p className="text-destructive text-sm">{error}</p>}
     </div>
   )
 }

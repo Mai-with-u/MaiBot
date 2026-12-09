@@ -77,11 +77,7 @@ describe('extractProviderTextParts', () => {
 
   it('忽略空白 text/refusal，并扁平化嵌套数组', () => {
     expect(
-      extractProviderTextParts([
-        { text: '  ', refusal: 1 },
-        '数组字符串',
-        [{ text: '深层' }, ''],
-      ])
+      extractProviderTextParts([{ text: '  ', refusal: 1 }, '数组字符串', [{ text: '深层' }, '']])
     ).toEqual(['数组字符串', '深层'])
   })
 })
@@ -132,10 +128,7 @@ describe('getProviderItemReadableText', () => {
 describe('getProviderItemPayload', () => {
   it('function_call / custom_tool_call 解析 arguments，并按需带上 name', () => {
     expect(
-      getProviderItemPayload(
-        { name: 'lookup', arguments: '{"q":"hi"}' },
-        'function_call'
-      )
+      getProviderItemPayload({ name: 'lookup', arguments: '{"q":"hi"}' }, 'function_call')
     ).toEqual({ name: 'lookup', arguments: { q: 'hi' } })
     expect(getProviderItemPayload({ arguments: { raw: true } }, 'custom_tool_call')).toEqual({
       arguments: { raw: true },

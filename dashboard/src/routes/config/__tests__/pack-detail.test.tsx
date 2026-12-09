@@ -5,10 +5,7 @@
  * 应用向导（冲突检测、三步流程、API Key 校验、应用成功与失败）。
  * pack-api 与路由全量打桩；页面状态由 useState/useEffect 真实驱动。
  */
-import type {
-  ApplyPackConflicts,
-  ModelPack,
-} from '@/lib/pack-api'
+import type { ApplyPackConflicts, ModelPack } from '@/lib/pack-api'
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'

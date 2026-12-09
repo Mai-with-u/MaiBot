@@ -1,4 +1,5 @@
-from typing import Any, Dict, Optional
+from collections import OrderedDict
+from typing import Any, Optional
 
 from src.chat.message_receive.chat_manager import BotChatSession, chat_manager as _chat_manager
 from src.common.logger import get_logger
@@ -7,12 +8,15 @@ from .maisaka_generator import MaisakaReplyGenerator
 
 logger = get_logger("ReplyerManager")
 
+MAX_REPLIERS = 256
+
 
 class ReplyerManager:
     """统一管理不同类型的回复生成器。"""
 
-    def __init__(self) -> None:
-        self._repliers: Dict[str, Any] = {}
+    def __init__(self, *, max_repliers: int = MAX_REPLIERS) -> None:
+        self._max_repliers = max_repliers
+        self._repliers: "OrderedDict[str, Any]" = OrderedDict()
 
     def get_replyer(
         self,
@@ -29,6 +33,7 @@ class ReplyerManager:
 
         cache_key = f"{replyer_type}:{stream_id}"
         if cache_key in self._repliers:
+            self._repliers.move_to_end(cache_key)
             return self._repliers[cache_key]
 
         target_stream = chat_stream or _chat_manager.get_session_by_session_id(stream_id)
@@ -54,9 +59,24 @@ class ReplyerManager:
             logger.exception(f"[ReplyerManager] 创建 replyer 失败: cache_key={cache_key}")
             raise
 
-        self._repliers[cache_key] = replyer
+        self._cache_replyer(cache_key, replyer)
         logger.debug(f"Replyer 创建完成: cache_key={cache_key}")
         return replyer
+
+    def evict(self, session_id: str) -> None:
+        """移除一个会话下的全部回复器。"""
+
+        if not session_id:
+            return
+        stale_keys = [cache_key for cache_key in self._repliers if cache_key.partition(":")[2] == session_id]
+        for cache_key in stale_keys:
+            self._repliers.pop(cache_key, None)
+
+    def _cache_replyer(self, cache_key: str, replyer: Any) -> None:
+        self._repliers[cache_key] = replyer
+        self._repliers.move_to_end(cache_key)
+        while len(self._repliers) > self._max_repliers:
+            self._repliers.popitem(last=False)
 
 
 replyer_manager = ReplyerManager()

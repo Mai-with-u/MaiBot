@@ -14,7 +14,7 @@ function renderPage() {
   return render(
     <QueryClientProvider client={queryClient}>
       <KnowledgeBasePage />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   )
 }
 
@@ -46,16 +46,19 @@ vi.mock('@/components/memory/MemoryDeleteDialog', () => ({
     result?: { operation_id?: string } | null
     onExecute?: (reason: string) => void
     onRestore?: () => void
-  }) => (
+  }) =>
     open ? (
       <div data-testid="memory-delete-dialog">
         <div>{`preview:${preview?.mode ?? 'none'}:${preview?.item_count ?? 0}`}</div>
         <div>{`result:${result?.operation_id ?? 'none'}`}</div>
-        <button type="button" onClick={() => onExecute?.('')}>执行删除</button>
-        <button type="button" onClick={onRestore}>执行恢复</button>
+        <button type="button" onClick={() => onExecute?.('')}>
+          执行删除
+        </button>
+        <button type="button" onClick={onRestore}>
+          执行恢复
+        </button>
       </div>
-    ) : null
-  ),
+    ) : null,
 }))
 
 vi.mock('@/lib/memory-api', () => ({
@@ -129,7 +132,10 @@ vi.mock('@/lib/memory-api', () => ({
   rollbackMemoryFeedbackCorrection: vi.fn(),
 }))
 
-function mockImportTask(taskId: string, status: string = 'running'): memoryApi.MemoryImportTaskPayload {
+function mockImportTask(
+  taskId: string,
+  status: string = 'running'
+): memoryApi.MemoryImportTaskPayload {
   return {
     task_id: taskId,
     source: 'webui',
@@ -238,14 +244,14 @@ async function openMemoryStatusDialog(user: ReturnType<typeof userEvent.setup>) 
 
 async function openInspectionMode(
   user: ReturnType<typeof userEvent.setup>,
-  mode: '内容修正' | '状态维护' | '检索调优',
+  mode: '内容修正' | '状态维护' | '检索调优'
 ) {
   await user.click(screen.getByRole('tab', { name: '记忆检修' }))
   await user.click(await screen.findByRole('tab', { name: mode }))
 }
 
 function runtimeConfig(
-  overrides: Partial<memoryApi.MemoryRuntimeConfigPayload> = {},
+  overrides: Partial<memoryApi.MemoryRuntimeConfigPayload> = {}
 ): memoryApi.MemoryRuntimeConfigPayload {
   return {
     success: true,
@@ -265,6 +271,58 @@ function runtimeConfig(
   }
 }
 
+function poolSnapshot(numVectors: number, hasData = numVectors > 0) {
+  return { available: true, dimension: 1024, num_vectors: numVectors, has_data: hasData }
+}
+
+function migratingRuntime(
+  stage: string,
+  progress: Record<string, unknown>,
+  options?: { single?: number; updatedAt?: number }
+): memoryApi.MemoryRuntimeConfigPayload {
+  return runtimeConfig({
+    vector_pools: {
+      configured_mode: 'dual',
+      effective_mode: 'single',
+      ready: false,
+      single_pool: poolSnapshot(options?.single ?? 10967),
+      paragraph_pool: poolSnapshot(0, false),
+      graph_pool: poolSnapshot(0, false),
+      auto_migration: {
+        running: true,
+        attempted: true,
+        success: false,
+        stage,
+        progress,
+        last_error: '',
+        started_at: 1782662070,
+        finished_at: null,
+        updated_at: options?.updatedAt ?? 1782662262,
+      },
+    },
+    vector_pools_ready: false,
+    vector_pools_effective_mode: 'single',
+    embedding_degraded_since: null,
+    embedding_last_check: null,
+    vector_rebuild_required: false,
+    vector_rebuild_message: '',
+  })
+}
+
+async function expectRuntimeBadges(
+  config: memoryApi.MemoryRuntimeConfigPayload,
+  visible: string[],
+  absent: Array<string | RegExp> = []
+) {
+  const user = userEvent.setup()
+  vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce(config)
+  renderPage()
+  await waitForConsoleReady()
+  await openMemoryStatusDialog(user)
+  for (const text of visible) expect(screen.getByText(text)).toBeInTheDocument()
+  for (const text of absent) expect(screen.queryByText(text)).not.toBeInTheDocument()
+}
+
 function emptyRelated(): memoryApi.MemoryRecordRelatedPayload {
   return {
     paragraphs: [],
@@ -278,7 +336,7 @@ function emptyRelated(): memoryApi.MemoryRecordRelatedPayload {
 
 function recordContext(
   record: memoryApi.MemoryRecordPayload,
-  overrides: Partial<memoryApi.MemoryRecordContextPayload> = {},
+  overrides: Partial<memoryApi.MemoryRecordContextPayload> = {}
 ): memoryApi.MemoryRecordContextPayload {
   return {
     success: true,
@@ -300,11 +358,15 @@ function recordContext(
   }
 }
 
-function mockRecords(record: memoryApi.MemoryRecordPayload, context: memoryApi.MemoryRecordContextPayload) {
+function mockRecords(
+  record: memoryApi.MemoryRecordPayload,
+  context: memoryApi.MemoryRecordContextPayload,
+  types: memoryApi.MemoryRecordType[] = ['paragraph', 'entity', 'relation', 'fact']
+) {
   vi.mocked(memoryApi.searchMemoryRecords).mockResolvedValue({
     success: true,
     query: '',
-    types: ['paragraph', 'entity', 'relation', 'fact'],
+    types,
     include_inactive: false,
     limit: 80,
     count: 1,
@@ -317,7 +379,145 @@ function mockRecords(record: memoryApi.MemoryRecordPayload, context: memoryApi.M
 async function closeParagraphDialog(user: ReturnType<typeof userEvent.setup>) {
   const dialog = await screen.findByRole('dialog', { name: '段落明细' })
   await user.click(within(dialog).getByRole('button', { name: '关闭' }))
-  await waitFor(() => expect(screen.queryByRole('dialog', { name: '段落明细' })).not.toBeInTheDocument())
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: '段落明细' })).not.toBeInTheDocument()
+  )
+}
+
+function sampleCorrectionPlan(): memoryApi.MemoryCorrectionPlanPayload {
+  return {
+    plan_id: 'correction-plan-1',
+    request_text: '把测试用户的常住城市改为杭州',
+    scope: 'person_profile',
+    target_person_id: 'person-1',
+    target_chat_id: 'chat-1',
+    status: 'awaiting_confirmation',
+    confidence: 0.91,
+    plan: {
+      scope: 'person_profile',
+      request_text: '把测试用户的常住城市改为杭州',
+      person_id: 'person-1',
+      chat_id: 'chat-1',
+      confidence: 0.91,
+      risk_level: 'medium',
+      reason: '用户明确修正',
+      operations: [
+        {
+          action: 'mark_superseded',
+          candidate_id: 'paragraph:p-old',
+          target_type: 'paragraph',
+          hash: 'p-old',
+          reason: '旧城市已过期',
+        },
+      ],
+    },
+    preview: {
+      request_text: '把测试用户的常住城市改为杭州',
+      scope: 'person_profile',
+      person_id: 'person-1',
+      person_keyword: '测试用户',
+      chat_id: 'chat-1',
+      candidates: [
+        {
+          candidate_id: 'paragraph:p-old',
+          target_type: 'paragraph',
+          evidence_type: 'person_fact',
+          hash: 'p-old',
+          content: '测试用户常住城市是上海',
+          source: 'chat_summary:chat-1',
+          metadata: {},
+          score: 0.87,
+        },
+      ],
+      operations: [
+        {
+          action: 'mark_superseded',
+          candidate_id: 'paragraph:p-old',
+          target_type: 'paragraph',
+          hash: 'p-old',
+          reason: '旧城市已过期',
+        },
+      ],
+      requires_confirmation: true,
+      confirm_threshold: 0.75,
+      reason: '用户明确修正',
+    },
+    execution: {},
+    created_at: 1_710_000_020,
+    updated_at: 1_710_000_021,
+    executed_at: null,
+    requested_by: 'knowledge_base',
+    reason: '用户明确修正',
+  }
+}
+
+function feedbackSummary(
+  overrides: Partial<memoryApi.MemoryFeedbackCorrectionSummaryPayload> = {}
+): memoryApi.MemoryFeedbackCorrectionSummaryPayload {
+  return {
+    task_id: 11,
+    query_tool_id: 'tool-query-11',
+    session_id: 'session-1',
+    query_text: '测试用户最喜欢的颜色是什么',
+    query_timestamp: 1_710_000_010,
+    task_status: 'applied',
+    decision: 'correct',
+    decision_confidence: 0.97,
+    feedback_message_count: 1,
+    rollback_status: 'none',
+    affected_counts: {
+      relations: 1,
+      stale_paragraphs: 1,
+      episode_sources: 2,
+      profile_person_ids: 1,
+      correction_paragraphs: 1,
+      corrected_relations: 1,
+    },
+    created_at: 1_710_000_011,
+    updated_at: 1_710_000_012,
+    ...overrides,
+  }
+}
+
+function feedbackDetail(
+  overrides: Partial<memoryApi.MemoryFeedbackCorrectionDetailTaskPayload> = {}
+): memoryApi.MemoryFeedbackCorrectionDetailTaskPayload {
+  return {
+    ...feedbackSummary(),
+    query_snapshot: { query: '测试用户最喜欢的颜色是什么', hits: [{ hash: 'paragraph-1' }] },
+    decision_payload: { decision: 'correct', confidence: 0.97 },
+    rollback_plan_summary: {
+      forgotten_relations: [
+        { hash: 'rel-old', subject: '测试用户', predicate: '最喜欢的颜色是', object: '蓝色' },
+      ],
+      corrected_write: {
+        paragraph_hashes: ['paragraph-new'],
+        corrected_relations: [
+          { hash: 'rel-new', subject: '测试用户', predicate: '最喜欢的颜色是', object: '绿色' },
+        ],
+      },
+    },
+    rollback_result: {},
+    action_logs: [
+      {
+        id: 1,
+        task_id: 11,
+        query_tool_id: 'tool-query-11',
+        action_type: 'forget_relation',
+        target_hash: 'rel-old',
+        reason: '用户明确纠正为绿色',
+        before_payload: {
+          hash: 'rel-old',
+          subject: '测试用户',
+          predicate: '最喜欢的颜色是',
+          object: '蓝色',
+        },
+        after_payload: { is_inactive: true },
+        created_at: 1_710_000_013,
+      },
+    ],
+    ...overrides,
+  }
 }
 
 describe('KnowledgeBasePage import workflow', () => {
@@ -408,7 +608,14 @@ describe('KnowledgeBasePage import workflow', () => {
       retrieval_ready: true,
       degraded: false,
       retrieval_mode: 'hybrid',
-      available_channels: ['metadata', 'sparse', 'graph', 'vector_read', 'vector_write', 'embedding'],
+      available_channels: [
+        'metadata',
+        'sparse',
+        'graph',
+        'vector_read',
+        'vector_write',
+        'embedding',
+      ],
       unavailable_channels: [],
       vector_health: { state: 'healthy' },
       embedding_degraded: false,
@@ -438,7 +645,13 @@ describe('KnowledgeBasePage import workflow', () => {
     })
     vi.mocked(memoryApi.getMemoryGraphNodeDetail).mockResolvedValue({
       success: true,
-      node: { id: 'alpha', type: 'entity', content: 'Alpha', hash: 'entity-1', appearance_count: 1 },
+      node: {
+        id: 'alpha',
+        type: 'entity',
+        content: 'Alpha',
+        hash: 'entity-1',
+        appearance_count: 1,
+      },
       relations: [],
       paragraphs: [],
       evidence_graph: { nodes: [], edges: [], focus_entities: [] },
@@ -472,7 +685,12 @@ describe('KnowledgeBasePage import workflow', () => {
       },
       evidence_graph: {
         nodes: [
-          { id: 'paragraph:paragraph-jump', type: 'paragraph', content: '跳转段落内容', metadata: { hash: 'paragraph-jump' } },
+          {
+            id: 'paragraph:paragraph-jump',
+            type: 'paragraph',
+            content: '跳转段落内容',
+            metadata: { hash: 'paragraph-jump' },
+          },
         ],
         edges: [],
         focus_entities: ['Alpha'],
@@ -530,29 +748,31 @@ describe('KnowledgeBasePage import workflow', () => {
       success: true,
       task: mockImportDetail('import-run-1'),
     })
-    vi.mocked(memoryApi.getMemoryImportTaskChunks).mockImplementation(async (_taskId, fileId, offset = 0) => ({
-      success: true,
-      task_id: 'import-run-1',
-      file_id: fileId,
-      offset,
-      limit: 50,
-      total: 120,
-      items: [
-        {
-          chunk_id: `${fileId}-${offset + 0}`,
-          index: offset + 0,
-          chunk_type: 'text',
-          status: 'running',
-          step: 'extracting',
-          failed_at: '',
-          retryable: true,
-          error: '',
-          progress: 50,
-          content_preview: `chunk-preview-${offset + 0}`,
-          updated_at: 1_710_000_111,
-        },
-      ],
-    }))
+    vi.mocked(memoryApi.getMemoryImportTaskChunks).mockImplementation(
+      async (_taskId, fileId, offset = 0) => ({
+        success: true,
+        task_id: 'import-run-1',
+        file_id: fileId,
+        offset,
+        limit: 50,
+        total: 120,
+        items: [
+          {
+            chunk_id: `${fileId}-${offset + 0}`,
+            index: offset + 0,
+            chunk_type: 'text',
+            status: 'running',
+            step: 'extracting',
+            failed_at: '',
+            retryable: true,
+            error: '',
+            progress: 50,
+            content_preview: `chunk-preview-${offset + 0}`,
+            updated_at: 1_710_000_111,
+          },
+        ],
+      })
+    )
 
     vi.mocked(memoryApi.createMemoryUploadImport).mockResolvedValue({
       success: true,
@@ -607,53 +827,57 @@ describe('KnowledgeBasePage import workflow', () => {
     })
     vi.mocked(memoryApi.getMemoryTuningTasks).mockResolvedValue({
       success: true,
-      items: [{
-        task_id: 'tune-1',
-        status: 'completed',
-        progress: 100,
-        rounds_done: 20,
-        rounds_total: 20,
-        best_score: 0.58,
-        recommended: true,
-        validation_summary: {
+      items: [
+        {
+          task_id: 'tune-1',
+          status: 'completed',
+          progress: 100,
+          rounds_done: 20,
+          rounds_total: 20,
+          best_score: 0.58,
           recommended: true,
-          holdout_case_count: 6,
-          deltas: {
-            score: 0.08,
-            precision_at_1: 0.1,
-            recall_at_k: 0.12,
-            empty_rate: -0.02,
-            avg_elapsed_ms: 14,
-          },
-          online_like: {
-            baseline: {
-              score: 0.5,
-              metrics: {
-                precision_at_1: 0.6,
-                recall_at_k: 0.5,
-                empty_rate: 0.08,
-                avg_elapsed_ms: 80,
-              },
+          validation_summary: {
+            recommended: true,
+            holdout_case_count: 6,
+            deltas: {
+              score: 0.08,
+              precision_at_1: 0.1,
+              recall_at_k: 0.12,
+              empty_rate: -0.02,
+              avg_elapsed_ms: 14,
             },
-            best: {
-              score: 0.58,
-              metrics: {
-                precision_at_1: 0.7,
-                recall_at_k: 0.62,
-                empty_rate: 0.06,
-                avg_elapsed_ms: 94,
+            online_like: {
+              baseline: {
+                score: 0.5,
+                metrics: {
+                  precision_at_1: 0.6,
+                  recall_at_k: 0.5,
+                  empty_rate: 0.08,
+                  avg_elapsed_ms: 80,
+                },
+              },
+              best: {
+                score: 0.58,
+                metrics: {
+                  precision_at_1: 0.7,
+                  recall_at_k: 0.62,
+                  empty_rate: 0.06,
+                  avg_elapsed_ms: 94,
+                },
               },
             },
           },
         },
-      }],
+      ],
     })
     vi.mocked(memoryApi.createMemoryTuningTask).mockResolvedValue({ success: true } as never)
     vi.mocked(memoryApi.applyBestMemoryTuningProfile).mockResolvedValue({ success: true } as never)
 
     vi.mocked(memoryApi.getMemorySources).mockResolvedValue({
       success: true,
-      items: [{ source: 'demo-1', source_kind: 'chat_summary', paragraph_count: 2, relation_count: 1 }],
+      items: [
+        { source: 'demo-1', source_kind: 'chat_summary', paragraph_count: 2, relation_count: 1 },
+      ],
       count: 1,
     })
     vi.mocked(memoryApi.getMemoryDeleteOperations).mockResolvedValue({
@@ -682,139 +906,13 @@ describe('KnowledgeBasePage import workflow', () => {
     vi.mocked(memoryApi.getMemoryCorrectionPlans).mockResolvedValue({
       success: true,
       items: [
-        {
-          plan_id: 'correction-plan-1',
-          request_text: '把测试用户的常住城市改为杭州',
-          scope: 'person_profile',
-          target_person_id: 'person-1',
-          target_chat_id: 'chat-1',
-          status: 'awaiting_confirmation',
-          confidence: 0.91,
-          plan: {
-            scope: 'person_profile',
-            request_text: '把测试用户的常住城市改为杭州',
-            person_id: 'person-1',
-            chat_id: 'chat-1',
-            confidence: 0.91,
-            risk_level: 'medium',
-            reason: '用户明确修正',
-            operations: [
-              {
-                action: 'mark_superseded',
-                candidate_id: 'paragraph:p-old',
-                target_type: 'paragraph',
-                hash: 'p-old',
-                reason: '旧城市已过期',
-              },
-            ],
-          },
-          preview: {
-            request_text: '把测试用户的常住城市改为杭州',
-            scope: 'person_profile',
-            person_id: 'person-1',
-            person_keyword: '测试用户',
-            chat_id: 'chat-1',
-            candidates: [
-              {
-                candidate_id: 'paragraph:p-old',
-                target_type: 'paragraph',
-                evidence_type: 'person_fact',
-                hash: 'p-old',
-                content: '测试用户常住城市是上海',
-                source: 'chat_summary:chat-1',
-                metadata: {},
-                score: 0.87,
-              },
-            ],
-            operations: [
-              {
-                action: 'mark_superseded',
-                candidate_id: 'paragraph:p-old',
-                target_type: 'paragraph',
-                hash: 'p-old',
-                reason: '旧城市已过期',
-              },
-            ],
-            requires_confirmation: true,
-            confirm_threshold: 0.75,
-            reason: '用户明确修正',
-          },
-          execution: {},
-          created_at: 1_710_000_020,
-          updated_at: 1_710_000_021,
-          executed_at: null,
-          requested_by: 'knowledge_base',
-          reason: '用户明确修正',
-        },
+        sampleCorrectionPlan(),
       ],
       count: 1,
     })
     vi.mocked(memoryApi.getMemoryCorrectionPlan).mockResolvedValue({
       success: true,
-      plan: {
-        plan_id: 'correction-plan-1',
-        request_text: '把测试用户的常住城市改为杭州',
-        scope: 'person_profile',
-        target_person_id: 'person-1',
-        target_chat_id: 'chat-1',
-        status: 'awaiting_confirmation',
-        confidence: 0.91,
-        plan: {
-          scope: 'person_profile',
-          request_text: '把测试用户的常住城市改为杭州',
-          person_id: 'person-1',
-          chat_id: 'chat-1',
-          confidence: 0.91,
-          risk_level: 'medium',
-          reason: '用户明确修正',
-          operations: [
-            {
-              action: 'mark_superseded',
-              candidate_id: 'paragraph:p-old',
-              target_type: 'paragraph',
-              hash: 'p-old',
-              reason: '旧城市已过期',
-            },
-          ],
-        },
-        preview: {
-          request_text: '把测试用户的常住城市改为杭州',
-          scope: 'person_profile',
-          person_id: 'person-1',
-          person_keyword: '测试用户',
-          chat_id: 'chat-1',
-          candidates: [
-            {
-              candidate_id: 'paragraph:p-old',
-              target_type: 'paragraph',
-              evidence_type: 'person_fact',
-              hash: 'p-old',
-              content: '测试用户常住城市是上海',
-              source: 'chat_summary:chat-1',
-              metadata: {},
-              score: 0.87,
-            },
-          ],
-          operations: [
-            {
-              action: 'mark_superseded',
-              candidate_id: 'paragraph:p-old',
-              target_type: 'paragraph',
-              hash: 'p-old',
-              reason: '旧城市已过期',
-            },
-          ],
-          requires_confirmation: true,
-          confirm_threshold: 0.75,
-          reason: '用户明确修正',
-        },
-        execution: {},
-        created_at: 1_710_000_020,
-        updated_at: 1_710_000_021,
-        executed_at: null,
-        requested_by: 'knowledge_base',
-        reason: '用户明确修正',
-      },
+      plan: sampleCorrectionPlan(),
     })
     vi.mocked(memoryApi.previewMemoryCorrection).mockResolvedValue({
       success: true,
@@ -857,79 +955,12 @@ describe('KnowledgeBasePage import workflow', () => {
     })
     vi.mocked(memoryApi.getMemoryFeedbackCorrections).mockResolvedValue({
       success: true,
-      items: [
-        {
-          task_id: 11,
-          query_tool_id: 'tool-query-11',
-          session_id: 'session-1',
-          query_text: '测试用户最喜欢的颜色是什么',
-          query_timestamp: 1_710_000_010,
-          task_status: 'applied',
-          decision: 'correct',
-          decision_confidence: 0.97,
-          feedback_message_count: 1,
-          rollback_status: 'none',
-          affected_counts: {
-            relations: 1,
-            stale_paragraphs: 1,
-            episode_sources: 2,
-            profile_person_ids: 1,
-            correction_paragraphs: 1,
-            corrected_relations: 1,
-          },
-          created_at: 1_710_000_011,
-          updated_at: 1_710_000_012,
-        },
-      ],
+      items: [feedbackSummary()],
       count: 1,
     })
     vi.mocked(memoryApi.getMemoryFeedbackCorrection).mockResolvedValue({
       success: true,
-      task: {
-        task_id: 11,
-        query_tool_id: 'tool-query-11',
-        session_id: 'session-1',
-        query_text: '测试用户最喜欢的颜色是什么',
-        query_timestamp: 1_710_000_010,
-        task_status: 'applied',
-        decision: 'correct',
-        decision_confidence: 0.97,
-        feedback_message_count: 1,
-        rollback_status: 'none',
-        affected_counts: {
-          relations: 1,
-          stale_paragraphs: 1,
-          episode_sources: 2,
-          profile_person_ids: 1,
-          correction_paragraphs: 1,
-          corrected_relations: 1,
-        },
-        query_snapshot: { query: '测试用户最喜欢的颜色是什么', hits: [{ hash: 'paragraph-1' }] },
-        decision_payload: { decision: 'correct', confidence: 0.97 },
-        rollback_plan_summary: {
-          forgotten_relations: [{ hash: 'rel-old', subject: '测试用户', predicate: '最喜欢的颜色是', object: '蓝色' }],
-          corrected_write: {
-            paragraph_hashes: ['paragraph-new'],
-            corrected_relations: [{ hash: 'rel-new', subject: '测试用户', predicate: '最喜欢的颜色是', object: '绿色' }],
-          },
-        },
-        rollback_result: {},
-        action_logs: [
-          {
-            id: 1,
-            task_id: 11,
-            query_tool_id: 'tool-query-11',
-            action_type: 'forget_relation',
-            target_hash: 'rel-old',
-            reason: '用户明确纠正为绿色',
-            before_payload: { hash: 'rel-old', subject: '测试用户', predicate: '最喜欢的颜色是', object: '蓝色' },
-            after_payload: { is_inactive: true },
-            created_at: 1_710_000_013,
-          },
-        ],
-        created_at: 1_710_000_011,
-        updated_at: 1_710_000_012,
-      },
+      task: feedbackDetail(),
     })
     vi.mocked(memoryApi.getMemoryTimeline).mockResolvedValue({
       success: true,
@@ -1064,33 +1095,12 @@ describe('KnowledgeBasePage import workflow', () => {
     vi.mocked(memoryApi.rollbackMemoryFeedbackCorrection).mockResolvedValue({
       success: true,
       result: { restored_relation_hashes: ['rel-old'] },
-      task: {
-        task_id: 11,
-        query_tool_id: 'tool-query-11',
-        session_id: 'session-1',
-        query_text: '测试用户最喜欢的颜色是什么',
-        query_timestamp: 1_710_000_010,
-        task_status: 'applied',
-        decision: 'correct',
-        decision_confidence: 0.97,
-        feedback_message_count: 1,
+      task: feedbackDetail({
         rollback_status: 'rolled_back',
-        affected_counts: {
-          relations: 1,
-          stale_paragraphs: 1,
-          episode_sources: 2,
-          profile_person_ids: 1,
-          correction_paragraphs: 1,
-          corrected_relations: 1,
-        },
-        query_snapshot: { query: '测试用户最喜欢的颜色是什么', hits: [{ hash: 'paragraph-1' }] },
-        decision_payload: { decision: 'correct', confidence: 0.97 },
         rollback_plan_summary: {},
         rollback_result: { restored_relation_hashes: ['rel-old'] },
         action_logs: [],
-        created_at: 1_710_000_011,
-        updated_at: 1_710_000_012,
-      },
+      }),
     })
     vi.mocked(memoryApi.refreshMemoryRuntimeSelfCheck).mockResolvedValue({
       success: true,
@@ -1134,281 +1144,90 @@ describe('KnowledgeBasePage import workflow', () => {
     expect(screen.getByText('段落 7 · 图谱 5')).toBeInTheDocument()
   })
 
-  it('shows vector pool migration progress in runtime badges', async () => {
-    const user = userEvent.setup()
-    vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce({
-      success: true,
-      config: { plugin: { enabled: true } },
-      data_dir: 'data/plugins/a-dawn.a-memorix',
-      embedding_dimension: 1024,
-      auto_save: true,
-      relation_vectors_enabled: false,
-      vector_pools: {
-        configured_mode: 'dual',
-        effective_mode: 'single',
-        ready: false,
-        single_pool: { available: true, dimension: 1024, num_vectors: 10967, has_data: true },
-        paragraph_pool: { available: true, dimension: 1024, num_vectors: 0, has_data: false },
-        graph_pool: { available: true, dimension: 1024, num_vectors: 0, has_data: false },
-        auto_migration: {
-          running: true,
-          attempted: true,
-          success: false,
-          stage: 'entities_done',
-          progress: {
-            total: 12000,
-            processed: 11183,
-            percent: 93.2,
-            elapsed_seconds: 192,
-            estimated_remaining_seconds: 120,
-            paragraph_done: 10967,
-            paragraph_failed: 0,
-            entity_done: 216,
-            entity_failed: 0,
-          },
-          last_error: '',
-          started_at: 1782662070,
-          finished_at: null,
-          updated_at: 1782662262,
+  it.each<{
+    name: string
+    config: memoryApi.MemoryRuntimeConfigPayload
+    visible: string[]
+    absent?: Array<string | RegExp>
+  }>([
+    {
+      name: 'shows vector pool migration progress in runtime badges',
+      config: migratingRuntime('entities_done', {
+        total: 12000,
+        processed: 11183,
+        percent: 93.2,
+        elapsed_seconds: 192,
+        estimated_remaining_seconds: 120,
+        paragraph_done: 10967,
+        paragraph_failed: 0,
+        entity_done: 216,
+        entity_failed: 0,
+      }),
+      visible: ['双池迁移中', '实体完成 · 11183/12000 · 预计剩余 2分0秒', '93.2%'],
+    },
+    {
+      name: 'shows vector failure as degraded ready without disabling memory',
+      config: runtimeConfig({
+        memory_enabled: true,
+        retrieval_ready: true,
+        degraded: true,
+        retrieval_mode: 'sparse_graph',
+        available_channels: ['metadata', 'sparse', 'graph'],
+        unavailable_channels: ['vector_read', 'vector_write', 'embedding'],
+        vector_health: {
+          state: 'unavailable',
+          error_code: 'vector_unclassified_error',
+          reason: '向量文件无法读取',
         },
-      },
-      vector_pools_ready: false,
-      vector_pools_effective_mode: 'single',
-      runtime_ready: true,
-      embedding_degraded: false,
-      embedding_degraded_reason: '',
-      embedding_degraded_since: null,
-      embedding_last_check: null,
-      vector_rebuild_required: false,
-      vector_rebuild_message: '',
-      paragraph_vector_backfill_pending: 0,
-      paragraph_vector_backfill_running: 0,
-      paragraph_vector_backfill_failed: 0,
-      paragraph_vector_backfill_done: 0,
-    })
-
-    renderPage()
-
-    await waitForConsoleReady()
-    await openMemoryStatusDialog(user)
-
-    expect(screen.getByText('双池迁移中')).toBeInTheDocument()
-    expect(screen.getByText('实体完成 · 11183/12000 · 预计剩余 2分0秒')).toBeInTheDocument()
-    expect(screen.getByText('93.2%')).toBeInTheDocument()
-  })
-
-  it('shows vector failure as degraded ready without disabling memory', async () => {
-    const user = userEvent.setup()
-    vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce({
-      success: true,
-      config: { plugin: { enabled: true } },
-      data_dir: 'data/plugins/a-dawn.a-memorix',
-      embedding_dimension: 1024,
-      auto_save: true,
-      relation_vectors_enabled: false,
-      memory_enabled: true,
-      runtime_ready: true,
-      retrieval_ready: true,
-      degraded: true,
-      retrieval_mode: 'sparse_graph',
-      available_channels: ['metadata', 'sparse', 'graph'],
-      unavailable_channels: ['vector_read', 'vector_write', 'embedding'],
-      vector_health: {
-        state: 'unavailable',
-        error_code: 'vector_unclassified_error',
-        reason: '向量文件无法读取',
-      },
-      embedding_degraded: true,
-      embedding_degraded_reason: '向量文件无法读取',
-      paragraph_vector_backfill_pending: 0,
-      paragraph_vector_backfill_running: 0,
-      paragraph_vector_backfill_failed: 0,
-      paragraph_vector_backfill_done: 0,
-    })
-
-    renderPage()
-
-    await waitForConsoleReady()
-    await openMemoryStatusDialog(user)
-
-    expect(screen.getByText('降级就绪')).toBeInTheDocument()
-    expect(screen.getByText('可用通道：元数据、稀疏、图谱')).toBeInTheDocument()
-    expect(screen.getByText('向量不可用')).toBeInTheDocument()
-    expect(screen.queryByText('已停用')).not.toBeInTheDocument()
-  })
-
-  it('shows pending ETA while vector pool migration rate is unavailable', async () => {
-    const user = userEvent.setup()
-    vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce({
-      success: true,
-      config: { plugin: { enabled: true } },
-      data_dir: 'data/plugins/a-dawn.a-memorix',
-      embedding_dimension: 1024,
-      auto_save: true,
-      relation_vectors_enabled: false,
-      vector_pools: {
-        configured_mode: 'dual',
-        effective_mode: 'single',
-        ready: false,
-        single_pool: { available: true, dimension: 1024, num_vectors: 10967, has_data: true },
-        paragraph_pool: { available: true, dimension: 1024, num_vectors: 0, has_data: false },
-        graph_pool: { available: true, dimension: 1024, num_vectors: 0, has_data: false },
-        auto_migration: {
-          running: true,
-          attempted: true,
-          success: false,
-          stage: 'prepare_rebuild',
-          progress: {
-            total: 12000,
-            processed: 0,
-            percent: 0,
-            elapsed_seconds: 0,
-            estimated_remaining_seconds: null,
-          },
-          last_error: '',
-          started_at: 1782662070,
-          finished_at: null,
-          updated_at: 1782662070,
+        embedding_degraded: true,
+        embedding_degraded_reason: '向量文件无法读取',
+      }),
+      visible: ['降级就绪', '可用通道：元数据、稀疏、图谱', '向量不可用'],
+      absent: ['已停用'],
+    },
+    {
+      name: 'shows pending ETA while vector pool migration rate is unavailable',
+      config: migratingRuntime(
+        'prepare_rebuild',
+        {
+          total: 12000,
+          processed: 0,
+          percent: 0,
+          elapsed_seconds: 0,
+          estimated_remaining_seconds: null,
         },
-      },
-      vector_pools_ready: false,
-      vector_pools_effective_mode: 'single',
-      runtime_ready: true,
-      embedding_degraded: false,
-      embedding_degraded_reason: '',
-      embedding_degraded_since: null,
-      embedding_last_check: null,
-      vector_rebuild_required: false,
-      vector_rebuild_message: '',
-      paragraph_vector_backfill_pending: 0,
-      paragraph_vector_backfill_running: 0,
-      paragraph_vector_backfill_failed: 0,
-      paragraph_vector_backfill_done: 0,
-    })
-
-    renderPage()
-
-    await waitForConsoleReady()
-    await openMemoryStatusDialog(user)
-
-    expect(screen.getByText('双池迁移中')).toBeInTheDocument()
-    expect(screen.getByText('准备迁移 · 0/12000 · 预计计算中')).toBeInTheDocument()
-  })
-
-  it('clamps vector pool migration percent inside the progress bar label', async () => {
-    const user = userEvent.setup()
-    vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce({
-      success: true,
-      config: { plugin: { enabled: true } },
-      data_dir: 'data/plugins/a-dawn.a-memorix',
-      embedding_dimension: 1024,
-      auto_save: true,
-      relation_vectors_enabled: false,
-      vector_pools: {
-        configured_mode: 'dual',
-        effective_mode: 'single',
-        ready: false,
-        single_pool: { available: true, dimension: 1024, num_vectors: 10, has_data: true },
-        paragraph_pool: { available: true, dimension: 1024, num_vectors: 0, has_data: false },
-        graph_pool: { available: true, dimension: 1024, num_vectors: 0, has_data: false },
-        auto_migration: {
-          running: true,
-          attempted: true,
-          success: false,
-          stage: 'paragraphs_done',
-          progress: {
-            total: 10,
-            processed: 10,
-            percent: 150,
-            elapsed_seconds: 10,
-            estimated_remaining_seconds: null,
-          },
-          last_error: '',
-          started_at: 1782662070,
-          finished_at: null,
-          updated_at: 1782662080,
+        { updatedAt: 1782662070 }
+      ),
+      visible: ['双池迁移中', '准备迁移 · 0/12000 · 预计计算中'],
+    },
+    {
+      name: 'clamps vector pool migration percent inside the progress bar label',
+      config: migratingRuntime(
+        'paragraphs_done',
+        {
+          total: 10,
+          processed: 10,
+          percent: 150,
+          elapsed_seconds: 10,
+          estimated_remaining_seconds: null,
         },
-      },
-      vector_pools_ready: false,
-      vector_pools_effective_mode: 'single',
-      runtime_ready: true,
-      embedding_degraded: false,
-      embedding_degraded_reason: '',
-      embedding_degraded_since: null,
-      embedding_last_check: null,
-      vector_rebuild_required: false,
-      vector_rebuild_message: '',
-      paragraph_vector_backfill_pending: 0,
-      paragraph_vector_backfill_running: 0,
-      paragraph_vector_backfill_failed: 0,
-      paragraph_vector_backfill_done: 0,
-    })
-
-    renderPage()
-
-    await waitForConsoleReady()
-    await openMemoryStatusDialog(user)
-
-    expect(screen.getByText('段落完成 · 10/10 · 预计计算中')).toBeInTheDocument()
-    expect(screen.getByText('100.0%')).toBeInTheDocument()
-  })
-
-  it('keeps displaying legacy vector pool migration details without stable totals', async () => {
-    const user = userEvent.setup()
-    vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce({
-      success: true,
-      config: { plugin: { enabled: true } },
-      data_dir: 'data/plugins/a-dawn.a-memorix',
-      embedding_dimension: 1024,
-      auto_save: true,
-      relation_vectors_enabled: false,
-      vector_pools: {
-        configured_mode: 'dual',
-        effective_mode: 'single',
-        ready: false,
-        single_pool: { available: true, dimension: 1024, num_vectors: 10967, has_data: true },
-        paragraph_pool: { available: true, dimension: 1024, num_vectors: 0, has_data: false },
-        graph_pool: { available: true, dimension: 1024, num_vectors: 0, has_data: false },
-        auto_migration: {
-          running: true,
-          attempted: true,
-          success: false,
-          stage: 'entities_done',
-          progress: {
-            paragraph_done: 10967,
-            paragraph_failed: 1,
-            entity_done: 216,
-            entity_failed: 0,
-          },
-          last_error: '',
-          started_at: 1782662070,
-          finished_at: null,
-          updated_at: 1782662262,
-        },
-      },
-      vector_pools_ready: false,
-      vector_pools_effective_mode: 'single',
-      runtime_ready: true,
-      embedding_degraded: false,
-      embedding_degraded_reason: '',
-      embedding_degraded_since: null,
-      embedding_last_check: null,
-      vector_rebuild_required: false,
-      vector_rebuild_message: '',
-      paragraph_vector_backfill_pending: 0,
-      paragraph_vector_backfill_running: 0,
-      paragraph_vector_backfill_failed: 0,
-      paragraph_vector_backfill_done: 0,
-    })
-
-    renderPage()
-
-    await waitForConsoleReady()
-    await openMemoryStatusDialog(user)
-
-    expect(screen.getByText('双池迁移中')).toBeInTheDocument()
-    expect(screen.getByText('实体完成 · 段落 10967/1 失败 · 实体 216')).toBeInTheDocument()
-    expect(screen.queryByText(/%$/)).not.toBeInTheDocument()
+        { single: 10, updatedAt: 1782662080 }
+      ),
+      visible: ['段落完成 · 10/10 · 预计计算中', '100.0%'],
+    },
+    {
+      name: 'keeps displaying legacy vector pool migration details without stable totals',
+      config: migratingRuntime('entities_done', {
+        paragraph_done: 10967,
+        paragraph_failed: 1,
+        entity_done: 216,
+        entity_failed: 0,
+      }),
+      visible: ['双池迁移中', '实体完成 · 段落 10967/1 失败 · 实体 216'],
+      absent: [/%$/],
+    },
+  ])('$name', async ({ config, visible, absent }) => {
+    await expectRuntimeBadges(config, visible, absent)
   })
 
   it('rebuilds all vectors from overview controls', async () => {
@@ -1418,15 +1237,15 @@ describe('KnowledgeBasePage import workflow', () => {
     await waitForConsoleReady()
     await user.click(screen.getByRole('button', { name: '重建向量' }))
     await waitFor(() =>
-      expect(memoryApi.rebuildMemoryRuntimeVectors).toHaveBeenCalledWith({ dry_run: true }),
+      expect(memoryApi.rebuildMemoryRuntimeVectors).toHaveBeenCalledWith({ dry_run: true })
     )
     expect(await screen.findByText('重建全部向量')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '确认重建' }))
     await waitFor(() =>
-      expect(memoryApi.rebuildMemoryRuntimeVectors).toHaveBeenCalledWith({ dry_run: false }),
+      expect(memoryApi.rebuildMemoryRuntimeVectors).toHaveBeenCalledWith({ dry_run: false })
     )
     await waitFor(() =>
-      expect(toastMock).toHaveBeenLastCalledWith(expect.objectContaining({ title: '向量重建完成' })),
+      expect(toastMock).toHaveBeenLastCalledWith(expect.objectContaining({ title: '向量重建完成' }))
     )
   })
 
@@ -1463,7 +1282,9 @@ describe('KnowledgeBasePage import workflow', () => {
 
     await openImportTab()
     await user.click(screen.getByRole('tab', { name: '文本' }))
-    const editableTextarea = Array.from(container.querySelectorAll('textarea')).find((item) => !item.readOnly)
+    const editableTextarea = Array.from(container.querySelectorAll('textarea')).find(
+      (item) => !item.readOnly
+    )
     if (!editableTextarea) {
       throw new Error('missing editable textarea')
     }
@@ -1488,7 +1309,8 @@ describe('KnowledgeBasePage import workflow', () => {
     await user.click(screen.getByRole('button', { name: '创建导入任务' }))
     await waitFor(() => expect(memoryApi.createMemoryLpmmConvertImport).toHaveBeenCalledTimes(1))
 
-    const [uploadedFiles, uploadPayload] = vi.mocked(memoryApi.createMemoryUploadImport).mock.calls[0]
+    const [uploadedFiles, uploadPayload] = vi.mocked(memoryApi.createMemoryUploadImport).mock
+      .calls[0]
     expect(uploadedFiles).toHaveLength(3)
     expect(uploadedFiles.map((file) => file.name)).toEqual(['demo.txt', 'demo.json', 'demo.md'])
     expect(uploadPayload).toMatchObject({
@@ -1520,12 +1342,22 @@ describe('KnowledgeBasePage import workflow', () => {
     }
     await user.click(betaButton)
     await waitFor(() =>
-      expect(memoryApi.getMemoryImportTaskChunks).toHaveBeenCalledWith('import-run-1', 'file-beta', 0, 50),
+      expect(memoryApi.getMemoryImportTaskChunks).toHaveBeenCalledWith(
+        'import-run-1',
+        'file-beta',
+        0,
+        50
+      )
     )
 
     await user.click(screen.getByRole('button', { name: '下一页分块' }))
     await waitFor(() =>
-      expect(memoryApi.getMemoryImportTaskChunks).toHaveBeenCalledWith('import-run-1', 'file-beta', 50, 50),
+      expect(memoryApi.getMemoryImportTaskChunks).toHaveBeenCalledWith(
+        'import-run-1',
+        'file-beta',
+        50,
+        50
+      )
     )
   }, 20_000)
 
@@ -1559,7 +1391,9 @@ describe('KnowledgeBasePage import workflow', () => {
     const detailDialog = await screen.findByRole('dialog')
 
     await user.click(within(detailDialog).getByRole('button', { name: '取消选中导入任务' }))
-    await waitFor(() => expect(memoryApi.cancelMemoryImportTask).toHaveBeenCalledWith('import-run-1'))
+    await waitFor(() =>
+      expect(memoryApi.cancelMemoryImportTask).toHaveBeenCalledWith('import-run-1')
+    )
 
     await user.click(within(detailDialog).getByRole('button', { name: '重试选中导入任务' }))
     await waitFor(() => expect(memoryApi.retryMemoryImportTask).toHaveBeenCalled())
@@ -1600,7 +1434,9 @@ describe('KnowledgeBasePage import workflow', () => {
     })
 
     expect(screen.getByRole('tab', { name: '导入导出' })).toBeInTheDocument()
-    expect(vi.mocked(memoryApi.getMemoryImportTasks).mock.calls.length).toBeGreaterThan(initialCalls)
+    expect(vi.mocked(memoryApi.getMemoryImportTasks).mock.calls.length).toBeGreaterThan(
+      initialCalls
+    )
   }, 20_000)
 
   it('creates tuning task and applies best profile (tuning module)', async () => {
@@ -1618,7 +1454,7 @@ describe('KnowledgeBasePage import workflow', () => {
         intensity: 'standard',
         sample_size: 24,
         top_k_eval: 20,
-      }),
+      })
     )
 
     await user.click(screen.getByRole('button', { name: '应用推荐结果' }))
@@ -1626,7 +1462,7 @@ describe('KnowledgeBasePage import workflow', () => {
       expect(memoryApi.applyBestMemoryTuningProfile).toHaveBeenCalledWith('tune-1', {
         persist: false,
         validate: true,
-      }),
+      })
     )
   }, 20_000)
 
@@ -1662,7 +1498,7 @@ describe('KnowledgeBasePage import workflow', () => {
         intensity: 'deep',
         sample_size: 32,
         top_k_eval: 16,
-      }),
+      })
     )
   }, 20_000)
 
@@ -1684,7 +1520,7 @@ describe('KnowledgeBasePage import workflow', () => {
         title: '创建调优任务失败',
         description: '样本不足',
         variant: 'destructive',
-      }),
+      })
     )
   }, 20_000)
 
@@ -1706,7 +1542,7 @@ describe('KnowledgeBasePage import workflow', () => {
         title: '应用最佳参数失败',
         description: '独立样本验证未通过',
         variant: 'destructive',
-      }),
+      })
     )
   }, 20_000)
 
@@ -1731,14 +1567,16 @@ describe('KnowledgeBasePage import workflow', () => {
   it('shows tuning progress before evaluation result exists', async () => {
     vi.mocked(memoryApi.getMemoryTuningTasks).mockResolvedValue({
       success: true,
-      items: [{
-        task_id: 'tune-running',
-        status: 'running',
-        progress: 45,
-        rounds_done: 9,
-        rounds_total: 20,
-        recommended: false,
-      }],
+      items: [
+        {
+          task_id: 'tune-running',
+          status: 'running',
+          progress: 45,
+          rounds_done: 9,
+          rounds_total: 20,
+          recommended: false,
+        },
+      ],
     })
     const user = userEvent.setup()
     renderPage()
@@ -1759,15 +1597,17 @@ describe('KnowledgeBasePage import workflow', () => {
   it('shows failed tuning task reason in a readable way', async () => {
     vi.mocked(memoryApi.getMemoryTuningTasks).mockResolvedValue({
       success: true,
-      items: [{
-        task_id: 'tune-failed',
-        status: 'failed',
-        progress: 20,
-        rounds_done: 4,
-        rounds_total: 20,
-        recommended: false,
-        error: 'mock failure',
-      }],
+      items: [
+        {
+          task_id: 'tune-failed',
+          status: 'failed',
+          progress: 20,
+          rounds_done: 4,
+          rounds_total: 20,
+          recommended: false,
+          error: 'mock failure',
+        },
+      ],
     })
     const user = userEvent.setup()
     renderPage()
@@ -1784,47 +1624,49 @@ describe('KnowledgeBasePage import workflow', () => {
   it('shows non-recommended tuning result with localized validation reason', async () => {
     vi.mocked(memoryApi.getMemoryTuningTasks).mockResolvedValue({
       success: true,
-      items: [{
-        task_id: 'tune-bad',
-        status: 'completed',
-        progress: 100,
-        rounds_done: 20,
-        rounds_total: 20,
-        best_score: 0.49,
-        recommended: false,
-        validation_summary: {
+      items: [
+        {
+          task_id: 'tune-bad',
+          status: 'completed',
+          progress: 100,
+          rounds_done: 20,
+          rounds_total: 20,
+          best_score: 0.49,
           recommended: false,
-          reason: 'holdout_online_like_validation_failed',
-          holdout_case_count: 5,
-          deltas: {
-            score: -0.01,
-            precision_at_1: -0.02,
-            recall_at_k: -0.01,
-            empty_rate: 0.06,
-            avg_elapsed_ms: 120,
-          },
-          online_like: {
-            baseline: {
-              score: 0.5,
-              metrics: {
-                precision_at_1: 0.6,
-                recall_at_k: 0.5,
-                empty_rate: 0.08,
-                avg_elapsed_ms: 80,
-              },
+          validation_summary: {
+            recommended: false,
+            reason: 'holdout_online_like_validation_failed',
+            holdout_case_count: 5,
+            deltas: {
+              score: -0.01,
+              precision_at_1: -0.02,
+              recall_at_k: -0.01,
+              empty_rate: 0.06,
+              avg_elapsed_ms: 120,
             },
-            best: {
-              score: 0.49,
-              metrics: {
-                precision_at_1: 0.58,
-                recall_at_k: 0.49,
-                empty_rate: 0.14,
-                avg_elapsed_ms: 200,
+            online_like: {
+              baseline: {
+                score: 0.5,
+                metrics: {
+                  precision_at_1: 0.6,
+                  recall_at_k: 0.5,
+                  empty_rate: 0.08,
+                  avg_elapsed_ms: 80,
+                },
+              },
+              best: {
+                score: 0.49,
+                metrics: {
+                  precision_at_1: 0.58,
+                  recall_at_k: 0.49,
+                  empty_rate: 0.14,
+                  avg_elapsed_ms: 200,
+                },
               },
             },
           },
         },
-      }],
+      ],
     })
     const user = userEvent.setup()
     renderPage()
@@ -1856,7 +1698,7 @@ describe('KnowledgeBasePage import workflow', () => {
       expect(memoryApi.applyBestMemoryTuningProfile).toHaveBeenCalledWith('tune-1', {
         persist: true,
         validate: true,
-      }),
+      })
     )
   }, 20_000)
 
@@ -1902,7 +1744,7 @@ describe('KnowledgeBasePage import workflow', () => {
       expect(memoryApi.applyBestMemoryTuningProfile).toHaveBeenCalledWith('tune-3', {
         persist: false,
         validate: true,
-      }),
+      })
     )
   }, 20_000)
 
@@ -1917,7 +1759,9 @@ describe('KnowledgeBasePage import workflow', () => {
     const sourceCellCandidates = await screen.findAllByText('demo-1')
     const sourceRow = sourceCellCandidates
       .map((item) => item.closest('tr'))
-      .find((row): row is HTMLTableRowElement => Boolean(row && within(row).queryByRole('checkbox')))
+      .find((row): row is HTMLTableRowElement =>
+        Boolean(row && within(row).queryByRole('checkbox'))
+      )
     if (!sourceRow) {
       throw new Error('missing source row')
     }
@@ -1930,7 +1774,7 @@ describe('KnowledgeBasePage import workflow', () => {
         mode: 'source',
         selector: { sources: ['demo-1'] },
         requested_by: 'knowledge_base',
-      }),
+      })
     )
 
     const dialog = await screen.findByTestId('memory-delete-dialog')
@@ -1943,7 +1787,7 @@ describe('KnowledgeBasePage import workflow', () => {
         selector: { sources: ['demo-1'] },
         reason: 'knowledge_base_source_delete',
         requested_by: 'knowledge_base',
-      }),
+      })
     )
 
     await user.click(screen.getByRole('button', { name: '执行恢复' }))
@@ -1951,7 +1795,7 @@ describe('KnowledgeBasePage import workflow', () => {
       expect(memoryApi.restoreMemoryDelete).toHaveBeenCalledWith({
         operation_id: 'del-2',
         requested_by: 'knowledge_base',
-      }),
+      })
     )
   }, 20_000)
 
@@ -1965,40 +1809,21 @@ describe('KnowledgeBasePage import workflow', () => {
       status: 'active',
       metadata: {},
     }
-    vi.mocked(memoryApi.searchMemoryRecords).mockResolvedValue({
-      success: true,
-      query: '',
-      types: ['paragraph'],
-      include_inactive: false,
-      limit: 80,
-      count: 1,
-      counts: { paragraph: 1 },
-      items: [paragraph],
-    })
-    vi.mocked(memoryApi.getMemoryRecordContext).mockResolvedValue({
-      success: true,
-      record: paragraph,
-      related: {
-        paragraphs: [paragraph],
-        entities: [],
-        relations: [],
-        facts: [],
-        episodes: [],
-        profiles: [],
-      },
-      counts: {
-        paragraphs: 1,
-        entities: 0,
-        relations: 0,
-        facts: 0,
-        episodes: 0,
-        profiles: 0,
-      },
-      fact_evidence: [],
-      fact_transitions: [],
-      projection: { graph_jobs: [], graph_pending_count: 0 },
-      available_actions: ['graph', 'correct', 'delete'],
-    })
+    mockRecords(
+      paragraph,
+      recordContext(paragraph, {
+        related: { ...emptyRelated(), paragraphs: [paragraph] },
+        counts: {
+          paragraphs: 1,
+          entities: 0,
+          relations: 0,
+          facts: 0,
+          episodes: 0,
+          profiles: 0,
+        },
+      }),
+      ['paragraph']
+    )
 
     const user = userEvent.setup()
     renderPage()
@@ -2028,20 +1853,25 @@ describe('KnowledgeBasePage import workflow', () => {
     await openInspectionMode(user, '内容修正')
     await screen.findByLabelText('修正内容')
     await screen.findByText('correction-plan-1')
-    await waitFor(() => expect(memoryApi.getMemoryCorrectionPlan).toHaveBeenCalledWith('correction-plan-1'))
+    await waitFor(() =>
+      expect(memoryApi.getMemoryCorrectionPlan).toHaveBeenCalledWith('correction-plan-1')
+    )
 
     await user.type(screen.getByLabelText('修正内容'), '把测试用户的常住城市改为杭州')
-    await user.type(screen.getByLabelText('人物 ID'), 'person-1')
+    await user.click(screen.getByRole('button', { name: '切换为人物 ID' }))
+    await user.type(await screen.findByLabelText('人物 ID'), 'person-1')
     await user.click(screen.getByRole('button', { name: '生成预览' }))
 
     await waitFor(() =>
-      expect(memoryApi.previewMemoryCorrection).toHaveBeenCalledWith(expect.objectContaining({
-        request_text: '把测试用户的常住城市改为杭州',
-        scope: 'person_profile',
-        person_id: 'person-1',
-        limit: 12,
-        requested_by: 'knowledge_base',
-      })),
+      expect(memoryApi.previewMemoryCorrection).toHaveBeenCalledWith(
+        expect.objectContaining({
+          request_text: '把测试用户的常住城市改为杭州',
+          scope: 'person_profile',
+          person_id: 'person-1',
+          limit: 12,
+          requested_by: 'knowledge_base',
+        })
+      )
     )
   }, 20_000)
 
@@ -2054,7 +1884,8 @@ describe('KnowledgeBasePage import workflow', () => {
     await screen.findByLabelText('修正内容')
 
     await user.type(screen.getByLabelText('修正内容'), '把测试用户的常住城市改为杭州')
-    await user.type(screen.getByLabelText('人物 ID'), 'person-1')
+    await user.click(screen.getByRole('button', { name: '切换为人物 ID' }))
+    await user.type(await screen.findByLabelText('人物 ID'), 'person-1')
     const chatInput = screen.getByLabelText('聊天流 ID / 名称')
     await user.type(chatInput, '测试')
     await user.click(screen.getByRole('button', { name: /测试群/ }))
@@ -2063,9 +1894,11 @@ describe('KnowledgeBasePage import workflow', () => {
     await user.click(screen.getByRole('button', { name: '生成预览' }))
 
     await waitFor(() =>
-      expect(memoryApi.previewMemoryCorrection).toHaveBeenCalledWith(expect.objectContaining({
-        chat_id: 'chat-1',
-      })),
+      expect(memoryApi.previewMemoryCorrection).toHaveBeenCalledWith(
+        expect.objectContaining({
+          chat_id: 'chat-1',
+        })
+      )
     )
   }, 20_000)
 
@@ -2076,7 +1909,9 @@ describe('KnowledgeBasePage import workflow', () => {
     await waitForConsoleReady()
     await openInspectionMode(user, '内容修正')
     await screen.findByText('correction-plan-1')
-    await waitFor(() => expect(memoryApi.getMemoryCorrectionPlan).toHaveBeenCalledWith('correction-plan-1'))
+    await waitFor(() =>
+      expect(memoryApi.getMemoryCorrectionPlan).toHaveBeenCalledWith('correction-plan-1')
+    )
 
     await user.click(screen.getByRole('button', { name: '确认执行' }))
     expect(memoryApi.executeMemoryCorrection).not.toHaveBeenCalled()
@@ -2091,7 +1926,7 @@ describe('KnowledgeBasePage import workflow', () => {
         confirmed: true,
         requested_by: 'knowledge_base',
         reason: '',
-      }),
+      })
     )
   }, 20_000)
 
@@ -2116,7 +1951,7 @@ describe('KnowledgeBasePage import workflow', () => {
     await user.click(screen.getByRole('button', { name: '处理来源重建任务' }))
 
     await waitFor(() =>
-      expect(memoryApi.processMemoryEpisodePending).toHaveBeenCalledWith({ limit: 7, max_retry: 4 }),
+      expect(memoryApi.processMemoryEpisodePending).toHaveBeenCalledWith({ limit: 7, max_retry: 4 })
     )
     expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '已处理来源重建任务' }))
   }, 20_000)
@@ -2165,8 +2000,8 @@ describe('KnowledgeBasePage import workflow', () => {
         expect.objectContaining({
           title: '处理来源重建任务失败',
           description: 'chat:group-1: 本轮未领取到该来源任务',
-        }),
-      ),
+        })
+      )
     )
   }, 20_000)
 
@@ -2182,7 +2017,9 @@ describe('KnowledgeBasePage import workflow', () => {
       const feedbackView = renderPage()
       await waitForConsoleReady()
       expect(screen.getByRole('tab', { name: '纠错历史' })).toHaveAttribute('data-state', 'active')
-      expect(await screen.findByPlaceholderText('搜索查询编号 / 会话 / 查询内容 / 原因')).toHaveValue('11')
+      expect(
+        await screen.findByPlaceholderText('搜索查询编号 / 会话 / 查询内容 / 原因')
+      ).toHaveValue('11')
       feedbackView.unmount()
 
       window.history.replaceState(null, '', '/resource/knowledge-base?tab=import')
@@ -2192,14 +2029,22 @@ describe('KnowledgeBasePage import workflow', () => {
       expect(await screen.findByRole('button', { name: '创建导入任务' })).toBeInTheDocument()
       importView.unmount()
 
-      window.history.replaceState(null, '', '/resource/knowledge-base?tab=tuning&from=abc&time_start=1710000000')
+      window.history.replaceState(
+        null,
+        '',
+        '/resource/knowledge-base?tab=tuning&from=abc&time_start=1710000000'
+      )
       const tuningView = renderPage()
       await waitForConsoleReady()
       expect(screen.getByRole('tab', { name: '记忆检修' })).toHaveAttribute('data-state', 'active')
       expect(screen.getByRole('tab', { name: '检索调优' })).toHaveAttribute('data-state', 'active')
       tuningView.unmount()
 
-      window.history.replaceState(null, '', '/resource/knowledge-base?tab=correction&plan_id=correction-plan-1')
+      window.history.replaceState(
+        null,
+        '',
+        '/resource/knowledge-base?tab=correction&plan_id=correction-plan-1'
+      )
       const correctionView = renderPage()
       await waitForConsoleReady()
       expect(screen.getByRole('tab', { name: '记忆检修' })).toHaveAttribute('data-state', 'active')
@@ -2218,7 +2063,7 @@ describe('KnowledgeBasePage import workflow', () => {
       window.history.replaceState(
         null,
         '',
-        '/resource/knowledge-base?tab=profiles&person_id=person-legacy-1',
+        '/resource/knowledge-base?tab=profiles&person_id=person-legacy-1'
       )
       const legacyProfilesView = renderPage()
       // 定位人物会直接展开画像详情弹窗；弹窗是模态的会隐藏外层标签，
@@ -2238,7 +2083,7 @@ describe('KnowledgeBasePage import workflow', () => {
       window.history.replaceState(
         null,
         '',
-        '/resource/knowledge-base?tab=not-a-tab&mode=maintenance&target=rel-1',
+        '/resource/knowledge-base?tab=not-a-tab&mode=maintenance&target=rel-1'
       )
       renderPage()
       await waitForConsoleReady()
@@ -2247,7 +2092,9 @@ describe('KnowledgeBasePage import workflow', () => {
     }, 20_000)
 
     it('shows empty runtime status and keeps the console usable', async () => {
-      vi.mocked(memoryApi.getMemoryRuntimeConfig).mockRejectedValueOnce(new Error('runtime missing'))
+      vi.mocked(memoryApi.getMemoryRuntimeConfig).mockRejectedValueOnce(
+        new Error('runtime missing')
+      )
       const user = userEvent.setup()
       renderPage()
       await waitForConsoleReady()
@@ -2262,170 +2109,146 @@ describe('KnowledgeBasePage import workflow', () => {
       expect(screen.queryByRole('tab', { name: '记忆查询' })).not.toBeInTheDocument()
     })
 
-    it('covers disabled core-unavailable single-pool and dual-not-ready badges', async () => {
-      const user = userEvent.setup()
-
-      vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce(runtimeConfig({
-        memory_enabled: false,
-        available_channels: [],
-      }))
-      const disabledView = renderPage()
-      await waitForConsoleReady()
-      await openMemoryStatusDialog(user)
-      expect(screen.getByText('已停用')).toBeInTheDocument()
-      expect(screen.getByText('记忆功能已由用户配置关闭')).toBeInTheDocument()
-      disabledView.unmount()
-
-      vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce(runtimeConfig({
-        memory_enabled: true,
-        runtime_ready: false,
-      }))
-      const coreView = renderPage()
-      await waitForConsoleReady()
-      await openMemoryStatusDialog(user)
-      expect(screen.getByText('核心不可用')).toBeInTheDocument()
-      expect(screen.getByText('元数据库未能完成初始化')).toBeInTheDocument()
-      coreView.unmount()
-
-      vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce(runtimeConfig({
-        vector_pools: {
-          configured_mode: 'triple',
-          effective_mode: 'nope',
-          ready: true,
-          single_pool: { available: true, dimension: 1024, num_vectors: Number.NaN, has_data: false },
-        },
-        vector_pools_ready: undefined,
-        vector_pools_effective_mode: undefined,
-      }))
-      const singleView = renderPage()
-      await waitForConsoleReady()
-      await openMemoryStatusDialog(user)
-      expect(screen.getByText('单池')).toBeInTheDocument()
-      expect(screen.getByText('单池向量 0')).toBeInTheDocument()
-      singleView.unmount()
-
-      vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce(runtimeConfig({
-        vector_pools: {
-          configured_mode: 'dual',
-          effective_mode: 'single',
-          ready: false,
-          paragraph_pool: { available: true, dimension: 1024, num_vectors: 1, has_data: true },
-          graph_pool: { available: true, dimension: 1024, num_vectors: 2, has_data: true },
-          auto_migration: { running: false },
-        },
-        vector_pools_ready: false,
-        vector_pools_effective_mode: 'single',
-      }))
-      renderPage()
-      await waitForConsoleReady()
-      await openMemoryStatusDialog(user)
-      expect(screen.getByText('双池未就绪')).toBeInTheDocument()
-      expect(screen.getByText('段落 1 · 图谱 2')).toBeInTheDocument()
-    }, 20_000)
-
-    it('covers recovering degraded hours-eta and channel fallback badges', async () => {
-      const user = userEvent.setup()
-
-      vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce(runtimeConfig({
-        vector_health: {
-          state: 'recovering',
-          copy_progress: { processed: 3, total: 10 },
-        },
-      }))
-      const recoveringView = renderPage()
-      await waitForConsoleReady()
-      await openMemoryStatusDialog(user)
-      expect(screen.getByText('向量恢复中')).toBeInTheDocument()
-      expect(screen.getByText('可信旧向量复制 3/10')).toBeInTheDocument()
-      expect(screen.getByText('30.0%')).toBeInTheDocument()
-      recoveringView.unmount()
-
-      vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce(runtimeConfig({
-        vector_health: { state: 'degraded' },
-        degraded: true,
-        available_channels: [],
-      }))
-      const degradedView = renderPage()
-      await waitForConsoleReady()
-      await openMemoryStatusDialog(user)
-      expect(screen.getByText('向量降级')).toBeInTheDocument()
-      expect(screen.getByText('已切换到稀疏、图谱检索')).toBeInTheDocument()
-      expect(screen.getByText('核心可用，检索通道暂不可用')).toBeInTheDocument()
-      degradedView.unmount()
-
-      vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce(runtimeConfig({
-        relation_vectors_enabled: true,
-        available_channels: ['metadata', 'custom_channel'],
-        vector_pools: {
-          configured_mode: 'dual',
-          effective_mode: 'single',
-          ready: false,
-          auto_migration: {
-            running: true,
-            stage: 'self_check',
-            progress: {
-              total: 10,
-              processed: 1,
-              percent: 10,
-              estimated_remaining_seconds: 3725,
-            },
+    it.each<{ name: string; config: memoryApi.MemoryRuntimeConfigPayload; visible: string[] }>([
+      {
+        name: 'shows the disabled badge when memory is turned off',
+        config: runtimeConfig({ memory_enabled: false, available_channels: [] }),
+        visible: ['已停用', '记忆功能已由用户配置关闭'],
+      },
+      {
+        name: 'shows core unavailable when the runtime is not ready',
+        config: runtimeConfig({ memory_enabled: true, runtime_ready: false }),
+        visible: ['核心不可用', '元数据库未能完成初始化'],
+      },
+      {
+        name: 'shows the single-pool badge when the mode is unrecognized',
+        config: runtimeConfig({
+          vector_pools: {
+            configured_mode: 'triple',
+            effective_mode: 'nope',
+            ready: true,
+            single_pool: { available: true, dimension: 1024, num_vectors: Number.NaN, has_data: false },
           },
-        },
-        vector_pools_ready: false,
-        vector_pools_effective_mode: 'single',
-      }))
-      renderPage()
-      await waitForConsoleReady()
-      await openMemoryStatusDialog(user)
-      expect(screen.getByText('关系向量已启用')).toBeInTheDocument()
-      expect(screen.getByText('可用通道：元数据、custom_channel')).toBeInTheDocument()
-      expect(screen.getByText('运行自检 · 1/10 · 预计剩余 1小时2分')).toBeInTheDocument()
-    }, 20_000)
-
-    it('shows migration progress fallbacks for relations copied and encoded counts', async () => {
-      const user = userEvent.setup()
-      const renderWithProgress = async (progress: Record<string, unknown>, stage = 'relations_done') => {
-        vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValueOnce(runtimeConfig({
+          vector_pools_ready: undefined,
+          vector_pools_effective_mode: undefined,
+        }),
+        visible: ['单池', '单池向量 0'],
+      },
+      {
+        name: 'shows dual pool not ready with paragraph and graph counts',
+        config: runtimeConfig({
+          vector_pools: {
+            configured_mode: 'dual',
+            effective_mode: 'single',
+            ready: false,
+            paragraph_pool: { available: true, dimension: 1024, num_vectors: 1, has_data: true },
+            graph_pool: { available: true, dimension: 1024, num_vectors: 2, has_data: true },
+            auto_migration: { running: false },
+          },
+          vector_pools_ready: false,
+          vector_pools_effective_mode: 'single',
+        }),
+        visible: ['双池未就绪', '段落 1 · 图谱 2'],
+      },
+      {
+        name: 'shows recovering copy progress',
+        config: runtimeConfig({
+          vector_health: { state: 'recovering', copy_progress: { processed: 3, total: 10 } },
+        }),
+        visible: ['向量恢复中', '可信旧向量复制 3/10', '30.0%'],
+      },
+      {
+        name: 'shows degraded vector fallback copy',
+        config: runtimeConfig({
+          vector_health: { state: 'degraded' },
+          degraded: true,
+          available_channels: [],
+        }),
+        visible: ['向量降级', '已切换到稀疏、图谱检索', '核心可用，检索通道暂不可用'],
+      },
+      {
+        name: 'shows relation vectors, unknown channels and an hours ETA',
+        config: runtimeConfig({
+          relation_vectors_enabled: true,
+          available_channels: ['metadata', 'custom_channel'],
           vector_pools: {
             configured_mode: 'dual',
             effective_mode: 'single',
             ready: false,
             auto_migration: {
               running: true,
-              stage,
-              progress,
+              stage: 'self_check',
+              progress: { total: 10, processed: 1, percent: 10, estimated_remaining_seconds: 3725 },
             },
           },
           vector_pools_ready: false,
           vector_pools_effective_mode: 'single',
-        }))
-        const view = renderPage()
-        await waitForConsoleReady()
-        await openMemoryStatusDialog(user)
-        return view
-      }
-
-      const relationView = await renderWithProgress({ relation_done: 4, relation_failed: 2 })
-      expect(screen.getByText('关系完成 · 关系 4/2 失败')).toBeInTheDocument()
-      relationView.unmount()
-
-      const mixedView = await renderWithProgress({
-        paragraph_done: 7,
-        paragraph_failed: 0,
-        entity_done: 2,
-        entity_failed: 1,
-      }, 'entities_done')
-      expect(screen.getByText('实体完成 · 段落 7 · 实体 2/1 失败')).toBeInTheDocument()
-      mixedView.unmount()
-
-      const copiedView = await renderWithProgress({ paragraph_migration: { copied: 18 } }, '   ')
-      expect(screen.getByText('迁移中 · 已复制 18')).toBeInTheDocument()
-      copiedView.unmount()
-
-      const encodedView = await renderWithProgress({ entity_migration: { encoded: 9 } }, 'unknown_stage')
-      expect(screen.getByText('unknown_stage · 已编码 9')).toBeInTheDocument()
-      encodedView.unmount()
-    }, 20_000)
+        }),
+        visible: ['关系向量已启用', '可用通道：元数据、custom_channel', '运行自检 · 1/10 · 预计剩余 1小时2分'],
+      },
+      {
+        name: 'shows relation migration counts without a stable total',
+        config: runtimeConfig({
+          vector_pools: {
+            configured_mode: 'dual',
+            effective_mode: 'single',
+            ready: false,
+            auto_migration: { running: true, stage: 'relations_done', progress: { relation_done: 4, relation_failed: 2 } },
+          },
+          vector_pools_ready: false,
+          vector_pools_effective_mode: 'single',
+        }),
+        visible: ['关系完成 · 关系 4/2 失败'],
+      },
+      {
+        name: 'shows mixed paragraph and entity migration counts',
+        config: runtimeConfig({
+          vector_pools: {
+            configured_mode: 'dual',
+            effective_mode: 'single',
+            ready: false,
+            auto_migration: {
+              running: true,
+              stage: 'entities_done',
+              progress: { paragraph_done: 7, paragraph_failed: 0, entity_done: 2, entity_failed: 1 },
+            },
+          },
+          vector_pools_ready: false,
+          vector_pools_effective_mode: 'single',
+        }),
+        visible: ['实体完成 · 段落 7 · 实体 2/1 失败'],
+      },
+      {
+        name: 'shows copied counts when the stage is blank',
+        config: runtimeConfig({
+          vector_pools: {
+            configured_mode: 'dual',
+            effective_mode: 'single',
+            ready: false,
+            auto_migration: { running: true, stage: '   ', progress: { paragraph_migration: { copied: 18 } } },
+          },
+          vector_pools_ready: false,
+          vector_pools_effective_mode: 'single',
+        }),
+        visible: ['迁移中 · 已复制 18'],
+      },
+      {
+        name: 'shows encoded counts for an unknown migration stage',
+        config: runtimeConfig({
+          vector_pools: {
+            configured_mode: 'dual',
+            effective_mode: 'single',
+            ready: false,
+            auto_migration: { running: true, stage: 'unknown_stage', progress: { entity_migration: { encoded: 9 } } },
+          },
+          vector_pools_ready: false,
+          vector_pools_effective_mode: 'single',
+        }),
+        visible: ['unknown_stage · 已编码 9'],
+      },
+    ])('$name', async ({ config, visible }) => {
+      await expectRuntimeBadges(config, visible)
+    })
 
     it('opens graph from the more actions menu', async () => {
       const user = userEvent.setup()
@@ -2448,12 +2271,14 @@ describe('KnowledgeBasePage import workflow', () => {
       await openMemoryStatusDialog(user)
       await user.click(screen.getByRole('button', { name: '刷新数据' }))
       await waitFor(() =>
-        expect(vi.mocked(memoryApi.getMemoryRuntimeConfig).mock.calls.length).toBeGreaterThan(initialCalls),
+        expect(vi.mocked(memoryApi.getMemoryRuntimeConfig).mock.calls.length).toBeGreaterThan(
+          initialCalls
+        )
       )
       await user.click(screen.getByRole('button', { name: '自检' }))
       await waitFor(() => expect(memoryApi.refreshMemoryRuntimeSelfCheck).toHaveBeenCalled())
       await waitFor(() =>
-        expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '自检通过' })),
+        expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '自检通过' }))
       )
     }, 20_000)
 
@@ -2498,38 +2323,45 @@ describe('KnowledgeBasePage import workflow', () => {
         status: 'active',
         metadata: {},
       }
-      mockRecords(paragraph, recordContext(paragraph, {
-        related: {
-          paragraphs: [paragraph],
-          entities: [],
-          relations: [],
-          facts: [],
-          episodes: [{
-            id: 'ep-action-1',
-            title: '关联情景一',
-            summary: '情景摘要',
-            source: 'chat_summary:chat-1',
-            paragraph_count: 1,
-            event_time_start: 1_710_000_000,
-            event_time_end: 1_710_000_100,
-          }],
-          profiles: [{
-            person_id: 'person-action-1',
-            profile_version: 1,
-            profile_text: '画像文本',
-            source_note: '',
-          }],
-        },
-        counts: {
-          paragraphs: 1,
-          entities: 0,
-          relations: 0,
-          facts: 0,
-          episodes: 1,
-          profiles: 1,
-        },
-        available_actions: ['graph', 'correct', 'reinforce', 'protect', 'profile', 'delete'],
-      }))
+      mockRecords(
+        paragraph,
+        recordContext(paragraph, {
+          related: {
+            paragraphs: [paragraph],
+            entities: [],
+            relations: [],
+            facts: [],
+            episodes: [
+              {
+                id: 'ep-action-1',
+                title: '关联情景一',
+                summary: '情景摘要',
+                source: 'chat_summary:chat-1',
+                paragraph_count: 1,
+                event_time_start: 1_710_000_000,
+                event_time_end: 1_710_000_100,
+              },
+            ],
+            profiles: [
+              {
+                person_id: 'person-action-1',
+                profile_version: 1,
+                profile_text: '画像文本',
+                source_note: '',
+              },
+            ],
+          },
+          counts: {
+            paragraphs: 1,
+            entities: 0,
+            relations: 0,
+            facts: 0,
+            episodes: 1,
+            profiles: 1,
+          },
+          available_actions: ['graph', 'correct', 'reinforce', 'protect', 'profile', 'delete'],
+        })
+      )
 
       const user = userEvent.setup()
       renderPage()
@@ -2552,19 +2384,14 @@ describe('KnowledgeBasePage import workflow', () => {
 
       await user.click(screen.getByRole('tab', { name: '记忆查询' }))
       await openDetail()
-      await user.click(screen.getByRole('button', { name: '强化' }))
+      await user.click(screen.getByRole('button', { name: '状态' }))
       expect(window.location.search).toContain('mode=maintenance')
       expect(window.location.search).toContain('target=paragraph-record-action')
       expect(await screen.findByLabelText('维护目标')).toHaveValue('paragraph-record-action')
 
       await user.click(screen.getByRole('tab', { name: '记忆查询' }))
       await openDetail()
-      await user.click(screen.getByRole('button', { name: '保护' }))
-      expect(await screen.findByLabelText('维护目标')).toHaveValue('paragraph-record-action')
-
-      await user.click(screen.getByRole('tab', { name: '记忆查询' }))
-      await openDetail()
-      await user.click(screen.getByRole('tab', { name: /情景/ }))
+      await user.click(within(screen.getByRole('dialog')).getByRole('tab', { name: /情景/ }))
       await user.click(await screen.findByText('关联情景一'))
       expect(window.location.search).toContain('tab=inspection')
       expect(window.location.search).toContain('mode=episodes')
@@ -2572,11 +2399,10 @@ describe('KnowledgeBasePage import workflow', () => {
 
       await user.click(screen.getByRole('tab', { name: '记忆查询' }))
       await openDetail()
-      await user.click(screen.getByRole('tab', { name: /画像/ }))
+      await user.click(within(screen.getByRole('dialog')).getByRole('tab', { name: /画像/ }))
       await user.click(await screen.findByText('person-action-1'))
-      // 人物画像已并入记忆查询：落到 tab=records 的人物画像切面
-      expect(window.location.search).toContain('tab=records')
-      expect(window.location.search).toContain('view=profiles')
+      // 人物画像切面保留独立的 tab=profiles 地址并带上 person_id
+      expect(window.location.search).toContain('tab=profiles')
       expect(window.location.search).toContain('person_id=person-action-1')
       // 跳到画像会直接展开详情弹窗；先关掉它再继续操作标签
       expect(await screen.findByRole('dialog', { name: '画像详情' })).toBeInTheDocument()
@@ -2600,9 +2426,12 @@ describe('KnowledgeBasePage import workflow', () => {
         status: 'active',
         metadata: {},
       }
-      mockRecords(fact, recordContext(fact, {
-        available_actions: ['correct', 'profile', 'delete'],
-      }))
+      mockRecords(
+        fact,
+        recordContext(fact, {
+          available_actions: ['correct', 'profile', 'delete'],
+        })
+      )
       const user = userEvent.setup()
       const missingView = renderPage()
       await waitForConsoleReady()
@@ -2624,9 +2453,12 @@ describe('KnowledgeBasePage import workflow', () => {
         status: 'active',
         metadata: { scope_id: 'person-fact-1' },
       }
-      mockRecords(personFact, recordContext(personFact, {
-        available_actions: ['correct'],
-      }))
+      mockRecords(
+        personFact,
+        recordContext(personFact, {
+          available_actions: ['correct'],
+        })
+      )
       const factView = renderPage()
       await waitForConsoleReady()
       await user.click(screen.getByRole('tab', { name: '记忆查询' }))
@@ -2654,21 +2486,24 @@ describe('KnowledgeBasePage import workflow', () => {
         status: 'active',
         metadata: {},
       }
-      mockRecords(entity, recordContext(entity, {
-        related: {
-          ...emptyRelated(),
-          paragraphs: [relatedParagraph],
-        },
-        counts: {
-          paragraphs: 1,
-          entities: 0,
-          relations: 0,
-          facts: 0,
-          episodes: 0,
-          profiles: 0,
-        },
-        available_actions: ['graph', 'delete'],
-      }))
+      mockRecords(
+        entity,
+        recordContext(entity, {
+          related: {
+            ...emptyRelated(),
+            paragraphs: [relatedParagraph],
+          },
+          counts: {
+            paragraphs: 1,
+            entities: 0,
+            relations: 0,
+            facts: 0,
+            episodes: 0,
+            profiles: 0,
+          },
+          available_actions: ['graph', 'delete'],
+        })
+      )
       renderPage()
       await waitForConsoleReady()
       await user.click(screen.getByRole('tab', { name: '记忆查询' }))
@@ -2680,7 +2515,7 @@ describe('KnowledgeBasePage import workflow', () => {
           selector: { hashes: ['entity-record-1'] },
           reason: 'knowledge_base_record_delete',
           requested_by: 'knowledge_base',
-        }),
+        })
       )
       const dialog = await screen.findByTestId('memory-delete-dialog')
       expect(dialog).toBeInTheDocument()
@@ -2694,6 +2529,5 @@ describe('KnowledgeBasePage import workflow', () => {
       expect(window.location.search).toContain('paragraph_hash=related-paragraph-1')
       await closeParagraphDialog(user)
     }, 20_000)
-
   })
 })

@@ -16,8 +16,8 @@
   },
   "engines": { "node": ">=22" },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.10.0",
-    "playwright-core": "1.64.1",
-    "ws": "8.22.1"
+    "@tauri-apps/cli": "^2.13.0",
+    "playwright-core": "1.65.2",
+    "ws": "8.23.1"
   }
 }

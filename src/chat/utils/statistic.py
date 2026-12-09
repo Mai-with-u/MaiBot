@@ -139,10 +139,26 @@ def count_tool_records_since(*args, **kwargs):
     return impl(*args, **kwargs)
 
 
+def count_tool_records_for_periods(*args, **kwargs):
+    from src.services.statistics_aggregation_service import count_tool_records_for_periods as impl
+
+    return impl(*args, **kwargs)
+
+
 def fetch_message_count_by_chat_since(*args, **kwargs):
     from src.services.statistics_aggregation_service import fetch_message_count_by_chat_since as impl
 
     return impl(*args, **kwargs)
+
+
+def fetch_message_counts_for_periods(*args, **kwargs):
+    from src.services.statistics_aggregation_service import fetch_message_counts_for_periods as impl
+
+    return impl(*args, **kwargs)
+
+
+_DEFAULT_COUNT_TOOL_RECORDS_SINCE = count_tool_records_since
+_DEFAULT_FETCH_MESSAGE_COUNT_BY_CHAT_SINCE = fetch_message_count_by_chat_since
 
 
 def refresh_statistics_aggregates(*args, **kwargs):
@@ -339,6 +355,7 @@ class OnlineTimeRecordTask(AsyncTask):
 
         self.record_id: int | None = None  # Changed to int for Peewee's default ID
         """记录ID"""
+        self._record_lock = asyncio.Lock()
 
         self._init_database()  # 初始化数据库
 
@@ -350,56 +367,61 @@ class OnlineTimeRecordTask(AsyncTask):
         with get_db_session() as _:
             return
 
-    async def run(self):  # sourcery skip: use-named-expression
-        try:
-            current_time = datetime.now()
-            extended_end_time = current_time + timedelta(minutes=1)
+    def _record_online_time_sync(self, current_time: datetime) -> None:
+        from sqlmodel import col, select
 
-            if self.record_id:
-                # 如果有记录，则更新结束时间
-                from sqlmodel import col, select
-                from src.common.database.database import get_db_session
-                from src.common.database.database_model import OnlineTime
+        from src.common.database.database import get_db_session
+        from src.common.database.database_model import OnlineTime
 
-                with get_db_session() as session:
-                    statement = select(OnlineTime).where(col(OnlineTime.id) == self.record_id).limit(1)
-                    existing_record = session.exec(statement).first()
-                    if existing_record:
-                        existing_record.end_timestamp = extended_end_time
-                        session.add(existing_record)
-                    else:
-                        self.record_id = None
+        extended_end_time = current_time + timedelta(minutes=1)
+        current_record_id = self.record_id
 
-            if not self.record_id:  # Check again if record_id was reset or initially None
-                # 如果没有记录，检查一分钟以内是否已有记录
-                # Look for a record whose end_timestamp is recent enough to be considered ongoing
-                from sqlmodel import col, select
-                from src.common.database.database import get_db_session
-                from src.common.database.database_model import OnlineTime
+        if current_record_id:
+            found_existing = False
+            with get_db_session() as session:
+                statement = select(OnlineTime).where(col(OnlineTime.id) == current_record_id).limit(1)
+                existing_record = session.exec(statement).first()
+                if existing_record:
+                    found_existing = True
+                    existing_record.end_timestamp = max(existing_record.end_timestamp, extended_end_time)
+                    session.add(existing_record)
+            if not found_existing:
+                current_record_id = None
+                self.record_id = None
 
-                with get_db_session() as session:
-                    statement = (
-                        select(OnlineTime)
-                        .where(col(OnlineTime.end_timestamp) >= (current_time - timedelta(minutes=1)))
-                        .order_by(col(OnlineTime.end_timestamp).desc())
-                        .limit(1)
+        if not current_record_id:
+            committed_record_id: int | None = None
+            with get_db_session() as session:
+                statement = (
+                    select(OnlineTime)
+                    .where(col(OnlineTime.end_timestamp) >= (current_time - timedelta(minutes=1)))
+                    .order_by(col(OnlineTime.end_timestamp).desc())
+                    .limit(1)
+                )
+                recent_record = session.exec(statement).first()
+
+                if recent_record:
+                    committed_record_id = recent_record.id
+                    recent_record.end_timestamp = max(recent_record.end_timestamp, extended_end_time)
+                    session.add(recent_record)
+                else:
+                    new_record = OnlineTime(
+                        timestamp=current_time,
+                        start_timestamp=current_time,
+                        end_timestamp=extended_end_time,
+                        duration_minutes=5,
                     )
-                    recent_record = session.exec(statement).first()
+                    session.add(new_record)
+                    session.flush()
+                    committed_record_id = new_record.id
+            self.record_id = committed_record_id
 
-                    if recent_record:
-                        self.record_id = recent_record.id
-                        recent_record.end_timestamp = extended_end_time
-                        session.add(recent_record)
-                    else:
-                        new_record = OnlineTime(
-                            timestamp=current_time,
-                            start_timestamp=current_time,
-                            end_timestamp=extended_end_time,
-                            duration_minutes=5,
-                        )
-                        session.add(new_record)
-                        session.flush()
-                        self.record_id = new_record.id
+    async def run(self):  # sourcery skip: use-named-expression
+        if self._record_lock.locked():
+            return
+        try:
+            async with self._record_lock:
+                await asyncio.to_thread(self._record_online_time_sync, datetime.now())
         except Exception as e:
             logger.error(f"在线时间记录失败，错误信息：{e}")
 
@@ -707,11 +729,11 @@ class StatisticOutputTask(AsyncTask):
         }
 
     @staticmethod
-    def _add_int_stat(stats_period: StatPeriodData, key: str, amount: int) -> None:
+    def _add_int_stat(stats_period: Dict[str, object], key: str, amount: int) -> None:
         stats_period[key] = cast(int, stats_period.get(key, 0)) + amount
 
     @staticmethod
-    def _add_defaultdict_int(stats_period: StatPeriodData, key: str, subkey: str, amount: int) -> None:
+    def _add_defaultdict_int(stats_period: Dict[str, object], key: str, subkey: str, amount: int) -> None:
         counter = cast(defaultdict[str, int], stats_period[key])
         counter[subkey] += amount
 
@@ -978,8 +1000,17 @@ class StatisticOutputTask(AsyncTask):
             for period_key, _ in collect_period
         }
 
-        for period_key, period_start_dt in collect_period:
-            for message_row in fetch_message_count_by_chat_since(period_start_dt):
+        if fetch_message_count_by_chat_since is _DEFAULT_FETCH_MESSAGE_COUNT_BY_CHAT_SINCE:
+            rows_by_period = fetch_message_counts_for_periods(collect_period)
+            period_message_rows = [(period_key, rows_by_period.get(period_key, [])) for period_key, _ in collect_period]
+        else:
+            period_message_rows = [
+                (period_key, fetch_message_count_by_chat_since(period_start_dt))
+                for period_key, period_start_dt in collect_period
+            ]
+
+        for period_key, message_rows in period_message_rows:
+            for message_row in message_rows:
                 chat_id = cast(str, message_row["chat_id"])
                 chat_name = cast(str, message_row["chat_name"])
                 message_count = cast(int, message_row["message_count"])
@@ -1001,9 +1032,14 @@ class StatisticOutputTask(AsyncTask):
 
         # 使用 ToolRecord 中的 reply 工具次数作为回复数基准
         try:
-            for period_key, period_start_dt in collect_period:
-                reply_count = count_tool_records_since(period_start_dt, "reply")
-                StatisticOutputTask._add_int_stat(stats[period_key], TOTAL_REPLY_CNT, reply_count)
+            if count_tool_records_since is _DEFAULT_COUNT_TOOL_RECORDS_SINCE:
+                reply_counts = count_tool_records_for_periods(collect_period, "reply")
+                for period_key, _ in collect_period:
+                    StatisticOutputTask._add_int_stat(stats[period_key], TOTAL_REPLY_CNT, reply_counts.get(period_key, 0))
+            else:
+                for period_key, period_start_dt in collect_period:
+                    reply_count = count_tool_records_since(period_start_dt, "reply")
+                    StatisticOutputTask._add_int_stat(stats[period_key], TOTAL_REPLY_CNT, reply_count)
         except Exception as e:
             logger.warning(f"统计 reply 工具次数失败，将回复数视为 0，错误信息：{e}")
 
@@ -1102,7 +1138,7 @@ class StatisticOutputTask(AsyncTask):
                     # 直接合并
                     stat["all_time"][key] += val
 
-        self._refresh_all_time_duration_stats(stat["all_time"])
+        self._refresh_all_time_duration_stats(cast(StatPeriodData, stat["all_time"]))
 
         # 更新上次完整统计数据的时间戳
         # 将所有defaultdict转换为普通dict以避免类型冲突
@@ -1451,7 +1487,7 @@ class StatisticOutputTask(AsyncTask):
         return sorted(rows, key=lambda row: (row.is_embedding, row.name))
 
     @staticmethod
-    def _build_distribution_items(values: dict[str, float | int]) -> list["DetailedDistributionItem"]:
+    def _build_distribution_items(values: Mapping[str, float | int]) -> list["DetailedDistributionItem"]:
         from src.webui.schemas.statistics import DetailedDistributionItem
 
         return [
@@ -1658,7 +1694,7 @@ class StatisticOutputTask(AsyncTask):
         stat: StatPeriodMapping,
         now: datetime,
         chart_data: dict[str, dict[str, object]],
-        metrics_data: dict[str, object],
+        metrics_data: Mapping[str, object],
         period_trends: dict[str, dict[str, object]],
     ) -> "DetailedStatisticsData":
         """构造 WebUI 详细统计快照。"""

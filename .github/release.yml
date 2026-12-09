@@ -1,0 +1,40 @@
+changelog:
+  exclude:
+    labels:
+      - dependencies
+      - invalid
+      - duplicate
+    authors:
+      - dependabot[bot]
+      - github-actions[bot]
+  categories:
+    - title: "✨ 主要功能"
+      labels:
+        - 新功能建议
+        - enhancement
+    - title: "🐛 Bug 修复"
+      labels:
+        - BUG
+        - 漏洞
+    - title: "🤖 核心对话与调度"
+      labels:
+        - area:maisaka
+    - title: "🖥️ WebUI 与前端"
+      labels:
+        - area:webui
+        - WebUI问题
+    - title: "🧠 记忆系统"
+      labels:
+        - area:memory
+    - title: "🔌 插件与桌宠"
+      labels:
+        - area:plugin
+        - area:pet
+    - title: "🌐 国际化与文档"
+      labels:
+        - area:i18n
+        - documentation
+    - title: "⚙️ 工程与维护"
+      labels:
+        - area:ci
+        - "*"

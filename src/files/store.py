@@ -4,9 +4,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional
 
-from sqlalchemy import delete, func
+from sqlalchemy import delete, func, update
 from sqlalchemy.engine import Engine
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 import hashlib
 import json
@@ -14,10 +14,24 @@ import os
 import re
 import secrets
 import stat
+import threading
 import time
 
 from .config import FilesConfig
 from .models import FileAsset, FileBinding, FileParse
+
+
+class _TransferStream:
+    """一次传输的追加句柄；分片只写这个句柄，不抢数据库写锁。"""
+
+    def __init__(self, file_ref: str, transfer_id: str, handle: BinaryIO, reserved_bytes: int, existing: bytes) -> None:
+        self.file_ref = file_ref
+        self.transfer_id = transfer_id
+        self.handle = handle
+        self.digest = hashlib.sha256(existing)
+        self.bytes_written = len(existing)
+        self.reserved_bytes = reserved_bytes
+        self.lock = threading.Lock()
 
 
 class FileLimitError(ValueError):
@@ -35,6 +49,8 @@ class FileStore:
         self.engine = engine
         self._config = config
         self._config_provider = config_provider
+        self._transfers: Dict[str, _TransferStream] = {}
+        self._transfers_guard = threading.Lock()
         self.root.mkdir(parents=True, exist_ok=True)
 
     @property
@@ -116,13 +132,23 @@ class FileStore:
             query = select(FileAsset).where(FileAsset.state != "deleted")
             if session_id:
                 query = query.join(FileBinding).where(FileBinding.session_id == session_id)
-            assets = session.exec(query.order_by(FileAsset.created_at.desc(), FileAsset.file_ref).offset(offset).limit(limit)).all()
+            assets = session.exec(
+                query.order_by(col(FileAsset.created_at).desc(), col(FileAsset.file_ref)).offset(offset).limit(limit)
+            ).all()
+            refs = [asset.file_ref for asset in assets]
+            bindings: Dict[str, List[str]] = {}
+            parses: Dict[str, FileParse] = {}
+            if refs:
+                for binding in session.exec(select(FileBinding).where(col(FileBinding.file_ref).in_(refs))).all():
+                    bindings.setdefault(binding.file_ref, []).append(binding.session_id)
+                for parsed in session.exec(select(FileParse).where(col(FileParse.file_ref).in_(refs))).all():
+                    parses[parsed.file_ref] = parsed
             results = []
             for asset in assets:
                 item = self.public(asset)
                 if admin:
-                    item["session_ids"] = list(session.exec(select(FileBinding.session_id).where(FileBinding.file_ref == asset.file_ref)).all())
-                parsed = session.get(FileParse, asset.file_ref)
+                    item["session_ids"] = bindings.get(asset.file_ref, [])
+                parsed = parses.get(asset.file_ref)
                 item["parse_state"] = parsed.state if parsed is not None else "pending"
                 item["parse_error"] = parsed.error if parsed is not None else ""
                 results.append(item)
@@ -181,13 +207,16 @@ class FileStore:
                 self._reserve(session, asset)
                 session.flush()
                 session.add(FileBinding(file_ref=asset.file_ref, session_id=session_id, created_at=now))
-            return asset
         except BaseException:
+            self._close_transfer(asset.transfer_id)
             self.path(asset.file_ref, partial=True).unlink(missing_ok=True)
             raise
+        self._open_transfer(asset.file_ref, asset.transfer_id, asset.reserved_bytes)
+        return asset
 
     def begin_download(self, file_ref: str, session_id: Optional[str], *, admin: bool = False) -> FileAsset:
         started = False
+        transfer_id = ""
         try:
             with self.transaction() as session:
                 asset = self._get(session, file_ref, session_id, admin)
@@ -197,43 +226,112 @@ class FileStore:
                     return asset
                 self._reserve(session, asset)
                 started = True
-                return asset
+                transfer_id = asset.transfer_id
+                reserved_bytes = asset.reserved_bytes
         except BaseException:
             if started:
+                self._close_transfer(transfer_id)
                 self.path(file_ref, partial=True).unlink(missing_ok=True)
             raise
+        if started:
+            self._open_transfer(file_ref, transfer_id, reserved_bytes)
+        return asset
+
+    def _open_transfer(self, file_ref: str, transfer_id: str, reserved_bytes: int) -> _TransferStream:
+        path = self.path(file_ref, partial=True)
+        existing = path.read_bytes() if path.exists() else b""
+        handle = path.open("ab")
+        stream = _TransferStream(file_ref, transfer_id, handle, reserved_bytes, existing)
+        with self._transfers_guard:
+            previous = self._transfers.pop(transfer_id, None)
+            self._transfers[transfer_id] = stream
+        if previous is not None:
+            with previous.lock:
+                if not previous.handle.closed:
+                    previous.handle.close()
+        return stream
+
+    def _close_transfer(self, transfer_id: str) -> None:
+        if not transfer_id:
+            return
+        with self._transfers_guard:
+            stream = self._transfers.pop(transfer_id, None)
+        if stream is None:
+            return
+        with stream.lock:
+            if not stream.handle.closed:
+                stream.handle.close()
+
+    def _stream_for(self, file_ref: str, transfer_id: str) -> _TransferStream:
+        with self._transfers_guard:
+            stream = self._transfers.get(transfer_id)
+        if stream is not None:
+            if stream.file_ref != file_ref:
+                raise PermissionError("文件传输凭证无效或已取消")
+            return stream
+        with Session(self.engine, expire_on_commit=False) as session:
+            asset = session.get(FileAsset, file_ref)
+            if asset is None or not transfer_id or not secrets.compare_digest(asset.transfer_id, transfer_id):
+                raise PermissionError("文件传输凭证无效或已取消")
+            reserved_bytes = asset.reserved_bytes
+        return self._open_transfer(file_ref, transfer_id, reserved_bytes)
+
+    def _hash_partial(self, file_ref: str) -> tuple[int, str]:
+        path = self.path(file_ref, partial=True)
+        digest = hashlib.sha256()
+        size = 0
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(256 * 1024), b""):
+                digest.update(chunk)
+                size += len(chunk)
+        return size, digest.hexdigest()
 
     def append(self, file_ref: str, transfer_id: str, chunk: bytes) -> None:
-        with self.transaction() as session:
-            asset = session.get(FileAsset, file_ref)
-            if asset is None or not transfer_id or not secrets.compare_digest(asset.transfer_id, transfer_id):
+        stream = self._stream_for(file_ref, transfer_id)
+        with stream.lock:
+            if stream.handle.closed:
                 raise PermissionError("文件传输凭证无效或已取消")
-            path = self.path(file_ref, partial=True)
-            if path.stat().st_size + len(chunk) > asset.reserved_bytes:
+            if stream.bytes_written + len(chunk) > stream.reserved_bytes:
                 raise FileLimitError(f"实际文件大小超过 {self.config.max_file_mib} MiB 上限")
-            with path.open("ab") as handle:
-                handle.write(chunk)
+            stream.handle.write(chunk)
+            stream.digest.update(chunk)
+            stream.bytes_written += len(chunk)
 
     def finish(self, file_ref: str, transfer_id: str) -> FileAsset:
+        with self._transfers_guard:
+            stream = self._transfers.get(transfer_id)
+        if stream is not None and stream.file_ref != file_ref:
+            raise PermissionError("文件传输凭证无效或已取消")
+        partial_hash = self._hash_partial(file_ref) if stream is None else None
         with self.transaction() as session:
             asset = session.get(FileAsset, file_ref)
             if asset is None or not transfer_id or not secrets.compare_digest(asset.transfer_id, transfer_id):
                 raise PermissionError("文件传输凭证无效或已取消")
-            path = self.path(file_ref, partial=True)
-            size = path.stat().st_size
-            digest = hashlib.sha256()
-            with path.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(256 * 1024), b""):
-                    digest.update(chunk)
-            os.replace(path, self.path(file_ref))
-            asset.size, asset.sha256 = size, digest.hexdigest()
+            if stream is not None:
+                with stream.lock:
+                    if not stream.handle.closed:
+                        stream.handle.flush()
+                        stream.handle.close()
+                    size, digest = stream.bytes_written, stream.digest.hexdigest()
+            else:
+                if partial_hash is None:
+                    raise RuntimeError("缺少未完成传输的文件摘要")
+                size, digest = partial_hash
+            os.replace(self.path(file_ref, partial=True), self.path(file_ref))
+            asset.size, asset.sha256 = size, digest
             asset.state, asset.error = "ready", ""
             asset.reserved_bytes, asset.transfer_id = 0, ""
             asset.accessed_at = time.time()
             session.add(asset)
-            return asset
+            finished = asset
+        self._close_transfer(transfer_id)
+        return finished
+
+    def abort(self, file_ref: str, transfer_id: str, error: str = "文件传输已取消") -> None:
+        self.fail(file_ref, transfer_id, error)
 
     def fail(self, file_ref: str, transfer_id: str, error: str) -> None:
+        self._close_transfer(transfer_id)
         with self.transaction() as session:
             asset = session.get(FileAsset, file_ref)
             if asset is None or not transfer_id or asset.transfer_id != transfer_id:
@@ -251,17 +349,29 @@ class FileStore:
             session.add(asset)
 
     def read_bytes(self, file_ref: str, session_id: Optional[str], *, admin: bool = False) -> bytes:
-        # 在事务内取得快照，清理与读取不交错；数据量有单文件上限。
+        # 持读计数租约期间释放 SQLite 写锁做磁盘读取与 SHA-256 校验，既不占写锁又防止并发清理删掉原件。
         with self.transaction() as session:
             asset = self._get(session, file_ref, session_id, admin)
             if asset.state != "ready":
                 raise FileNotFoundError("附件内容尚未就绪")
-            data = self.path(file_ref).read_bytes()
-            if len(data) != asset.size or hashlib.sha256(data).hexdigest() != asset.sha256:
-                raise RuntimeError("附件内容校验失败")
-            asset.accessed_at = time.time()
+            expected_size, expected_hash = asset.size, asset.sha256
+            asset.open_readers += 1
             session.add(asset)
+        succeeded = False
+        try:
+            data = self.path(file_ref).read_bytes()
+            if len(data) != expected_size or hashlib.sha256(data).hexdigest() != expected_hash:
+                raise RuntimeError("附件内容校验失败")
+            succeeded = True
             return data
+        finally:
+            with self.transaction() as session:
+                asset = session.get(FileAsset, file_ref)
+                if asset is not None:
+                    asset.open_readers = max(0, asset.open_readers - 1)
+                    if succeeded and asset.state != "deleted":
+                        asset.accessed_at = time.time()
+                    session.add(asset)
 
     def record_parse(self, file_ref: str, encoding: str, error: str = "") -> None:
         with self.transaction() as session:
@@ -286,38 +396,59 @@ class FileStore:
             self.path(file_ref).unlink(missing_ok=True)
             asset.state, asset.error = ("remote" if cache_only else "deleted"), ""
             session.add(asset)
-            session.exec(delete(FileParse).where(FileParse.file_ref == file_ref))
+            session.exec(delete(FileParse).where(col(FileParse.file_ref) == file_ref))
 
     def cleanup(self, *, startup: bool = False) -> Dict[str, int]:
         now = time.time()
         expired = interrupted = 0
-        with self.transaction() as session:
-            for asset in session.exec(select(FileAsset).where(FileAsset.state != "deleted")).all():
+        try:
+            with self.transaction() as session:
                 if startup:
-                    asset.open_readers = 0
-                    asset.leased_until = 0
-                if asset.transfer_id and (startup or now - asset.transfer_started > self.config.transfer_timeout + 60):
+                    session.exec(update(FileAsset).values(open_readers=0, leased_until=0))
+                transfer_query = select(FileAsset).where(FileAsset.transfer_id != "")
+                if not startup:
+                    deadline = now - (self.config.transfer_timeout + 60)
+                    transfer_query = transfer_query.where(FileAsset.transfer_started <= deadline)
+                for asset in session.exec(transfer_query).all():
+                    self._close_transfer(asset.transfer_id)
                     self.path(asset.file_ref, partial=True).unlink(missing_ok=True)
                     self.path(asset.file_ref).unlink(missing_ok=True)
                     asset.transfer_id, asset.reserved_bytes = "", 0
                     asset.state, asset.error = "failed", "文件传输已中断，请重新发起"
                     interrupted += 1
-                if asset.origin == "remote" and asset.state == "ready" and not asset.open_readers and asset.leased_until <= now and now - asset.accessed_at > self.config.cache_days * 86400:
+                    session.add(asset)
+                expire_before = now - self.config.cache_days * 86400
+                expired_query = select(FileAsset).where(
+                    FileAsset.origin == "remote",
+                    FileAsset.state == "ready",
+                    FileAsset.open_readers == 0,
+                    FileAsset.leased_until <= now,
+                    FileAsset.accessed_at <= expire_before,
+                )
+                for asset in session.exec(expired_query).all():
                     self.path(asset.file_ref).unlink(missing_ok=True)
                     asset.state = "remote"
-                    session.exec(delete(FileParse).where(FileParse.file_ref == asset.file_ref))
+                    session.exec(delete(FileParse).where(col(FileParse.file_ref) == asset.file_ref))
                     expired += 1
-                session.add(asset)
+                    session.add(asset)
+                if startup:
+                    # 崩溃可能发生在创建临时文件后、索引提交前，只清理本服务生成的孤立路径。
+                    indexed = {asset.file_ref: asset for asset in session.exec(select(FileAsset)).all()}
+                    for path in self.root.iterdir():
+                        if path.suffix not in (".part", ".blob") or re.fullmatch(r"[0-9a-f]{32}", path.stem) is None:
+                            continue
+                        asset = indexed.get(path.stem)
+                        if path.suffix == ".part" or asset is None or asset.state != "ready":
+                            if path.suffix == ".part" and asset is not None and asset.transfer_id:
+                                self._close_transfer(asset.transfer_id)
+                            self.path(path.stem, partial=path.suffix == ".part").unlink(missing_ok=True)
+            return {"expired": expired, "interrupted": interrupted}
+        finally:
             if startup:
-                # 崩溃可能发生在创建临时文件后、索引提交前，只清理本服务生成的孤立路径。
-                indexed = {asset.file_ref: asset for asset in session.exec(select(FileAsset)).all()}
-                for path in self.root.iterdir():
-                    if path.suffix not in (".part", ".blob") or re.fullmatch(r"[0-9a-f]{32}", path.stem) is None:
-                        continue
-                    asset = indexed.get(path.stem)
-                    if path.suffix == ".part" or asset is None or asset.state != "ready":
-                        self.path(path.stem, partial=path.suffix == ".part").unlink(missing_ok=True)
-        return {"expired": expired, "interrupted": interrupted}
+                with self._transfers_guard:
+                    transfer_ids = list(self._transfers)
+                for transfer_id in transfer_ids:
+                    self._close_transfer(transfer_id)
 
     def lease(self, file_ref: str, session_id: Optional[str], *, admin: bool = False, seconds: int = 300) -> FileAsset:
         """短期固定已就绪的不可变内容，避免远端抓取期间被清理或删除。"""

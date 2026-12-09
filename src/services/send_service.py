@@ -42,7 +42,11 @@ from src.platform_io import DeliveryBatch, DriverKind, get_platform_io_manager
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.plugin_runtime.hook_payloads import deserialize_session_message, serialize_session_message
 from src.plugin_runtime.hook_schema_utils import build_object_schema
-from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispatchResult
+from src.plugin_runtime.host.hook_dispatcher import (
+    HookAbortedError,
+    HookDispatchResult,
+    query_runtime_hook_handlers,
+)
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 
 logger = get_logger("send_service")
@@ -232,20 +236,33 @@ async def _invoke_send_hook(
         tuple[HookDispatchResult, SessionMessage]: Hook 聚合结果以及可能被改写后的消息对象。
     """
 
+    runtime_manager = _get_runtime_manager()
+    has_handlers = query_runtime_hook_handlers(runtime_manager, hook_name)
+    needs_pet_push = hook_name == "send_service.after_send" and bool(kwargs.get("sent"))
+    if not has_handlers and not needs_pet_push:
+        return HookDispatchResult(hook_name=hook_name), message
+
     serialized_message = serialize_session_message(message)
-    if hook_name == "send_service.after_send" and kwargs.get("sent"):
+    if needs_pet_push:
         from src.common.runtime_loop import run_on_main_loop
         from src.desktop_pet.service import desktop_pet_service
 
         await run_on_main_loop(desktop_pet_service.notify_reply(serialized_message))
-    hook_result = await _get_runtime_manager().invoke_hook(
+    if not has_handlers:
+        return HookDispatchResult(hook_name=hook_name), message
+
+    hook_result = await runtime_manager.invoke_hook(
         hook_name,
         message=serialized_message,
         **kwargs,
     )
     mutated_message = message
     raw_message = hook_result.kwargs.get("message")
-    if raw_message is not None:
+    try:
+        modified = bool(hook_result.modified)
+    except AttributeError:
+        modified = False
+    if modified and hook_name != "send_service.after_send" and raw_message is not None:
         try:
             mutated_message = deserialize_session_message(raw_message)
         except Exception as exc:
@@ -543,7 +560,37 @@ def _build_outbound_session_message(
         logger.error(f"[SendService] 未找到聊天流: {stream_id}")
         return None
 
-    bot_user_id = get_bot_account(target_stream.platform, target_stream.account_id)
+    effective_account_id = str(target_stream.account_id or "").strip() or None
+    effective_scope = str(target_stream.scope or "").strip() or None
+    if effective_account_id is None or effective_scope is None:
+        target_id = str((target_stream.group_id if target_stream.is_group_session else target_stream.user_id) or "").strip()
+        if target_id:
+            normalized_platform = str(target_stream.platform or "").strip().lower()
+            matching_routes = {
+                (
+                    str(candidate.account_id).strip(),
+                    str(candidate.scope or "").strip() or None,
+                )
+                for candidate in _chat_manager.sessions.values()
+                if str(candidate.platform or "").strip().lower() == normalized_platform
+                and candidate.is_group_session == target_stream.is_group_session
+                and str((candidate.group_id if candidate.is_group_session else candidate.user_id) or "").strip()
+                == target_id
+                and str(candidate.account_id or "").strip()
+                and (effective_account_id is None or str(candidate.account_id).strip() == effective_account_id)
+                and (effective_scope is None or (str(candidate.scope or "").strip() or None) == effective_scope)
+            }
+            if len(matching_routes) == 1:
+                matched_account, matched_scope = next(iter(matching_routes))
+                effective_account_id = effective_account_id or matched_account
+                effective_scope = effective_scope if effective_scope is not None else matched_scope
+            elif len(matching_routes) > 1 and effective_account_id is None:
+                logger.error(
+                    f"[SendService] 聊天流 {stream_id} 缺少 account_id，且同目标存在多个账号会话，拒绝猜测发送身份"
+                )
+                return None
+
+    bot_user_id = get_bot_account(target_stream.platform, effective_account_id)
     if not bot_user_id:
         logger.error(f"[SendService] 平台 {target_stream.platform} 未配置机器人账号，无法发送消息")
         return None
@@ -578,7 +625,7 @@ def _build_outbound_session_message(
         platform=target_stream.platform,
     )
     outbound_message.account_id = bot_user_id
-    outbound_message.scope = target_stream.scope
+    outbound_message.scope = effective_scope
     outbound_message.message_info = MessageInfo(
         user_info=UserInfo(
             user_id=bot_user_id,
@@ -904,7 +951,7 @@ async def _send_via_platform_io(
         return None
 
     try:
-        route_key = platform_io_manager.build_route_key_from_message(message)
+        route_key = platform_io_manager.resolve_outbound_route_key(message)
     except Exception as exc:
         logger.warning(f"[SendService] 根据消息构造 Platform IO 路由键失败: {exc}")
         return None
@@ -1141,6 +1188,9 @@ async def _send_to_target_with_message(
 
         if show_log:
             logger.debug(f"[SendService] 发送{_describe_message_sequence(message_sequence)}消息到 {stream_id}")
+
+        if _chat_manager.get_session_by_session_id(stream_id) is None:
+            await asyncio.to_thread(_chat_manager.get_existing_session_by_session_id, stream_id)
 
         outbound_message = _build_outbound_session_message(
             message_sequence=message_sequence,

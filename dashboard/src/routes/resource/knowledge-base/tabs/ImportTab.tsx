@@ -31,7 +31,13 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -50,11 +56,7 @@ import {
   IMPORT_INPUT_MODE_OPTIONS,
   IMPORT_KIND_OPTIONS,
 } from '../constants'
-import {
-  CONVERTED_IMPORT_ALIAS,
-  LPMM_IMPORT_ALIAS,
-  RAW_IMPORT_ALIAS,
-} from '../hooks/useImportForm'
+import { CONVERTED_IMPORT_ALIAS, LPMM_IMPORT_ALIAS, RAW_IMPORT_ALIAS } from '../hooks/useImportForm'
 import type {
   ImportContentCategory,
   UnifiedImportMode,
@@ -93,7 +95,9 @@ function SelectTriggerWithHint({
           <SelectTrigger {...triggerProps}>{children}</SelectTrigger>
         </TooltipTrigger>
         {hint ? (
-          <TooltipContent side="right" className="max-w-xs">{hint}</TooltipContent>
+          <TooltipContent side="right" className="max-w-xs">
+            {hint}
+          </TooltipContent>
         ) : null}
       </Tooltip>
     </TooltipProvider>
@@ -140,7 +144,7 @@ function PathCheckField({
           {checking ? '检查中…' : '检查'}
         </Button>
       </div>
-      {result ? <div className="text-xs text-muted-foreground">{result}</div> : null}
+      {result ? <div className="text-muted-foreground text-xs">{result}</div> : null}
     </div>
   )
 }
@@ -155,7 +159,9 @@ function getUserIdLabel(chat: MemoryImportChatTargetPayload): string {
     return ''
   }
 
-  const platform = String(chat.platform ?? '').trim().toLowerCase()
+  const platform = String(chat.platform ?? '')
+    .trim()
+    .toLowerCase()
   if (platform === 'qq') {
     return `QQ ${userId}`
   }
@@ -200,13 +206,15 @@ function getChatTargetValueLabel(chat: MemoryImportChatTargetPayload | undefined
 
 function filterChatTargets(
   targets: MemoryImportChatTargetPayload[],
-  query: string,
+  query: string
 ): MemoryImportChatTargetPayload[] {
   const normalizedQuery = query.trim().toLowerCase()
   if (!normalizedQuery) {
     return targets.slice(0, 8)
   }
-  return targets.filter((chat) => getChatTargetSearchText(chat).includes(normalizedQuery)).slice(0, 12)
+  return targets
+    .filter((chat) => getChatTargetSearchText(chat).includes(normalizedQuery))
+    .slice(0, 12)
 }
 
 export interface ImportTabProps {
@@ -336,17 +344,17 @@ export function ImportTab({ queue, form }: ImportTabProps) {
 
   const selectedImportChatTarget = useMemo(
     () => importChatTargets.find((chat) => chat.chat_id === importCommonChatId.trim()),
-    [importChatTargets, importCommonChatId],
+    [importChatTargets, importCommonChatId]
   )
   const visibleImportChatTargets = useMemo(
     () => filterChatTargets(importChatTargets, chatTargetQuery),
-    [chatTargetQuery, importChatTargets],
+    [chatTargetQuery, importChatTargets]
   )
   const importMaxChunkChars = Number.isFinite(Number(importSettings.max_chunk_chars))
     ? Number(importSettings.max_chunk_chars)
     : 3200
   const narrativeWindowForOverlap = Number.isFinite(
-    Number(importCommonNarrativeWindowSize || importSettings.default_narrative_window_size),
+    Number(importCommonNarrativeWindowSize || importSettings.default_narrative_window_size)
   )
     ? Number(importCommonNarrativeWindowSize || importSettings.default_narrative_window_size)
     : 1600
@@ -354,7 +362,7 @@ export function ImportTab({ queue, form }: ImportTabProps) {
   return (
     <TabsContent
       value="import"
-      className="space-y-6 [&_input]:h-10 [&_[role=combobox]]:h-10 [&_textarea]:min-h-[96px]"
+      className="space-y-6 [&_[role=combobox]]:h-10 [&_input]:h-10 [&_textarea]:min-h-[96px]"
     >
       <Tabs
         value={transferMode}
@@ -382,11 +390,11 @@ export function ImportTab({ queue, form }: ImportTabProps) {
       <div
         className={cn(
           'grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]',
-          transferMode !== 'import' && 'hidden',
+          transferMode !== 'import' && 'hidden'
         )}
       >
         <div className="order-2 space-y-6 lg:order-1">
-          <Card className="rounded-2xl border-border/70 shadow-sm">
+          <Card className="border-border/70 rounded-2xl shadow-sm">
             <CardHeader>
               <CardTitle className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-2">
@@ -412,10 +420,16 @@ export function ImportTab({ queue, form }: ImportTabProps) {
                       onValueChange={(value) => setImportCreateMode(value as MemoryImportTaskKind)}
                     >
                       {IMPORT_KIND_OPTIONS.map((item) => (
-                        <DropdownMenuRadioItem key={item.value} value={item.value} className="items-start">
+                        <DropdownMenuRadioItem
+                          key={item.value}
+                          value={item.value}
+                          className="items-start"
+                        >
                           <span className="flex flex-col">
                             <span>{item.label}</span>
-                            <span className="text-xs text-muted-foreground">{item.description}</span>
+                            <span className="text-muted-foreground text-xs">
+                              {item.description}
+                            </span>
                           </span>
                         </DropdownMenuRadioItem>
                       ))}
@@ -461,7 +475,7 @@ export function ImportTab({ queue, form }: ImportTabProps) {
                     </SelectContent>
                   </Select>
                   {importContentCategoryMissing ? (
-                    <div className="text-xs text-destructive" role="status">
+                    <div className="text-destructive text-xs" role="status">
                       请选择资料类别
                     </div>
                   ) : null}
@@ -476,415 +490,470 @@ export function ImportTab({ queue, form }: ImportTabProps) {
                       <DialogTitle>导入参数</DialogTitle>
                     </DialogHeader>
                     <div className="space-y-4">
-                <div className="grid gap-3 md:grid-cols-2">
-                  <div className="grid gap-2 rounded-md border bg-background/70 p-3 sm:grid-cols-[minmax(0,1fr)_8rem] sm:items-center">
-                    <div className="min-w-0">
-                      <Label>文件并发数</Label>
-                      <div className="mt-0.5 text-xs text-muted-foreground">同时处理多少个文件；文件很多时再适当调高。</div>
-                    </div>
-                    <Input
-                      type="number"
-                      min={1}
-                      max={Number(importSettings.max_file_concurrency ?? 128)}
-                      value={importCommonFileConcurrency}
-                      onChange={(event) => setImportCommonFileConcurrency(event.target.value)}
-                    />
-                  </div>
-                  <div className="grid gap-2 rounded-md border bg-background/70 p-3 sm:grid-cols-[minmax(0,1fr)_8rem] sm:items-center">
-                    <div className="min-w-0">
-                      <Label>分块并发数</Label>
-                      <div className="mt-0.5 text-xs text-muted-foreground">单个文件内并行处理多少个分块；过高会增加资源占用。</div>
-                    </div>
-                    <Input
-                      type="number"
-                      min={1}
-                      max={Number(importSettings.max_chunk_concurrency ?? 256)}
-                      value={importCommonChunkConcurrency}
-                      onChange={(event) => setImportCommonChunkConcurrency(event.target.value)}
-                    />
-                  </div>
-                  <div className="rounded-md border bg-background/70 px-2.5 py-2">
-                    <div className="flex items-center gap-2 text-sm font-medium leading-tight">
-                      <Checkbox
-                        checked={importCommonLlmEnabled}
-                        onCheckedChange={(value) => setImportCommonLlmEnabled(Boolean(value))}
-                      />
-                      启用 LLM 抽取
-                    </div>
-                    <div className="mt-0.5 pl-6 text-[11px] leading-snug text-muted-foreground">需要模型参与抽取，质量更高但耗时更长。</div>
-                  </div>
-                  <div className="grid gap-3 rounded-md border bg-background/70 p-3 md:col-span-2 lg:grid-cols-[minmax(14rem,1fr)_minmax(18rem,28rem)]">
-                    <div className="min-w-0">
-                      <Label>资料范围</Label>
-                      <div className="mt-0.5 text-xs text-muted-foreground">选择所有聊天可用，或将这批记忆限制在一个明确的聊天流内。</div>
-                    </div>
-                    <div className="space-y-2">
-                      <div className="relative">
-                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                        <Input
-                          aria-label="搜索归属聊天流"
-                          value={chatTargetQuery}
-                          onChange={(event) => setChatTargetQuery(event.target.value)}
-                          placeholder="输入群号、QQ 号或聊天名"
-                          className="pl-9"
-                        />
-                      </div>
-                      <div className="rounded-md border bg-background">
-                        <button
-                          type="button"
-                          className={cn(
-                            'flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-accent',
-                            !importCommonChatId && 'bg-accent/70',
-                          )}
-                          onClick={() => setImportCommonChatId('')}
-                        >
-                          <Check className={cn('h-4 w-4 shrink-0', !importCommonChatId ? 'opacity-100' : 'opacity-0')} />
-                          <span className="truncate">所有聊天可用</span>
-                        </button>
-                        {visibleImportChatTargets.length > 0 ? (
-                          <div className="max-h-44 overflow-y-auto border-t">
-                            {visibleImportChatTargets.map((chat) => (
+                      <div className="grid gap-3 md:grid-cols-2">
+                        <div className="border-border/60 bg-muted/15 grid gap-2 rounded-md border p-3 sm:grid-cols-[minmax(0,1fr)_8rem] sm:items-center">
+                          <div className="min-w-0">
+                            <Label>文件并发数</Label>
+                            <div className="text-muted-foreground mt-0.5 text-xs">
+                              同时处理多少个文件；文件很多时再适当调高。
+                            </div>
+                          </div>
+                          <Input
+                            type="number"
+                            min={1}
+                            max={Number(importSettings.max_file_concurrency ?? 128)}
+                            value={importCommonFileConcurrency}
+                            onChange={(event) => setImportCommonFileConcurrency(event.target.value)}
+                          />
+                        </div>
+                        <div className="border-border/60 bg-muted/15 grid gap-2 rounded-md border p-3 sm:grid-cols-[minmax(0,1fr)_8rem] sm:items-center">
+                          <div className="min-w-0">
+                            <Label>分块并发数</Label>
+                            <div className="text-muted-foreground mt-0.5 text-xs">
+                              单个文件内并行处理多少个分块；过高会增加资源占用。
+                            </div>
+                          </div>
+                          <Input
+                            type="number"
+                            min={1}
+                            max={Number(importSettings.max_chunk_concurrency ?? 256)}
+                            value={importCommonChunkConcurrency}
+                            onChange={(event) =>
+                              setImportCommonChunkConcurrency(event.target.value)
+                            }
+                          />
+                        </div>
+                        <div className="border-border/60 bg-muted/15 rounded-md border px-3 py-2.5">
+                          <div className="flex items-center gap-2 text-sm leading-tight font-medium">
+                            <Checkbox
+                              checked={importCommonLlmEnabled}
+                              onCheckedChange={(value) => setImportCommonLlmEnabled(Boolean(value))}
+                            />
+                            启用 LLM 抽取
+                          </div>
+                          <div className="text-muted-foreground mt-1 pl-6 text-xs leading-snug">
+                            需要模型参与抽取，质量更高但耗时更长。
+                          </div>
+                        </div>
+                        <div className="border-border/60 bg-muted/15 grid gap-3 rounded-md border p-3 md:col-span-2 lg:grid-cols-[minmax(14rem,1fr)_minmax(18rem,28rem)]">
+                          <div className="min-w-0">
+                            <Label>资料范围</Label>
+                            <div className="text-muted-foreground mt-0.5 text-xs">
+                              选择所有聊天可用，或将这批记忆限制在一个明确的聊天流内。
+                            </div>
+                          </div>
+                          <div className="space-y-2">
+                            <div className="relative">
+                              <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2" />
+                              <Input
+                                aria-label="搜索归属聊天流"
+                                value={chatTargetQuery}
+                                onChange={(event) => setChatTargetQuery(event.target.value)}
+                                placeholder="输入群号、QQ 号或聊天名"
+                                className="pl-9"
+                              />
+                            </div>
+                            <div className="bg-background rounded-sm border">
                               <button
-                                key={chat.chat_id}
                                 type="button"
                                 className={cn(
-                                  'flex w-full items-start gap-2 px-3 py-2 text-left text-sm hover:bg-accent',
-                                  importCommonChatId.trim() === chat.chat_id && 'bg-accent/70',
+                                  'hover:bg-accent flex w-full items-center gap-2 px-3 py-2 text-left text-sm',
+                                  !importCommonChatId && 'bg-accent/70'
                                 )}
-                                onClick={() => setImportCommonChatId(chat.chat_id)}
+                                onClick={() => setImportCommonChatId('')}
                               >
                                 <Check
                                   className={cn(
-                                    'mt-0.5 h-4 w-4 shrink-0',
-                                    importCommonChatId.trim() === chat.chat_id ? 'opacity-100' : 'opacity-0',
+                                    'h-4 w-4 shrink-0',
+                                    !importCommonChatId ? 'opacity-100' : 'opacity-0'
                                   )}
                                 />
-                                <span className="min-w-0 flex-1">
-                                  <span className="block truncate font-medium">{chat.chat_name}</span>
-                                  <span className="block truncate text-[11px] text-muted-foreground">
-                                    {getChatTargetMetaParts(chat).join(' · ')}
-                                  </span>
-                                </span>
+                                <span className="truncate">所有聊天可用</span>
                               </button>
-                            ))}
+                              {visibleImportChatTargets.length > 0 ? (
+                                <div className="max-h-44 overflow-y-auto border-t">
+                                  {visibleImportChatTargets.map((chat) => (
+                                    <button
+                                      key={chat.chat_id}
+                                      type="button"
+                                      className={cn(
+                                        'hover:bg-accent flex w-full items-start gap-2 px-3 py-2 text-left text-sm',
+                                        importCommonChatId.trim() === chat.chat_id && 'bg-accent/70'
+                                      )}
+                                      onClick={() => setImportCommonChatId(chat.chat_id)}
+                                    >
+                                      <Check
+                                        className={cn(
+                                          'mt-0.5 h-4 w-4 shrink-0',
+                                          importCommonChatId.trim() === chat.chat_id
+                                            ? 'opacity-100'
+                                            : 'opacity-0'
+                                        )}
+                                      />
+                                      <span className="min-w-0 flex-1">
+                                        <span className="block truncate font-medium">
+                                          {chat.chat_name}
+                                        </span>
+                                        <span className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                                          {getChatTargetMetaParts(chat).map((part) => (
+                                            <span key={part}>{part}</span>
+                                          ))}
+                                        </span>
+                                      </span>
+                                    </button>
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="text-muted-foreground border-t px-3 py-3 text-sm">
+                                  没有找到匹配的聊天流
+                                </div>
+                              )}
+                            </div>
+                            <div className="text-muted-foreground truncate text-xs leading-snug">
+                              当前选择：{getChatTargetValueLabel(selectedImportChatTarget)}
+                            </div>
                           </div>
-                        ) : (
-                          <div className="border-t px-3 py-3 text-sm text-muted-foreground">没有找到匹配的聊天流</div>
-                        )}
+                        </div>
                       </div>
-                      <div className="truncate text-[11px] leading-snug text-muted-foreground">
-                        当前选择：{getChatTargetValueLabel(selectedImportChatTarget)}
-                      </div>
-                    </div>
-                  </div>
-                </div>
 
-                <details className="rounded-md border bg-background/70 p-3 text-sm">
-                  <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
-                    高级参数（通常不用修改）
-                  </summary>
-                  <div className="mt-3 grid gap-3">
-                    <div className="grid gap-3 md:grid-cols-3">
-                      <div className="space-y-1">
-                        <Label>叙事抽取窗口</Label>
-                        <Input
-                          type="number"
-                          min={200}
-                          max={importMaxChunkChars}
-                          value={importCommonNarrativeWindowSize}
-                          onChange={(event) => setImportCommonNarrativeWindowSize(event.target.value)}
-                        />
-                        <div className="text-[11px] leading-snug text-muted-foreground">
-                          默认 {Number(importSettings.default_narrative_window_size ?? 1600)}，用于 narrative/聊天日志。
+                      <details className="border-border/60 bg-muted/15 rounded-md border p-3 text-sm">
+                        <summary className="text-muted-foreground cursor-pointer text-xs font-medium">
+                          高级参数（通常不用修改）
+                        </summary>
+                        <div className="mt-3 grid gap-3">
+                          <div className="grid gap-3 md:grid-cols-3">
+                            <div className="space-y-1">
+                              <Label>叙事抽取窗口</Label>
+                              <Input
+                                type="number"
+                                min={200}
+                                max={importMaxChunkChars}
+                                value={importCommonNarrativeWindowSize}
+                                onChange={(event) =>
+                                  setImportCommonNarrativeWindowSize(event.target.value)
+                                }
+                              />
+                              <div className="text-muted-foreground text-xs leading-snug">
+                                默认 {Number(importSettings.default_narrative_window_size ?? 1600)}
+                                ，用于 narrative/聊天日志。
+                              </div>
+                            </div>
+                            <div className="space-y-1">
+                              <Label>叙事重叠字符</Label>
+                              <Input
+                                type="number"
+                                min={0}
+                                max={Math.max(0, narrativeWindowForOverlap - 1)}
+                                value={importCommonNarrativeOverlap}
+                                onChange={(event) =>
+                                  setImportCommonNarrativeOverlap(event.target.value)
+                                }
+                              />
+                              <div className="text-muted-foreground text-xs leading-snug">
+                                默认 {Number(importSettings.default_narrative_overlap ?? 400)}
+                                ，保留跨块上下文。
+                              </div>
+                            </div>
+                            <div className="space-y-1">
+                              <Label>事实分块目标</Label>
+                              <Input
+                                type="number"
+                                min={200}
+                                max={importMaxChunkChars}
+                                value={importCommonFactualTargetSize}
+                                onChange={(event) =>
+                                  setImportCommonFactualTargetSize(event.target.value)
+                                }
+                              />
+                              <div className="text-muted-foreground text-xs leading-snug">
+                                默认 {Number(importSettings.default_factual_target_size ?? 1200)}
+                                ，用于 factual 结构感知切分。
+                              </div>
+                            </div>
+                          </div>
+                          <div className="space-y-1">
+                            <Label>去重策略</Label>
+                            <Input
+                              value={importCommonDedupePolicy}
+                              onChange={(event) => setImportCommonDedupePolicy(event.target.value)}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label>聊天参考时间</Label>
+                            <Input
+                              value={importCommonChatReferenceTime}
+                              onChange={(event) =>
+                                setImportCommonChatReferenceTime(event.target.value)
+                              }
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label>聊天流 ID</Label>
+                            <Input
+                              value={importCommonChatId}
+                              onChange={(event) => setImportCommonChatId(event.target.value)}
+                              placeholder="留空表示不绑定"
+                            />
+                            <div className="text-muted-foreground text-xs leading-snug">
+                              仅填写已存在的真实聊天流 ID；上方下拉无法覆盖时再手动填写。
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 text-sm">
+                            <Checkbox
+                              checked={importCommonForce}
+                              onCheckedChange={(value) => setImportCommonForce(Boolean(value))}
+                            />
+                            强制导入
+                          </div>
+                          <div className="flex items-center gap-2 text-sm">
+                            <Checkbox
+                              checked={importCommonClearManifest}
+                              onCheckedChange={(value) =>
+                                setImportCommonClearManifest(Boolean(value))
+                              }
+                            />
+                            清空导入清单
+                          </div>
                         </div>
-                      </div>
-                      <div className="space-y-1">
-                        <Label>叙事重叠字符</Label>
-                        <Input
-                          type="number"
-                          min={0}
-                          max={Math.max(0, narrativeWindowForOverlap - 1)}
-                          value={importCommonNarrativeOverlap}
-                          onChange={(event) => setImportCommonNarrativeOverlap(event.target.value)}
-                        />
-                        <div className="text-[11px] leading-snug text-muted-foreground">
-                          默认 {Number(importSettings.default_narrative_overlap ?? 400)}，保留跨块上下文。
-                        </div>
-                      </div>
-                      <div className="space-y-1">
-                        <Label>事实分块目标</Label>
-                        <Input
-                          type="number"
-                          min={200}
-                          max={importMaxChunkChars}
-                          value={importCommonFactualTargetSize}
-                          onChange={(event) => setImportCommonFactualTargetSize(event.target.value)}
-                        />
-                        <div className="text-[11px] leading-snug text-muted-foreground">
-                          默认 {Number(importSettings.default_factual_target_size ?? 1200)}，用于 factual 结构感知切分。
-                        </div>
-                      </div>
-                    </div>
-                    <div className="space-y-1">
-                      <Label>去重策略</Label>
-                      <Input
-                        value={importCommonDedupePolicy}
-                        onChange={(event) => setImportCommonDedupePolicy(event.target.value)}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label>聊天参考时间</Label>
-                      <Input
-                        value={importCommonChatReferenceTime}
-                        onChange={(event) => setImportCommonChatReferenceTime(event.target.value)}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label>聊天流 ID</Label>
-                      <Input
-                        value={importCommonChatId}
-                        onChange={(event) => setImportCommonChatId(event.target.value)}
-                        placeholder="留空表示不绑定"
-                      />
-                      <div className="text-[11px] leading-snug text-muted-foreground">仅填写已存在的真实聊天流 ID；上方下拉无法覆盖时再手动填写。</div>
-                    </div>
-                    <div className="flex items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={importCommonForce}
-                        onCheckedChange={(value) => setImportCommonForce(Boolean(value))}
-                      />
-                      强制导入
-                    </div>
-                    <div className="flex items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={importCommonClearManifest}
-                        onCheckedChange={(value) => setImportCommonClearManifest(Boolean(value))}
-                      />
-                      清空导入清单
-                    </div>
-                  </div>
-                </details>
+                      </details>
                     </div>
                   </DialogContent>
                 </Dialog>
 
-              <TabsContent value="upload" className="mt-0">
-                <Tabs
-                  value={unifiedImportMode}
-                  onValueChange={(value) => setUnifiedImportMode(value as UnifiedImportMode)}
-                  className="space-y-4"
-                >
-                  <MemoryMiniTabs items={UNIFIED_IMPORT_MODE_OPTIONS} />
+                <TabsContent value="upload" className="mt-0">
+                  <Tabs
+                    value={unifiedImportMode}
+                    onValueChange={(value) => setUnifiedImportMode(value as UnifiedImportMode)}
+                    className="space-y-4"
+                  >
+                    <MemoryMiniTabs items={UNIFIED_IMPORT_MODE_OPTIONS} />
 
-                  <TabsContent value="text" className="mt-0 space-y-3">
-                    <div className="grid gap-3">
-                      <div className="space-y-1">
-                        <Label>内容名称</Label>
-                        <Input value={pasteName} onChange={(event) => setPasteName(event.target.value)} />
+                    <TabsContent value="text" className="mt-0 space-y-3">
+                      <div className="grid gap-3">
+                        <div className="space-y-1">
+                          <Label>内容名称</Label>
+                          <Input
+                            value={pasteName}
+                            onChange={(event) => setPasteName(event.target.value)}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label>输入模式</Label>
+                          <Select
+                            value={pasteMode}
+                            onValueChange={(value) => setPasteMode(normalizeImportInputMode(value))}
+                          >
+                            <SelectTrigger aria-label="paste-input-mode">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {IMPORT_INPUT_MODE_OPTIONS.map((item) => (
+                                <SelectItem
+                                  key={item.value}
+                                  value={item.value}
+                                  title={item.description}
+                                >
+                                  {item.label}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-1">
+                          <Label>文本内容</Label>
+                          <Textarea
+                            value={pasteContent}
+                            onChange={(event) => setPasteContent(event.target.value)}
+                            rows={8}
+                          />
+                        </div>
                       </div>
-                      <div className="space-y-1">
-                        <Label>输入模式</Label>
-                        <Select
-                          value={pasteMode}
-                          onValueChange={(value) => setPasteMode(normalizeImportInputMode(value))}
-                        >
-                          <SelectTrigger aria-label="paste-input-mode">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {IMPORT_INPUT_MODE_OPTIONS.map((item) => (
-                              <SelectItem key={item.value} value={item.value} title={item.description}>
-                                {item.label}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                      <div className="space-y-1">
-                        <Label>文本内容</Label>
-                        <Textarea
-                          value={pasteContent}
-                          onChange={(event) => setPasteContent(event.target.value)}
-                          rows={8}
-                        />
-                      </div>
-                    </div>
-                  </TabsContent>
+                    </TabsContent>
 
-                  <TabsContent value="file" className="mt-0 space-y-3">
-                    <div className="grid gap-3">
-                      <div className="space-y-1">
-                        <Label>输入模式</Label>
-                        <Select
-                          value={uploadInputMode}
-                          onValueChange={(value) =>
-                            setUploadInputMode(normalizeImportInputMode(value))
-                          }
-                        >
-                          <SelectTrigger aria-label="upload-input-mode">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {IMPORT_INPUT_MODE_OPTIONS.map((item) => (
-                              <SelectItem key={item.value} value={item.value} title={item.description}>
-                                {item.label}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                      <div className="space-y-1">
-                        <Label>文件选择</Label>
-                        <input
-                          ref={uploadInputRef}
-                          type="file"
-                          className="hidden"
-                          aria-label="文件选择"
-                          multiple
-                          accept=".txt,.md,.json"
-                          onChange={(event) =>
-                            setUploadFiles(Array.from(event.target.files ?? []))
-                          }
-                        />
-                        <div className="flex items-start gap-3">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            className="shrink-0"
-                            onClick={() => uploadInputRef.current?.click()}
+                    <TabsContent value="file" className="mt-0 space-y-3">
+                      <div className="grid gap-3">
+                        <div className="space-y-1">
+                          <Label>输入模式</Label>
+                          <Select
+                            value={uploadInputMode}
+                            onValueChange={(value) =>
+                              setUploadInputMode(normalizeImportInputMode(value))
+                            }
                           >
-                            选择文件
-                          </Button>
-                          <div
-                            role="status"
-                            data-dashboard-input="true"
-                            className="border-input bg-background min-h-9 min-w-0 flex-1 rounded-md border px-3 py-2 text-sm break-words"
-                          >
-                            {uploadFiles.length > 0 ? (
-                              uploadFiles.map((file) => file.name).join('、')
-                            ) : (
-                              <span className="text-muted-foreground">未选择文件</span>
-                            )}
+                            <SelectTrigger aria-label="upload-input-mode">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {IMPORT_INPUT_MODE_OPTIONS.map((item) => (
+                                <SelectItem
+                                  key={item.value}
+                                  value={item.value}
+                                  title={item.description}
+                                >
+                                  {item.label}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-1">
+                          <Label>文件选择</Label>
+                          <input
+                            ref={uploadInputRef}
+                            type="file"
+                            className="hidden"
+                            aria-label="文件选择"
+                            multiple
+                            accept=".txt,.md,.json"
+                            onChange={(event) =>
+                              setUploadFiles(Array.from(event.target.files ?? []))
+                            }
+                          />
+                          <div className="flex items-start gap-3">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              className="shrink-0"
+                              onClick={() => uploadInputRef.current?.click()}
+                            >
+                              选择文件
+                            </Button>
+                            <div
+                              role="status"
+                              data-dashboard-input="true"
+                              className="border-input bg-background min-h-9 min-w-0 flex-1 rounded-md border px-3 py-2 text-sm break-words"
+                            >
+                              {uploadFiles.length > 0 ? (
+                                uploadFiles.map((file) => file.name).join('、')
+                              ) : (
+                                <span className="text-muted-foreground">未选择文件</span>
+                              )}
+                            </div>
                           </div>
                         </div>
                       </div>
-                    </div>
-                    <div className="text-xs text-muted-foreground">
-                      已选择 {uploadFiles.length} 个文件
-                    </div>
-                  </TabsContent>
-
-                  <TabsContent value="folder" className="mt-0 space-y-3">
-                    <div className="grid gap-3">
-                      <div className="space-y-1">
-                        <Label>输入模式</Label>
-                        <Select
-                          value={rawInputMode}
-                          onValueChange={(value) =>
-                            setRawInputMode(normalizeImportInputMode(value))
-                          }
-                        >
-                          <SelectTrigger aria-label="raw-input-mode">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {IMPORT_INPUT_MODE_OPTIONS.map((item) => (
-                              <SelectItem key={item.value} value={item.value} title={item.description}>
-                                {item.label}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                      <div className="text-muted-foreground text-xs">
+                        已选择 {uploadFiles.length} 个文件
                       </div>
+                    </TabsContent>
+
+                    <TabsContent value="folder" className="mt-0 space-y-3">
+                      <div className="grid gap-3">
+                        <div className="space-y-1">
+                          <Label>输入模式</Label>
+                          <Select
+                            value={rawInputMode}
+                            onValueChange={(value) =>
+                              setRawInputMode(normalizeImportInputMode(value))
+                            }
+                          >
+                            <SelectTrigger aria-label="raw-input-mode">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {IMPORT_INPUT_MODE_OPTIONS.map((item) => (
+                                <SelectItem
+                                  key={item.value}
+                                  value={item.value}
+                                  title={item.description}
+                                >
+                                  {item.label}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <PathCheckField
+                          label="相对路径"
+                          value={rawRelativePath}
+                          onChange={setRawRelativePath}
+                          alias={RAW_IMPORT_ALIAS}
+                          mustExist
+                          checkPath={checkImportPath}
+                        />
+                        <div className="space-y-1">
+                          <Label>匹配规则（Glob）</Label>
+                          <Input
+                            value={rawGlob}
+                            onChange={(event) => setRawGlob(event.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 text-sm">
+                        <Checkbox
+                          checked={rawRecursive}
+                          onCheckedChange={(value) => setRawRecursive(Boolean(value))}
+                        />
+                        递归扫描
+                      </div>
+                    </TabsContent>
+                  </Tabs>
+                </TabsContent>
+
+                <TabsContent value="lpmm_openie" className="mt-0">
+                  <div className="bg-background/70 space-y-3 rounded-xl border p-4">
+                    <div className="text-muted-foreground text-xs">读取 LPMM 内容并抽取关系</div>
+                    <div className="grid gap-3">
                       <PathCheckField
                         label="相对路径"
-                        value={rawRelativePath}
-                        onChange={setRawRelativePath}
-                        alias={RAW_IMPORT_ALIAS}
+                        value={openieRelativePath}
+                        onChange={setOpenieRelativePath}
+                        alias={LPMM_IMPORT_ALIAS}
                         mustExist
                         checkPath={checkImportPath}
                       />
-                      <div className="space-y-1">
-                        <Label>匹配规则（Glob）</Label>
-                        <Input value={rawGlob} onChange={(event) => setRawGlob(event.target.value)} />
-                      </div>
                     </div>
                     <div className="flex items-center gap-2 text-sm">
                       <Checkbox
-                        checked={rawRecursive}
-                        onCheckedChange={(value) => setRawRecursive(Boolean(value))}
+                        checked={openieIncludeAllJson}
+                        onCheckedChange={(value) => setOpenieIncludeAllJson(Boolean(value))}
                       />
-                      递归扫描
-                    </div>
-                  </TabsContent>
-                </Tabs>
-              </TabsContent>
-
-              <TabsContent value="lpmm_openie" className="mt-0">
-                <div className="space-y-3 rounded-xl border bg-background/70 p-4">
-                  <div className="text-xs text-muted-foreground">读取 LPMM 内容并抽取关系</div>
-                  <div className="grid gap-3">
-                    <PathCheckField
-                      label="相对路径"
-                      value={openieRelativePath}
-                      onChange={setOpenieRelativePath}
-                      alias={LPMM_IMPORT_ALIAS}
-                      mustExist
-                      checkPath={checkImportPath}
-                    />
-                  </div>
-                  <div className="flex items-center gap-2 text-sm">
-                    <Checkbox
-                      checked={openieIncludeAllJson}
-                      onCheckedChange={(value) => setOpenieIncludeAllJson(Boolean(value))}
-                    />
-                    包含全部 JSON 文件
-                  </div>
-                </div>
-              </TabsContent>
-
-              <TabsContent value="lpmm_convert" className="mt-0">
-                <div className="space-y-3 rounded-xl border bg-background/70 p-4">
-                  <div className="text-xs text-muted-foreground">将 LPMM 数据转换到目标目录</div>
-                  <div className="grid gap-3">
-                    <PathCheckField
-                      label="源相对路径"
-                      value={convertRelativePath}
-                      onChange={setConvertRelativePath}
-                      alias={LPMM_IMPORT_ALIAS}
-                      mustExist
-                      checkPath={checkImportPath}
-                    />
-                    <PathCheckField
-                      label="目标相对路径"
-                      value={convertTargetRelativePath}
-                      onChange={setConvertTargetRelativePath}
-                      alias={CONVERTED_IMPORT_ALIAS}
-                      mustExist={false}
-                      checkPath={checkImportPath}
-                    />
-                    <div className="space-y-1">
-                      <Label>向量维度</Label>
-                      <Input
-                        type="number"
-                        min={1}
-                        value={convertDimension}
-                        onChange={(event) => setConvertDimension(event.target.value)}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label>批处理大小</Label>
-                      <Input
-                        type="number"
-                        min={1}
-                        value={convertBatchSize}
-                        onChange={(event) => setConvertBatchSize(event.target.value)}
-                      />
+                      包含全部 JSON 文件
                     </div>
                   </div>
-                </div>
-              </TabsContent>
+                </TabsContent>
 
+                <TabsContent value="lpmm_convert" className="mt-0">
+                  <div className="bg-background/70 space-y-3 rounded-xl border p-4">
+                    <div className="text-muted-foreground text-xs">将 LPMM 数据转换到目标目录</div>
+                    <div className="grid gap-3">
+                      <PathCheckField
+                        label="源相对路径"
+                        value={convertRelativePath}
+                        onChange={setConvertRelativePath}
+                        alias={LPMM_IMPORT_ALIAS}
+                        mustExist
+                        checkPath={checkImportPath}
+                      />
+                      <PathCheckField
+                        label="目标相对路径"
+                        value={convertTargetRelativePath}
+                        onChange={setConvertTargetRelativePath}
+                        alias={CONVERTED_IMPORT_ALIAS}
+                        mustExist={false}
+                        checkPath={checkImportPath}
+                      />
+                      <div className="space-y-1">
+                        <Label>向量维度</Label>
+                        <Input
+                          type="number"
+                          min={1}
+                          value={convertDimension}
+                          onChange={(event) => setConvertDimension(event.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label>批处理大小</Label>
+                        <Input
+                          type="number"
+                          min={1}
+                          value={convertBatchSize}
+                          onChange={(event) => setConvertBatchSize(event.target.value)}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </TabsContent>
               </Tabs>
 
               <div className="flex items-center gap-2">
@@ -893,7 +962,11 @@ export function ImportTab({ queue, form }: ImportTabProps) {
                   onClick={() => void submitImportByMode()}
                   disabled={creatingImport || importContentCategoryMissing}
                 >
-                  {creatingImport ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}
+                  {creatingImport ? (
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  ) : (
+                    <Upload className="mr-2 h-4 w-4" />
+                  )}
                   创建导入任务
                 </Button>
                 <Button
@@ -913,7 +986,7 @@ export function ImportTab({ queue, form }: ImportTabProps) {
         </div>
 
         <div className="order-1 space-y-6 lg:order-2">
-          <Card className="rounded-2xl border-border/70 bg-card/90 shadow-sm">
+          <Card className="border-border/70 rounded-xl">
             <CardHeader className="space-y-4 pb-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <CardTitle>导入队列</CardTitle>
@@ -932,12 +1005,15 @@ export function ImportTab({ queue, form }: ImportTabProps) {
 
               {runningImportTasks.length > 0 ? (
                 <div data-memory-import-group="true" className="space-y-2.5">
-                  <div data-memory-import-group-header="true" className="flex items-center justify-between gap-2">
+                  <div
+                    data-memory-import-group-header="true"
+                    className="flex items-center justify-between gap-2"
+                  >
                     <div className="text-sm font-medium">运行中</div>
                     <Badge variant="outline">{runningImportTasks.length}</Badge>
                   </div>
-                  <ScrollArea className="h-[208px]">
-                    <div data-memory-import-task-list="true" className="space-y-2.5 p-2.5">
+                  <ScrollArea className="h-[208px] rounded-md border">
+                    <div data-memory-import-task-list="true" className="divide-border/60 divide-y">
                       {runningImportTasks.map((task) => {
                         const isSelected = task.task_id === selectedImportTaskId
                         return (
@@ -949,28 +1025,37 @@ export function ImportTab({ queue, form }: ImportTabProps) {
                             type="button"
                             onClick={() => openTaskDetail(task.task_id)}
                             className={cn(
-                              'w-full rounded-xl border p-4 text-left transition-all',
-                              isSelected
-                                ? 'border-primary/70 bg-primary/5 shadow-sm'
-                                : 'bg-background/80 hover:border-muted-foreground/40 hover:bg-muted/20',
+                              'w-full p-3.5 text-left transition-colors',
+                              isSelected ? 'bg-primary/5' : 'hover:bg-muted/30'
                             )}
                           >
                             <div className="flex flex-wrap items-start justify-between gap-2">
                               <div className="min-w-0 space-y-1">
-                                <div className="break-all font-mono text-[11px] leading-relaxed text-muted-foreground">
+                                <div className="text-muted-foreground font-mono text-xs leading-relaxed break-all">
                                   {task.task_id}
                                 </div>
-                                <div className="text-sm font-medium">{getImportTaskKindLabel(String(task.task_kind ?? task.mode ?? '-'))}</div>
+                                <div className="text-sm font-medium">
+                                  {getImportTaskKindLabel(
+                                    String(task.task_kind ?? task.mode ?? '-')
+                                  )}
+                                </div>
                               </div>
                               <Badge variant={getImportStatusVariant(String(task.status ?? ''))}>
                                 {getImportStatusLabel(String(task.status ?? ''))}
                               </Badge>
                             </div>
-                            <div className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                              <span>{getImportStepLabel(String(task.current_step ?? 'running'))}</span>
-                              <span>{formatProgressPercent(task.progress)}</span>
+                            <div className="text-muted-foreground mt-2 flex items-center justify-between gap-2 text-xs">
+                              <span>
+                                {getImportStepLabel(String(task.current_step ?? 'running'))}
+                              </span>
+                              <span className="tabular-nums">
+                                {formatProgressPercent(task.progress)}
+                              </span>
                             </div>
-                            <Progress value={normalizeProgress(task.progress)} className="mt-2 h-1.5" />
+                            <Progress
+                              value={normalizeProgress(task.progress)}
+                              className="mt-2 h-1.5"
+                            />
                           </button>
                         )
                       })}
@@ -981,12 +1066,15 @@ export function ImportTab({ queue, form }: ImportTabProps) {
 
               {queuedImportTasks.length > 0 ? (
                 <div data-memory-import-group="true" className="space-y-2.5">
-                  <div data-memory-import-group-header="true" className="flex items-center justify-between gap-2">
+                  <div
+                    data-memory-import-group-header="true"
+                    className="flex items-center justify-between gap-2"
+                  >
                     <div className="text-sm font-medium">排队中</div>
                     <Badge variant="outline">{queuedImportTasks.length}</Badge>
                   </div>
-                  <ScrollArea className="h-[188px]">
-                    <div data-memory-import-task-list="true" className="space-y-2.5 p-2.5">
+                  <ScrollArea className="h-[188px] rounded-md border">
+                    <div data-memory-import-task-list="true" className="divide-border/60 divide-y">
                       {queuedImportTasks.map((task) => {
                         const isSelected = task.task_id === selectedImportTaskId
                         return (
@@ -998,26 +1086,30 @@ export function ImportTab({ queue, form }: ImportTabProps) {
                             type="button"
                             onClick={() => openTaskDetail(task.task_id)}
                             className={cn(
-                              'w-full rounded-xl border p-4 text-left transition-all',
-                              isSelected
-                                ? 'border-primary/70 bg-primary/5 shadow-sm'
-                                : 'bg-background/80 hover:border-muted-foreground/40 hover:bg-muted/20',
+                              'w-full p-3.5 text-left transition-colors',
+                              isSelected ? 'bg-primary/5' : 'hover:bg-muted/30'
                             )}
                           >
                             <div className="flex flex-wrap items-start justify-between gap-2">
                               <div className="min-w-0 space-y-1">
-                                <div className="break-all font-mono text-[11px] leading-relaxed text-muted-foreground">
+                                <div className="text-muted-foreground font-mono text-xs leading-relaxed break-all">
                                   {task.task_id}
                                 </div>
-                                <div className="text-sm font-medium">{getImportTaskKindLabel(String(task.task_kind ?? task.mode ?? '-'))}</div>
+                                <div className="text-sm font-medium">
+                                  {getImportTaskKindLabel(
+                                    String(task.task_kind ?? task.mode ?? '-')
+                                  )}
+                                </div>
                               </div>
                               <Badge variant={getImportStatusVariant(String(task.status ?? ''))}>
                                 {getImportStatusLabel(String(task.status ?? ''))}
                               </Badge>
                             </div>
-                            <div className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                            <div className="text-muted-foreground mt-2 flex items-center justify-between gap-2 text-xs">
                               <span>创建时间</span>
-                              <span>{formatImportTime(task.created_at)}</span>
+                              <span className="tabular-nums">
+                                {formatImportTime(task.created_at)}
+                              </span>
                             </div>
                           </button>
                         )
@@ -1029,12 +1121,15 @@ export function ImportTab({ queue, form }: ImportTabProps) {
 
               {recentImportTasks.length > 0 ? (
                 <div data-memory-import-group="true" className="space-y-2.5">
-                  <div data-memory-import-group-header="true" className="flex items-center justify-between gap-2">
+                  <div
+                    data-memory-import-group-header="true"
+                    className="flex items-center justify-between gap-2"
+                  >
                     <div className="text-sm font-medium">最近完成</div>
                     <Badge variant="secondary">{recentImportTasks.length}</Badge>
                   </div>
-                  <ScrollArea className="h-[260px]">
-                    <div data-memory-import-task-list="true" className="space-y-2.5 p-2.5">
+                  <ScrollArea className="h-[260px] rounded-md border">
+                    <div data-memory-import-task-list="true" className="divide-border/60 divide-y">
                       {recentImportTasks.map((task) => {
                         const isSelected = task.task_id === selectedImportTaskId
                         return (
@@ -1046,28 +1141,35 @@ export function ImportTab({ queue, form }: ImportTabProps) {
                             type="button"
                             onClick={() => openTaskDetail(task.task_id)}
                             className={cn(
-                              'w-full rounded-xl border p-4 text-left transition-all',
-                              isSelected
-                                ? 'border-primary/70 bg-primary/5 shadow-sm'
-                                : 'bg-background/80 hover:border-muted-foreground/40 hover:bg-muted/20',
+                              'w-full p-3.5 text-left transition-colors',
+                              isSelected ? 'bg-primary/5' : 'hover:bg-muted/30'
                             )}
                           >
                             <div className="flex flex-wrap items-start justify-between gap-2">
                               <div className="min-w-0 space-y-1">
-                                <div className="break-all font-mono text-[11px] leading-relaxed text-muted-foreground">
+                                <div className="text-muted-foreground font-mono text-xs leading-relaxed break-all">
                                   {task.task_id}
                                 </div>
-                                <div className="text-sm font-medium">{getImportTaskKindLabel(String(task.task_kind ?? task.mode ?? '-'))}</div>
+                                <div className="text-sm font-medium">
+                                  {getImportTaskKindLabel(
+                                    String(task.task_kind ?? task.mode ?? '-')
+                                  )}
+                                </div>
                               </div>
                               <Badge variant={getImportStatusVariant(String(task.status ?? ''))}>
                                 {getImportStatusLabel(String(task.status ?? ''))}
                               </Badge>
                             </div>
-                            <div className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                            <div className="text-muted-foreground mt-2 flex items-center justify-between gap-2 text-xs">
                               <span>完成进度</span>
-                              <span>{formatProgressPercent(task.progress)}</span>
+                              <span className="tabular-nums">
+                                {formatProgressPercent(task.progress)}
+                              </span>
                             </div>
-                            <Progress value={normalizeProgress(task.progress)} className="mt-2 h-1.5" />
+                            <Progress
+                              value={normalizeProgress(task.progress)}
+                              className="mt-2 h-1.5"
+                            />
                           </button>
                         )
                       })}
@@ -1091,7 +1193,7 @@ export function ImportTab({ queue, form }: ImportTabProps) {
       {transferMode === 'bundle' ? <MemoryBundleCard chatTargets={importChatTargets} /> : null}
       {transferMode === 'fact' ? (
         <div className="max-w-2xl">
-          <Card className="rounded-2xl border-border/70 bg-card/85 shadow-sm">
+          <Card className="border-border/70 rounded-xl">
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
                 <Plus className="h-4 w-4" />

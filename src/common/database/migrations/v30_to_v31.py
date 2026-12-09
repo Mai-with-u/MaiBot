@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from datetime import datetime
-from typing import Any, Sequence
+from typing import Any, Sequence, TypedDict
 
 import json
 import random
@@ -121,7 +121,13 @@ def _cleanup_behavior_scene_generic_tags(connection: Connection) -> dict[str, in
     return stats
 
 
-def _build_behavior_cleanup_plan(connection: Connection) -> dict[str, list[dict[str, Any]] | list[int]]:
+class _BehaviorCleanupPlan(TypedDict):
+    generic_tag_row_ids: list[int]
+    scene_updates: list[dict[str, Any]]
+    scene_deletes: list[dict[str, Any]]
+
+
+def _build_behavior_cleanup_plan(connection: Connection) -> _BehaviorCleanupPlan:
     tag_rows = connection.exec_driver_sql(
         """
         SELECT id, tag_kind, tag, cluster_key, source_count

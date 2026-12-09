@@ -226,7 +226,9 @@ async def test_full_legacy_migration_remains_readable_writable_and_idempotent(
         assert first.metadata_store is not None
         assert first.vector_store is not None
         assert first.graph_store is not None
-        assert first.metadata_store.get_paragraph(paragraph_hash)["metadata"]["legacy_marker"] == "保留"
+        migrated_paragraph = first.metadata_store.get_paragraph(paragraph_hash)
+        assert migrated_paragraph is not None
+        assert migrated_paragraph["metadata"]["legacy_marker"] == "保留"
         assert paragraph_hash in first.vector_store
         assert first.graph_store.get_edge_weight("旧节点甲", "旧节点乙") == pytest.approx(1.0)
         assert first.graph_store.get_relation_hashes_for_edge("旧节点甲", "旧节点乙") == {relation_hash}
@@ -244,7 +246,9 @@ async def test_full_legacy_migration_remains_readable_writable_and_idempotent(
         )
         assert len(write_result["stored_ids"]) == 1
         new_hash = write_result["stored_ids"][0]
-        assert first.metadata_store.get_paragraph(new_hash)["content"] == new_content
+        written_paragraph = first.metadata_store.get_paragraph(new_hash)
+        assert written_paragraph is not None
+        assert written_paragraph["content"] == new_content
         assert new_hash in first.vector_store
     finally:
         await first.shutdown()
@@ -296,7 +300,9 @@ async def test_corrupt_legacy_vector_does_not_block_new_writes_or_restart(
     try:
         assert first.is_runtime_ready() is True
         assert first.metadata_store is not None
-        assert first.metadata_store.get_paragraph(paragraph_hash)["content"] == old_content
+        readable_paragraph = first.metadata_store.get_paragraph(paragraph_hash)
+        assert readable_paragraph is not None
+        assert readable_paragraph["content"] == old_content
 
         write_result = await first.ingest_text(
             external_id="write-beside-corrupt-legacy",
@@ -380,7 +386,9 @@ async def test_corrupt_current_vector_keeps_metadata_and_sparse_flow_available(
         assert write_result["detail"] == "vector_degraded_write"
         new_hash = write_result["stored_ids"][0]
         assert first.metadata_store is not None
-        assert first.metadata_store.get_paragraph(new_hash)["content"] == "向量损坏期间新增的白桦资料"
+        degraded_paragraph = first.metadata_store.get_paragraph(new_hash)
+        assert degraded_paragraph is not None
+        assert degraded_paragraph["content"] == "向量损坏期间新增的白桦资料"
     finally:
         await first.shutdown()
 

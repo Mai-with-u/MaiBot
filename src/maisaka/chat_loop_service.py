@@ -1,9 +1,10 @@
 """Maisaka 对话循环服务。"""
 
+from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, TypedDict, cast
 
 import asyncio
 import time
@@ -13,7 +14,7 @@ from rich.console import RenderableType
 from src.chat.message_receive.chat_manager import chat_manager
 
 from src.common.data_models.llm_service_data_models import LLMGenerationOptions
-from src.common.data_models.message_component_data_model import AtComponent
+from src.common.data_models.message_component_data_model import AtComponent, ImageComponent
 from src.common.i18n import get_locale
 from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
@@ -28,6 +29,7 @@ from src.llm_models.payload_content.context_item import (
     ContextItemBuilder,
     FunctionCallItem,
     FunctionCallOutputItem,
+    ModelOutputItem,
     ProviderActivityItem,
     RoleType,
     UserMessageItem,
@@ -46,12 +48,14 @@ from src.llm_models.payload_content.tool_option import (
     normalize_tool_option,
     normalize_tool_options,
 )
+from src.llm_models.request_privacy import suppress_request_snapshots
 from src.plugin_runtime.hook_payloads import (
     deserialize_prompt_items,
     serialize_prompt_items,
     serialize_tool_definitions,
 )
 from src.plugin_runtime.hook_schema_utils import build_object_schema
+from src.plugin_runtime.host.hook_dispatcher import query_runtime_hook_handlers
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.plugin_runtime.host.reply_extensions import build_reply_extension_capabilities
 from src.services.llm_service import LLMServiceClient
@@ -60,16 +64,20 @@ from src.maisaka.builtin_tool import get_builtin_tools, is_builtin_tool_in_actio
 from src.maisaka.context.history import collect_tool_turn_anchor_indices, normalize_tool_call_result_pairs
 from src.maisaka.context.messages import (
     IMAGE_QUALITY_MAX_SIDE,
+    InternalContextMessage,
     LLMContextMessage,
     ModelOutputContextMessage,
     ReferenceMessage,
     ReferenceMessageType,
     SessionBackedMessage,
+    ToolResultMediaMessage,
     ToolResultMessage,
     build_model_output_context_messages,
     build_context_items_from_history_entry,
 )
 from src.maisaka.context.usage import (
+    SECTION_FORWARD_MESSAGES,
+    SECTION_TOOL_RESULTS,
     ContextSectionUsage,
     measure_request_sections,
     resolve_tool_definition_name,
@@ -101,6 +109,26 @@ PROMPT_PREVIEW_CATEGORY_BY_REQUEST_KIND = {
     "sub_agent": "sub_agent",
 }
 CONTEXT_SELECTION_CACHE_STABILITY_RATIO = 2.0
+
+
+class _PromptTemplateContext(TypedDict):
+    bot_name: str
+    bot_alias_notice: str
+    bot_nickname_notice: str
+    personality: str
+    behavior_style: str
+    file_tools_section: str
+    group_chat_attention_block: str
+    private_chat_attention_block: str
+    planner_idle_focus_rule: str
+    query_memory_rule: str
+    subagent_rule: str
+
+
+def _select_built_request_items(result: tuple[List[ContextItem], int]) -> List[ContextItem]:
+    return result[0]
+
+
 @dataclass(slots=True)
 class ChatResponse:
     """LLM 对话循环单步响应。"""
@@ -121,6 +149,8 @@ class ChatResponse:
     prompt_cache_hit_tokens: int = 0
     prompt_cache_miss_tokens: int = 0
     context_sections: tuple[ContextSectionUsage, ...] = ()
+    private_screen: bool = False
+    private_reply_snapshot: PlannerRequestSnapshot | None = field(default=None, repr=False)
 
     @property
     def content(self) -> Optional[str]:
@@ -152,7 +182,7 @@ class ChatResponse:
     def raw_messages(self) -> List[ModelOutputContextMessage]:
         """按 Item 粒度派生可写入 Maisaka 历史的 envelope。"""
 
-        return build_model_output_context_messages(self.output_items)
+        return build_model_output_context_messages(cast(Sequence[ModelOutputItem], self.output_items))
 
     @property
     def native_tool_calls(self) -> List[NativeToolCallSummary]:
@@ -651,6 +681,16 @@ def register_maisaka_hook_specs(registry: HookSpecRegistry) -> List[HookSpec]:
     )
 
 
+def _history_message_has_llm_content(
+    message: LLMContextMessage,
+    *,
+    enable_visual_message: bool,
+) -> bool:
+    from src.maisaka.reasoning_engine import has_llm_context_content
+
+    return has_llm_context_content(message, enable_visual_message=enable_visual_message)
+
+
 class MaisakaChatLoopService:
     """负责 Maisaka 主对话循环、系统提示词和终端渲染。"""
 
@@ -660,6 +700,7 @@ class MaisakaChatLoopService:
         session_id: Optional[str] = None,
         is_group_chat: Optional[bool] = None,
         model_task_name: str = "planner",
+        platform: str = "",
     ) -> None:
         """初始化 Maisaka 对话循环服务。
 
@@ -667,11 +708,13 @@ class MaisakaChatLoopService:
             chat_system_prompt: 可选的系统提示词。
             session_id: 当前会话 ID，用于匹配会话级额外提示。
             is_group_chat: 当前会话是否为群聊。
+            platform: 当前会话所属的平台。
         """
         self._model_task_name = model_task_name.strip() or "planner"
         self._is_group_chat = is_group_chat
         self._scene_prompts = get_prompt_profile(is_group_chat)
         self._session_id = session_id or ""
+        self._platform = platform
         self._bot_platform = ""
         self._bot_platform_nickname = ""
         self._bot_group_cardname = ""
@@ -848,7 +891,9 @@ class MaisakaChatLoopService:
             }
         )
 
-    def build_prompt_template_context(self, tools_section: str = "", bot_nickname_notice: str = "") -> dict[str, str]:
+    def build_prompt_template_context(
+        self, tools_section: str = "", bot_nickname_notice: str = "",
+    ) -> _PromptTemplateContext:
         """构造 Maisaka prompt 模板的公共渲染参数。"""
 
         return {
@@ -981,7 +1026,7 @@ class MaisakaChatLoopService:
                 if component.target_user_nickname:
                     self._bot_platform_nickname = component.target_user_nickname
                 self._bot_group_cardname = self._scene_prompts.update_group_cardname(
-                    self._bot_group_cardname, component.target_user_cardname,
+                    self._bot_group_cardname, component.target_user_cardname or "",
                 )
 
         bot_name = global_config.bot.nickname.strip()
@@ -998,13 +1043,14 @@ class MaisakaChatLoopService:
             lines.append(notice)
         return (" " if get_locale() == "en-US" else "").join(lines)
 
-    @defer_context_image_encoding(lambda result: result[0])
+    @defer_context_image_encoding(_select_built_request_items)
     def _build_request_messages(
         self,
         selected_history: List[LLMContextMessage],
         *,
         enable_visual_message: bool,
         include_day_boundary_time_messages: bool = False,
+        history_sections: Optional[Dict[str, str]] = None,
         deferred_tools_reminder: str = "",
         injected_user_messages: Sequence[str] | None = None,
         tail_user_messages: Sequence[str] | None = None,
@@ -1046,7 +1092,7 @@ class MaisakaChatLoopService:
                 capabilities = build_reply_extension_capabilities(ToolAvailabilityContext(
                     session_id=session.session_id, stream_id=session.session_id,
                     platform=session.platform, is_group_chat=session.is_group_session,
-                    group_id=session.group_id, user_id=session.user_id,
+                    group_id=session.group_id or "", user_id=session.user_id or "",
                 ))
                 if capabilities:
                     resolved_system_prompt += "\n\n" + load_prompt(
@@ -1097,6 +1143,12 @@ class MaisakaChatLoopService:
                 else:
                     self._append_time_user_message(items, msg.timestamp)
 
+            if history_sections is not None:
+                # 使用历史来源而非正文识别转发，恢复后的 Focus 消息也保留这个来源标记。
+                if msg.count_in_context and msg.source.endswith(":forward"):
+                    history_sections.update((item.meta.item_id, SECTION_FORWARD_MESSAGES) for item in context_items)
+                elif isinstance(msg, ToolResultMediaMessage):
+                    history_sections.update((item.meta.item_id, SECTION_TOOL_RESULTS) for item in context_items)
             items.extend(context_items)
             history_context_items.extend(context_items)
             previous_context_timestamp = msg.timestamp
@@ -1171,6 +1223,9 @@ class MaisakaChatLoopService:
         system_prompt: Optional[str] = None,
         tail_user_messages: Sequence[str] | None = None,
         logical_turn_id: str | None = None,
+        screen_observations: Callable[[], Sequence[InternalContextMessage]] | None = None,
+        on_private_screen: Callable[[], None] | None = None,
+        preselected_history: Optional[tuple[List[LLMContextMessage], str]] = None,
     ) -> ChatResponse:
         """执行一轮 Maisaka 规划器请求。
 
@@ -1182,19 +1237,24 @@ class MaisakaChatLoopService:
         """
 
         enable_visual_message = self._resolve_enable_visual_message(request_kind)
-        selected_history, selection_reason = self.select_llm_context_messages(
-            chat_history,
-            request_kind=request_kind,
-            enable_visual_message=enable_visual_message,
-            max_context_size=max_context_size,
-            is_group_chat=self._is_group_chat,
-        )
+        if preselected_history is None:
+            selected_history, selection_reason = self.select_llm_context_messages(
+                chat_history,
+                request_kind=request_kind,
+                enable_visual_message=enable_visual_message,
+                max_context_size=max_context_size,
+                is_group_chat=self._is_group_chat,
+            )
+        else:
+            selected_history, selection_reason = preselected_history
         # 上下文可能触发表情包解码、缩放和缓存等待，在线程池执行，避免阻塞事件循环。
+        history_sections: Dict[str, str] = {}
         built_messages, history_item_count = await asyncio.to_thread(
             self._build_request_messages,
             selected_history,
             enable_visual_message=enable_visual_message,
             include_day_boundary_time_messages=request_kind == "planner",
+            history_sections=history_sections,
             deferred_tools_reminder=deferred_tools_reminder,
             injected_user_messages=injected_user_messages,
             tail_user_messages=tail_user_messages,
@@ -1222,6 +1282,12 @@ class MaisakaChatLoopService:
             del _client
             return built_messages
 
+        availability_context = ToolAvailabilityContext(
+            session_id=self._session_id,
+            stream_id=self._session_id,
+            is_group_chat=self._is_group_chat,
+            platform=self._platform,
+        )
         all_tools: List[ToolDefinitionInput]
         tool_provider_types: List[str]
         if tool_definitions is not None:
@@ -1229,11 +1295,6 @@ class MaisakaChatLoopService:
             # 由调用方直接给出的定义无法追溯工具来源
             tool_provider_types = [""] * len(all_tools)
         elif self._tool_registry is not None:
-            availability_context = ToolAvailabilityContext(
-                session_id=self._session_id,
-                stream_id=self._session_id,
-                is_group_chat=self._is_group_chat,
-            )
             tool_specs = await self._tool_registry.list_tools(availability_context)
             tool_specs = [
                 spec for spec in tool_specs if spec.provider_name != "maisaka_builtin"
@@ -1242,11 +1303,6 @@ class MaisakaChatLoopService:
             all_tools = [tool_spec.to_llm_definition() for tool_spec in tool_specs]
             tool_provider_types = [tool_spec.provider_type for tool_spec in tool_specs]
         else:
-            availability_context = ToolAvailabilityContext(
-                session_id=self._session_id,
-                stream_id=self._session_id,
-                is_group_chat=self._is_group_chat,
-            )
             builtin_definitions = get_builtin_tools(
                 availability_context, passive_replyer=self._get_chat_prompt_name() in {"planner_passive_group", "planner_passive_private"},
             )
@@ -1258,45 +1314,87 @@ class MaisakaChatLoopService:
             for definition, provider_type in zip(all_tools, tool_provider_types, strict=True)
         }
 
-        serialized_items = serialize_prompt_items(built_messages)
-        before_request_result = await self._get_runtime_manager().invoke_hook(
-            "maisaka.planner.before_request",
-            items=deepcopy(serialized_items),
-            item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,
-            tool_definitions=serialize_tool_definitions(all_tools),
-            selected_history_count=len(selected_history),
-            built_message_count=len(built_messages),
-            selection_reason=selection_reason,
-            session_id=self._session_id,
-        )
-        before_request_kwargs = before_request_result.kwargs
-        raw_items = before_request_kwargs.get("items")
-        if isinstance(raw_items, list) and raw_items != serialized_items:
-            try:
-                hook_messages = deserialize_prompt_items(
-                    raw_items,
-                    item_schema_version=before_request_kwargs.get("item_schema_version"),
-                    mode=ContextProtocolMode.REQUEST_CONTEXT,
-                    original_items=built_messages,
-                )
-                # 协议校验只检查 call/output 配对，hook 替换后的请求仍需满足锚点约束
-                self._validate_function_call_context_anchors(hook_messages)
-                built_messages = hook_messages
-            except Exception as exc:
-                logger.warning(f"Hook maisaka.planner.before_request 返回的 items 无效，已忽略: {exc}")
+        runtime_manager = self._get_runtime_manager()
+        if query_runtime_hook_handlers(runtime_manager, "maisaka.planner.before_request"):
+            serialized_items = serialize_prompt_items(built_messages)
+            before_request_result = await runtime_manager.invoke_hook(
+                "maisaka.planner.before_request",
+                items=deepcopy(serialized_items),
+                item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,
+                tool_definitions=serialize_tool_definitions(all_tools),
+                selected_history_count=len(selected_history),
+                built_message_count=len(built_messages),
+                selection_reason=selection_reason,
+                session_id=self._session_id,
+            )
+            before_request_kwargs = before_request_result.kwargs
+            raw_items = before_request_kwargs.get("items")
+            if isinstance(raw_items, list) and raw_items != serialized_items:
+                try:
+                    hook_messages = deserialize_prompt_items(
+                        raw_items,
+                        item_schema_version=before_request_kwargs.get("item_schema_version"),
+                        mode=ContextProtocolMode.REQUEST_CONTEXT,
+                        original_items=built_messages,
+                    )
+                    # 协议校验只检查 call/output 配对，hook 替换后的请求仍需满足锚点约束
+                    self._validate_function_call_context_anchors(hook_messages)
+                    built_messages = hook_messages
+                except Exception as exc:
+                    logger.warning(f"Hook maisaka.planner.before_request 返回的 items 无效，已忽略: {exc}")
+            raw_tool_definitions = before_request_kwargs.get("tool_definitions")
+            if isinstance(raw_tool_definitions, list):
+                all_tools = [item for item in raw_tool_definitions if isinstance(item, dict)]
+                # hook 只能拿到 OpenAI function 结构，按名称还原工具来源
+                tool_provider_types = [
+                    tool_provider_by_name.get(resolve_tool_definition_name(definition), "")
+                    for definition in all_tools
+                ]
+        if all_tools and self._tool_registry is not None:
+            blocked_names = await self._tool_registry.get_blocked_tool_names(availability_context)
+            if blocked_names:
+                all_tools = [
+                    definition for definition in all_tools
+                    if resolve_tool_definition_name(definition) not in blocked_names
+                ]
+                tool_provider_types = [
+                    tool_provider_by_name.get(resolve_tool_definition_name(definition), "") for definition in all_tools
+                ]
         if enable_visual_message:
             built_messages = limit_latest_images_in_messages(
                 built_messages,
                 max_image_num=global_config.visual.max_image_num,
             )
-        raw_tool_definitions = before_request_kwargs.get("tool_definitions")
-        if isinstance(raw_tool_definitions, list):
-            all_tools = [item for item in raw_tool_definitions if isinstance(item, dict)]
-            # hook 只能拿到 OpenAI function 结构，按名称还原工具来源
-            tool_provider_types = [
-                tool_provider_by_name.get(resolve_tool_definition_name(definition), "")
-                for definition in all_tools
-            ]
+        external_planner = (
+            request_kind == "planner"
+            and global_config.agent.planner_enabled
+            and self._session_id in global_config.agent.planner_sessions
+        )
+        external_snapshot = None
+        private_screen_items = []
+        if screen_observations is not None and request_kind == "planner" and not external_planner:
+            # 在普通历史和请求 Hook 之外加入，避免进入共享上下文或附件索引。
+            observations = tuple(screen_observations())
+            if observations:
+                def build_screen_items() -> List[ContextItem]:
+                    visual = enable_visual_message and global_config.visual.max_image_num > 0
+                    return [
+                        item for observation in observations
+                        if visual or not any(
+                            isinstance(component, ImageComponent) for component in observation.raw_message.components
+                        )
+                        for item in build_context_items_from_history_entry(observation, enable_visual_message=visual)
+                    ]
+
+                private_screen_items = await asyncio.to_thread(build_screen_items)
+                if tuple(screen_observations()) != observations:
+                    private_screen_items = []
+            if private_screen_items:
+                built_messages = [*built_messages, *private_screen_items]
+                if enable_visual_message:
+                    built_messages = limit_latest_images_in_messages(
+                        built_messages, max_image_num=global_config.visual.max_image_num,
+                    )
         if request_kind == "planner":
             self._active_tool_names = tuple(
                 name for definition in all_tools if (name := resolve_tool_definition_name(definition))
@@ -1305,6 +1403,7 @@ class MaisakaChatLoopService:
         context_sections = measure_request_sections(
             built_messages,
             history_item_count=history_item_count,
+            history_sections=history_sections,
             tool_definitions=all_tools,
             tool_provider_types=tool_provider_types,
         )
@@ -1313,11 +1412,6 @@ class MaisakaChatLoopService:
         prompt_html_uri: str | None = None
 
         llm_started_at = time.perf_counter()
-        external_planner = (
-            request_kind == "planner"
-            and global_config.agent.planner_enabled
-            and self._session_id in global_config.agent.planner_sessions
-        )
         if external_planner:
             from src.agent.planner import ACPPlannerSnapshot, generate_planner_response
 
@@ -1331,23 +1425,38 @@ class MaisakaChatLoopService:
             )
         else:
             llm_chat = self._get_llm_chat_client(request_kind)
-            generation_result = await llm_chat.generate_response_with_context(
-                context_factory=context_factory,
-                options=LLMGenerationOptions(
-                    tool_options=all_tools if all_tools else None,
-                    response_format=response_format,
-                    interrupt_flag=self._interrupt_flag,
-                    force_stream_mode=request_kind == "planner" and (
-                        self._is_group_chat is False or global_config.chat.reply_timing.planner_message_steering
+            if private_screen_items and on_private_screen is not None:
+                on_private_screen()
+            with suppress_request_snapshots() if private_screen_items else nullcontext():
+                generation_result = await llm_chat.generate_response_with_context(
+                    context_factory=context_factory,
+                    options=LLMGenerationOptions(
+                        tool_options=all_tools if all_tools else None,
+                        response_format=response_format,
+                        interrupt_flag=self._interrupt_flag,
+                        force_stream_mode=request_kind == "planner" and (
+                            self._is_group_chat is False or global_config.chat.reply_timing.planner_message_steering
+                        ),
                     ),
-                ),
-            )
+                )
+        private_reply_snapshot = None
+        if private_screen_items and generation_result.request_snapshot is not None:
+            screen_ids = {item.meta.item_id for item in private_screen_items}
+            snapshot = generation_result.request_snapshot
+            # 保留实际请求的模型设置，但补充器只能看到普通聊天内容。
+            clean_request = snapshot.copy_with(context_items=[
+                item for item in snapshot.context_items if item.meta.item_id not in screen_ids
+            ])
+            private_reply_snapshot = PlannerRequestSnapshot(clean_request, tuple(selected_history))
         if request_kind == "planner":
-            self.planner_request_snapshot = (
-                PlannerRequestSnapshot(external_snapshot, tuple(selected_history)) if external_planner else
-                PlannerRequestSnapshot(generation_result.request_snapshot, tuple(selected_history))
-                if generation_result.request_snapshot is not None else None
-            )
+            if external_snapshot is not None:
+                self.planner_request_snapshot = PlannerRequestSnapshot(external_snapshot, tuple(selected_history))
+            elif generation_result.request_snapshot is not None:
+                self.planner_request_snapshot = PlannerRequestSnapshot(
+                    generation_result.request_snapshot, tuple(selected_history),
+                )
+            else:
+                self.planner_request_snapshot = None
         if logical_turn_id:
             generation_result.output_items = bind_output_items_to_turn(
                 generation_result.output_items,
@@ -1396,10 +1505,11 @@ class MaisakaChatLoopService:
                 logger.warning(f"Hook maisaka.planner.after_response 返回的 output_items 无法反序列化，已忽略: {exc}")
         action_judgment = None
         if request_kind == "planner" and self._get_chat_prompt_name() in {"planner_default_group", "planner_default_private", "planner_focus"}:
-            action_judgment = await complete_missing_planner_action(
-                final_output_items, all_tools, session_id=self._session_id,
-                logical_turn_id=logical_turn_id, chat_history=selected_history, interrupt_flag=self._interrupt_flag,
-            )
+            with suppress_request_snapshots() if private_screen_items else nullcontext():
+                action_judgment = await complete_missing_planner_action(
+                    final_output_items, all_tools, session_id=self._session_id,
+                    logical_turn_id=logical_turn_id, chat_history=selected_history, interrupt_flag=self._interrupt_flag,
+                )
             if action_judgment is not None:
                 final_output_items = (*final_output_items, action_judgment.tool_call)
                 llm_duration_ms = round((time.perf_counter() - llm_started_at) * 1000, 2)
@@ -1437,7 +1547,7 @@ class MaisakaChatLoopService:
         }
         if action_judgment is not None:
             prompt_metadata["planner_action_judge"] = action_judgment.metadata
-        if global_config.debug.save_maisaka_reasoning:
+        if global_config.debug.save_maisaka_reasoning and not private_screen_items:
             prompt_section_result = await asyncio.to_thread(
                 PromptCLIVisualizer.build_prompt_section_result,
                 built_messages,
@@ -1445,7 +1555,7 @@ class MaisakaChatLoopService:
                 chat_id=self._session_id,
                 request_kind=request_kind,
                 selection_reason=prompt_selection_reason,
-                tool_definitions=list(all_tools),
+                tool_definitions=cast(list[dict[str, Any]] | None, list(all_tools)),
                 output_items=final_output_items,
                 metadata=prompt_metadata,
                 generation_attempts=generation_result.generation_attempts,
@@ -1459,7 +1569,7 @@ class MaisakaChatLoopService:
 
         return ChatResponse(
             output_items=tuple(final_output_items),
-            request_messages=list(built_messages),
+            request_messages=[] if private_screen_items else list(built_messages),
             selected_history_count=len(selected_history),
             tool_count=len(all_tools),
             prompt_tokens=prompt_tokens,
@@ -1474,6 +1584,8 @@ class MaisakaChatLoopService:
             prompt_cache_hit_tokens=prompt_cache_hit_tokens,
             prompt_cache_miss_tokens=prompt_cache_miss_tokens,
             context_sections=tuple(context_sections),
+            private_screen=bool(private_screen_items),
+            private_reply_snapshot=private_reply_snapshot,
         )
 
     @staticmethod
@@ -1518,12 +1630,9 @@ class MaisakaChatLoopService:
 
         for index in range(len(filtered_history) - 1, -1, -1):
             message = filtered_history[index]
-            if (
-                build_context_items_from_history_entry(
-                    message,
-                    enable_visual_message=active_enable_visual_message,
-                )
-                == ()
+            if not _history_message_has_llm_content(
+                message,
+                enable_visual_message=active_enable_visual_message,
             ):
                 continue
 
@@ -1632,7 +1741,7 @@ class MaisakaChatLoopService:
                 or isinstance(message, ReferenceMessage) and message.reference_type == ReferenceMessageType.CONTEXT_RESTORE
             ):
                 continue
-            if not build_context_items_from_history_entry(message, enable_visual_message=enable_visual_message):
+            if not _history_message_has_llm_content(message, enable_visual_message=enable_visual_message):
                 continue
             selected_indices.append(index)
         return selected_indices

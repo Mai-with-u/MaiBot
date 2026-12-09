@@ -1,12 +1,14 @@
 """独立于消息载荷的头像服务：适配器查询、图片缓存和过期刷新。"""
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import urlsplit
 from uuid import uuid4
+
 import asyncio
 import json
 import time
@@ -23,6 +25,9 @@ AVATAR_CACHE_ROOT = get_instance_root() / "data" / "avatar"
 MAX_AVATAR_BYTES = 5 * 1024 * 1024
 AVATAR_CACHE_TTL = 86400
 AVATAR_NEGATIVE_TTL = 300
+_METADATA_LIMIT = 512
+_REMOTE_FILE_LIMIT = 1024
+_REMOTE_CLEANUP_SECONDS = 600
 SUPPORTED_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif", "BMP": ".bmp"}
 
 
@@ -54,6 +59,10 @@ class AvatarService:
 
     def __init__(self) -> None:
         self._pending: Dict[str, asyncio.Task[AvatarResult]] = {}
+        self._metadata: OrderedDict[str, Tuple[Tuple[int, int], AvatarResult]] = OrderedDict()
+        self._client: Optional[AsyncClient] = None
+        self._client_lock = asyncio.Lock()
+        self._remote_cleanup_at = 0.0
 
     async def get_avatar(
         self,
@@ -71,8 +80,12 @@ class AvatarService:
         # 使用完整路由和目标类型作键，避免多账号、群/用户以及特殊字符互相污染缓存。
         key = sha256(json.dumps([platform, account_id, scope, target_type, target_id]).encode()).hexdigest()
         if not force_refresh:
+            cached = self._remembered(key)
+            if cached is not None:
+                return cached
             cached = await asyncio.to_thread(self._read_cache, key)
             if cached is not None:
+                self._remember(key, cached)
                 return cached
         pending = self._pending.get(key)
         if pending is None:
@@ -134,27 +147,116 @@ class AvatarService:
             if old_path != result.path:
                 old_path.unlink(missing_ok=True)
 
-    @staticmethod
-    async def _download(url: str) -> bytes:
+    def _remember(self, key: str, result: AvatarResult) -> None:
+        if result.expires_at <= time.time():
+            self._metadata.pop(key, None)
+            return
+        metadata_path = AVATAR_CACHE_ROOT / "remote" / f"{key}.json"
+        try:
+            info = metadata_path.stat()
+        except FileNotFoundError:
+            return
+        self._metadata[key] = ((info.st_mtime_ns, info.st_size), result)
+        self._metadata.move_to_end(key)
+        while len(self._metadata) > _METADATA_LIMIT:
+            self._metadata.popitem(last=False)
+
+    def _remembered(self, key: str) -> Optional[AvatarResult]:
+        cached = self._metadata.get(key)
+        if cached is None:
+            return None
+        signature, result = cached
+        if result.expires_at <= time.time():
+            self._metadata.pop(key, None)
+            return None
+        metadata_path = AVATAR_CACHE_ROOT / "remote" / f"{key}.json"
+        try:
+            info = metadata_path.stat()
+        except FileNotFoundError:
+            self._metadata.pop(key, None)
+            return None
+        if (info.st_mtime_ns, info.st_size) != signature:
+            self._metadata.pop(key, None)
+            return None
+        self._metadata.move_to_end(key)
+        return result
+
+    async def _ensure_client(self) -> AsyncClient:
+        client = self._client
+        if client is not None and not client.is_closed:
+            return client
+        async with self._client_lock:
+            client = self._client
+            if client is None or client.is_closed:
+                # 当前环境没有 h2，不能打开 HTTP/2；长连接客户端仍然复用。
+                client = AsyncClient(
+                    verify=await get_shared_ssl_context_async(),
+                    timeout=10,
+                    follow_redirects=False,
+                )
+                self._client = client
+            return client
+
+    async def aclose(self) -> None:
+        async with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    async def _download(self, url: str) -> bytes:
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
             raise ValueError("适配器头像 URL 必须为不含凭据的 HTTP(S) 地址")
+        client = await self._ensure_client()
         image_bytes = bytearray()
-        async with AsyncClient(verify=await get_shared_ssl_context_async(), timeout=10, follow_redirects=False) as client:
-            async with client.stream("GET", url, headers={"User-Agent": "MaiBot-Avatar/1.0"}) as response:
-                response.raise_for_status()
-                async for chunk in response.aiter_bytes():
-                    image_bytes.extend(chunk)
-                    if len(image_bytes) > MAX_AVATAR_BYTES:
-                        raise ValueError("头像图片不能超过 5 MB")
+        async with client.stream("GET", url, headers={"User-Agent": "MaiBot-Avatar/1.0"}) as response:
+            response.raise_for_status()
+            async for chunk in response.aiter_bytes():
+                image_bytes.extend(chunk)
+                if len(image_bytes) > MAX_AVATAR_BYTES:
+                    raise ValueError("头像图片不能超过 5 MB")
         if not image_bytes:
             raise ValueError("头像图片为空")
         return bytes(image_bytes)
 
+    def _cleanup_remote_cache(self) -> None:
+        now_mono = time.monotonic()
+        if now_mono - self._remote_cleanup_at < _REMOTE_CLEANUP_SECONDS:
+            return
+        self._remote_cleanup_at = now_mono
+        cache_dir = AVATAR_CACHE_ROOT / "remote"
+        if not cache_dir.is_dir():
+            return
+        now = time.time()
+        expired: List[Path] = []
+        fresh: List[Tuple[float, Path]] = []
+        for metadata_path in cache_dir.glob("*.json"):
+            data = json.loads(metadata_path.read_text(encoding="utf-8"))
+            expires_at = data.get("expires_at")
+            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or expires_at <= now:
+                expired.append(metadata_path)
+                continue
+            fresh.append((metadata_path.stat().st_mtime, metadata_path))
+        for metadata_path in expired:
+            self._unlink_cached_avatar(metadata_path)
+        if len(fresh) > _REMOTE_FILE_LIMIT:
+            fresh.sort()
+            overflow = fresh[: len(fresh) - _REMOTE_FILE_LIMIT]
+            for _mtime, metadata_path in overflow:
+                self._unlink_cached_avatar(metadata_path)
+
+    @staticmethod
+    def _unlink_cached_avatar(metadata_path: Path) -> None:
+        metadata_path.unlink(missing_ok=True)
+        for suffix in SUPPORTED_FORMATS.values():
+            metadata_path.with_suffix(suffix).unlink(missing_ok=True)
+
     @staticmethod
     def _image_suffix(image_bytes: bytes) -> str:
         with Image.open(BytesIO(image_bytes)) as image:
-            suffix = SUPPORTED_FORMATS.get(image.format)
+            image_format = image.format
+            suffix = SUPPORTED_FORMATS.get(image_format) if isinstance(image_format, str) else None
             if suffix is None:
                 raise ValueError("头像仅支持 JPG、PNG、WebP、GIF 或 BMP")
             image.verify()
@@ -191,8 +293,13 @@ class AvatarService:
             suffix = await asyncio.to_thread(self._image_suffix, image_bytes)
             path = AVATAR_CACHE_ROOT / "remote" / f"{key}{suffix}"
         result = AvatarResult(status=status, url=url, path=path, expires_at=time.time() + ttl)
-        await asyncio.to_thread(self._write_cache, key, result, image_bytes)
+        await asyncio.to_thread(self._store_cache, key, result, image_bytes)
+        self._remember(key, result)
         return result
+
+    def _store_cache(self, key: str, result: AvatarResult, image_bytes: Optional[bytes]) -> None:
+        self._write_cache(key, result, image_bytes)
+        self._cleanup_remote_cache()
 
 
 avatar_service = AvatarService()

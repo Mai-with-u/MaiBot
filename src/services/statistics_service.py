@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterator, List, NamedTuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, cast
 
 import asyncio
 
@@ -26,6 +26,11 @@ DEFAULT_DASHBOARD_CACHE_MAX_AGE_SECONDS = 20 * 60
 DEFAULT_DASHBOARD_CACHE_HOURS = (24, 168, 720)
 _SPARSE_TIME_SERIES_FIELDS = ("hourly_data", "daily_data")
 MODEL_USAGE_BATCH_SIZE = 1000
+
+
+def _select(*entities: Any) -> Any:
+    """sqlmodel.select 的重载只覆盖到 4 列，更多列的查询运行时行为不变。"""
+    return cast(Callable[..., Any], select)(*entities)
 
 _detailed_statistics_snapshot: DetailedStatisticsData | None = None
 
@@ -91,20 +96,38 @@ def _usage_totals(items: list[Any]) -> dict[str, Any]:
 async def get_dashboard_statistics(hours: int = 24, *, use_cache: bool = True) -> DashboardData:
     """获取 WebUI 仪表盘统计数据。"""
     if use_cache:
-        cached_data = get_cached_dashboard_statistics(hours)
+        cached_data = await asyncio.to_thread(get_cached_dashboard_statistics, hours)
         if cached_data is not None:
             return cached_data
 
     data = await compute_dashboard_statistics(hours=hours)
     if use_cache:
-        update_dashboard_statistics_cache_entry(hours, data)
+        await asyncio.to_thread(update_dashboard_statistics_cache_entry, hours, data)
     return data
 
 
 def build_empty_dashboard_statistics() -> DashboardData:
     """构造空的 WebUI 仪表盘统计数据。"""
     return DashboardData(
-        summary=StatisticsSummary(),
+        summary=StatisticsSummary(
+            total_requests=0,
+            total_cost=0.0,
+            total_tokens=0,
+            input_tokens=0,
+            output_tokens=0,
+            cache_hit_tokens=0,
+            cache_miss_tokens=0,
+            cache_hit_rate=None,
+            core_cache_hit_tokens=0,
+            core_cache_miss_tokens=0,
+            core_cache_hit_rate=None,
+            online_time=0.0,
+            total_messages=0,
+            total_replies=0,
+            avg_response_time=0.0,
+            cost_per_hour=0.0,
+            tokens_per_hour=0.0,
+        ),
         model_stats=[],
         hourly_data=[],
         daily_data=[],
@@ -214,7 +237,7 @@ async def refresh_dashboard_statistics_cache(
     cache_entries: dict[int, DashboardData] = {}
     for hours in hours_values:
         cache_entries[hours] = await compute_dashboard_statistics(hours=hours, usage_hourly=usage_hourly)
-    store_dashboard_statistics_cache(cache_entries)
+    await asyncio.to_thread(store_dashboard_statistics_cache, cache_entries)
 
 
 def _compact_dashboard_cache_entry(data: DashboardData) -> dict[str, Any]:
@@ -415,7 +438,7 @@ def _summary_usage_row(start_time: datetime, end_time: datetime) -> Any:
         cache_hit_tokens_expr = _cache_hit_tokens_expression()
         cache_miss_tokens_expr = _cache_miss_tokens_expression()
         is_core_task = col(ModelUsage.task_name) == "planner"
-        statement = select(
+        statement = _select(
             func.count().label("total_requests"),
             func.sum(col(ModelUsage.cost)).label("total_cost"),
             func.sum(col(ModelUsage.prompt_tokens)).label("input_tokens"),
@@ -498,16 +521,18 @@ def fetch_window_usage_totals(start_time: datetime, end_time: datetime, *, usage
     """汇总 [start_time, end_time) 内的模型调用与在线时长，供详细统计计算上一周期环比。"""
     usage_items = _window_usage_items(start_time, end_time, False, usage_hourly)
     with get_db_session(auto_commit=False) as session:
-        row = None if usage_items is not None else session.exec(
-            select(
-                func.count().label("total_requests"),
-                func.sum(col(ModelUsage.cost)).label("total_cost"),
-                func.sum(col(ModelUsage.prompt_tokens)).label("input_tokens"),
-                func.sum(col(ModelUsage.completion_tokens)).label("output_tokens"),
-                func.sum(_cache_hit_tokens_expression()).label("cache_hit_tokens"),
-                func.sum(_cache_miss_tokens_expression()).label("cache_miss_tokens"),
-            ).where(col(ModelUsage.timestamp) >= start_time, col(ModelUsage.timestamp) < end_time)
-        ).one()
+        usage_row = None
+        if usage_items is None:
+            usage_row = session.exec(
+                _select(
+                    func.count().label("total_requests"),
+                    func.sum(col(ModelUsage.cost)).label("total_cost"),
+                    func.sum(col(ModelUsage.prompt_tokens)).label("input_tokens"),
+                    func.sum(col(ModelUsage.completion_tokens)).label("output_tokens"),
+                    func.sum(_cache_hit_tokens_expression()).label("cache_hit_tokens"),
+                    func.sum(_cache_miss_tokens_expression()).label("cache_miss_tokens"),
+                ).where(col(ModelUsage.timestamp) >= start_time, col(ModelUsage.timestamp) < end_time)
+            ).one()
         online_records = session.exec(
             select(OnlineTime).where(
                 col(OnlineTime.end_timestamp) >= start_time,
@@ -527,6 +552,10 @@ def fetch_window_usage_totals(start_time: datetime, end_time: datetime, *, usage
         row = tuple(totals[name] for name in (
             "total_requests", "total_cost", "input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens",
         ))
+    elif usage_row is None:
+        raise RuntimeError("用量汇总查询未返回结果")
+    else:
+        row = usage_row
     total_requests, total_cost, input_tokens, output_tokens, cache_hit_tokens, cache_miss_tokens = row
     return {
         "total_requests": int(total_requests or 0),
@@ -586,7 +615,7 @@ def _get_model_statistics_sync(
     cache_hit_tokens_expr = _cache_hit_tokens_expression()
     cache_miss_tokens_expr = _cache_miss_tokens_expression()
     statement = (
-        select(
+        _select(
             model_name_expr.label("model_name"),
             func.count().label("request_count"),
             func.sum(col(ModelUsage.cost)).label("total_cost"),
@@ -703,7 +732,7 @@ def _get_hourly_statistics_sync(
     cache_hit_tokens_expr = _cache_hit_tokens_expression()
     cache_miss_tokens_expr = _cache_miss_tokens_expression()
     statement = (
-        select(
+        _select(
             hour_expr.label("hour"),
             func.count().label("requests"),
             func.sum(col(ModelUsage.cost)).label("cost"),
@@ -731,6 +760,7 @@ def _hourly_series(start_time: datetime, end_time: datetime, data_dict: dict) ->
             result.append(
                 TimeSeriesData(
                     timestamp=hour_str,
+                    online_seconds=0.0,
                     requests=row[1] or 0,
                     cost=float(row[2] or 0.0),
                     tokens=int(row[3] or 0) + int(row[4] or 0),
@@ -741,7 +771,7 @@ def _hourly_series(start_time: datetime, end_time: datetime, data_dict: dict) ->
                 )
             )
         else:
-            result.append(TimeSeriesData(timestamp=hour_str, requests=0, cost=0.0, tokens=0))
+            result.append(TimeSeriesData(timestamp=hour_str, online_seconds=0.0, requests=0, cost=0.0, tokens=0))
         current += timedelta(hours=1)
 
     return result
@@ -764,7 +794,7 @@ def _get_daily_statistics_sync(
     cache_hit_tokens_expr = _cache_hit_tokens_expression()
     cache_miss_tokens_expr = _cache_miss_tokens_expression()
     statement = (
-        select(
+        _select(
             day_expr.label("day"),
             func.count().label("requests"),
             func.sum(col(ModelUsage.cost)).label("cost"),
@@ -792,6 +822,7 @@ def _daily_series(start_time: datetime, end_time: datetime, data_dict: dict) -> 
             result.append(
                 TimeSeriesData(
                     timestamp=day_str,
+                    online_seconds=0.0,
                     requests=row[1] or 0,
                     cost=float(row[2] or 0.0),
                     tokens=int(row[3] or 0) + int(row[4] or 0),
@@ -802,7 +833,7 @@ def _daily_series(start_time: datetime, end_time: datetime, data_dict: dict) -> 
                 )
             )
         else:
-            result.append(TimeSeriesData(timestamp=day_str, requests=0, cost=0.0, tokens=0))
+            result.append(TimeSeriesData(timestamp=day_str, online_seconds=0.0, requests=0, cost=0.0, tokens=0))
         current += timedelta(days=1)
 
     return result
@@ -878,17 +909,22 @@ def fetch_model_usage_since(
         raise ValueError("batch_size 必须大于 0")
 
     with get_db_session(auto_commit=False) as session:
-        max_id = session.exec(
-            select(func.max(col(ModelUsage.id))).where(col(ModelUsage.timestamp) >= query_start_time)
+        bounds = session.exec(
+            select(func.min(col(ModelUsage.id)), func.max(col(ModelUsage.id))).where(
+                col(ModelUsage.timestamp) >= query_start_time
+            )
         ).first()
-    if not isinstance(max_id, int):
+    if bounds is None:
+        return
+    min_id, max_id = bounds[0], bounds[1]
+    if not isinstance(min_id, int) or not isinstance(max_id, int):
         return
 
-    last_id = 0
+    last_id = min_id - 1
     while last_id < max_id:
         with get_db_session(auto_commit=False) as session:
             statement = (
-                select(
+                _select(
                     col(ModelUsage.id),
                     col(ModelUsage.timestamp),
                     col(ModelUsage.request_type),
@@ -942,7 +978,7 @@ def fetch_model_duration_aggregates_since(query_start_time: datetime) -> list[di
     """在数据库内聚合指定时间之后的模型耗时统计。"""
     with get_db_session(auto_commit=False) as session:
         statement = (
-            select(
+            _select(
                 col(ModelUsage.request_type),
                 col(ModelUsage.model_api_provider_name),
                 col(ModelUsage.model_assign_name),
@@ -1010,7 +1046,7 @@ def iter_messages_since(
     if batch_size <= 0:
         raise ValueError("batch_size 必须大于 0")
     with get_db_session(auto_commit=False) as session:
-        statement = select(
+        statement = _select(
             col(Messages.timestamp),
             col(Messages.platform),
             col(Messages.user_id),

@@ -52,6 +52,17 @@ class PetClientReleaseTests(unittest.TestCase):
         commit.assert_called_once_with("v1")
         self.assertEqual((self.root / "outputs").read_text(), "ready=true\ntag=v1\ncommit=abc\n")
 
+    def test_resolve_respects_explicit_target_release_tag(self) -> None:
+        with (
+            patch.dict(os.environ, {"TARGET_RELEASE_TAG": "v1.4.9"}),
+            patch.object(release, "api", return_value={**self.metadata, "tag_name": "v1.4.9"}) as api,
+            patch.object(release, "tag_commit", return_value="def456") as commit,
+        ):
+            release.resolve()
+        api.assert_called_once_with("releases/tags/v1.4.9")
+        commit.assert_called_once_with("v1.4.9")
+        self.assertEqual((self.root / "outputs").read_text(), "ready=true\ntag=v1.4.9\ncommit=def456\n")
+
     def test_collect_both_platforms_and_detect_tampering(self) -> None:
         self.collect_android()
         desktop = self.root / "pet-clients/desktop"

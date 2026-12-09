@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 
 import json
 
@@ -14,6 +14,14 @@ from src.A_memorix.core.storage.vector_store import HAS_FAISS
 
 
 pytestmark = pytest.mark.skipif(not HAS_FAISS, reason="Faiss 未安装")
+
+
+class _EmbeddingOwner(Protocol):
+    embedding_manager: "_FingerprintEmbedding"
+
+
+def _bind_embedding(kernel: SDKMemoryKernel, embedding: "_FingerprintEmbedding") -> None:
+    cast(_EmbeddingOwner, kernel).embedding_manager = embedding
 
 
 class _FingerprintEmbedding:
@@ -61,7 +69,7 @@ def test_v1_id_mismatch_is_not_quarantined_as_generic_corruption(tmp_path: Path)
         },
     )
     fingerprint = {"hash": "trusted-model"}
-    kernel.embedding_manager = _FingerprintEmbedding(fingerprint)
+    _bind_embedding(kernel, _FingerprintEmbedding(fingerprint))
     metadata_store = MetadataStore(data_dir=data_dir / "metadata")
     metadata_store.connect()
     kernel.metadata_store = metadata_store
@@ -94,7 +102,10 @@ def test_v1_valid_hashes_are_resolved_per_pool_and_exclude_single_pool_ambiguity
     kernel.metadata_store = metadata_store
     shared_hash = metadata_store.add_paragraph(content="跨类型同哈希", source="test")
     with metadata_store.transaction(immediate=True):
-        metadata_store._conn.execute(
+        connection = metadata_store._conn
+        if connection is None:
+            raise RuntimeError("metadata connection 未初始化")
+        connection.execute(
             """
             INSERT INTO entities
             (hash, name, vector_index, appearance_count, created_at, metadata, is_deleted, deleted_at)
@@ -208,7 +219,7 @@ def test_vector_recovery_journal_resumes_idempotently_after_each_stage(
         },
     )
     fingerprint = {"hash": "trusted-model"}
-    kernel.embedding_manager = _FingerprintEmbedding(fingerprint)
+    _bind_embedding(kernel, _FingerprintEmbedding(fingerprint))
     metadata_store = MetadataStore(data_dir=data_dir / "metadata")
     metadata_store.connect()
     kernel.metadata_store = metadata_store
@@ -258,7 +269,10 @@ def test_vector_recovery_journal_resumes_idempotently_after_each_stage(
     assert result["done"] is True
     assert completed_journal["stage"] == "completed"
     assert completed_journal["copy"]["state"] == "completed"
-    assert paragraph_hash in kernel.paragraph_vector_store
+    paragraph_store = kernel.paragraph_vector_store
+    if paragraph_store is None:
+        raise RuntimeError("paragraph_vector_store 未初始化")
+    assert paragraph_hash in paragraph_store
     metadata_store.close()
 
 
@@ -273,7 +287,7 @@ def test_legacy_completed_pending_journal_resumes_as_copying_without_new_operati
         },
     )
     fingerprint = {"hash": "trusted-model"}
-    kernel.embedding_manager = _FingerprintEmbedding(fingerprint)
+    _bind_embedding(kernel, _FingerprintEmbedding(fingerprint))
     metadata_store = MetadataStore(data_dir=data_dir / "metadata")
     metadata_store.connect()
     kernel.metadata_store = metadata_store

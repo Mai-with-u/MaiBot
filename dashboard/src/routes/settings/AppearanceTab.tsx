@@ -21,7 +21,7 @@ import { buildFutureRetroTexture } from '@/lib/theme/future-retro'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
-import { Switch } from '@/components/ui/switch'
+import { Switch, SwitchField } from '@/components/ui/switch'
 import { Slider } from '@/components/ui/slider'
 import { applyThemePipeline, getComputedTokens } from '@/lib/theme/pipeline'
 import { DEFAULT_ACCENT_COLOR_HEX, DEFAULT_ACCENT_COLOR_HSL, hexToHSL } from '@/lib/theme/palette'
@@ -575,7 +575,12 @@ export function AppearanceTab() {
             const Icon = option.icon
             return {
               value: option.value,
-              label: <span className="inline-flex items-center gap-2" title={t(option.descriptionKey)}><Icon />{t(option.labelKey)}</span>,
+              label: (
+                <span className="inline-flex items-center gap-2" title={t(option.descriptionKey)}>
+                  <Icon />
+                  {t(option.labelKey)}
+                </span>
+              ),
             }
           })}
         />
@@ -595,11 +600,19 @@ export function AppearanceTab() {
 
       {themeConfig.dashboardStyle === 'millennium' && (
         <div className="space-y-6">
+          <SwitchField
+            label="使用多彩图标"
+            checked={themeConfig.styleConfig?.millennium?.colorfulIcons === true}
+            onCheckedChange={(colorfulIcons) =>
+              updateThemeConfig({
+                styleConfig: { ...themeConfig.styleConfig, millennium: { colorfulIcons } },
+              })
+            }
+          />
           <div>
-            <h3 className="mb-1 text-base font-semibold sm:text-lg">像素字体 · 英文与数字</h3>
-            <p className="text-muted-foreground mb-3 text-sm sm:mb-4">
-              千禧风格里英文和数字使用的字体，切换后立即生效。
-            </p>
+            <h3 className="mb-3 text-base font-semibold sm:mb-4 sm:text-lg">
+              像素字体（英文与数字）
+            </h3>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4">
               {millenniumFontOptions.map((option) => (
                 <MillenniumFontCard
@@ -615,10 +628,7 @@ export function AppearanceTab() {
             </div>
           </div>
           <div>
-            <h3 className="mb-1 text-base font-semibold sm:text-lg">像素字体 · 中文</h3>
-            <p className="text-muted-foreground mb-3 text-sm sm:mb-4">
-              千禧风格里中文使用的字体，切换后立即生效。
-            </p>
+            <h3 className="mb-3 text-base font-semibold sm:mb-4 sm:text-lg">像素字体（中文）</h3>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4">
               {millenniumCjkFontOptions.map((option) => (
                 <MillenniumFontCard
@@ -1277,7 +1287,7 @@ export function AppearanceTab() {
                 step={1}
                 onValueChange={([paperWarmth]) => updateFutureRetroConfig({ paperWarmth })}
               />
-              <div className="text-muted-foreground mt-2 flex justify-between text-[11px]">
+              <div className="text-muted-foreground mt-2 flex justify-between text-xs">
                 <span>{t('settings.appearance.retroPaperWhite')}</span>
                 <span>{t('settings.appearance.retroPaperWarm')}</span>
               </div>
@@ -1302,7 +1312,7 @@ export function AppearanceTab() {
                     data-retro-texture-option="true"
                     data-selected={selected ? 'true' : 'false'}
                     className={cn(
-                      'overflow-hidden rounded-md border text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                      'focus-visible:ring-ring overflow-hidden rounded-md border text-left transition-colors focus-visible:ring-2 focus-visible:outline-none',
                       selected
                         ? 'border-primary ring-primary/25 ring-2'
                         : 'border-border hover:border-primary/50'
@@ -1361,9 +1371,7 @@ export function AppearanceTab() {
                   {t('settings.appearance.retroPanelDepthDesc')}
                 </p>
               </div>
-              <span className="text-muted-foreground text-sm">
-                {futureRetroConfig.panelDepth}%
-              </span>
+              <span className="text-muted-foreground text-sm">{futureRetroConfig.panelDepth}%</span>
             </div>
             <Slider
               aria-label={t('settings.appearance.retroPanelDepth')}

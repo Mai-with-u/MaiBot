@@ -1,6 +1,6 @@
 import type { ReactNode, RefObject } from 'react'
 
-import { fireEvent, render } from '@testing-library/react'
+import { act, fireEvent, render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { MessageList } from './MessageList'
@@ -34,13 +34,7 @@ const i18nMock = vi.hoisted(() => {
 })
 
 vi.mock('@tanstack/react-virtual', () => ({
-  defaultRangeExtractor: ({
-    startIndex,
-    endIndex,
-  }: {
-    startIndex: number
-    endIndex: number
-  }) =>
+  defaultRangeExtractor: ({ startIndex, endIndex }: { startIndex: number; endIndex: number }) =>
     Array.from(
       { length: Math.max(0, endIndex - startIndex + 1) },
       (_, offset) => startIndex + offset
@@ -305,10 +299,49 @@ describe('MessageList', () => {
 
     expect(viewport.scrollTop).toBe(75)
     expect(
-      view.container
-        .querySelector('[data-message-id="message-2"]')
-        ?.getBoundingClientRect().top
+      view.container.querySelector('[data-message-id="message-2"]')?.getBoundingClientRect().top
     ).toBe(-25)
+  })
+
+  it('同一帧内多次滚动只采样一次首个可见锚点', () => {
+    const view = render(
+      <MessageList
+        botDisplayName="MaiBot"
+        isLoadingHistory={false}
+        language="zh-CN"
+        messages={createMessages(20)}
+        userName="测试用户"
+      />
+    )
+    const viewport = view.getByTestId('chat-viewport')
+    Object.defineProperties(viewport, {
+      clientHeight: { configurable: true, value: 100 },
+      scrollHeight: { configurable: true, value: 1000 },
+      scrollTop: { configurable: true, value: 100, writable: true },
+    })
+    let frame: FrameRequestCallback | undefined
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+      frame = callback
+      return 1
+    })
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this === viewport) return createRect(0, 100)
+        const index = Number(this.dataset.index)
+        return Number.isFinite(index)
+          ? createRect(index * 50 - viewport.scrollTop, 50)
+          : createRect(0, 0)
+      })
+    rectSpy.mockClear()
+    fireEvent.scroll(viewport)
+    fireEvent.scroll(viewport)
+    expect(rectSpy).not.toHaveBeenCalled()
+    act(() => {
+      frame?.(0)
+    })
+    expect(rectSpy.mock.calls.length).toBeGreaterThan(0)
+    expect(rectSpy.mock.calls.length).toBeLessThan(8)
   })
 
   it('媒体播放期间固定对应虚拟行，暂停后恢复正常回收', () => {
@@ -326,12 +359,13 @@ describe('MessageList', () => {
     const audio = view.getByTestId('message-audio')
     fireEvent.play(audio)
     virtualizerMocks.visibleStart = 10
+    // MessageList 使用 memo，传入新数组引用以触发重渲染并读取更新后的虚拟窗口起点
     view.rerender(
       <MessageList
         botDisplayName="MaiBot"
         isLoadingHistory={false}
         language="zh-CN"
-        messages={messages}
+        messages={[...messages]}
         userName="测试用户"
       />
     )

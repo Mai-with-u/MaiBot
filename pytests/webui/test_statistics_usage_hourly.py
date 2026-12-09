@@ -3,11 +3,13 @@
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from typing import Any, cast
 
 import json
 import random
 
 import pytest
+from sqlalchemy import Table
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -17,6 +19,13 @@ from src.common.database.database_model import ModelUsage, StatisticsAggregation
 from src.services import statistics_usage_hourly as hourly
 from src.services.statistics_usage_hourly import UsageHourlyState
 from src.services.statistics_usage_rules import bucket_start, normalize_usage_record
+
+
+def _table(model: type[Any]) -> Table:
+    table = cast(Any, model).__table__
+    if not isinstance(table, Table):
+        raise TypeError(f"{model.__name__} 没有 SQLAlchemy Table")
+    return table
 
 NOW = datetime(2026, 11, 5, 18, 37, 21, 123456)
 PERIODS = [
@@ -191,7 +200,7 @@ def usage_db(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'usage.db'}")
     SQLModel.metadata.create_all(
         engine,
-        tables=[ModelUsage.__table__, StatisticsAggregationCursor.__table__, StatisticsUsageHourly.__table__, hourly.migration_copies],
+        tables=[_table(ModelUsage), _table(StatisticsAggregationCursor), _table(StatisticsUsageHourly), hourly.migration_copies],
     )
 
     @contextmanager
@@ -268,6 +277,7 @@ def test_backfill_runs_in_chunks_until_ready(usage_db):
 
     first = hourly.refresh_usage_hourly(time_budget_seconds=0, chunk_size=40)
     assert first == UsageHourlyState(ready=False, cursor=40)
+    state = first
     for _ in range(10):
         state = hourly.refresh_usage_hourly(time_budget_seconds=0, chunk_size=40)
         if state.ready:
@@ -389,7 +399,7 @@ def test_dashboard_and_previous_period_match_sql(usage_db, monkeypatch):
     from src.common.database.database_model import OnlineTime
     from src.services import statistics_service as service
 
-    SQLModel.metadata.create_all(usage_db, tables=[OnlineTime.__table__])
+    SQLModel.metadata.create_all(usage_db, tables=[_table(OnlineTime)])
     monkeypatch.setattr(service, "get_db_session", hourly.get_db_session)
     records = make_records(1500)
     for record in records:
@@ -440,7 +450,7 @@ def test_dashboard_core_cache_only_counts_planner(usage_db, monkeypatch):
     assert sql_totals["cache_miss_tokens"] == 290
     assert sql_totals["core_cache_hit_tokens"] == 80
     assert sql_totals["core_cache_miss_tokens"] == 20
-    summary = StatisticsSummary()
+    summary = StatisticsSummary.model_validate({})
     service._apply_summary_usage(summary, service._summary_usage_row(start, NOW))
     assert summary.cache_hit_rate == pytest.approx(0.275)
     assert summary.core_cache_hit_rate == pytest.approx(0.8)

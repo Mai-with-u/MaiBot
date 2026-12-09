@@ -36,7 +36,11 @@ afterEach(() => {
 
 beforeEach(() => {
   createFactMock.mockReset()
-  createFactMock.mockResolvedValue({ success: true, claim: { claim_id: 'fact-new' }, refresh_queued: true })
+  createFactMock.mockResolvedValue({
+    success: true,
+    claim: { claim_id: 'fact-new' },
+    refresh_queued: true,
+  })
   if (!Element.prototype.hasPointerCapture) {
     Element.prototype.hasPointerCapture = () => false
   }
@@ -71,7 +75,9 @@ function controlNearLabel(label: string) {
   throw new Error(`找不到「${label}」对应的输入框`)
 }
 
-function makeChat(overrides: Partial<MemoryImportChatTargetPayload> = {}): MemoryImportChatTargetPayload {
+function makeChat(
+  overrides: Partial<MemoryImportChatTargetPayload> = {}
+): MemoryImportChatTargetPayload {
   return {
     chat_id: 'chat-1',
     chat_name: '测试群',
@@ -257,10 +263,12 @@ function makeQueue(overrides: Partial<UseImportQueueResult> = {}): UseImportQueu
   }
 }
 
-function renderImport(options: {
-  form?: Partial<UseImportFormResult>
-  queue?: Partial<UseImportQueueResult>
-} = {}) {
+function renderImport(
+  options: {
+    form?: Partial<UseImportFormResult>
+    queue?: Partial<UseImportQueueResult>
+  } = {}
+) {
   const form = makeForm(options.form)
   const queue = makeQueue(options.queue)
   const queryClient = new QueryClient({
@@ -271,7 +279,7 @@ function renderImport(options: {
       <Tabs defaultValue="import">
         <ImportTab form={form} queue={queue} />
       </Tabs>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   )
   // ImportTab 依赖 useQueryClient，rerender 时也要包上 Provider。
   const rerender = (ui: ReactElement) =>
@@ -280,7 +288,13 @@ function renderImport(options: {
 }
 
 const manyChats: MemoryImportChatTargetPayload[] = [
-  makeChat({ chat_id: 'g-1', chat_name: '测试群', platform: 'qq', group_id: '10001', user_id: null }),
+  makeChat({
+    chat_id: 'g-1',
+    chat_name: '测试群',
+    platform: 'qq',
+    group_id: '10001',
+    user_id: null,
+  }),
   makeChat({
     chat_id: 'u-qq',
     chat_name: '小明私聊',
@@ -342,8 +356,14 @@ describe('ImportTab', () => {
 
     const submit = screen.getByRole('button', { name: '创建导入任务' })
     expect(submit).toBeDisabled()
-    expect(screen.getByText('请选择资料类别', { selector: '[role="status"]' })).toHaveAttribute('role', 'status')
-    expect(screen.getByRole('combobox', { name: '资料类别' })).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByText('请选择资料类别', { selector: '[role="status"]' })).toHaveAttribute(
+      'role',
+      'status'
+    )
+    expect(screen.getByRole('combobox', { name: '资料类别' })).toHaveAttribute(
+      'aria-invalid',
+      'true'
+    )
 
     await user.click(screen.getByRole('combobox', { name: '资料类别' }))
     await user.click(screen.getByRole('option', { name: '事实资料' }))
@@ -366,11 +386,11 @@ describe('ImportTab', () => {
     // SelectItem 会拦截指针事件，说明挂在选项自身 title 上，悬停可见
     expect(screen.getByRole('option', { name: '叙事资料' })).toHaveAttribute(
       'title',
-      expect.stringContaining('适合小说、剧情、长对话等连续叙事'),
+      expect.stringContaining('适合小说、剧情、长对话等连续叙事')
     )
     expect(screen.getByRole('option', { name: '聊天记录' })).toHaveAttribute(
       'title',
-      expect.stringContaining('按消息边界切块'),
+      expect.stringContaining('按消息边界切块')
     )
 
     await user.keyboard('{Escape}')
@@ -385,12 +405,12 @@ describe('ImportTab', () => {
           form={makeForm({ unifiedImportMode: 'folder', rawInputMode: 'json' })}
           queue={makeQueue()}
         />
-      </Tabs>,
+      </Tabs>
     )
     await user.click(screen.getByRole('combobox', { name: 'raw-input-mode' }))
     expect(screen.getByRole('option', { name: '结构化 JSON' })).toHaveAttribute(
       'title',
-      expect.stringContaining('按 JSON 结构解析，保留字段层级与键名'),
+      expect.stringContaining('按 JSON 结构解析，保留字段层级与键名')
     )
   })
 
@@ -404,7 +424,7 @@ describe('ImportTab', () => {
     rerender(
       <Tabs defaultValue="import">
         <ImportTab form={makeForm({ creatingImport: true })} queue={makeQueue()} />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByRole('button', { name: '创建导入任务' })).toBeDisabled()
   })
@@ -422,7 +442,7 @@ describe('ImportTab', () => {
     // 当前方式在菜单中高亮，选择后回调对应值
     expect(screen.getByRole('menuitemradio', { name: /LPMM 转换/ })).toHaveAttribute(
       'data-state',
-      'checked',
+      'checked'
     )
     await user.click(screen.getByRole('menuitemradio', { name: /资料导入/ }))
     expect(setImportCreateMode).toHaveBeenCalledWith('upload')
@@ -430,12 +450,12 @@ describe('ImportTab', () => {
     rerender(
       <Tabs defaultValue="import">
         <ImportTab form={makeForm({ setImportCreateMode })} queue={makeQueue()} />
-      </Tabs>,
+      </Tabs>
     )
     await user.click(screen.getByRole('button', { name: '切换导入方式' }))
     expect(screen.getByRole('menuitemradio', { name: /资料导入/ })).toHaveAttribute(
       'data-state',
-      'checked',
+      'checked'
     )
   })
 
@@ -540,9 +560,16 @@ describe('ImportTab', () => {
       queue: {
         importErrorText: '刷新导入任务失败',
         runningImportTasks: [makeImportTask()],
-        queuedImportTasks: [makeImportTask({ task_id: 'task-q-1', status: 'queued', task_kind: 'upload' })],
+        queuedImportTasks: [
+          makeImportTask({ task_id: 'task-q-1', status: 'queued', task_kind: 'upload' }),
+        ],
         recentImportTasks: [
-          makeImportTask({ task_id: 'task-done-1', status: 'completed', progress: 100, mode: 'raw_scan' }),
+          makeImportTask({
+            task_id: 'task-done-1',
+            status: 'completed',
+            progress: 100,
+            mode: 'raw_scan',
+          }),
         ],
         selectedImportTaskId: 'task-run-1',
       },
@@ -570,7 +597,7 @@ describe('ImportTab', () => {
     rerender(
       <Tabs defaultValue="import">
         <ImportTab form={makeForm()} queue={makeQueue()} />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.queryByText('运行中')).not.toBeInTheDocument()
     expect(screen.queryByText('排队中')).not.toBeInTheDocument()
@@ -601,7 +628,13 @@ describe('ImportTab', () => {
         selectedImportTaskErrorText: '任务执行出错',
         selectedImportFiles: [
           makeImportFile(),
-          makeImportFile({ file_id: 'file-ok', name: '', status: 'completed', error: '', progress: 100 }),
+          makeImportFile({
+            file_id: 'file-ok',
+            name: '',
+            status: 'completed',
+            error: '',
+            progress: 100,
+          }),
         ],
         selectedImportFileId: 'file-alpha',
         selectedImportChunks: [
@@ -637,7 +670,9 @@ describe('ImportTab', () => {
     // 重试摘要存在非零计数时按网格展示
     expect(within(dialog).getByText('按分块重试的文件数')).toBeInTheDocument()
     expect(within(dialog).getByText('文件抽取失败')).toBeInTheDocument()
-    expect(within(dialog).getAllByText(/成功 30 \/ 80 分块 · 失败 4 · 取消 2/).length).toBeGreaterThan(0)
+    expect(
+      within(dialog).getAllByText(/成功 30 \/ 80 分块 · 失败 4 · 取消 2/).length
+    ).toBeGreaterThan(0)
     expect(within(dialog).getByText('file-ok')).toBeInTheDocument()
     expect(within(dialog).getByText('1-50 / 120')).toBeInTheDocument()
     expect(within(dialog).getByText('分块写入失败')).toBeInTheDocument()
@@ -661,7 +696,9 @@ describe('ImportTab', () => {
     const user = userEvent.setup()
     renderImport({
       queue: {
-        recentImportTasks: [makeImportTask({ task_id: 'task-done-1', status: 'completed', progress: 100 })],
+        recentImportTasks: [
+          makeImportTask({ task_id: 'task-done-1', status: 'completed', progress: 100 }),
+        ],
         selectedImportTaskResolved: makeImportTask({
           task_id: 'task-done-1',
           status: 'completed',
@@ -700,11 +737,11 @@ describe('ImportTab', () => {
     renderImport()
 
     const writeModes = screen.getByRole('tablist', { name: '长期记忆写入方式' })
-    expect(within(writeModes).getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
-      '导入任务',
-      '记忆包导入导出',
-      '新增事实',
-    ])
+    expect(
+      within(writeModes)
+        .getAllByRole('tab')
+        .map((tab) => tab.textContent)
+    ).toEqual(['导入任务', '记忆包导入导出', '新增事实'])
 
     // 新增事实不再是导入任务面板里的卡片，切到自己的写入方式后才出现
     expect(screen.queryByRole('button', { name: '新增事实' })).not.toBeInTheDocument()

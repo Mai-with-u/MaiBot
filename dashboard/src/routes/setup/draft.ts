@@ -1,6 +1,12 @@
 import type { DashboardStyle } from '@/lib/theme/tokens'
 
-import type { ApiProviderSetupConfig, BasicSetupConfig, BotBasicConfig, ModelSetupConfig, PersonalityConfig } from './types'
+import type {
+  ApiProviderSetupConfig,
+  BasicSetupConfig,
+  BotBasicConfig,
+  ModelSetupConfig,
+  PersonalityConfig,
+} from './types'
 
 export const PERSONALITY_MODES = ['template', 'manual'] as const
 export type PersonalityMode = (typeof PERSONALITY_MODES)[number]
@@ -26,8 +32,13 @@ export function readSetupDraft(key: string): SetupDraft | null {
     const raw = sessionStorage.getItem(key)
     if (!raw) return null
     const draft: SetupDraft | null = JSON.parse(raw)
-    return typeof draft?.stepId === 'string' && draft.botBasic && draft.provider &&
-      draft.modelSetup && draft.personalityDrafts ? draft : null
+    return typeof draft?.stepId === 'string' &&
+      draft.botBasic &&
+      draft.provider &&
+      draft.modelSetup &&
+      draft.personalityDrafts
+      ? draft
+      : null
   } catch {
     return null
   }

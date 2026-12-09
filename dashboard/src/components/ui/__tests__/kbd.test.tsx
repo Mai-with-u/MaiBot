@@ -28,13 +28,21 @@ describe('Kbd', () => {
   })
 
   it('支持 sm 与 lg 尺寸变体', () => {
-    const { rerender } = render(<Kbd data-testid="kbd" size="sm">K</Kbd>)
+    const { rerender } = render(
+      <Kbd data-testid="kbd" size="sm">
+        K
+      </Kbd>
+    )
 
     const kbd = screen.getByTestId('kbd')
     expect(kbd).toHaveClass('h-5')
     expect(kbd).not.toHaveClass('h-6')
 
-    rerender(<Kbd data-testid="kbd" size="lg">K</Kbd>)
+    rerender(
+      <Kbd data-testid="kbd" size="lg">
+        K
+      </Kbd>
+    )
     expect(kbd).toHaveClass('h-7', 'text-sm')
   })
 
@@ -53,7 +61,11 @@ describe('Kbd', () => {
   })
 
   it('合并自定义 className', () => {
-    render(<Kbd data-testid="kbd" className="ml-2">K</Kbd>)
+    render(
+      <Kbd data-testid="kbd" className="ml-2">
+        K
+      </Kbd>
+    )
 
     expect(screen.getByTestId('kbd')).toHaveClass('ml-2', 'font-mono')
   })

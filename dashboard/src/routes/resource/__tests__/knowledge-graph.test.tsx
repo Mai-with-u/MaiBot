@@ -25,14 +25,15 @@ vi.mock('@/components/memory/MemoryDeleteDialog', () => ({
     open: boolean
     onExecute?: () => void
     preview?: { mode?: string; item_count?: number } | null
-  }) => (
+  }) =>
     open ? (
       <div data-testid="memory-delete-dialog">
         <div>{`delete:${preview?.mode ?? 'none'}:${preview?.item_count ?? 0}`}</div>
-        <button type="button" onClick={onExecute}>执行删除</button>
+        <button type="button" onClick={onExecute}>
+          执行删除
+        </button>
       </div>
-    ) : null
-  ),
+    ) : null,
 }))
 
 vi.mock('../knowledge-graph/GraphVisualization', () => ({
@@ -48,7 +49,10 @@ vi.mock('../knowledge-graph/GraphVisualization', () => ({
     <div data-testid="graph-visualization">
       <div>{`nodes:${graphData.nodes.length},edges:${graphData.edges.length}`}</div>
       {graphData.nodes[0] ? (
-        <button type="button" onClick={(event) => onNodeClick(event as never, { id: graphData.nodes[0].id })}>
+        <button
+          type="button"
+          onClick={(event) => onNodeClick(event as never, { id: graphData.nodes[0].id })}
+        >
           选择节点
         </button>
       ) : null}
@@ -59,7 +63,8 @@ vi.mock('../knowledge-graph/GraphVisualization', () => ({
             onEdgeClick(event as never, {
               source: graphData.edges[0].source,
               target: graphData.edges[0].target,
-            })}
+            })
+          }
         >
           选择边
         </button>
@@ -79,17 +84,20 @@ vi.mock('../knowledge-graph/GraphDialogs', () => ({
     nodeDetail: { relations?: Array<{ predicate: string }>; paragraphs?: Array<unknown> } | null
     onOpenEvidence?: () => void
     onDeleteEntity?: (options: { includeParagraphs: boolean }) => void
-  }) => (
+  }) =>
     selectedNodeData ? (
       <div data-testid="node-detail-dialog">
         <div>{`node:${selectedNodeData.id}`}</div>
         <div>{`relations:${nodeDetail?.relations?.[0]?.predicate ?? 'none'}`}</div>
         <div>{`paragraphs:${nodeDetail?.paragraphs?.length ?? 0}`}</div>
-        <button type="button" onClick={onOpenEvidence}>切到证据视图</button>
-        <button type="button" onClick={() => onDeleteEntity?.({ includeParagraphs: true })}>删除实体</button>
+        <button type="button" onClick={onOpenEvidence}>
+          切到证据视图
+        </button>
+        <button type="button" onClick={() => onDeleteEntity?.({ includeParagraphs: true })}>
+          删除实体
+        </button>
       </div>
-    ) : null
-  ),
+    ) : null,
   EdgeDetailDialog: ({
     selectedEdgeData,
     edgeDetail,
@@ -98,16 +106,17 @@ vi.mock('../knowledge-graph/GraphDialogs', () => ({
     selectedEdgeData: { source: { id: string }; target: { id: string } } | null
     edgeDetail: { edge?: { predicates?: string[] }; paragraphs?: Array<unknown> } | null
     onOpenEvidence?: () => void
-  }) => (
+  }) =>
     selectedEdgeData ? (
       <div data-testid="edge-detail-dialog">
         <div>{`edge:${selectedEdgeData.source.id}->${selectedEdgeData.target.id}`}</div>
         <div>{`predicates:${edgeDetail?.edge?.predicates?.join(',') ?? 'none'}`}</div>
         <div>{`paragraphs:${edgeDetail?.paragraphs?.length ?? 0}`}</div>
-        <button type="button" onClick={onOpenEvidence}>切到证据视图</button>
+        <button type="button" onClick={onOpenEvidence}>
+          切到证据视图
+        </button>
       </div>
-    ) : null
-  ),
+    ) : null,
   RelationDetailDialog: () => null,
   ParagraphDetailDialog: ({
     paragraph,
@@ -115,14 +124,15 @@ vi.mock('../knowledge-graph/GraphDialogs', () => ({
   }: {
     paragraph: { hash: string } | null
     onDeleteParagraph?: (paragraph: { hash: string }) => void
-  }) => (
+  }) =>
     paragraph ? (
       <div data-testid="paragraph-detail-dialog">
         <div>{`paragraph:${paragraph.hash}`}</div>
-        <button type="button" onClick={() => onDeleteParagraph?.(paragraph)}>删除这段证据</button>
+        <button type="button" onClick={() => onDeleteParagraph?.(paragraph)}>
+          删除这段证据
+        </button>
       </div>
-    ) : null
-  ),
+    ) : null,
 }))
 
 vi.mock('@/lib/memory-api', () => ({
@@ -170,7 +180,13 @@ describe('KnowledgeGraphPage', () => {
     })
     vi.mocked(memoryApi.getMemoryGraphNodeDetail).mockResolvedValue({
       success: true,
-      node: { id: 'alpha', type: 'entity', content: 'Alpha', hash: 'entity-1', appearance_count: 3 },
+      node: {
+        id: 'alpha',
+        type: 'entity',
+        content: 'Alpha',
+        hash: 'entity-1',
+        appearance_count: 3,
+      },
       relations: [
         {
           hash: 'rel-1',
@@ -203,8 +219,20 @@ describe('KnowledgeGraphPage', () => {
           { id: 'paragraph:p-1', type: 'paragraph', content: 'Alpha 提到了 Beta' },
         ],
         edges: [
-          { source: 'paragraph:p-1', target: 'entity:alpha', kind: 'mentions', label: '提及', weight: 1 },
-          { source: 'paragraph:p-1', target: 'relation:rel-1', kind: 'supports', label: '支撑', weight: 1 },
+          {
+            source: 'paragraph:p-1',
+            target: 'entity:alpha',
+            kind: 'mentions',
+            label: '提及',
+            weight: 1,
+          },
+          {
+            source: 'paragraph:p-1',
+            target: 'relation:rel-1',
+            kind: 'supports',
+            label: '支撑',
+            weight: 1,
+          },
         ],
         focus_entities: ['alpha'],
       },
@@ -253,8 +281,20 @@ describe('KnowledgeGraphPage', () => {
           { id: 'relation:rel-1', type: 'relation', content: 'alpha 关联 beta' },
         ],
         edges: [
-          { source: 'relation:rel-1', target: 'entity:alpha', kind: 'subject', label: '主语', weight: 1 },
-          { source: 'relation:rel-1', target: 'entity:beta', kind: 'object', label: '宾语', weight: 1 },
+          {
+            source: 'relation:rel-1',
+            target: 'entity:alpha',
+            kind: 'subject',
+            label: '主语',
+            weight: 1,
+          },
+          {
+            source: 'relation:rel-1',
+            target: 'entity:beta',
+            kind: 'object',
+            label: '宾语',
+            weight: 1,
+          },
         ],
         focus_entities: ['alpha', 'beta'],
       },
@@ -273,13 +313,30 @@ describe('KnowledgeGraphPage', () => {
       },
       evidence_graph: {
         nodes: [
-          { id: 'paragraph:p-1', type: 'paragraph', content: 'Alpha 提到了 Beta', metadata: { hash: 'p-1' } },
+          {
+            id: 'paragraph:p-1',
+            type: 'paragraph',
+            content: 'Alpha 提到了 Beta',
+            metadata: { hash: 'p-1' },
+          },
           { id: 'entity:alpha', type: 'entity', content: 'Alpha' },
           { id: 'relation:rel-1', type: 'relation', content: 'alpha 关联 beta' },
         ],
         edges: [
-          { source: 'paragraph:p-1', target: 'entity:alpha', kind: 'mentions', label: '提及', weight: 1 },
-          { source: 'paragraph:p-1', target: 'relation:rel-1', kind: 'supports', label: '支撑', weight: 1 },
+          {
+            source: 'paragraph:p-1',
+            target: 'entity:alpha',
+            kind: 'mentions',
+            label: '提及',
+            weight: 1,
+          },
+          {
+            source: 'paragraph:p-1',
+            target: 'relation:rel-1',
+            kind: 'supports',
+            label: '支撑',
+            weight: 1,
+          },
         ],
         focus_entities: ['Alpha', 'Beta'],
       },
@@ -325,6 +382,7 @@ describe('KnowledgeGraphPage', () => {
     await waitFor(() => {
       expect(memoryApi.getMemoryGraphSearch).toHaveBeenCalledWith('missing', 50)
     })
+    expect(memoryApi.getMemoryGraph).toHaveBeenCalledTimes(1)
     expect(await screen.findByText('未命中实体或关系。')).toBeInTheDocument()
   })
 
@@ -412,7 +470,7 @@ describe('KnowledgeGraphPage', () => {
     expect(toastMock).toHaveBeenCalledWith(
       expect.objectContaining({
         title: '后端检索失败，已回退本地筛选',
-      }),
+      })
     )
   })
 
@@ -493,7 +551,14 @@ describe('KnowledgeGraphPage', () => {
           relations: ['alpha 关联 beta'],
         },
         evidence_graph: {
-          nodes: [{ id: 'paragraph:p-1', type: 'paragraph', content: 'Alpha 提到了 Beta', metadata: { hash: 'p-1' } }],
+          nodes: [
+            {
+              id: 'paragraph:p-1',
+              type: 'paragraph',
+              content: 'Alpha 提到了 Beta',
+              metadata: { hash: 'p-1' },
+            },
+          ],
           edges: [],
           focus_entities: ['Alpha', 'Beta'],
         },
@@ -509,12 +574,15 @@ describe('KnowledgeGraphPage', () => {
 
     await waitFor(() => {
       expect(memoryApi.executeMemoryDelete).toHaveBeenCalled()
-      expect(screen.getByRole('tab', { name: '实体关系图' })).toHaveAttribute('data-state', 'active')
+      expect(screen.getByRole('tab', { name: '实体关系图' })).toHaveAttribute(
+        'data-state',
+        'active'
+      )
     })
     expect(toastMock).toHaveBeenCalledWith(
       expect.objectContaining({
         title: '已刷新图谱',
-      }),
+      })
     )
   })
 

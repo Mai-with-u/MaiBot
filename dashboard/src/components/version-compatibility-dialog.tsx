@@ -19,11 +19,7 @@ import {
 const CONFIRM_DELAY_SECONDS = 3
 
 function VersionValue({ value }: { value: string }) {
-  return (
-    <span className="font-mono text-sm font-semibold text-foreground">
-      v{value}
-    </span>
-  )
+  return <span className="text-foreground font-mono text-sm font-semibold">v{value}</span>
 }
 
 export function VersionCompatibilityDialog() {
@@ -52,7 +48,10 @@ export function VersionCompatibilityDialog() {
     return () => controller.abort()
   }, [])
 
-  const timerKey = compatibility && !dismissed ? `${compatibility.status}:${compatibility.main_program_version}` : ''
+  const timerKey =
+    compatibility && !dismissed
+      ? `${compatibility.status}:${compatibility.main_program_version}`
+      : ''
   const [seenTimerKey, setSeenTimerKey] = useState(timerKey)
   if (timerKey && seenTimerKey !== timerKey) {
     setSeenTimerKey(timerKey)
@@ -121,21 +120,21 @@ export function VersionCompatibilityDialog() {
           <DialogDescription className="leading-6">{description}</DialogDescription>
         </DialogHeader>
 
-        <div className="grid gap-3 rounded-md border bg-muted/40 p-4 sm:grid-cols-3">
+        <div className="bg-muted/40 grid gap-3 rounded-md border p-4 sm:grid-cols-3">
           <div className="space-y-1">
-            <p className="text-xs text-muted-foreground">
+            <p className="text-muted-foreground text-xs">
               {t('versionCompatibility.mainProgramVersion')}
             </p>
             <VersionValue value={compatibility.main_program_version} />
           </div>
           <div className="space-y-1">
-            <p className="text-xs text-muted-foreground">
+            <p className="text-muted-foreground text-xs">
               {t('versionCompatibility.webuiVersion')}
             </p>
             <VersionValue value={compatibility.webui_version} />
           </div>
           <div className="space-y-1">
-            <p className="text-xs text-muted-foreground">
+            <p className="text-muted-foreground text-xs">
               {t('versionCompatibility.requiredWebuiVersion')}
             </p>
             <VersionValue value={compatibility.required_webui_version} />
@@ -146,13 +145,13 @@ export function VersionCompatibilityDialog() {
           <p className="font-medium">
             {t('versionCompatibility.updateTargetLabel', { target: updateTarget })}
           </p>
-          <p className="mt-1 text-sm leading-6 text-muted-foreground">
+          <p className="text-muted-foreground mt-1 text-sm leading-6">
             {t('versionCompatibility.riskWarning')}
           </p>
         </div>
 
         <DialogFooter className="items-center gap-3 sm:justify-between sm:space-x-0">
-          <p className="text-left text-xs leading-5 text-muted-foreground">
+          <p className="text-muted-foreground text-left text-xs leading-5">
             {remainingSeconds > 0
               ? t('versionCompatibility.countdownHint', { seconds: remainingSeconds })
               : t('versionCompatibility.confirmHint')}

@@ -62,7 +62,10 @@ describe('SurveyRenderer 展示前置分支', () => {
   })
 
   it('已提交过且不允许多次提交时显示提示', async () => {
-    vi.mocked(surveyApi.checkUserSubmission).mockResolvedValue({ success: true, hasSubmitted: true })
+    vi.mocked(surveyApi.checkUserSubmission).mockResolvedValue({
+      success: true,
+      hasSubmitted: true,
+    })
     render(<SurveyRenderer config={makeConfig()} />)
     expect(await screen.findByText('你已经提交过这份问卷了，感谢参与！')).toBeInTheDocument()
     expect(surveyApi.checkUserSubmission).toHaveBeenCalledWith('test-survey')
@@ -79,7 +82,9 @@ describe('SurveyRenderer 展示前置分支', () => {
   it('超过结束时间时显示不在有效期内', async () => {
     render(
       <SurveyRenderer
-        config={makeConfig({ settings: { allowMultiple: false, endTime: '2020-01-01T00:00:00.000Z' } })}
+        config={makeConfig({
+          settings: { allowMultiple: false, endTime: '2020-01-01T00:00:00.000Z' },
+        })}
       />
     )
     expect(await screen.findByText('问卷不在有效期内')).toBeInTheDocument()
@@ -88,7 +93,9 @@ describe('SurveyRenderer 展示前置分支', () => {
   it('未到开始时间时显示不在有效期内', async () => {
     render(
       <SurveyRenderer
-        config={makeConfig({ settings: { allowMultiple: false, startTime: '2999-01-01T00:00:00.000Z' } })}
+        config={makeConfig({
+          settings: { allowMultiple: false, startTime: '2999-01-01T00:00:00.000Z' },
+        })}
       />
     )
     expect(await screen.findByText('问卷不在有效期内')).toBeInTheDocument()

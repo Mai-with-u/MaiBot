@@ -1,6 +1,6 @@
 """插件 WebUI 协议：共享 API 边界，分别定义简单组件页面与隔离 HTML 页面。"""
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
@@ -106,13 +106,13 @@ class Parameter(StrictModel):
             return False
         if isinstance(value, str):
             return len(value) <= self.max_length
-        if type(value) in (int, float):
-            return (
-                math.isfinite(value)
-                and (self.minimum is None or value >= self.minimum)
-                and (self.maximum is None or value <= self.maximum)
-            )
-        return True
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return True
+        return (
+            math.isfinite(value)
+            and (self.minimum is None or value >= self.minimum)
+            and (self.maximum is None or value <= self.maximum)
+        )
 
 
 class APIBinding(StrictModel):
@@ -169,22 +169,27 @@ class VisibilityCondition(StrictModel):
 
 
 class Node(StrictModel):
-    label: Optional[Label] = None
     when: Optional[VisibilityCondition] = None
 
 
-class StackNode(Node):
-    type: Literal["stack", "card"]
+class ContainerNode(Node):
     children: List["WebUINode"] = Field(default_factory=list)
 
 
-class GridNode(StackNode):
+class StackNode(ContainerNode):
+    type: Literal["stack", "card"]
+    label: Optional[Label] = None
+
+
+class GridNode(ContainerNode):
     type: Literal["grid"]
+    label: Optional[Label] = None
     columns: int = Field(ge=1, le=4)
 
 
-class TabsNode(StackNode):
+class TabsNode(ContainerNode):
     type: Literal["tabs"]
+    label: Optional[Label] = None
 
     @model_validator(mode="after")
     def validate_tabs(self) -> "TabsNode":
@@ -193,13 +198,13 @@ class TabsNode(StackNode):
         return self
 
 
-class CollapsibleNode(StackNode):
+class CollapsibleNode(ContainerNode):
     type: Literal["collapsible"]
     label: Label
     default_open: bool = False
 
 
-class DialogNode(StackNode):
+class DialogNode(ContainerNode):
     type: Literal["dialog"]
     name: Identifier
     label: Label
@@ -207,27 +212,32 @@ class DialogNode(StackNode):
 
 class TextNode(Node):
     type: Literal["text"]
+    label: Optional[Label] = None
     value: Union[Text, int, float, bool, DataReference, None] = None
     format: Literal["plain", "log"] = "plain"
 
 
 class StatNode(Node):
     type: Literal["stat"]
+    label: Optional[Label] = None
     value: Union[Text, int, float, bool, DataReference, None] = None
 
 
 class ProgressNode(Node):
     type: Literal["progress"]
+    label: Optional[Label] = None
     value: Union[Annotated[float, Field(ge=0, le=100)], DataReference]
 
 
 class ImageNode(Node):
     type: Literal["image"]
+    label: Optional[Label] = None
     value: DataReference
 
 
 class TableNode(Node):
     type: Literal["table"]
+    label: Optional[Label] = None
     value: DataReference
     columns: List[Column] = Field(min_length=1, max_length=20)
     selection: Optional[Identifier] = None
@@ -242,6 +252,7 @@ class TableNode(Node):
 
 class ChartNode(Node):
     type: Literal["chart"]
+    label: Optional[Label] = None
     value: DataReference
     chart_type: Literal["line", "bar"] = "line"
     x: Identifier
@@ -250,6 +261,7 @@ class ChartNode(Node):
 
 class PaginationNode(Node):
     type: Literal["pagination"]
+    label: Optional[Label] = None
     value: DataReference
     name: Identifier
 
@@ -261,24 +273,28 @@ class InteractiveNode(Node):
 
 class InputNode(InteractiveNode):
     type: Literal["input"]
+    label: Optional[Label] = None
     name: Identifier
     value: Union[Text, int, float, None] = None
 
 
 class DateNode(InteractiveNode):
     type: Literal["date"]
+    label: Optional[Label] = None
     name: Identifier
     value: Optional[Text] = None
 
 
 class SwitchNode(InteractiveNode):
     type: Literal["switch"]
+    label: Optional[Label] = None
     name: Identifier
     value: bool = False
 
 
 class SelectNode(InteractiveNode):
     type: Literal["select"]
+    label: Optional[Label] = None
     name: Identifier
     value: Optional[str] = None
     options: List[Option] = Field(min_length=1, max_length=100)
@@ -319,7 +335,7 @@ WebUINode = Annotated[
     ],
     Field(discriminator="type"),
 ]
-for _container in (StackNode, GridNode, TabsNode, CollapsibleNode, DialogNode):
+for _container in (ContainerNode, StackNode, GridNode, TabsNode, CollapsibleNode, DialogNode):
     _container.model_rebuild()
 
 
@@ -363,7 +379,7 @@ class DeclarativePage(Page):
             nodes.append(node)
             if depth > 8:
                 raise ValueError("页面超过 8 层")
-            if isinstance(node, StackNode):
+            if isinstance(node, ContainerNode):
                 pending.extend((child, depth + 1) for child in node.children)
             if isinstance(node, DialogNode):
                 if depth != 1 or node.name in dialogs:
@@ -553,10 +569,14 @@ def load_webui_extension(plugin_dir: str) -> Optional[WebUIExtension]:
             if not isinstance(entry, str) or not entry or len(entry) > 200 or "document" in page:
                 raise ValueError("custom 页面必须通过 entry 读取 HTML，不能内联 document")
             relative = Path(entry)
+            windows_relative = PureWindowsPath(entry)
             if (
                 relative.is_absolute()
                 or relative.anchor
                 or ".." in relative.parts
+                or windows_relative.is_absolute()
+                or windows_relative.anchor
+                or ".." in windows_relative.parts
                 or relative.suffix.lower() != ".html"
             ):
                 raise ValueError("entry 必须是插件内的相对 HTML 路径")

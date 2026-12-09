@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, cast
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
@@ -119,7 +119,7 @@ class _RunnerBoundary:
         startup = self.startups.popleft()
         process = _Process()
         self.spawned.append(process)
-        self.supervisor._runner_process = process
+        self.supervisor._runner_process = cast(Optional[asyncio.subprocess.Process], process)
         self.is_connected = True
         for plugin_id, plugin_type in startup.registered.items():
             await _register(self.supervisor, plugin_id, plugin_type)
@@ -132,20 +132,22 @@ class _RunnerBoundary:
         if method == "plugin.health":
             return request.make_response(payload=self.health.model_dump())
         if method in {"plugin.reload", "plugin.reload_batch", "plugin.unload_batch", "plugin.recover"}:
-            assert self.result is not None
+            result = self.result
+            assert result is not None
             if method == "plugin.recover":
                 self.recovery_calls.append(kwargs["payload"]["plugin_ids"])
-                for plugin_id in self.result.reloaded_plugins:
+                assert isinstance(result, (ReloadPluginResultPayload, ReloadPluginsResultPayload))
+                for plugin_id in result.reloaded_plugins:
                     await _register(
                         self.supervisor, plugin_id, "adapter" if plugin_id.startswith("gateway.") else "extension"
                     )
-            for plugin_id in self.result.unloaded_plugins:
+            for plugin_id in result.unloaded_plugins:
                 payload = UnregisterPluginPayload(plugin_id=plugin_id, reason="test_operator")
                 response = await self.supervisor._handle_unregister_plugin(
                     _request("plugin.unregister_plugin", payload.model_dump())
                 )
                 assert response.error is None
-            return request.make_response(payload=self.result.model_dump())
+            return request.make_response(payload=result.model_dump())
         raise AssertionError(f"Unexpected RPC method: {method}")
 
     def clear_handshake_state(self) -> None:
@@ -184,7 +186,7 @@ def runtime(monkeypatch):
     monkeypatch.setattr(supervisor, "_rpc_server", boundary)
     monkeypatch.setattr(supervisor, "_spawn_runner", boundary.spawn)
     supervisor._running = True
-    supervisor._runner_process = _Process()
+    supervisor._runner_process = cast(Optional[asyncio.subprocess.Process], _Process())
     return supervisor, boundary
 
 
@@ -484,7 +486,7 @@ async def test_start_waits_for_load_round_including_failed_plugins(runtime, monk
     connected = asyncio.Event()
 
     async def spawn_loading_runner() -> None:
-        supervisor._runner_process = _Process()
+        supervisor._runner_process = cast(Optional[asyncio.subprocess.Process], _Process())
         boundary.is_connected = True
         await _register(supervisor, _QQ)
         connected.set()
@@ -652,7 +654,7 @@ async def test_manager_starts_watcher_only_after_runner_load_round(runtime, monk
     )
 
     async def spawn_loading_runner() -> None:
-        supervisor._runner_process = _Process()
+        supervisor._runner_process = cast(Optional[asyncio.subprocess.Process], _Process())
         boundary.is_connected = True
         await _register(supervisor, _QQ)
         connected.set()

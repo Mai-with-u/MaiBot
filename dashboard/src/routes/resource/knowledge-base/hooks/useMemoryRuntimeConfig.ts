@@ -71,22 +71,25 @@ export function useMemoryRuntimeConfig(statusDialogOpen = false): UseMemoryRunti
     refetchInterval: statusDialogOpen ? 5000 : false,
   })
   const [deletingSpaceId, setDeletingSpaceId] = useState<string | null>(null)
-  const deleteVectorSpace = useCallback(async (spaceId: string) => {
-    setDeletingSpaceId(spaceId)
-    try {
-      await deleteMemoryVectorSpace(spaceId)
-      await spacesQuery.refetch()
-      toast({ title: '已删除向量库' })
-    } catch (error) {
-      toast({
-        title: '删除向量库失败',
-        description: error instanceof Error ? error.message : '未知错误',
-        variant: 'destructive',
-      })
-    } finally {
-      setDeletingSpaceId(null)
-    }
-  }, [spacesQuery, toast])
+  const deleteVectorSpace = useCallback(
+    async (spaceId: string) => {
+      setDeletingSpaceId(spaceId)
+      try {
+        await deleteMemoryVectorSpace(spaceId)
+        await spacesQuery.refetch()
+        toast({ title: '已删除向量库' })
+      } catch (error) {
+        toast({
+          title: '删除向量库失败',
+          description: error instanceof Error ? error.message : '未知错误',
+          variant: 'destructive',
+        })
+      } finally {
+        setDeletingSpaceId(null)
+      }
+    },
+    [spacesQuery, toast]
+  )
 
   // 运行时配置：服务于概览区/图谱，默认即拉取（沿用原页面初始化时加载、非懒加载的时机）
   const runtimeQuery = useQuery({

@@ -1,6 +1,8 @@
 from contextlib import contextmanager
+from typing import Protocol, cast
 
 from pydantic import ValidationError
+from sqlalchemy import Table
 from sqlmodel import Session, SQLModel, create_engine
 
 import pytest
@@ -9,6 +11,10 @@ from src.common.database.database_model import ChatSession, Individual, PersonIn
 from src.plugins.built_in.qq_official_adapter.plugin import QQOfficialAdapterPlugin
 from src.plugins.built_in.qq_official_adapter.settings import AdapterSettings
 from src.webui.routers.chat import routes
+
+
+class _SQLModelTable(Protocol):
+    __table__: Table
 
 
 def test_target_schema_and_legacy_configuration():
@@ -36,11 +42,19 @@ def test_invalid_target_rejected(target):
 
 def test_target_search_includes_users_without_private_sessions(monkeypatch):
     engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine, tables=[Individual.__table__, PersonInfo.__table__, ChatSession.__table__])
+    SQLModel.metadata.create_all(engine, tables=[
+        cast(_SQLModelTable, Individual).__table__,
+        cast(_SQLModelTable, PersonInfo).__table__,
+        cast(_SQLModelTable, ChatSession).__table__,
+    ])
     with Session(engine) as session:
         session.add(PersonInfo(person_id="person", platform="qq", user_id="user-openid", user_nickname="群成员"))
-        session.add(ChatSession(session_id="group-1", platform="qq", group_id="group-openid", group_name="测试群"))
-        session.add(ChatSession(session_id="group-2", platform="qq", group_id="group-openid", group_name="测试群"))
+        session.add(ChatSession(
+            session_id="group-1", platform="qq", user_id=None, group_id="group-openid", group_name="测试群",
+        ))
+        session.add(ChatSession(
+            session_id="group-2", platform="qq", user_id=None, group_id="group-openid", group_name="测试群",
+        ))
         session.commit()
     @contextmanager
     def isolated_session():
@@ -49,6 +63,8 @@ def test_target_search_includes_users_without_private_sessions(monkeypatch):
     monkeypatch.setattr(routes, "get_db_session", isolated_session)
     result = routes.search_config_targets("user", "qq", "群成员", 50)
     assert result["targets"] == [{"platform": "qq", "type": "user", "id": "user-openid", "name": "群成员"}]
-    assert len(routes.search_config_targets("group", "qq", "测试群", 50)["targets"]) == 1
+    group_targets = routes.search_config_targets("group", "qq", "测试群", 50)["targets"]
+    assert isinstance(group_targets, list)
+    assert len(group_targets) == 1
     assert routes.search_config_targets("user", "telegram", "", 50)["targets"] == []
     engine.dispose()

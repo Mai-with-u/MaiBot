@@ -54,9 +54,7 @@ function createItem(itemId: string, text: string): ContextItemSnapshot {
   }
 }
 
-function createTrace(
-  overrides: Partial<GenerationTraceSnapshot> = {}
-): GenerationTraceSnapshot {
+function createTrace(overrides: Partial<GenerationTraceSnapshot> = {}): GenerationTraceSnapshot {
   return {
     provider: 'openai',
     endpoint: 'https://api.openai.com/v1/responses',
@@ -111,9 +109,7 @@ describe('GenerationTraceCard', () => {
     expect(screen.getByText('resp-123')).toBeInTheDocument()
     expect(screen.getByText('Provider：openai')).toBeInTheDocument()
     expect(screen.getByText('模型：gpt-4.1')).toBeInTheDocument()
-    expect(
-      screen.getByText('Endpoint：https://api.openai.com/v1/responses')
-    ).toBeInTheDocument()
+    expect(screen.getByText('Endpoint：https://api.openai.com/v1/responses')).toBeInTheDocument()
     expect(screen.getByText('Token：10 + 20 = 30')).toBeInTheDocument()
     expect(screen.getByText('缓存：命中 4 / 未命中 6')).toBeInTheDocument()
     expect(screen.getByText('output_item_ids: out-1, out-2')).toBeInTheDocument()
@@ -447,5 +443,75 @@ describe('GenerationAttemptTimeline', () => {
       />
     )
     expect(screen.queryByText('实际请求差异')).not.toBeInTheDocument()
+  })
+
+  it('历史多轮快照缺失时展示提示并隐藏实际请求差异', () => {
+    const refItem = createItem('ref-1', '参考内容')
+    const diffItem = createItem('att-item-1', '看起来有差异')
+
+    render(
+      <GenerationAttemptTimeline
+        attempts={[
+          createAttempt({
+            attempt_id: 'att-legacy-1',
+            content_missing: true,
+            request_items: [diffItem],
+          }),
+          createAttempt({
+            attempt_id: 'att-legacy-2',
+            provider_attempt: 2,
+            content_missing: true,
+            request_items: [diffItem],
+          }),
+        ]}
+        referenceRequestItems={[refItem]}
+      />
+    )
+
+    expect(
+      screen.getAllByText(
+        '历史多轮调用记录未保存当轮独立的请求与输出快照，以下对比基准已回退为最终结果。'
+      )
+    ).toHaveLength(2)
+    expect(screen.queryByText('实际请求差异')).not.toBeInTheDocument()
+  })
+
+  it('多轮调用保留各自独立输出与 Trace 并展示实际请求差异', () => {
+    const shared = createItem('shared-1', '共同上下文')
+    const round1Extra = createItem('round-1-extra', '第一轮请求')
+    const round2Extra = createItem('round-2-extra', '第二轮重生成约束')
+
+    render(
+      <GenerationAttemptTimeline
+        attempts={[
+          createAttempt({
+            attempt_id: 'att-round-1',
+            provider_attempt: 1,
+            request_items: [shared, round1Extra],
+            output_items: [createItem('out-1', '第一轮输出')],
+            trace: createTrace({ response_id: 'resp-round-1' }),
+          }),
+          createAttempt({
+            attempt_id: 'att-round-2',
+            provider_attempt: 2,
+            request_items: [shared, round2Extra],
+            output_items: [createItem('out-2', '第二轮输出')],
+            trace: createTrace({ response_id: 'resp-round-2' }),
+          }),
+        ]}
+        referenceRequestItems={[shared, round2Extra]}
+      />
+    )
+
+    expect(
+      screen.queryByText(
+        '历史多轮调用记录未保存当轮独立的请求与输出快照，以下对比基准已回退为最终结果。'
+      )
+    ).not.toBeInTheDocument()
+    expect(screen.getByText('resp-round-1')).toBeInTheDocument()
+    expect(screen.getByText('resp-round-2')).toBeInTheDocument()
+    expect(screen.getByText('实际请求差异')).toBeInTheDocument()
+    expect(screen.getByText('新增或变更 Items：round-1-extra')).toBeInTheDocument()
+    expect(screen.getByText('未进入实际请求的 Items：round-2-extra')).toBeInTheDocument()
   })
 })

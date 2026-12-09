@@ -499,7 +499,7 @@ def _create_model_config_version_id() -> str:
 
 
 def _default_model_config_version_label() -> str:
-    return f"模型配置副本 {time.strftime('%Y-%m-%d %H:%M:%S')}"
+    return f"分工方案 {time.strftime('%Y-%m-%d %H:%M:%S')}"
 
 
 def _default_model_config_archive_label() -> str:
@@ -1538,7 +1538,7 @@ async def activate_model_config_version(version_id: str, request: ModelConfigVer
     """切换当前启用的模型配置文件副本。"""
     active_version = await asyncio.to_thread(_activate_model_config_version, version_id, request)
     if _active_model_config_path() == config_manager.model_config_path.resolve():
-        await config_manager.reload_config(changed_scopes=["model"])
+        await run_on_main_loop(config_manager.reload_config(changed_scopes=["model"]))
     return ModelConfigVersionResponse(version=active_version, message="模型配置副本已切换")
 
 
@@ -1600,6 +1600,16 @@ async def update_desktop_pet_config(section_data: SectionBody):
         config_manager.reload_config(changed_scopes=["bot"], skip_if_unchanged=True)
     ):
         raise HTTPException(status_code=500, detail="桌宠配置已保存，但运行时热重载失败，请检查日志")
+    return result
+
+
+@router.post("/bot/section/emoji")
+async def update_emoji_config(section_data: SectionBody):
+    result = await asyncio.to_thread(update_bot_config_section, "emoji", section_data)
+    if not await run_on_main_loop(
+        config_manager.reload_config(changed_scopes=["bot"], skip_if_unchanged=True)
+    ):
+        raise HTTPException(status_code=500, detail="表情包设置已保存，但运行时重载失败，请检查日志")
     return result
 
 

@@ -278,6 +278,7 @@ async def test_host_service_enforces_invoke_timeout(monkeypatch: pytest.MonkeyPa
             except asyncio.CancelledError:
                 self.cancelled.set()
                 raise
+            raise AssertionError("search_memory 不应正常返回")
 
     kernel = SlowKernel()
     service = _ready_service(kernel)

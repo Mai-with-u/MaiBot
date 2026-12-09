@@ -1,10 +1,13 @@
 """Maisaka 聊天历史视觉占位刷新器。"""
 
-from typing import Awaitable, Callable, Optional
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
-from sqlmodel import select
+from sqlmodel import col, select
 
 import asyncio
+import time
+import weakref
 
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import EmojiComponent, ForwardNodeComponent, ImageComponent
@@ -22,7 +25,27 @@ BuildHistoryMessage = Callable[[SessionMessage, str], Awaitable[Optional[LLMCont
 BuildVisibleText = Callable[[SessionMessage, str], str]
 
 _PLANNER_PENDING_IMAGE_HASHES: set[str] = set()
-_MONITOR_PENDING_IMAGE_REFRESHERS: dict[str, list[Callable[[str], None]]] = {}
+MONITOR_IMAGE_REFRESH_TTL_SECONDS = 600
+_image_recognition_waiters: list[asyncio.Event] = []
+
+
+@dataclass(slots=True)
+class _ImageRecordView:
+    description: str
+    vlm_processed: bool
+    no_file_flag: bool
+
+
+@dataclass(slots=True)
+class _MonitorImageRefreshEntry:
+    runtime_ref: weakref.ReferenceType[Any]
+    message_ref: Optional[weakref.ReferenceType[Any]]
+    message_id: str
+    session_id: str
+    created_at: float
+
+
+_MONITOR_PENDING_IMAGE_REFRESHERS: dict[str, list[_MonitorImageRefreshEntry]] = {}
 
 
 async def refresh_chat_history_visual_placeholders(
@@ -77,22 +100,39 @@ async def refresh_chat_history_visual_placeholders(
     return refreshed_count
 
 
+def subscribe_image_recognition_wake(event: asyncio.Event) -> None:
+    """登记一次识图完成唤醒；完成回调会 set 全部等待者。"""
+
+    _image_recognition_waiters.append(event)
+
+
+def unsubscribe_image_recognition_wake(event: asyncio.Event) -> None:
+    if event in _image_recognition_waiters:
+        _image_recognition_waiters.remove(event)
+
+
+def _signal_image_recognition_waiters() -> None:
+    for event in _image_recognition_waiters:
+        event.set()
+
+
 def has_pending_image_recognition(chat_history: list[LLMContextMessage]) -> bool:
     """判断历史中是否仍有可等待的图片识别任务。"""
 
     if not _is_vlm_task_configured():
         return False
 
-    for history_message in chat_history:
-        if not isinstance(history_message, ContentContextMessage):
-            continue
-
-        components = history_message.media_sequence.components
-
-        if _has_pending_image_component(components):
-            return True
-
-    return False
+    image_components = _collect_history_image_components(chat_history)
+    if not image_components:
+        return False
+    records = _load_image_record_views(
+        [component.binary_hash for component in image_components],
+        ImageType.IMAGE,
+    )
+    return any(
+        _should_refresh_image_component(component) and _image_is_pending(component, records.get(component.binary_hash))
+        for component in image_components
+    )
 
 
 def log_pending_image_recognition_before_text_planner(
@@ -105,15 +145,20 @@ def log_pending_image_recognition_before_text_planner(
     if not _is_vlm_task_configured():
         return 0
 
-    pending_image_hashes: set[str] = set()
-    for history_message in chat_history:
-        if not isinstance(history_message, ContentContextMessage):
-            continue
-
-        components = history_message.media_sequence.components
-
-        pending_image_hashes.update(_collect_pending_image_hashes(components))
-
+    image_components = [
+        component
+        for component in _collect_history_image_components(chat_history)
+        if _should_refresh_image_component(component) and component.binary_hash
+    ]
+    records = _load_image_record_views(
+        [component.binary_hash for component in image_components],
+        ImageType.IMAGE,
+    )
+    pending_image_hashes = {
+        component.binary_hash
+        for component in image_components
+        if _image_is_pending(component, records.get(component.binary_hash))
+    }
     pending_count = len(pending_image_hashes)
     if pending_count <= 0:
         return 0
@@ -133,21 +178,97 @@ def log_tracked_image_recognition_completed(image_hash: str) -> None:
         _PLANNER_PENDING_IMAGE_HASHES.remove(image_hash)
         logger.info(f"非多模态 planner 等待中的图片已完成识别，image_hash={image_hash}")
 
-    refreshers = _MONITOR_PENDING_IMAGE_REFRESHERS.pop(image_hash, [])
-    for refresher in refreshers:
+    now = time.monotonic()
+    entries = _MONITOR_PENDING_IMAGE_REFRESHERS.pop(image_hash, [])
+    for entry in entries:
+        if not _refresh_entry_alive(entry, now):
+            continue
+        runtime = entry.runtime_ref()
+        if runtime is None:
+            continue
+        message = entry.message_ref() if entry.message_ref is not None else None
+        if message is None:
+            message = runtime.find_source_message_by_id(entry.message_id)
+        if message is None:
+            continue
         try:
-            refresher(image_hash)
+            runtime.refresh_monitor_image_placeholder(message, image_hash)
         except Exception as exc:
             logger.debug(f"通知 MaiSaka 监控图片占位刷新失败，image_hash={image_hash}: {exc}")
+    _signal_image_recognition_waiters()
 
 
-def register_monitor_image_placeholder_refresh(image_hash: str, refresher: Callable[[str], None]) -> None:
-    """登记图片识别完成后的监控消息刷新回调。"""
+def register_monitor_image_placeholder_refresh(
+    image_hash: str,
+    runtime: object,
+    message_id: str,
+    *,
+    session_id: str,
+    message: object | None = None,
+) -> None:
+    """登记图片识别完成后要刷新的运行时；未配置 VLM 时不注册。"""
 
-    if not image_hash:
+    if not image_hash or runtime is None or not str(message_id or "").strip() or not session_id:
         return
+    if not _is_vlm_task_configured():
+        return
+    _prune_monitor_image_refreshers()
+    message_ref: Optional[weakref.ReferenceType[Any]] = None
+    if message is not None:
+        try:
+            message_ref = weakref.ref(message)
+        except TypeError:
+            message_ref = None
+    _MONITOR_PENDING_IMAGE_REFRESHERS.setdefault(image_hash, []).append(
+        _MonitorImageRefreshEntry(
+            runtime_ref=weakref.ref(runtime),
+            message_ref=message_ref,
+            message_id=str(message_id),
+            session_id=session_id,
+            created_at=time.monotonic(),
+        )
+    )
 
-    _MONITOR_PENDING_IMAGE_REFRESHERS.setdefault(image_hash, []).append(refresher)
+
+def unregister_monitor_image_refreshes(session_id: str) -> None:
+    """注销一个会话登记的全部图片刷新条目。"""
+
+    normalized_session_id = str(session_id or "").strip()
+    if not normalized_session_id:
+        return
+    now = time.monotonic()
+    stale_hashes: list[str] = []
+    for image_hash, entries in _MONITOR_PENDING_IMAGE_REFRESHERS.items():
+        kept = [
+            entry
+            for entry in entries
+            if entry.session_id != normalized_session_id and _refresh_entry_alive(entry, now)
+        ]
+        if kept:
+            _MONITOR_PENDING_IMAGE_REFRESHERS[image_hash] = kept
+        else:
+            stale_hashes.append(image_hash)
+    for image_hash in stale_hashes:
+        del _MONITOR_PENDING_IMAGE_REFRESHERS[image_hash]
+
+
+def _refresh_entry_alive(entry: _MonitorImageRefreshEntry, now: float) -> bool:
+    if now - entry.created_at > MONITOR_IMAGE_REFRESH_TTL_SECONDS:
+        return False
+    return entry.runtime_ref() is not None
+
+
+def _prune_monitor_image_refreshers() -> None:
+    now = time.monotonic()
+    stale_hashes: list[str] = []
+    for image_hash, entries in _MONITOR_PENDING_IMAGE_REFRESHERS.items():
+        kept = [entry for entry in entries if _refresh_entry_alive(entry, now)]
+        if kept:
+            _MONITOR_PENDING_IMAGE_REFRESHERS[image_hash] = kept
+        else:
+            stale_hashes.append(image_hash)
+    for image_hash in stale_hashes:
+        del _MONITOR_PENDING_IMAGE_REFRESHERS[image_hash]
 
 
 def _is_vlm_task_configured() -> bool:
@@ -159,74 +280,108 @@ def _is_vlm_task_configured() -> bool:
         return False
 
 
-def _has_pending_image_component(components: list[object]) -> bool:
+def _collect_history_image_components(chat_history: list[LLMContextMessage]) -> list[ImageComponent]:
+    image_components: list[ImageComponent] = []
+    for history_message in chat_history:
+        if not isinstance(history_message, ContentContextMessage):
+            continue
+        _collect_visual_components(history_message.media_sequence.components, image_components, None)
+    return image_components
+
+
+def _collect_visual_components(
+    components: Sequence[object],
+    image_components: Optional[list[ImageComponent]],
+    emoji_components: Optional[list[EmojiComponent]],
+) -> None:
     for component in components:
         if isinstance(component, ImageComponent):
-            if _should_refresh_image_component(component) and _is_image_component_pending(component):
-                return True
+            if image_components is not None:
+                image_components.append(component)
             continue
-
+        if isinstance(component, EmojiComponent):
+            if emoji_components is not None:
+                emoji_components.append(component)
+            continue
         if not isinstance(component, ForwardNodeComponent):
             continue
-
         for forward_component in component.forward_components:
-            if _has_pending_image_component(forward_component.content):
-                return True
-
-    return False
+            _collect_visual_components(forward_component.content, image_components, emoji_components)
 
 
-def _collect_pending_image_hashes(components: list[object]) -> list[str]:
-    pending_image_hashes: list[str] = []
-    for component in components:
-        if isinstance(component, ImageComponent):
-            if _should_refresh_image_component(component) and _is_image_component_pending(component):
-                pending_image_hashes.append(component.binary_hash)
-            continue
-
-        if not isinstance(component, ForwardNodeComponent):
-            continue
-
-        for forward_component in component.forward_components:
-            pending_image_hashes.extend(_collect_pending_image_hashes(forward_component.content))
-
-    return pending_image_hashes
-
-
-def _is_image_component_pending(component: ImageComponent) -> bool:
+def _image_is_pending(component: ImageComponent, view: Optional[_ImageRecordView]) -> bool:
     if not component.binary_hash:
         return False
-    if _is_image_description_pending(component.binary_hash):
+    if view is not None and not view.no_file_flag and not view.vlm_processed:
         return True
-    if component.binary_data and not _lookup_cached_image_description(component.binary_hash):
+    if component.binary_data and not _cached_description(view, require_processed=True):
         return True
     return False
 
 
-def _is_image_description_pending(image_hash: str) -> bool:
-    if not image_hash:
-        return False
+def _cached_description(view: Optional[_ImageRecordView], *, require_processed: bool) -> str:
+    if view is None or view.no_file_flag or not view.description:
+        return ""
+    if require_processed and not view.vlm_processed:
+        return ""
+    return view.description
 
+
+def _load_image_record_views(hashes: list[str], image_type: ImageType) -> dict[str, _ImageRecordView]:
+    unique_hashes = list(dict.fromkeys(image_hash for image_hash in hashes if image_hash))
+    if not unique_hashes:
+        return {}
     try:
-        with get_db_session() as session:
-            statement = select(Images).filter_by(image_hash=image_hash, image_type=ImageType.IMAGE).limit(1)
-            image_record = session.exec(statement).first()
-            if image_record is None or image_record.no_file_flag:
-                return False
-            return not bool(image_record.vlm_processed)
+        with get_db_session(auto_commit=False) as session:
+            statement = select(Images).where(
+                col(Images.image_hash).in_(unique_hashes),
+                Images.image_type == image_type,
+            )
+            views: dict[str, _ImageRecordView] = {}
+            for record in session.exec(statement).all():
+                if not record.image_hash:
+                    continue
+                views[record.image_hash] = _ImageRecordView(
+                    description=str(record.description or "").strip(),
+                    vlm_processed=bool(record.vlm_processed),
+                    no_file_flag=bool(record.no_file_flag),
+                )
+            return views
     except Exception as exc:
-        logger.warning(f"读取图片识别状态失败，image_hash={image_hash}: {exc}")
-        return False
+        logger.warning(f"批量读取图片记录失败，image_type={image_type}: {exc}")
+        return {}
 
 
-def _refresh_pending_visual_components(components: list[object]) -> bool:
+def _refresh_pending_visual_components(components: Sequence[object]) -> bool:
     """用缓存中的描述更新尚未补全文本的图片与表情组件。"""
 
+    image_components: list[ImageComponent] = []
+    emoji_components: list[EmojiComponent] = []
+    _collect_visual_components(components, image_components, emoji_components)
+    image_records = _load_image_record_views(
+        [component.binary_hash for component in image_components if _should_refresh_image_component(component)],
+        ImageType.IMAGE,
+    )
+    emoji_records = _load_image_record_views(
+        [component.binary_hash for component in emoji_components if _should_refresh_emoji_component(component)],
+        ImageType.EMOJI,
+    )
+    return _apply_visual_descriptions(components, image_records, emoji_records)
+
+
+def _apply_visual_descriptions(
+    components: Sequence[object],
+    image_records: dict[str, _ImageRecordView],
+    emoji_records: dict[str, _ImageRecordView],
+) -> bool:
     refreshed = False
     for component in components:
         if isinstance(component, ImageComponent):
             if _should_refresh_image_component(component):
-                image_description = _lookup_cached_image_description(component.binary_hash)
+                image_description = _cached_description(
+                    image_records.get(component.binary_hash),
+                    require_processed=True,
+                )
                 if image_description:
                     component.content = f"[图片：{image_description}]"
                     refreshed = True
@@ -234,7 +389,7 @@ def _refresh_pending_visual_components(components: list[object]) -> bool:
 
         if isinstance(component, EmojiComponent):
             if _should_refresh_emoji_component(component):
-                emoji_description = _lookup_cached_emoji_description(component.binary_hash)
+                emoji_description = _cached_description(emoji_records.get(component.binary_hash), require_processed=False)
                 if emoji_description:
                     component.content = f"[表情包: {emoji_description}]"
                     refreshed = True
@@ -244,7 +399,7 @@ def _refresh_pending_visual_components(components: list[object]) -> bool:
             continue
 
         for forward_component in component.forward_components:
-            if _refresh_pending_visual_components(forward_component.content):
+            if _apply_visual_descriptions(forward_component.content, image_records, emoji_records):
                 refreshed = True
 
     return refreshed
@@ -262,42 +417,3 @@ def _should_refresh_emoji_component(component: EmojiComponent) -> bool:
 
     normalized_content = component.content.strip()
     return not normalized_content or normalized_content == "[表情包]"
-
-
-def _lookup_cached_image_description(image_hash: str) -> str:
-    """从数据库读取已完成的图片描述，不触发新的识图请求。"""
-
-    if not image_hash:
-        return ""
-
-    try:
-        with get_db_session() as session:
-            statement = select(Images).filter_by(image_hash=image_hash, image_type=ImageType.IMAGE).limit(1)
-            if image_record := session.exec(statement).first():
-                if image_record.no_file_flag:
-                    return ""
-                if image_record.vlm_processed and image_record.description:
-                    return str(image_record.description).strip()
-    except Exception as exc:
-        logger.warning(f"读取图片缓存描述失败，image_hash={image_hash}: {exc}")
-
-    return ""
-
-
-def _lookup_cached_emoji_description(emoji_hash: str) -> str:
-    """从数据库读取已完成的表情描述，不触发新的识别请求。"""
-
-    if not emoji_hash:
-        return ""
-
-    try:
-        with get_db_session() as session:
-            statement = select(Images).filter_by(image_hash=emoji_hash, image_type=ImageType.EMOJI).limit(1)
-            if image_record := session.exec(statement).first():
-                if image_record.no_file_flag or not image_record.description:
-                    return ""
-                return str(image_record.description).strip()
-    except Exception as exc:
-        logger.warning(f"读取表情缓存描述失败，emoji_hash={emoji_hash}: {exc}")
-
-    return ""

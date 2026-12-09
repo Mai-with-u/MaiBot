@@ -142,7 +142,9 @@ describe('NestedKeyValueEditor 增删改', () => {
 
   it('嵌套对象中的同层重复键会标出完整路径', () => {
     const onChange = vi.fn()
-    render(<NestedKeyValueEditor value={{ config: { first: 'a', second: 'b' } }} onChange={onChange} />)
+    render(
+      <NestedKeyValueEditor value={{ config: { first: 'a', second: 'b' } }} onChange={onChange} />
+    )
 
     fireEvent.change(screen.getByDisplayValue('second'), { target: { value: 'first' } })
 
@@ -278,7 +280,9 @@ describe('NestedKeyValueEditor 外部 value 同步', () => {
     expect(screen.getByDisplayValue('x')).toBeInTheDocument()
     // 之前那行空键名的草稿行已被外部值覆盖
     expect(
-      screen.getAllByPlaceholderText('key').filter((el) => el instanceof HTMLInputElement && el.value === '')
+      screen
+        .getAllByPlaceholderText('key')
+        .filter((el) => el instanceof HTMLInputElement && el.value === '')
     ).toHaveLength(0)
   })
 })
@@ -375,12 +379,7 @@ describe('NestedKeyValueEditor 深层结构与其余分支', () => {
 
   it('渲染数组内对象与嵌套数组，并在修改后按类型递归序列化', () => {
     const onChange = vi.fn()
-    render(
-      <NestedKeyValueEditor
-        value={{ arr: ['x', { b: 2 }, ['y']] }}
-        onChange={onChange}
-      />
-    )
+    render(<NestedKeyValueEditor value={{ arr: ['x', { b: 2 }, ['y']] }} onChange={onChange} />)
     expect(screen.getByDisplayValue('x')).toBeInTheDocument()
     expect(screen.getByDisplayValue('b')).toBeInTheDocument()
     expect(screen.getByDisplayValue('y')).toBeInTheDocument()
@@ -420,10 +419,7 @@ describe('NestedKeyValueEditor 深层结构与其余分支', () => {
   it('向嵌套对象添加子项并命名后写入深层载荷', () => {
     const onChange = vi.fn()
     render(
-      <NestedKeyValueEditor
-        value={{ outer: { inner: { a: 1 }, sib: 'x' } }}
-        onChange={onChange}
-      />
+      <NestedKeyValueEditor value={{ outer: { inner: { a: 1 }, sib: 'x' } }} onChange={onChange} />
     )
     fireEvent.click(within(getRowOfKey('inner')).getByTitle('添加子项'))
     expect(onChange).toHaveBeenLastCalledWith({ outer: { inner: { a: 1 }, sib: 'x' } })
@@ -442,10 +438,7 @@ describe('NestedKeyValueEditor 深层结构与其余分支', () => {
   it('折叠嵌套容器只隐藏其子行，不触发 onChange', () => {
     const onChange = vi.fn()
     render(
-      <NestedKeyValueEditor
-        value={{ outer: { inner: { a: 1 }, sib: 'x' } }}
-        onChange={onChange}
-      />
+      <NestedKeyValueEditor value={{ outer: { inner: { a: 1 }, sib: 'x' } }} onChange={onChange} />
     )
     expect(screen.getByDisplayValue('a')).toBeInTheDocument()
 

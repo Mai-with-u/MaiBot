@@ -1,0 +1,65 @@
+# 按变更目录自动为 PR 贴模块标签（actions/labeler@v5 格式）
+
+area:maisaka:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/maisaka/**
+          - src/chat/**
+          - src/llm_models/**
+          - pytests/maisaka/**
+          - pytests/llm_models/**
+
+area:webui:
+  - changed-files:
+      - any-glob-to-any-file:
+          - dashboard/**
+          - src/webui/**
+          - pytests/webui/**
+
+area:memory:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/A_memorix/**
+          - src/services/memory_service.py
+          - src/services/memory_flow_service.py
+          - src/webui/routers/memory.py
+          - pytests/A_memorix_test/**
+
+area:plugin:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/plugin_runtime/**
+          - src/plugin_market/**
+          - src/plugins/**
+          - pytests/plugin_runtime/**
+
+area:pet:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/desktop_pet/**
+          - pet-clients/**
+
+area:i18n:
+  - changed-files:
+      - any-glob-to-any-file:
+          - prompts/**
+          - locales/**
+          - dashboard/src/i18n/**
+          - crowdin.yml
+
+area:ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - .github/**
+          - Dockerfile
+          - docker-compose.yml
+          - pyproject.toml
+          - requirements.txt
+          - pyrightconfig.json
+          - .pre-commit-config.yaml
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - docs/**
+          - "**/*.md"

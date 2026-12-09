@@ -1,5 +1,5 @@
 import { type KeyboardEvent, type ReactNode, useId, useMemo, useState } from 'react'
-import { Check, ChevronDown, Loader2, RefreshCw } from 'lucide-react'
+import { Check, ChevronsUpDown, Loader2, RefreshCw } from 'lucide-react'
 
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
@@ -51,8 +51,10 @@ export function ComboboxInput({
   const filtered = useMemo(() => {
     const keyword = (query ?? '').trim().toLowerCase()
     if (!options || !keyword) return options ?? []
-    return options.filter((option) =>
-      option.value.toLowerCase().includes(keyword) || option.description?.toLowerCase().includes(keyword)
+    return options.filter(
+      (option) =>
+        option.value.toLowerCase().includes(keyword) ||
+        option.description?.toLowerCase().includes(keyword)
     )
   }, [options, query])
 
@@ -76,7 +78,9 @@ export function ComboboxInput({
         return
       }
       const step = event.key === 'ArrowDown' ? 1 : -1
-      setActiveIndex((index) => filtered.length === 0 ? -1 : (index + step + filtered.length) % filtered.length)
+      setActiveIndex((index) =>
+        filtered.length === 0 ? -1 : (index + step + filtered.length) % filtered.length
+      )
     } else if (event.key === 'Enter' && open && activeIndex >= 0 && filtered[activeIndex]) {
       event.preventDefault()
       select(filtered[activeIndex])
@@ -103,7 +107,10 @@ export function ComboboxInput({
             aria-invalid={invalid || undefined}
             autoComplete="off"
             placeholder={placeholder}
-            className={cn(hasList && 'pr-10', invalid && 'border-destructive focus-visible:ring-destructive')}
+            className={cn(
+              hasList && 'pr-10',
+              invalid && 'border-destructive focus-visible:ring-destructive'
+            )}
             onChange={(event) => {
               onValueChange(event.target.value)
               setQuery(event.target.value)
@@ -118,10 +125,17 @@ export function ComboboxInput({
               tabIndex={-1}
               aria-label={open ? '收起列表' : '展开列表'}
               data-combobox-toggle="true"
-              className="absolute inset-y-0 right-0 flex w-9 items-center justify-center text-muted-foreground hover:text-foreground"
+              className="group text-muted-foreground hover:text-foreground absolute inset-y-0 right-0 flex w-9 items-center justify-center"
               onClick={() => (open ? setOpen(false) : openList(false))}
             >
-              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ChevronDown className="h-4 w-4" />}
+              {loading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <ChevronsUpDown
+                  strokeWidth={1.75}
+                  className="text-muted-foreground/70 group-hover:text-foreground/80 size-3.5 shrink-0 transition-colors"
+                />
+              )}
             </button>
           )}
         </div>
@@ -133,49 +147,55 @@ export function ComboboxInput({
         // 焦点留在输入框里，边看列表边打字。
         onOpenAutoFocus={(event) => event.preventDefault()}
         onInteractOutside={(event) => {
-          if ((event.target as HTMLElement | null)?.closest?.('[data-combobox-input]')) event.preventDefault()
+          if ((event.target as HTMLElement | null)?.closest?.('[data-combobox-input]'))
+            event.preventDefault()
         }}
       >
         <div id={listId} role="listbox" className="max-h-72 overflow-y-auto">
           {loading && (
-            <p className="flex items-center gap-2 px-2 py-3 text-sm text-muted-foreground">
+            <p className="text-muted-foreground flex items-center gap-2 px-2 py-3 text-sm">
               <Loader2 className="h-4 w-4 animate-spin" />
               正在获取列表…
             </p>
           )}
-          {!loading && error && <p className="px-2 py-3 text-xs text-destructive">{error}</p>}
+          {!loading && error && <p className="text-destructive px-2 py-3 text-xs">{error}</p>}
           {!loading && !error && filtered.length === 0 && (
-            <p className="px-2 py-3 text-xs text-muted-foreground">{emptyText}</p>
+            <p className="text-muted-foreground px-2 py-3 text-xs">{emptyText}</p>
           )}
-          {!loading && filtered.map((option, index) => (
-            <div
-              key={option.value}
-              id={`${listId}-${index}`}
-              role="option"
-              aria-selected={option.value === value}
-              data-highlighted={index === activeIndex ? '' : undefined}
-              // 键盘焦点始终留在输入框，选项只靠 aria-activedescendant 指向，因此不进 Tab 顺序。
-              tabIndex={-1}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') select(option)
-              }}
-              className="relative flex cursor-pointer select-none flex-col rounded-sm px-2 py-1.5 pr-8 text-sm data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground hover:bg-accent hover:text-accent-foreground"
-              onMouseEnter={() => setActiveIndex(index)}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => select(option)}
-            >
-              <span className="truncate" title={option.value}>{option.value}</span>
-              {option.description && option.description !== option.value && (
-                <span className="truncate text-xs text-muted-foreground">{option.description}</span>
-              )}
-              {option.value === value && <Check className="absolute top-2 right-2 h-4 w-4" />}
-            </div>
-          ))}
+          {!loading &&
+            filtered.map((option, index) => (
+              <div
+                key={option.value}
+                id={`${listId}-${index}`}
+                role="option"
+                aria-selected={option.value === value}
+                data-highlighted={index === activeIndex ? '' : undefined}
+                // 键盘焦点始终留在输入框，选项只靠 aria-activedescendant 指向，因此不进 Tab 顺序。
+                tabIndex={-1}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') select(option)
+                }}
+                className="data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground hover:bg-accent hover:text-accent-foreground relative flex cursor-pointer flex-col rounded-sm px-2 py-1.5 pr-8 text-sm select-none"
+                onMouseEnter={() => setActiveIndex(index)}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => select(option)}
+              >
+                <span className="truncate" title={option.value}>
+                  {option.value}
+                </span>
+                {option.description && option.description !== option.value && (
+                  <span className="text-muted-foreground truncate text-xs">
+                    {option.description}
+                  </span>
+                )}
+                {option.value === value && <Check className="absolute top-2 right-2 h-4 w-4" />}
+              </div>
+            ))}
         </div>
         {onRefresh && (
           <button
             type="button"
-            className="mt-1 flex w-full items-center gap-2 border-t px-2 pt-2 pb-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50"
+            className="text-muted-foreground hover:text-foreground mt-1 flex w-full items-center gap-2 border-t px-2 pt-2 pb-1 text-xs disabled:opacity-50"
             disabled={loading}
             onMouseDown={(event) => event.preventDefault()}
             onClick={onRefresh}

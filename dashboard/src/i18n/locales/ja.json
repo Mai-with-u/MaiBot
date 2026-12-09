@@ -298,7 +298,10 @@
       "agent": "独立 Agent",
       "localChat": "ローカルチャット",
       "settings": "WebUI 設定"
-    }
+    },
+    "restartConfirmTitle": "MaiBot を再起動",
+    "restartConfirmDescription": "再起動中は接続が一時的に切れ、設定が再読み込みされます。続行しますか？",
+    "restartConfirmAction": "再起動する"
   },
   "statisticsPage": {
     "title": "詳細統計データ",
@@ -705,7 +708,7 @@
       "newVirtual": "仮想身份チャットを作成",
       "observedAvatarAlt": "{{name}}のアバター",
       "observedBadge": "観察",
-      "observedChats": "麦麦のチャットストリーム",
+      "observedChats": "{{name}}のチャットストリーム",
       "openSettings": "{{name}}のチャット設定を開く",
       "online": "オンライン",
       "searchPlaceholder": "チャットを検索…",
@@ -737,7 +740,12 @@
       "user": "ユーザーを選択"
     },
     "media": {
-      "audioUnsupported": "お使いのブラウザは音声再生に対応していません",
+      "playVoice": "音声を再生",
+      "pauseVoice": "音声を一時停止",
+      "voiceProgress": "再生位置",
+      "voiceOptions": "音声メッセージのオプション",
+      "playbackSpeed": "再生速度",
+      "voicePlaybackFailed": "この音声を再生できません",
       "emoji": "絵文字",
       "face": "[表情:{{data}}]",
       "file": "[ファイル: {{data}}]",
@@ -1164,7 +1172,7 @@
       "buildTool": "ビルドツール",
       "openSourceThanks": "使用オープンソースライブラリ",
       "openSourceLicense": "オープンソースライセンス",
-      "openSourceDesc": "このプロジェクトは GitHub で公開されています。Star ⭐ でサポートしてください！",
+      "openSourceDesc": "このプロジェクトは GitHub で公開されています。Star でサポートしてください！",
       "visitGitHub": "GitHub へ進む",
       "appDesc": "MaiBot のモダンな Web 管理インターフェース",
       "maimaiCore": "MaiBot コア",
@@ -1644,19 +1652,19 @@
   "restart": {
     "preparing": "再起動を準備中",
     "preparingDesc": "再起動リクエストを送信中...",
-    "preparingTip": "🔄 MaiBot の再起動を準備中...",
+    "preparingTip": "MaiBot の再起動を準備中...",
     "restarting": "MaiBot を再起動中",
     "restartingDesc": "しばらくお待ちください、MaiBot が再起動中です...",
-    "restartingTip": "🔄 設定を保存しました、メインプロセスを再起動中...",
+    "restartingTip": "設定を保存しました、メインプロセスを再起動中...",
     "checking": "サービス状態を確認中",
     "checkingDesc": "サービスの回復を待機中... ({{current}}/{{max}})",
-    "checkingTip": "⏳ サービスの回復を待機中、ページを閉じないでください...",
+    "checkingTip": "サービスの回復を待機中、ページを閉じないでください...",
     "success": "再起動成功",
     "successDesc": "ログインページにリダイレクト中...",
-    "successTip": "✅ 設定が適用されました、サービスは正常に動作しています",
+    "successTip": "設定が適用されました、サービスは正常に動作しています",
     "failed": "再起動タイムアウト",
     "failedDesc": "サービスが予定時間内に回復しませんでした",
-    "failedTip": "⚠️ 長時間応答がない場合は、手動で再起動してください",
+    "failedTip": "長時間応答がない場合は、手動で再起動してください",
     "refreshPage": "ページを更新",
     "retryCheck": "再試行",
     "elapsed": "経過時間:"
@@ -2430,7 +2438,7 @@
       },
       "talkValue": {
         "title": "グループ確認頻度",
-        "content": "デバウンス後のメッセージを Planner が確認する基本確率です。返信確率ではありません。起動後は内部頻度を実行ごとに 1/16 消費し、ゼロになると終了して 16 回の判定で回復します。"
+        "content": "通常のグループメッセージをまとめて受け取るたびに、この確率で思考を開始します。開始後は終了または待機まで思考を続けます。待機中にメッセージが届いたときも、タイマーが満了したときも、その時点の確率で思考を再開するか判定します。タイマー満了時の判定は一度だけです。"
       },
       "plugins": {
         "title": "プラグインマーケット",

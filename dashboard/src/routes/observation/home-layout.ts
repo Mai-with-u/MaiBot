@@ -93,7 +93,9 @@ export function loadHomeLayout(): HomeLayout {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return cloneLayout(DEFAULT_HOME_LAYOUT)
-    const parsed = JSON.parse(raw) as Partial<Record<HomeZone, unknown>> & { petDismissed?: unknown }
+    const parsed = JSON.parse(raw) as Partial<Record<HomeZone, unknown>> & {
+      petDismissed?: unknown
+    }
     const seen = new Set<HomeCardId>()
     const pick = (zone: HomeZone): HomeCardSlot[] => {
       const list = Array.isArray(parsed[zone]) ? (parsed[zone] as unknown[]) : []
@@ -173,8 +175,9 @@ export function visibleStatsSlots(layout: HomeLayout, petEnabled: boolean): Home
   if (petEnabled || !pet) return layout.stats
   const autoThirds =
     pet.span === 4 &&
-    layout.stats.filter((slot) => (slot.id === 'requests' || slot.id === 'tokens') && slot.span === 4)
-      .length === 2
+    layout.stats.filter(
+      (slot) => (slot.id === 'requests' || slot.id === 'tokens') && slot.span === 4
+    ).length === 2
   return layout.stats
     .filter((slot) => slot.id !== 'pet')
     .map((slot) =>

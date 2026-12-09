@@ -1,10 +1,13 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from typing import cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from src.chat.message_receive.message import SessionMessage
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.platform_io.types import RouteKey
+from src.plugin_runtime.host.message_gateway import MessageGateway
 from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor, _MessageGatewayRuntimeState
 from src.plugin_runtime.protocol.envelope import Envelope, MessageType
@@ -28,7 +31,7 @@ def _inbound(message, metadata=None):
     state = _MessageGatewayRuntimeState(ready=True, platform="qq", account_id="bot-1", scope="connection-1")
     gateway = SimpleNamespace(platform="qq", full_name="adapter:gateway")
     route = PluginRunnerSupervisor._build_inbound_route_key(
-        None, gateway, state, message, metadata or {}
+        cast(PluginRunnerSupervisor, None), gateway, state, message, metadata or {},
     )
     assert state.account_id == "bot-1"
     assert state.scope == "connection-1"
@@ -41,8 +44,8 @@ def test_formal_identity_roundtrip_and_old_fields_cannot_override():
     internal = PluginMessageUtils._build_session_message_from_dict(message)
     assert RouteKeyFactory.from_session_message(internal) == RouteKey("qq", "bot-1")
     serialized = PluginMessageUtils._session_message_to_dict(internal)
-    assert serialized["account_id"] == "bot-1"
-    assert serialized["scope"] is None
+    assert serialized.get("account_id") == "bot-1"
+    assert serialized.get("scope") is None
     restored = type(internal).from_db_instance(internal.to_db_instance())
     assert (restored.account_id, restored.scope) == ("bot-1", None)
 
@@ -103,9 +106,9 @@ async def test_route_rpc_does_not_discover_accounts(monkeypatch):
     )
     state = _MessageGatewayRuntimeState(ready=True, platform="qq", account_id="bot-1")
     supervisor._message_gateway_states = {"adapter": {"gateway": state}}
-    supervisor._message_gateway = SimpleNamespace(
+    supervisor._message_gateway = cast(MessageGateway, SimpleNamespace(
         build_session_message=PluginMessageUtils._build_session_message_from_dict
-    )
+    ))
     monkeypatch.setattr(supervisor, "_resolve_message_gateway_entry", lambda *_: gateway)
     monkeypatch.setattr(supervisor, "_evaluate_inbound_adapter_policy", lambda *_: {})
     discovery = AsyncMock()
@@ -123,3 +126,29 @@ async def test_route_rpc_does_not_discover_accounts(monkeypatch):
     internal = manager.accept_inbound.call_args.args[0].session_message
     assert internal.account_id == "bot-1"
     assert internal.message_info.additional_config == {}
+
+
+def test_real_platform_message_still_updates_private_contact_identity(monkeypatch):
+    from src.chat.message_receive.chat_manager import BotChatSession, ChatManager
+    from src.common.utils.utils_session import SessionUtils
+
+    manager = ChatManager()
+    monkeypatch.setattr(manager, "_save_session", Mock())
+    session_id = SessionUtils.calculate_session_id("qq", user_id="12345", account_id="98765")
+    session = BotChatSession(session_id, "qq", user_id="12345", user_nickname="旧昵称", account_id="98765")
+    manager.sessions[session.session_id] = session
+    message = SimpleNamespace(
+        platform="qq",
+        account_id="98765",
+        scope=None,
+        session_id="",
+        message_info=SimpleNamespace(
+            group_info=None,
+            user_info=SimpleNamespace(user_id="12345", user_nickname="新昵称", user_cardname="新名片"),
+        ),
+    )
+
+    manager.register_message(cast(SessionMessage, message))
+
+    assert session.user_nickname == "新昵称"
+    assert session.user_cardname == "新名片"

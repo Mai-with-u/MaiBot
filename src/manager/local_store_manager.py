@@ -1,9 +1,11 @@
 from pathlib import Path
 from typing import TypeAlias
 
+import atexit
 import json
 import os
 import tempfile
+import threading
 
 from src.common.logger import get_logger
 
@@ -25,29 +27,39 @@ class LocalStoreManager:
     def __init__(self, local_store_path: str | None = None):
         """初始化本地存储路径并加载已有数据。"""
         self.file_path = local_store_path or LOCAL_STORE_FILE_PATH
-        self.store = {}
+        self.store: dict[str, LocalStoreValue] = {}
+        self._lock = threading.RLock()
+        self._debounce_timer: threading.Timer | None = None
+        self._write_generation = 0
         self.load_local_store()
 
     def __getitem__(self, item: str) -> LocalStoreValue | None:
         """获取本地存储数据"""
-        return self.store.get(item)
+        with self._lock:
+            return self.store.get(item)
 
     def __setitem__(self, key: str, value: LocalStoreValue):
         """设置本地存储数据"""
-        self.store[key] = value
-        self.save_local_store()
+        with self._lock:
+            self.store[key] = value
+            self._schedule_save()
 
     def __delitem__(self, key: str):
         """删除本地存储数据"""
-        if key in self.store:
-            del self.store[key]
-            self.save_local_store()
-        else:
+        with self._lock:
+            if key not in self.store:
+                missing = True
+            else:
+                del self.store[key]
+                missing = False
+                self._schedule_save()
+        if missing:
             logger.warning(f"尝试删除不存在的键: {key}")
 
     def __contains__(self, item: str) -> bool:
         """检查本地存储数据是否存在"""
-        return item in self.store
+        with self._lock:
+            return item in self.store
 
     def load_local_store(self) -> None:
         """加载本地存储数据"""
@@ -78,8 +90,37 @@ class LocalStoreManager:
 
     def save_local_store(self):
         """保存本地存储数据"""
-        logger.debug(f"保存本地存储数据: {self.file_path}")
-        self._write_store_atomically(Path(self.file_path), self.store)
+        self.flush()
+
+    def _schedule_save(self) -> None:
+        """1 秒内的连续修改合并为一次落盘。调用方需已持有锁。"""
+        self._write_generation += 1
+        generation = self._write_generation
+        if self._debounce_timer is not None:
+            self._debounce_timer.cancel()
+        timer = threading.Timer(1.0, self._debounced_write, args=(generation,))
+        timer.daemon = True
+        self._debounce_timer = timer
+        timer.start()
+
+    def _debounced_write(self, generation: int) -> None:
+        with self._lock:
+            if generation != self._write_generation:
+                return
+            self._debounce_timer = None
+            logger.debug(f"保存本地存储数据: {self.file_path}")
+            self._write_store_atomically(Path(self.file_path), self.store)
+
+    def flush(self) -> None:
+        """立即原子落盘，供退出和测试使用。"""
+        with self._lock:
+            self._write_generation += 1
+            timer = self._debounce_timer
+            self._debounce_timer = None
+            if timer is not None:
+                timer.cancel()
+            logger.debug(f"保存本地存储数据: {self.file_path}")
+            self._write_store_atomically(Path(self.file_path), self.store)
 
     def _write_store_atomically(self, file_path: Path, store: dict[str, LocalStoreValue]) -> None:
         """将本地存储写入临时文件后原子替换目标文件。"""
@@ -95,8 +136,7 @@ class LocalStoreManager:
                 delete=False,
             ) as temp_file:
                 temp_file_path = temp_file.name
-                json.dump(store, temp_file, ensure_ascii=False, indent=4)
-                temp_file.write("\n")
+                json.dump(store, temp_file, ensure_ascii=False, separators=(",", ":"))
             os.replace(temp_file_path, file_path)
         finally:
             if temp_file_path and os.path.exists(temp_file_path):
@@ -124,3 +164,4 @@ class LocalStoreManager:
 
 
 local_storage = LocalStoreManager("data/local_store.json")  # 全局单例化
+atexit.register(local_storage.flush)

@@ -7,7 +7,6 @@ import {
   type VersionCompatibilityResult,
 } from '@/lib/version-compatibility-api'
 
-
 const HITOKOTO_SETTINGS_STORAGE_KEY = 'maibot-home-hitokoto-settings-v1'
 const HITOKOTO_INDEX_STORAGE_KEY = 'maibot-home-hitokoto-index-v1'
 const HITOKOTO_REQUEST_TIMEOUT_MS = 8000

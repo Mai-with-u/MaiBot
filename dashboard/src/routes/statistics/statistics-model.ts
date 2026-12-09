@@ -103,7 +103,9 @@ export function relativeChange(current: number, previous: number | undefined): n
 
 export function getOrderedPeriods(periods: DetailedStatisticsPeriod[]): DetailedStatisticsPeriod[] {
   const order = new Map<string, number>(PERIOD_KEYS.map((key, index) => [key, index]))
-  return [...periods].sort((left, right) => (order.get(left.key) ?? 99) - (order.get(right.key) ?? 99))
+  return [...periods].sort(
+    (left, right) => (order.get(left.key) ?? 99) - (order.get(right.key) ?? 99)
+  )
 }
 
 export interface RankedItem {
@@ -148,8 +150,11 @@ export function rankWithOther(
   return { items, total, otherCount: rest.length, zeroCount: entries.length - positive.length }
 }
 
-export function failureRate(row: Pick<DetailedStatisticsBreakdown, 'attempt_count' | 'failure_count'>) {
-  if (row.attempt_count === null || row.failure_count === null || row.attempt_count === 0) return null
+export function failureRate(
+  row: Pick<DetailedStatisticsBreakdown, 'attempt_count' | 'failure_count'>
+) {
+  if (row.attempt_count === null || row.failure_count === null || row.attempt_count === 0)
+    return null
   return row.failure_count / row.attempt_count
 }
 
@@ -222,7 +227,9 @@ export function buildInsights({ period, locale }: InsightContext): Insight[] {
 
   // 失败集中：单个模型贡献三成以上失败
   const totalFailures = period.reliability.failure_count
-  const mostFailures = [...period.reliability.by_model].sort((a, b) => b.failure_count - a.failure_count)[0]
+  const mostFailures = [...period.reliability.by_model].sort(
+    (a, b) => b.failure_count - a.failure_count
+  )[0]
   if (mostFailures && totalFailures > 0 && mostFailures.failure_count / totalFailures >= 0.3) {
     insights.push({
       id: 'failure-share',
@@ -281,7 +288,9 @@ export function buildInsights({ period, locale }: InsightContext): Insight[] {
   if (averageUnit !== null && averageUnit > 0) {
     const priciest = models
       .map((row) => ({ row, unit: costPerMillionTokens(row.total_cost, row.total_tokens) }))
-      .filter((entry): entry is { row: DetailedStatisticsBreakdown; unit: number } => entry.unit !== null)
+      .filter(
+        (entry): entry is { row: DetailedStatisticsBreakdown; unit: number } => entry.unit !== null
+      )
       .sort((a, b) => b.unit - a.unit)[0]
     if (priciest && priciest.unit / averageUnit >= 5) {
       insights.push({

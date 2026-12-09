@@ -72,15 +72,25 @@
   background-color: var(--retro-rust);
   color: hsl(var(--primary-foreground));
 }
-:root[data-dashboard-style='future-retro']
-  :is(.dashboard-button--ghost, .dashboard-button--link) {
+:root[data-dashboard-style='future-retro'] :is(.dashboard-button--ghost, .dashboard-button--link) {
   border: 0;
 }
 
 /* 仅扩大公共小控件的触控区域，不占用标签页和菜单项的伪元素。 */
 @media (pointer: coarse) {
-  :is([data-dashboard-checkbox='true'], [data-dashboard-switch='true'], [data-dashboard-slider-thumb='true']) { position: relative; }
-  :is([data-dashboard-checkbox='true'], [data-dashboard-switch='true'], [data-dashboard-slider-thumb='true'], [data-time-range-handle='true'])::before {
+  :is(
+    [data-dashboard-checkbox='true'],
+    [data-dashboard-switch='true'],
+    [data-dashboard-slider-thumb='true']
+  ) {
+    position: relative;
+  }
+  :is(
+    [data-dashboard-checkbox='true'],
+    [data-dashboard-switch='true'],
+    [data-dashboard-slider-thumb='true'],
+    [data-time-range-handle='true']
+  )::before {
     content: '';
     position: absolute;
     inset: 50% auto auto 50%;
@@ -89,7 +99,9 @@
     height: max(100%, 44px);
   }
 }
-[data-dashboard-segmented-meter='true'][data-separated='true'] > span + span { border-left: 1px solid var(--surface-data-bg); }
+[data-dashboard-segmented-meter='true'][data-separated='true'] > span + span {
+  border-left: 1px solid var(--surface-data-bg);
+}
 :root[data-dashboard-style='millennium'] [data-dashboard-segmented-meter='true'] {
   background: var(--mil-meter-track);
   border: 2px solid var(--mil-line);

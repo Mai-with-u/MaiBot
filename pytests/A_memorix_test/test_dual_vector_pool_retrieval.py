@@ -1,17 +1,20 @@
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional, cast
 
 import numpy as np
 import pytest
 
+from src.A_memorix.core.embedding import EmbeddingAPIAdapter
 from src.A_memorix.core.retrieval import (
     DualPathRetriever,
     DualPathRetrieverConfig,
     RetrievalResult,
     SparseBM25Config,
+    SparseBM25Index,
     VectorPoolsConfig,
 )
+from src.A_memorix.core.storage import GraphStore, MetadataStore, VectorStore
 
 
 class _FakeVectorStore:
@@ -112,12 +115,35 @@ class _FakeSparseIndex:
         return []
 
 
+def _dual_path_retriever(
+    *,
+    vector_store: Any,
+    paragraph_vector_store: Any,
+    graph_vector_store: Any,
+    graph_store: Any,
+    metadata_store: Any,
+    embedding_manager: Any,
+    config: DualPathRetrieverConfig,
+    sparse_index: Any = None,
+) -> DualPathRetriever:
+    return DualPathRetriever(
+        vector_store=cast(Optional[VectorStore], vector_store),
+        graph_store=cast(Optional[GraphStore], graph_store),
+        metadata_store=cast(MetadataStore, metadata_store),
+        embedding_manager=cast(Optional[EmbeddingAPIAdapter], embedding_manager),
+        sparse_index=cast(Optional[SparseBM25Index], sparse_index),
+        config=config,
+        paragraph_vector_store=cast(Optional[VectorStore], paragraph_vector_store),
+        graph_vector_store=cast(Optional[VectorStore], graph_vector_store),
+    )
+
+
 @pytest.mark.asyncio
 async def test_dual_vector_pool_maps_graph_hits_to_paragraph_evidence() -> None:
     paragraph_store = _FakeVectorStore(["p-direct"], [0.9])
     graph_store = _FakeVectorStore(["relation:r-1", "entity:e-1"], [0.8, 0.7])
     metadata_store = _FakeMetadataStore()
-    retriever = DualPathRetriever(
+    retriever = _dual_path_retriever(
         vector_store=paragraph_store,
         paragraph_vector_store=paragraph_store,
         graph_vector_store=graph_store,
@@ -178,7 +204,7 @@ async def test_dual_graph_evidence_truncates_by_score_after_type_normalization()
             "e-high-c": ["p-high-c"],
         }
     )
-    retriever = DualPathRetriever(
+    retriever = _dual_path_retriever(
         vector_store=paragraph_store,
         paragraph_vector_store=paragraph_store,
         graph_vector_store=graph_store,
@@ -223,7 +249,7 @@ async def test_dual_vector_pool_auto_sparse_uses_semantic_score(
     paragraph_store = _FakeVectorStore(["p-direct"], [semantic_score])
     graph_store = _FakeVectorStore([], [])
     sparse_index = _FakeSparseIndex()
-    retriever = DualPathRetriever(
+    retriever = _dual_path_retriever(
         vector_store=paragraph_store,
         paragraph_vector_store=paragraph_store,
         graph_vector_store=graph_store,
@@ -291,7 +317,7 @@ def test_graph_evidence_grounding_factor(
 
 def _build_graph_reliability_retriever() -> DualPathRetriever:
     paragraph_store = _FakeVectorStore([], [])
-    return DualPathRetriever(
+    return _dual_path_retriever(
         vector_store=paragraph_store,
         paragraph_vector_store=paragraph_store,
         graph_vector_store=paragraph_store,

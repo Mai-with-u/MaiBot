@@ -103,7 +103,7 @@ final class PetRuntime {
         if (source.role.equals("auth")) {
             if (source != auth || !trusted(Uri.parse(source.getUrl())) || !command.equals("transport_message") || !nonce.equals(payload.optString("nonce")))
                 throw new SecurityException("远端页面无权调用本机能力");
-            remote(payload.getJSONObject("payload")); reply.finish(null, null); return;
+            reply.finish(remote(payload.getJSONObject("payload")), null); return;
         }
         if (source != pet && source != records) throw new SecurityException("窗口已关闭");
         switch (command) {
@@ -156,12 +156,12 @@ final class PetRuntime {
         }
         reply.finish(result, null);
     }
-    private void remote(JSONObject payload) throws Exception {
+    private Object remote(JSONObject payload) throws Exception {
         switch (payload.getString("type")) {
-            case "ready": connected = false; break;
+            case "ready": connected = false; return J.obj("tryToken", false, "forceToken", false);
             case "authenticated":
                 if (!Uri.parse(auth.getUrl()).getPath().equals(Uri.parse(server + "/api/host/desktop-pet/session").getPath())) {
-                    auth.loadUrl(server + "/api/host/desktop-pet/session"); return;
+                    auth.loadUrl(server + "/api/host/desktop-pet/session"); return null;
                 }
                 bots = payload.getJSONArray("bots"); authenticated = true;
                 CookieManager.getInstance().flush();
@@ -185,26 +185,28 @@ final class PetRuntime {
                 String id = payload.getString("id"); JSONObject action = payload.getJSONObject("command");
                 String type = action.getString("type");
                 if (type.equals("capture_screen") || type.equals("sample_screen") || type.equals("applications")) {
-                    transport("commandResult", J.arr(id, null, "Android 版未启用屏幕读取或应用监测")); return;
+                    transport("commandResult", J.arr(id, null, "Android 版未启用屏幕读取或应用监测")); return null;
                 }
-                if (!petReady || service == null) { transport("commandResult", J.arr(id, null, "悬浮桌宠未启动")); return; }
+                if (!petReady || service == null) { transport("commandResult", J.arr(id, null, "悬浮桌宠未启动")); return null; }
                 if (type.equals("hide") || type.equals("show")) {
                     boolean show = type.equals("show"); service.setVisible(show); action = J.obj("type", "visibility", "visible", show);
                 }
                 PetWebView target = type.equals("exploration_tasks") && action.optString("request_id").startsWith("records:") ? records : pet;
-                if (target == null) { transport("commandResult", J.arr(id, new JSONObject(), null)); return; }
+                if (target == null) { transport("commandResult", J.arr(id, new JSONObject(), null)); return null; }
                 dispatch(target, id, action, true); break;
             }
             default: throw new IllegalArgumentException("未知传输消息");
         }
+        return null;
     }
     void dispatch(PetWebView target, String id, JSONObject command, boolean ack) {
         if (ack) {
             pageCommands.put(id, target.role);
             String generation = nonce;
+            long timeoutMs = "skin".equals(command.optString("type")) && command.optBoolean("skin_assets") ? 24000L : 15000L;
             handler.postDelayed(() -> {
                 if (nonce.equals(generation) && pageCommands.remove(id) != null) transport("commandResult", J.arr(id, null, "桌宠页面响应超时"));
-            }, 15000);
+            }, timeoutMs);
         }
         target.evaluateJavascript("window.__desktopPetDispatch(" + J.obj("id", id, "command", command) + ");", null);
     }

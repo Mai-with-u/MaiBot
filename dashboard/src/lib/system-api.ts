@@ -230,6 +230,7 @@ export interface LocalCacheCleanupResult {
   removed_files: number
   removed_bytes: number
   removed_records: number
+  removed_by_table?: Record<string, number>
   vacuumed: boolean
   database_size_before: number | null
   database_size_after: number | null
@@ -240,6 +241,11 @@ export type LocalCacheCleanupTarget = 'images' | 'emoji' | 'log_files' | 'databa
 export type DatabaseCleanupMode = 'all' | 'older_than_days'
 export type DatabaseCleanupTable = string
 export type LogCleanupTable = DatabaseCleanupTable
+
+export interface DatabaseCleanupPreviewResult {
+  total_records: number
+  per_table: Record<string, number>
+}
 
 export interface LocalCacheDatabaseVacuumResult {
   success: boolean
@@ -324,6 +330,23 @@ export async function cleanupLocalCache(
     },
     errorMessage: '清理本地缓存失败',
   })
+}
+
+export async function previewLocalCacheDatabaseCleanup(
+  tables: DatabaseCleanupTable[],
+  options: { database_mode?: DatabaseCleanupMode; older_than_days?: number } = {}
+): Promise<DatabaseCleanupPreviewResult> {
+  return backendApi.post<DatabaseCleanupPreviewResult>(
+    '/api/webui/system/local-cache/database/cleanup-preview',
+    {
+      body: {
+        tables,
+        database_mode: options.database_mode ?? 'all',
+        older_than_days: options.older_than_days ?? null,
+      },
+      errorMessage: '预览数据库清理失败',
+    }
+  )
 }
 
 export async function getLocalCacheImages(params: {

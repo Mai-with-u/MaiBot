@@ -7,8 +7,10 @@ export function isNapcatAdapter(plugin: PluginInfo): boolean {
   try {
     const url = new URL(repository)
     // 仅匹配独立 NapCat 适配器，避免误伤支持 NapCat 的 SnowLuma。
-    return ['github.com', 'cnb.cool'].includes(url.hostname.toLowerCase())
-      && /^\/(?:mai-with-u|maim-with-u)\/maibot-napcat-adapter(?:\.git)?\/?$/i.test(url.pathname)
+    return (
+      ['github.com', 'cnb.cool'].includes(url.hostname.toLowerCase()) &&
+      /^\/(?:mai-with-u|maim-with-u)\/maibot-napcat-adapter(?:\.git)?\/?$/i.test(url.pathname)
+    )
   } catch {
     return false
   }
@@ -55,8 +57,10 @@ export function mergeInstalledPluginInfo(
   marketPlugins: PluginInfo[],
   installed: InstalledPlugin[]
 ): PluginInfo[] {
-  const mergedData: PluginInfo[] = marketPlugins.map(plugin => {
-    const installedPlugin = installed.find(item => item.id === plugin.id || item.manifest.id === plugin.id)
+  const mergedData: PluginInfo[] = marketPlugins.map((plugin) => {
+    const installedPlugin = installed.find(
+      (item) => item.id === plugin.id || item.manifest.id === plugin.id
+    )
 
     return {
       ...plugin,
@@ -70,7 +74,10 @@ export function mergeInstalledPluginInfo(
   for (const installedPlugin of installed) {
     const installedManifestId = installedPlugin.manifest?.id
     const existsInMarket = mergedData.some(
-      p => p.id === installedPlugin.id || p.id === installedManifestId || p.manifest?.id === installedPlugin.id
+      (p) =>
+        p.id === installedPlugin.id ||
+        p.id === installedManifestId ||
+        p.manifest?.id === installedPlugin.id
     )
     if (!existsInMarket && installedPlugin.manifest) {
       // 添加本地安装但不在市场的插件，资料与详情页使用同一份转换。

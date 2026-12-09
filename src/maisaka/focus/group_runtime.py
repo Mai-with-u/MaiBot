@@ -8,6 +8,7 @@ from html import escape
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set, Tuple
 
 import asyncio
+import contextlib
 import time
 import uuid
 
@@ -27,22 +28,34 @@ from src.llm_models.exceptions import (
 )
 from src.llm_models.payload_content.context_item import FunctionCallItem
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
+from src.maisaka.context.compaction import ContextSummaryMessage, build_context_summary
+from src.maisaka.context.history import build_prefixed_message_sequence, build_session_message_visible_text
 from src.maisaka.context.messages import (
+    ComplexSessionMessage,
     ContentContextMessage,
     InternalContextMessage,
     LLMContextMessage,
     ModelOutputContextMessage,
     ReferenceMessage,
     SessionBackedMessage,
-    ToolResultMessage,
     ToolResultMediaMessage,
+    ToolResultMessage,
+    contains_complex_message,
 )
-from src.maisaka.context.compaction import ContextSummaryMessage, build_context_summary
+from src.maisaka.context.planner_messages import build_planner_user_prefix_from_session_message
 from src.maisaka.context.post_processor import process_chat_history_after_cycle
+from src.maisaka.display.stage_status_board import remove_stage_status, update_stage_status
 from src.maisaka.mode_policy import build_consecutive_wait_reminders
 from src.maisaka.monitor.events import emit_flow_step, emit_planner_snapshot, emit_session_start
-from src.maisaka.display.stage_status_board import remove_stage_status, update_stage_status
 from src.maisaka.tool_result_condenser import condense_tool_result, should_condense_tool_result
+from src.maisaka.visual.chat_history_refresher import (
+    has_pending_image_recognition,
+    log_pending_image_recognition_before_text_planner,
+    refresh_chat_history_visual_placeholders,
+    subscribe_image_recognition_wake,
+    unsubscribe_image_recognition_wake,
+)
+from src.maisaka.visual.mode_utils import resolve_enable_visual_planner
 
 from .context import FocusCheckpointStore, FocusContextEntry
 from .tools import FocusToolRouter
@@ -51,7 +64,15 @@ if TYPE_CHECKING:
     from src.maisaka.runtime import MaisakaHeartFlowChatting
 
 logger = get_logger("maisaka_focus")
+_CHECKPOINT_DEBOUNCE_SECONDS = 2.0
 MAX_SEEN_MESSAGES = 20000
+_AgentState = Literal["running", "wait", "stop"]
+
+
+def _runtime_agent_state(state: str) -> _AgentState:
+    if state == "running" or state == "wait" or state == "stop":
+        return state
+    raise ValueError(f"未知的 Focus 运行状态: {state}")
 
 
 class FocusChatLoopService(MaisakaChatLoopService):
@@ -93,6 +114,7 @@ class FocusGroupRuntime:
         self._checkpoint_lock = asyncio.Lock()
         self._checkpoint_task: Optional[asyncio.Task] = None
         self._checkpoint_dirty = False
+        self._checkpoint_force = asyncio.Event()
 
     @property
     def monitor_id(self) -> str:
@@ -195,12 +217,15 @@ class FocusGroupRuntime:
                 if isinstance(message, ModelOutputContextMessage):
                     for call in message.tool_calls:
                         if call.call_id not in completed:
+                            logical_turn_id = message.output_item.meta.logical_turn_id
+                            if logical_turn_id is None:
+                                raise ValueError(f"工具结果必须具有 logical_turn_id: {call.call_id}")
                             entry.messages.append(
                                 ToolResultMessage(
                                     content="运行进程在工具批次中断；此调用的完成状态需要核实，禁止自动重放。",
                                     timestamp=datetime.now(),
                                     tool_call_id=call.call_id,
-                                    logical_turn_id=message.output_item.meta.logical_turn_id,
+                                    logical_turn_id=logical_turn_id,
                                     tool_name=call.func_name,
                                     success=False,
                                     metadata={"execution_state": "unknown"},
@@ -277,7 +302,7 @@ class FocusGroupRuntime:
             self._finish_wait(f"{runtime.session_name} 收到 @")
         # 所有成员输入统一进入下一次快照；@ 只负责提前结束整组等待。
         self._event.set()
-        await self.checkpoint()
+        self._schedule_checkpoint()
         self._ensure_worker()
 
     def _remember(self, session_id: str, message_id: str) -> bool:
@@ -291,9 +316,12 @@ class FocusGroupRuntime:
 
     def _queue_entry(self, session_id: str, message: LLMContextMessage) -> None:
         self._sequence += 1
-        inputs = (
-            {session_id: [(self._sequence, message.message_id)]} if isinstance(message, SessionBackedMessage) else {}
-        )
+        inputs: Dict[str, List[Tuple[int, str]]] = {}
+        if isinstance(message, SessionBackedMessage):
+            message_id = message.message_id
+            if not message_id:
+                raise ValueError("真实 IM 上下文缺少消息编号")
+            inputs = {session_id: [(self._sequence, message_id)]}
         self._pending.append(
             FocusContextEntry(
                 [message],
@@ -361,9 +389,21 @@ class FocusGroupRuntime:
 
     async def _flush_callbacks(self) -> None:
         try:
-            while self._checkpoint_dirty:
-                self._checkpoint_dirty = False
+            while True:
+                if not self._checkpoint_dirty:
+                    return
+                while self._checkpoint_dirty:
+                    self._checkpoint_dirty = False
+                    try:
+                        await asyncio.wait_for(self._checkpoint_force.wait(), _CHECKPOINT_DEBOUNCE_SECONDS)
+                    except asyncio.TimeoutError:
+                        pass
+                    else:
+                        self._checkpoint_force.clear()
+                        break
                 await self.checkpoint()
+        except asyncio.CancelledError:
+            raise
         except Exception:
             self._state = "failed"
             self._generation += 1
@@ -385,7 +425,9 @@ class FocusGroupRuntime:
             self._state = agent_state
         self._publish_monitor_stage(stage, detail)
         for runtime in self.members.values():
-            runtime._agent_state = runtime._STATE_STOP if self.state == "failed" else self.state
+            runtime._agent_state = (
+                runtime._STATE_STOP if self.state == "failed" else _runtime_agent_state(self.state)
+            )
             # Planner 阶段只属于组级流，成员展示归属，避免看起来各自运行一轮规划。
             runtime._update_stage_status(
                 "失败" if self.state == "failed" else "Focus 共享",
@@ -399,6 +441,113 @@ class FocusGroupRuntime:
         self._pending.clear()
         self.entries.extend(self._sent)
         self._sent.clear()
+
+    async def _build_entry_history_message(
+        self,
+        message: SessionMessage,
+        source_kind: str,
+    ) -> Optional[LLMContextMessage]:
+        """按消息所属成员重建历史消息；成员已退出共享组时保持 Focus 前缀格式回退。"""
+        member = self.members.get(message.session_id)
+        if member is not None:
+            return await member._reasoning_engine._build_history_message(message, source_kind=source_kind)
+
+        visible_text = self._build_entry_visible_text(message, source_kind)
+        planner_prefix = build_planner_user_prefix_from_session_message(
+            message,
+            include_chat_id=True,
+            is_self_message=source_kind == "guided_reply",
+        )
+        if contains_complex_message(message.raw_message):
+            return ComplexSessionMessage.from_complex_session_message(
+                message,
+                planner_prefix=planner_prefix,
+                visible_text=visible_text,
+                source_kind=source_kind,
+            )
+        prefixed_sequence = build_prefixed_message_sequence(message.raw_message, planner_prefix)
+        if not prefixed_sequence.components:
+            return None
+        return SessionBackedMessage.from_session_message(
+            message,
+            raw_message=prefixed_sequence,
+            visible_text=visible_text,
+            source_kind=source_kind,
+        )
+
+    def _build_entry_visible_text(self, message: SessionMessage, source_kind: str) -> str:
+        member = self.members.get(message.session_id)
+        if member is not None:
+            return member._reasoning_engine._build_legacy_visible_text(
+                message,
+                message.raw_message,
+                source_kind=source_kind,
+            )
+        return build_session_message_visible_text(
+            message,
+            message.raw_message,
+            include_reply_components=source_kind != "guided_reply",
+        )
+
+    async def _refresh_visual_placeholders_once(self) -> int:
+        """刷新共享时间线及成员上下文中已完成识图的视觉占位文本。"""
+        refreshed_count = 0
+        for entry in self.entries:
+            refreshed_count += await refresh_chat_history_visual_placeholders(
+                chat_history=entry.messages,
+                build_history_message=self._build_entry_history_message,
+                build_visible_text=self._build_entry_visible_text,
+            )
+        if refreshed_count > 0:
+            for member in self.members.values():
+                await member._reasoning_engine._refresh_chat_history_visual_placeholders_once(member._chat_history)
+            self._schedule_checkpoint()
+        return refreshed_count
+
+    @staticmethod
+    def _resolve_image_recognition_wait_seconds() -> float:
+        if resolve_enable_visual_planner():
+            return 0.0
+        try:
+            wait_seconds = float(global_config.visual.wait_image_recognize_max_time)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, wait_seconds)
+
+    async def _refresh_visual_placeholders(self) -> int:
+        """进入共享规划前刷新视觉占位，并在纯文本规划模式下按预算等待待完成的 VLM 识图。"""
+        refreshed_count = await self._refresh_visual_placeholders_once()
+        wait_seconds = self._resolve_image_recognition_wait_seconds()
+        if wait_seconds <= 0:
+            return refreshed_count
+
+        if not await asyncio.to_thread(has_pending_image_recognition, self.history):
+            return refreshed_count
+
+        self._set_stage("等待识图", "等待组内图片识别完成后进入共享规划")
+        wake_event = asyncio.Event()
+        subscribe_image_recognition_wake(wake_event)
+        deadline = time.monotonic() + wait_seconds
+        try:
+            while not self._closed:
+                if not await asyncio.to_thread(has_pending_image_recognition, self.history):
+                    break
+                remaining_seconds = deadline - time.monotonic()
+                if remaining_seconds <= 0:
+                    break
+                wake_event.clear()
+                if not await asyncio.to_thread(has_pending_image_recognition, self.history):
+                    break
+                try:
+                    await asyncio.wait_for(wake_event.wait(), timeout=remaining_seconds)
+                except TimeoutError:
+                    break
+                refreshed_count += await self._refresh_visual_placeholders_once()
+        finally:
+            unsubscribe_image_recognition_wake(wake_event)
+
+        refreshed_count += await self._refresh_visual_placeholders_once()
+        return refreshed_count
 
     def _roster(self) -> str:
         chats = []
@@ -512,15 +661,25 @@ class FocusGroupRuntime:
             if self._closed or self._wait_until is not None:
                 return
             self._take_pending_inputs()
+            await self._refresh_visual_placeholders()
             await self._compact()
             await self.tools.refresh()
             generation = self._generation
             references = await self._build_references()
             # 整理参考信息期间到达的所有输入也接入本次请求；请求发出后使用固定快照。
+            had_late_inputs = bool(self._pending or self._sent)
             self._take_pending_inputs()
+            if had_late_inputs:
+                await self._refresh_visual_placeholders()
             related = set(self.members)
             covered = [(sid, sequence) for entry in self.entries for sid, sequence in entry.progress.items()]
             history = self.history
+            if not resolve_enable_visual_planner():
+                await asyncio.to_thread(
+                    log_pending_image_recognition_before_text_planner,
+                    history,
+                    log_prefix=f"[{self.monitor_name}]",
+                )
             self._cycle += 1
             logical_turn_id = uuid.uuid4().hex
             self._set_stage("Planner", f"汇合 {len(self.members)} 个聊天，等待模型响应")
@@ -608,7 +767,7 @@ class FocusGroupRuntime:
                 profile_message=messages[-1],
                 source_messages=messages,
             )
-            jargon = member._reasoning_engine._refresh_jargon_reference_message()
+            jargon = await member._reasoning_engine._refresh_jargon_reference_message()
             if jargon is not None:
                 injected.append(jargon.processed_plain_text)
             if injected:
@@ -639,6 +798,9 @@ class FocusGroupRuntime:
             runtime = None
             spec = None
             condensed = None
+            invocation = None
+            raw_args = call.args
+            call_args: Dict[str, Any] = raw_args if raw_args is not None else {}
             if paused or generation != self._generation or self._closed:
                 result = ToolExecutionResult(
                     tool_name=call.func_name,
@@ -646,10 +808,10 @@ class FocusGroupRuntime:
                     error_message="本批次已暂停或会话归属已失效，此工具未执行。",
                 )
             else:
-                self._set_stage("工具执行", f"{call.func_name} → {call.args.get('session_id', '')}")
+                self._set_stage("工具执行", f"{call.func_name} → {call_args.get('session_id', '')}")
                 invocation, result, runtime, spec = await self.tools.invoke(
                     call.func_name,
-                    dict(call.args),
+                    dict(call_args),
                     call.call_id,
                     response.content or "",
                 )
@@ -683,12 +845,15 @@ class FocusGroupRuntime:
                 content = runtime._reasoning_engine._build_tool_result_history_content(
                     call, result, condensed_content=condensed
                 )
+            logical_turn_id = call_turns[call.call_id]
+            if logical_turn_id is None:
+                raise ValueError(f"工具结果必须具有 logical_turn_id: {call.call_id}")
             batch.messages.append(
                 ToolResultMessage(
                     content=content or ("工具执行成功。" if result.success else "工具执行失败。"),
                     timestamp=datetime.now(),
                     tool_call_id=call.call_id,
-                    logical_turn_id=call_turns[call.call_id],
+                    logical_turn_id=logical_turn_id,
                     tool_name=call.func_name,
                     success=result.success,
                     metadata=metadata,
@@ -705,8 +870,8 @@ class FocusGroupRuntime:
             item = {
                 "tool_call_id": call.call_id,
                 "tool_name": call.func_name,
-                "tool_args": dict(call.args),
-                "session_id": call.args.get("session_id", ""),
+                "tool_args": dict(call_args),
+                "session_id": call_args.get("session_id", ""),
                 "session_name": runtime.session_name if runtime is not None else "",
                 "success": result.success,
                 "error_message": result.error_message,
@@ -718,7 +883,10 @@ class FocusGroupRuntime:
                 "card": result.metadata.get("monitor_card"),
                 "sub_cards": result.metadata.get("monitor_sub_cards"),
             }
+            self._schedule_checkpoint()
             if runtime is not None:
+                if invocation is None:
+                    raise RuntimeError("工具调用上下文缺失")
                 item.update(
                     runtime._reasoning_engine._build_tool_monitor_result(
                         call,
@@ -730,9 +898,8 @@ class FocusGroupRuntime:
                     )
                 )
                 # 监控仍展示模型实际填写的路由参数，底层 Provider 使用的是剥离后的业务参数。
-                item["tool_args"] = dict(call.args)
+                item["tool_args"] = dict(call_args)
             monitor.append(item)
-            await self.checkpoint()
             if result.success and (result.metadata.get("pause_execution") or result.stop_after_execution):
                 paused = True
             next_call = (
@@ -889,7 +1056,11 @@ class FocusGroupRuntime:
         else:
             # 失败后保留已有有效摘要与进度，不保留本批旧原文或用于恢复它们的输入编号。
             # 即使没有旧摘要，也保留一个仅含水位的条目，避免破坏后续输入进度的确认。
-            summaries = [message for item in old for message in item.messages if isinstance(message, ContextSummaryMessage)]
+            summaries: List[LLMContextMessage] = []
+            for item in old:
+                for message in item.messages:
+                    if isinstance(message, ContextSummaryMessage):
+                        summaries.append(message)
             entry = FocusContextEntry(summaries, related, watermarks=watermarks)
         self.entries[:split] = [entry]
         self._service.planner_request_snapshot = None
@@ -941,6 +1112,10 @@ class FocusGroupRuntime:
         self._closed = True
         await self._cancel_worker()
         remove_stage_status(self.monitor_id)
-        if self._checkpoint_task is not None:
+        self._checkpoint_dirty = True
+        self._checkpoint_force.set()
+        if self._checkpoint_task is None or self._checkpoint_task.done():
+            self._checkpoint_task = asyncio.create_task(self._flush_callbacks())
+        with contextlib.suppress(asyncio.CancelledError):
             await self._checkpoint_task
         await self.checkpoint()

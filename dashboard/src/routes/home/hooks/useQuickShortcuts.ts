@@ -11,7 +11,16 @@
  *   handleRestart / isRestarting / uncheckedCount / onOpenReviewer，hook 负责编排其余全部逻辑。
  * - 插件快捷入口的纯函数 helper（id 编解码、schema 解析等）随 hook 一并下沉。
  */
-import { BookOpen, ClipboardCheck, FileText, HardDrive, MessageSquare, Puzzle, RotateCcw, Settings } from 'lucide-react'
+import {
+  BookOpen,
+  ClipboardCheck,
+  FileText,
+  HardDrive,
+  MessageSquare,
+  Puzzle,
+  RotateCcw,
+  Settings,
+} from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -405,7 +414,15 @@ export function useQuickShortcuts({
       },
       ...pluginShortcuts,
     ],
-    [configShortcuts, handleRestart, isRestarting, onOpenReviewer, pluginShortcuts, t, uncheckedCount]
+    [
+      configShortcuts,
+      handleRestart,
+      isRestarting,
+      onOpenReviewer,
+      pluginShortcuts,
+      t,
+      uncheckedCount,
+    ]
   )
 
   const quickShortcutMap = useMemo(

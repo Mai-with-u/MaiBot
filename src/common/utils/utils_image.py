@@ -90,65 +90,80 @@ class ImageUtils:
             MemoryError: 如果处理过程中内存不足
             Exception: 其他异常
         """
-        with PILImage.open(io.BytesIO(gif_bytes)) as gif_image:
-            if not gif_image.format or gif_image.format.lower() != "gif":
-                logger.error("输入的图片不是有效的GIF格式")
-                raise ValueError("输入的图片不是有效的GIF格式")
-            # --- 流式迭代并选择帧（避免一次性加载所有帧） ---
-            selected_frames: list[PILImage.Image] = []
-            last_selected_frame_np = None
-            frame_index = 0
+        selected_frames: list[PILImage.Image] = []
+        resized_frames: list[PILImage.Image] = []
+        combined_image: Optional[PILImage.Image] = None
+        try:
+            with PILImage.open(io.BytesIO(gif_bytes)) as gif_image:
+                if not gif_image.format or gif_image.format.lower() != "gif":
+                    logger.error("输入的图片不是有效的GIF格式")
+                    raise ValueError("输入的图片不是有效的GIF格式")
+                # 先用 64x64 算 MSE，只把选中的关键帧留到目标高度。
+                last_selected_frame_np = None
+                frame_index = 0
 
-            for frame in ImageSequence.Iterator(gif_image):
-                # 确保是RGB格式方便比较
-                frame_rgb = frame.convert("RGB")
-                frame_np = np.array(frame_rgb, dtype=np.float32)
+                for frame in ImageSequence.Iterator(gif_image):
+                    frame_rgb = frame.convert("RGB")
+                    small = frame_rgb.resize((64, 64))
+                    try:
+                        frame_np = np.array(small, dtype=np.float32, copy=True)
+                    finally:
+                        small.close()
 
-                if frame_index == 0:
-                    selected_frames.append(frame_rgb.copy())
-                    last_selected_frame_np = frame_np
-                else:
-                    # 计算和上一张选中帧的差异（均方误差 MSE）
-                    mse = np.mean((frame_np - last_selected_frame_np) ** 2, dtype=np.float64)
-                    # logger.debug(f"帧 {frame_index} 与上一选中帧的 MSE: {mse}")
-                    if mse > similarity_threshold:
-                        selected_frames.append(frame_rgb.copy())
+                    selected = frame_index == 0
+                    if not selected:
+                        if last_selected_frame_np is None:
+                            raise RuntimeError("GIF 关键帧比较缺少上一帧")
+                        mse = np.mean((frame_np - last_selected_frame_np) ** 2, dtype=np.float64)
+                        selected = bool(mse > similarity_threshold)
+                    if selected:
+                        selected_frames.append(frame_rgb)
                         last_selected_frame_np = frame_np
-                        if len(selected_frames) >= max_frames:
+                        if frame_index != 0 and len(selected_frames) >= max_frames:
+                            frame_index += 1
                             break
-                frame_index += 1
+                    else:
+                        frame_rgb.close()
+                    frame_index += 1
 
-        if not selected_frames:
-            logger.error("未能抽取到任何有效帧")
-            raise ValueError("未能抽取到任何有效帧")
+            if not selected_frames:
+                logger.error("未能抽取到任何有效帧")
+                raise ValueError("未能抽取到任何有效帧")
 
-        # 获取选中的第一帧的尺寸（假设所有帧尺寸一致）
-        frame_width, frame_height = selected_frames[0].size
-        # 防止除以零
-        if frame_height == 0:
-            raise ValueError("帧高度为0，无法计算缩放尺寸")
+            # 获取选中的第一帧的尺寸（假设所有帧尺寸一致）
+            frame_width, frame_height = selected_frames[0].size
+            # 防止除以零
+            if frame_height == 0:
+                raise ValueError("帧高度为0，无法计算缩放尺寸")
 
-        # 计算目标尺寸，保持宽高比
-        target_height = 200  # 固定高度
-        target_width = int((target_height / frame_height) * frame_width)
-        # 宽度也不能是0
-        if target_width == 0:
-            logger.warning(f"计算出的目标宽度为0 (原始尺寸 {frame_width}x{frame_height})，调整为1")
-            target_width = 1
-        # 调整所有选中帧的大小
-        resized_frames = [
-            frame.resize((target_width, target_height), PILImage.Resampling.LANCZOS) for frame in selected_frames
-        ]
+            # 计算目标尺寸，保持宽高比
+            target_height = 200  # 固定高度
+            target_width = int((target_height / frame_height) * frame_width)
+            # 宽度也不能是0
+            if target_width == 0:
+                logger.warning(f"计算出的目标宽度为0 (原始尺寸 {frame_width}x{frame_height})，调整为1")
+                target_width = 1
+            for frame in selected_frames:
+                resized_frames.append(frame.resize((target_width, target_height), PILImage.Resampling.LANCZOS))
+                frame.close()
+            selected_frames.clear()
 
-        # 创建拼接图像
-        total_width = target_width * len(resized_frames)
-        combined_image = PILImage.new("RGB", (total_width, target_height))
-        # 水平拼接图像
-        for idx, frame in enumerate(resized_frames):
-            combined_image.paste(frame, (idx * target_width, 0))
-        buffer = io.BytesIO()
-        combined_image.save(buffer, format="JPEG", quality=85)  # 保存为JPEG
-        return buffer.getvalue()
+            total_width = target_width * len(resized_frames)
+            combined_image = PILImage.new("RGB", (total_width, target_height))
+            for idx, frame in enumerate(resized_frames):
+                combined_image.paste(frame, (idx * target_width, 0))
+                frame.close()
+            resized_frames.clear()
+            buffer = io.BytesIO()
+            combined_image.save(buffer, format="JPEG", quality=85)  # 保存为JPEG
+            return buffer.getvalue()
+        finally:
+            for frame in selected_frames:
+                frame.close()
+            for frame in resized_frames:
+                frame.close()
+            if combined_image is not None:
+                combined_image.close()
 
     @staticmethod
     def compress_image_to_size(image_bytes: bytes, target_size: int) -> bytes:

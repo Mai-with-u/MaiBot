@@ -1,6 +1,7 @@
 from types import SimpleNamespace
+from typing import cast
 
-from src.A_memorix.core.retrieval.dual_path import DualPathRetriever
+from src.A_memorix.core.retrieval.dual_path import DualPathRetriever, DualPathRetrieverConfig
 from src.A_memorix.core.retrieval.pagerank import PersonalizedPageRank
 from src.A_memorix.core.storage.graph_store import GraphStore
 
@@ -8,12 +9,15 @@ from src.A_memorix.core.storage.graph_store import GraphStore
 def _build_retriever(graph_store: GraphStore) -> DualPathRetriever:
     retriever = DualPathRetriever.__new__(DualPathRetriever)
     retriever.graph_store = graph_store
-    retriever.config = SimpleNamespace(
-        ppr_alpha=0.85,
-        ppr_local_enabled=True,
-        ppr_local_max_nodes=256,
-        ppr_local_hops=2,
-        ppr_local_min_graph_nodes=0,
+    retriever.config = cast(
+        DualPathRetrieverConfig,
+        SimpleNamespace(
+            ppr_alpha=0.85,
+            ppr_local_enabled=True,
+            ppr_local_max_nodes=256,
+            ppr_local_hops=2,
+            ppr_local_min_graph_nodes=0,
+        ),
     )
     retriever._ac_matcher = None
     retriever._ac_nodes_count = 0

@@ -82,13 +82,14 @@ def _resolve_path(path_text: str | None) -> Path | None:
         return None
 
 
-def _resolve_cache_image_path(path_text: str | None) -> Path | None:
+def _resolve_cache_image_path(path_text: str | None, image_root: Path | None = None) -> Path | None:
     path = _resolve_path(path_text)
     if path is None or path.suffix.lower() not in _CACHE_IMAGE_EXTENSIONS:
         return None
 
+    root = image_root if image_root is not None else IMAGE_DIR.resolve()
     try:
-        path.relative_to(IMAGE_DIR.resolve())
+        path.relative_to(root)
     except (OSError, RuntimeError, ValueError):
         return None
     return path
@@ -107,23 +108,19 @@ def _cleanup_tracked_image_files(
 ) -> ImageCacheCleanupResult:
     result = ImageCacheCleanupResult()
     processed_records = 0
+    image_root = IMAGE_DIR.resolve()
 
     with get_db_session() as session:
-        statement = select(Images).where(col(Images.image_type) == ImageType.IMAGE)
+        statement = select(Images).where(
+            col(Images.image_type) == ImageType.IMAGE,
+            col(Images.no_file_flag).is_(False),
+        )
         for record in session.exec(statement).yield_per(100):
             if processed_records >= batch_size:
                 break
 
-            cache_path = _resolve_cache_image_path(record.full_path)
+            cache_path = _resolve_cache_image_path(record.full_path, image_root)
             file_exists = _record_file_exists(record)
-
-            if record.no_file_flag:
-                if file_exists:
-                    record.no_file_flag = False
-                    session.add(record)
-                    result.restored_file_flags += 1
-                    processed_records += 1
-                continue
 
             if not file_exists:
                 record.no_file_flag = True
@@ -158,10 +155,11 @@ def _cleanup_tracked_image_files(
 
 def _get_tracked_cache_paths() -> set[Path]:
     paths: set[Path] = set()
+    image_root = IMAGE_DIR.resolve()
     with get_db_session(auto_commit=False) as session:
         statement = select(Images.full_path).where(col(Images.image_type) == ImageType.IMAGE)
         for full_path in session.exec(statement).all():
-            cache_path = _resolve_cache_image_path(full_path)
+            cache_path = _resolve_cache_image_path(full_path, image_root)
             if cache_path is not None:
                 paths.add(cache_path)
     return paths
@@ -174,6 +172,7 @@ def _cleanup_orphan_image_files(*, cutoff_time: datetime, batch_size: int) -> Im
 
     tracked_paths = _get_tracked_cache_paths()
     cutoff_timestamp = cutoff_time.timestamp()
+    image_root = IMAGE_DIR.resolve()
 
     for file_path in IMAGE_DIR.rglob("*"):
         if result.removed_orphan_files >= batch_size:
@@ -183,7 +182,7 @@ def _cleanup_orphan_image_files(*, cutoff_time: datetime, batch_size: int) -> Im
 
         try:
             resolved_path = file_path.resolve()
-            resolved_path.relative_to(IMAGE_DIR.resolve())
+            resolved_path.relative_to(image_root)
             file_stat = file_path.stat()
         except (OSError, RuntimeError, ValueError) as exc:
             logger.warning(f"读取孤立图片缓存文件失败: {file_path}, error={exc}")

@@ -56,9 +56,7 @@ function makeWrapper() {
     createElement(QueryClientProvider, { client: queryClient }, children)
 }
 
-function makeFile(
-  overrides: Partial<MemoryImportFilePayload> = {},
-): MemoryImportFilePayload {
+function makeFile(overrides: Partial<MemoryImportFilePayload> = {}): MemoryImportFilePayload {
   return {
     file_id: 'file-1',
     name: 'alpha.txt',
@@ -79,9 +77,7 @@ function makeFile(
   }
 }
 
-function makeChunk(
-  overrides: Partial<MemoryImportChunkPayload> = {},
-): MemoryImportChunkPayload {
+function makeChunk(overrides: Partial<MemoryImportChunkPayload> = {}): MemoryImportChunkPayload {
   return {
     chunk_id: 'chunk-1',
     index: 0,
@@ -98,9 +94,7 @@ function makeChunk(
   }
 }
 
-function makeTask(
-  overrides: Partial<MemoryImportTaskPayload> = {},
-): MemoryImportTaskPayload {
+function makeTask(overrides: Partial<MemoryImportTaskPayload> = {}): MemoryImportTaskPayload {
   return {
     task_id: 'task-1',
     source: 'webui',
@@ -121,7 +115,7 @@ function makeTask(
 }
 
 function makePlan(
-  overrides: Partial<MemoryCorrectionPlanPayload> = {},
+  overrides: Partial<MemoryCorrectionPlanPayload> = {}
 ): MemoryCorrectionPlanPayload {
   return {
     plan_id: 'plan-1',
@@ -163,7 +157,7 @@ function makePlan(
 }
 
 function makeRuntime(
-  overrides: Partial<MemoryRuntimeConfigPayload> = {},
+  overrides: Partial<MemoryRuntimeConfigPayload> = {}
 ): MemoryRuntimeConfigPayload {
   return {
     success: true,
@@ -187,7 +181,7 @@ function renderQueue(
   options: {
     active?: boolean
     buildRetryOverrides?: () => Record<string, unknown>
-  } = {},
+  } = {}
 ) {
   return renderHook(
     () =>
@@ -195,7 +189,7 @@ function renderQueue(
         active: options.active ?? true,
         buildRetryOverrides: options.buildRetryOverrides,
       }),
-    { wrapper: makeWrapper() },
+    { wrapper: makeWrapper() }
   )
 }
 
@@ -207,7 +201,10 @@ function renderCorrection(options: Partial<UseMemoryCorrectionOptions> = {}) {
   })
 }
 
-async function waitForSelectedTask(result: { current: { selectedImportTaskId: string } }, taskId: string) {
+async function waitForSelectedTask(
+  result: { current: { selectedImportTaskId: string } },
+  taskId: string
+) {
   await waitFor(() => expect(result.current.selectedImportTaskId).toBe(taskId))
 }
 
@@ -218,7 +215,7 @@ async function waitForSelectedPlan(
       selectedPlanLoading: boolean
     }
   },
-  planId: string,
+  planId: string
 ) {
   await waitFor(() => {
     expect(result.current.selectedPlanId).toBe(planId)
@@ -322,7 +319,7 @@ describe('useImportQueue', () => {
         'task-1',
         'file-1',
         0,
-        IMPORT_CHUNK_PAGE_SIZE,
+        IMPORT_CHUNK_PAGE_SIZE
       )
     })
     expect(result.current.selectedImportFileId).toBe('file-1')
@@ -397,10 +394,7 @@ describe('useImportQueue', () => {
     const { result } = renderQueue()
     await waitForSelectedTask(result, 'old-task')
 
-    itemsRef.current = [
-      makeTask({ task_id: 'old-task' }),
-      makeTask({ task_id: 'new-task' }),
-    ]
+    itemsRef.current = [makeTask({ task_id: 'old-task' }), makeTask({ task_id: 'new-task' })]
     await act(async () => {
       await result.current.afterCreated('new-task')
     })
@@ -422,7 +416,7 @@ describe('useImportQueue', () => {
       expect.objectContaining({
         title: '已请求取消任务',
         description: '任务 task-1 正在取消',
-      }),
+      })
     )
   })
 
@@ -444,7 +438,7 @@ describe('useImportQueue', () => {
         title: '取消导入任务失败',
         description: '任务已结束',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -493,7 +487,7 @@ describe('useImportQueue', () => {
       expect.objectContaining({
         title: '重试任务已创建',
         description: '重试任务 retry-task-1 已进入队列',
-      }),
+      })
     )
   })
 
@@ -512,13 +506,13 @@ describe('useImportQueue', () => {
 
     expect(result.current.selectedImportTaskId).toBe('task-1')
     expect(vi.mocked(memoryApi.getMemoryImportTask).mock.calls.length).toBeGreaterThan(
-      detailCallsBefore,
+      detailCallsBefore
     )
     expect(toastMock).toHaveBeenCalledWith(
       expect.objectContaining({
         title: '重试任务已创建',
         description: '失败项已提交重试',
-      }),
+      })
     )
   })
 
@@ -537,7 +531,7 @@ describe('useImportQueue', () => {
         title: '重试失败项失败',
         description: '重试失败项失败',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -562,7 +556,7 @@ describe('useImportQueue', () => {
       'task-1',
       'file-b',
       0,
-      IMPORT_CHUNK_PAGE_SIZE,
+      IMPORT_CHUNK_PAGE_SIZE
     )
   })
 
@@ -574,7 +568,7 @@ describe('useImportQueue', () => {
         total: IMPORT_CHUNK_PAGE_SIZE + 5,
         offset,
         limit: IMPORT_CHUNK_PAGE_SIZE,
-      }),
+      })
     )
     const { result } = renderQueue()
     await waitForSelectedTask(result, 'task-1')
@@ -596,7 +590,7 @@ describe('useImportQueue', () => {
       'task-1',
       'file-1',
       IMPORT_CHUNK_PAGE_SIZE,
-      IMPORT_CHUNK_PAGE_SIZE,
+      IMPORT_CHUNK_PAGE_SIZE
     )
   })
 
@@ -608,7 +602,7 @@ describe('useImportQueue', () => {
         total: IMPORT_CHUNK_PAGE_SIZE + 2,
         offset,
         limit: IMPORT_CHUNK_PAGE_SIZE,
-      }),
+      })
     )
     const { result } = renderQueue()
     await waitForSelectedTask(result, 'task-1')
@@ -617,6 +611,10 @@ describe('useImportQueue', () => {
     })
     expect(result.current.importChunkOffset).toBe(IMPORT_CHUNK_PAGE_SIZE)
     vi.mocked(memoryApi.getMemoryImportTaskChunks).mockClear()
+    vi.mocked(memoryApi.getMemoryImportTasks).mockResolvedValue({
+      success: true,
+      items: [makeTask({ done_chunks: 2, progress: 20, updated_at: 3 })],
+    })
 
     await act(async () => {
       await result.current.refreshImportQueue(true)
@@ -627,8 +625,8 @@ describe('useImportQueue', () => {
         'task-1',
         'file-1',
         IMPORT_CHUNK_PAGE_SIZE,
-        IMPORT_CHUNK_PAGE_SIZE,
-      ),
+        IMPORT_CHUNK_PAGE_SIZE
+      )
     )
   })
 
@@ -678,7 +676,7 @@ describe('useImportQueue', () => {
         expect(result.current.runningImportTasks).toHaveLength(0)
         expect(result.current.recentImportTasks[0]?.status).toBe('completed')
       },
-      { timeout: 1_500 },
+      { timeout: 1_500 }
     )
   })
 
@@ -691,7 +689,7 @@ describe('useImportQueue', () => {
     vi.mocked(memoryApi.getMemoryImportTasks).mockRejectedValue('bad')
     const fallbackView = renderQueue()
     await waitFor(() =>
-      expect(fallbackView.result.current.importErrorText).toBe('刷新导入任务失败'),
+      expect(fallbackView.result.current.importErrorText).toBe('刷新导入任务失败')
     )
   })
 
@@ -710,7 +708,7 @@ describe('useImportQueue', () => {
         title: '刷新导入任务失败',
         description: '二次失败',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -748,7 +746,7 @@ describe('useImportQueue', () => {
       expect.objectContaining({
         title: '加载导入任务详情失败',
         description: '任务不存在了',
-      }),
+      })
     )
   })
 
@@ -780,7 +778,7 @@ describe('useImportQueue', () => {
       expect.objectContaining({
         title: '加载分块详情失败',
         description: '加载分块详情失败',
-      }),
+      })
     )
   })
 })
@@ -828,7 +826,7 @@ describe('useMemoryCorrection', () => {
         plan_id: `plan-${index + 1}`,
         request_text: index === MEMORY_CORRECTION_PAGE_SIZE ? '唯一关键词杭州' : `条目 ${index}`,
         status: index === 0 ? 'executed' : 'awaiting_confirmation',
-      }),
+      })
     )
     vi.mocked(memoryApi.getMemoryCorrectionPlans).mockResolvedValue({
       success: true,
@@ -868,7 +866,7 @@ describe('useMemoryCorrection', () => {
     })
     const missing = renderCorrection()
     await waitFor(() =>
-      expect(missing.result.current.selectedPlanError).toBe('未能加载记忆修正计划详情'),
+      expect(missing.result.current.selectedPlanError).toBe('未能加载记忆修正计划详情')
     )
     missing.unmount()
 
@@ -880,7 +878,7 @@ describe('useMemoryCorrection', () => {
     vi.mocked(memoryApi.getMemoryCorrectionPlan).mockRejectedValue('bad')
     const fallback = renderCorrection()
     await waitFor(() =>
-      expect(fallback.result.current.selectedPlanError).toBe('未能加载记忆修正计划详情'),
+      expect(fallback.result.current.selectedPlanError).toBe('未能加载记忆修正计划详情')
     )
   })
 
@@ -901,9 +899,7 @@ describe('useMemoryCorrection', () => {
       await result.current.submitPreview()
     })
     expect(memoryApi.previewMemoryCorrection).not.toHaveBeenCalled()
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '缺少修正内容' }),
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '缺少修正内容' }))
 
     toastMock.mockClear()
     act(() => result.current.setRequestText('  改城市  '))
@@ -911,9 +907,7 @@ describe('useMemoryCorrection', () => {
       await result.current.submitPreview()
     })
     expect(memoryApi.previewMemoryCorrection).not.toHaveBeenCalled()
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '缺少人物定位信息' }),
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '缺少人物定位信息' }))
   })
 
   it('人物关键词也可通过定位校验，并按配置上限裁剪 candidate limit', async () => {
@@ -952,6 +946,7 @@ describe('useMemoryCorrection', () => {
     await waitFor(() => expect(configured.result.current.candidateLimit).toBe('8'))
     act(() => {
       configured.result.current.setRequestText('改')
+      configured.result.current.setPersonLookupMode('id')
       configured.result.current.setPersonId('p1')
       configured.result.current.setScope('memory')
       configured.result.current.setCandidateLimit('   ')
@@ -960,7 +955,7 @@ describe('useMemoryCorrection', () => {
       await configured.result.current.submitPreview()
     })
     expect(memoryApi.previewMemoryCorrection).toHaveBeenLastCalledWith(
-      expect.objectContaining({ limit: 8, scope: 'memory', person_id: 'p1' }),
+      expect.objectContaining({ limit: 8, scope: 'memory', person_id: 'p1' })
     )
 
     act(() => configured.result.current.setCandidateLimit('not-a-number'))
@@ -968,7 +963,7 @@ describe('useMemoryCorrection', () => {
       await configured.result.current.submitPreview()
     })
     expect(memoryApi.previewMemoryCorrection).toHaveBeenLastCalledWith(
-      expect.objectContaining({ limit: 8 }),
+      expect.objectContaining({ limit: 8 })
     )
     configured.unmount()
 
@@ -976,13 +971,14 @@ describe('useMemoryCorrection', () => {
     await waitFor(() => expect(unconfigured.result.current.candidateLimit).toBe(''))
     act(() => {
       unconfigured.result.current.setRequestText('改')
+      unconfigured.result.current.setPersonLookupMode('id')
       unconfigured.result.current.setPersonId('p1')
     })
     await act(async () => {
       await unconfigured.result.current.submitPreview()
     })
     expect(memoryApi.previewMemoryCorrection).toHaveBeenLastCalledWith(
-      expect.objectContaining({ limit: undefined }),
+      expect.objectContaining({ limit: undefined })
     )
 
     act(() => unconfigured.result.current.setCandidateLimit('3.8'))
@@ -990,7 +986,7 @@ describe('useMemoryCorrection', () => {
       await unconfigured.result.current.submitPreview()
     })
     expect(memoryApi.previewMemoryCorrection).toHaveBeenLastCalledWith(
-      expect.objectContaining({ limit: 3 }),
+      expect.objectContaining({ limit: 3 })
     )
   })
 
@@ -1056,6 +1052,7 @@ describe('useMemoryCorrection', () => {
     await waitForSelectedPlan(result, 'plan-1')
     act(() => {
       result.current.setRequestText('改成杭州')
+      result.current.setPersonLookupMode('id')
       result.current.setPersonId('person-1')
     })
     await act(async () => {
@@ -1070,7 +1067,7 @@ describe('useMemoryCorrection', () => {
       expect.objectContaining({
         title: '已生成记忆修正预览',
         description: '计划 plan-new 等待确认',
-      }),
+      })
     )
     expect(memoryApi.getMemoryCorrectionPlan).toHaveBeenCalledWith('plan-new')
   })
@@ -1093,6 +1090,7 @@ describe('useMemoryCorrection', () => {
     await waitForSelectedPlan(first.result, 'plan-1')
     act(() => {
       first.result.current.setRequestText('改')
+      first.result.current.setPersonLookupMode('id')
       first.result.current.setPersonId('p')
     })
     await act(async () => {
@@ -1113,6 +1111,7 @@ describe('useMemoryCorrection', () => {
     await waitForSelectedPlan(second.result, 'plan-1')
     act(() => {
       second.result.current.setRequestText('改')
+      second.result.current.setPersonLookupMode('id')
       second.result.current.setPersonId('p')
     })
     await act(async () => {
@@ -1121,7 +1120,7 @@ describe('useMemoryCorrection', () => {
     expect(toastMock).toHaveBeenCalledWith(
       expect.objectContaining({
         description: '请检查预览结果后再确认执行',
-      }),
+      })
     )
   })
 
@@ -1134,6 +1133,7 @@ describe('useMemoryCorrection', () => {
     await waitForSelectedPlan(result, 'plan-1')
     act(() => {
       result.current.setRequestText('改')
+      result.current.setPersonLookupMode('id')
       result.current.setPersonId('p')
     })
     await act(async () => {
@@ -1146,7 +1146,7 @@ describe('useMemoryCorrection', () => {
         title: '生成记忆修正预览失败',
         description: '生成记忆修正预览失败',
         variant: 'destructive',
-      }),
+      })
     )
     expect(result.current.previewing).toBe(false)
   })
@@ -1157,6 +1157,7 @@ describe('useMemoryCorrection', () => {
     vi.mocked(memoryApi.getMemoryCorrectionPlan).mockRejectedValue(new Error('同步超时'))
     act(() => {
       result.current.setRequestText('改')
+      result.current.setPersonLookupMode('id')
       result.current.setPersonId('p')
     })
     await act(async () => {
@@ -1168,7 +1169,7 @@ describe('useMemoryCorrection', () => {
         title: '预览已生成，但界面同步失败',
         description: '同步超时',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -1210,7 +1211,7 @@ describe('useMemoryCorrection', () => {
       expect.objectContaining({
         title: '记忆修正已执行',
         description: '计划 plan-1 已写入执行结果',
-      }),
+      })
     )
   })
 
@@ -1230,7 +1231,7 @@ describe('useMemoryCorrection', () => {
       expect.objectContaining({
         title: '执行已完成，但详情同步失败',
         description: '详情丢了',
-      }),
+      })
     )
   })
 
@@ -1245,7 +1246,7 @@ describe('useMemoryCorrection', () => {
       expect.objectContaining({
         title: '执行已完成，但界面同步未完全成功',
         description: '来源刷新失败',
-      }),
+      })
     )
     ok.unmount()
 
@@ -1263,7 +1264,7 @@ describe('useMemoryCorrection', () => {
       expect.objectContaining({
         title: '执行记忆修正失败',
         description: '执行记忆修正失败',
-      }),
+      })
     )
   })
 
@@ -1300,7 +1301,7 @@ describe('useMemoryCorrection', () => {
       expect.objectContaining({
         title: '记忆修正已回滚',
         description: '计划 plan-1 的回滚结果已写入日志',
-      }),
+      })
     )
   })
 
@@ -1320,7 +1321,7 @@ describe('useMemoryCorrection', () => {
       expect.objectContaining({
         title: '回滚已完成，但详情同步失败',
         description: '请手动刷新后确认最新状态',
-      }),
+      })
     )
   })
 
@@ -1344,7 +1345,7 @@ describe('useMemoryCorrection', () => {
       expect.objectContaining({
         title: '回滚已完成，但界面同步未完全成功',
         description: '运行时刷新失败',
-      }),
+      })
     )
     syncFail.unmount()
 
@@ -1362,7 +1363,7 @@ describe('useMemoryCorrection', () => {
       expect.objectContaining({
         title: '回滚记忆修正失败',
         description: '回滚记忆修正失败',
-      }),
+      })
     )
 
     vi.mocked(memoryApi.rollbackMemoryCorrectionPlan).mockRejectedValue('x')
@@ -1374,14 +1375,14 @@ describe('useMemoryCorrection', () => {
       expect.objectContaining({
         title: '回滚记忆修正失败',
         description: '未知错误',
-      }),
+      })
     )
   })
 
   it('initialPlanId 不在列表里时仍保留并尝试拉详情；refreshPlans 会重拉列表', async () => {
     const { result } = renderCorrection({ initialPlanId: 'deep-link-plan' })
     await waitFor(() =>
-      expect(memoryApi.getMemoryCorrectionPlan).toHaveBeenCalledWith('deep-link-plan'),
+      expect(memoryApi.getMemoryCorrectionPlan).toHaveBeenCalledWith('deep-link-plan')
     )
     expect(result.current.selectedPlanId).toBe('deep-link-plan')
     expect(result.current.planSearch).toBe('deep-link-plan')

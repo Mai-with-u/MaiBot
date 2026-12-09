@@ -8,22 +8,53 @@ import type { IndividualDirectoryEntry, PersonInfo } from '@/types/person'
 import { PersonManagementPage } from '../person'
 
 vi.mock('@/lib/person-api', () => ({
-  getIndividualDirectory: vi.fn(), getPersonStats: vi.fn(), getIndividual: vi.fn(),
-  getPersonList: vi.fn(), getPersonDetail: vi.fn(), updatePerson: vi.fn(),
-  deletePerson: vi.fn(), batchDeletePersons: vi.fn(), mergeIndividuals: vi.fn(), previewIndividualMerge: vi.fn(),
+  getIndividualDirectory: vi.fn(),
+  getPersonStats: vi.fn(),
+  getIndividual: vi.fn(),
+  getPersonList: vi.fn(),
+  getPersonDetail: vi.fn(),
+  updatePerson: vi.fn(),
+  deletePerson: vi.fn(),
+  batchDeletePersons: vi.fn(),
+  mergeIndividuals: vi.fn(),
+  previewIndividualMerge: vi.fn(),
 }))
 
 function person(id: number, owner: string, platform: string): PersonInfo {
   return {
-    id, source_person_name: `账号${id}`, person_id: `p${id}`, individual_id: owner, person_name: `账号${id}`, nickname: null,
-    platform, user_id: `100${id}`, is_known: true, group_nick_name: null,
-    know_times: 1, know_since: null, last_know: null,
+    id,
+    source_person_name: `账号${id}`,
+    person_id: `p${id}`,
+    individual_id: owner,
+    person_name: `账号${id}`,
+    nickname: null,
+    platform,
+    user_id: `100${id}`,
+    is_known: true,
+    group_nick_name: null,
+    know_times: 1,
+    know_since: null,
+    last_know: null,
   }
 }
 
 const groups: IndividualDirectoryEntry[] = [
-  { individual_id: 'i1', display_name: '千石', is_known: true, profile_sources: [], member_count: 2, members: [person(1, 'i1', 'qq'), person(2, 'i1', 'telegram')] },
-  { individual_id: 'i2', display_name: '小麦', is_known: true, profile_sources: [], member_count: 1, members: [person(3, 'i2', 'qq')] },
+  {
+    individual_id: 'i1',
+    display_name: '千石',
+    is_known: true,
+    profile_sources: [],
+    member_count: 2,
+    members: [person(1, 'i1', 'qq'), person(2, 'i1', 'telegram')],
+  },
+  {
+    individual_id: 'i2',
+    display_name: '小麦',
+    is_known: true,
+    profile_sources: [],
+    member_count: 1,
+    members: [person(3, 'i2', 'qq')],
+  },
 ]
 
 beforeEach(() => {
@@ -32,27 +63,58 @@ beforeEach(() => {
   Element.prototype.setPointerCapture = () => {}
   Element.prototype.releasePointerCapture = () => {}
   Element.prototype.scrollIntoView = () => {}
-  vi.mocked(api.getPersonStats).mockResolvedValue({ total: 3, individuals: 2, linked_individuals: 1, known: 3, unknown: 0, platforms: { qq: 2, telegram: 1 } })
-  vi.mocked(api.getIndividualDirectory).mockImplementation(async params => {
+  vi.mocked(api.getPersonStats).mockResolvedValue({
+    total: 3,
+    individuals: 2,
+    linked_individuals: 1,
+    known: 3,
+    unknown: 0,
+    platforms: { qq: 2, telegram: 1 },
+  })
+  vi.mocked(api.getIndividualDirectory).mockImplementation(async (params) => {
     const entries = params.search === 'i1' ? groups.slice(0, 1) : groups
-    const data = params.view === 'persons' ? entries.flatMap(entry => entry.members.map(member => ({ ...entry, members: [member] }))) : entries
+    const data =
+      params.view === 'persons'
+        ? entries.flatMap((entry) =>
+            entry.members.map((member) => ({ ...entry, members: [member] }))
+          )
+        : entries
     return { data, total: data.length, page: 1, page_size: 20 }
   })
-  vi.mocked(api.getIndividual).mockImplementation(async id => groups.find(group => group.individual_id === id)!)
+  vi.mocked(api.getIndividual).mockImplementation(
+    async (id) => groups.find((group) => group.individual_id === id)!
+  )
   vi.mocked(api.previewIndividualMerge).mockImplementation(async (target, ids) => ({
-    target_individual_id: target, revision: 'revision-1',
-    profile: { display_name: '千石', is_known: true }, conflicts: ids.length > 1 ? ['display_name'] : [],
-    sources: groups.filter(group => ids.includes(group.individual_id)).map(group => ({ ...group, origins: [] })),
-    members: Object.fromEntries(groups.filter(group => ids.includes(group.individual_id)).flatMap(group => group.members.map(member => [member.person_id, member.individual_id]))),
+    target_individual_id: target,
+    revision: 'revision-1',
+    profile: { display_name: '千石', is_known: true },
+    conflicts: ids.length > 1 ? ['display_name'] : [],
+    sources: groups
+      .filter((group) => ids.includes(group.individual_id))
+      .map((group) => ({ ...group, origins: [] })),
+    members: Object.fromEntries(
+      groups
+        .filter((group) => ids.includes(group.individual_id))
+        .flatMap((group) => group.members.map((member) => [member.person_id, member.individual_id]))
+    ),
   }))
-  vi.mocked(api.mergeIndividuals).mockResolvedValue({ ...groups[0], members: groups.flatMap(group => group.members) })
+  vi.mocked(api.mergeIndividuals).mockResolvedValue({
+    ...groups[0],
+    members: groups.flatMap((group) => group.members),
+  })
 })
 
 afterEach(cleanup)
 
 async function openPage() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
-  render(<QueryClientProvider client={client}><PersonManagementPage /></QueryClientProvider>)
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  render(
+    <QueryClientProvider client={client}>
+      <PersonManagementPage />
+    </QueryClientProvider>
+  )
   await screen.findByText('账号2')
 }
 
@@ -62,9 +124,15 @@ it('默认展示完整成员关系，账号视图可以返回所属个体', asyn
   expect(screen.getByText('telegram')).toBeVisible()
   await userEvent.click(screen.getByRole('tab', { name: '全部账号' }))
   await screen.findAllByRole('button', { name: '2 个账号 · 查看关系' })
-  expect(api.getIndividualDirectory).toHaveBeenLastCalledWith(expect.objectContaining({ view: 'persons' }))
+  expect(api.getIndividualDirectory).toHaveBeenLastCalledWith(
+    expect.objectContaining({ view: 'persons' })
+  )
   await userEvent.click(screen.getAllByRole('button', { name: '2 个账号 · 查看关系' })[0])
-  await waitFor(() => expect(api.getIndividualDirectory).toHaveBeenLastCalledWith(expect.objectContaining({ view: 'individuals', search: 'i1' })))
+  await waitFor(() =>
+    expect(api.getIndividualDirectory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ view: 'individuals', search: 'i1' })
+    )
+  )
   expect(screen.getByRole('textbox', { name: '搜索个体或账号' })).toHaveValue('i1')
 })
 
@@ -79,9 +147,17 @@ it('选择个体后按全部成员提交合并快照，不把个体选择键当�
   await userEvent.click(await screen.findByRole('button', { name: '采用 小麦：小麦' }))
   expect(screen.getByRole('textbox', { name: '人物名称' })).toHaveValue('小麦')
   await userEvent.click(confirm)
-  await waitFor(() => expect(api.mergeIndividuals).toHaveBeenCalledWith(expect.objectContaining({ revision: 'revision-1', members: { p1: 'i1', p2: 'i1', p3: 'i2' } }), { display_name: '小麦', is_known: true }, ['display_name']))
+  await waitFor(() =>
+    expect(api.mergeIndividuals).toHaveBeenCalledWith(
+      expect.objectContaining({
+        revision: 'revision-1',
+        members: { p1: 'i1', p2: 'i1', p3: 'i2' },
+      }),
+      { display_name: '小麦', is_known: true },
+      ['display_name']
+    )
+  )
 })
-
 
 it('人物和账号编辑分别提交共享资料与昵称', async () => {
   vi.mocked(api.getPersonDetail).mockResolvedValue({ ...groups[0].members[0], person_name: '千石' })
@@ -98,15 +174,21 @@ it('人物和账号编辑分别提交共享资料与昵称', async () => {
   expect(screen.queryByRole('textbox', { name: '人物名称' })).not.toBeInTheDocument()
   await userEvent.type(nickname, '平台名字')
   await userEvent.click(screen.getByRole('button', { name: '保存' }))
-  await waitFor(() => expect(api.updatePerson).toHaveBeenLastCalledWith('p1', { nickname: '平台名字' }))
+  await waitFor(() =>
+    expect(api.updatePerson).toHaveBeenLastCalledWith('p1', { nickname: '平台名字' })
+  )
 })
 
 it('账号视图以账号为首列，平台入口只筛选账号', async () => {
   await openPage()
   await userEvent.click(screen.getByRole('tab', { name: '全部账号' }))
-  const headers = screen.getAllByRole('columnheader').map(header => header.textContent)
+  const headers = screen.getAllByRole('columnheader').map((header) => header.textContent)
   expect(headers.slice(1, 5)).toEqual(['账号', '平台', 'ID', '所属人物'])
   expect(screen.queryByRole('combobox', { name: '平台筛选' })).not.toBeInTheDocument()
-  await userEvent.click(screen.getByRole('button', { name: 'telegram · 1' }))
-  await waitFor(() => expect(api.getIndividualDirectory).toHaveBeenLastCalledWith(expect.objectContaining({ view: 'persons', platform: 'telegram' })))
+  await userEvent.click(screen.getByRole('button', { name: 'telegram 1' }))
+  await waitFor(() =>
+    expect(api.getIndividualDirectory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ view: 'persons', platform: 'telegram' })
+    )
+  )
 })

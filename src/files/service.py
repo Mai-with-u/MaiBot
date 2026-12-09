@@ -269,10 +269,13 @@ class FileService:
                                         component.name, int(component.size or 0), component.mime_type, source, key)
             component.file_ref, component.name, component.size = asset.file_ref, asset.name, str(asset.size)
             component.url, component.base64_data = "", ""
-            if previous_text in message.processed_plain_text:
-                message.processed_plain_text = message.processed_plain_text.replace(previous_text, component.to_plain_text(), 1)
+            plain_text = message.processed_plain_text
+            if plain_text is None:
+                raise TypeError("消息正文尚未生成，无法登记附件")
+            if previous_text in plain_text:
+                message.processed_plain_text = plain_text.replace(previous_text, component.to_plain_text(), 1)
             else:
-                message.processed_plain_text += "\n" + component.to_plain_text()
+                message.processed_plain_text = plain_text + "\n" + component.to_plain_text()
 
 
 @lru_cache(maxsize=1)

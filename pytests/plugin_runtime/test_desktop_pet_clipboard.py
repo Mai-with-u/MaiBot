@@ -11,7 +11,7 @@ class ClipboardTests(unittest.TestCase):
         kernel.GlobalAlloc.return_value = 101
         kernel.GlobalLock.return_value = 202
         user.SetClipboardData.return_value = 101
-        with patch("ctypes.WinDLL", side_effect=[kernel, user]), patch("ctypes.memmove") as move:
+        with patch("src.desktop_pet.clipboard._windll", side_effect=[kernel, user]), patch("ctypes.memmove") as move:
             copy_image(Image.new("RGB", (12, 7), "red"), 303)
         dib = move.call_args.args[1]
         self.assertEqual(int.from_bytes(dib[:4], "little"), 40)
@@ -26,7 +26,12 @@ class ClipboardTests(unittest.TestCase):
         kernel.GlobalAlloc.return_value = 101
         kernel.GlobalLock.return_value = 202
         user.OpenClipboard.return_value = False
-        with patch("ctypes.WinDLL", side_effect=[kernel, user]), patch("ctypes.memmove"):
+        with (
+            patch("src.desktop_pet.clipboard._windll", side_effect=[kernel, user]),
+            patch("src.desktop_pet.clipboard._last_error", return_value=0),
+            patch("src.desktop_pet.clipboard._win_error", side_effect=lambda code=None: OSError(code or 0)),
+            patch("ctypes.memmove"),
+        ):
             with self.assertRaises(OSError):
                 copy_image(Image.new("RGB", (1, 1)), 303)
         kernel.GlobalFree.assert_called_once_with(101)

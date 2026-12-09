@@ -9,6 +9,7 @@
 即使同一实例目录意外跑了两个进程，读到的也总是一份完整文件（后写入的覆盖先写入的）。
 """
 
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -68,7 +69,8 @@ class StatisticsCacheFile:
             return True
         except (OSError, TypeError, ValueError) as error:
             logger.warning(f"写入统计缓存 {path} 失败: {error}")
-            temporary.unlink(missing_ok=True)
+            with suppress(FileNotFoundError, NotADirectoryError):
+                temporary.unlink(missing_ok=True)
             return False
 
     def clear_memory(self) -> None:
@@ -81,7 +83,7 @@ class StatisticsCacheFile:
         try:
             with path.open(encoding="utf-8") as file:
                 return json.load(file)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return _MISSING
         except (OSError, ValueError) as error:
             logger.warning(f"读取统计缓存 {path} 失败，将重新统计: {error}")

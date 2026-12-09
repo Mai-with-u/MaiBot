@@ -3,7 +3,7 @@ from datetime import datetime
 from functools import wraps
 from pathlib import Path
 from threading import Lock
-from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, ParamSpec, Set, Tuple, TypeVar
+from typing import Any, Awaitable, Callable, Coroutine, Dict, Iterator, List, Optional, ParamSpec, Set, Tuple, TypeVar, cast
 
 import asyncio
 import json
@@ -572,11 +572,8 @@ async def uninstall_plugin(
 @router.post("/update")
 async def update_plugin(
     request: UpdatePluginRequest,
-    http_request: Request = None,
+    http_request: Request,
 ) -> Dict[str, Any]:
-    if http_request is None:
-        return await _perform_update_plugin(request)
-
     async def watch_disconnect() -> None:
         # 请求体已由 FastAPI 解析完毕，此处直接等待 ASGI 断开事件。
         while True:
@@ -584,7 +581,9 @@ async def update_plugin(
             if message["type"] == "http.disconnect":
                 return
 
-    update_task = asyncio.create_task(_perform_update_plugin(request))
+    update_task = asyncio.create_task(
+        cast(Coroutine[Any, Any, Dict[str, Any]], _perform_update_plugin(request))
+    )
     disconnect_task = asyncio.create_task(watch_disconnect())
     try:
         done, _ = await asyncio.wait({update_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)

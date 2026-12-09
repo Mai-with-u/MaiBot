@@ -1,6 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Tuple, cast
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
@@ -9,7 +9,7 @@ import sys
 import tomllib
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from src.plugin_runtime import integration as integration_module
@@ -197,6 +197,7 @@ def test_disabled_plugin_ignores_scan_failures_but_preserves_live_state(
     client: TestClient, monkeypatch, runtime_status: str, expected: str,
 ) -> None:
     plugin_path = support_module.resolve_mutable_plugin_path("test.demo")
+    assert plugin_path is not None
     (plugin_path / "config.toml").write_text("[plugin]\nenabled = false\n", encoding="utf-8")
 
     async def snapshot():
@@ -860,11 +861,13 @@ def test_update_disconnect_cancels_worker_and_waits_for_cleanup(monkeypatch) -> 
 
         monkeypatch.setattr(management_module, "_perform_update_plugin", worker)
         monkeypatch.setattr(management_module, "update_progress", record_progress)
-        request = management_module.UpdatePluginRequest(
-            plugin_id="test.demo", repository_url="https://github.com/test/demo", branch="main",
-        )
+        request = management_module.UpdatePluginRequest.model_validate({
+            "plugin_id": "test.demo",
+            "repository_url": "https://github.com/test/demo",
+            "branch": "main",
+        })
         with pytest.raises(management_module.HTTPException) as error:
-            await management_module.update_plugin(request, DisconnectedRequest())
+            await management_module.update_plugin(request, cast(Request, DisconnectedRequest()))
         assert error.value.status_code == 499
         assert cleaned.is_set()
         assert progress[-1]["message"] == "更新已取消"
@@ -917,7 +920,7 @@ def test_cancel_non_git_update_preserves_plugin_and_removes_candidate(tmp_path, 
 
         monkeypatch.setattr(management_module, "_clone_plugin_repository_for_update", clone)
         monkeypatch.setattr(management_module, "update_progress", progress)
-        request = management_module.UpdatePluginRequest(plugin_id="test.demo")
+        request = management_module.UpdatePluginRequest.model_validate({"plugin_id": "test.demo"})
         task = asyncio.create_task(management_module._update_non_git_plugin(
             "test.demo", plugin_path, manifest, request,
         ))

@@ -12,6 +12,7 @@ from jsonschema import ValidationError, validate
 import asyncio
 import json
 
+from src.config.config import global_config
 from src.core.tooling import (
     ToolAvailabilityContext,
     ToolExecutionContext,
@@ -19,6 +20,7 @@ from src.core.tooling import (
     ToolInvocation,
     ToolSpec,
 )
+from src.llm_models.payload_content.tool_option import ToolDefinitionInput
 from src.maisaka.builtin_tool import get_builtin_tool_visibility, is_builtin_tool_in_action_stage
 
 if TYPE_CHECKING:
@@ -182,14 +184,21 @@ class FocusToolRouter:
             return is_builtin_tool_in_action_stage(spec) and get_builtin_tool_visibility(spec) == "visible"
         return spec.metadata.get("visibility") == "visible"
 
-    def definitions(self) -> List[Dict[str, Any]]:
-        definitions = []
-        for route in self.routes.values():
-            if self.is_default_visible(route.spec):
-                definitions.append(route.spec.to_llm_definition())
-        return definitions
+    def definitions(self) -> List[ToolDefinitionInput]:
+        load_all = global_config.capabilities.load_all_tools
+        discovered_names = set()
+        if not load_all and global_config.capabilities.tool_search_inject_top_level:
+            for runtime in self.group.members.values():
+                discovered_names.update(runtime.discovered_tool_names)
+        return [
+            route.spec.to_llm_definition()
+            for route in self.routes.values()
+            if load_all or self.is_default_visible(route.spec) or route.spec.name in discovered_names
+        ]
 
     def deferred_notice(self) -> str:
+        if global_config.capabilities.load_all_tools:
+            return ""
         session_ids = {sid for sid, runtime in self.group.members.items() if self.group.is_member_valid(runtime)}
         lines = [
             f"- {name}: {route.spec.description}"
@@ -232,7 +241,10 @@ class FocusToolRouter:
             await asyncio.to_thread(validate, arguments, routed_schema(original, session_id))
         except ValidationError as exc:
             return failure(f"工具参数不符合目标聊天的声明：{exc.message}")
-        current = await runtime._tool_registry.get_tool_spec(original.name, availability_context(runtime))
+        scope = availability_context(runtime)
+        current = await runtime._tool_registry.get_tool_spec(original.name, scope)
+        if current is None and original.name in await runtime._tool_registry.get_blocked_tool_names(scope):
+            return failure(f"工具已被插件在当前会话禁用：{tool_name}")
         if current is None or _identity(current) != _identity(original):
             return failure("工具来源或目标权限已经变化，请重新查询工具。")
         if "session_id" in (original.parameters_schema or {}).get("properties", {}):

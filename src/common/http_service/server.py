@@ -40,7 +40,7 @@ class HTTPServer:
             logger.debug(f"同步路由端点并发上限: {limit_sync_endpoint_concurrency()}")
             # 看门狗同样必须挂在本循环上，才能检测 HTTP 服务卡顿。
             self._watchdog_task = start_watchdog("http")
-            config = Config(app=self.app, log_config=None, access_log=False, ws_max_size=104_857_600, timeout_graceful_shutdown=3.0)
+            config = Config(app=self.app, log_config=None, access_log=False, ws_max_size=104_857_600, timeout_graceful_shutdown=3)
             self._server = IpcHTTPServer(config, self.endpoint)
             logger.info("Bot HTTP 服务已在宿主通道上启动；WebUI 请使用宿主地址访问")
             await self._server.serve()

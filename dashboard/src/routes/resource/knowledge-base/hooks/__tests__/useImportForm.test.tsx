@@ -38,8 +38,14 @@ function renderForm(onCreated = vi.fn()) {
 }
 
 beforeEach(() => {
-  vi.mocked(memoryApi.getMemoryImportSettings).mockResolvedValue({ success: true, settings: {} } as never)
-  vi.mocked(memoryApi.getMemoryImportChatTargets).mockResolvedValue({ success: true, data: [] } as never)
+  vi.mocked(memoryApi.getMemoryImportSettings).mockResolvedValue({
+    success: true,
+    settings: {},
+  } as never)
+  vi.mocked(memoryApi.getMemoryImportChatTargets).mockResolvedValue({
+    success: true,
+    data: [],
+  } as never)
 })
 
 afterEach(() => {
@@ -71,7 +77,7 @@ describe('useImportForm', () => {
       vi.mocked(memoryApi.getMemoryImportSettings).mockReturnValue(
         new Promise((resolve) => {
           resolveSettings = resolve
-        }) as never,
+        }) as never
       )
       const { result } = renderForm()
 
@@ -88,7 +94,10 @@ describe('useImportForm', () => {
 
   describe('submitImportByMode 按模式分派', () => {
     beforeEach(() => {
-      vi.mocked(memoryApi.getMemoryImportSettings).mockResolvedValue({ success: true, settings: {} } as never)
+      vi.mocked(memoryApi.getMemoryImportSettings).mockResolvedValue({
+        success: true,
+        settings: {},
+      } as never)
     })
 
     it('文本模式调用 createMemoryPasteImport 并在成功后回调 onCreated', async () => {
@@ -145,7 +154,10 @@ describe('useImportForm', () => {
 
   describe('buildCommonImportPayload', () => {
     beforeEach(() => {
-      vi.mocked(memoryApi.getMemoryImportSettings).mockResolvedValue({ success: true, settings: {} } as never)
+      vi.mocked(memoryApi.getMemoryImportSettings).mockResolvedValue({
+        success: true,
+        settings: {},
+      } as never)
     })
 
     it('产出当前公共参数载荷，供队列重试复用', async () => {
@@ -192,7 +204,10 @@ describe('useImportForm', () => {
 
   describe('checkImportPath', () => {
     beforeEach(() => {
-      vi.mocked(memoryApi.getMemoryImportSettings).mockResolvedValue({ success: true, settings: {} } as never)
+      vi.mocked(memoryApi.getMemoryImportSettings).mockResolvedValue({
+        success: true,
+        settings: {},
+      } as never)
     })
 
     it('成功时返回一行解析结果文案', async () => {
@@ -206,9 +221,7 @@ describe('useImportForm', () => {
       } as never)
       const { result } = renderForm()
 
-      const output = await act(async () =>
-        result.current.checkImportPath('raw', 'exports', true),
-      )
+      const output = await act(async () => result.current.checkImportPath('raw', 'exports', true))
 
       expect(memoryApi.resolveMemoryImportPath).toHaveBeenCalledWith({
         alias: 'raw',
@@ -267,7 +280,7 @@ describe('useImportForm 模式切换校验', () => {
         title: '请选择资料类别',
         description: '新建内容导入任务前需要明确选择资料类别',
         variant: 'destructive',
-      }),
+      })
     )
     expect(memoryApi.createMemoryPasteImport).not.toHaveBeenCalled()
 
@@ -279,9 +292,7 @@ describe('useImportForm 模式切换校验', () => {
     await act(async () => {
       await result.current.submitImportByMode()
     })
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '粘贴内容不能为空' }),
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '粘贴内容不能为空' }))
     expect(memoryApi.createMemoryPasteImport).not.toHaveBeenCalled()
 
     act(() => result.current.setUnifiedImportMode('file'))
@@ -293,7 +304,7 @@ describe('useImportForm 模式切换校验', () => {
         title: '请选择上传文件',
         description: '至少选择一个 txt/md/json 文件后再提交',
         variant: 'destructive',
-      }),
+      })
     )
     expect(memoryApi.createMemoryUploadImport).not.toHaveBeenCalled()
 
@@ -366,13 +377,11 @@ describe('useImportForm 模式切换校验', () => {
         input_mode: 'json',
         strategy_override: 'narrative',
         chat_log: false,
-      }),
+      })
     )
     expect(result.current.uploadFiles).toEqual([])
     expect(onCreated).toHaveBeenCalledWith('upload-task-1')
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '上传导入任务已创建' }),
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '上传导入任务已创建' }))
 
     act(() => {
       result.current.setUnifiedImportMode('folder')
@@ -391,7 +400,7 @@ describe('useImportForm 模式切换校验', () => {
         glob: '*.md',
         recursive: false,
         input_mode: 'json',
-      }),
+      })
     )
 
     act(() => {
@@ -407,7 +416,7 @@ describe('useImportForm 模式切换校验', () => {
         alias: 'lpmm',
         relative_path: 'lpmm/in',
         include_all_json: true,
-      }),
+      })
     )
 
     act(() => {
@@ -483,7 +492,7 @@ describe('useImportForm 确认失败', () => {
         title: '创建粘贴导入任务失败',
         description: '队列已满',
         variant: 'destructive',
-      }),
+      })
     )
     expect(onCreated).not.toHaveBeenCalled()
     expect(result.current.pasteContent).toBe('要导入的内容')
@@ -497,7 +506,7 @@ describe('useImportForm 确认失败', () => {
       expect.objectContaining({
         title: '创建粘贴导入任务失败',
         description: '创建粘贴导入任务失败',
-      }),
+      })
     )
   })
 
@@ -521,7 +530,7 @@ describe('useImportForm 确认失败', () => {
       expect.objectContaining({
         title: '创建粘贴导入任务失败',
         description: '创建粘贴导入任务失败',
-      }),
+      })
     )
 
     act(() => {
@@ -532,7 +541,7 @@ describe('useImportForm 确认失败', () => {
       await result.current.submitImportByMode()
     })
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '创建上传导入任务失败' }),
+      expect.objectContaining({ title: '创建上传导入任务失败' })
     )
 
     act(() => result.current.setUnifiedImportMode('folder'))
@@ -540,7 +549,7 @@ describe('useImportForm 确认失败', () => {
       await result.current.submitImportByMode()
     })
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '创建本地扫描任务失败' }),
+      expect.objectContaining({ title: '创建本地扫描任务失败' })
     )
 
     act(() => result.current.setImportCreateMode('lpmm_openie'))
@@ -548,7 +557,7 @@ describe('useImportForm 确认失败', () => {
       await result.current.submitImportByMode()
     })
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '创建 LPMM OpenIE 任务失败' }),
+      expect.objectContaining({ title: '创建 LPMM OpenIE 任务失败' })
     )
 
     act(() => result.current.setImportCreateMode('lpmm_convert'))
@@ -556,7 +565,7 @@ describe('useImportForm 确认失败', () => {
       await result.current.submitImportByMode()
     })
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '创建 LPMM 转换任务失败' }),
+      expect.objectContaining({ title: '创建 LPMM 转换任务失败' })
     )
     expect(result.current.creatingImport).toBe(false)
   })
@@ -565,7 +574,9 @@ describe('useImportForm 确认失败', () => {
     vi.mocked(memoryApi.createMemoryUploadImport).mockResolvedValue({ success: false } as never)
     vi.mocked(memoryApi.createMemoryRawScanImport).mockResolvedValue({ success: false } as never)
     vi.mocked(memoryApi.createMemoryLpmmOpenieImport).mockResolvedValue({ success: false } as never)
-    vi.mocked(memoryApi.createMemoryLpmmConvertImport).mockResolvedValue({ success: false } as never)
+    vi.mocked(memoryApi.createMemoryLpmmConvertImport).mockResolvedValue({
+      success: false,
+    } as never)
     const { result, onCreated } = renderForm()
 
     act(() => {
@@ -580,7 +591,7 @@ describe('useImportForm 确认失败', () => {
       expect.objectContaining({
         title: '创建上传导入任务失败',
         description: '创建上传导入任务失败',
-      }),
+      })
     )
 
     act(() => result.current.setUnifiedImportMode('folder'))
@@ -588,7 +599,7 @@ describe('useImportForm 确认失败', () => {
       await result.current.submitImportByMode()
     })
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '创建本地扫描任务失败' }),
+      expect.objectContaining({ title: '创建本地扫描任务失败' })
     )
 
     act(() => result.current.setImportCreateMode('lpmm_openie'))
@@ -596,7 +607,7 @@ describe('useImportForm 确认失败', () => {
       await result.current.submitImportByMode()
     })
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '创建 LPMM OpenIE 任务失败' }),
+      expect.objectContaining({ title: '创建 LPMM OpenIE 任务失败' })
     )
 
     act(() => result.current.setImportCreateMode('lpmm_convert'))
@@ -604,7 +615,7 @@ describe('useImportForm 确认失败', () => {
       await result.current.submitImportByMode()
     })
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '创建 LPMM 转换任务失败' }),
+      expect.objectContaining({ title: '创建 LPMM 转换任务失败' })
     )
     expect(onCreated).not.toHaveBeenCalled()
   })
@@ -631,7 +642,7 @@ describe('useImportForm 确认失败', () => {
       expect.objectContaining({
         title: '粘贴导入任务已创建',
         description: '导入任务已加入队列',
-      }),
+      })
     )
   })
 
@@ -640,9 +651,7 @@ describe('useImportForm 确认失败', () => {
       success: true,
       task: { task_id: 'task-paste-2' },
     } as never)
-    const { result, onCreated } = renderForm(
-      vi.fn().mockRejectedValue(new Error('队列刷新失败')),
-    )
+    const { result, onCreated } = renderForm(vi.fn().mockRejectedValue(new Error('队列刷新失败')))
 
     act(() => {
       result.current.setUnifiedImportMode('text')
@@ -659,7 +668,7 @@ describe('useImportForm 确认失败', () => {
         title: '创建粘贴导入任务失败',
         description: '队列刷新失败',
         variant: 'destructive',
-      }),
+      })
     )
   })
 })
@@ -714,9 +723,7 @@ describe('useImportForm 空 counts 与默认值', () => {
     expect(result.current.importCommonNarrativeWindowSize).toBe('2000')
     expect(result.current.importCommonNarrativeOverlap).toBe('100')
     expect(result.current.importCommonFactualTargetSize).toBe('1500')
-    expect(result.current.importChatTargets).toEqual([
-      { chat_id: 'chat-1', chat_name: '测试群' },
-    ])
+    expect(result.current.importChatTargets).toEqual([{ chat_id: 'chat-1', chat_name: '测试群' }])
 
     act(() => {
       result.current.setImportContentCategory('chat_log')
@@ -742,7 +749,7 @@ describe('useImportForm 空 counts 与默认值', () => {
     vi.mocked(memoryApi.getMemoryImportSettings).mockReturnValue(
       new Promise((resolve) => {
         resolveSettings = resolve
-      }) as never,
+      }) as never
     )
     const { result } = renderForm()
 
@@ -771,4 +778,3 @@ describe('useImportForm 空 counts 与默认值', () => {
     expect(result.current.importCommonFactualTargetSize).toBe('11')
   })
 })
-

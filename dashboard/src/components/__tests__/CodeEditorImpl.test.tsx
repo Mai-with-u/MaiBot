@@ -1,4 +1,5 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { StateEffect } from '@codemirror/state'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import CodeEditorImpl from '../CodeEditorImpl'
@@ -16,31 +17,60 @@ const captured = vi.hoisted(() => ({
   lastSet: null as { items: unknown[]; sort: boolean } | null,
   /** 主题解析结果，可按用例切换 */
   resolvedTheme: 'light' as 'light' | 'dark',
+  /** 上一帧会触发 StateEffect.reconfigure 的依赖 */
+  reconfigureDeps: null as unknown[] | null,
 }))
 
 vi.mock('@/components/use-theme', () => ({
   useTheme: () => ({ resolvedTheme: captured.resolvedTheme }),
 }))
 
-vi.mock('@uiw/react-codemirror', () => ({
-  default: (
-    props: Record<string, unknown> & {
-      value?: string
-      placeholder?: string
-      onChange?: (value: string) => void
-    }
-  ) => {
-    captured.cmProps = props
-    return (
-      <textarea
-        data-testid="codemirror-mock"
-        value={typeof props.value === 'string' ? props.value : ''}
-        placeholder={props.placeholder}
-        onChange={(event) => props.onChange?.(event.target.value)}
-      />
-    )
-  },
-}))
+vi.mock('@uiw/react-codemirror', async () => {
+  const { StateEffect: MockStateEffect } = await import('@codemirror/state')
+  return {
+    default: (
+      props: Record<string, unknown> & {
+        value?: string
+        placeholder?: string
+        onChange?: (value: string) => void
+        extensions?: unknown
+        basicSetup?: unknown
+        theme?: unknown
+        height?: unknown
+        minHeight?: unknown
+        maxHeight?: unknown
+      }
+    ) => {
+      // 与 @uiw/react-codemirror useCodeMirror 的 reconfigure 依赖对齐：value 变化不算。
+      const deps = [
+        props.theme,
+        props.extensions,
+        props.height,
+        props.minHeight,
+        props.maxHeight,
+        props.placeholder,
+        props.onChange,
+        props.basicSetup,
+      ]
+      if (
+        captured.reconfigureDeps &&
+        deps.some((item, index) => item !== captured.reconfigureDeps?.[index])
+      ) {
+        MockStateEffect.reconfigure.of([] as never)
+      }
+      captured.reconfigureDeps = deps
+      captured.cmProps = props
+      return (
+        <textarea
+          data-testid="codemirror-mock"
+          value={typeof props.value === 'string' ? props.value : ''}
+          placeholder={props.placeholder}
+          onChange={(event) => props.onChange?.(event.target.value)}
+        />
+      )
+    },
+  }
+})
 
 vi.mock('@codemirror/view', () => ({
   EditorView: {
@@ -103,6 +133,7 @@ describe('CodeEditorImpl', () => {
     captured.computeCallback = null
     captured.lastSet = null
     captured.resolvedTheme = 'light'
+    captured.reconfigureDeps = null
   })
 
   it('容器带编辑器标记并透传核心 props', () => {
@@ -137,6 +168,18 @@ describe('CodeEditorImpl', () => {
     expect(onChange).toHaveBeenCalledWith('next')
   })
 
+  it('父组件连续改变 value 或传入新 onChange 时不重复 reconfigure', () => {
+    const reconfigureOf = vi.spyOn(StateEffect.reconfigure, 'of')
+    const view = render(<CodeEditorImpl value="one" onChange={() => undefined} />)
+    const baseline = reconfigureOf.mock.calls.length
+
+    view.rerender(<CodeEditorImpl value="two" onChange={() => undefined} />)
+    view.rerender(<CodeEditorImpl value="three" onChange={(next) => next} />)
+    view.rerender(<CodeEditorImpl value="four" onChange={(next) => next} />)
+
+    expect(reconfigureOf).toHaveBeenCalledTimes(baseline)
+  })
+
   it('readOnly 时追加 editable(false) 扩展', () => {
     render(<CodeEditorImpl value="" readOnly />)
     expect(findByMarker('editable')).toMatchObject({ value: false })
@@ -147,17 +190,21 @@ describe('CodeEditorImpl', () => {
     expect(findByMarker('editable')).toBeUndefined()
   })
 
-  it('json 语言注入语法与 lint 扩展', () => {
+  it('json 语言注入语法与 lint 扩展', async () => {
     render(<CodeEditorImpl value="{}" language="json" />)
 
-    expect(findByMarker('lang-json')).toBeDefined()
+    await waitFor(() => {
+      expect(findByMarker('lang-json')).toBeDefined()
+    })
     expect(findByMarker('linter')).toMatchObject({ source: { marker: 'json-linter-source' } })
   })
 
-  it('toml 语言通过 StreamLanguage 定义', () => {
+  it('toml 语言通过 StreamLanguage 定义', async () => {
     render(<CodeEditorImpl value="" language="toml" />)
 
-    expect(findByMarker('stream-language')).toMatchObject({ mode: { marker: 'toml-mode' } })
+    await waitFor(() => {
+      expect(findByMarker('stream-language')).toMatchObject({ mode: { marker: 'toml-mode' } })
+    })
   })
 
   it('text 语言不注入任何语法扩展', () => {
@@ -186,9 +233,7 @@ describe('CodeEditorImpl', () => {
     render(<CodeEditorImpl value="" />)
 
     const viewPlugin = findByMarker('view-plugin')
-    const PluginClass = viewPlugin?.pluginClass as new (view: {
-      scrollDOM: HTMLElement
-    }) => unknown
+    const PluginClass = viewPlugin?.pluginClass as new (view: { scrollDOM: HTMLElement }) => unknown
     const scroller = document.createElement('div')
     new PluginClass({ scrollDOM: scroller })
 

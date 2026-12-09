@@ -18,7 +18,9 @@ function statusKey(bot: HostBot): string {
 }
 
 function isLoading(bot: HostBot) {
-  return bot.initialization === 'initializing' || bot.status === 'starting' || bot.status === 'migrating'
+  return (
+    bot.initialization === 'initializing' || bot.status === 'starting' || bot.status === 'migrating'
+  )
 }
 
 function lightOf(bot: HostBot): LightStatus {
@@ -59,28 +61,31 @@ export function BotUnavailable() {
       <Card className="bg-card/80 border-border/50 relative w-full max-w-md shadow-2xl">
         <CardHeader className="text-left">
           <div className="space-y-2">
-            <CardTitle role="heading" aria-level={1} className="flex items-center gap-2 text-2xl font-bold">
+            <CardTitle
+              role="heading"
+              aria-level={1}
+              className="flex items-center gap-2 text-2xl font-bold"
+            >
               <StatusLight status={selectedLoading ? 'mixed' : 'off'} decorative />
               {t(selectedId ? 'hostManager.selectedStopped' : 'hostManager.noSelection')}
             </CardTitle>
-            <CardDescription className="flex items-start gap-2 text-base">
-              <span aria-hidden="true" className="text-primary font-mono">
-                &gt;
-              </span>
-              <span>
-                {selectedLoading
-                  ? t('hostManager.pending.start')
-                  : t('hostManager.selectToContinue')}
-              </span>
+            <CardDescription className="text-base">
+              {selectedLoading ? t('hostManager.pending.start') : t('hostManager.selectToContinue')}
             </CardDescription>
           </div>
         </CardHeader>
         <CardContent className="space-y-3">
           {activeBots.length > 0 && (
-            <DataPanel padding="none" data-bot-unavailable-list="true" aria-label="正在加载或运行的 Bot">
+            <DataPanel
+              padding="none"
+              data-bot-unavailable-list="true"
+              aria-label="正在加载或运行的 Bot"
+            >
               <div data-rows-group="true" className="flex items-center gap-2">
                 <span>正在加载 / 运行中</span>
-                <span className="ml-auto font-mono font-normal tracking-normal">{activeBots.length}</span>
+                <span className="ml-auto font-normal tracking-normal tabular-nums">
+                  {activeBots.length}
+                </span>
               </div>
               {activeBots.map((bot) => {
                 const loading = isLoading(bot)
@@ -91,7 +96,10 @@ export function BotUnavailable() {
                     data-rows-row="true"
                     className="flex min-w-0 items-center gap-2.5 px-3 py-2 text-sm"
                   >
-                    <StatusLight status={lightOf(bot)} label={t(`hostManager.status.${statusKey(bot)}`)} />
+                    <StatusLight
+                      status={lightOf(bot)}
+                      label={t(`hostManager.status.${statusKey(bot)}`)}
+                    />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate font-semibold">
                         {bot.name}
@@ -107,7 +115,10 @@ export function BotUnavailable() {
                       </span>
                     </span>
                     {loading ? (
-                      <Loader2 className="text-muted-foreground h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+                      <Loader2
+                        className="text-muted-foreground h-4 w-4 shrink-0 animate-spin"
+                        aria-hidden="true"
+                      />
                     ) : (
                       !current && (
                         <Button
@@ -117,7 +128,9 @@ export function BotUnavailable() {
                           disabled={switchingId !== null}
                           onClick={() => void switchTo(bot.bot_id)}
                         >
-                          {switchingId === bot.bot_id && <Loader2 className="h-3 w-3 animate-spin" />}
+                          {switchingId === bot.bot_id && (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          )}
                           {t('hostManager.useBot')}
                         </Button>
                       )

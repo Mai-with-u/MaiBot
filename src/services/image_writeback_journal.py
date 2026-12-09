@@ -3,7 +3,10 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 import sqlite3
+import threading
 import time
+
+_DONE_RETENTION_SECONDS = 7 * 24 * 60 * 60
 
 
 class ImageWritebackJournal:
@@ -12,9 +15,13 @@ class ImageWritebackJournal:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._path = path
-        with self._connect() as connection:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("""
+        self._lock = threading.Lock()
+        self._connection = sqlite3.connect(self._path, check_same_thread=False, timeout=15.0)
+        self._connection.row_factory = sqlite3.Row
+        self._connection.execute("PRAGMA journal_mode=WAL").fetchall()
+        self._connection.execute("PRAGMA busy_timeout=15000")
+        self._connection.execute("PRAGMA synchronous=NORMAL")
+        self._connection.execute("""
             CREATE TABLE IF NOT EXISTS image_writeback_jobs (
                 session_id TEXT NOT NULL,
                 message_id TEXT NOT NULL,
@@ -26,6 +33,11 @@ class ImageWritebackJournal:
                 PRIMARY KEY (session_id, message_id)
             )
         """)
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS ix_image_writeback_pending "
+            "ON image_writeback_jobs (retry_at, updated_at) WHERE status = 'pending'"
+        )
+        self._connection.commit()
 
     def enqueue(self, session_id: str, message_id: str) -> None:
         if not session_id or not message_id:
@@ -47,11 +59,16 @@ class ImageWritebackJournal:
             return dict(row) if row is not None else None
 
     def complete(self, session_id: str, message_id: str) -> None:
+        now = time.time()
         with self._connect() as connection:
             connection.execute(
                 "UPDATE image_writeback_jobs SET status='done',last_error='',updated_at=? "
                 "WHERE session_id=? AND message_id=?",
-                (time.time(), session_id, message_id),
+                (now, session_id, message_id),
+            )
+            connection.execute(
+                "DELETE FROM image_writeback_jobs WHERE status='done' AND updated_at < ?",
+                (now - _DONE_RETENTION_SECONDS,),
             )
 
     def fail(self, job: Dict[str, Any], error: str, max_attempts: int) -> None:
@@ -98,11 +115,13 @@ class ImageWritebackJournal:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        """每次操作在当前线程内创建、提交并关闭连接，不跨线程共享事务。"""
-        connection = sqlite3.connect(self._path)
-        connection.row_factory = sqlite3.Row
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+        """复用进程内持久连接；锁保证同一连接不会被多个线程同时使用。"""
+
+        with self._lock:
+            try:
+                yield self._connection
+            except Exception:
+                self._connection.rollback()
+                raise
+            else:
+                self._connection.commit()

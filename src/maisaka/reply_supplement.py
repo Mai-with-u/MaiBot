@@ -1,7 +1,7 @@
 """与正文回复并行生成富文本编排，复用实际 Planner 请求前缀。"""
 
 from dataclasses import dataclass
-from typing import Annotated, Any, Dict, List, Literal, Optional, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union, cast
 
 from jsonschema import validate
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -11,20 +11,30 @@ import json
 
 from src.agent.planner import ACPPlannerSnapshot, generate_planner_response
 from src.chat.message_receive.message import SessionMessage
+from src.chat.utils.utils import is_bot_self
 from src.common.data_models.message_component_data_model import (
-    AtComponent, BaseMessageComponentModel, EmojiComponent, ImageComponent, MessageSequence, TextComponent,
+    AtComponent,
+    BaseMessageComponentModel,
+    EmojiComponent,
+    ImageComponent,
+    MessageSequence,
+    StandardMessageComponents,
+    TextComponent,
 )
 from src.common.llm_json import validate_llm_json
 from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 from src.config.config import global_config
+from src.emoji_system.emoji_manager import emoji_manager
 from src.maisaka.scenes.factory import get_scene
 from src.core.tooling import ToolAvailabilityContext
 from src.plugin_runtime.host.reply_extensions import build_reply_extensions_schema
 from src.llm_models.model_client.base_client import ResponseRequest
 from src.llm_models.payload_content.context_item import ContextItemBuilder, RoleType
+from src.llm_models.request_privacy import request_snapshots_suppressed
 from src.llm_models.request_snapshot import serialize_tool_options_snapshot
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext, PostProcessedReplyMessage
+from src.maisaka.builtin_tool.reply_voice import VoiceMode, voice_attachment_schema
 from src.maisaka.context.compaction import PlannerRequestSnapshot
 from src.maisaka.context.message_id_alias import to_display_message_id
 from src.maisaka.context.messages import ContentContextMessage, SessionBackedMessage
@@ -34,12 +44,39 @@ from src.services.llm_service import LLMServiceClient
 logger = get_logger("reply_supplement")
 
 
+class _SupplementToolCallError(ValueError):
+    """补充模型仍发起了工具调用，重试时需要剥离工具定义。"""
+
+
+def _is_bot_context_message(message: ContentContextMessage) -> bool:
+    """自身发送标识或发送者身份属于 Bot 时，这条消息不能再提供上下文表情。"""
+    if message.source_kind == "guided_reply":
+        return True
+    if not isinstance(message, SessionBackedMessage):
+        return False
+    original = message.original_message
+    user_info = original.message_info.user_info
+    return is_bot_self(original.platform, user_info.user_id)
+
+
 class SupplementNode(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="ignore", strict=True)
 
 
 class ReplyNode(SupplementNode):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     type: Literal["reply"]
+
+    @model_validator(mode="before")
+    @classmethod
+    def strip_extra_fields(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("type") == "reply":
+            extra_keys = [key for key in value if key != "type"]
+            if extra_keys:
+                logger.info(f"回复补充器 reply 占位符包含多余字段，已忽略: {extra_keys}")
+                return {"type": "reply"}
+        return value
 
 
 class AtNode(SupplementNode):
@@ -79,11 +116,14 @@ class EmojiNode(SupplementNode):
         return self
 
 
-class ReplySupplementPlan(SupplementNode):
+class ReplySupplementPlan(BaseModel):
     """一份发送编排；reply 只能出现一次，不能携带或改写正文。"""
 
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     plugin_options: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
-    msg_id: Optional[str] = Field(min_length=1)
+    attach_voice: Optional[VoiceMode] = None
+    msg_id: Optional[str] = Field(default=None, min_length=1)
     parts: List[Annotated[Union[ReplyNode, AtNode, PictureNode, EmojiNode], Field(discriminator="type")]] = Field(
         min_length=1, max_length=16,
     )
@@ -111,6 +151,7 @@ class SupplementResources:
         messages: Dict[str, SessionMessage] = {}
         pictures: Dict[str, List[ImageComponent]] = {}
         context_emojis: Dict[str, List[EmojiComponent]] = {}
+        recent_hashes = set(emoji_manager.recent_emoji_hashes)
         for message in snapshot.history:
             if isinstance(message, SessionBackedMessage):
                 original = message.original_message
@@ -121,7 +162,12 @@ class SupplementResources:
                 images = [item for item in message.raw_message.components if isinstance(item, ImageComponent)]
                 if images:
                     pictures[message.message_id] = images
-                stickers = [item for item in message.raw_message.components if isinstance(item, EmojiComponent)]
+                if _is_bot_context_message(message):
+                    continue
+                stickers = [
+                    item for item in message.raw_message.components
+                    if isinstance(item, EmojiComponent) and item.binary_hash not in recent_hashes
+                ]
                 if stickers:
                     context_emojis[message.message_id] = stickers
         scene = get_scene(is_group)
@@ -152,6 +198,7 @@ class ReplySupplement:
     target_message: Optional[SessionMessage]
     attachments: asyncio.Task[List[Optional[BaseMessageComponentModel]]]
     metadata: Dict[str, Any]
+    attachment_failures: List[str]
 
     async def compose(self, body: List[PostProcessedReplyMessage]) -> List[PostProcessedReplyMessage]:
         """按顺序展开正文；相邻 @ 拼入正文，图片和表情作为独立消息发送。"""
@@ -161,7 +208,9 @@ class ReplySupplement:
         pending: List[BaseMessageComponentModel] = []
         for component in await self.attachments:
             if component is None:
-                body[0].sequence.components = pending + body[0].sequence.components
+                body[0].sequence.components = cast(
+                    List[StandardMessageComponents], [*pending, *body[0].sequence.components],
+                )
                 pending = []
                 result.extend(body)
             elif isinstance(component, AtComponent):
@@ -170,10 +219,14 @@ class ReplySupplement:
                 else:
                     pending.extend([component, TextComponent(" ")])
             else:
-                result.append(PostProcessedReplyMessage(MessageSequence([*pending, component])))
+                result.append(
+                    PostProcessedReplyMessage(
+                        MessageSequence(cast(List[StandardMessageComponents], [*pending, component]))
+                    )
+                )
                 pending = []
         if pending:
-            result.append(PostProcessedReplyMessage(MessageSequence(pending)))
+            result.append(PostProcessedReplyMessage(MessageSequence(cast(List[StandardMessageComponents], pending))))
         return result
 
 
@@ -202,21 +255,28 @@ def resolve_supplement(
             parts.append(images[part.index])
         else:
             parts.append(part)
-    attachments = asyncio.create_task(_resolve_supplement_attachments(parts, resources))
-    return ReplySupplement(plan, quote, attachments, metadata)
+    attachment_failures: List[str] = []
+    attachments = asyncio.create_task(_resolve_supplement_attachments(parts, resources, attachment_failures))
+    return ReplySupplement(plan, quote, attachments, metadata, attachment_failures)
 
 
 async def _resolve_supplement_attachments(
-    parts: List[Union[BaseMessageComponentModel, EmojiNode, None]], resources: SupplementResources,
+    parts: List[Union[BaseMessageComponentModel, EmojiNode, None]],
+    resources: SupplementResources,
+    failures: List[str],
 ) -> List[Optional[BaseMessageComponentModel]]:
     components: List[Optional[BaseMessageComponentModel]] = []
     for part in parts:
         if isinstance(part, ImageComponent):
-            await part.load_image_binary()
-            if not part.binary_data:
-                raise ValueError(f"回复补充器图片无法读取：{part.binary_hash}")
-            components.append(ImageComponent(binary_hash=part.binary_hash, content=part.content,
-                                             binary_data=part.binary_data))
+            try:
+                await part.load_image_binary()
+                if not part.binary_data:
+                    raise ValueError(f"回复补充器图片无法读取：{part.binary_hash}")
+                components.append(ImageComponent(binary_hash=part.binary_hash, content=part.content,
+                                                 binary_data=part.binary_data))
+            except Exception:
+                failures.append("图片")
+                logger.warning(f"回复补充器图片加载失败: session={resources.session_id}", exc_info=True)
         elif isinstance(part, EmojiNode):
             source = "semantic" if part.is_semantic else "context"
             try:
@@ -230,6 +290,7 @@ async def _resolve_supplement_attachments(
                         resources.context_emojis[source_id], part.index if part.index is not None else 0,
                     )
             except Exception as exc:
+                failures.append("表情包")
                 logger.warning(
                     f"attach_emoji resolution=failed source={source} path=supplement error={type(exc).__name__}",
                     exc_info=True,
@@ -245,19 +306,23 @@ async def _resolve_supplement_attachments(
 async def generate_reply_supplement(
     snapshot: PlannerRequestSnapshot, guidance: str, session_id: str, is_group: bool,
 ) -> ReplySupplement:
-    """补充生成失败时携带错误重生成一次，再失败则终止本次回复。"""
+    """补充生成失败时携带错误重试一次；如果失败原因是发起工具调用，重试时移除工具定义。"""
     try:
         return await _generate_reply_supplement_once(snapshot, guidance, session_id, is_group)
     except Exception as exc:
         logger.warning(f"回复补充器生成失败，将重生成一次: session={session_id}", exc_info=True)
         retry_error = f"{type(exc).__name__}: {exc}"
-    return await _generate_reply_supplement_once(snapshot, guidance, session_id, is_group, retry_error=retry_error)
+        strip_tools = isinstance(exc, _SupplementToolCallError)
+    return await _generate_reply_supplement_once(
+        snapshot, guidance, session_id, is_group, retry_error=retry_error, strip_tools=strip_tools,
+    )
 
 
 async def _generate_reply_supplement_once(
-    snapshot: PlannerRequestSnapshot, guidance: str, session_id: str, is_group: bool, *, retry_error: str = "",
+    snapshot: PlannerRequestSnapshot, guidance: str, session_id: str, is_group: bool, *,
+    retry_error: str = "", strip_tools: bool = False,
 ) -> ReplySupplement:
-    """保留 Planner 的模型、工具及消息前缀，只在末尾追加编排任务。"""
+    """保留 Planner 的模型及消息前缀，只在末尾追加编排任务。首次请求保留工具定义并禁止调用。"""
     resources = SupplementResources.capture(snapshot, session_id, is_group)
     context = ToolAvailabilityContext(session_id=session_id, stream_id=session_id, is_group_chat=is_group)
     if resources.messages:
@@ -266,11 +331,22 @@ async def _generate_reply_supplement_once(
         context.group_id = message.message_info.group_info.group_id if message.message_info.group_info else ""
         context.user_id = message.message_info.user_info.user_id
     extension_schema = build_reply_extensions_schema(context) or {"type": "object", "properties": {}, "additionalProperties": False}
+    voice_schema = voice_attachment_schema(context.platform)
 
     def build_request() -> Union[ResponseRequest, ACPPlannerSnapshot]:
         request = snapshot.request.detached_snapshot()
+        if isinstance(request, ResponseRequest):
+            if strip_tools:
+                request.tool_options = []
+                request.tool_choice = None
+            else:
+                request.tool_choice = "none"
         schema = ReplySupplementPlan.model_json_schema()
         schema["properties"]["plugin_options"] = extension_schema
+        if voice_schema is None:
+            del schema["properties"]["attach_voice"]
+        else:
+            schema["properties"]["attach_voice"] = voice_schema
         if not resources.allow_at:
             # 在请求声明中移除不可用的 @ 节点，私聊不向模型提供该选项。
             node_schema = schema["properties"]["parts"]["items"]
@@ -308,7 +384,7 @@ async def _generate_reply_supplement_once(
         "prompt_cache_miss_tokens": result.prompt_cache_miss_tokens,
         "prompt_cache_reported": result.prompt_cache_reported,
     }
-    if global_config.debug.save_maisaka_reasoning:
+    if global_config.debug.save_maisaka_reasoning and not request_snapshots_suppressed():
         await asyncio.to_thread(
             PromptCLIVisualizer.build_prompt_preview_access, list(request.context_items),
             category="reply_supplement", chat_id=session_id, request_kind="reply_supplement",
@@ -319,8 +395,10 @@ async def _generate_reply_supplement_once(
         )
     logger.info(f"回复补充器缓存: session={session_id} {metadata}")
     if result.tool_calls or result.native_tool_calls:
-        raise ValueError("回复补充器不得调用工具")
+        raise _SupplementToolCallError("回复补充器不得调用工具")
     plan = validate_llm_json(result.response, ReplySupplementPlan)
+    if plan.attach_voice is not None and voice_schema is None:
+        raise ValueError("当前回复不可使用语音附件")
     validate(plan.plugin_options, extension_schema)
     metadata["plan"] = plan.model_dump()
     return resolve_supplement(plan, resources, metadata)

@@ -7,7 +7,7 @@
 4. 请求-响应关联与超时管理
 """
 
-from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
 
 import asyncio
 import contextlib
@@ -76,7 +76,7 @@ class RPCServer:
 
         # 运行状态
         self._running: bool = False
-        self._tasks: List[asyncio.Task[None]] = []
+        self._tasks: Set[asyncio.Task[None]] = set()
         self._last_handshake_rejection_reason: str = ""
         self._connection_lock: asyncio.Lock = asyncio.Lock()
 
@@ -159,7 +159,7 @@ class RPCServer:
             self._send_worker_task = None
 
         # 取消后台任务
-        for task in self._tasks:
+        for task in tuple(self._tasks):
             task.cancel()
         self._tasks.clear()
 
@@ -234,15 +234,16 @@ class RPCServer:
             timeout_sec = timeout_ms / 1000.0
             return await asyncio.wait_for(future, timeout=timeout_sec)
         except asyncio.TimeoutError:
-            self._pending_requests.pop(request_id, None)
-            self._pending_request_metadata.pop(request_id, None)
             raise RPCError(ErrorCode.E_TIMEOUT, f"请求 {method} 超时 ({timeout_ms}ms)") from None
         except Exception as e:
-            self._pending_requests.pop(request_id, None)
-            self._pending_request_metadata.pop(request_id, None)
             if isinstance(e, RPCError):
                 raise
             raise RPCError(ErrorCode.E_UNKNOWN, str(e)) from e
+        finally:
+            self._pending_requests.pop(request_id, None)
+            self._pending_request_metadata.pop(request_id, None)
+            if not future.done():
+                future.cancel()
 
     # ============ 内部方法 ============
     # ========= 发送循环 =========
@@ -391,12 +392,12 @@ class RPCServer:
             elif envelope.is_request():
                 # 异步处理请求（Runner 发来的能力调用）
                 task = asyncio.create_task(self._handle_request(envelope, conn))
-                self._tasks.append(task)
-                task.add_done_callback(lambda t: self._tasks.remove(t) if t in self._tasks else None)
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
             elif envelope.is_broadcast():
                 task = asyncio.create_task(self._handle_broadcast(envelope))
-                self._tasks.append(task)
-                task.add_done_callback(lambda t: self._tasks.remove(t) if t in self._tasks else None)
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
             else:
                 self._logger.warning(f"未知的消息类型: {envelope.message_type}")
                 continue

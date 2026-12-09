@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Set
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncio
 import logging
@@ -24,7 +24,7 @@ from src.config.shared_models import CATALOG_FILENAME, SHARED_MODELS_ENV
 from src.config.legacy_upgrade_confirmation import LEGACY_UPGRADE_CONFIRM_ENV, collect_legacy_upgrade_reasons
 
 from .layout import Workspace, bot_environment
-from .process import ManagedProcess
+from .process import IDLE_POLL_SECONDS, ManagedProcess, file_signature
 from .registry import BotRecord
 
 
@@ -107,6 +107,7 @@ class BotSupervisor:
         self, workspace: Workspace, *, public_base_url: str,
         command_factory: Callable[[BotRecord], List[str]] = worker_command,
         stop_timeout: float = STOP_TIMEOUT,
+        host_only: bool = False,
     ) -> None:
         self.workspace = workspace
         self.public_base_url = public_base_url
@@ -114,10 +115,11 @@ class BotSupervisor:
         self._command_factory = command_factory
         self._stop_timeout = stop_timeout
         self._runtimes: Dict[str, _Runtime] = {}
+        self._manual_bots: Optional[Set[str]] = set() if host_only else None
         self._closing = False
         self._maintenance = False
         self._resume_task: Optional["asyncio.Task[List[str]]"] = None
-        self.prepare_dependencies: Optional[Callable[[], Awaitable[Any]]] = None
+        self.prepare_dependencies: Optional[Callable[[Sequence[str]], Awaitable[Dict[str, str]]]] = None
         self.control_endpoint: Optional[str] = None
 
     def _start_blocker(self) -> Optional[str]:
@@ -127,6 +129,15 @@ class BotSupervisor:
         if self._maintenance:
             return "宿主正在维护，完成后会按期望状态恢复 Bot"
         return None
+
+    def should_resume(self, bot: BotRecord) -> bool:
+        """仅宿主模式下只恢复本次会话中明确启动过的 Bot。"""
+        return bot.desired_state == "running" and (self._manual_bots is None or bot.bot_id in self._manual_bots)
+
+    async def _bot_operation_blocker(self, bot_id: str) -> Optional[str]:
+        if await asyncio.to_thread(self.workspace.archive_pending, bot_id):
+            return "Bot 存在未完成的归档，请先重试归档"
+        return self._start_blocker()
 
     async def _runtime(self, bot_id: str) -> _Runtime:
         bot = await asyncio.to_thread(self.workspace.registry.get_bot, bot_id)
@@ -212,8 +223,18 @@ class BotSupervisor:
 
     async def _watch(self, runtime: _Runtime, process: ManagedProcess) -> None:
         wait = asyncio.ensure_future(process.wait())
+        previous_signature: Optional[Tuple[int, int]] = None
+        signature_seen = False
+        interval = _POLL_INTERVAL
         while not wait.done():
-            await asyncio.wait({wait}, timeout=_POLL_INTERVAL)
+            await asyncio.wait({wait}, timeout=interval)
+            current_signature = await asyncio.to_thread(file_signature, runtime.status_path)
+            if signature_seen and current_signature == previous_signature:
+                interval = IDLE_POLL_SECONDS
+                continue
+            signature_seen = True
+            previous_signature = current_signature
+            interval = _POLL_INTERVAL
             try:
                 phase = await asyncio.to_thread(read_phase, runtime.status_path)
             except ValueError as exc:
@@ -259,6 +280,8 @@ class BotSupervisor:
 
     async def _spawn_reported(self, runtime: _Runtime) -> None:
         """后台重启没有调用方可以接收异常；_spawn 已把原因记录到 status 与 error。"""
+        if await self._bot_operation_blocker(runtime.bot.bot_id):
+            return
         try:
             await self._spawn(runtime)
         except Exception:
@@ -317,7 +340,8 @@ class BotSupervisor:
 
         runtime = await self._runtime(bot_id)
         async with runtime.lock:
-            if blocker := self._start_blocker():
+            blocker = self._start_blocker() if action == "archive" else await self._bot_operation_blocker(bot_id)
+            if blocker:
                 raise RuntimeError(blocker)
             if action == "rename":
                 runtime.bot = await asyncio.to_thread(self.workspace.registry.rename_bot, bot_id, name)
@@ -330,19 +354,21 @@ class BotSupervisor:
                 runtime.bot = await asyncio.to_thread(self.workspace.registry.set_desired_state, bot_id, "stopped")
                 result = await asyncio.to_thread(archive_bot, self.workspace, runtime.bot)
                 self._runtimes.pop(bot_id, None)
+                if self._manual_bots is not None:
+                    self._manual_bots.discard(bot_id)
                 return result
             try:
                 bot = await asyncio.to_thread(clone_bot, self.workspace, runtime.bot, name)
                 return {"bot_id": bot.bot_id, "name": bot.name, "status": "stopped"}
             finally:
-                if runtime.bot.desired_state == "running" and self._start_blocker() is None:
+                if self.should_resume(runtime.bot) and self._start_blocker() is None:
                     await self._spawn_reported(runtime)
 
     async def run_file_operation(self, bot_id: str, operation: Any, *args: Any) -> None:
         """保持期望状态，锁住目标实例并等待磁盘事务结束，期间禁止再次拉起。"""
         runtime = await self._runtime(bot_id)
         async with runtime.lock:
-            if blocker := self._start_blocker():
+            if blocker := await self._bot_operation_blocker(bot_id):
                 raise RuntimeError(blocker)
             if not await self._stop_locked(runtime):
                 raise RuntimeError("Bot 未干净停止，已取消数据传输")
@@ -357,17 +383,25 @@ class BotSupervisor:
                 await task
                 raise
 
-    async def start(self, bot_id: str) -> Dict[str, Any]:
-        """把期望状态设为运行并启动；不等待就绪。"""
+    async def _prepare_start(self, bot_id: str) -> _Runtime:
         runtime = await self._runtime(bot_id)
-        if blocker := self._start_blocker():
+        if blocker := await self._bot_operation_blocker(bot_id):
             raise RuntimeError(blocker)
         if self.prepare_dependencies is not None:
-            await self.prepare_dependencies()
+            blocked = await self.prepare_dependencies((bot_id,))
+            if bot_id in blocked:
+                raise RuntimeError(blocked[bot_id])
+        return runtime
+
+    async def start(self, bot_id: str) -> Dict[str, Any]:
+        """把期望状态设为运行并启动；不等待就绪。"""
+        runtime = await self._prepare_start(bot_id)
         async with runtime.lock:
-            if blocker := self._start_blocker():
+            if blocker := await self._bot_operation_blocker(bot_id):
                 raise RuntimeError(blocker)
             runtime.bot = await asyncio.to_thread(self.workspace.registry.set_desired_state, bot_id, "running")
+            if self._manual_bots is not None:
+                self._manual_bots.add(bot_id)
             runtime.crashes.clear()
             self._cancel_retry(runtime)
             if runtime.process is None:
@@ -378,19 +412,19 @@ class BotSupervisor:
         runtime = await self._runtime(bot_id)
         async with runtime.lock:
             runtime.bot = await asyncio.to_thread(self.workspace.registry.set_desired_state, bot_id, "stopped")
+            if self._manual_bots is not None:
+                self._manual_bots.discard(bot_id)
             await self._stop_locked(runtime)
             return runtime.snapshot()
 
     async def restart(self, bot_id: str) -> Dict[str, Any]:
-        runtime = await self._runtime(bot_id)
-        if blocker := self._start_blocker():
-            raise RuntimeError(blocker)
-        if self.prepare_dependencies is not None:
-            await self.prepare_dependencies()
+        runtime = await self._prepare_start(bot_id)
         async with runtime.lock:
-            if blocker := self._start_blocker():
+            if blocker := await self._bot_operation_blocker(bot_id):
                 raise RuntimeError(blocker)
             runtime.bot = await asyncio.to_thread(self.workspace.registry.set_desired_state, bot_id, "running")
+            if self._manual_bots is not None:
+                self._manual_bots.add(bot_id)
             if not await self._stop_locked(runtime):
                 raise RuntimeError(f"停止过程异常，未启动新的 Bot: {runtime.error}")
             runtime.crashes.clear()
@@ -402,7 +436,12 @@ class BotSupervisor:
         if self._start_blocker():
             return []
         bots = await asyncio.to_thread(self.workspace.registry.list_bots)
-        if not any(bot.desired_state == "running" and bot.initialization == "initialized" for bot in bots):
+        candidates = [
+            bot for bot in bots
+            if self.should_resume(bot) and bot.initialization == "initialized"
+            and not await self._bot_operation_blocker(bot.bot_id)
+        ]
+        if not candidates:
             print("没有待自动启动的 Bot，宿主正在等待启动操作。请在 WebUI 机器人管理页启动 Bot。", flush=True)
             for bot in bots:
                 print(
@@ -411,29 +450,35 @@ class BotSupervisor:
                     flush=True,
                 )
             return []
+        blocked: Dict[str, str] = {}
+        preparation_error: Optional[str] = None
         if self.prepare_dependencies is not None:
             print("正在检查并准备插件依赖，完成后启动 Bot…", flush=True)
             try:
-                await self.prepare_dependencies()
+                blocked = await self.prepare_dependencies([bot.bot_id for bot in candidates])
             except Exception as exc:
-                for bot in await asyncio.to_thread(self.workspace.registry.list_bots):
-                    if bot.desired_state != "running":
-                        continue
-                    runtime = await self._runtime(bot.bot_id)
-                    async with runtime.lock:
-                        if runtime.process is None:
-                            runtime.status, runtime.error = "failed", f"插件依赖准备失败: {exc}"
-                            runtime.settled.set()
-                return [f"插件依赖准备失败: {exc}"]
-        failures = []
-        for bot in await asyncio.to_thread(self.workspace.registry.list_bots):
+                preparation_error = f"插件依赖准备失败: {exc}"
+                blocked = {bot.bot_id: str(exc) for bot in candidates}
+        failures: List[str] = []
+        for bot in candidates:
             if self._start_blocker():
                 break
-            if bot.desired_state != "running" or bot.initialization != "initialized":
-                continue
-            runtime = await self._runtime(bot.bot_id)
+            runtime = self._runtimes.setdefault(bot.bot_id, _Runtime(bot))
             async with runtime.lock:
-                if runtime.process is not None:
+                # 等待依赖和实例锁期间，实例可能已被停止、归档或移除登记。
+                try:
+                    runtime.bot = await asyncio.to_thread(self.workspace.registry.get_bot, bot.bot_id)
+                except KeyError:
+                    continue
+                if (
+                    runtime.process is not None or not self.should_resume(runtime.bot)
+                    or runtime.bot.initialization != "initialized" or await self._bot_operation_blocker(bot.bot_id)
+                ):
+                    continue
+                if bot.bot_id in blocked:
+                    runtime.status, runtime.error = "failed", f"插件依赖准备失败: {blocked[bot.bot_id]}"
+                    runtime.settled.set()
+                    failures.append(f"{bot.name}: {runtime.error}")
                     continue
                 try:
                     await self._spawn(runtime)
@@ -443,7 +488,7 @@ class BotSupervisor:
             await runtime.settled.wait()
             if runtime.status != "running":
                 failures.append(f"{bot.name}: {runtime.error}")
-        return failures
+        return [preparation_error] if preparation_error is not None else failures
 
     async def enter_maintenance(self) -> None:
         """停止全部 Bot 但不改变期望状态；之后不再启动 Bot，直到 leave_maintenance。"""
@@ -480,7 +525,9 @@ class BotSupervisor:
                 return None
 
         results = await asyncio.gather(*(stop_runtime(item) for item in self._runtimes.values()), return_exceptions=True)
-        watchers = [item.watcher for item in self._runtimes.values() if item.watcher is not None]
+        watchers: List[asyncio.Task[Any]] = [
+            item.watcher for item in self._runtimes.values() if item.watcher is not None
+        ]
         if self._resume_task is not None:
             # 维护后的恢复在关闭标记下会停止启动新的 Bot。
             watchers.append(self._resume_task)

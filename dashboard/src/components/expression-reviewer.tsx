@@ -9,10 +9,8 @@ import { DataPagination } from '@/components/ui/data-pagination'
  * 4. 冲突检测（防止与并发审核操作冲突）
  */
 
-import { animated, useSpring } from '@react-spring/web'
-
-const AnimatedDiv = animated('div')
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { animate, motion, useMotionValue } from 'motion/react'
 import {
   Dialog,
   DialogContent,
@@ -25,6 +23,7 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { VirtualList } from '@/components/ui/virtual-list'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
@@ -42,6 +41,7 @@ import {
   X,
   Ban,
 } from 'lucide-react'
+import { useMotion } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 import {
   getReviewStats,
@@ -87,17 +87,57 @@ export function ExpressionReviewer({
   const [quickHasMore, setQuickHasMore] = useState(true)
   const swipeDirectionRef = useRef<'left' | 'right' | null>(null)
   const isAnimatingRef = useRef(false)
-  const [cardSpring, cardApi] = useSpring(() => ({
-    x: 0,
-    opacity: 1,
-    rotate: 0,
-    config: { tension: 300, friction: 30 },
-  }))
+  const {
+    enabled: motionEnabled,
+    profile: motionProfile,
+    transitions: motionTransitions,
+    duration: motionDuration,
+  } = useMotion()
+  const cardX = useMotionValue(0)
+  const cardOpacity = useMotionValue(1)
+  const cardRotate = useMotionValue(0)
   const swipeOffsetRef = useRef(0)
   const [conflictId, setConflictId] = useState<number | null>(null)
   const cardRef = useRef<HTMLDivElement>(null)
   const dragStartRef = useRef<{ x: number; y: number } | null>(null)
   const isDraggingRef = useRef(false)
+
+  useEffect(() => {
+    return () => {
+      cardX.stop()
+      cardRotate.stop()
+      cardOpacity.stop()
+    }
+  }, [cardOpacity, cardRotate, cardX])
+
+  const setCardTransformImmediate = useCallback(
+    (x: number, rotate: number, opacity: number) => {
+      cardX.jump(x)
+      cardRotate.jump(rotate)
+      cardOpacity.jump(opacity)
+    },
+    [cardOpacity, cardRotate, cardX]
+  )
+
+  const animateCardTransform = useCallback(
+    (x: number, rotate: number, opacity: number) => {
+      if (!motionEnabled) {
+        setCardTransformImmediate(x, rotate, opacity)
+        return
+      }
+      animate(cardX, x, motionTransitions.spring)
+      animate(cardRotate, rotate, motionTransitions.spring)
+      animate(cardOpacity, opacity, motionTransitions.spring)
+    },
+    [
+      cardOpacity,
+      cardRotate,
+      cardX,
+      motionEnabled,
+      motionTransitions.spring,
+      setCardTransformImmediate,
+    ]
+  )
 
   useEffect(() => {
     quickExpressionsRef.current = quickExpressions
@@ -188,9 +228,7 @@ export function ExpressionReviewer({
           setQuickTotal(loadedCount + result.total)
           setQuickHasMore(newItems.length > 0 && result.total > newItems.length)
         } else {
-          quickExcludedIdsRef.current = new Set(
-            result.data.map((expr: Expression) => expr.id)
-          )
+          quickExcludedIdsRef.current = new Set(result.data.map((expr: Expression) => expr.id))
           setQuickExpressions(result.data)
           setQuickTotal(result.total)
           setQuickHasMore(result.total > result.data.length)
@@ -259,7 +297,7 @@ export function ExpressionReviewer({
 
       isAnimatingRef.current = true
       swipeDirectionRef.current = approved ? 'right' : 'left'
-      cardApi.start({ x: approved ? 400 : -400, rotate: approved ? 20 : -20, opacity: 0 })
+      animateCardTransform(approved ? 400 : -400, approved ? 20 : -20, 0)
 
       try {
         const result = await batchReviewExpressions([
@@ -277,10 +315,10 @@ export function ExpressionReviewer({
           })
 
           // 从列表中移除当前项
-          setTimeout(() => {
+          const finishRemoval = () => {
             swipeDirectionRef.current = null
             swipeOffsetRef.current = 0
-            cardApi.set({ x: 0, opacity: 1, rotate: 0 })
+            setCardTransformImmediate(0, 0, 1)
             isAnimatingRef.current = false
 
             const stillExists = quickExpressionsRef.current.some((e) => e.id === currentExpr.id)
@@ -293,7 +331,14 @@ export function ExpressionReviewer({
             // 刷新统计
             loadStats()
             onReviewed?.()
-          }, 300)
+          }
+
+          const exitDelayMs = Math.round(motionDuration(0.3) * 1000)
+          if (exitDelayMs <= 0) {
+            finishRemoval()
+          } else {
+            setTimeout(finishRemoval, exitDelayMs)
+          }
         } else {
           // 冲突处理
           setConflictId(currentExpr.id)
@@ -308,7 +353,7 @@ export function ExpressionReviewer({
             setConflictId(null)
             swipeDirectionRef.current = null
             swipeOffsetRef.current = 0
-            cardApi.set({ x: 0, opacity: 1, rotate: 0 })
+            setCardTransformImmediate(0, 0, 1)
             isAnimatingRef.current = false
             loadQuickList(false) // 重新加载当前页
             loadStats()
@@ -322,20 +367,22 @@ export function ExpressionReviewer({
         })
         swipeDirectionRef.current = null
         swipeOffsetRef.current = 0
-        cardApi.set({ x: 0, opacity: 1, rotate: 0 })
+        setCardTransformImmediate(0, 0, 1)
         isAnimatingRef.current = false
       }
     },
     [
-      cardApi,
+      animateCardTransform,
       getAllowedDirections,
       isAnimatingRef,
       loadQuickList,
       loadStats,
+      motionDuration,
       onReviewed,
       quickCurrentIndex,
       quickExpressions,
       quickFilterType,
+      setCardTransformImmediate,
       toast,
     ]
   )
@@ -354,18 +401,24 @@ export function ExpressionReviewer({
   const triggerInvalidAnimation = useCallback(
     (direction: 'left' | 'right') => {
       if (isAnimatingRef.current) return
+      if (!motionEnabled) {
+        setCardTransformImmediate(0, 0, 1)
+        return
+      }
       isAnimatingRef.current = true
       // 模拟向该方向移动一点
-      cardApi.start({ x: direction === 'left' ? -30 : 30, immediate: true })
+      cardX.jump(direction === 'left' ? -30 : 30)
 
+      const nudgeHoldMs = Math.round(motionDuration(0.15) * 1000)
+      const recoverMs = Math.round(motionDuration(0.3) * 1000)
       setTimeout(() => {
-        cardApi.start({ x: 0 })
+        animate(cardX, 0, motionTransitions.snappy)
         setTimeout(() => {
           isAnimatingRef.current = false
-        }, 300)
-      }, 150)
+        }, recoverMs)
+      }, nudgeHoldMs)
     },
-    [cardApi]
+    [cardX, motionDuration, motionEnabled, motionTransitions.snappy, setCardTransformImmediate]
   )
 
   // 拖拽移动
@@ -379,13 +432,13 @@ export function ExpressionReviewer({
 
       // 检查方向限制
       if (deltaX < 0 && !directions.left) {
-        cardApi.start({ x: deltaX * 0.2, immediate: true }) // 提供阻力反馈
+        cardX.jump(deltaX * 0.2) // 提供阻力反馈
         swipeOffsetRef.current = deltaX * 0.2
         swipeDirectionRef.current = null
         return
       }
       if (deltaX > 0 && !directions.right) {
-        cardApi.start({ x: deltaX * 0.2, immediate: true })
+        cardX.jump(deltaX * 0.2)
         swipeOffsetRef.current = deltaX * 0.2
         swipeDirectionRef.current = null
         return
@@ -393,18 +446,7 @@ export function ExpressionReviewer({
 
       isDraggingRef.current = true
       swipeOffsetRef.current = deltaX
-      cardApi.start({
-        x: deltaX,
-        rotate: deltaX * 0.05,
-        opacity: Math.max(0, 1 - Math.abs(deltaX) / 500),
-        immediate: true,
-      })
-      cardApi.start({
-        x: deltaX,
-        rotate: deltaX * 0.05,
-        opacity: Math.max(0, 1 - Math.abs(deltaX) / 500),
-        immediate: true,
-      })
+      setCardTransformImmediate(deltaX, deltaX * 0.05, Math.max(0, 1 - Math.abs(deltaX) / 500))
 
       if (Math.abs(deltaX) > 50) {
         swipeDirectionRef.current = deltaX > 0 ? 'right' : 'left'
@@ -412,7 +454,7 @@ export function ExpressionReviewer({
         swipeDirectionRef.current = null
       }
     },
-    [quickExpressions, quickCurrentIndex, getAllowedDirections, cardApi]
+    [cardX, getAllowedDirections, quickCurrentIndex, quickExpressions, setCardTransformImmediate]
   )
 
   // 拖拽结束
@@ -420,19 +462,19 @@ export function ExpressionReviewer({
     if (!dragStartRef.current) return
 
     const threshold = 100
-    const currentX = cardSpring.x.get()
+    const currentX = cardX.get()
     if (Math.abs(currentX) > threshold && swipeDirectionRef.current) {
       handleQuickReview(swipeDirectionRef.current === 'right')
     } else {
       // 回弹
-      cardApi.start({ x: 0, rotate: 0, opacity: 1 })
+      animateCardTransform(0, 0, 1)
       swipeOffsetRef.current = 0
       swipeDirectionRef.current = null
     }
 
     dragStartRef.current = null
     isDraggingRef.current = false
-  }, [cardSpring.x, handleQuickReview, cardApi])
+  }, [animateCardTransform, cardX, handleQuickReview])
 
   // 鼠标事件处理
   const handleMouseDown = useCallback(
@@ -760,6 +802,138 @@ export function ExpressionReviewer({
     }
   }
 
+  /** 不超过此条数时保持原列表 DOM。jsdom 行高为 0，虚拟列表测不出可视区。 */
+  const virtualExpressions = expressions.length > 50
+
+  const renderSelectableExpression = (expr: Expression, virtual = false) => (
+                  <div
+                    key={expr.id}
+                    className={cn(
+                      'rounded-lg border p-2.5 transition-colors sm:p-3',
+                      virtual && 'mb-2',
+                      selectedIds.has(expr.id) && 'bg-accent border-primary',
+                      processingIds.has(expr.id) && 'opacity-50'
+                    )}
+                  >
+                    <div className="flex items-start gap-2 sm:gap-3">
+                      {/* 选择框 */}
+                      <Checkbox
+                        checked={selectedIds.has(expr.id)}
+                        onCheckedChange={() => toggleSelect(expr.id)}
+                        disabled={processingIds.has(expr.id)}
+                        className="mt-1"
+                      />
+
+                      {/* 内容 */}
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="grid gap-2 sm:grid-cols-2 sm:items-start">
+                          {/* 情景 */}
+                          <div className="min-w-0">
+                            <span className="text-muted-foreground text-xs">情景：</span>
+                            <p className="text-sm font-medium break-words">{expr.situation}</p>
+                          </div>
+
+                          {/* 风格 */}
+                          <div className="min-w-0">
+                            <span className="text-muted-foreground text-xs">风格：</span>
+                            <p className="text-muted-foreground text-sm break-words">
+                              {expr.style}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* 元信息 */}
+                        <div className="text-muted-foreground flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+                          <span className="tabular-nums">#{expr.id}</span>
+                          <span title={getChatName(expr)} className="max-w-24 truncate sm:max-w-32">
+                            {getChatName(expr)}
+                          </span>
+                          <span className="tabular-nums">{formatTime(expr.create_date)}</span>
+                          <div className="flex items-center gap-1">{getReviewBadge(expr)}</div>
+                        </div>
+                      </div>
+
+                      {/* 操作按钮 */}
+                      <div className="flex shrink-0 items-center gap-1">
+                        {filterType === 'unchecked' ? (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
+                              onClick={() => handleReview(expr.id, true)}
+                              disabled={processingIds.has(expr.id)}
+                              title="通过"
+                            >
+                              <CheckCircle2 className="h-4 w-4" />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                              onClick={() => handleReview(expr.id, false)}
+                              disabled={processingIds.has(expr.id)}
+                              title="拒绝"
+                            >
+                              <XCircle className="h-4 w-4" />
+                            </Button>
+                          </>
+                        ) : filterType === 'passed' ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                            onClick={() => handleReview(expr.id, false)}
+                            disabled={processingIds.has(expr.id)}
+                            title="改为拒绝"
+                          >
+                            <XCircle className="h-4 w-4" />
+                          </Button>
+                        ) : (
+                          // all 模式下显示两个按钮
+                          <>
+                            {expr.checked ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                                onClick={() => handleReview(expr.id, false)}
+                                disabled={processingIds.has(expr.id)}
+                                title="改为拒绝"
+                              >
+                                <XCircle className="h-4 w-4" />
+                              </Button>
+                            ) : (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
+                                  onClick={() => handleReview(expr.id, true)}
+                                  disabled={processingIds.has(expr.id)}
+                                  title="通过"
+                                >
+                                  <CheckCircle2 className="h-4 w-4" />
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                                  onClick={() => handleReview(expr.id, false)}
+                                  disabled={processingIds.has(expr.id)}
+                                  title="拒绝"
+                                >
+                                  <XCircle className="h-4 w-4" />
+                                </Button>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+  )
+
   const reviewerContent = (
     <div
       className={cn(
@@ -777,7 +951,7 @@ export function ExpressionReviewer({
           <button
             onClick={() => handleReviewModeChange('list')}
             className={cn(
-              'group relative flex items-center gap-2 rounded-t-lg px-4 py-2 text-sm font-medium transition-all',
+              'group relative flex items-center gap-2 rounded-t-lg px-4 py-2 text-sm font-medium transition-colors',
               'hover:bg-background/50',
               reviewMode === 'list'
                 ? 'bg-background text-foreground border-border border border-b-0 shadow-sm'
@@ -795,7 +969,7 @@ export function ExpressionReviewer({
           <button
             onClick={() => handleReviewModeChange('quick')}
             className={cn(
-              'group relative flex items-center gap-2 rounded-t-lg px-4 py-2 text-sm font-medium transition-all',
+              'group relative flex items-center gap-2 rounded-t-lg px-4 py-2 text-sm font-medium transition-colors',
               'hover:bg-background/50',
               reviewMode === 'quick'
                 ? 'bg-background text-foreground border-border border border-b-0 shadow-sm'
@@ -969,184 +1143,101 @@ export function ExpressionReviewer({
             </div>
           </div>
 
-          {/* 列表区域 */}
-          <ScrollArea className="flex-1 px-4 sm:px-6">
-            {loading && expressions.length === 0 ? (
-              <div className="flex h-40 items-center justify-center">
-                <RefreshCw className="text-muted-foreground h-6 w-6 animate-spin" />
-              </div>
-            ) : expressions.length === 0 ? (
-              <div className="text-muted-foreground flex h-40 flex-col items-center justify-center">
-                <AlertCircle className="mb-2 h-8 w-8" />
-                <p>没有找到表达方式</p>
-              </div>
-            ) : (
-              <div className="space-y-2 py-2">
-                {/* 全选 */}
-                {expressions.length > 0 && (
-                  <div className="bg-muted/50 flex items-center justify-between rounded-lg px-3 py-2">
-                    <div className="flex items-center gap-2">
-                      <Checkbox
-                        checked={selectedIds.size === expressions.length && expressions.length > 0}
-                        onCheckedChange={handleSelectAll}
-                      />
-                      <span className="text-muted-foreground text-sm">
-                        {selectedIds.size === expressions.length && expressions.length > 0
-                          ? `已全选当前页 (${expressions.length} 条)`
-                          : `全选当前页 (${expressions.length} 条)`}
-                      </span>
-                    </div>
-                    {selectedIds.size > 0 && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setSelectedIds(new Set())}
-                        className="h-7 text-xs"
-                      >
-                        取消选择
-                      </Button>
-                    )}
+          {/* 列表区域。弹窗本身是定高滚动容器；超过 50 条才换成虚拟列表。 */}
+          {virtualExpressions ? (
+            <div className="flex min-h-0 flex-1 flex-col px-4 sm:px-6">
+              <div className="shrink-0 py-2">
+                <div className="bg-muted/50 flex items-center justify-between rounded-lg px-3 py-2">
+                  <div className="flex items-center gap-2">
+                    <Checkbox
+                      checked={selectedIds.size === expressions.length && expressions.length > 0}
+                      onCheckedChange={handleSelectAll}
+                    />
+                    <span className="text-muted-foreground text-sm">
+                      {selectedIds.size === expressions.length && expressions.length > 0
+                        ? `已全选当前页 (${expressions.length} 条)`
+                        : `全选当前页 (${expressions.length} 条)`}
+                    </span>
                   </div>
-                )}
-
-                {/* 表达方式列表 */}
-                {expressions.map((expr) => (
-                  <div
-                    key={expr.id}
-                    className={cn(
-                      'rounded-lg border p-2.5 transition-colors sm:p-3',
-                      selectedIds.has(expr.id) && 'bg-accent border-primary',
-                      processingIds.has(expr.id) && 'opacity-50'
-                    )}
-                  >
-                    <div className="flex items-start gap-2 sm:gap-3">
-                      {/* 选择框 */}
-                      <Checkbox
-                        checked={selectedIds.has(expr.id)}
-                        onCheckedChange={() => toggleSelect(expr.id)}
-                        disabled={processingIds.has(expr.id)}
-                        className="mt-1"
-                      />
-
-                      {/* 内容 */}
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="grid gap-2 sm:grid-cols-2 sm:items-start">
-                          {/* 情景 */}
-                          <div className="min-w-0">
-                            <span className="text-muted-foreground text-xs">情景：</span>
-                            <p className="text-sm font-medium break-words">{expr.situation}</p>
-                          </div>
-
-                          {/* 风格 */}
-                          <div className="min-w-0">
-                            <span className="text-muted-foreground text-xs">风格：</span>
-                            <p className="text-muted-foreground text-sm break-words">
-                              {expr.style}
-                            </p>
-                          </div>
-                        </div>
-
-                        {/* 元信息 */}
-                        <div className="text-muted-foreground flex flex-wrap items-center gap-1 text-xs sm:gap-2">
-                          <span>#{expr.id}</span>
-                          <span>·</span>
-                          <span title={getChatName(expr)} className="max-w-24 truncate sm:max-w-32">
-                            {getChatName(expr)}
-                          </span>
-                          <span>·</span>
-                          <span>{formatTime(expr.create_date)}</span>
-                          <div className="flex items-center gap-1">{getReviewBadge(expr)}</div>
-                        </div>
-                      </div>
-
-                      {/* 操作按钮 */}
-                      <div className="flex shrink-0 items-center gap-1">
-                        {filterType === 'unchecked' ? (
-                          <>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
-                              onClick={() => handleReview(expr.id, true)}
-                              disabled={processingIds.has(expr.id)}
-                              title="通过"
-                            >
-                              <CheckCircle2 className="h-4 w-4" />
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                              onClick={() => handleReview(expr.id, false)}
-                              disabled={processingIds.has(expr.id)}
-                              title="拒绝"
-                            >
-                              <XCircle className="h-4 w-4" />
-                            </Button>
-                          </>
-                        ) : filterType === 'passed' ? (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                            onClick={() => handleReview(expr.id, false)}
-                            disabled={processingIds.has(expr.id)}
-                            title="改为拒绝"
-                          >
-                            <XCircle className="h-4 w-4" />
-                          </Button>
-                        ) : (
-                          // all 模式下显示两个按钮
-                          <>
-                            {expr.checked ? (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                                onClick={() => handleReview(expr.id, false)}
-                                disabled={processingIds.has(expr.id)}
-                                title="改为拒绝"
-                              >
-                                <XCircle className="h-4 w-4" />
-                              </Button>
-                            ) : (
-                              <>
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
-                                  onClick={() => handleReview(expr.id, true)}
-                                  disabled={processingIds.has(expr.id)}
-                                  title="通过"
-                                >
-                                  <CheckCircle2 className="h-4 w-4" />
-                                </Button>
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                                  onClick={() => handleReview(expr.id, false)}
-                                  disabled={processingIds.has(expr.id)}
-                                  title="拒绝"
-                                >
-                                  <XCircle className="h-4 w-4" />
-                                </Button>
-                              </>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
+                  {selectedIds.size > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setSelectedIds(new Set())}
+                      className="h-7 text-xs"
+                    >
+                      取消选择
+                    </Button>
+                  )}
+                </div>
               </div>
-            )}
-          </ScrollArea>
+              <VirtualList
+                className="pb-2"
+                items={expressions}
+                getKey={(expr) => String(expr.id)}
+                estimateSize={() => 108}
+                renderItem={(expr) => renderSelectableExpression(expr, true)}
+              />
+            </div>
+          ) : (
+            <ScrollArea className="flex-1 px-4 sm:px-6">
+              {loading && expressions.length === 0 ? (
+                <div className="flex h-40 items-center justify-center">
+                  <RefreshCw className="text-muted-foreground h-6 w-6 animate-spin" />
+                </div>
+              ) : expressions.length === 0 ? (
+                <div className="text-muted-foreground flex h-40 flex-col items-center justify-center">
+                  <AlertCircle className="mb-2 h-8 w-8" />
+                  <p>没有找到表达方式</p>
+                </div>
+              ) : (
+                <div className="space-y-2 py-2">
+                  {/* 全选 */}
+                  {expressions.length > 0 && (
+                    <div className="bg-muted/50 flex items-center justify-between rounded-lg px-3 py-2">
+                      <div className="flex items-center gap-2">
+                        <Checkbox
+                          checked={selectedIds.size === expressions.length && expressions.length > 0}
+                          onCheckedChange={handleSelectAll}
+                        />
+                        <span className="text-muted-foreground text-sm">
+                          {selectedIds.size === expressions.length && expressions.length > 0
+                            ? `已全选当前页 (${expressions.length} 条)`
+                            : `全选当前页 (${expressions.length} 条)`}
+                        </span>
+                      </div>
+                      {selectedIds.size > 0 && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setSelectedIds(new Set())}
+                          className="h-7 text-xs"
+                        >
+                          取消选择
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 表达方式列表 */}
+                  {expressions.map((expr) => renderSelectableExpression(expr))}
+                </div>
+              )}
+            </ScrollArea>
+          )}
 
           {/* 公共分页处理首尾页、省略页码与跳转。 */}
-          <DataPagination total={total} page={page} pageSize={pageSize}
-            onPageChange={setPage} disabled={loading}
-            onPageSizeChange={(size) => { setPageSize(size); setPage(1) }} />
+          <DataPagination
+            total={total}
+            page={page}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            disabled={loading}
+            onPageSizeChange={(size) => {
+              setPageSize(size)
+              setPage(1)
+            }}
+          />
         </>
       )}
 
@@ -1222,7 +1313,7 @@ export function ExpressionReviewer({
                       <>
                         <div
                           className={cn(
-                            'flex items-center gap-2 rounded-lg px-4 py-2 transition-all duration-300',
+                            'flex items-center gap-2 rounded-lg px-4 py-2 transition-colors duration-300',
                             swipeDirectionRef.current === 'left'
                               ? 'scale-110 bg-red-500/20 text-red-500'
                               : 'bg-muted/50 text-muted-foreground opacity-0',
@@ -1234,7 +1325,7 @@ export function ExpressionReviewer({
                         </div>
                         <div
                           className={cn(
-                            'flex items-center gap-2 rounded-lg px-4 py-2 transition-all duration-300',
+                            'flex items-center gap-2 rounded-lg px-4 py-2 transition-colors duration-300',
                             swipeDirectionRef.current === 'right'
                               ? 'scale-110 bg-green-500/20 text-green-500'
                               : 'bg-muted/50 text-muted-foreground opacity-0',
@@ -1273,14 +1364,11 @@ export function ExpressionReviewer({
                         zIndex: 5 - index,
                         position: 'absolute',
                         width: '100%',
-                        transition:
-                          isCurrent && !isDraggingRef.current
-                            ? 'all 0.3s cubic-bezier(0.25, 0.8, 0.25, 1)'
-                            : 'none',
+                        transition: 'none',
                       }
 
                       if (isCurrent) {
-                        // 当前卡片：样式由 useSpring 控制，通过 animated.div 渲染
+                        // 当前卡片：位姿由 MotionValue 控制，通过 motion.div 渲染
                         // style 仅保留非动画属性
                         style = {
                           ...style,
@@ -1326,7 +1414,7 @@ export function ExpressionReviewer({
                       }
 
                       return isCurrent ? (
-                        <AnimatedDiv
+                        <motion.div
                           key={expr.id}
                           ref={cardRef}
                           role="option"
@@ -1339,7 +1427,7 @@ export function ExpressionReviewer({
                             // 冲突动效
                             conflictId === expr.id && 'bg-orange-50/10 ring-4 ring-orange-500/50'
                           )}
-                          style={{ ...style, ...cardSpring }}
+                          style={{ ...style, x: cardX, rotate: cardRotate, opacity: cardOpacity }}
                           onMouseDown={handleMouseDown}
                           onMouseMove={handleMouseMove}
                           onMouseUp={handleMouseUp}
@@ -1350,18 +1438,51 @@ export function ExpressionReviewer({
                         >
                           {/* 冲突提示遮罩 */}
                           {conflictId === expr.id && (
-                            <div className="bg-background/80 animate-in fade-in absolute inset-0 z-50 flex flex-col items-center justify-center rounded-xl backdrop-blur-sm duration-300">
+                            <motion.div
+                              initial={motionEnabled ? { opacity: 0 } : false}
+                              animate={{ opacity: 1 }}
+                              transition={motionTransitions.fast}
+                              className="bg-background/80 absolute inset-0 z-50 flex flex-col items-center justify-center rounded-xl backdrop-blur-sm"
+                            >
                               <div className="relative">
-                                <div className="absolute inset-0 animate-ping rounded-full bg-orange-500/20" />
-                                <RefreshCw className="relative mb-4 h-16 w-16 animate-spin text-orange-500 duration-1000" />
+                                {motionEnabled && (
+                                  <div className="absolute inset-0 animate-ping rounded-full bg-orange-500/20" />
+                                )}
+                                <RefreshCw
+                                  className={cn(
+                                    'relative mb-4 h-16 w-16 text-orange-500',
+                                    motionEnabled && 'animate-spin'
+                                  )}
+                                />
                               </div>
-                              <h3 className="text-foreground animate-in slide-in-from-bottom-2 fade-in text-xl font-bold duration-500">
+                              <motion.h3
+                                initial={
+                                  motionEnabled
+                                    ? { opacity: 0, y: motionProfile.distances.listItemY }
+                                    : false
+                                }
+                                animate={{ opacity: 1, y: 0 }}
+                                transition={motionTransitions.normal}
+                                className="text-foreground text-xl font-bold"
+                              >
                                 数据已更新
-                              </h3>
-                              <p className="text-muted-foreground animate-in slide-in-from-bottom-3 fade-in mt-2 duration-700">
+                              </motion.h3>
+                              <motion.p
+                                initial={
+                                  motionEnabled
+                                    ? { opacity: 0, y: motionProfile.distances.listItemY }
+                                    : false
+                                }
+                                animate={{ opacity: 1, y: 0 }}
+                                transition={{
+                                  ...motionTransitions.normal,
+                                  delay: motionEnabled ? motionDuration(0.06) : 0,
+                                }}
+                                className="text-muted-foreground mt-2"
+                              >
                                 后台任务已处理此条目
-                              </p>
-                            </div>
+                              </motion.p>
+                            </motion.div>
                           )}
                           {/* 无效操作提示 */}
                           <div
@@ -1388,9 +1509,7 @@ export function ExpressionReviewer({
                             </div>
                             {/* 情景 */}
                             <div className="space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
-                                情景
-                              </div>
+                              <div className="text-muted-foreground text-xs font-medium">情景</div>
                               <div
                                 data-quick-review-situation="true"
                                 className="bg-muted/30 border-border/50 rounded-lg border p-3"
@@ -1402,9 +1521,7 @@ export function ExpressionReviewer({
                             </div>
                             {/* 风格 */}
                             <div className="min-h-0 space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
-                                风格
-                              </div>
+                              <div className="text-muted-foreground text-xs font-medium">风格</div>
                               <div className="flex max-h-24 flex-wrap gap-2 overflow-y-auto pr-1">
                                 {expr.style.split(/[,，]/).map((s, i) => (
                                   <Badge key={i} variant="secondary" className="font-normal">
@@ -1424,11 +1541,11 @@ export function ExpressionReviewer({
                                 {getChatName(expr)}
                               </span>
                             </div>
-                            <span className="shrink-0 font-mono">
+                            <span className="shrink-0 tabular-nums">
                               {formatTime(expr.create_date)}
                             </span>
                           </div>
-                        </AnimatedDiv>
+                        </motion.div>
                       ) : (
                         <div
                           key={expr.id}
@@ -1452,9 +1569,7 @@ export function ExpressionReviewer({
                             </div>
                             {/* 情景 */}
                             <div className="space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
-                                情景
-                              </div>
+                              <div className="text-muted-foreground text-xs font-medium">情景</div>
                               <div
                                 data-quick-review-situation="true"
                                 className="bg-muted/30 border-border/50 rounded-lg border p-3"
@@ -1466,9 +1581,7 @@ export function ExpressionReviewer({
                             </div>
                             {/* 风格 */}
                             <div className="min-h-0 space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
-                                风格
-                              </div>
+                              <div className="text-muted-foreground text-xs font-medium">风格</div>
                               <div className="flex max-h-24 flex-wrap gap-2 overflow-y-auto pr-1">
                                 {expr.style.split(/[,，]/).map((s, i) => (
                                   <Badge key={i} variant="secondary" className="font-normal">
@@ -1488,7 +1601,7 @@ export function ExpressionReviewer({
                                 {getChatName(expr)}
                               </span>
                             </div>
-                            <span className="shrink-0 font-mono">
+                            <span className="shrink-0 tabular-nums">
                               {formatTime(expr.create_date)}
                             </span>
                           </div>
@@ -1513,7 +1626,7 @@ export function ExpressionReviewer({
                           aria-label="拒绝"
                           data-quick-review-action="reject"
                           className={cn(
-                            'h-16 w-16 rounded-full border-2 shadow-lg transition-all active:scale-95',
+                            'h-16 w-16 rounded-full border-2 shadow-lg transition-colors active:scale-95',
                             !directions.left
                               ? 'cursor-not-allowed opacity-30'
                               : 'hover:border-red-200 hover:bg-red-50 hover:text-red-600'
@@ -1529,7 +1642,7 @@ export function ExpressionReviewer({
                           aria-label="通过"
                           data-quick-review-action="approve"
                           className={cn(
-                            'h-16 w-16 rounded-full border-2 shadow-lg transition-all active:scale-95',
+                            'h-16 w-16 rounded-full border-2 shadow-lg transition-colors active:scale-95',
                             !directions.right
                               ? 'cursor-not-allowed opacity-30'
                               : 'hover:border-green-200 hover:bg-green-50 hover:text-green-600'

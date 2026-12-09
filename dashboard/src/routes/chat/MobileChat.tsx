@@ -17,6 +17,7 @@ import { useTranslation } from 'react-i18next'
 import { MOBILE_GLASS_CLASS } from '@/components/layout/mobile-glass'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { useResolvedAvatarUrl } from '@/lib/avatar-url'
+import { useMotion } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 import type { SessionInfo, StageStatusInfo } from '@/routes/monitor/use-maisaka-monitor'
 import { StageStatusLabel } from '@/routes/monitor/StageStatusLabel'
@@ -51,6 +52,7 @@ export function MobileFloatingHeader({ children }: MobileFloatingHeaderProps) {
   const headerRef = useRef<HTMLElement>(null)
   const [hidden, setHidden] = useState(false)
   const [height, setHeight] = useState(0)
+  const { enabled, transitions } = useMotion()
 
   useLayoutEffect(() => {
     const header = headerRef.current
@@ -78,7 +80,11 @@ export function MobileFloatingHeader({ children }: MobileFloatingHeaderProps) {
       if (!(target instanceof Element) || headerRef.current?.contains(target)) return
       const viewport = target.closest<HTMLElement>('[data-radix-scroll-area-viewport]')
       if (!viewport) return
-      if (event.type === 'touchstart' || gestureViewport !== viewport || Date.now() - lastGestureAt > FLOATING_HEADER_SCROLL_IDLE_MS) {
+      if (
+        event.type === 'touchstart' ||
+        gestureViewport !== viewport ||
+        Date.now() - lastGestureAt > FLOATING_HEADER_SCROLL_IDLE_MS
+      ) {
         directionDistance = 0
         lastScrollTops.set(viewport, viewport.scrollTop)
       }
@@ -88,8 +94,12 @@ export function MobileFloatingHeader({ children }: MobileFloatingHeaderProps) {
     const handleScroll = (event: Event) => {
       const target = event.target
       // 只观察时间线视口，代码块等内嵌滚动区域不控制顶栏。
-      if (!(target instanceof HTMLElement) || !target.matches('[data-radix-scroll-area-viewport]')) return
-      const scrollTop = Math.max(0, Math.min(target.scrollTop, target.scrollHeight - target.clientHeight))
+      if (!(target instanceof HTMLElement) || !target.matches('[data-radix-scroll-area-viewport]'))
+        return
+      const scrollTop = Math.max(
+        0,
+        Math.min(target.scrollTop, target.scrollHeight - target.clientHeight)
+      )
       const previous = lastScrollTops.get(target) ?? scrollTop
       lastScrollTops.set(target, scrollTop)
       // 回到顶部附近始终显示，边界回弹不触发方向切换。
@@ -98,13 +108,13 @@ export function MobileFloatingHeader({ children }: MobileFloatingHeaderProps) {
         setHidden(false)
         return
       }
-      if (target !== gestureViewport || Date.now() - lastGestureAt > FLOATING_HEADER_SCROLL_IDLE_MS) return
+      if (target !== gestureViewport || Date.now() - lastGestureAt > FLOATING_HEADER_SCROLL_IDLE_MS)
+        return
       lastGestureAt = Date.now()
       const delta = scrollTop - previous
       if (delta === 0) return
-      directionDistance = Math.sign(delta) === Math.sign(directionDistance)
-        ? directionDistance + delta
-        : delta
+      directionDistance =
+        Math.sign(delta) === Math.sign(directionDistance) ? directionDistance + delta : delta
       if (directionDistance >= FLOATING_HEADER_HIDE_DISTANCE) setHidden(true)
       else if (directionDistance <= -FLOATING_HEADER_SHOW_DISTANCE) setHidden(false)
     }
@@ -127,7 +137,7 @@ export function MobileFloatingHeader({ children }: MobileFloatingHeaderProps) {
       data-hidden={hidden ? 'true' : 'false'}
       initial={false}
       animate={{ y: hidden ? -height : 0, opacity: hidden ? 0 : 1 }}
-      transition={{ type: 'spring', stiffness: 420, damping: 38, mass: 0.8 }}
+      transition={enabled ? transitions.snappy : { duration: 0 }}
       className="pointer-events-none absolute inset-x-0 top-0 z-30 [&>*]:pointer-events-auto"
     >
       {children}
@@ -377,6 +387,9 @@ export function MobileChatList({
   onClose,
 }: MobileChatListProps) {
   const { t, i18n } = useTranslation()
+  const botName =
+    tabs.find((tab) => tab.id === 'webui-default')?.sessionInfo.bot_name?.trim() ||
+    t('chat.botNameFallback')
   const [query, setQuery] = useState('')
   const language = i18n.resolvedLanguage ?? i18n.language
   const normalizedQuery = query.trim().toLowerCase()
@@ -430,7 +443,10 @@ export function MobileChatList({
 
   const observedSection = (
     // 麦麦的聊天流接在后面，按最近活跃排序，行内标「观察」区分
-    <section data-mobile-chat-section="observed" aria-label={t('chat.sidebar.observedChats')}>
+    <section
+      data-mobile-chat-section="observed"
+      aria-label={t('chat.sidebar.observedChats', { name: botName })}
+    >
       {observedSessionsError ? (
         <p className="text-destructive px-5 py-4 text-sm">
           {t('chat.sidebar.loadObservedChatsFailed')}
@@ -455,17 +471,25 @@ export function MobileChatList({
           return (
             <SwipeRow
               key={session.sessionId}
-              actions={isFocusFlowId(session.sessionId) ? [] : [
-                {
-                  label: t('chat.mobile.settings'),
-                  onClick: () => onOpenObservedSettings(session.sessionId),
-                },
-              ]}
+              actions={
+                isFocusFlowId(session.sessionId)
+                  ? []
+                  : [
+                      {
+                        label: t('chat.mobile.settings'),
+                        onClick: () => onOpenObservedSettings(session.sessionId),
+                      },
+                    ]
+              }
             >
               <ChatRow
                 avatar={<ObservedAvatar session={session} />}
                 title={session.sessionName}
-                badge={isFocusFlowId(session.sessionId) ? 'Focus 共享流' : t('chat.sidebar.observedBadge')}
+                badge={
+                  isFocusFlowId(session.sessionId)
+                    ? 'Focus 共享流'
+                    : t('chat.sidebar.observedBadge')
+                }
                 preview={preview}
                 time={formatRowTime(session.lastActivity, language)}
                 onOpen={() => onOpenObserved(session.sessionId)}
@@ -506,15 +530,17 @@ export function MobileChatList({
       {/* 与麦麦的会话和麦麦的聊天流放在同一个列表里 */}
       <div data-mobile-chat-screen="true">
         {localSection}
-        {agentEnabled && onOpenAgent && (!normalizedQuery || t('sidebar.menu.agent').toLowerCase().includes(normalizedQuery)) && (
-          <ChatRow
-            avatar={<ConversationAvatar name={t('sidebar.menu.agent')} bot />}
-            title={t('sidebar.menu.agent')}
-            preview=""
-            time=""
-            onOpen={onOpenAgent}
-          />
-        )}
+        {agentEnabled &&
+          onOpenAgent &&
+          (!normalizedQuery || t('sidebar.menu.agent').toLowerCase().includes(normalizedQuery)) && (
+            <ChatRow
+              avatar={<ConversationAvatar name={t('sidebar.menu.agent')} bot />}
+              title={t('sidebar.menu.agent')}
+              preview=""
+              time=""
+              onOpen={onOpenAgent}
+            />
+          )}
         {observedSection}
       </div>
     </div>
@@ -600,7 +626,11 @@ export function MobileChatRoomBar({
         </span>
       </div>
       <span className="flex-1" />
-      {onObserve && <Button variant="outline" size="sm" onClick={onObserve}>观察</Button>}
+      {onObserve && (
+        <Button variant="outline" size="sm" onClick={onObserve}>
+          观察
+        </Button>
+      )}
       {onOpenSettings && (
         <button
           type="button"

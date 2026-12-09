@@ -4,7 +4,6 @@ import { PageFrame } from '@/components/ui/surface'
 import { ConversationTransition } from '@/components/ui/conversation'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
-import { motion } from 'motion/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTour } from '@/components/tour/use-tour'
 import { BASIC_FEATURES_TOUR_ID } from '@/components/tour/tours/basic-features-tour'
@@ -26,19 +25,20 @@ import { chatWsClient } from '@/lib/chat-ws-client'
 import { uploadFile, type StoredFile } from '@/lib/files-api'
 import { getAllChatStreams } from '@/lib/chat-management-api'
 import {
-  maisakaMonitorClient,
-  type LlmErrorEvent,
   type LlmRetryEvent,
   type MessageIngestedEvent,
   type MessageSentEvent,
-  type StageRemovedEvent,
   type StageStatusEvent,
 } from '@/lib/maisaka-monitor-client'
 import { loadUserEmojiPayload, type UserEmojiItem } from '@/lib/user-emoji-api'
 import { cn } from '@/lib/utils'
 import { MaisakaMonitor } from '@/routes/monitor/maisaka-monitor'
 import { StageStatusLabel } from '@/routes/monitor/StageStatusLabel'
-import { useMaisakaMonitorOverview } from '@/routes/monitor/use-maisaka-monitor'
+import {
+  useMaisakaMonitorOverview,
+  type LlmRuntimeNotice,
+  type StageStatusInfo,
+} from '@/routes/monitor/use-maisaka-monitor'
 
 import { buildObservedSessions, isFocusFlowId } from './observed-sessions'
 import { ChatComposer } from './ChatComposer'
@@ -65,6 +65,9 @@ import type {
 } from './types'
 import {
   INTERNAL_CHAT_USER_ID,
+  clearChatClearedAt,
+  filterMessagesAfterClear,
+  getChatClearedAt,
   getChatTabDisplayName,
   getStoredUserAvatarVersion,
   getStoredUserName,
@@ -73,6 +76,7 @@ import {
   saveUserAvatarVersion,
   saveUserName,
   saveVirtualTabs,
+  setChatClearedAt,
 } from './utils'
 
 const MAX_CHAT_IMAGES = 8
@@ -94,6 +98,21 @@ function appendRecentMessage(messages: ChatMessage[], message: ChatMessage): Cha
     return [...messages, message]
   }
   return [...messages.slice(-(MAX_MESSAGES_PER_CHAT_TAB - 1)), message]
+}
+
+/** 恢复显示时按 id 去重，并按时间从早到晚排列。 */
+function mergeRestoredMessages(
+  rawMessages: ChatMessage[],
+  currentMessages: ChatMessage[]
+): ChatMessage[] {
+  const byId = new Map<string, ChatMessage>()
+  for (const message of rawMessages) {
+    byId.set(message.id, message)
+  }
+  for (const message of currentMessages) {
+    if (!byId.has(message.id)) byId.set(message.id, message)
+  }
+  return Array.from(byId.values()).sort((left, right) => left.timestamp - right.timestamp)
 }
 
 function buildImageDataUrl(image: ChatImageAttachment | ChatIncomingImage): string {
@@ -226,10 +245,32 @@ function buildObservedMessagePreview(
   }
 }
 
-function matchesMonitorTarget(
-  tab: ChatTab,
-  data: StageStatusEvent | StageRemovedEvent | LlmRetryEvent | LlmErrorEvent
-): boolean {
+interface MonitorMatchTarget {
+  session_id?: string
+  group_id?: string | null
+  user_id?: string | null
+  platform?: string
+}
+
+function stageInfoToEvent(status: StageStatusInfo): StageStatusEvent {
+  return {
+    session_id: status.sessionId,
+    session_name: status.sessionName,
+    platform: status.platform,
+    user_id: status.userId,
+    group_id: status.groupId,
+    stage: status.stage,
+    detail: status.detail,
+    round_text: status.roundText,
+    agent_state: status.agentState,
+    wait_until: status.waitUntil,
+    stage_started_at: status.stageStartedAt,
+    updated_at: status.updatedAt,
+    timestamp: status.updatedAt,
+  }
+}
+
+function matchesMonitorTarget(tab: ChatTab, data: MonitorMatchTarget): boolean {
   if (data.session_id && data.session_id === tab.sessionInfo.session_id) {
     return true
   }
@@ -249,8 +290,97 @@ function matchesMonitorTarget(
 
   const eventPlatform = typeof data.platform === 'string' ? data.platform : ''
   const tabPlatform =
-    tab.type === 'virtual' ? tab.virtualConfig?.platform || '' : tab.sessionInfo.platform || 'internal'
+    tab.type === 'virtual'
+      ? tab.virtualConfig?.platform || ''
+      : tab.sessionInfo.platform || 'internal'
   return !eventPlatform || !tabPlatform || eventPlatform === tabPlatform
+}
+
+function runtimeStatusEqual(
+  current: ChatRuntimeStatus | null | undefined,
+  next: ChatRuntimeStatus | null
+) {
+  if (!current && !next) return true
+  if (!current || !next) return false
+  return (
+    current.kind === next.kind &&
+    current.stage === next.stage &&
+    current.detail === next.detail &&
+    current.updatedAt === next.updatedAt &&
+    current.retry?.attempt === next.retry?.attempt &&
+    current.retry?.maxAttempts === next.retry?.maxAttempts
+  )
+}
+
+function findStageForTab(tab: ChatTab, statuses: Map<string, StageStatusInfo>) {
+  for (const status of statuses.values()) {
+    if (matchesMonitorTarget(tab, stageInfoToEvent(status))) return status
+  }
+  return undefined
+}
+
+function findNoticeForTab(tab: ChatTab, notices: Map<string, LlmRuntimeNotice>) {
+  let latest: LlmRuntimeNotice | undefined
+  for (const notice of notices.values()) {
+    if (
+      !matchesMonitorTarget(tab, {
+        session_id: notice.sessionId,
+        group_id: notice.groupId,
+        user_id: notice.userId,
+        platform: notice.platform,
+      })
+    )
+      continue
+    if (!latest || notice.timestamp >= latest.timestamp) latest = notice
+  }
+  return latest
+}
+
+function monitorRuntimeSignature(status?: StageStatusInfo, notice?: LlmRuntimeNotice) {
+  return [
+    status?.updatedAt ?? '',
+    status?.stage ?? '',
+    status?.detail ?? '',
+    status?.agentState ?? '',
+    notice?.timestamp ?? '',
+    notice?.kind ?? '',
+    notice?.detail ?? '',
+    notice?.attempt ?? '',
+    notice?.maxAttempts ?? '',
+  ].join('|')
+}
+
+function runtimeFromMonitor(
+  tab: ChatTab,
+  status: StageStatusInfo | undefined,
+  notice: LlmRuntimeNotice | undefined
+): ChatRuntimeStatus | null {
+  const stageRuntime = status ? buildRuntimeStatusFromStage(stageInfoToEvent(status)) : null
+  if (!notice || !isChatRuntimeEventCurrent(tab.messages, notice.timestamp, notice.replayed)) {
+    return stageRuntime
+  }
+  if (status && notice.timestamp < status.updatedAt) return stageRuntime
+  if (notice.kind === 'error') {
+    return {
+      kind: 'error',
+      stage: stageRuntime?.stage,
+      detail: notice.detail,
+      retry: stageRuntime?.retry,
+      updatedAt: notice.timestamp,
+    }
+  }
+  return {
+    kind:
+      stageRuntime?.kind ??
+      resolveRetryStatusKind({
+        task_name: notice.taskName,
+        request_type: notice.requestType,
+      } as LlmRetryEvent),
+    stage: stageRuntime?.stage,
+    detail: notice.detail,
+    retry: { attempt: notice.attempt, maxAttempts: notice.maxAttempts },
+    updatedAt: notice.timestamp,
+  }
 }
 
 function buildRuntimeStatusFromStage(data: StageStatusEvent): ChatRuntimeStatus | null {
@@ -303,8 +433,12 @@ export function ChatPage() {
     sessions: observedSessions,
     stageStatuses: observedStageStatuses,
     latestMessages,
+    llmNotices,
     setSelectedSession: setSelectedObservedSession,
   } = useMaisakaMonitorOverview()
+  const observedStageStatusesRef = useRef(observedStageStatuses)
+  observedStageStatusesRef.current = observedStageStatuses
+  const monitorRuntimeRevisionRef = useRef(new Map<string, string>())
 
   const { data: knownChatStreams = [], isError: knownChatStreamsError } = useQuery({
     queryKey: ['chat-streams', 'all'],
@@ -385,7 +519,9 @@ export function ChatPage() {
   )
 
   useEffect(() => {
-    const flowId = activeObservedSessionId ? focusFlowByMember.get(activeObservedSessionId) : undefined
+    const flowId = activeObservedSessionId
+      ? focusFlowByMember.get(activeObservedSessionId)
+      : undefined
     if (flowId) setActiveObservedSessionId(flowId)
   }, [activeObservedSessionId, focusFlowByMember])
 
@@ -398,6 +534,7 @@ export function ChatPage() {
 
   // 手机端（md 以下）先显示会话列表，点进会话后进入全屏对话页并隐藏底部标签栏
   const isMobileChat = useMediaQuery('(max-width: 767.98px)')
+  const isDesktopChat = useMediaQuery('(min-width: 1024px)')
   // 手机端观察页的工具栏挂到悬浮顶栏里
   const [observedToolbarSlot, setObservedToolbarSlot] = useState<HTMLDivElement | null>(null)
   const [mobileRoomOpen, setMobileRoomOpen] = useState(
@@ -450,9 +587,11 @@ export function ChatPage() {
   const userId = INTERNAL_CHAT_USER_ID
 
   const messageIdCounterRef = useRef(0)
-  const monitorStatusesRef = useRef<Map<string, StageStatusEvent>>(new Map())
   const processedMessagesMapRef = useRef<Map<string, Set<string>>>(new Map())
   const sessionUnsubscribeMapRef = useRef<Map<string, () => void>>(new Map())
+  const rawHistoryMessagesRef = useRef<Map<string, ChatMessage[]>>(new Map())
+  const [clearedVersion, setClearedVersion] = useState(0)
+  const [clearedAtMap, setClearedAtMap] = useState<Record<string, number | null>>({})
   const tabsRef = useRef<ChatTab[]>([])
   const { toast } = useToast()
 
@@ -512,17 +651,18 @@ export function ChatPage() {
                   virtual_mode: data.virtual_mode,
                 },
               }
-              const currentStatus = Array.from(monitorStatusesRef.current.values()).find((status) =>
-                matchesMonitorTarget(nextTab, status)
+              const currentStatus = Array.from(observedStageStatusesRef.current.values()).find(
+                (status) => matchesMonitorTarget(nextTab, stageInfoToEvent(status))
               )
-              if (!currentStatus) {
+              const currentStatusEvent = currentStatus ? stageInfoToEvent(currentStatus) : undefined
+              if (!currentStatusEvent) {
                 return {
                   ...nextTab,
                   isTyping: false,
                   runtimeStatus: null,
                 }
               }
-              const runtimeStatus = buildRuntimeStatusFromStage(currentStatus)
+              const runtimeStatus = buildRuntimeStatusFromStage(currentStatusEvent)
               return {
                 ...nextTab,
                 isTyping: runtimeStatus?.kind === 'typing',
@@ -558,7 +698,8 @@ export function ChatPage() {
         case 'user_message': {
           updateTab(tabId, { runtimeStatus: null })
           // 同一身份可能有多个网页和桌宠等插件界面同时在线，只跳过本标签页自己发出的回显
-          const ownSessionId = tabsRef.current.find((tab) => tab.id === tabId)?.sessionInfo.session_id
+          const ownSessionId = tabsRef.current.find((tab) => tab.id === tabId)?.sessionInfo
+            .session_id
           if (data.origin && data.origin === ownSessionId) {
             break
           }
@@ -582,12 +723,23 @@ export function ChatPage() {
             type: 'user',
             content: data.content || '',
             message_type:
-              (data.images && data.images.length > 0) || (data.emojis && data.emojis.length > 0) || (data.files && data.files.length > 0)
+              (data.images && data.images.length > 0) ||
+              (data.emojis && data.emojis.length > 0) ||
+              (data.files && data.files.length > 0)
                 ? 'rich'
                 : 'text',
             segments:
-              (data.images && data.images.length > 0) || (data.emojis && data.emojis.length > 0) || (data.files && data.files.length > 0)
-                ? [...buildMessageSegments(data.raw_content || '', data.images || [], data.emojis || []), ...(data.files || []).map(file => ({ type: 'file' as const, data: file }))]
+              (data.images && data.images.length > 0) ||
+              (data.emojis && data.emojis.length > 0) ||
+              (data.files && data.files.length > 0)
+                ? [
+                    ...buildMessageSegments(
+                      data.raw_content || '',
+                      data.images || [],
+                      data.emojis || []
+                    ),
+                    ...(data.files || []).map((file) => ({ type: 'file' as const, data: file })),
+                  ]
                 : undefined,
             timestamp: data.timestamp || Date.now() / 1000,
             sender: data.sender,
@@ -597,7 +749,11 @@ export function ChatPage() {
 
         case 'bot_message': {
           // Only a live reply after this trial's own message completes the trial, not loaded history.
-          if (tabId === 'webui-default' && trialMessagePending.current && (data.content?.trim() || data.segments?.length)) {
+          if (
+            tabId === 'webui-default' &&
+            trialMessagePending.current &&
+            (data.content?.trim() || data.segments?.length)
+          ) {
             trialMessagePending.current = false
             clearTrialTimeout()
             setTrialFailed(false)
@@ -720,14 +876,21 @@ export function ChatPage() {
             processedSet.delete(firstKey)
           }
           processedMessagesMapRef.current.set(tabId, processedSet)
-          setTabs((prev) => prev.map((tab) => {
-            if (tab.id !== tabId) return tab
-            const status = tab.runtimeStatus
-            if (status && !isChatRuntimeEventCurrent(formattedMessages, status.updatedAt)) {
-              return { ...tab, messages: formattedMessages, isTyping: false, runtimeStatus: null }
-            }
-            return { ...tab, messages: formattedMessages }
-          }))
+          rawHistoryMessagesRef.current.set(tabId, formattedMessages)
+          const clearedAt = getChatClearedAt(tabId)
+          const visibleMessages = filterMessagesAfterClear(formattedMessages, clearedAt)
+          setClearedAtMap((current) => ({ ...current, [tabId]: clearedAt }))
+          setClearedVersion((version) => version + 1)
+          setTabs((prev) =>
+            prev.map((tab) => {
+              if (tab.id !== tabId) return tab
+              const status = tab.runtimeStatus
+              if (status && !isChatRuntimeEventCurrent(formattedMessages, status.updatedAt)) {
+                return { ...tab, messages: visibleMessages, isTyping: false, runtimeStatus: null }
+              }
+              return { ...tab, messages: visibleMessages }
+            })
+          )
           setIsLoadingHistory(false)
           break
         }
@@ -837,139 +1000,34 @@ export function ChatPage() {
   }, [])
 
   useEffect(() => {
-    let active = true
-    let unsubscribe: (() => Promise<void>) | undefined
-
-    void maisakaMonitorClient
-      .subscribe((event) => {
-        if (!active) {
-          return
-        }
-
-        if (event.type === 'stage.snapshot') {
-          monitorStatusesRef.current = new Map(
-            event.data.entries.map((entry) => [entry.session_id, entry])
-          )
-          setTabs((prev) =>
-            prev.map((tab) => {
-              // 阶段快照描述的是服务端“此刻”的完整状态。刷新后此前回放的
-              // llm.error 可能已过期，未命中快照时必须清空，不能保留旧状态。
-              const status = event.data.entries.find((entry) => matchesMonitorTarget(tab, entry))
-              const runtimeStatus = status ? buildRuntimeStatusFromStage(status) : null
-              return {
-                ...tab,
-                isTyping: runtimeStatus?.kind === 'typing',
-                runtimeStatus,
-              }
-            })
-          )
-          return
-        }
-
-        if (event.type === 'stage.status') {
-          monitorStatusesRef.current.set(event.data.session_id, event.data)
-          setTabs((prev) =>
-            prev.map((tab) => {
-              if (!matchesMonitorTarget(tab, event.data)) {
-                return tab
-              }
-              const nextStatus = buildRuntimeStatusFromStage(event.data)
-              return {
-                ...tab,
-                runtimeStatus: nextStatus,
-                isTyping: nextStatus?.kind === 'typing',
-              }
-            })
-          )
-          return
-        }
-
-        if (event.type === 'stage.removed') {
-          monitorStatusesRef.current.delete(event.data.session_id)
-          setTabs((prev) =>
-            prev.map((tab) =>
-              matchesMonitorTarget(tab, event.data)
-                ? { ...tab, isTyping: false, runtimeStatus: null }
-                : tab
-            )
-          )
-          return
-        }
-
-        if (event.type === 'llm.retry') {
-          setTabs((prev) =>
-            prev.map((tab) => {
-              if (!matchesMonitorTarget(tab, event.data) ||
-                !isChatRuntimeEventCurrent(tab.messages, event.data.timestamp, event.data.replayed)) {
-                return tab
-              }
-              const currentStatus = tab.runtimeStatus
-              const nextStatus: ChatRuntimeStatus = {
-                kind: currentStatus?.kind ?? resolveRetryStatusKind(event.data),
-                stage: currentStatus?.stage,
-                detail: event.data.reason,
-                retry: {
-                  attempt: event.data.attempt,
-                  maxAttempts: event.data.max_attempts,
-                },
-                updatedAt: event.data.timestamp || Date.now() / 1000,
-              }
-              return {
-                ...tab,
-                runtimeStatus: nextStatus,
-                isTyping: nextStatus.kind === 'typing',
-              }
-            })
-          )
-          return
-        }
-
-        if (event.type === 'llm.error') {
-          setTabs((prev) =>
-            prev.map((tab) => {
-              if (!matchesMonitorTarget(tab, event.data) ||
-                !isChatRuntimeEventCurrent(tab.messages, event.data.timestamp, event.data.replayed)) {
-                return tab
-              }
-              const currentStatus = tab.runtimeStatus
-              return {
-                ...tab,
-                isTyping: false,
-                runtimeStatus: {
-                  kind: 'error',
-                  stage: currentStatus?.stage,
-                  detail: event.data.message,
-                  retry: currentStatus?.retry,
-                  updatedAt: event.data.timestamp || Date.now() / 1000,
-                },
-              }
-            })
-          )
-        }
+    // 概览仓库已经持有唯一的监控订阅。无关群只改变别的切片时，这里必须返回原 tabs 引用。
+    setTabs((prev) => {
+      let changed = false
+      const next = prev.map((tab) => {
+        const status = findStageForTab(tab, observedStageStatuses)
+        const notice = findNoticeForTab(tab, llmNotices)
+        const signature = monitorRuntimeSignature(status, notice)
+        if (monitorRuntimeRevisionRef.current.get(tab.id) === signature) return tab
+        monitorRuntimeRevisionRef.current.set(tab.id, signature)
+        const runtimeStatus = runtimeFromMonitor(tab, status, notice)
+        const isTyping = runtimeStatus?.kind === 'typing'
+        if (runtimeStatusEqual(tab.runtimeStatus, runtimeStatus) && tab.isTyping === isTyping)
+          return tab
+        changed = true
+        return { ...tab, runtimeStatus, isTyping }
       })
-      .then((cleanup) => {
-        if (active) {
-          unsubscribe = cleanup
-          return
-        }
-        void cleanup()
-      })
-      .catch((error) => {
-        console.error('[Chat] 订阅 MaiSaka 状态失败:', error)
-      })
-
-    return () => {
-      active = false
-      if (unsubscribe) {
-        void unsubscribe()
-      }
-    }
-  }, [])
+      return changed ? next : prev
+    })
+  }, [llmNotices, observedStageStatuses])
 
   // 发送消息到当前活动标签页
   const sendMessage = useCallback(async () => {
     const filesToSend = filesEnabled ? filesByTab[activeTabId] || [] : []
-    if (uploadingFiles || (!inputValue.current.trim() && selectedImages.length === 0 && filesToSend.length === 0) || !activeTab?.isConnected) {
+    if (
+      uploadingFiles ||
+      (!inputValue.current.trim() && selectedImages.length === 0 && filesToSend.length === 0) ||
+      !activeTab?.isConnected
+    ) {
       return
     }
 
@@ -997,8 +1055,10 @@ export function ChatPage() {
       type: 'user',
       content: messageContent,
       message_type: imagesToSend.length > 0 || filesToSend.length > 0 ? 'rich' : 'text',
-      segments:
-        [...buildMessageSegments(messageContent, imagesToSend), ...filesToSend.map(file => ({ type: 'file' as const, data: file }))],
+      segments: [
+        ...buildMessageSegments(messageContent, imagesToSend),
+        ...filesToSend.map((file) => ({ type: 'file' as const, data: file })),
+      ],
       timestamp: currentTimestamp,
       sender: {
         name: displayName,
@@ -1009,7 +1069,7 @@ export function ChatPage() {
 
     inputValue.current = ''
     setSelectedImages([])
-    setFilesByTab(previous => ({ ...previous, [activeTabId]: [] }))
+    setFilesByTab((previous) => ({ ...previous, [activeTabId]: [] }))
 
     try {
       if (setupTrial && activeTabId === 'webui-default') {
@@ -1018,7 +1078,7 @@ export function ChatPage() {
         startTrialTimeout()
       }
       await chatWsClient.sendMessage(activeTabId, messageContent, displayName, {
-        files: filesToSend.map(file => ({ file_ref: file.file_ref, name: file.name })),
+        files: filesToSend.map((file) => ({ file_ref: file.file_ref, name: file.name })),
         images: imagesToSend.map((image) => ({
           name: image.name,
           mime_type: image.mime_type,
@@ -1048,7 +1108,21 @@ export function ChatPage() {
         variant: 'destructive',
       })
     }
-  }, [activeTab, activeTabId, addMessageToTab, selectedImages, filesByTab, filesEnabled, uploadingFiles, setupTrial, startTrialTimeout, clearTrialTimeout, t, toast, userName])
+  }, [
+    activeTab,
+    activeTabId,
+    addMessageToTab,
+    selectedImages,
+    filesByTab,
+    filesEnabled,
+    uploadingFiles,
+    setupTrial,
+    startTrialTimeout,
+    clearTrialTimeout,
+    t,
+    toast,
+    userName,
+  ])
 
   // 首页快速聊天：带着首页写下的消息进来，连上本地聊天室后自动发出
   const [quickChatPending, setQuickChatPending] = useState(false)
@@ -1060,10 +1134,18 @@ export function ChatPage() {
   }, [])
   useEffect(() => {
     if (!quickChatPending || activeObservedSessionId || agentActive) return
-    if (activeTabId !== 'webui-default' || !activeTab?.isConnected || !inputValue.current.trim()) return
+    if (activeTabId !== 'webui-default' || !activeTab?.isConnected || !inputValue.current.trim())
+      return
     setQuickChatPending(false)
     void sendMessage()
-  }, [activeObservedSessionId, activeTab?.isConnected, activeTabId, agentActive, quickChatPending, sendMessage])
+  }, [
+    activeObservedSessionId,
+    activeTab?.isConnected,
+    activeTabId,
+    agentActive,
+    quickChatPending,
+    sendMessage,
+  ])
 
   const handleAddFiles = async (files: FileList) => {
     if (!filesEnabled) return
@@ -1072,13 +1154,21 @@ export function ChatPage() {
     const tabId = activeTabId
     setUploadingFiles(true)
     try {
-      for (const file of Array.from(files).slice(0, Math.max(0, 6 - (filesByTab[tabId]?.length || 0)))) {
+      for (const file of Array.from(files).slice(
+        0,
+        Math.max(0, 6 - (filesByTab[tabId]?.length || 0))
+      )) {
         const stored = await uploadFile(file, sessionId, true)
-        setFilesByTab(previous => ({ ...previous, [tabId]: [...(previous[tabId] || []), stored] }))
+        setFilesByTab((previous) => ({
+          ...previous,
+          [tabId]: [...(previous[tabId] || []), stored],
+        }))
       }
     } catch (e) {
       toast({ title: t('files.uploadFailed'), description: String(e), variant: 'destructive' })
-    } finally { setUploadingFiles(false) }
+    } finally {
+      setUploadingFiles(false)
+    }
   }
 
   const sendUserEmoji = useCallback(
@@ -1237,8 +1327,17 @@ export function ChatPage() {
 
     void chatWsClient.closeSession(tabId)
 
-    // 清理去重缓存
+    // 清理去重缓存与该虚拟会话的清空标记，避免关掉后再打开仍隐藏历史。
     processedMessagesMapRef.current.delete(tabId)
+    rawHistoryMessagesRef.current.delete(tabId)
+    clearChatClearedAt(tabId)
+    setClearedAtMap((current) => {
+      if (!(tabId in current)) return current
+      const next = { ...current }
+      delete next[tabId]
+      return next
+    })
+    setClearedVersion((version) => version + 1)
 
     // 移除标签页并更新存储；历史虚拟身份会话仍保留，只有用户主动关闭时才移除。
     setTabs((prev) => {
@@ -1255,7 +1354,7 @@ export function ChatPage() {
       return newTabs
     })
 
-    setActiveTabId((current) => current === tabId ? 'webui-default' : current)
+    setActiveTabId((current) => (current === tabId ? 'webui-default' : current))
   }, [])
 
   // 切换标签页
@@ -1265,69 +1364,102 @@ export function ChatPage() {
     setActiveTabId(tabId)
   }, [])
 
-  const selectObservedSession = useCallback((sessionId: string) => {
-    setAgentSelected(false)
-    setSelectedObservedSession(sessionId)
-    setActiveObservedSessionId(sessionId)
-  }, [setSelectedObservedSession])
+  const selectObservedSession = useCallback(
+    (sessionId: string) => {
+      setAgentSelected(false)
+      setSelectedObservedSession(sessionId)
+      setActiveObservedSessionId(sessionId)
+    },
+    [setSelectedObservedSession]
+  )
 
   // sessionInfo.session_id 是网页连接 ID；观察页使用数据库中真实聊天流的 ID。
-  const internalSessionId = activeTab?.type === 'webui' || activeTab?.sessionInfo.platform === 'internal'
-    ? knownChatStreams.find((chat) => {
-        const { platform, group_id: groupId, user_id: userId } = activeTab.sessionInfo
-        if (chat.platform !== platform) return false
-        return groupId
-          ? chat.chat_type === 'group' && chat.group_id === groupId
-          : chat.chat_type === 'private' && chat.user_id === userId
-      })?.session_id
-    : undefined
+  const internalSessionId =
+    activeTab?.type === 'webui' || activeTab?.sessionInfo.platform === 'internal'
+      ? knownChatStreams.find((chat) => {
+          const { platform, group_id: groupId, user_id: userId } = activeTab.sessionInfo
+          if (chat.platform !== platform) return false
+          return groupId
+            ? chat.chat_type === 'group' && chat.group_id === groupId
+            : chat.chat_type === 'private' && chat.user_id === userId
+        })?.session_id
+      : undefined
   const observeInternalSession = internalSessionId
     ? () => selectObservedSession(internalSessionId)
     : undefined
 
   // 在页内直接打开观察聊天流的设置弹窗，不再跳转到聊天管理页
-  const openObservedSettings = useCallback((sessionId: string) => {
-    // 名称来自聊天流资料，不依赖实时活动时间，避免每个监控事件都改变行回调。
-    const info = knownChatStreams.find((chat) => chat.session_id === sessionId)
-    setSettingsChat({
-      session_id: sessionId,
-      display_name: info?.display_name || sessionId,
-    })
-  }, [knownChatStreams])
+  const openObservedSettings = useCallback(
+    (sessionId: string) => {
+      // 名称来自聊天流资料，不依赖实时活动时间，避免每个监控事件都改变行回调。
+      const info = knownChatStreams.find((chat) => chat.session_id === sessionId)
+      setSettingsChat({
+        session_id: sessionId,
+        display_name: info?.display_name || sessionId,
+      })
+    },
+    [knownChatStreams]
+  )
+
+  const clearDisplayedMessages = useCallback(() => {
+    const cutoff = Math.max(
+      Date.now() / 1000,
+      ...activeTab.messages.map((message) => message.timestamp)
+    )
+    setChatClearedAt(activeTab.id, cutoff)
+    setClearedAtMap((current) => ({ ...current, [activeTab.id]: cutoff }))
+    setClearedVersion((version) => version + 1)
+    setTabs((current) =>
+      current.map((tab) => (tab.id === activeTab.id ? { ...tab, messages: [] } : tab))
+    )
+  }, [activeTab])
+
+  const restoreHiddenMessages = useCallback(() => {
+    clearChatClearedAt(activeTab.id)
+    setClearedAtMap((current) => ({ ...current, [activeTab.id]: null }))
+    setClearedVersion((version) => version + 1)
+    const rawMessages = rawHistoryMessagesRef.current.get(activeTab.id) ?? []
+    setTabs((current) =>
+      current.map((tab) =>
+        tab.id === activeTab.id
+          ? { ...tab, messages: mergeRestoredMessages(rawMessages, tab.messages) }
+          : tab
+      )
+    )
+  }, [activeTab])
+
+  const hasHiddenMessages = useMemo(() => {
+    const clearedAt = clearedAtMap[activeTab.id]
+    if (clearedAt == null) return false
+    const rawMessages = rawHistoryMessagesRef.current.get(activeTab.id) ?? []
+    return rawMessages.some((message) => message.timestamp <= clearedAt)
+    // 未过滤历史在 ref 中，clearedVersion 负责在清空或恢复后强制重算。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, clearedAtMap, clearedVersion])
 
   return (
     <div data-chat-workspace="true">
-      {/* 平板端提供页内会话列表，桌面端由外壳侧栏提供。 */}
-      <motion.div
-        className="hidden shrink-0 md:block lg:hidden"
-        variants={{
-          initial: { opacity: 0, x: '-100%' },
-          animate: { opacity: 1, x: 0 },
-          exit: {
-            opacity: 0,
-            x: '-100%',
-            transition: { duration: 0.28, ease: [0.22, 1, 0.36, 1] },
-          },
-        }}
-        transition={{ type: 'spring', stiffness: 360, damping: 30, mass: 0.75 }}
-      >
-        <ChatWorkspaceSidebar
-          agentEnabled={agentEnabled}
-          agentActive={agentActive}
-          onSelectAgent={() => setAgentSelected(true)}
-          tabs={tabs}
-          activeTabId={activeTabId}
-          activeObservedSessionId={activeObservedSessionId}
-          observedSessions={knownSessions}
-          observedSessionsError={knownChatStreamsError}
-          observedStageStatuses={observedStageStatuses}
-          observedLatestMessages={observedLatestMessages}
-          onSwitch={switchTab}
-          onSelectObserved={selectObservedSession}
-          onOpenObservedSettings={openObservedSettings}
-          onClose={closeTab}
-        />
-      </motion.div>
+      {/* 平板端才挂页内会话列表；桌面端由外壳侧栏提供，避免 lg:hidden 仍渲染一整份 DOM。 */}
+      {!isMobileChat && !isDesktopChat && (
+        <div className="shrink-0">
+          <ChatWorkspaceSidebar
+            agentEnabled={agentEnabled}
+            agentActive={agentActive}
+            onSelectAgent={() => setAgentSelected(true)}
+            tabs={tabs}
+            activeTabId={activeTabId}
+            activeObservedSessionId={activeObservedSessionId}
+            observedSessions={knownSessions}
+            observedSessionsError={knownChatStreamsError}
+            observedStageStatuses={observedStageStatuses}
+            observedLatestMessages={observedLatestMessages}
+            onSwitch={switchTab}
+            onSelectObserved={selectObservedSession}
+            onOpenObservedSettings={openObservedSettings}
+            onClose={closeTab}
+          />
+        </div>
+      )}
 
       {/* 移动端：会话列表（未进入对话时） */}
       {!mobileRoomOpen && (
@@ -1358,177 +1490,236 @@ export function ChatPage() {
       )}
 
       {/* 主聊天区 */}
-      <PageFrame asChild><motion.div
-        className={cn('flex min-h-0 min-w-0 flex-1 flex-col', !mobileRoomOpen && 'max-md:hidden')}
-        variants={{
-          initial: { opacity: 0, y: '100%' },
-          animate: { opacity: 1, y: 0 },
-          exit: {
-            opacity: 0,
-            y: '100%',
-            transition: { duration: 0.28, ease: [0.22, 1, 0.36, 1] },
-          },
-        }}
-        transition={{ type: 'spring', stiffness: 360, damping: 30, mass: 0.75 }}
-      >
-        {setupTrial && (
-          <section className="bg-card mx-4 mt-4 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-lg border p-4" aria-live="polite">
-            <div>
-              <p className="text-sm font-semibold">{t(trialReplied ? 'chat.setupTrial.repliedTitle' : trialFailed ? 'chat.setupTrial.failedTitle' : 'chat.setupTrial.title')}</p>
-              <p className="text-muted-foreground mt-1 text-xs">{t(trialReplied ? 'chat.setupTrial.repliedDescription' : trialFailed ? 'chat.setupTrial.failedDescription' : 'chat.setupTrial.description')}</p>
-            </div>
-            {!trialReplied && trialFailed && (
-              <Button variant="outline" size="sm" onClick={() => navigate({ to: '/config/model' })}>
-                {t('chat.setupTrial.checkModelConfig')}
-              </Button>
-            )}
-            {trialReplied && (
-              <div className="flex gap-2">
-                <Button variant="ghost" size="sm" onClick={() => navigate({ to: '/chat', search: {}, replace: true })}>
-                  {t('chat.setupTrial.keepChatting')}
+      <PageFrame asChild>
+        <div
+          className={cn('flex min-h-0 min-w-0 flex-1 flex-col', !mobileRoomOpen && 'max-md:hidden')}
+        >
+          {setupTrial && (
+            <section
+              className="bg-card mx-4 mt-4 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-lg border p-4"
+              aria-live="polite"
+            >
+              <div>
+                <p className="text-sm font-semibold">
+                  {t(
+                    trialReplied
+                      ? 'chat.setupTrial.repliedTitle'
+                      : trialFailed
+                        ? 'chat.setupTrial.failedTitle'
+                        : 'chat.setupTrial.title'
+                  )}
+                </p>
+                <p className="text-muted-foreground mt-1 text-xs">
+                  {t(
+                    trialReplied
+                      ? 'chat.setupTrial.repliedDescription'
+                      : trialFailed
+                        ? 'chat.setupTrial.failedDescription'
+                        : 'chat.setupTrial.description'
+                  )}
+                </p>
+              </div>
+              {!trialReplied && trialFailed && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => navigate({ to: '/config/model' })}
+                >
+                  {t('chat.setupTrial.checkModelConfig')}
                 </Button>
-                <Button variant={canOpenMessagePlatform ? 'outline' : 'default'} size="sm" onClick={() => {
-                  void navigate({ to: '/chat', search: {}, replace: true })
-                  startTour(BASIC_FEATURES_TOUR_ID)
-                }}>
-                  {t('chat.setupTrial.learnBasics')}
+              )}
+              {trialReplied && (
+                <div className="flex gap-2">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => navigate({ to: '/chat', search: {}, replace: true })}
+                  >
+                    {t('chat.setupTrial.keepChatting')}
+                  </Button>
+                  <Button
+                    variant={canOpenMessagePlatform ? 'outline' : 'default'}
+                    size="sm"
+                    onClick={() => {
+                      void navigate({ to: '/chat', search: {}, replace: true })
+                      startTour(BASIC_FEATURES_TOUR_ID)
+                    }}
+                  >
+                    {t('chat.setupTrial.learnBasics')}
+                  </Button>
+                  {canOpenMessagePlatform && (
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        window.maibotDesktopHost!.openMessagePlatform()
+                        void navigate({ to: '/chat', search: {}, replace: true })
+                      }}
+                    >
+                      {t('chat.setupTrial.continue')}
+                    </Button>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+          {agentActive ? (
+            <>
+              <div className="md:hidden">
+                <Button variant="ghost" onClick={() => setMobileRoomOpen(false)}>
+                  {t('chat.mobile.back')}
                 </Button>
-                {canOpenMessagePlatform && (
-                  <Button size="sm" onClick={() => {
-                    window.maibotDesktopHost!.openMessagePlatform()
-                    void navigate({ to: '/chat', search: {}, replace: true })
-                  }}>{t('chat.setupTrial.continue')}</Button>
+              </div>
+              <div className="min-h-0 flex-1">
+                <AgentPage />
+              </div>
+            </>
+          ) : (
+            <ConversationTransition mode={activeObservedSessionId ? 'observe' : 'chat'}>
+              {/* 移动端对话页顶栏：返回列表、会话名片与单个操作；观察页的顶栏悬浮在时间线上方 */}
+              <div className="md:hidden">
+                {!activeObservedSessionId && activeTab && (
+                  <MobileChatRoomBar
+                    title={getChatTabDisplayName(activeTab, t('chat.botNameFallback'))}
+                    subtitle={
+                      activeTab.isConnected ? t('chat.sidebar.online') : t('chat.sidebar.offline')
+                    }
+                    online={activeTab.isConnected}
+                    avatar={<MobileChatRoomTabAvatar tab={activeTab} />}
+                    onObserve={observeInternalSession}
+                    onBack={() => setMobileRoomOpen(false)}
+                    userAvatar={{
+                      userId,
+                      userName,
+                      userAvatarVersion,
+                      isUploading: isUploadingUserAvatar,
+                      onUpdate: handleUpdateUserAvatar,
+                    }}
+                  />
                 )}
               </div>
-            )}
-          </section>
-        )}
-        {agentActive ? (
-          <>
-            <div className="md:hidden">
-              <Button variant="ghost" onClick={() => setMobileRoomOpen(false)}>{t('chat.mobile.back')}</Button>
-            </div>
-            <div className="min-h-0 flex-1"><AgentPage /></div>
-          </>
-        ) : (
-        <ConversationTransition mode={activeObservedSessionId ? 'observe' : 'chat'}>
-        {/* 移动端对话页顶栏：返回列表、会话名片与单个操作；观察页的顶栏悬浮在时间线上方 */}
-        <div className="md:hidden">
-          {!activeObservedSessionId && activeTab && (
-            <MobileChatRoomBar
-              title={getChatTabDisplayName(activeTab, t('chat.botNameFallback'))}
-              subtitle={
-                activeTab.isConnected ? t('chat.sidebar.online') : t('chat.sidebar.offline')
-              }
-              online={activeTab.isConnected}
-              avatar={<MobileChatRoomTabAvatar tab={activeTab} />}
-              onObserve={observeInternalSession}
-              onBack={() => setMobileRoomOpen(false)}
-              userAvatar={{
-                userId,
-                userName,
-                userAvatarVersion,
-                isUploading: isUploadingUserAvatar,
-                onUpdate: handleUpdateUserAvatar,
-              }}
-            />
+
+              {activeObservedSessionId ? (
+                <div
+                  className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+                  data-chat-observed-session
+                >
+                  {internalSessionId === activeObservedSessionId && (
+                    <div className="shrink-0 px-3 py-2">
+                      <Button variant="outline" size="sm" onClick={() => switchTab(activeTab.id)}>
+                        返回聊天
+                      </Button>
+                    </div>
+                  )}
+                  <MaisakaMonitor
+                    sessionName={activeObservedSession?.sessionName}
+                    reasoningReturnTo={`/chat?observe=${encodeURIComponent(activeObservedSessionId)}`}
+                    floatingToolbarContainer={isMobileChat ? observedToolbarSlot : undefined}
+                  />
+                  {isMobileChat && (
+                    <MobileFloatingHeader>
+                      <MobileChatRoomBar
+                        title={activeObservedSession?.sessionName ?? activeObservedSessionId}
+                        subtitle={
+                          activeObservedStatus ? (
+                            <StageStatusLabel status={activeObservedStatus} />
+                          ) : (
+                            t('chat.sidebar.observedBadge')
+                          )
+                        }
+                        online={activeObservedStatus !== undefined}
+                        avatar={
+                          activeObservedSession ? (
+                            <MobileChatRoomObservedAvatar session={activeObservedSession} />
+                          ) : null
+                        }
+                        onBack={() => setMobileRoomOpen(false)}
+                        onOpenSettings={
+                          isFocusFlowId(activeObservedSessionId)
+                            ? undefined
+                            : () => openObservedSettings(activeObservedSessionId)
+                        }
+                      />
+                      <div
+                        ref={setObservedToolbarSlot}
+                        data-mobile-floating-toolbar="true"
+                        className={cn('mx-3 mb-2 overflow-hidden rounded-full', MOBILE_GLASS_CLASS)}
+                      />
+                    </MobileFloatingHeader>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {activeTab && (
+                    <div className="hidden md:block">
+                      <ChatConversationHeader
+                        tab={activeTab}
+                        onObserve={observeInternalSession}
+                        onClear={clearDisplayedMessages}
+                        hasHiddenMessages={hasHiddenMessages}
+                        onRestoreHidden={restoreHiddenMessages}
+                      />
+                    </div>
+                  )}
+                  <MessageList
+                    key={activeTab?.id ?? 'empty-chat'}
+                    messages={activeTab?.messages ?? []}
+                    isLoadingHistory={isLoadingHistory}
+                    botDisplayName={activeTab?.sessionInfo.bot_name || t('chat.botNameFallback')}
+                    botQq={activeTab?.sessionInfo.bot_qq}
+                    localBotAvatar={activeTab?.type === 'webui'}
+                    userName={userName}
+                    userAvatarPlatform={
+                      activeTab?.type === 'virtual'
+                        ? activeTab.virtualConfig?.platform
+                        : userAvatarVersion
+                          ? 'webui'
+                          : undefined
+                    }
+                    userAvatarId={
+                      activeTab?.type === 'virtual' ? activeTab.virtualConfig?.userId : userId
+                    }
+                    userAvatarVersion={
+                      activeTab?.type === 'virtual' ? undefined : userAvatarVersion
+                    }
+                    language={i18n.language}
+                    runtimeStatus={activeTab?.runtimeStatus ?? null}
+                  />
+
+                  <ChatComposer
+                    files={filesEnabled ? filesByTab[activeTabId] || [] : []}
+                    onAddFiles={filesEnabled ? handleAddFiles : undefined}
+                    onRemoveFile={(ref) =>
+                      setFilesByTab((previous) => ({
+                        ...previous,
+                        [activeTabId]: (previous[activeTabId] || []).filter(
+                          (file) => file.file_ref !== ref
+                        ),
+                      }))
+                    }
+                    value={inputValue.current}
+                    onChange={(value) => {
+                      inputValue.current = value
+                    }}
+                    onAddImages={handleAddImages}
+                    onRemoveImage={handleRemoveImage}
+                    onSendEmoji={sendUserEmoji}
+                    onSend={() => void sendMessage()}
+                    disabled={!activeTab?.isConnected || uploadingFiles}
+                    images={selectedImages}
+                    isConnected={!!activeTab?.isConnected}
+                    userId={userId}
+                    userName={userName}
+                    userAvatarVersion={userAvatarVersion}
+                    isUploadingUserAvatar={isUploadingUserAvatar}
+                    onUpdateUserAvatar={handleUpdateUserAvatar}
+                    onUpdateUserName={handleUpdateUserName}
+                  />
+                </>
+              )}
+            </ConversationTransition>
           )}
         </div>
-
-        {activeObservedSessionId ? (
-          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-chat-observed-session>
-            {internalSessionId === activeObservedSessionId && (
-              <div className="shrink-0 px-3 py-2">
-                <Button variant="outline" size="sm" onClick={() => switchTab(activeTab.id)}>返回聊天</Button>
-              </div>
-            )}
-            <MaisakaMonitor sessionName={activeObservedSession?.sessionName}
-              reasoningReturnTo={`/chat?observe=${encodeURIComponent(activeObservedSessionId)}`}
-              floatingToolbarContainer={isMobileChat ? observedToolbarSlot : undefined}
-            />
-            {isMobileChat && (
-              <MobileFloatingHeader>
-                <MobileChatRoomBar
-                  title={activeObservedSession?.sessionName ?? activeObservedSessionId}
-                  subtitle={
-                    activeObservedStatus ? (
-                      <StageStatusLabel status={activeObservedStatus} />
-                    ) : (
-                      t('chat.sidebar.observedBadge')
-                    )
-                  }
-                  online={activeObservedStatus !== undefined}
-                  avatar={
-                    activeObservedSession ? (
-                      <MobileChatRoomObservedAvatar session={activeObservedSession} />
-                    ) : null
-                  }
-                  onBack={() => setMobileRoomOpen(false)}
-                  onOpenSettings={isFocusFlowId(activeObservedSessionId) ? undefined : () => openObservedSettings(activeObservedSessionId)}
-                />
-                <div
-                  ref={setObservedToolbarSlot}
-                  data-mobile-floating-toolbar="true"
-                  className={cn('mx-3 mb-2 overflow-hidden rounded-full', MOBILE_GLASS_CLASS)}
-                />
-              </MobileFloatingHeader>
-            )}
-          </div>
-        ) : (
-          <>
-            {activeTab && (
-              <div className="hidden md:block">
-                <ChatConversationHeader tab={activeTab} onObserve={observeInternalSession} onClear={() => setTabs(current => current.map(tab => tab.id === activeTab.id ? { ...tab, messages: [] } : tab))} />
-              </div>
-            )}
-            <MessageList
-              key={activeTab?.id ?? 'empty-chat'}
-              messages={activeTab?.messages ?? []}
-              isLoadingHistory={isLoadingHistory}
-              botDisplayName={activeTab?.sessionInfo.bot_name || t('chat.botNameFallback')}
-              botQq={activeTab?.sessionInfo.bot_qq}
-              localBotAvatar={activeTab?.type === 'webui'}
-              userName={userName}
-              userAvatarPlatform={
-                activeTab?.type === 'virtual'
-                  ? activeTab.virtualConfig?.platform
-                  : userAvatarVersion
-                    ? 'webui'
-                    : undefined
-              }
-              userAvatarId={
-                activeTab?.type === 'virtual' ? activeTab.virtualConfig?.userId : userId
-              }
-              userAvatarVersion={activeTab?.type === 'virtual' ? undefined : userAvatarVersion}
-              language={i18n.language}
-              runtimeStatus={activeTab?.runtimeStatus ?? null}
-            />
-
-            <ChatComposer
-              files={filesEnabled ? filesByTab[activeTabId] || [] : []}
-              onAddFiles={filesEnabled ? handleAddFiles : undefined}
-              onRemoveFile={ref => setFilesByTab(previous => ({ ...previous, [activeTabId]: (previous[activeTabId] || []).filter(file => file.file_ref !== ref) }))}
-              value={inputValue.current}
-              onChange={(value) => { inputValue.current = value }}
-              onAddImages={handleAddImages}
-              onRemoveImage={handleRemoveImage}
-              onSendEmoji={sendUserEmoji}
-              onSend={() => void sendMessage()}
-              disabled={!activeTab?.isConnected || uploadingFiles}
-              images={selectedImages}
-              isConnected={!!activeTab?.isConnected}
-              userId={userId}
-              userName={userName}
-              userAvatarVersion={userAvatarVersion}
-              isUploadingUserAvatar={isUploadingUserAvatar}
-              onUpdateUserAvatar={handleUpdateUserAvatar}
-              onUpdateUserName={handleUpdateUserName}
-            />
-          </>
-        )}
-        </ConversationTransition>
-        )}
-      </motion.div></PageFrame>
+      </PageFrame>
 
       <ChatStreamSettingsDialog
         chat={settingsChat}

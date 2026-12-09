@@ -2,7 +2,7 @@
 __pycache__
 *.pyo
 *.pyd
-.DS_Store
+**/.DS_Store
 mongodb
 napcat
 docs/
@@ -16,6 +16,12 @@ uv.lock
 .tmp_*/
 node_modules/
 dashboard/node_modules/
+dashboard/dist/
+dashboard/dist-electron/
+dashboard/out/
+dashboard/coverage/
+dashboard/.vite/
+dashboard/tsconfig.*.tsbuildinfo
 data/
 logs/
 temp/

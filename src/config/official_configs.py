@@ -1,52 +1,53 @@
+from pydantic.config import JsonDict
 from typing import Any, Dict, List, Literal, Optional
 
 import re
 
 from .config_base import ConfigBase, Field
 
-RULE_TYPE_OPTION_DESCRIPTIONS = {
+RULE_TYPE_OPTION_DESCRIPTIONS: JsonDict = {
     "group": "群聊聊天流，item_id 填群号或群聊 ID",
     "private": "私聊聊天流，item_id 填用户 ID",
 }
 
-OVERSIZED_IMAGE_HANDLE_METHOD_DESCRIPTIONS = {
+OVERSIZED_IMAGE_HANDLE_METHOD_DESCRIPTIONS: JsonDict = {
     "compress": "压缩图片并继续处理",
     "discard": "丢弃超过最大大小的图片组件",
 }
 
-ATTENTION_DRIFT_LEVEL_OPTION_LABELS = {
+ATTENTION_DRIFT_LEVEL_OPTION_LABELS: JsonDict = {
     "subtle": "轻微漂移",
     "active": "活跃联想",
     "scattered": "明显发散",
     "wild": "强烈跳跃",
 }
 
-ATTENTION_DRIFT_LEVEL_OPTION_DESCRIPTIONS = {
+ATTENTION_DRIFT_LEVEL_OPTION_DESCRIPTIONS: JsonDict = {
     "subtle": "只在很自然的触发点上轻轻联想一句，整体仍跟随当前话题。",
     "active": "允许更主动地抓有趣支线，但回复仍应保持清楚、短促、可追溯。",
     "scattered": "会更明显地抓支线和突然联想，回复里可以出现可理解的拐弯。",
     "wild": "强实验档位；可以有更强的跳跃、插话和突然联想，但必须能从最近消息找到触发点。",
 }
 
-ATTENTION_DRIFT_ANCHOR_OPTION_LABELS = {
+ATTENTION_DRIFT_ANCHOR_OPTION_LABELS: JsonDict = {
     "strict": "严格回钩",
     "balanced": "自然回钩",
     "loose": "宽松关联",
 }
 
-ATTENTION_DRIFT_ANCHOR_OPTION_DESCRIPTIONS = {
+ATTENTION_DRIFT_ANCHOR_OPTION_DESCRIPTIONS: JsonDict = {
     "strict": "每次联想后都要快速拉回当前话题，适合技术群或严肃场景。",
     "balanced": "可以短暂支线联想，但通常要让回复和最近消息保持明显关系。",
     "loose": "允许更自由的相关联想，但仍必须能从最近消息找到触发点。",
 }
 
-ATTENTION_DRIFT_REACTION_OPTION_LABELS = {
+ATTENTION_DRIFT_REACTION_OPTION_LABELS: JsonDict = {
     "reserved": "少量短反应",
     "natural": "自然短反应",
     "lively": "活泼短反应",
 }
 
-ATTENTION_DRIFT_REACTION_OPTION_DESCRIPTIONS = {
+ATTENTION_DRIFT_REACTION_OPTION_DESCRIPTIONS: JsonDict = {
     "reserved": "短反应很少出现，只在特别好接的话题上使用。",
     "natural": "偶尔先用短句、吐槽或语气词接住话题，再继续回复。",
     "lively": "更容易先用短促反应开头，但不能把回复拆得太碎。",
@@ -446,7 +447,7 @@ def is_global_talk_rule_target(platform: str, item_id: str) -> bool:
 
 
 class TalkRulesItem(ConfigBase):
-    def model_post_init(self, context: Any) -> None:
+    def model_post_init(self, context: Any = None) -> None:
         super().model_post_init(context)
         if self.rule_type == "group" and is_global_talk_rule_target(self.platform, self.item_id):
             raise ValueError("动态查看频率规则必须指定平台或群聊 ID；所有群的默认频率请使用总体查看频率")
@@ -521,7 +522,7 @@ class TalkRulesItem(ConfigBase):
             },
         },
     )
-    """该规则下的外部查看概率，取值 0 到 1；0 不主动查看。"""
+    """该规则下的基础查看频率，取值 0 到 1；0 不主动查看。"""
 
 
 class PrivateReplyPauseRule(ConfigBase):
@@ -561,7 +562,7 @@ class TalkRuleGroup(ConfigBase):
 
 
 class TalkRuleGroups(ConfigBase):
-    def model_post_init(self, context: Any) -> None:
+    def model_post_init(self, context: Any = None) -> None:
         super().model_post_init(context)
         names = [group.name for group in self.groups]
         if any(not name.strip() or name != name.strip() for name in names) or len(names) != len(set(names)):
@@ -649,7 +650,7 @@ class ChatReplyTimingConfig(ConfigBase):
             "x-widget": "switch",
         },
     )
-    """仅群聊生效：强制 Planner 使用流式请求，思考或输出期间收到新消息立即打断并带上新消息重新请求。私聊及 wait 等待唤醒不受此开关控制。"""
+    """仅群聊生效：强制 Planner 使用流式请求。思考或输出期间收到新消息时，带上新消息重新请求，每轮思考最多打断 3 次。达到上限后，后续消息留待处理。私聊及 wait 等待唤醒不受此开关控制。"""
 
     talk_value: float = Field(
         default=1,
@@ -666,10 +667,10 @@ class ChatReplyTimingConfig(ConfigBase):
             "step": 0.001,
         },
     )
-    """群聊防抖后每批消息进入 Planner 的基础概率，不代表实际回复比例。0 不主动查看，1 每批查看。
-    激活后内部频率从该值开始，每次有效 Planner 运行减 1/16，归零前查看概率始终为 1，衰减期不重复激活。
-    归零后进入恢复期，在 16 次判定中恢复基础概率；恢复期间再次激活会重新开始衰减。频率变化不终止正在运行的 Planner 循环。
-    根据当前和上一轮上下文的外部消息平均接收间隔预测下一条消息，到期仍无消息时也进行概率判定。
+    """群聊基础查看频率。调整后的频率限制在 0 到 1，再取平方作为实际查看概率。0 不主动查看，1 每批查看。
+    Planner 开始思考后连续执行。结束思考或进入定时等待后，普通消息和静默查看都按实际查看概率判定。
+    等待倒计时到期时也按当前查看概率判定一次。
+    根据当前和上一轮上下文的外部消息平均接收间隔预测下一条消息。到期仍无新消息时，这段静默最多判定一次。
     """
 
     private_reply_paused: bool = Field(
@@ -854,9 +855,9 @@ class ChatConfig(ConfigBase):
 
     max_context_size: int = Field(
         default=50,
-        ge=30,
-        le=300,
         json_schema_extra={
+            "minValue": 30,
+            "maxValue": 300,
             "x-chat-settings": {"scope": "group", "row": 10, "quick": True},
             "label": {
                 "zh_CN": "群聊上下文",
@@ -871,9 +872,9 @@ class ChatConfig(ConfigBase):
 
     max_private_context_size: int = Field(
         default=75,
-        ge=30,
-        le=300,
         json_schema_extra={
+            "minValue": 30,
+            "maxValue": 300,
             "x-chat-settings": {"scope": "private", "row": 10, "quick": True},
             "label": {
                 "zh_CN": "私聊上下文",
@@ -1041,6 +1042,33 @@ class CapabilitiesConfig(ConfigBase):
         },
     )
     """启用聊天附件登记、文件工具、插件 SDK 和 WebUI 文件入口；默认关闭，不依赖 WebUI 开关。关闭后拒绝新的文件操作，不删除已有原件。"""
+
+    load_all_tools: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "加载所有工具",
+                "en_US": "Load all tools",
+                "ja_JP": "すべてのツールを読み込む",
+            },
+            "x-widget": "switch",
+        },
+    )
+    """每轮向 Planner 加载所有已注册且当前会话可用的工具。可能略微增加输入消耗、加快反应速度，也可能略微影响工具调用准确性。"""
+
+    tool_search_inject_top_level: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "搜索后注入工具",
+                "en_US": "Inject tools after search",
+                "ja_JP": "検索後にツールを追加",
+            },
+            "x-widget": "switch",
+            "advanced": True,
+        },
+    )
+    """搜索后立刻将工具强制注入tool列表，会破坏缓存"""
 
     tool_result_condense: bool = Field(
         default=False,
@@ -1376,7 +1404,7 @@ class AMemorixIntegrationConfig(ConfigBase):
     """每轮自动注入的人物画像数量上限"""
 
     heuristic_memory_recall_enabled: bool = Field(
-        default=False,
+        default=True,
         json_schema_extra={
             "label": {
                 "zh_CN": "启发式拉起记忆",
@@ -1833,7 +1861,7 @@ class AMemorixPluginConfig(ConfigBase):
     """记忆系统  A-Memorix"""
 
     enabled: bool = Field(
-        default=False,
+        default=True,
         json_schema_extra={
             "label": {
                 "zh_CN": "启用记忆",

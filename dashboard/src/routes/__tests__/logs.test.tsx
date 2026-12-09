@@ -152,7 +152,7 @@ describe('LogViewerPage 终端面板', () => {
     const coloredModuleElements = screen
       .getAllByText('colored.module')
       .filter((moduleEl) => moduleEl.style.color === 'rgb(255, 102, 0)')
-    expect(coloredModuleElements).toHaveLength(2)
+    expect(coloredModuleElements).toHaveLength(1)
     for (const moduleEl of coloredModuleElements) {
       expect(moduleEl).toHaveStyle('font-weight: 700')
     }
@@ -538,7 +538,9 @@ describe('LogViewerPage 页签与提示', () => {
     const tabs = screen.getByRole('tablist', { name: '日志视图' })
     expect(tabs.closest('[data-dashboard-folder-tabs="true"]')).not.toBeNull()
     expect(within(tabs).getByRole('tab', { name: '终端' })).toHaveAttribute('data-state', 'active')
-    expect(screen.getByText('暂无日志数据').closest('[data-dashboard-folder-panel="true"]')).not.toBeNull()
+    expect(
+      screen.getByText('暂无日志数据').closest('[data-dashboard-folder-panel="true"]')
+    ).not.toBeNull()
 
     const status = document.getElementById('log-viewer-status') as HTMLElement
     await waitFor(() => expect(within(status).getByText('未连接')).toBeInTheDocument())
@@ -553,7 +555,7 @@ describe('LogViewerPage 页签与提示', () => {
     expect(screen.queryByTestId('reasoning-process-stub')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('tab', { name: '推理过程' }))
-    const reasoningStub = screen.getByTestId('reasoning-process-stub')
+    const reasoningStub = await screen.findByTestId('reasoning-process-stub')
     // 主文件把工具栏容器等编排参数透传给推理页
     expect(reasoningStub).toHaveAttribute('data-embedded', 'true')
     expect(reasoningStub).toHaveAttribute('data-toolbar-visible', 'true')
@@ -567,10 +569,10 @@ describe('LogViewerPage 页签与提示', () => {
     expect(screen.queryByTestId('reasoning-process-stub')).not.toBeInTheDocument()
   })
 
-  it('ReasoningLogViewerPage 默认打开推理过程页签', () => {
+  it('ReasoningLogViewerPage 默认打开推理过程页签', async () => {
     render(<ReasoningLogViewerPage />)
 
-    const reasoningStub = screen.getByTestId('reasoning-process-stub')
+    const reasoningStub = await screen.findByTestId('reasoning-process-stub')
     expect(reasoningStub).toHaveAttribute('data-toolbar-visible', 'true')
     expect(screen.queryByText('暂无日志数据')).not.toBeInTheDocument()
   })

@@ -1,0 +1,70 @@
+name: Setup Dashboard (Bun + Cache)
+description: Install Bun, restore/save Bun and optional Electron caches, and install dashboard dependencies.
+
+inputs:
+  bun-version:
+    description: Bun version to install
+    required: false
+    default: "1.2.1"
+  skip-electron-download:
+    description: Set ELECTRON_SKIP_BINARY_DOWNLOAD=1 to skip downloading Electron binaries during web-only checks/builds
+    required: false
+    default: "true"
+  install:
+    description: Whether to run install_dashboard_dependencies.sh inside dashboard/
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: ${{ inputs.bun-version }}
+
+    - name: Configure Bun and Electron cache directories
+      shell: bash
+      env:
+        SKIP_ELECTRON: ${{ inputs.skip-electron-download }}
+      run: |
+        set -euo pipefail
+        BUN_CACHE_DIR="${RUNNER_TEMP}/bun-cache"
+        mkdir -p "$BUN_CACHE_DIR"
+        echo "BUN_INSTALL_CACHE_DIR=${BUN_CACHE_DIR}" >> "$GITHUB_ENV"
+        if [ "$SKIP_ELECTRON" = "true" ]; then
+          echo "ELECTRON_SKIP_BINARY_DOWNLOAD=1" >> "$GITHUB_ENV"
+        else
+          ELECTRON_BUILDER_CACHE_DIR="${RUNNER_TEMP}/electron-builder-cache"
+          mkdir -p "$ELECTRON_BUILDER_CACHE_DIR"
+          echo "ELECTRON_BUILDER_CACHE=${ELECTRON_BUILDER_CACHE_DIR}" >> "$GITHUB_ENV"
+        fi
+
+    - name: Cache Bun packages
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/bun-cache
+        key: bun-${{ runner.os }}-${{ inputs.bun-version }}-${{ hashFiles('dashboard/bun.lock') }}
+        restore-keys: |
+          bun-${{ runner.os }}-${{ inputs.bun-version }}-
+          bun-${{ runner.os }}-
+
+    - name: Cache Electron and electron-builder binaries
+      if: inputs.skip-electron-download != 'true'
+      uses: actions/cache@v4
+      with:
+        # @electron/get 默认使用各系统标准缓存目录（electron/install.js 与 electron-builder 共用）
+        path: |
+          ~/.cache/electron
+          ~/Library/Caches/electron
+          ~/AppData/Local/electron/Cache
+          ${{ runner.temp }}/electron-builder-cache
+        key: electron-${{ runner.os }}-${{ hashFiles('dashboard/bun.lock') }}
+        restore-keys: |
+          electron-${{ runner.os }}-
+
+    - name: Install dashboard dependencies
+      if: inputs.install == 'true'
+      shell: bash
+      working-directory: dashboard
+      run: bash ../.github/scripts/install_dashboard_dependencies.sh

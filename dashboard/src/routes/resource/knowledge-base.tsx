@@ -87,10 +87,7 @@ type MemoryConsoleTab =
   | 'inspection'
   | 'delete'
   | 'feedback'
-type LoadableMemoryTab = Extract<
-  MemoryConsoleTab,
-  'timeline' | 'import' | 'delete' | 'feedback'
->
+type LoadableMemoryTab = Extract<MemoryConsoleTab, 'timeline' | 'import' | 'delete' | 'feedback'>
 
 const MEMORY_CONSOLE_TABS: MemoryConsoleTab[] = [
   'records',
@@ -213,7 +210,10 @@ function readJumpNumber(target: MemoryTimelineJumpTargetPayload, key: string): n
   return Number.isFinite(value) ? value : undefined
 }
 
-function normalizeVectorPoolMode(value: unknown, fallback: 'single' | 'dual' = 'single'): 'single' | 'dual' {
+function normalizeVectorPoolMode(
+  value: unknown,
+  fallback: 'single' | 'dual' = 'single'
+): 'single' | 'dual' {
   const mode = typeof value === 'string' ? value.trim().toLowerCase() : ''
   return mode === 'dual' || mode === 'single' ? mode : fallback
 }
@@ -223,7 +223,10 @@ function formatVectorCount(value?: number): string {
   return Number.isFinite(count) ? String(Math.max(0, count)) : '0'
 }
 
-function readProgressNumber(progress: Record<string, unknown> | undefined, key: string): number | undefined {
+function readProgressNumber(
+  progress: Record<string, unknown> | undefined,
+  key: string
+): number | undefined {
   const raw = progress?.[key]
   if (raw === undefined || raw === null || raw === '') {
     return undefined
@@ -232,10 +235,13 @@ function readProgressNumber(progress: Record<string, unknown> | undefined, key: 
   return Number.isFinite(value) ? value : undefined
 }
 
-function readProgressRecord(progress: Record<string, unknown> | undefined, key: string): Record<string, unknown> | undefined {
+function readProgressRecord(
+  progress: Record<string, unknown> | undefined,
+  key: string
+): Record<string, unknown> | undefined {
   const value = progress?.[key]
   return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
+    ? (value as Record<string, unknown>)
     : undefined
 }
 
@@ -287,8 +293,14 @@ function formatMigrationProgress(progress: Record<string, unknown> | undefined):
   const entityFailed = readProgressNumber(progress, 'entity_failed')
   const relationDone = readProgressNumber(progress, 'relation_done')
   const relationFailed = readProgressNumber(progress, 'relation_failed')
-  const paragraphCopied = readProgressNumber(readProgressRecord(progress, 'paragraph_migration'), 'copied')
-  const entityEncoded = readProgressNumber(readProgressRecord(progress, 'entity_migration'), 'encoded')
+  const paragraphCopied = readProgressNumber(
+    readProgressRecord(progress, 'paragraph_migration'),
+    'copied'
+  )
+  const entityEncoded = readProgressNumber(
+    readProgressRecord(progress, 'entity_migration'),
+    'encoded'
+  )
 
   if (paragraphDone !== undefined) {
     parts.push(`段落 ${paragraphDone}${paragraphFailed ? `/${paragraphFailed} 失败` : ''}`)
@@ -366,7 +378,9 @@ function resolveRuntimeBadge(runtimeConfig: MemoryRuntimeConfigPayload) {
   const memoryEnabled = runtimeConfig.memory_enabled !== false
   const coreReady = Boolean(runtimeConfig.runtime_ready)
   const retrievalUnavailable = runtimeConfig.retrieval_ready === false
-  const degraded = Boolean(runtimeConfig.degraded || runtimeConfig.embedding_degraded || retrievalUnavailable)
+  const degraded = Boolean(
+    runtimeConfig.degraded || runtimeConfig.embedding_degraded || retrievalUnavailable
+  )
   const availableChannels = formatChannelList(runtimeConfig.available_channels)
 
   if (!memoryEnabled) {
@@ -390,7 +404,9 @@ function resolveRuntimeBadge(runtimeConfig: MemoryRuntimeConfigPayload) {
   if (degraded) {
     return {
       value: '降级就绪',
-      description: availableChannels ? `可用通道：${availableChannels}` : '核心可用，检索通道暂不可用',
+      description: availableChannels
+        ? `可用通道：${availableChannels}`
+        : '核心可用，检索通道暂不可用',
       icon: CircleAlert,
       className: 'border-amber-500/25',
       iconClassName: 'text-amber-500',
@@ -407,13 +423,16 @@ function resolveRuntimeBadge(runtimeConfig: MemoryRuntimeConfigPayload) {
 
 function resolveVectorPoolsBadge(runtimeConfig: MemoryRuntimeConfigPayload): VectorPoolsBadge {
   const vectorHealth = runtimeConfig.vector_health
-  const vectorState = String(vectorHealth?.state ?? '').trim().toLowerCase()
+  const vectorState = String(vectorHealth?.state ?? '')
+    .trim()
+    .toLowerCase()
   const copyProgress = vectorHealth?.copy_progress
   const copyProcessed = readProgressNumber(copyProgress, 'processed')
   const copyTotal = readProgressNumber(copyProgress, 'total')
-  const copyPercent = copyProcessed !== undefined && copyTotal !== undefined && copyTotal > 0
-    ? clampMigrationPercent((copyProcessed / copyTotal) * 100)
-    : undefined
+  const copyPercent =
+    copyProcessed !== undefined && copyTotal !== undefined && copyTotal > 0
+      ? clampMigrationPercent((copyProcessed / copyTotal) * 100)
+      : undefined
   if (vectorState === 'unavailable' || vectorState === 'degraded') {
     return {
       value: vectorState === 'unavailable' ? '向量不可用' : '向量降级',
@@ -425,9 +444,10 @@ function resolveVectorPoolsBadge(runtimeConfig: MemoryRuntimeConfigPayload): Vec
   if (vectorState === 'recovering') {
     return {
       value: '向量恢复中',
-      description: copyProcessed !== undefined && copyTotal !== undefined
-        ? `可信旧向量复制 ${Math.floor(copyProcessed)}/${Math.floor(copyTotal)}`
-        : '新向量世代已就绪，正在复制可信旧向量',
+      description:
+        copyProcessed !== undefined && copyTotal !== undefined
+          ? `可信旧向量复制 ${Math.floor(copyProcessed)}/${Math.floor(copyTotal)}`
+          : '新向量世代已就绪，正在复制可信旧向量',
       progressValue: copyPercent,
       progressLabel: copyPercent === undefined ? undefined : `${copyPercent.toFixed(1)}%`,
       className: 'border-amber-500/25',
@@ -448,7 +468,9 @@ function resolveVectorPoolsBadge(runtimeConfig: MemoryRuntimeConfigPayload): Vec
   const migrationRunning = Boolean(autoMigration?.running)
   const migrationStage = formatMigrationStage(autoMigration?.stage)
   const migrationSummary = formatMigrationSummary(autoMigration?.progress)
-  const migrationPercent = clampMigrationPercent(readProgressNumber(autoMigration?.progress, 'percent'))
+  const migrationPercent = clampMigrationPercent(
+    readProgressNumber(autoMigration?.progress, 'percent')
+  )
 
   if (effectiveMode === 'dual' && ready) {
     return {
@@ -465,7 +487,8 @@ function resolveVectorPoolsBadge(runtimeConfig: MemoryRuntimeConfigPayload): Vec
         value: '双池迁移中',
         description: `${migrationStage} · ${migrationSummary}`,
         progressValue: migrationPercent,
-        progressLabel: migrationPercent === undefined ? undefined : `${migrationPercent.toFixed(1)}%`,
+        progressLabel:
+          migrationPercent === undefined ? undefined : `${migrationPercent.toFixed(1)}%`,
         className: 'border-amber-500/25',
         iconClassName: 'text-amber-500',
       }
@@ -515,9 +538,7 @@ export function KnowledgeBasePage() {
     deepLinkRef.current.personId ?? ''
   )
   // 每次外部跳转自增：hook 常驻页面，需要靠序号区分「重复定位同一个人」
-  const [profileLocateToken, setProfileLocateToken] = useState(
-    deepLinkRef.current.personId ? 1 : 0
-  )
+  const [profileLocateToken, setProfileLocateToken] = useState(deepLinkRef.current.personId ? 1 : 0)
   const [maintenanceInitialTarget, setMaintenanceInitialTarget] = useState(
     deepLinkRef.current.maintenanceTarget ?? ''
   )
@@ -547,7 +568,8 @@ export function KnowledgeBasePage() {
   const memoryDelete = useMemoryDelete({
     active: activeTab === 'delete',
     initialSourceSearch: deepLinkRef.current.paragraphHash ?? deepLinkRef.current.source ?? '',
-    initialOperationSearch: deepLinkRef.current.operationId ?? deepLinkRef.current.paragraphHash ?? '',
+    initialOperationSearch:
+      deepLinkRef.current.operationId ?? deepLinkRef.current.paragraphHash ?? '',
     initialOperationId: deepLinkRef.current.operationId ?? '',
     initialItemSearch: deepLinkRef.current.paragraphHash ?? '',
   })
@@ -582,8 +604,7 @@ export function KnowledgeBasePage() {
   // 两侧共享同一份状态，因此在这里实例化一次后分别传入两个面板
   const memoryProfile = useMemoryProfileConsole({
     active:
-      activeTab === 'profiles' ||
-      (activeTab === 'inspection' && inspectionMode === 'profiles'),
+      activeTab === 'profiles' || (activeTab === 'inspection' && inspectionMode === 'profiles'),
     initialPersonId: profileInitialPersonId,
     locateToken: profileLocateToken,
   })
@@ -718,7 +739,12 @@ export function KnowledgeBasePage() {
         return
       }
 
-      if (action === 'status' || action === 'reinforce' || action === 'freeze' || action === 'protect') {
+      if (
+        action === 'status' ||
+        action === 'reinforce' ||
+        action === 'freeze' ||
+        action === 'protect'
+      ) {
         setMaintenanceInitialTarget(record.id)
         setMaintenanceInitialAction(action === 'status' ? 'reinforce' : action)
         setInspectionMode('maintenance')
@@ -827,7 +853,10 @@ export function KnowledgeBasePage() {
           memoryFeedback.setFeedbackSearch(String(taskId))
           memoryFeedback.setFeedbackActionLogPage(1)
         }
-        switchMemoryTab('inspection', { mode: 'feedback', task_id: taskId > 0 ? taskId : undefined })
+        switchMemoryTab('inspection', {
+          mode: 'feedback',
+          task_id: taskId > 0 ? taskId : undefined,
+        })
         // 纠错数据由 useMemoryFeedback 自管加载（enabled:active），切到该子模式即触发拉取
         return
       }
@@ -856,13 +885,7 @@ export function KnowledgeBasePage() {
 
       switchMemoryTab(tab)
     },
-    [
-      locateProfile,
-      memoryCorrection,
-      memoryDelete,
-      memoryFeedback,
-      switchMemoryTab,
-    ]
+    [locateProfile, memoryCorrection, memoryDelete, memoryFeedback, switchMemoryTab]
   )
 
   const loadPage = useCallback(async () => {
@@ -943,7 +966,10 @@ export function KnowledgeBasePage() {
   const shouldRenderMemoryTab = (tab: MemoryConsoleTab) =>
     activeTab === tab || visitedMemoryTabs.has(tab)
   const isFixedMemoryPage =
-    activeTab === 'timeline' || activeTab === 'images' || activeTab === 'records' || activeTab === 'profiles'
+    activeTab === 'timeline' ||
+    activeTab === 'images' ||
+    activeTab === 'records' ||
+    activeTab === 'profiles'
   const shouldShowPanelFallback = (tab: LoadableMemoryTab) => !loadedPanelDataRef.current.has(tab)
   const renderPanelFallback = (tab: LoadableMemoryTab) => (
     <TabsContent value={tab} className="space-y-4">
@@ -960,7 +986,11 @@ export function KnowledgeBasePage() {
   }
 
   return (
-    <div data-memory-console-page="true" data-memory-fixed-page={isFixedMemoryPage ? 'true' : undefined} className="bg-background flex h-full min-h-0 min-w-0 flex-col">
+    <div
+      data-memory-console-page="true"
+      data-memory-fixed-page={isFixedMemoryPage ? 'true' : undefined}
+      className="bg-background flex h-full min-h-0 min-w-0 flex-col"
+    >
       {/* 手机页头右上角：记忆状态（含运行自检） */}
       <MobileHeaderActions>
         <button
@@ -972,11 +1002,18 @@ export function KnowledgeBasePage() {
           记忆状态
         </button>
       </MobileHeaderActions>
-      <div className={cn('min-h-0 min-w-0 flex-1 overflow-y-auto', isFixedMemoryPage && 'lg:flex lg:flex-col lg:overflow-hidden')}>
-        <div className={cn(
-          'memory-console-density mx-auto flex w-full max-w-[1800px] flex-col gap-4 px-4 py-2 xl:px-5',
-          isFixedMemoryPage && 'lg:min-h-0 lg:flex-1 lg:overflow-hidden pb-2'
-        )}>
+      <div
+        className={cn(
+          'min-h-0 min-w-0 flex-1 overflow-y-auto',
+          isFixedMemoryPage && 'lg:flex lg:flex-col lg:overflow-hidden'
+        )}
+      >
+        <div
+          className={cn(
+            'memory-console-density mx-auto flex w-full max-w-[1800px] flex-col gap-4 px-4 py-2 xl:px-5',
+            isFixedMemoryPage && 'pb-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden'
+          )}
+        >
           <div className="hidden">
             <Button variant="outline" size="sm" onClick={() => void loadPage()}>
               <RefreshCw className="mr-2 h-4 w-4" />
@@ -1001,10 +1038,7 @@ export function KnowledgeBasePage() {
                   disabled={memoryRuntime.refreshingCheck}
                 >
                   <RefreshCw
-                    className={cn(
-                      'mr-2 h-4 w-4',
-                      memoryRuntime.refreshingCheck && 'animate-spin'
-                    )}
+                    className={cn('mr-2 h-4 w-4', memoryRuntime.refreshingCheck && 'animate-spin')}
                   />
                   自检
                 </Button>
@@ -1085,19 +1119,36 @@ export function KnowledgeBasePage() {
                         {memoryRuntime.vectorSpaces.map((space) => (
                           <tr key={space.space_id} className="border-b last:border-0">
                             <td className="max-w-64 py-2">
-                              <div className="truncate" title={space.embedding_fingerprint.model_identifier}>
-                                {space.embedding_fingerprint.model_identifier || space.embedding_fingerprint.model || '未知模型'}
+                              <div
+                                className="truncate"
+                                title={space.embedding_fingerprint.model_identifier}
+                              >
+                                {space.embedding_fingerprint.model_identifier ||
+                                  space.embedding_fingerprint.model ||
+                                  '未知模型'}
                               </div>
                               <div className="text-muted-foreground truncate">
                                 {space.embedding_fingerprint.provider || '未知服务商'}
-                                {space.last_used_at ? ` · ${new Date(space.last_used_at * 1000).toLocaleString()}` : ''}
+                                {space.last_used_at
+                                  ? ` · ${new Date(space.last_used_at * 1000).toLocaleString()}`
+                                  : ''}
                               </div>
                             </td>
-                            <td className="px-2 tabular-nums">{space.embedding_fingerprint.dimension ?? '-'}</td>
-                            <td className="px-2 tabular-nums">{space.vector_count.toLocaleString()}</td>
-                            <td className="px-2 whitespace-nowrap tabular-nums">{(space.size_bytes / 1024 / 1024).toFixed(1)} MB</td>
+                            <td className="px-2 tabular-nums">
+                              {space.embedding_fingerprint.dimension ?? '-'}
+                            </td>
+                            <td className="px-2 tabular-nums">
+                              {space.vector_count.toLocaleString()}
+                            </td>
+                            <td className="px-2 whitespace-nowrap tabular-nums">
+                              {(space.size_bytes / 1024 / 1024).toFixed(1)} MB
+                            </td>
                             <td className="px-2 whitespace-nowrap">
-                              {space.state === 'active' ? '使用中' : space.state === 'syncing' ? '同步中' : '未使用'}
+                              {space.state === 'active'
+                                ? '使用中'
+                                : space.state === 'syncing'
+                                  ? '同步中'
+                                  : '未使用'}
                             </td>
                             <td className="text-right">
                               {space.can_delete ? (
@@ -1106,11 +1157,17 @@ export function KnowledgeBasePage() {
                                   size="sm"
                                   className="text-destructive"
                                   disabled={memoryRuntime.deletingSpaceId !== null}
-                                  onClick={() => void memoryRuntime.deleteVectorSpace(space.space_id)}
+                                  onClick={() =>
+                                    void memoryRuntime.deleteVectorSpace(space.space_id)
+                                  }
                                 >
-                                  {memoryRuntime.deletingSpaceId === space.space_id ? '删除中…' : '删除'}
+                                  {memoryRuntime.deletingSpaceId === space.space_id
+                                    ? '删除中…'
+                                    : '删除'}
                                 </Button>
-                              ) : <span className="text-muted-foreground">—</span>}
+                              ) : (
+                                <span className="text-muted-foreground">—</span>
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -1179,7 +1236,11 @@ export function KnowledgeBasePage() {
           <Tabs
             value={activeTab === 'profiles' ? 'records' : activeTab}
             onValueChange={(value) => switchMemoryTab(value as MemoryConsoleTab)}
-            className={isFixedMemoryPage ? 'flex min-w-0 flex-col gap-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'min-w-0 space-y-3'}
+            className={
+              isFixedMemoryPage
+                ? 'flex min-w-0 flex-col gap-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden'
+                : 'min-w-0 space-y-3'
+            }
           >
             <div
               data-memory-console-tab-row="true"
@@ -1187,7 +1248,7 @@ export function KnowledgeBasePage() {
             >
               <DashboardTabBar
                 variant="grid"
-                className="w-full max-w-full self-stretch grid-cols-2 py-0 sm:w-fit sm:auto-cols-max sm:grid-flow-col sm:grid-cols-none"
+                className="w-full max-w-full grid-cols-2 self-stretch py-0 sm:w-fit sm:auto-cols-max sm:grid-flow-col sm:grid-cols-none"
               >
                 {[
                   {
@@ -1211,7 +1272,7 @@ export function KnowledgeBasePage() {
               </DashboardTabBar>
               <DashboardTabBar
                 variant="grid"
-                className="w-full max-w-full self-stretch grid-cols-3 py-0 sm:w-fit sm:auto-cols-max sm:grid-flow-col sm:grid-cols-none"
+                className="w-full max-w-full grid-cols-3 self-stretch py-0 sm:w-fit sm:auto-cols-max sm:grid-flow-col sm:grid-cols-none"
               >
                 {[
                   {
@@ -1219,7 +1280,11 @@ export function KnowledgeBasePage() {
                     label: '导入导出',
                     description: '导入资料并管理可分享记忆包',
                   },
-                  { value: 'inspection', label: '记忆检修', description: '维护记忆状态并修正记忆内容' },
+                  {
+                    value: 'inspection',
+                    label: '记忆检修',
+                    description: '维护记忆状态并修正记忆内容',
+                  },
                   { value: 'delete', label: '记忆抹除', description: '批量抹除记忆与历史回溯' },
                 ].map((item) => (
                   <DashboardTabTrigger
@@ -1249,10 +1314,7 @@ export function KnowledgeBasePage() {
                   disabled={memoryRuntime.vectorRebuilding}
                 >
                   <RotateCcw
-                    className={cn(
-                      'mr-2 h-4 w-4',
-                      memoryRuntime.vectorRebuilding && 'animate-spin'
-                    )}
+                    className={cn('mr-2 h-4 w-4', memoryRuntime.vectorRebuilding && 'animate-spin')}
                   />
                   重建向量
                 </Button>
@@ -1324,8 +1386,14 @@ export function KnowledgeBasePage() {
                   />
                 )}
                 {shouldRenderMemoryTab('profiles') && (
-                  <TabsContent value="profiles" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
-                    <ProfileSearchPanel profile={memoryProfile} searchModeTabs={<MemorySearchModeTabs />} />
+                  <TabsContent
+                    value="profiles"
+                    className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
+                  >
+                    <ProfileSearchPanel
+                      profile={memoryProfile}
+                      searchModeTabs={<MemorySearchModeTabs />}
+                    />
                   </TabsContent>
                 )}
               </Tabs>
@@ -1352,7 +1420,10 @@ export function KnowledgeBasePage() {
               (shouldShowPanelFallback('timeline') ? (
                 renderPanelFallback('timeline')
               ) : (
-                <TabsContent value="timeline" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+                <TabsContent
+                  value="timeline"
+                  className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
+                >
                   <MemoryTimelineManager
                     chatTargets={importChatTargets}
                     initialChatId={timelineInitialChatId}

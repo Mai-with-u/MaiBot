@@ -3,16 +3,52 @@
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import hashlib
 import json
 import sqlite3
+import threading
+import time
 
 from src.common.paths import get_instance_root
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
+
+
+# 查找表挂在实例属性上，不能放进字典键，否则迁移 JSON 哈希会变化。
+class AliasMap(dict):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.person_id_reverse: Dict[str, Tuple[str, str]] = {}
+        self.private_route_index: Dict[Tuple[str, str, str, str], str] = {}
+
+
+_alias_cache_lock = threading.Lock()
+_alias_cache_value: Optional[AliasMap] = None
+_alias_cache_db_path: Optional[Path] = None
+_alias_cache_path: Optional[Path] = None
+_alias_cache_loaded_at: float = 0.0
+_alias_cache_signature: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = None
+_ALIAS_CACHE_REFRESH_SECONDS = 2.0
+
+
+def invalidate_alias_cache() -> None:
+    """丢弃进程内别名缓存，下次解析重新读取。"""
+    global _alias_cache_value, _alias_cache_db_path, _alias_cache_path, _alias_cache_loaded_at, _alias_cache_signature
+    with _alias_cache_lock:
+        _alias_cache_value = None
+        _alias_cache_db_path = None
+        _alias_cache_path = None
+        _alias_cache_loaded_at = 0.0
+        _alias_cache_signature = None
+
+
+def alias_cache_loaded() -> bool:
+    """别名表已在内存中时，解析不会打开 SQLite。"""
+    with _alias_cache_lock:
+        return _alias_cache_value is not None
 
 
 def person_id_for(platform: str, user_id: str) -> str:
@@ -21,11 +57,25 @@ def person_id_for(platform: str, user_id: str) -> str:
     return hashlib.md5(f"{normalized_platform}_{user_id}".encode()).hexdigest()
 
 
-def load_aliases(path: Path) -> Dict[str, Any]:
-    database = path.parent / "MaiBot.db"
+def _file_mtime_ns(target: Path) -> Optional[int]:
+    try:
+        return target.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _alias_source_signature(path: Path, database: Path) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    """同时追踪主库、WAL 日志和回退 JSON 的修改时间，防止 WAL 未 checkpoint 或纯文件模式下漏刷新。"""
+    wal_path = database.with_name(database.name + "-wal")
+    return (_file_mtime_ns(database), _file_mtime_ns(wal_path), _file_mtime_ns(path))
+
+
+def _read_aliases(path: Path, database: Path) -> AliasMap:
     if database.exists():
-        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_identity_state'").fetchone():
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_identity_state'"
+            ).fetchone():
                 row = conn.execute("SELECT payload FROM person_identity_state WHERE id=1").fetchone()
                 if row is not None:
                     return _decode_aliases(row[0])
@@ -33,22 +83,49 @@ def load_aliases(path: Path) -> Dict[str, Any]:
     return _decode_aliases(raw)
 
 
+def load_aliases(path: Path) -> AliasMap:
+    global _alias_cache_value, _alias_cache_db_path, _alias_cache_path, _alias_cache_loaded_at, _alias_cache_signature
+    resolved_path = path.resolve()
+    database = (resolved_path.parent / "MaiBot.db").resolve()
+    now = time.monotonic()
+    with _alias_cache_lock:
+        cached = _alias_cache_value
+        if cached is not None and _alias_cache_db_path == database and _alias_cache_path == resolved_path:
+            if now - _alias_cache_loaded_at < _ALIAS_CACHE_REFRESH_SECONDS:
+                return cached
+            if _alias_source_signature(resolved_path, database) == _alias_cache_signature:
+                _alias_cache_loaded_at = now
+                return cached
+        loaded = _read_aliases(resolved_path, database)
+        _alias_cache_value = loaded
+        _alias_cache_db_path = database
+        _alias_cache_path = resolved_path
+        _alias_cache_loaded_at = now
+        _alias_cache_signature = _alias_source_signature(resolved_path, database)
+        return loaded
+
+
 @lru_cache(maxsize=16)
-def _decode_aliases(raw: str) -> Dict[str, Any]:
+def _decode_aliases(raw: str) -> AliasMap:
     value = json.loads(raw)
     if not isinstance(value, dict) or value.get("version") != 1 or not isinstance(value.get("aliases"), dict):
         raise ValueError("人物身份别名文件必须为平台到用户映射的对象")
+    person_id_reverse: Dict[str, Tuple[str, str]] = {}
     for platform, mappings in value["aliases"].items():
         if not isinstance(platform, str) or not isinstance(mappings, dict):
             raise ValueError("人物身份别名文件结构错误")
         for source, target in mappings.items():
             if not isinstance(source, str) or not isinstance(target, str) or not source or not target:
                 raise ValueError("人物身份别名必须包含非空字符串 ID")
-            resolve_alias(mappings, source)
+            canonical = resolve_alias(mappings, source)
+            mapped = person_id_for(platform, source)
+            if mapped not in person_id_reverse:
+                person_id_reverse[mapped] = (platform, canonical)
     routes = value.get("private_routes")
     if not isinstance(routes, list):
         raise ValueError("人物私聊路由必须为数组")
     seen = set()
+    private_route_index: Dict[Tuple[str, str, str, str], str] = {}
     for route in routes:
         if not isinstance(route, dict) or any(not isinstance(route.get(key), str) or not route[key]
                                               for key in ("platform", "user_id", "transport_user_id")):
@@ -59,6 +136,7 @@ def _decode_aliases(raw: str) -> Dict[str, Any]:
         if key in seen:
             raise ValueError("人物私聊路由重复")
         seen.add(key)
+        private_route_index[key] = route["transport_user_id"]
     transports = value.get("user_transports", {})
     if not isinstance(transports, dict):
         raise ValueError("人物默认发送目标必须为平台映射")
@@ -68,7 +146,10 @@ def _decode_aliases(raw: str) -> Dict[str, Any]:
             for user, physical in users.items()
         ):
             raise ValueError("人物默认发送目标格式错误")
-    return value
+    state = AliasMap(value)
+    state.person_id_reverse = person_id_reverse
+    state.private_route_index = private_route_index
+    return state
 
 
 def resolve_alias(mappings: Dict[str, str], user_id: str) -> str:
@@ -87,21 +168,19 @@ def resolve_user_id(platform: str, user_id: str) -> str:
 
 
 def resolve_person_id(person_id: str) -> str:
-    mappings = load_aliases(get_instance_root() / "data" / "person_identity_aliases.json")["aliases"]
-    for platform, users in mappings.items():
-        for source in users:
-            if person_id_for(platform, source) == person_id:
-                return person_id_for(platform, resolve_alias(users, source))
-    return person_id
+    state = load_aliases(get_instance_root() / "data" / "person_identity_aliases.json")
+    located = state.person_id_reverse.get(person_id)
+    if located is None:
+        return person_id
+    platform, user_id = located
+    return person_id_for(platform, user_id)
 
 
 def resolve_private_transport_user(platform: str, user_id: str, account_id: Optional[str], scope: Optional[str]) -> str:
     state = load_aliases(get_instance_root() / "data" / "person_identity_aliases.json")
-    for route in state["private_routes"]:
-        if (route["platform"], route["user_id"], route["account_id"] or "", route["scope"] or "") == (
-            platform, user_id, account_id or "", scope or "",
-        ):
-            return route["transport_user_id"]
+    key = (platform, user_id, account_id or "", scope or "")
+    if key in state.private_route_index:
+        return state.private_route_index[key]
     return state.get("user_transports", {}).get(platform, {}).get(user_id, user_id)
 
 

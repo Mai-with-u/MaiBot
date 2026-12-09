@@ -1,7 +1,14 @@
 import type { ReactNode } from 'react'
-import { AnimatePresence, motion, useIsPresent, useReducedMotion } from 'motion/react'
+import { AnimatePresence, motion, useIsPresent } from 'motion/react'
 
-export function SetupFlip({ viewKey, direction, className, children }: {
+import { useMotion } from '@/lib/motion'
+
+export function SetupFlip({
+  viewKey,
+  direction,
+  className,
+  children,
+}: {
   viewKey: string
   direction: 1 | -1
   className?: string
@@ -16,30 +23,36 @@ export function SetupFlip({ viewKey, direction, className, children }: {
   )
 }
 
-function FlipPanel({ children, direction, className }: {
+function FlipPanel({
+  children,
+  direction,
+  className,
+}: {
   children: ReactNode
   direction: 1 | -1
   className?: string
 }) {
   const isPresent = useIsPresent()
-  const reducedMotion = useReducedMotion()
+  const { enabled, transitions } = useMotion()
 
   return (
     <motion.div
       className={className}
       inert={!isPresent}
-      transformTemplate={(_, transform) => transform ? `perspective(1400px) ${transform}` : 'none'}
-      initial={reducedMotion ? false : { rotateX: 75 * direction, opacity: 0 }}
+      transformTemplate={(_, transform) =>
+        transform ? `perspective(1400px) ${transform}` : 'none'
+      }
+      initial={enabled ? { rotateX: 75 * direction, opacity: 0 } : false}
       animate={{ rotateX: 0, opacity: 1 }}
-      exit={reducedMotion ? undefined : 'leave'}
+      exit={enabled ? 'leave' : undefined}
       variants={{
         leave: (nextDirection: 1 | -1) => ({
           rotateX: -75 * nextDirection,
           opacity: 0,
-          transition: { duration: 0.16, ease: 'easeIn' },
+          transition: transitions.exit,
         }),
       }}
-      transition={{ duration: reducedMotion ? 0 : 0.22, ease: 'easeOut' }}
+      transition={transitions.normal}
     >
       {children}
     </motion.div>

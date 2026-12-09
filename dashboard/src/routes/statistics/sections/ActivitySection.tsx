@@ -14,7 +14,13 @@ type HeatmapMetric = 'messages' | 'costs'
 const HEAT_LEVELS = 5
 const CHAT_LIMIT = 8
 
-export function ActivitySection({ period, locale }: { period: DetailedStatisticsPeriod; locale: string }) {
+export function ActivitySection({
+  period,
+  locale,
+}: {
+  period: DetailedStatisticsPeriod
+  locale: string
+}) {
   return (
     <BoardGrid>
       <HeatmapModule period={period} locale={locale} />
@@ -35,7 +41,8 @@ function HeatmapModule({ period, locale }: { period: DetailedStatisticsPeriod; l
       : formatCurrency(value, locale)
   const days = t('statisticsPage.heatmap.weekdays').split(',')
   // 色阶按最大值分成固定档位，零值保持底色
-  const level = (value: number) => (value <= 0 || maximum <= 0 ? 0 : Math.ceil((value / maximum) * HEAT_LEVELS))
+  const level = (value: number) =>
+    value <= 0 || maximum <= 0 ? 0 : Math.ceil((value / maximum) * HEAT_LEVELS)
 
   return (
     <BoardModule
@@ -59,7 +66,9 @@ function HeatmapModule({ period, locale }: { period: DetailedStatisticsPeriod; l
       <BoardScreen flush className="flex flex-col gap-2">
         {trend.truncated && (
           <p data-board-label="true">
-            {t('statisticsPage.trend.truncated', { start: formatDateTime(trend.start_time, locale) })}
+            {t('statisticsPage.trend.truncated', {
+              start: formatDateTime(trend.start_time, locale),
+            })}
           </p>
         )}
         <div data-stats-scope="true">
@@ -67,7 +76,11 @@ function HeatmapModule({ period, locale }: { period: DetailedStatisticsPeriod; l
             <EmptyState />
           ) : (
             <>
-              <div data-stats-heatmap="true" role="grid" aria-label={t('statisticsPage.modules.heatmap')}>
+              <div
+                data-stats-heatmap="true"
+                role="grid"
+                aria-label={t('statisticsPage.modules.heatmap')}
+              >
                 <span data-axis="true" />
                 {Array.from({ length: 24 }, (_, hour) => (
                   <span key={hour} data-axis="true">
@@ -88,7 +101,9 @@ function HeatmapModule({ period, locale }: { period: DetailedStatisticsPeriod; l
                         hour,
                         value: formatValue(value),
                       })}
-                      style={{ '--heat': `${(level(value) / HEAT_LEVELS) * 100}%` } as CSSProperties}
+                      style={
+                        { '--heat': `${(level(value) / HEAT_LEVELS) * 100}%` } as CSSProperties
+                      }
                     />
                   )),
                 ])}
@@ -118,7 +133,9 @@ function HeatmapModule({ period, locale }: { period: DetailedStatisticsPeriod; l
 function ChatRankModule({ period, locale }: { period: DetailedStatisticsPeriod; locale: string }) {
   const { t } = useTranslation()
   const costByName = new Map(period.distributions.chat_costs.map((item) => [item.name, item.value]))
-  const chats = [...period.chats].sort((a, b) => b.message_count - a.message_count).slice(0, CHAT_LIMIT)
+  const chats = [...period.chats]
+    .sort((a, b) => b.message_count - a.message_count)
+    .slice(0, CHAT_LIMIT)
   const maximum = chats[0]?.message_count ?? 0
 
   return (
@@ -130,7 +147,9 @@ function ChatRankModule({ period, locale }: { period: DetailedStatisticsPeriod; 
       tone={2}
       actions={
         period.chats.length > CHAT_LIMIT ? (
-          <span data-board-label="true">{t('statisticsPage.chats.topHint', { count: CHAT_LIMIT, total: period.chats.length })}</span>
+          <span data-board-label="true">
+            {t('statisticsPage.chats.topHint', { count: CHAT_LIMIT, total: period.chats.length })}
+          </span>
         ) : undefined
       }
     >
@@ -142,24 +161,35 @@ function ChatRankModule({ period, locale }: { period: DetailedStatisticsPeriod; 
             const cost = costByName.get(chat.name)
             return (
               <div key={chat.name} data-stats-row="true" className="flex-wrap">
-                <span data-board-label="true" className="w-5 font-mono">
+                <span data-board-label="true" className="w-5 tabular-nums">
                   {String(index + 1).padStart(2, '0')}
                 </span>
                 <span data-stats-row-name="true" title={chat.name}>
                   {chat.name}
                 </span>
-                <span data-board-number="true">
-                  {t('statisticsPage.heatmap.messagesValue', { value: formatNumber(chat.message_count, locale) })}
+                <span data-board-number="true" className="whitespace-nowrap tabular-nums">
+                  {t('statisticsPage.heatmap.messagesValue', {
+                    value: formatNumber(chat.message_count, locale),
+                  })}
                 </span>
-                <span className="w-24 text-right">
+                <span className="w-24 shrink-0 text-right">
                   {cost === undefined ? (
                     <span data-board-label="true">—</span>
                   ) : (
                     <>
-                      <span data-board-number="true">{formatCurrency(cost, locale)}</span>
-                      <span data-board-label="true" className="block">
+                      <span data-board-number="true" className="whitespace-nowrap tabular-nums">
+                        {formatCurrency(cost, locale)}
+                      </span>
+                      <span
+                        data-board-label="true"
+                        className="block whitespace-nowrap tabular-nums"
+                      >
                         {t('statisticsPage.chats.costPer100', {
-                          cost: formatCurrency(chat.message_count > 0 ? (cost / chat.message_count) * 100 : 0, locale, 3),
+                          cost: formatCurrency(
+                            chat.message_count > 0 ? (cost / chat.message_count) * 100 : 0,
+                            locale,
+                            3
+                          ),
                         })}
                       </span>
                     </>
@@ -168,7 +198,9 @@ function ChatRankModule({ period, locale }: { period: DetailedStatisticsPeriod; 
                 <SegmentedMeter
                   label={chat.name}
                   total={maximum}
-                  segments={[{ label: chat.name, value: chat.message_count, className: 'bg-primary' }]}
+                  segments={[
+                    { label: chat.name, value: chat.message_count, className: 'bg-primary' },
+                  ]}
                   className="ml-7 h-1 basis-full"
                 />
               </div>

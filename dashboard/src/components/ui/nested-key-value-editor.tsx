@@ -1,18 +1,18 @@
-"use client"
+'use client'
 
-import { useCallback, useEffect, useMemo, useState } from "react"
-import { AlertCircle, ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Switch } from "@/components/ui/switch"
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { AlertCircle, ChevronDown, ChevronRight, Plus, Trash2 } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
-} from "@/components/ui/select"
-import { generateId } from "@/lib/id"
+} from '@/components/ui/select'
+import { generateId } from '@/lib/id'
 
 type ValueType = 'string' | 'number' | 'boolean' | 'object' | 'array' | 'null'
 
@@ -94,11 +94,11 @@ function treeToRecord(nodes: TreeNode[]): Record<string, unknown> {
     if (node.type === 'object' && node.children) {
       record[node.key] = treeToRecord(node.children)
     } else if (node.type === 'array' && node.children) {
-      record[node.key] = node.children.map(child => {
+      record[node.key] = node.children.map((child) => {
         if (child.type === 'object' && child.children) {
           return treeToRecord(child.children)
         } else if (child.type === 'array' && child.children) {
-          return child.children.map(c => c.value)
+          return child.children.map((c) => c.value)
         }
         return child.value
       })
@@ -121,7 +121,7 @@ function findDuplicateKeyPaths(nodes: TreeNode[], parentPath = ''): string[] {
 
   const duplicatePaths = Array.from(counts.entries())
     .filter(([, count]) => count > 1)
-    .map(([key]) => parentPath ? `${parentPath}.${key}` : key)
+    .map(([key]) => (parentPath ? `${parentPath}.${key}` : key))
 
   for (const node of nodes) {
     if (node.type !== 'object' || !node.children) continue
@@ -170,11 +170,9 @@ function TreeNodeItem({
   return (
     <div className="space-y-1">
       <div
-        className="grid gap-2 items-center"
+        className="grid items-center gap-2"
         style={{
-          gridTemplateColumns: isContainer
-            ? '32px 1fr 90px 64px'
-            : '32px 1fr 1fr 90px 32px',
+          gridTemplateColumns: isContainer ? '32px 1fr 90px 64px' : '32px 1fr 1fr 90px 32px',
           paddingLeft: `${level * 20}px`,
         }}
       >
@@ -210,17 +208,17 @@ function TreeNodeItem({
         {!isContainer && (
           <>
             {node.type === 'boolean' ? (
-              <div className="flex items-center h-8 px-3 border rounded-md bg-background">
+              <div className="bg-background flex h-8 items-center rounded-md border px-3">
                 <Switch
                   checked={node.value === true}
                   onCheckedChange={(checked) => onUpdate(node.id, 'value', checked)}
                 />
-                <span className="ml-2 text-sm text-muted-foreground">
+                <span className="text-muted-foreground ml-2 text-sm">
                   {node.value ? 'true' : 'false'}
                 </span>
               </div>
             ) : node.type === 'null' ? (
-              <div className="flex items-center h-8 px-3 border rounded-md bg-muted text-sm text-muted-foreground">
+              <div className="bg-muted text-muted-foreground flex h-8 items-center rounded-md border px-3 text-sm">
                 null
               </div>
             ) : (
@@ -237,10 +235,7 @@ function TreeNodeItem({
         )}
 
         {/* 类型选择 */}
-        <Select
-          value={node.type}
-          onValueChange={(v) => onUpdate(node.id, 'type', v as ValueType)}
-        >
+        <Select value={node.type} onValueChange={(v) => onUpdate(node.id, 'type', v as ValueType)}>
           <SelectTrigger className="h-8 text-xs">
             <SelectValue />
           </SelectTrigger>
@@ -255,13 +250,13 @@ function TreeNodeItem({
         </Select>
 
         {/* 操作按钮 */}
-        <div className="flex gap-1 justify-end">
+        <div className="flex justify-end gap-1">
           {isContainer && (
             <Button
               type="button"
               variant="ghost"
               size="icon"
-              className="h-8 w-8 text-muted-foreground hover:text-primary"
+              className="text-muted-foreground hover:text-primary h-8 w-8"
               onClick={() => onAddChild(node.id)}
               title="添加子项"
             >
@@ -272,7 +267,7 @@ function TreeNodeItem({
             type="button"
             variant="ghost"
             size="icon"
-            className="h-8 w-8 text-muted-foreground hover:text-destructive"
+            className="text-muted-foreground hover:text-destructive h-8 w-8"
             onClick={() => onRemove(node.id)}
             title="删除"
           >
@@ -305,7 +300,7 @@ export function NestedKeyValueEditor({
   value,
   onChange,
   onValidationChange,
-  placeholder = "添加参数...",
+  placeholder = '添加参数...',
 }: NestedKeyValueEditorProps) {
   const [nodes, setNodes] = useState<TreeNode[]>(() => recordToTree(value || {}))
   const [seenIncomingJson, setSeenIncomingJson] = useState(() => JSON.stringify(value || {}))
@@ -313,9 +308,7 @@ export function NestedKeyValueEditor({
 
   useEffect(() => {
     onValidationChange?.(
-      duplicateKeyPaths.length > 0
-        ? `检测到重复键：${duplicateKeyPaths.join('、')}`
-        : null
+      duplicateKeyPaths.length > 0 ? `检测到重复键：${duplicateKeyPaths.join('、')}` : null
     )
   }, [duplicateKeyPaths, onValidationChange])
 
@@ -454,12 +447,10 @@ export function NestedKeyValueEditor({
   )
 
   return (
-    <div className="h-full flex flex-col gap-2">
+    <div className="flex h-full flex-col gap-2">
       {/* 顶部工具栏 */}
       <div className="flex items-center justify-between">
-        <span className="text-xs text-muted-foreground">
-          {nodes.length} 个参数
-        </span>
+        <span className="text-muted-foreground text-xs">{nodes.length} 个参数</span>
         <Button
           type="button"
           size="sm"
@@ -467,29 +458,29 @@ export function NestedKeyValueEditor({
           onClick={addRootNode}
           className="h-7 text-xs"
         >
-          <Plus className="h-3 w-3 mr-1" />
+          <Plus className="mr-1 h-3 w-3" />
           添加参数
         </Button>
       </div>
 
       {duplicateKeyPaths.length > 0 && (
-        <div role="alert" className="flex items-center gap-1 text-xs text-destructive">
+        <div role="alert" className="text-destructive flex items-center gap-1 text-xs">
           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
           <span>检测到重复键：{duplicateKeyPaths.join('、')}，请修改后再保存</span>
         </div>
       )}
 
       {/* 内容区域 */}
-      <div className="flex-1 overflow-y-auto space-y-1">
+      <div className="flex-1 space-y-1 overflow-y-auto">
         {nodes.length === 0 ? (
-          <div className="text-sm text-muted-foreground text-center py-4 border border-dashed rounded-md">
+          <div className="text-muted-foreground rounded-md border border-dashed py-4 text-center text-sm">
             {placeholder}
           </div>
         ) : (
           <div className="space-y-1">
             {/* 表头 */}
             <div
-              className="grid gap-2 text-xs text-muted-foreground px-1 sticky top-0 bg-background z-10"
+              className="text-muted-foreground bg-background sticky top-0 z-10 grid gap-2 px-1 text-xs"
               style={{
                 gridTemplateColumns: '32px 1fr 1fr 90px 32px',
               }}

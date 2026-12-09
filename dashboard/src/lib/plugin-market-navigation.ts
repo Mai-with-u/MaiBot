@@ -3,7 +3,10 @@ export const PLUGIN_MARKET_VIEW_STATE_KEY = 'plugins-market-view-state'
 const PENDING_INSTALL_KEY = 'plugins-market-pending-install'
 const PLUGIN_ID = /^[\p{L}\p{N}_.-]{1,256}$/u
 
-export interface MarketInstallIntent { pluginId: string; version?: string }
+export interface MarketInstallIntent {
+  pluginId: string
+  version?: string
+}
 
 /** 只保存目录 ID，不接受外部仓库地址、命令或认证信息。 */
 export function rememberMarketInstall(search: Record<string, unknown>): void {
@@ -20,8 +23,11 @@ export function readMarketInstall(): MarketInstallIntent | null {
   if (!raw) return null
   try {
     const value = JSON.parse(raw) as Partial<MarketInstallIntent>
-    if (typeof value.pluginId === 'string' && PLUGIN_ID.test(value.pluginId)) return { pluginId: value.pluginId, version: value.version }
-  } catch { /* 损坏的浏览器状态不应阻止市场打开。 */ }
+    if (typeof value.pluginId === 'string' && PLUGIN_ID.test(value.pluginId))
+      return { pluginId: value.pluginId, version: value.version }
+  } catch {
+    /* 损坏的浏览器状态不应阻止市场打开。 */
+  }
   sessionStorage.removeItem(PENDING_INSTALL_KEY)
   return null
 }

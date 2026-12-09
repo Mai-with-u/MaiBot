@@ -15,7 +15,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
 import { useToast } from '@/hooks/use-toast'
 import {
@@ -76,7 +83,10 @@ function getRelationText(item: MemoryMaintenanceItemPayload): string {
   if (direct) {
     return direct
   }
-  return [item.subject, item.predicate, item.object].map((value) => String(value ?? '').trim()).filter(Boolean).join(' ')
+  return [item.subject, item.predicate, item.object]
+    .map((value) => String(value ?? '').trim())
+    .filter(Boolean)
+    .join(' ')
 }
 
 function getActionLabel(action: MemoryMaintenanceAction): string {
@@ -130,7 +140,11 @@ export function MemoryMaintenanceManager({
         item.subject,
         item.predicate,
         item.object,
-      ].some((value) => String(value ?? '').toLowerCase().includes(keyword)),
+      ].some((value) =>
+        String(value ?? '')
+          .toLowerCase()
+          .includes(keyword)
+      )
     )
   }, [itemSearch, items])
 
@@ -172,63 +186,71 @@ export function MemoryMaintenanceManager({
     setAction(initialAction)
   }, [initialAction])
 
-  const runAction = useCallback(async (nextAction: MemoryMaintenanceAction, nextTarget: string) => {
-    const cleanTarget = nextTarget.trim()
-    if (!cleanTarget) {
-      toast({
-        title: '缺少维护目标',
-        description: '请输入关系 hash 或查询文本。',
-        variant: 'destructive',
-      })
-      return
-    }
-    if (nextAction === 'freeze' && !window.confirm('确认冻结命中的记忆关系？冻结后关系会从活跃图谱中移除。')) {
-      return
-    }
-    if (nextAction === 'restore' && !window.confirm('确认恢复命中的记忆关系？')) {
-      return
-    }
-
-    setActionLoading(true)
-    try {
-      let payload: MemoryMaintenanceActionPayload
-      if (nextAction === 'reinforce') {
-        payload = await reinforceMemory(cleanTarget)
-      } else if (nextAction === 'freeze') {
-        payload = await freezeMemory(cleanTarget)
-      } else if (nextAction === 'protect') {
-        payload = await protectMemory(cleanTarget, parseOptionalHours(protectHours))
-      } else {
-        payload = await restoreMaintainedMemory(cleanTarget)
-      }
-      toast({
-        title: payload.success ? `记忆${getActionLabel(nextAction)}完成` : `记忆${getActionLabel(nextAction)}失败`,
-        description: String(payload.detail ?? payload.error ?? ''),
-        variant: payload.success ? 'default' : 'destructive',
-      })
-      if (!payload.success) {
+  const runAction = useCallback(
+    async (nextAction: MemoryMaintenanceAction, nextTarget: string) => {
+      const cleanTarget = nextTarget.trim()
+      if (!cleanTarget) {
+        toast({
+          title: '缺少维护目标',
+          description: '请输入关系 hash 或查询文本。',
+          variant: 'destructive',
+        })
         return
       }
+      if (
+        nextAction === 'freeze' &&
+        !window.confirm('确认冻结命中的记忆关系？冻结后关系会从活跃图谱中移除。')
+      ) {
+        return
+      }
+      if (nextAction === 'restore' && !window.confirm('确认恢复命中的记忆关系？')) {
+        return
+      }
+
+      setActionLoading(true)
       try {
-        await onChanged?.()
-        await loadRecycleBin()
+        let payload: MemoryMaintenanceActionPayload
+        if (nextAction === 'reinforce') {
+          payload = await reinforceMemory(cleanTarget)
+        } else if (nextAction === 'freeze') {
+          payload = await freezeMemory(cleanTarget)
+        } else if (nextAction === 'protect') {
+          payload = await protectMemory(cleanTarget, parseOptionalHours(protectHours))
+        } else {
+          payload = await restoreMaintainedMemory(cleanTarget)
+        }
+        toast({
+          title: payload.success
+            ? `记忆${getActionLabel(nextAction)}完成`
+            : `记忆${getActionLabel(nextAction)}失败`,
+          description: String(payload.detail ?? payload.error ?? ''),
+          variant: payload.success ? 'default' : 'destructive',
+        })
+        if (!payload.success) {
+          return
+        }
+        try {
+          await onChanged?.()
+          await loadRecycleBin()
+        } catch (error) {
+          toast({
+            title: `记忆${getActionLabel(nextAction)}已完成，但数据刷新失败`,
+            description: error instanceof Error ? error.message : String(error),
+            variant: 'destructive',
+          })
+        }
       } catch (error) {
         toast({
-          title: `记忆${getActionLabel(nextAction)}已完成，但数据刷新失败`,
+          title: `记忆${getActionLabel(nextAction)}失败`,
           description: error instanceof Error ? error.message : String(error),
           variant: 'destructive',
         })
+      } finally {
+        setActionLoading(false)
       }
-    } catch (error) {
-      toast({
-        title: `记忆${getActionLabel(nextAction)}失败`,
-        description: error instanceof Error ? error.message : String(error),
-        variant: 'destructive',
-      })
-    } finally {
-      setActionLoading(false)
-    }
-  }, [loadRecycleBin, onChanged, protectHours, toast])
+    },
+    [loadRecycleBin, onChanged, protectHours, toast]
+  )
 
   return (
     <div className="grid gap-4 xl:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]">
@@ -238,7 +260,9 @@ export function MemoryMaintenanceManager({
             <Shield className="h-4 w-4" />
             记忆维护操作
           </CardTitle>
-          <CardDescription>对关系 hash 或查询文本命中的长期记忆执行强化、冻结、保护和恢复。</CardDescription>
+          <CardDescription>
+            对关系 hash 或查询文本命中的长期记忆执行强化、冻结、保护和恢复。
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <Alert>
@@ -248,12 +272,20 @@ export function MemoryMaintenanceManager({
           </Alert>
           <div className="space-y-2">
             <Label htmlFor="maintenance-target">维护目标</Label>
-            <Input id="maintenance-target" value={target} onChange={(event) => setTarget(event.target.value)} placeholder="relation hash 或查询文本" />
+            <Input
+              id="maintenance-target"
+              value={target}
+              onChange={(event) => setTarget(event.target.value)}
+              placeholder="relation hash 或查询文本"
+            />
           </div>
           <div className="grid gap-3 md:grid-cols-2">
             <div className="space-y-2">
               <Label>动作</Label>
-              <Select value={action} onValueChange={(value) => setAction(value as MemoryMaintenanceAction)}>
+              <Select
+                value={action}
+                onValueChange={(value) => setAction(value as MemoryMaintenanceAction)}
+              >
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
@@ -299,24 +331,34 @@ export function MemoryMaintenanceManager({
           <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_140px_auto] md:items-end">
             <div className="space-y-2">
               <Label htmlFor="maintenance-search">筛选</Label>
-              <Input id="maintenance-search" value={itemSearch} onChange={(event) => setItemSearch(event.target.value)} placeholder="按 hash、主体、谓词、来源筛选" />
+              <Input
+                id="maintenance-search"
+                value={itemSearch}
+                onChange={(event) => setItemSearch(event.target.value)}
+                placeholder="按 hash、主体、谓词、来源筛选"
+              />
             </div>
             <div className="space-y-2">
               <Label htmlFor="maintenance-limit">数量</Label>
-              <Input id="maintenance-limit" type="number" value={recycleLimit} onChange={(event) => setRecycleLimit(event.target.value)} />
+              <Input
+                id="maintenance-limit"
+                type="number"
+                value={recycleLimit}
+                onChange={(event) => setRecycleLimit(event.target.value)}
+              />
             </div>
             <Button variant="outline" onClick={() => void loadRecycleBin()} disabled={loading}>
               <RefreshCw className={cn('mr-2 h-4 w-4', loading && 'animate-spin')} />
               刷新
             </Button>
           </div>
-          <div className="flex flex-wrap gap-2 text-sm text-muted-foreground">
+          <div className="text-muted-foreground flex flex-wrap gap-2 text-sm">
             <Badge variant="outline">已加载 {items.length} 条</Badge>
             <Badge variant="secondary">当前命中 {filteredItems.length} 条</Badge>
           </div>
           <ScrollArea className="h-[520px]">
             <Table>
-              <TableHeader className="sticky top-0 bg-background">
+              <TableHeader className="bg-background sticky top-0">
                 <TableRow>
                   <TableHead>关系</TableHead>
                   <TableHead>删除时间</TableHead>
@@ -324,32 +366,48 @@ export function MemoryMaintenanceManager({
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredItems.length > 0 ? filteredItems.map((item, index) => {
-                  const rowTarget = getRelationTarget(item)
-                  return (
-                    <TableRow key={`${rowTarget}:${index}`}>
-                      <TableCell>
-                        <div className="font-medium break-words">{getRelationText(item) || '-'}</div>
-                        <div className="mt-1 font-mono text-[11px] text-muted-foreground break-all">{rowTarget || '-'}</div>
-                        {item.source ? <Badge variant="outline" className="mt-2">{String(item.source)}</Badge> : null}
-                      </TableCell>
-                      <TableCell>{formatMemoryTime(item.deleted_at ?? item.updated_at)}</TableCell>
-                      <TableCell>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => void runAction('restore', rowTarget)}
-                          disabled={!rowTarget || actionLoading}
-                        >
-                          恢复
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  )
-                }) : (
+                {filteredItems.length > 0 ? (
+                  filteredItems.map((item, index) => {
+                    const rowTarget = getRelationTarget(item)
+                    return (
+                      <TableRow key={`${rowTarget}:${index}`}>
+                        <TableCell>
+                          <div className="font-medium break-words">
+                            {getRelationText(item) || '-'}
+                          </div>
+                          <div className="text-muted-foreground mt-1 font-mono text-xs break-all">
+                            {rowTarget || '-'}
+                          </div>
+                          {item.source ? (
+                            <Badge variant="outline" className="mt-2">
+                              {String(item.source)}
+                            </Badge>
+                          ) : null}
+                        </TableCell>
+                        <TableCell>
+                          {formatMemoryTime(item.deleted_at ?? item.updated_at)}
+                        </TableCell>
+                        <TableCell>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => void runAction('restore', rowTarget)}
+                            disabled={!rowTarget || actionLoading}
+                          >
+                            恢复
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })
+                ) : (
                   <TableRow>
-                    <TableCell colSpan={3} className="text-center text-muted-foreground">
-                      {loading ? <ThinkingIllustration size="sm" className="mx-auto" /> : '回收站没有可展示的关系'}
+                    <TableCell colSpan={3} className="text-muted-foreground text-center">
+                      {loading ? (
+                        <ThinkingIllustration size="sm" className="mx-auto" />
+                      ) : (
+                        '回收站没有可展示的关系'
+                      )}
                     </TableCell>
                   </TableRow>
                 )}

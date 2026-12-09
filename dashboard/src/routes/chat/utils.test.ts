@@ -1,8 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { setHostRuntime } from '@/host/state'
+
 import { VIRTUAL_TABS_STORAGE_KEY } from './types'
 import type { ChatTab, SavedVirtualTab } from './types'
 import {
+  clearChatClearedAt,
+  filterMessagesAfterClear,
+  getChatClearedAt,
   getChatTabDisplayName,
   getSavedVirtualTabs,
   getStoredUserAvatarVersion,
@@ -11,6 +16,7 @@ import {
   saveUserAvatarVersion,
   saveUserName,
   saveVirtualTabs,
+  setChatClearedAt,
 } from './utils'
 
 const USER_NAME_STORAGE_KEY = 'maibot_webui_user_name'
@@ -161,5 +167,62 @@ describe('getChatTabDisplayName', () => {
   it('bot_name 缺失时回退到 botNameFallback', () => {
     const tab = makeWebuiTab({})
     expect(getChatTabDisplayName(tab, '默认名')).toBe('默认名')
+  })
+})
+
+function selectBot(botId: string | null) {
+  setHostRuntime({
+    host: botId !== null,
+    authenticated: false,
+    selected_bot_id: botId,
+    selected_bot_running: false,
+    bots: [],
+  })
+}
+
+describe('聊天清空时间戳', () => {
+  beforeEach(() => {
+    selectBot(null)
+  })
+
+  it('按当前 Bot 持久化、读取并清除秒级时间戳', () => {
+    expect(getChatClearedAt('tab-1')).toBeNull()
+
+    setChatClearedAt('tab-1', 1_700_000_000.5)
+    setChatClearedAt('tab-2', 42)
+    expect(getChatClearedAt('tab-1')).toBe(1_700_000_000.5)
+    expect(getChatClearedAt('tab-2')).toBe(42)
+    expect(localStorage.getItem('maibot_webui_chat_cleared_at:standalone')).toBe(
+      JSON.stringify({ 'tab-1': 1_700_000_000.5, 'tab-2': 42 })
+    )
+
+    clearChatClearedAt('tab-1')
+    expect(getChatClearedAt('tab-1')).toBeNull()
+    expect(getChatClearedAt('tab-2')).toBe(42)
+  })
+
+  it('不同 Bot 实例的清空时间互不影响', () => {
+    selectBot('bot-a')
+    setChatClearedAt('tab-1', 10.5)
+
+    selectBot('bot-b')
+    expect(getChatClearedAt('tab-1')).toBeNull()
+    setChatClearedAt('tab-1', 20)
+
+    selectBot('bot-a')
+    expect(getChatClearedAt('tab-1')).toBe(10.5)
+    expect(localStorage.getItem('maibot_webui_chat_cleared_at:bot-a')).toBe(
+      JSON.stringify({ 'tab-1': 10.5 })
+    )
+    expect(localStorage.getItem('maibot_webui_chat_cleared_at:bot-b')).toBe(
+      JSON.stringify({ 'tab-1': 20 })
+    )
+  })
+
+  it('filterMessagesAfterClear 只保留晚于截止时间的消息', () => {
+    const messages = [{ timestamp: 10 }, { timestamp: 10.5 }, { timestamp: 10.75 }]
+
+    expect(filterMessagesAfterClear(messages, null)).toBe(messages)
+    expect(filterMessagesAfterClear(messages, 10.5)).toEqual([{ timestamp: 10.75 }])
   })
 })

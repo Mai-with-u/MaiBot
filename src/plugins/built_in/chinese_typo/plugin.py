@@ -1,15 +1,13 @@
 """麦麦小工具：断句后注入错字，以及按关键词追加反应提示。纠正消息仍由主程序编排。"""
 
-from maibot_sdk import HookHandler, MaiBotPlugin
+from maibot_sdk import HookHandler, MaiBotPlugin, PluginConfigBase
 from typing import Any, ClassVar, Dict, List, TypedDict, cast
 
 import asyncio
 import random
 
-from .dictionary_typo import create_dictionary_typo
 from .keyword_reaction import build_reaction_prompt
 from .settings import ChineseTypoPluginConfig, TypoSettings
-from .typo_generator import ChineseTypoGenerator
 
 
 class ReplySegment(TypedDict):
@@ -23,11 +21,15 @@ def apply_typos(segments: List[ReplySegment], config: TypoSettings) -> List[Repl
     rule_generator = None
     dictionary_edit = None
     if config.mode == "dictionary":
+        from .dictionary_typo import create_dictionary_typo
+
         dictionary_edit = create_dictionary_typo(
             [(segment["text"], segment["separator"]) for segment in segments],
             config.dictionary_probability,
         )
     else:
+        from .typo_generator import ChineseTypoGenerator
+
         rule_generator = ChineseTypoGenerator(
             error_rate=config.error_rate,
             min_freq=config.min_freq,
@@ -59,7 +61,7 @@ def apply_typos(segments: List[ReplySegment], config: TypoSettings) -> List[Repl
 
 
 class ChineseTypoPlugin(MaiBotPlugin):
-    config_model: ClassVar[type[ChineseTypoPluginConfig]] = ChineseTypoPluginConfig
+    config_model: ClassVar[type[PluginConfigBase] | None] = ChineseTypoPluginConfig
 
     async def on_load(self) -> None:
         pass

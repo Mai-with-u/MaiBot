@@ -26,6 +26,27 @@ if TYPE_CHECKING:
 
 logger = get_logger("plugin_runtime.host.event_dispatcher")
 
+
+def _session_message_has_binary(message: "SessionMessage") -> bool:
+    """消息里是否还留着需要编码的原始二进制。"""
+
+    from src.common.data_models.message_component_data_model import (
+        EmojiComponent,
+        ForwardNodeComponent,
+        ImageComponent,
+        VoiceComponent,
+    )
+
+    pending = list(message.raw_message.components)
+    while pending:
+        component = pending.pop()
+        if isinstance(component, (ImageComponent, EmojiComponent, VoiceComponent)) and component.binary_data:
+            return True
+        if isinstance(component, ForwardNodeComponent):
+            for node in component.forward_components:
+                pending.extend(node.content)
+    return False
+
 # invoke_fn 类型: async (plugin_id, component_name, args) -> response_payload dict
 InvokeFn = Callable[[str, str, Dict[str, Any]], Awaitable[Dict[str, Any]]]
 # 每个事件类型的最大历史记录数量，防止内存无限增长
@@ -108,13 +129,17 @@ class EventDispatcher:
             return True, None
 
         should_continue = True
+        was_modified = False
         plugin_message_utils: Any | None = None
         modified_message: Optional["MessageDict"] = None
         if message is not None:
             from .message_utils import PluginMessageUtils
 
             plugin_message_utils = PluginMessageUtils
-            modified_message = plugin_message_utils._session_message_to_dict(message)
+            if _session_message_has_binary(message):
+                modified_message = await asyncio.to_thread(plugin_message_utils._session_message_to_dict, message)
+            else:
+                modified_message = plugin_message_utils._session_message_to_dict(message)
         intercept_handlers: List["EventHandlerEntry"] = []
         non_blocking_handlers: List["EventHandlerEntry"] = []
 
@@ -139,6 +164,7 @@ class EventDispatcher:
                 break
             if result and result.modified_message:
                 modified_message = result.modified_message
+                was_modified = True
 
         if should_continue:
             final_message = modified_message
@@ -156,18 +182,17 @@ class EventDispatcher:
                 task = asyncio.create_task(self._invoke_handler(supervisor, entry, args, event_type))
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
-        try:
-            if modified_message:
+        modified_message_obj = None
+        if was_modified and modified_message:
+            try:
                 if plugin_message_utils is None:
                     from .message_utils import PluginMessageUtils
 
                     plugin_message_utils = PluginMessageUtils
                 modified_message_obj = plugin_message_utils._build_session_message_from_dict(modified_message)
-            else:
+            except Exception as e:
+                logger.error(f"构建修改后的 SessionMessage 失败: {e}")
                 modified_message_obj = None
-        except Exception as e:
-            logger.error(f"构建修改后的 SessionMessage 失败: {e}")
-            modified_message_obj = None
         return should_continue, modified_message_obj
 
     async def _invoke_handler(
@@ -190,26 +215,29 @@ class EventDispatcher:
             return EventResult(handler_name=handler_entry.full_name, success=True, continue_processing=True)
 
         try:
-            resp_envelope = await supervisor.invoke_plugin(
-                "plugin.emit_event", handler_entry.plugin_id, handler_entry.name, args
-            )
-            get_plugin_circuit_breaker().record_success(circuit_permit)
-            resp = resp_envelope.payload
-            result = EventResult(
-                handler_name=handler_entry.full_name,
-                success=resp.get("success", True),
-                continue_processing=resp.get("continue_processing", True),
-                modified_message=resp.get("modified_message"),
-                custom_result=resp.get("custom_result"),
-            )
-        except RPCError as e:
-            if self._should_record_circuit_failure(e):
-                get_plugin_circuit_breaker().record_failure(circuit_permit, str(e))
-            logger.error(f"EventHandler {handler_entry.full_name} 执行失败: {e}", exc_info=True)
-            result = EventResult(handler_name=handler_entry.full_name, success=False, continue_processing=True)
-        except Exception as e:
-            logger.error(f"EventHandler {handler_entry.full_name} 执行失败: {e}", exc_info=True)
-            result = EventResult(handler_name=handler_entry.full_name, success=False, continue_processing=True)
+            try:
+                resp_envelope = await supervisor.invoke_plugin(
+                    "plugin.emit_event", handler_entry.plugin_id, handler_entry.name, args
+                )
+                get_plugin_circuit_breaker().record_success(circuit_permit)
+                resp = resp_envelope.payload
+                result = EventResult(
+                    handler_name=handler_entry.full_name,
+                    success=resp.get("success", True),
+                    continue_processing=resp.get("continue_processing", True),
+                    modified_message=resp.get("modified_message"),
+                    custom_result=resp.get("custom_result"),
+                )
+            except RPCError as e:
+                if self._should_record_circuit_failure(e):
+                    get_plugin_circuit_breaker().record_failure(circuit_permit, str(e))
+                logger.error(f"EventHandler {handler_entry.full_name} 执行失败: {e}", exc_info=True)
+                result = EventResult(handler_name=handler_entry.full_name, success=False, continue_processing=True)
+            except Exception as e:
+                logger.error(f"EventHandler {handler_entry.full_name} 执行失败: {e}", exc_info=True)
+                result = EventResult(handler_name=handler_entry.full_name, success=False, continue_processing=True)
+        finally:
+            get_plugin_circuit_breaker().release_permit(circuit_permit)
 
         if event_type in self._history_enabled:
             history_list = self._result_history.setdefault(event_type, [])

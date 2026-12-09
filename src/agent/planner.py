@@ -1,6 +1,5 @@
 """实验性 ACP Planner：外部决策，原聊天运行时执行工具。"""
 
-from collections import Counter
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -20,7 +19,7 @@ from src.common.paths import get_instance_root
 from src.core.tooling import (
     ToolAvailabilityContext, ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec,
 )
-from src.llm_models.payload_content.context_item import ContextItem, SystemMessageItem
+from src.llm_models.payload_content.context_item import ContextItem
 from src.llm_models.payload_content.tool_option import ToolCall, ToolDefinitionInput
 from src.plugin_runtime.hook_payloads import serialize_prompt_items, serialize_tool_definitions
 
@@ -141,7 +140,7 @@ async def _generate_planner_response(
         load_prompt, "agent_planner",
     )
     manifest = desktop_manifest(config)
-    identity = {"connection": config.connection, "cwd": str(cwd)}
+    identity: Dict[str, Any] = {"connection": config.connection, "cwd": str(cwd)}
     if config.acp_remote_cwd:
         identity["remote_cwd"] = remote_cwd
     if config.connection == "dsh_desktop":
@@ -152,15 +151,10 @@ async def _generate_planner_response(
         identity["env_hash"] = hashlib.sha256(json.dumps(config.acp_env, sort_keys=True).encode()).hexdigest()
     if state.data.get("identity", identity) != identity:
         raise ValueError("外接 Planner 连接归属已改变，请恢复原连接配置，或清空聊天后建立新会话")
-    delta, seen = await asyncio.to_thread(
+    delta, seen, system_keys, transient = await asyncio.to_thread(
         select_delta, items, state.data["seen"], state.data.get("system", []), history_item_ids,
         state.data.get("transient"),
     )
-    system_keys = await asyncio.to_thread(content_keys, [item for item in items if isinstance(item, SystemMessageItem)])
-    stable_ids = set(history_item_ids)
-    transient = dict(Counter(await asyncio.to_thread(
-        content_keys, [item for item in items if item.meta.item_id not in stable_ids],
-    )))
     policy_key = hashlib.sha256(policy.encode()).hexdigest()
     async with AsyncExitStack() as cleanup:
         cleanup.push_async_callback(mcp.close)
@@ -169,10 +163,15 @@ async def _generate_planner_response(
         capabilities = await connection.initialize(config, cwd, "maibot-planner", mcp_port=mcp.port)
         if "resume" not in capabilities.get("sessionCapabilities", {}):
             raise ValueError("外接 Planner 需要 session/resume 能力以恢复持久会话")
-        session_id = state.data.get("session_id")
-        session = await connection.open_session(remote_cwd, mount, session_id, config.acp_timeout)
-        external_session = session_id if session_id else session["sessionId"]
-        if not session_id:
+        stored_session_id = state.data.get("session_id")
+        if stored_session_id is not None and not isinstance(stored_session_id, str):
+            raise ValueError("外接 Planner 会话 ID 类型不合法")
+        session = await connection.open_session(remote_cwd, mount, stored_session_id, config.acp_timeout)
+        resolved_session = stored_session_id if stored_session_id else session["sessionId"]
+        if not isinstance(resolved_session, str) or not resolved_session:
+            raise ValueError("外接 Planner 未返回会话 ID")
+        external_session = resolved_session
+        if not stored_session_id:
             state.data.update(session_id=external_session, identity=identity)
             await state.save()
 

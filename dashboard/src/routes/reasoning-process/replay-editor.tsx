@@ -616,7 +616,12 @@ export function ReasoningReplayPanel({
           }
           setReplayResults((current) => [
             ...current,
-            { id: `${Date.now()}-${index}`, index, result: normalizeReplayResult(replayResult), error: null },
+            {
+              id: `${Date.now()}-${index}`,
+              index,
+              result: normalizeReplayResult(replayResult),
+              error: null,
+            },
           ])
         } catch (err) {
           setReplayResults((current) => [

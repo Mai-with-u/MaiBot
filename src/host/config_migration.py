@@ -1,7 +1,9 @@
 """在 Worker 升级删除旧字段前，迁移宿主接管的配置；成功落盘后才清理来源。"""
 
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List
+
+from tomlkit import TOMLDocument
 
 import ssl
 
@@ -18,6 +20,12 @@ WEBUI_HOST_FIELDS = (
     "enabled", "host", "port", "secure_cookie", "anti_crawler_mode", "allowed_ips",
     "trusted_proxies", "trust_xff", "mode", "webui_style", "enforce_public_outbound_url",
 )
+
+
+def _unwrap(document: dict) -> Dict[str, Any]:
+    if not isinstance(document, TOMLDocument):
+        raise TypeError("配置文档必须是 TOML 文档")
+    return document.unwrap()
 
 
 def strip_host_settings(document: dict) -> None:
@@ -37,7 +45,7 @@ def plan_host_settings(host_path: Path, host: dict, documents: Dict[Path, dict])
     webui = host["webui"]
     candidates: Dict[str, Dict[str, List[str]]] = {key: {} for key in ("public_base_url", "ssl_certfile", "ssl_keyfile")}
     # 未发布改动并入同一迁移计划；已存在公共值时不再从 Bot 覆盖。
-    old_webui = [doc.unwrap().get("webui", {}) for doc in documents.values()]
+    old_webui = [_unwrap(doc).get("webui", {}) for doc in documents.values()]
     for settings in old_webui:
         validate_shared_webui({**WEBUI_DEFAULTS, **settings})
     for key, default in WEBUI_DEFAULTS.items():
@@ -46,7 +54,7 @@ def plan_host_settings(host_path: Path, host: dict, documents: Dict[Path, dict])
             if key == "webui_style" and len(set(values)) > 1:
                 raise ValueError("旧 Bot 的界面风格不一致，请统一风格后迁移公共设置")
             webui[key] = (any(values) if key == "enforce_public_outbound_url" else values[0]) if values else default
-    validate_shared_webui(host.unwrap()["webui"])
+    validate_shared_webui(_unwrap(host)["webui"])
     sources = []
     for path, doc in documents.items():
         directory = path.parent.parent
@@ -66,9 +74,9 @@ def plan_host_settings(host_path: Path, host: dict, documents: Dict[Path, dict])
             value = value.strip().rstrip("/") if key == "public_base_url" else value
             if value:
                 candidates[key].setdefault(value, []).append(str(path))
-        before = doc.unwrap()
+        before = _unwrap(doc)
         strip_host_settings(doc)
-        if doc.unwrap() != before:
+        if _unwrap(doc) != before:
             sources.append(path)
 
     # 先验证全部来源，避免处理到后一个 Bot 才发现冲突，前一个却已丢失配置。
@@ -81,7 +89,7 @@ def plan_host_settings(host_path: Path, host: dict, documents: Dict[Path, dict])
             raise ValueError(f"宿主配置迁移冲突 {key}（{locations}）；请统一配置后重试，旧字段未清理")
         if options:
             webui[key] = next(iter(options))
-    resolved = _validate(host.unwrap(), host_path)
+    resolved = _validate(_unwrap(host), host_path)
     if resolved.ssl_certfile and sources:
         # 验证证书与私钥确实匹配，不能写入一个无法启动的 TLS 配置后删除来源。
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

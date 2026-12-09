@@ -2,13 +2,14 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, cast
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
 import json
 import pytest
 
+from src.chat.message_receive.chat_manager import BotChatSession
 from src.chat.replyer import maisaka_generator_base
 from src.chat.replyer.creative_language import load_reply_prompt
 from src.chat.replyer.document_generator import DocumentReplyGenerator
@@ -65,7 +66,7 @@ def replyer(monkeypatch):
 
     model = SimpleNamespace(task_name="replyer", generate_response_with_context=generate_response_with_context)
     generator = BaseMaisakaReplyGenerator(
-        chat_stream=SimpleNamespace(session_id="test-session", is_group_session=True),
+        chat_stream=cast(BotChatSession, SimpleNamespace(session_id="test-session", is_group_session=True)),
         llm_client_cls=lambda **kwargs: model,
         load_prompt_func=load_prompt,
     )
@@ -110,6 +111,58 @@ def test_expression_intent_follows_conversation_analysis(replyer, mai_replier: b
     assert "暧昧接受交换" not in user_text
     assert "承诺照片" not in user_text
     assert user_text.index("对方提出交换条件。") < user_text.index(expected)
+
+
+@pytest.mark.parametrize("voice_mode", ["voice_only", "with_text"])
+def test_mai_replier_attachment_hints_follow_analysis(replyer, voice_mode: str) -> None:
+    with use_locale("zh-CN"):
+        items = replyer.generator._build_reply_request_messages(
+            chat_history=[], reply_message=None, reply_reason="", mai_replier=True,
+            reply_tool_args={
+                "chat_anlyze": "对方想看猫图。",
+                "attach_pic": [{"msg_id": "42", "index": 0}, {"msg_id": "42", "index": 1}],
+                "attach_emoji": {"emotion": "开心"},
+                "attach_voice": voice_mode,
+                "expression_intent": {"focus": "第二张图"},
+            },
+        )
+    assert (
+        "“对方想看猫图。”\n这条回复会和2张图一起发送\n这条回复会和表情包一起发送\n"
+        "这条回复会以语音形式发送\n\n表达重点是第二张图。"
+    ) in get_item_text(items[1])
+
+
+def test_emoji_attachment_prompt_does_not_use_collage_index(replyer):
+    with use_locale("zh-CN"):
+        prompt = replyer.generator._build_reply_attachment_prompt(
+            chat_history=[], reply_message=None, reply_tool_args={"attach_emoji": {"emotion": "开心"}},
+        )
+    assert "第 {" not in prompt
+    assert "号表情包" not in prompt
+    assert "当前文字回复后还会单独发送一张配套表情包，无需在正文中描写表情包或输出编号。" in prompt
+
+
+def test_reply_intent_is_separate_from_conversation_analysis(replyer):
+    intent = "追问对方那句没说完的话是什么意思"
+    with use_locale("zh-CN"):
+        both = replyer.generator._build_reply_template_context(
+            chat_history=[], reply_message=None, reply_reason="",
+            reply_tool_args={"reply_intent": intent, "chat_anlyze": "用户句子中断"},
+            expression_habits="", reply_requirements="",
+        )
+        intent_only = replyer.generator._build_reply_template_context(
+            chat_history=[], reply_message=None, reply_reason="",
+            reply_tool_args={"reply_intent": intent},
+            expression_habits="", reply_requirements="",
+        )
+    reasoning = both["planner_reasoning"]
+    assert "对话局面与关键事实" in reasoning
+    assert "本轮回复意图与核心方向" in reasoning
+    assert reasoning.index("对话局面与关键事实") < reasoning.index("本轮回复意图与核心方向")
+    intent_reasoning = intent_only["planner_reasoning"]
+    assert "本轮回复意图与核心方向" in intent_reasoning
+    assert intent in intent_reasoning
+    assert "对话局面与关键事实" not in intent_reasoning
 
 
 @pytest.mark.parametrize("locale, expected", [

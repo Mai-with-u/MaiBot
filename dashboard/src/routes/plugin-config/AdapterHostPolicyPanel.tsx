@@ -1,5 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertCircle, Copy, Info, Loader2, MoreHorizontal, Plus, SlidersHorizontal, Trash2, UsersRound } from 'lucide-react'
+import {
+  AlertCircle,
+  Copy,
+  Info,
+  Loader2,
+  MoreHorizontal,
+  Plus,
+  SlidersHorizontal,
+  Trash2,
+  UsersRound,
+} from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
@@ -9,8 +19,20 @@ import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
@@ -25,7 +47,11 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { useToast } from '@/hooks/use-toast'
 import { useResolvedAvatarUrl } from '@/lib/avatar-url'
 import { generateId } from '@/lib/id'
-import { getAdapterHostPolicy, getAllChatStreams, updateAdapterHostPolicy } from '@/lib/chat-management-api'
+import {
+  getAdapterHostPolicy,
+  getAllChatStreams,
+  updateAdapterHostPolicy,
+} from '@/lib/chat-management-api'
 import type {
   AdapterAccountEntry,
   AdapterActiveIdentity,
@@ -67,13 +93,17 @@ function clonePolicy(policy: AdapterHostPolicy): AdapterHostPolicy {
       default_action: policy.group.default_action,
       allow_ids: [...policy.group.allow_ids],
       deny_ids: [...policy.group.deny_ids],
-      ...(policy.group.disabled_ids?.length ? { disabled_ids: [...policy.group.disabled_ids] } : {}),
+      ...(policy.group.disabled_ids?.length
+        ? { disabled_ids: [...policy.group.disabled_ids] }
+        : {}),
     },
     private: {
       default_action: policy.private.default_action,
       allow_ids: [...policy.private.allow_ids],
       deny_ids: [...policy.private.deny_ids],
-      ...(policy.private.disabled_ids?.length ? { disabled_ids: [...policy.private.disabled_ids] } : {}),
+      ...(policy.private.disabled_ids?.length
+        ? { disabled_ids: [...policy.private.disabled_ids] }
+        : {}),
     },
   }
   if (policy.policy_groups) {
@@ -91,13 +121,16 @@ function normalizePolicy(policy: AdapterHostPolicy): AdapterHostPolicy {
   const normalized = clonePolicy(policy)
   for (const chatType of ['group', 'private'] as const) {
     for (const field of ['allow_ids', 'deny_ids'] as const) {
-      normalized[chatType][field] = [...new Set(policy[chatType][field].map((id) => id.trim()).filter(Boolean))]
+      normalized[chatType][field] = [
+        ...new Set(policy[chatType][field].map((id) => id.trim()).filter(Boolean)),
+      ]
     }
   }
   for (const chatType of ['group', 'private'] as const) {
     const section = normalized[chatType]
-    const disabledIds = [...new Set((section.disabled_ids ?? []).map((id) => id.trim()))]
-      .filter((id) => section.allow_ids.includes(id) || section.deny_ids.includes(id))
+    const disabledIds = [...new Set((section.disabled_ids ?? []).map((id) => id.trim()))].filter(
+      (id) => section.allow_ids.includes(id) || section.deny_ids.includes(id)
+    )
     if (disabledIds.length) section.disabled_ids = disabledIds
     else delete section.disabled_ids
   }
@@ -105,9 +138,11 @@ function normalizePolicy(policy: AdapterHostPolicy): AdapterHostPolicy {
     normalized.policy_groups = normalized.policy_groups.map((group) => ({
       id: group.id,
       name: group.name,
-      ...normalizePolicy(group.id === normalized.active_group
-        ? { group: normalized.group, private: normalized.private }
-        : { group: group.group, private: group.private }),
+      ...normalizePolicy(
+        group.id === normalized.active_group
+          ? { group: normalized.group, private: normalized.private }
+          : { group: group.group, private: group.private }
+      ),
     }))
   }
   return normalized
@@ -116,10 +151,14 @@ function normalizePolicy(policy: AdapterHostPolicy): AdapterHostPolicy {
 /** 当前草稿先写入所在分组，再执行切换、复制等操作，避免丢失尚未自动保存的编辑。 */
 function getDraftGroups(policy: AdapterHostPolicy): AdapterHostPolicyGroup[] {
   const draft = clonePolicy(policy)
-  const groups = draft.policy_groups ?? [{ id: 'default', name: '默认分组', group: draft.group, private: draft.private }]
-  return groups.map((group) => group.id === (draft.active_group ?? 'default')
-    ? { ...group, group: draft.group, private: draft.private }
-    : group)
+  const groups = draft.policy_groups ?? [
+    { id: 'default', name: '默认分组', group: draft.group, private: draft.private },
+  ]
+  return groups.map((group) =>
+    group.id === (draft.active_group ?? 'default')
+      ? { ...group, group: draft.group, private: draft.private }
+      : group
+  )
 }
 
 function formatSaveTime(timestamp: number): string {
@@ -143,9 +182,15 @@ function GroupIdentity({
     <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
       <Avatar className="h-7 w-7">
         <AvatarImage src={avatarUrl} alt={name || groupId} />
-        <AvatarFallback><UsersRound className="h-4 w-4 text-muted-foreground" /></AvatarFallback>
+        <AvatarFallback>
+          <UsersRound className="text-muted-foreground h-4 w-4" />
+        </AvatarFallback>
       </Avatar>
-      {name && <span className="truncate text-sm" title={name}>{name}</span>}
+      {name && (
+        <span className="truncate text-sm" title={name}>
+          {name}
+        </span>
+      )}
     </div>
   )
 }
@@ -165,8 +210,11 @@ function AdapterHostPolicyEditor({
   const [groupName, setGroupName] = useState('')
   const groups = getDraftGroups(policy)
   const activeGroup = policy.active_group ?? 'default'
-  const nameError = !groupName.trim() ? '请输入分组名称' : groups.some((group) => group.name === groupName.trim())
-    ? '分组名称已存在' : null
+  const nameError = !groupName.trim()
+    ? '请输入分组名称'
+    : groups.some((group) => group.name === groupName.trim())
+      ? '分组名称已存在'
+      : null
   const changeGroups = (nextGroups: AdapterHostPolicyGroup[], nextActive = activeGroup) => {
     const selected = nextGroups.find((group) => group.id === nextActive)
     if (!selected) return
@@ -179,30 +227,48 @@ function AdapterHostPolicyEditor({
   }
   const addGroup = () => {
     if (nameError) return
-    const rules = groupDialog === 'copy' ? clonePolicy(policy) : {
-      group: { default_action: 'inherit' as const, allow_ids: [], deny_ids: [] },
-      private: { default_action: 'inherit' as const, allow_ids: [], deny_ids: [] },
-    }
-    changeGroups([...groups, {
-      id: generateId(), name: groupName.trim(), group: rules.group, private: rules.private,
-    }])
+    const rules =
+      groupDialog === 'copy'
+        ? clonePolicy(policy)
+        : {
+            group: { default_action: 'inherit' as const, allow_ids: [], deny_ids: [] },
+            private: { default_action: 'inherit' as const, allow_ids: [], deny_ids: [] },
+          }
+    changeGroups([
+      ...groups,
+      {
+        id: generateId(),
+        name: groupName.trim(),
+        group: rules.group,
+        private: rules.private,
+      },
+    ])
     setGroupDialog(null)
   }
   const streamsQuery = useQuery({
     queryKey: ['chat-streams', 'all'],
     queryFn: getAllChatStreams,
-    enabled: Boolean(activeIdentity?.platform && (policy.group.allow_ids.length || policy.group.deny_ids.length)),
+    enabled: Boolean(
+      activeIdentity?.platform && (policy.group.allow_ids.length || policy.group.deny_ids.length)
+    ),
     staleTime: 60_000,
   })
   const groupNames = useMemo(() => {
     const names = new Map<string, string>()
     if (!activeIdentity) return names
     for (const stream of streamsQuery.data ?? []) {
-      if (stream.platform !== activeIdentity.platform || !stream.group_id || !stream.group_name?.trim()) continue
+      if (
+        stream.platform !== activeIdentity.platform ||
+        !stream.group_id ||
+        !stream.group_name?.trim()
+      )
+        continue
       // 同一群有多个聊天流时，优先使用当前账号和连接记录的真实群名称。
-      if (!names.has(stream.group_id) || (
-        stream.account_id === activeIdentity.account_id && stream.scope === activeIdentity.scope
-      )) names.set(stream.group_id, stream.group_name.trim())
+      if (
+        !names.has(stream.group_id) ||
+        (stream.account_id === activeIdentity.account_id && stream.scope === activeIdentity.scope)
+      )
+        names.set(stream.group_id, stream.group_name.trim())
     }
     return names
   }, [streamsQuery.data, activeIdentity])
@@ -210,9 +276,13 @@ function AdapterHostPolicyEditor({
     if (!activeIdentity || typeof value !== 'string') return null
     const trimmedId = value.trim()
     const platformPrefix = `${activeIdentity.platform}:`
-    const groupId = trimmedId.startsWith(platformPrefix) ? trimmedId.slice(platformPrefix.length) : trimmedId
+    const groupId = trimmedId.startsWith(platformPrefix)
+      ? trimmedId.slice(platformPrefix.length)
+      : trimmedId
     if (!groupId || groupId.includes('*') || groupId.includes(':')) return null
-    return <GroupIdentity groupId={groupId} name={groupNames.get(groupId)} identity={activeIdentity} />
+    return (
+      <GroupIdentity groupId={groupId} name={groupNames.get(groupId)} identity={activeIdentity} />
+    )
   }
   // 当前账号之外的条目：换账号登录后旧条目保留在配置中但不再生效
   // 同一账号可能在多个网关下各有条目，按账号 ID 去重
@@ -230,16 +300,23 @@ function AdapterHostPolicyEditor({
         <Badge variant="secondary" data-testid="active-account-badge">
           当前账号 ID：{activeIdentity?.account_id || '未获取'}
         </Badge>
-        {hasEntry === false && (
-          <Badge variant="outline">无专属规则，按全局默认生效</Badge>
-        )}
+        {hasEntry === false && <Badge variant="outline">无专属规则，按全局默认生效</Badge>}
       </div>
       <div className="ml-auto flex flex-wrap items-center gap-2">
-        <Select value={activeGroup} disabled={saveStatus === '自动保存中'}
-          onValueChange={(id) => changeGroups(groups, id)}>
-          <SelectTrigger id="adapter-policy-group" aria-label="当前生效分组" className="h-8 w-48"><SelectValue /></SelectTrigger>
+        <Select
+          value={activeGroup}
+          disabled={saveStatus === '自动保存中'}
+          onValueChange={(id) => changeGroups(groups, id)}
+        >
+          <SelectTrigger id="adapter-policy-group" aria-label="当前生效分组" className="h-8 w-48">
+            <SelectValue />
+          </SelectTrigger>
           <SelectContent>
-            {groups.map((group) => <SelectItem key={group.id} value={group.id}>{group.name}</SelectItem>)}
+            {groups.map((group) => (
+              <SelectItem key={group.id} value={group.id}>
+                {group.name}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
         {saveStatus && (
@@ -249,21 +326,33 @@ function AdapterHostPolicyEditor({
         )}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button type="button" size="sm" variant="outline" aria-label="分组操作" title="分组操作">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              aria-label="分组操作"
+              title="分组操作"
+            >
               <MoreHorizontal className="h-4 w-4" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             <DropdownMenuItem
               disabled={saveStatus === '自动保存中'}
-              onSelect={() => { setGroupName(''); setGroupDialog('new') }}
+              onSelect={() => {
+                setGroupName('')
+                setGroupDialog('new')
+              }}
             >
               <Plus className="h-4 w-4" />
               新建分组
             </DropdownMenuItem>
             <DropdownMenuItem
               disabled={saveStatus === '自动保存中'}
-              onSelect={() => { setGroupName(''); setGroupDialog('copy') }}
+              onSelect={() => {
+                setGroupName('')
+                setGroupDialog('copy')
+              }}
             >
               <Copy className="h-4 w-4" />
               复制当前组
@@ -281,42 +370,80 @@ function AdapterHostPolicyEditor({
   return (
     <div className="space-y-4">
       {toolbarContainer ? createPortal(toolbar, toolbarContainer) : toolbar}
-      <Dialog open={groupDialog !== null} onOpenChange={(open) => { if (!open) setGroupDialog(null) }}>
+      <Dialog
+        open={groupDialog !== null}
+        onOpenChange={(open) => {
+          if (!open) setGroupDialog(null)
+        }}
+      >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{groupDialog === 'manage' ? '管理策略分组' : groupDialog === 'copy' ? '复制当前分组' : '新建策略分组'}</DialogTitle>
+            <DialogTitle>
+              {groupDialog === 'manage'
+                ? '管理策略分组'
+                : groupDialog === 'copy'
+                  ? '复制当前分组'
+                  : '新建策略分组'}
+            </DialogTitle>
             <DialogDescription>
-              {groupDialog === 'manage' ? '当前生效分组不能删除，请先切换到其他分组。'
-                : groupDialog === 'copy' ? '复制当前组的全部规则，创建后仍使用当前组。'
+              {groupDialog === 'manage'
+                ? '当前生效分组不能删除，请先切换到其他分组。'
+                : groupDialog === 'copy'
+                  ? '复制当前组的全部规则，创建后仍使用当前组。'
                   : '新组默认继承全局设置，名单为空；创建后可从下拉框切换。'}
             </DialogDescription>
           </DialogHeader>
           {groupDialog === 'manage' ? (
             <div className="max-h-80 space-y-2 overflow-y-auto">
               {groups.map((group) => (
-                <div key={group.id} className="flex items-center justify-between gap-2 rounded-md border p-3">
+                <div
+                  key={group.id}
+                  className="flex items-center justify-between gap-2 rounded-md border p-3"
+                >
                   <span className="truncate">{group.name}</span>
-                  {group.id === activeGroup ? <Badge>当前生效</Badge> : (
-                    <Button size="sm" variant="outline" aria-label={`删除分组 ${group.name}`}
+                  {group.id === activeGroup ? (
+                    <Badge>当前生效</Badge>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      aria-label={`删除分组 ${group.name}`}
                       disabled={saveStatus === '自动保存中'}
-                      onClick={() => changeGroups(groups.filter((item) => item.id !== group.id))}>
-                      <Trash2 className="mr-1 h-4 w-4" />删除
+                      onClick={() => changeGroups(groups.filter((item) => item.id !== group.id))}
+                    >
+                      <Trash2 className="mr-1 h-4 w-4" />
+                      删除
                     </Button>
                   )}
                 </div>
               ))}
             </div>
           ) : (
-            <form onSubmit={(event) => { event.preventDefault(); addGroup() }} className="space-y-4">
+            <form
+              onSubmit={(event) => {
+                event.preventDefault()
+                addGroup()
+              }}
+              className="space-y-4"
+            >
               <div className="space-y-2">
                 <Label htmlFor="adapter-policy-group-name">分组名称</Label>
-                <Input id="adapter-policy-group-name" value={groupName} maxLength={100}
-                  onChange={(event) => setGroupName(event.target.value)} placeholder="例如：日常、测试、维护" />
-                {groupName && nameError && <p className="text-sm text-destructive">{nameError}</p>}
+                <Input
+                  id="adapter-policy-group-name"
+                  value={groupName}
+                  maxLength={100}
+                  onChange={(event) => setGroupName(event.target.value)}
+                  placeholder="例如：日常、测试、维护"
+                />
+                {groupName && nameError && <p className="text-destructive text-sm">{nameError}</p>}
               </div>
               <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => setGroupDialog(null)}>取消</Button>
-                <Button type="submit" disabled={Boolean(nameError) || saveStatus === '自动保存中'}>创建</Button>
+                <Button type="button" variant="outline" onClick={() => setGroupDialog(null)}>
+                  取消
+                </Button>
+                <Button type="submit" disabled={Boolean(nameError) || saveStatus === '自动保存中'}>
+                  创建
+                </Button>
               </DialogFooter>
             </form>
           )}
@@ -326,8 +453,10 @@ function AdapterHostPolicyEditor({
         <Alert>
           <AlertCircle className="h-4 w-4" />
           <AlertDescription>
-            规则按账号 ID 区分：当前账号（{activeIdentity?.account_id || '未知'}）还没有专属规则，以下编辑保存后将为其新建；历史账号
-            {staleAccounts.map((id) => ` ${id}`).join('、')} 的规则保留在配置中，但对当前账号不再生效。
+            规则按账号 ID 区分：当前账号（{activeIdentity?.account_id || '未知'}
+            ）还没有专属规则，以下编辑保存后将为其新建；历史账号
+            {staleAccounts.map((id) => ` ${id}`).join('、')}{' '}
+            的规则保留在配置中，但对当前账号不再生效。
           </AlertDescription>
         </Alert>
       )}
@@ -355,11 +484,17 @@ function AdapterHostPolicyEditor({
                   <TooltipProvider>
                     <Tooltip>
                       <TooltipTrigger asChild>
-                        <button type="button" aria-label={`${title}帮助`} className="text-muted-foreground hover:text-foreground">
+                        <button
+                          type="button"
+                          aria-label={`${title}帮助`}
+                          className="text-muted-foreground hover:text-foreground"
+                        >
                           <Info className="h-4 w-4" />
                         </button>
                       </TooltipTrigger>
-                      <TooltipContent>拒收优先，支持 * 匹配全部。关闭条目后保留记录，暂不参与名单匹配。</TooltipContent>
+                      <TooltipContent>
+                        拒收优先，支持 * 匹配全部。关闭条目后保留记录，暂不参与名单匹配。
+                      </TooltipContent>
                     </Tooltip>
                   </TooltipProvider>
                 </div>
@@ -380,20 +515,21 @@ function AdapterHostPolicyEditor({
                       <SelectItem value="allow">接收所有消息</SelectItem>
                       <SelectItem value="block">默认不接收消息</SelectItem>
                       <SelectItem value="inherit">
-                        与全局设置一致（{globalAction === 'allow' ? '接收所有消息' : '默认不接收消息'}）
+                        与全局设置一致（
+                        {globalAction === 'allow' ? '接收所有消息' : '默认不接收消息'}）
                       </SelectItem>
                     </SelectContent>
                   </Select>
-                  <p className="text-muted-foreground text-xs" data-testid={`mode-hint:${chatType}`}>
+                  <p
+                    className="text-muted-foreground text-xs"
+                    data-testid={`mode-hint:${chatType}`}
+                  >
                     {modeHint}
                   </p>
                 </div>
 
                 {!allowInactive && (
-                  <div
-                    className="space-y-2"
-                    data-testid={`allow-section:${chatType}`}
-                  >
+                  <div className="space-y-2" data-testid={`allow-section:${chatType}`}>
                     <div>
                       <Label>接收名单</Label>
                     </div>
@@ -408,27 +544,38 @@ function AdapterHostPolicyEditor({
                       }
                       itemType="string"
                       emptyText="空列表"
-                      placeholder={chatType === 'group' ? '输入接收消息的群号' : '输入接收消息的用户 ID'}
+                      placeholder={
+                        chatType === 'group' ? '输入接收消息的群号' : '输入接收消息的用户 ID'
+                      }
                       renderItemSuffix={(value) => {
                         const id = String(value).trim()
                         const enabled = !(section.disabled_ids ?? []).includes(id)
-                        return <>
-                          {chatType === 'group' && renderGroupIdentity(value)}
-                          <Switch checked={enabled} disabled={!id} aria-label={`启用名单规则 ${id}`}
-                            onCheckedChange={(checked) => onSectionChange(chatType, 'disabled_ids', checked
-                              ? (section.disabled_ids ?? []).filter((item) => item !== id)
-                              : [...(section.disabled_ids ?? []), id])} />
-                        </>
+                        return (
+                          <>
+                            {chatType === 'group' && renderGroupIdentity(value)}
+                            <Switch
+                              checked={enabled}
+                              disabled={!id}
+                              aria-label={`启用名单规则 ${id}`}
+                              onCheckedChange={(checked) =>
+                                onSectionChange(
+                                  chatType,
+                                  'disabled_ids',
+                                  checked
+                                    ? (section.disabled_ids ?? []).filter((item) => item !== id)
+                                    : [...(section.disabled_ids ?? []), id]
+                                )
+                              }
+                            />
+                          </>
+                        )
                       }}
                     />
                   </div>
                 )}
 
                 {!denyInactive && (
-                  <div
-                    className="space-y-2"
-                    data-testid={`deny-section:${chatType}`}
-                  >
+                  <div className="space-y-2" data-testid={`deny-section:${chatType}`}>
                     <div>
                       <Label>拒收名单</Label>
                     </div>
@@ -443,17 +590,31 @@ function AdapterHostPolicyEditor({
                       }
                       itemType="string"
                       emptyText="空列表"
-                      placeholder={chatType === 'group' ? '输入不接收消息的群号' : '输入不接收消息的用户 ID'}
+                      placeholder={
+                        chatType === 'group' ? '输入不接收消息的群号' : '输入不接收消息的用户 ID'
+                      }
                       renderItemSuffix={(value) => {
                         const id = String(value).trim()
                         const enabled = !(section.disabled_ids ?? []).includes(id)
-                        return <>
-                          {chatType === 'group' && renderGroupIdentity(value)}
-                          <Switch checked={enabled} disabled={!id} aria-label={`启用名单规则 ${id}`}
-                            onCheckedChange={(checked) => onSectionChange(chatType, 'disabled_ids', checked
-                              ? (section.disabled_ids ?? []).filter((item) => item !== id)
-                              : [...(section.disabled_ids ?? []), id])} />
-                        </>
+                        return (
+                          <>
+                            {chatType === 'group' && renderGroupIdentity(value)}
+                            <Switch
+                              checked={enabled}
+                              disabled={!id}
+                              aria-label={`启用名单规则 ${id}`}
+                              onCheckedChange={(checked) =>
+                                onSectionChange(
+                                  chatType,
+                                  'disabled_ids',
+                                  checked
+                                    ? (section.disabled_ids ?? []).filter((item) => item !== id)
+                                    : [...(section.disabled_ids ?? []), id]
+                                )
+                              }
+                            />
+                          </>
+                        )
                       }}
                     />
                   </div>
@@ -478,7 +639,7 @@ export function AdapterHostPolicyPanel({
     queryKey,
     queryFn: () => getAdapterHostPolicy(pluginId),
     // 未连接时频繁检查，连接成功后自动显示规则；连接后定期同步账号与规则归属。
-    refetchInterval: (query) => query.state.data?.active_identity ? 30_000 : 3_000,
+    refetchInterval: (query) => (query.state.data?.active_identity ? 30_000 : 3_000),
     refetchOnMount: 'always',
     refetchOnWindowFocus: 'always',
   })
@@ -492,7 +653,7 @@ export function AdapterHostPolicyPanel({
   )
   // 保存成功时间按内容记录：草稿内容变化后自动失效，切换插件不会残留过期状态
   const [lastSaved, setLastSaved] = useState<{ text: string; at: number } | null>(null)
-  const serverSnapshotRef = useRef<string | null>(serverPolicyText)
+  const [serverSnapshot, setServerSnapshot] = useState<string | null>(serverPolicyText)
   const pendingSaveRef = useRef<AdapterHostPolicy | null>(null)
   const autosaveTimerRef = useRef<number | null>(null)
   // 空白行只属于编辑草稿；保存与脏状态比较使用和后端一致的有效规则。
@@ -502,11 +663,13 @@ export function AdapterHostPolicyPanel({
     policyText !== null && serverPolicyText !== null && policyText !== serverPolicyText
 
   const saveMutation = useMutation({
-    mutationFn: (next: AdapterHostPolicy) => updateAdapterHostPolicy(pluginId, normalizePolicy(next)),
+    mutationFn: (next: AdapterHostPolicy) =>
+      updateAdapterHostPolicy(pluginId, normalizePolicy(next)),
     onSuccess: (response) => {
-      serverSnapshotRef.current = JSON.stringify(response.policy)
+      const savedText = JSON.stringify(response.policy)
+      setServerSnapshot(savedText)
       // 保存回包只更新服务端快照，保留空白输入框和请求期间产生的新编辑。
-      setLastSaved({ text: JSON.stringify(response.policy), at: Date.now() })
+      setLastSaved({ text: savedText, at: Date.now() })
       queryClient.setQueryData(queryKey, response)
       void queryClient.invalidateQueries({ queryKey: ['chat-stream-detail'] })
     },
@@ -520,17 +683,16 @@ export function AdapterHostPolicyPanel({
   })
   const { mutate } = saveMutation
 
-  // 服务端内容变化（切换插件或重新拉取）时重置草稿，实现热重载
-  useEffect(() => {
-    if (serverPolicyText === null || serverPolicy === undefined) {
-      return
-    }
-    if (serverPolicyText === serverSnapshotRef.current) {
-      return
-    }
-    serverSnapshotRef.current = serverPolicyText
+  // 服务端内容变化（切换插件或重新拉取）时重置草稿，实现热重载。
+  // 快照与回包一致时不覆盖，避免保存期间的新编辑被热重载冲掉。
+  if (
+    serverPolicyText !== null &&
+    serverPolicy !== undefined &&
+    serverPolicyText !== serverSnapshot
+  ) {
+    setServerSnapshot(serverPolicyText)
     setPolicy(clonePolicy(serverPolicy))
-  }, [serverPolicy, serverPolicyText])
+  }
 
   // 自动保存：编辑停止后写回后端
   useEffect(() => {
@@ -647,11 +809,18 @@ export function AdapterHostPolicyPanel({
           if ((field === 'allow_ids' || field === 'deny_ids') && Array.isArray(value)) {
             const previous = current[chatType][field]
             // 修改 ID 时保留开关状态；删除时同时清理状态，避免重新添加后意外停用。
-            section.disabled_ids = (section.disabled_ids ?? []).map((id) => {
-              const index = previous.findIndex((item) => item.trim() === id)
-              return previous.length === value.length && index >= 0 && !value.some((item) => item.trim() === id)
-                ? value[index].trim() : id
-            }).filter((id) => [...section.allow_ids, ...section.deny_ids].some((item) => item.trim() === id))
+            section.disabled_ids = (section.disabled_ids ?? [])
+              .map((id) => {
+                const index = previous.findIndex((item) => item.trim() === id)
+                return previous.length === value.length &&
+                  index >= 0 &&
+                  !value.some((item) => item.trim() === id)
+                  ? value[index].trim()
+                  : id
+              })
+              .filter((id) =>
+                [...section.allow_ids, ...section.deny_ids].some((item) => item.trim() === id)
+              )
           }
           return { ...current, [chatType]: section }
         })

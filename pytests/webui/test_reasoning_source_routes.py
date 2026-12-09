@@ -37,3 +37,28 @@ def test_explicit_tool_call_source_still_works(tmp_path, monkeypatch):
     result = routes.find_reasoning_tool_call_source(session="chat", stage="replyer", stem="200", call_id="call-1")
     assert result.record is not None
     assert result.record.stem == "100"
+
+
+def test_tool_call_records_skips_concurrently_deleted_files(tmp_path, monkeypatch):
+    routes._cached_tool_call_ids.cache_clear()
+    monkeypatch.setattr(routes, "PROMPT_LOG_ROOT", tmp_path)
+    reply_dir = tmp_path / "replyer/chat"
+    reply_dir.mkdir(parents=True)
+    (reply_dir / "250.json").write_text(
+        json.dumps({"request": {"selection_reason": "调用 ID: call-live"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(routes, "_numeric_json_stems", lambda _session_dir: (250, 200))
+
+    result = routes.find_reasoning_tool_call_records(
+        session="chat",
+        source_stage="planner",
+        source_stem="100",
+        call_id=("call-vanished", "call-live"),
+    )
+
+    assert [(item.call_id, item.stage, item.stem) for item in result.records] == [
+        ("call-live", "replyer", "250")
+    ]
+    assert routes._cached_tool_call_ids.cache_info().currsize == 1
+

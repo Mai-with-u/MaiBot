@@ -3,7 +3,7 @@ from copy import deepcopy
 from maim_message import BaseMessageInfo, MessageBase, Seg, UserInfo
 from pathlib import Path
 from sqlmodel import select
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union, cast
 
 import asyncio
 import base64
@@ -35,12 +35,20 @@ class BaseMessageComponentModel(ABC):
 
 
 class ByteComponent:
-    def __init__(self, *, binary_hash: str, content: Optional[str] = None, binary_data: Optional[bytes] = None) -> None:
+    def __init__(
+        self,
+        *,
+        binary_hash: Optional[str] = None,
+        content: Optional[str] = None,
+        binary_data: Optional[bytes] = None,
+    ) -> None:
         self.content: str = content if content is not None else ""
         """处理后的内容"""
         self.binary_data: bytes = binary_data if binary_data is not None else b""
         """原始二进制数据"""
-        self.binary_hash: str = hashlib.sha256(self.binary_data).hexdigest() if self.binary_data else binary_hash
+        if not binary_hash and self.binary_data:
+            binary_hash = hashlib.sha256(self.binary_data).hexdigest()
+        self.binary_hash: str = binary_hash or ""
         """二进制数据的 SHA256 哈希值，用于唯一标识该二进制数据"""
 
 
@@ -75,7 +83,7 @@ class ImageComponent(BaseMessageComponentModel, ByteComponent):
         def load_stored_image() -> bytes:
             """数据库查询与文件读取一起在线程中完成，避免占用聊天事件循环。"""
 
-            with get_db_session() as db:
+            with get_db_session(auto_commit=False) as db:
                 statement = select(Images).filter_by(image_hash=self.binary_hash, image_type=ImageType.IMAGE).limit(1)
                 if image_record := db.exec(statement).first():
                     image_path = resolve_stored_image_path(image_record.full_path)
@@ -115,7 +123,7 @@ class EmojiComponent(BaseMessageComponentModel, ByteComponent):
         from src.common.database.database_model import Images, ImageType
 
         def find_image_path() -> Path:
-            with get_db_session() as db:
+            with get_db_session(auto_commit=False) as db:
                 statement = select(Images).filter_by(image_hash=self.binary_hash, image_type=ImageType.EMOJI).limit(1)
                 if image_record := db.exec(statement).first():
                     return resolve_stored_image_path(image_record.full_path)
@@ -145,15 +153,15 @@ class VoiceComponent(BaseMessageComponentModel, ByteComponent):
             from src.common.utils.utils_file import FileUtils
 
             try:
-                file_path = FileUtils.get_file_path_by_hash(self.binary_hash)
-                self.binary_data = await asyncio.to_thread(file_path.read_bytes)
+                self.binary_data = await asyncio.to_thread(FileUtils.read_voice, self.binary_hash)
             except Exception as e:
                 raise ValueError(f"通过 voice_hash 加载语音二进制数据时发生错误: {e}") from e
 
     async def to_seg(self) -> Seg:
         if not self.binary_data:
             await self.load_voice_binary()
-        return Seg(type="voice", data=base64.b64encode(self.binary_data).decode())
+        encoded = await asyncio.to_thread(lambda: base64.b64encode(self.binary_data).decode("ascii"))
+        return Seg(type="voice", data=encoded)
 
 
 class FileComponent(BaseMessageComponentModel):
@@ -192,7 +200,7 @@ class FileComponent(BaseMessageComponentModel):
         self.busid = busid
 
     async def to_seg(self) -> Seg:
-        return Seg(type="file", data=self.to_payload())
+        return Seg(type="file", data=cast(Any, self.to_payload()))
 
     def to_payload(self) -> Dict[str, Any]:
         """转换为稳定的文件消息负载。"""
@@ -337,6 +345,11 @@ class DictComponent:
     def __init__(self, data: Dict[str, Any]):
         self.data = data
         assert isinstance(data, dict), "DictComponent 的 data 必须是字典类型"
+
+    @property
+    def format_name(self) -> str:
+        custom_type = str(self.data.get("type") or "").strip()
+        return custom_type or "dict"
 
 
 StandardMessageComponents = Union[

@@ -1,6 +1,7 @@
 """主运行时事件循环桥接工具。"""
 
-from typing import Awaitable, Optional, TypeVar
+from collections.abc import Coroutine
+from typing import Any, Awaitable, Optional, TypeVar, cast
 
 import asyncio
 
@@ -27,5 +28,5 @@ async def run_on_main_loop(coro: Awaitable[T]) -> T:
     if loop is None or loop.is_closed() or loop is current_loop:
         return await coro
 
-    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    future = asyncio.run_coroutine_threadsafe(cast(Coroutine[Any, Any, T], coro), loop)
     return await asyncio.wrap_future(future)

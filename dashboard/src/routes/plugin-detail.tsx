@@ -6,6 +6,13 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
 import {
@@ -49,7 +56,10 @@ import {
   type MaimaiVersion,
   type PluginLoadProgress,
 } from '@/lib/plugin-api'
-import { describeRejectedReleaseError, shortenReleaseReasons } from '@/lib/plugin-api/release-reasons'
+import {
+  describeRejectedReleaseError,
+  shortenReleaseReasons,
+} from '@/lib/plugin-api/release-reasons'
 import { MarkdownRenderer } from '@/components/markdown-renderer'
 import { PluginStats } from '@/components/plugin-stats'
 import { recordPluginDownload } from '@/lib/plugin-stats'
@@ -102,23 +112,27 @@ export function PluginDetailPage({
   useEffect(() => {
     let disposed = false
     let unsubscribe: (() => Promise<void>) | undefined
-    void pluginProgressClient.subscribe((progress) => {
-      if (disposed) return
-      setOperationProgress((current) => (
-        current?.stage === 'loading'
-        && current.plugin_id === progress.plugin_id
-        && current.operation === progress.operation
-          ? progress
-          : current
-      ))
-    }).then((cleanup) => {
-      if (disposed) void cleanup()
-      else unsubscribe = cleanup
-    }).catch((error: unknown) => {
-      if (!disposed) setProgressConnectionError(
-        error instanceof Error ? error.message : '无法连接插件进度通道'
-      )
-    })
+    void pluginProgressClient
+      .subscribe((progress) => {
+        if (disposed) return
+        setOperationProgress((current) =>
+          current?.stage === 'loading' &&
+          current.plugin_id === progress.plugin_id &&
+          current.operation === progress.operation
+            ? progress
+            : current
+        )
+      })
+      .then((cleanup) => {
+        if (disposed) void cleanup()
+        else unsubscribe = cleanup
+      })
+      .catch((error: unknown) => {
+        if (!disposed)
+          setProgressConnectionError(
+            error instanceof Error ? error.message : '无法连接插件进度通道'
+          )
+      })
     return () => {
       disposed = true
       void unsubscribe?.()
@@ -128,18 +142,39 @@ export function PluginDetailPage({
   const beginOperation = (target: PluginInfo, operation: 'install' | 'update' | 'uninstall') => {
     const label = { install: '安装', update: '更新', uninstall: '卸载' }[operation]
     setOperationProgress({
-      operation, plugin_id: target.id, stage: 'loading', progress: 0,
+      operation,
+      plugin_id: target.id,
+      stage: 'loading',
+      progress: 0,
       message: `正在准备${label} ${target.manifest.name}`,
-      total_plugins: 1, loaded_plugins: 0,
+      total_plugins: 1,
+      loaded_plugins: 0,
     })
   }
-  const finishOperation = (target: PluginInfo, operation: 'install' | 'update' | 'uninstall', error?: unknown) => {
+  const finishOperation = (
+    target: PluginInfo,
+    operation: 'install' | 'update' | 'uninstall',
+    error?: unknown
+  ) => {
     const label = { install: '安装', update: '更新', uninstall: '卸载' }[operation]
     setOperationProgress((current) => {
-      if (!current || current.plugin_id !== target.id || current.operation !== operation) return current
+      if (!current || current.plugin_id !== target.id || current.operation !== operation)
+        return current
       return error === undefined
-        ? { ...current, stage: 'success', progress: 100, loaded_plugins: 1, message: `${label}完成`, error: undefined }
-        : { ...current, stage: 'error', message: `${label}失败`, error: error instanceof Error ? error.message : String(error) }
+        ? {
+            ...current,
+            stage: 'success',
+            progress: 100,
+            loaded_plugins: 1,
+            message: `${label}完成`,
+            error: undefined,
+          }
+        : {
+            ...current,
+            stage: 'error',
+            message: `${label}失败`,
+            error: error instanceof Error ? error.message : String(error),
+          }
     })
   }
   const isDialog = mode === 'dialog'
@@ -171,9 +206,12 @@ export function PluginDetailPage({
     placeholderData: initialPlugin?.id === pluginId ? initialPlugin : undefined,
     queryFn: async () => {
       // 从兼容列表进入详情时直接获取该插件，避免先补下载全部插件列表。
-      const cachedPlugin = initialPlugin?.id === pluginId ? initialPlugin : getCachedPluginList(true)?.find(
-        (p) => p.id === pluginId || p.marketplace_id === pluginId
-      )
+      const cachedPlugin =
+        initialPlugin?.id === pluginId
+          ? initialPlugin
+          : getCachedPluginList(true)?.find(
+              (p) => p.id === pluginId || p.marketplace_id === pluginId
+            )
       if (cachedPlugin) return fetchPluginDetail(cachedPlugin)
       const list = await fetchPluginList()
       const foundPlugin = list.find((p) => p.id === pluginId || p.marketplace_id === pluginId)
@@ -182,7 +220,9 @@ export function PluginDetailPage({
       }
 
       const installed = await getInstalledPlugins()
-      const installedPlugin = installed.find((p) => p.id === pluginId || p.manifest?.id === pluginId)
+      const installedPlugin = installed.find(
+        (p) => p.id === pluginId || p.manifest?.id === pluginId
+      )
       if (installedPlugin) {
         return buildLocalPluginInfo(installedPlugin)
       }
@@ -201,17 +241,21 @@ export function PluginDetailPage({
     .filter((timestamp): timestamp is string => Boolean(timestamp))
     .map((timestamp) => Date.parse(timestamp))
     .filter(Number.isFinite)
-  const latestPluginUpdate = pluginUpdateTimestamps.length > 0
-    ? new Date(Math.max(...pluginUpdateTimestamps)).toISOString()
-    : undefined
+  const latestPluginUpdate =
+    pluginUpdateTimestamps.length > 0
+      ? new Date(Math.max(...pluginUpdateTimestamps)).toISOString()
+      : undefined
   const selectedRelease = releaseCatalog?.versions.find(
-    (release) => release.version === (versionSelection?.version || releaseCatalog.recommended_version)
+    (release) =>
+      release.version === (versionSelection?.version || releaseCatalog.recommended_version)
   )
   // 缺少插件 ID 时沿用原文案；其余加载失败由 query 的 error 呈现
   const pluginError = !pluginId
     ? '缺少插件 ID'
     : pluginQuery.isError
-      ? (pluginQuery.error instanceof Error ? pluginQuery.error.message : '加载失败')
+      ? pluginQuery.error instanceof Error
+        ? pluginQuery.error.message
+        : '加载失败'
       : null
 
   // 运行时信息（Git 状态、麦麦版本、已安装列表）并行加载；
@@ -245,36 +289,67 @@ export function PluginDetailPage({
   const gitStatus: GitStatus | null = gitStatusQuery.data ?? null
   const maimaiVersion: MaimaiVersion | null = maimaiVersionQuery.data ?? null
   const installedPlugins = installedPluginsQuery.data ?? []
-  const loading = !!pluginId && !pluginError && (pluginQuery.isPending || installedPluginsQuery.isPending)
-  const error = pluginError || (installedPluginsQuery.isError ? installedPluginsQuery.error.message : null)
+  const loading =
+    !!pluginId && !pluginError && (pluginQuery.isPending || installedPluginsQuery.isPending)
+  const error =
+    pluginError || (installedPluginsQuery.isError ? installedPluginsQuery.error.message : null)
 
   // 由已安装列表派生安装状态与已安装版本（纯函数，不再用本地 state）
-  const isBuiltin = installedPlugins.some(p => p.builtin && (p.id === plugin?.id || p.manifest.id === plugin?.id))
+  const isBuiltin = installedPlugins.some(
+    (p) => p.builtin && (p.id === plugin?.id || p.manifest.id === plugin?.id)
+  )
   const isInstalled = plugin ? checkPluginInstalled(plugin.id, installedPlugins) : false
-  const installedVersion = plugin ? getInstalledPluginVersion(plugin.id, installedPlugins) : undefined
-  const releaseRequest = releaseCatalog?.mode === 'releases'
-    ? { version: versionSelection?.version || 'latest' }
-    : plugin?.source === 'local' ? null : undefined
+  const installedVersion = plugin
+    ? getInstalledPluginVersion(plugin.id, installedPlugins)
+    : undefined
+  const releaseRequest =
+    releaseCatalog?.mode === 'releases'
+      ? { version: versionSelection?.version || 'latest' }
+      : plugin?.source === 'local'
+        ? null
+        : undefined
 
   const readmeQuery = useQuery({
     queryKey: ['plugin-readme', plugin?.id, isInstalled, selectedRelease?.commit],
-    enabled: !!plugin && !deferContent && !pluginQuery.isPlaceholderData && installedPluginsQuery.isSuccess,
+    enabled:
+      !!plugin &&
+      !deferContent &&
+      !pluginQuery.isPlaceholderData &&
+      installedPluginsQuery.isSuccess,
     staleTime: 5 * 60 * 1000,
-    queryFn: ({ signal }) => fetchPluginDocument(plugin!.id, 'readme', {
-      preferLocal: isInstalled && (!selectedRelease || selectedRelease.version === installedVersion),
-      signal, branch: selectedRelease?.commit,
-    }),
+    queryFn: ({ signal }) =>
+      fetchPluginDocument(plugin!.id, 'readme', {
+        preferLocal:
+          isInstalled && (!selectedRelease || selectedRelease.version === installedVersion),
+        signal,
+        branch: selectedRelease?.commit,
+      }),
   })
   const readme = readmeQuery.isError ? '加载 README 失败' : (readmeQuery.data ?? '')
   const readmeLoading = deferContent || readmeQuery.isPending
 
   const changelogQuery = useQuery({
-    queryKey: ['plugin-changelog', plugin?.id, isInstalled, plugin?.manifest.changelog, plugin?.changelog],
-    enabled: !!plugin && !deferContent && !pluginQuery.isPlaceholderData && installedPluginsQuery.isSuccess,
+    queryKey: [
+      'plugin-changelog',
+      plugin?.id,
+      isInstalled,
+      plugin?.manifest.changelog,
+      plugin?.changelog,
+    ],
+    enabled:
+      !!plugin &&
+      !deferContent &&
+      !pluginQuery.isPlaceholderData &&
+      installedPluginsQuery.isSuccess,
     staleTime: 5 * 60 * 1000,
-    queryFn: ({ signal }) => fetchPluginDocument(plugin!.id, 'changelog', { preferLocal: isInstalled, signal }),
+    queryFn: ({ signal }) =>
+      fetchPluginDocument(plugin!.id, 'changelog', { preferLocal: isInstalled, signal }),
   })
-  const changelog = selectedRelease ? selectedRelease.release_notes : changelogQuery.isError ? '加载更新日志失败' : (changelogQuery.data ?? '')
+  const changelog = selectedRelease
+    ? selectedRelease.release_notes
+    : changelogQuery.isError
+      ? '加载更新日志失败'
+      : (changelogQuery.data ?? '')
   const changelogLoading = deferContent || (!selectedRelease && changelogQuery.isPending)
 
   // 任一写操作成功后，重新拉取已安装列表，并同步详情与外层市场的安装状态。
@@ -292,7 +367,10 @@ export function PluginDetailPage({
       if (versionSelection) return selectedRelease.version !== installedVersion
       const target = selectedRelease.version.split('.').map(Number)
       const current = installedVersion.split('.').map(Number)
-      return target.some((value, index) => value > current[index] && target.slice(0, index).every((part, i) => part === current[i]))
+      return target.some(
+        (value, index) =>
+          value > current[index] && target.slice(0, index).every((part, i) => part === current[i])
+      )
     }
     return installedVersion !== plugin.manifest.version
   }
@@ -345,8 +423,7 @@ export function PluginDetailPage({
   // 卸载插件（失败由全局 mutation 错误 toast 呈现）
   const uninstallMutation = useMutation({
     onMutate: ({ plugin }: { plugin: PluginInfo }) => beginOperation(plugin, 'uninstall'),
-    mutationFn: (vars: { plugin: PluginInfo }) =>
-      uninstallPlugin(vars.plugin.id),
+    mutationFn: (vars: { plugin: PluginInfo }) => uninstallPlugin(vars.plugin.id),
     meta: { errorTitle: '卸载失败' },
     onError: (error, vars) => finishOperation(vars.plugin, 'uninstall', error),
     onSuccess: (_data, vars) => {
@@ -409,13 +486,11 @@ export function PluginDetailPage({
     updateMutation.mutate({ plugin })
   }
 
-
-
   if (loading) {
     return (
       <div className={containerClassName}>
         <div className="flex min-w-0 items-center gap-2">
-          <Button 
+          <Button
             variant="outline"
             size="icon"
             onClick={handleBack}
@@ -427,7 +502,9 @@ export function PluginDetailPage({
           </Button>
           {!isDialog && (
             <div>
-              <h1 className="text-lg! font-semibold! leading-snug!">{plugin?.manifest.name || '正在加载插件'}</h1>
+              <h1 className="text-lg! leading-snug! font-semibold!">
+                {plugin?.manifest.name || '正在加载插件'}
+              </h1>
             </div>
           )}
         </div>
@@ -442,7 +519,7 @@ export function PluginDetailPage({
     return (
       <div className={containerClassName}>
         <div className="flex min-w-0 items-center gap-2">
-          <Button 
+          <Button
             variant="outline"
             size="icon"
             onClick={handleBack}
@@ -454,15 +531,17 @@ export function PluginDetailPage({
           </Button>
           {!isDialog && (
             <div>
-              <h1 className="text-lg! font-semibold! leading-snug!">{plugin?.manifest.name || '插件加载失败'}</h1>
+              <h1 className="text-lg! leading-snug! font-semibold!">
+                {plugin?.manifest.name || '插件加载失败'}
+              </h1>
             </div>
           )}
         </div>
         <Card className="p-6">
           <div className="flex flex-col items-center justify-center py-8 text-center">
-            <AlertCircle className="h-12 w-12 text-destructive mb-4" />
-            <h3 className="text-lg font-semibold mb-2">加载失败</h3>
-            <p className="text-sm text-muted-foreground mb-4">{error}</p>
+            <AlertCircle className="text-destructive mb-4 h-12 w-12" />
+            <h3 className="mb-2 text-lg font-semibold">加载失败</h3>
+            <p className="text-muted-foreground mb-4 text-sm">{error}</p>
             <Button onClick={handleBack}>返回插件列表</Button>
           </div>
         </Card>
@@ -472,11 +551,15 @@ export function PluginDetailPage({
 
   const isCompatible = checkCompatibility()
   const displayManifest = selectedRelease?.manifest || plugin.manifest
-  const isCompatibilityMode = !isBuiltin && isCompatible && maimaiVersion && isPluginCompatibilityMode(
-    displayManifest.host_application.min_version,
-    displayManifest.host_application.max_version,
-    maimaiVersion
-  )
+  const isCompatibilityMode =
+    !isBuiltin &&
+    isCompatible &&
+    maimaiVersion &&
+    isPluginCompatibilityMode(
+      displayManifest.host_application.min_version,
+      displayManifest.host_application.max_version,
+      maimaiVersion
+    )
   const detailActionButtonClassName = 'h-10! flex-1 px-3 text-sm'
   const detailActionButtons = (
     <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -491,12 +574,12 @@ export function PluginDetailPage({
             >
               {updateMutation.isPending ? (
                 <>
-                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                   更新中...
                 </>
               ) : (
                 <>
-                  <RefreshCw className="h-4 w-4 mr-2" />
+                  <RefreshCw className="mr-2 h-4 w-4" />
                   {versionSelection ? '安装所选版本' : '更新'}
                 </>
               )}
@@ -511,12 +594,12 @@ export function PluginDetailPage({
           >
             {uninstallMutation.isPending ? (
               <>
-                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                 卸载中...
               </>
             ) : (
               <>
-                <Trash2 className="h-4 w-4 mr-2" />
+                <Trash2 className="mr-2 h-4 w-4" />
                 卸载
               </>
             )}
@@ -537,12 +620,12 @@ export function PluginDetailPage({
         >
           {installMutation.isPending ? (
             <>
-              <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               安装中...
             </>
           ) : (
             <>
-              <Download className="h-4 w-4 mr-2" />
+              <Download className="mr-2 h-4 w-4" />
               安装
             </>
           )}
@@ -562,9 +645,9 @@ export function PluginDetailPage({
   return (
     <div className={containerClassName}>
       {/* 页面标题和返回按钮 */}
-      <div className="flex shrink-0 flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex shrink-0 flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div className="flex min-w-0 items-center gap-2">
-          <Button 
+          <Button
             variant="outline"
             size="icon"
             onClick={handleBack}
@@ -576,7 +659,10 @@ export function PluginDetailPage({
             <ArrowLeft className="h-4 w-4" />
           </Button>
           {!isDialog && (
-            <h1 className="min-w-0 truncate text-lg! font-semibold! leading-snug!" title={plugin.manifest.name}>
+            <h1
+              className="min-w-0 truncate text-lg! leading-snug! font-semibold!"
+              title={plugin.manifest.name}
+            >
               {plugin.manifest.name}
             </h1>
           )}
@@ -585,12 +671,17 @@ export function PluginDetailPage({
 
       <ScrollArea
         className={detailScrollClassName}
-        viewportClassName={isPanel ? 'max-lg:h-auto max-lg:!overflow-visible max-lg:overscroll-auto' : undefined}
+        viewportClassName={
+          isPanel ? 'max-lg:h-auto max-lg:!overflow-visible max-lg:overscroll-auto' : undefined
+        }
         scrollbars="vertical"
       >
         <div className="space-y-6 pr-4">
           {/* 插件头部信息卡片 */}
-          <Card data-plugin-detail-hero="true" className="grid min-w-0 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_26rem]">
+          <Card
+            data-plugin-detail-hero="true"
+            className="grid min-w-0 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_26rem]"
+          >
             <CardHeader className="min-w-0 p-5 sm:p-6">
               <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-stretch">
                 <div className="min-w-0 flex-1 space-y-2">
@@ -607,44 +698,53 @@ export function PluginDetailPage({
                       />
                     </div>
                     <div className="min-w-0 space-y-2">
-                      <CardTitle className="break-words text-2xl">{plugin.manifest.name}</CardTitle>
-                      <div className="flex items-center gap-3 flex-wrap">
-                        <Badge variant="secondary" data-plugin-detail-version="true" className="text-sm">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <CardTitle className="text-2xl break-words">
+                          {plugin.manifest.name}
+                        </CardTitle>
+                        <Badge
+                          variant="secondary"
+                          data-plugin-detail-version="true"
+                          className="font-mono text-xs"
+                        >
                           v{selectedRelease?.version || plugin.manifest.version}
                         </Badge>
-                        <Badge variant="outline" data-plugin-detail-type="true" className="text-sm">
-                          {getPluginTypeLabel(plugin)}
-                        </Badge>
-                        {plugin.manifest.license && (
-                          <Badge variant="outline" className="text-xs">{plugin.manifest.license}</Badge>
-                        )}
                         {isInstalled && (
-                          <Badge variant="default" className="text-sm">
-                            <CheckCircle2 className="h-3 w-3 mr-1" />
-                            已安装 {installedVersion && `(v${installedVersion})`}
+                          <Badge variant="default" className="text-xs">
+                            <CheckCircle2 className="mr-1 size-3" />
+                            已安装{installedVersion ? ` v${installedVersion}` : ''}
                           </Badge>
                         )}
                         {needsUpdate() && (
-                          <Badge variant="outline" className="text-sm border-orange-500 text-orange-500">
-                            <RefreshCw className="h-3 w-3 mr-1" />
+                          <Badge
+                            variant="outline"
+                            className="border-amber-500/50 text-xs text-amber-600 dark:text-amber-400"
+                          >
+                            <RefreshCw className="mr-1 size-3" />
                             可更新
                           </Badge>
                         )}
-                        {isCompatibilityMode && (
-                          <Badge variant="outline" className="text-sm border-orange-500! bg-orange-500! text-white!">
-                            兼容模式
-                          </Badge>
-                        )}
-                        {!isCompatible && (
-                          <Badge variant="destructive" className="text-sm">
-                            <AlertCircle className="h-3 w-3 mr-1" />
+                        {!isCompatible ? (
+                          <Badge variant="destructive" className="text-xs">
+                            <AlertCircle className="mr-1 size-3" />
                             不兼容
                           </Badge>
-                        )}
+                        ) : isCompatibilityMode ? (
+                          <Badge
+                            variant="outline"
+                            className="border-amber-500/50 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-300"
+                          >
+                            兼容模式
+                          </Badge>
+                        ) : null}
                       </div>
-                      <CardDescription className="text-base">{plugin.manifest.description}</CardDescription>
-                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                      <CardDescription className="text-sm">
+                        {plugin.manifest.description}
+                      </CardDescription>
+                      <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                        <span data-plugin-detail-type="true">{getPluginTypeLabel(plugin)}</span>
                         <span>作者 {plugin.manifest.author?.name || 'Unknown'}</span>
+                        {plugin.manifest.license && <span>许可证 {plugin.manifest.license}</span>}
                         <span>最新更新 {formatPluginUpdateDate(latestPluginUpdate)}</span>
                       </div>
                     </div>
@@ -652,41 +752,99 @@ export function PluginDetailPage({
                 </div>
               </div>
             </CardHeader>
-            <CardContent data-plugin-detail-release="true" className="min-w-0 space-y-3 border-t p-5 sm:p-6 lg:border-l lg:border-t-0">
+            <CardContent
+              data-plugin-detail-release="true"
+              className="min-w-0 space-y-3 border-t p-5 sm:p-6 lg:border-t-0 lg:border-l"
+            >
               {releaseCatalog?.mode === 'releases' && !releaseCatalog.sync_error && (
-                <label className="block min-w-0 space-y-2">
-                  <span className="block text-xs text-muted-foreground">选择版本</span>
-                  <select
-                    aria-label="选择发布版本"
-                    className="h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm text-foreground"
-                    value={selectedRelease?.version || ''}
-                    disabled={operating || detailPending}
-                    onChange={(event) => setSelection({ pluginId, version: event.target.value })}
+                <div className="min-w-0 space-y-2">
+                  <label
+                    htmlFor="plugin-detail-release-select"
+                    className="text-muted-foreground block text-xs"
                   >
-                    {!selectedRelease && <option value="" disabled>没有兼容的稳定版本，请查看其他版本</option>}
-                    {releaseCatalog.versions.map((release) => (
-                      <option key={release.version} value={release.version} disabled={!release.compatible}>
-                        {release.version}{release.version === releaseCatalog.recommended_version ? ' · 推荐' : ''}
-                        {release.prerelease ? ' · 预发布' : ''}{release.yanked ? ' · 已撤回' : ''}
-                        {!release.compatible ? ` · ${shortenReleaseReasons(release.reasons)}` : ''}
-                        {` · 更新于 ${formatPluginUpdateDate(release.published_at)}`}
-                      </option>
-                    ))}
-                    {releaseCatalog.rejected_releases?.map((release) => (
-                      <option
-                        key={`rejected:${release.tag}`}
-                        value={`rejected:${release.tag}`}
-                        disabled
-                        className="text-muted-foreground"
-                        title={describeRejectedReleaseError(release.error)}
-                      >
-                        {release.tag} · 校验失败 · {describeRejectedReleaseError(release.error)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    选择版本
+                  </label>
+                  <Select
+                    value={selectedRelease?.version || undefined}
+                    disabled={operating || detailPending}
+                    onValueChange={(version) => setSelection({ pluginId, version })}
+                  >
+                    <SelectTrigger id="plugin-detail-release-select" aria-label="选择发布版本">
+                      <SelectValue placeholder="没有兼容的稳定版本，请查看其他版本">
+                        {selectedRelease ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="font-mono">v{selectedRelease.version}</span>
+                            {selectedRelease.version === releaseCatalog.recommended_version && (
+                              <span className="text-muted-foreground text-xs">推荐</span>
+                            )}
+                            {selectedRelease.prerelease && (
+                              <span className="text-muted-foreground text-xs">预发布</span>
+                            )}
+                          </span>
+                        ) : null}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {releaseCatalog.versions.map((release) => {
+                        const statusTags = [
+                          release.version === releaseCatalog.recommended_version ? '推荐' : null,
+                          release.prerelease ? '预发布' : null,
+                          release.yanked ? '已撤回' : null,
+                        ].filter((tag): tag is string => tag !== null)
+                        return (
+                          <SelectItem
+                            key={release.version}
+                            value={release.version}
+                            disabled={!release.compatible}
+                          >
+                            <span className="flex flex-col gap-0.5">
+                              <span className="flex items-center gap-1.5">
+                                <span className="font-mono font-medium">v{release.version}</span>
+                                {statusTags.map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 text-[11px] leading-none"
+                                  >
+                                    {tag}
+                                  </span>
+                                ))}
+                              </span>
+                              <span className="text-muted-foreground text-xs">
+                                {!release.compatible
+                                  ? shortenReleaseReasons(release.reasons)
+                                  : `更新于 ${formatPluginUpdateDate(release.published_at)}`}
+                              </span>
+                            </span>
+                          </SelectItem>
+                        )
+                      })}
+                      {releaseCatalog.rejected_releases?.map((release) => (
+                        <SelectItem
+                          key={`rejected:${release.tag}`}
+                          value={`rejected:${release.tag}`}
+                          disabled
+                          className="text-muted-foreground"
+                          title={describeRejectedReleaseError(release.error)}
+                        >
+                          <span className="flex flex-col gap-0.5">
+                            <span className="font-mono font-medium">{release.tag}</span>
+                            <span className="text-muted-foreground text-xs">
+                              校验失败：{describeRejectedReleaseError(release.error)}
+                            </span>
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
               )}
-              {isBuiltin ? <p className="text-sm text-muted-foreground">内置插件随本体更新，可在管理页启用或停用。</p> : detailActionButtons}
+              {isBuiltin ? (
+                <p className="text-muted-foreground text-sm">
+                  内置插件随本体更新，可在管理页启用或停用。
+                </p>
+              ) : (
+                detailActionButtons
+              )}
               {operationProgress?.plugin_id === plugin.id && (
                 <div className="space-y-2 text-sm" role="status" aria-live="polite">
                   <div className="flex items-center justify-between gap-2">
@@ -694,40 +852,62 @@ export function PluginDetailPage({
                     <span className="shrink-0 tabular-nums">{operationProgress.progress}%</span>
                   </div>
                   <Progress value={operationProgress.progress} aria-label="插件操作进度" />
-                  {operationProgress.error && <p className="text-destructive break-words">{operationProgress.error}</p>}
+                  {operationProgress.error && (
+                    <p className="text-destructive break-words">{operationProgress.error}</p>
+                  )}
                   {operating && progressConnectionError && (
-                    <p className="text-destructive break-words">实时进度连接失败：{progressConnectionError}</p>
+                    <p className="text-destructive break-words">
+                      实时进度连接失败：{progressConnectionError}
+                    </p>
                   )}
                 </div>
               )}
-              <dl data-plugin-detail-compatibility="true" className="space-y-2 text-xs text-muted-foreground">
+              <dl
+                data-plugin-detail-compatibility="true"
+                className="text-muted-foreground space-y-2 text-xs"
+              >
                 <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
                   <dt>适配麦麦</dt>
-                  <dd className="font-mono">{displayManifest.host_application.min_version} — {displayManifest.host_application.max_version || '不限'}</dd>
+                  <dd className="font-mono">
+                    {displayManifest.host_application.min_version} —{' '}
+                    {displayManifest.host_application.max_version || '不限'}
+                  </dd>
                 </div>
                 {displayManifest.sdk && (
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
                     <dt>Plugin SDK</dt>
-                    <dd className="font-mono">{displayManifest.sdk.min_version} — {displayManifest.sdk.max_version || '不限'}</dd>
+                    <dd className="font-mono">
+                      {displayManifest.sdk.min_version} —{' '}
+                      {displayManifest.sdk.max_version || '不限'}
+                    </dd>
                   </div>
                 )}
               </dl>
-              {releaseCatalog && (
-                releaseCatalog.sync_error ? (
-                  <p role="alert" className="text-sm text-destructive">版本同步失败：{releaseCatalog.sync_error}</p>
+              {releaseCatalog &&
+                (releaseCatalog.sync_error ? (
+                  <p role="alert" className="text-destructive text-sm">
+                    版本同步失败：{releaseCatalog.sync_error}
+                  </p>
                 ) : releaseCatalog.mode === 'branch' ? (
-                  <p className="text-sm text-muted-foreground">该插件尚无可识别的发布版本，使用分支安装。</p>
+                  <p className="text-muted-foreground text-sm">
+                    该插件尚无可识别的发布版本，使用分支安装。
+                  </p>
                 ) : (
                   <>
-                    {versionSelection && installedVersion && selectedRelease?.version !== installedVersion && (
-                      <p className="text-sm text-muted-foreground">切换版本会备份当前插件目录；降级不会回滚插件数据。</p>
-                    )}
+                    {versionSelection &&
+                      installedVersion &&
+                      selectedRelease?.version !== installedVersion && (
+                        <p className="text-muted-foreground text-sm">
+                          切换版本会备份当前插件目录；降级不会回滚插件数据。
+                        </p>
+                      )}
                     {!releaseCatalog.recommended_version && (
-                      <p role="status" className="text-sm text-muted-foreground">没有兼容的稳定版本；可在列表中查看各版本不兼容的原因，或手动选择兼容的预发布版本。</p>
+                      <p role="status" className="text-muted-foreground text-sm">
+                        没有兼容的稳定版本；可在列表中查看各版本不兼容的原因，或手动选择兼容的预发布版本。
+                      </p>
                     )}
                   </>
-                )
-              )}
+                ))}
             </CardContent>
           </Card>
 
@@ -738,9 +918,16 @@ export function PluginDetailPage({
                 <Card data-plugin-detail-doc-tabs="true">
                   <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0">
                     <CardTitle className="text-lg">插件说明</CardTitle>
-                    <TabsList aria-label="插件文档" className="ml-auto h-auto gap-2 bg-transparent p-0">
-                      <TabsTrigger value="readme" size="sm">README</TabsTrigger>
-                      <TabsTrigger value="changelog" size="sm">更新日志</TabsTrigger>
+                    <TabsList
+                      aria-label="插件文档"
+                      className="ml-auto h-auto gap-2 bg-transparent p-0"
+                    >
+                      <TabsTrigger value="readme" size="sm">
+                        README
+                      </TabsTrigger>
+                      <TabsTrigger value="changelog" size="sm">
+                        更新日志
+                      </TabsTrigger>
                     </TabsList>
                   </CardHeader>
                   <TabsContent value="readme" asChild>
@@ -752,9 +939,7 @@ export function PluginDetailPage({
                       ) : readme ? (
                         <MarkdownRenderer content={readme} />
                       ) : (
-                        <div className="text-center text-muted-foreground py-12">
-                          暂无说明文档
-                        </div>
+                        <div className="text-muted-foreground py-12 text-center">暂无说明文档</div>
                       )}
                     </CardContent>
                   </TabsContent>
@@ -767,9 +952,7 @@ export function PluginDetailPage({
                       ) : changelog ? (
                         <MarkdownRenderer content={changelog} />
                       ) : (
-                        <div className="text-center text-muted-foreground py-12">
-                          暂无更新日志
-                        </div>
+                        <div className="text-muted-foreground py-12 text-center">暂无更新日志</div>
                       )}
                     </CardContent>
                   </TabsContent>
@@ -785,10 +968,12 @@ export function PluginDetailPage({
                   <CardTitle className="text-lg">统计信息</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  <p className="mb-3 text-xs text-muted-foreground">
+                  <p className="text-muted-foreground mb-3 text-xs">
                     最新更新：{formatPluginUpdateDate(latestPluginUpdate)}
                   </p>
-                  {!deferContent && plugin.manifest.id && <PluginStats pluginId={plugin.manifest.id} />}
+                  {!deferContent && plugin.manifest.id && (
+                    <PluginStats pluginId={plugin.manifest.id} />
+                  )}
                 </CardContent>
               </Card>
 
@@ -800,15 +985,19 @@ export function PluginDetailPage({
                 <CardContent data-plugin-detail-info="true" className="space-y-4">
                   <div className="space-y-3">
                     <div className="flex items-start gap-2 text-sm">
-                      <Tag className="h-4 w-4 shrink-0 text-muted-foreground mt-0.5" />
-                      <span className="shrink-0 text-muted-foreground">插件 ID:</span>
-                      <span className="min-w-0 break-all font-mono font-medium select-all">{plugin.id}</span>
+                      <Tag className="text-muted-foreground mt-0.5 h-4 w-4 shrink-0" />
+                      <span className="text-muted-foreground shrink-0">插件 ID:</span>
+                      <span className="min-w-0 font-mono font-medium break-all select-all">
+                        {plugin.id}
+                      </span>
                     </div>
 
                     <div className="flex items-center gap-2 text-sm">
-                      <User className="h-4 w-4 text-muted-foreground" />
+                      <User className="text-muted-foreground h-4 w-4" />
                       <span className="text-muted-foreground">作者:</span>
-                      <span className="font-medium">{plugin.manifest.author?.name || 'Unknown'}</span>
+                      <span className="font-medium">
+                        {plugin.manifest.author?.name || 'Unknown'}
+                      </span>
                       {plugin.manifest.author?.url && (
                         <a
                           href={plugin.manifest.author.url}
@@ -822,32 +1011,34 @@ export function PluginDetailPage({
                     </div>
 
                     <div className="flex items-center gap-2 text-sm">
-                      <Package className="h-4 w-4 text-muted-foreground" />
+                      <Package className="text-muted-foreground h-4 w-4" />
                       <span className="text-muted-foreground">版本:</span>
-                      <span className="font-medium">v{selectedRelease?.version || plugin.manifest.version}</span>
+                      <span className="font-medium">
+                        v{selectedRelease?.version || plugin.manifest.version}
+                      </span>
                     </div>
 
                     <div className="flex items-center gap-2 text-sm">
-                      <Info className="h-4 w-4 text-muted-foreground" />
+                      <Info className="text-muted-foreground h-4 w-4" />
                       <span className="text-muted-foreground">类型:</span>
                       <span className="font-medium">{getPluginTypeLabel(plugin)}</span>
                     </div>
 
                     <div className="flex items-center gap-2 text-sm">
-                      <Shield className="h-4 w-4 text-muted-foreground" />
+                      <Shield className="text-muted-foreground h-4 w-4" />
                       <span className="text-muted-foreground">许可证:</span>
                       <span className="font-medium">{plugin.manifest.license}</span>
                     </div>
 
                     {plugin.manifest.homepage_url && (
                       <div className="flex items-center gap-2 text-sm">
-                        <Globe className="h-4 w-4 text-muted-foreground" />
+                        <Globe className="text-muted-foreground h-4 w-4" />
                         <span className="text-muted-foreground">主页:</span>
                         <a
                           href={plugin.manifest.homepage_url}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="text-primary hover:underline flex items-center gap-1"
+                          className="text-primary flex items-center gap-1 hover:underline"
                         >
                           访问
                           <ExternalLink className="h-3 w-3" />
@@ -857,13 +1048,13 @@ export function PluginDetailPage({
 
                     {plugin.manifest.repository_url && (
                       <div className="flex items-center gap-2 text-sm">
-                        <GitBranch className="h-4 w-4 text-muted-foreground" />
+                        <GitBranch className="text-muted-foreground h-4 w-4" />
                         <span className="text-muted-foreground">仓库:</span>
                         <a
                           href={plugin.manifest.repository_url}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="text-primary hover:underline flex items-center gap-1"
+                          className="text-primary flex items-center gap-1 hover:underline"
                         >
                           GitHub
                           <ExternalLink className="h-3 w-3" />
@@ -871,13 +1062,16 @@ export function PluginDetailPage({
                       </div>
                     )}
 
-                    <div className="pt-2 border-t">
-                      <div className="flex items-center gap-2 text-sm mb-2">
-                        <Info className="h-4 w-4 text-muted-foreground" />
+                    <div className="border-t pt-2">
+                      <div className="mb-2 flex items-center gap-2 text-sm">
+                        <Info className="text-muted-foreground h-4 w-4" />
                         <span className="text-muted-foreground">支持版本:</span>
                       </div>
-                      <div className="text-sm pl-6 font-medium">
-                        {(selectedRelease?.manifest || plugin.manifest).host_application.min_version}
+                      <div className="pl-6 text-sm font-medium">
+                        {
+                          (selectedRelease?.manifest || plugin.manifest).host_application
+                            .min_version
+                        }
                         {(selectedRelease?.manifest || plugin.manifest).host_application.max_version
                           ? ` - ${(selectedRelease?.manifest || plugin.manifest).host_application.max_version}`
                           : ' - 最新版本'}
@@ -895,11 +1089,11 @@ export function PluginDetailPage({
                   </CardHeader>
                   <CardContent className="space-y-4">
                     <div>
-                      <p className="text-sm text-muted-foreground mb-2">关键词</p>
+                      <p className="text-muted-foreground mb-2 text-sm">关键词</p>
                       <div data-plugin-detail-keywords="true" className="flex flex-wrap gap-2">
                         {plugin.manifest.keywords.map((keyword) => (
                           <Badge key={keyword} variant="outline" className="text-xs">
-                            <Tag className="h-3 w-3 mr-1" />
+                            <Tag className="mr-1 h-3 w-3" />
                             {keyword}
                           </Badge>
                         ))}

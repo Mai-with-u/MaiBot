@@ -8,6 +8,7 @@
 或已经失效的堆节点。
 """
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -60,8 +61,8 @@ class OutboundTracker:
     - 发送开始后，需要在最终回执返回前保留一份 pending 状态
     - 平台返回 ``external_message_id`` 后，需要保留一段时间的回执索引
 
-    当前实现使用 ``dict + heapq`` 做 TTL 管理：
-    - ``dict`` 提供 ``O(1)`` 级别的主键查询
+    当前实现使用 ``OrderedDict + heapq`` 做 TTL 与容量管理：
+    - ``OrderedDict`` 提供 ``O(1)`` 级别的主键查询，满载时从头部淘汰最旧记录
     - ``heapq`` 提供按过期时间排序的懒清理能力
 
     这比“每次 begin/finish/get 都全表扫描”的实现更适合高吞吐出站场景。
@@ -78,23 +79,27 @@ class OutboundTracker:
         - 空间复杂度为 ``O(p + r)``
     """
 
-    def __init__(self, ttl_seconds: float = 1800.0) -> None:
+    def __init__(self, ttl_seconds: float = 1800.0, max_entries: int = 4096) -> None:
         """初始化出站跟踪器。
 
         Args:
             ttl_seconds: 待完成记录与按外部消息 ID 建立的回执索引保留时长，
                 单位为秒。
+            max_entries: pending 与回执索引各自的上限，超出后淘汰最旧条目。
 
         Raises:
-            ValueError: 当 ``ttl_seconds`` 非正数时抛出。
+            ValueError: 当 ``ttl_seconds`` 或 ``max_entries`` 非正数时抛出。
         """
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds 必须大于 0")
+        if max_entries <= 0:
+            raise ValueError("max_entries 必须大于 0")
 
         self._ttl_seconds = ttl_seconds
-        self._pending: Dict[Tuple[str, str], PendingOutboundRecord] = {}
+        self._max_entries = max_entries
+        self._pending: OrderedDict[Tuple[str, str], PendingOutboundRecord] = OrderedDict()
         self._pending_expire_heap: List[Tuple[float, str, str]] = []
-        self._receipts_by_external_id: Dict[str, StoredDeliveryReceipt] = {}
+        self._receipts_by_external_id: OrderedDict[str, StoredDeliveryReceipt] = OrderedDict()
         self._receipt_expire_heap: List[Tuple[float, str]] = []
 
     @staticmethod
@@ -150,6 +155,7 @@ class OutboundTracker:
         )
         self._pending[pending_key] = record
         heapq.heappush(self._pending_expire_heap, (expires_at, internal_message_id, driver_id))
+        self._trim_overflow()
         return record
 
     def finish_tracking(self, receipt: DeliveryReceipt) -> Optional[PendingOutboundRecord]:
@@ -185,6 +191,7 @@ class OutboundTracker:
                 expires_at=expires_at,
             )
             heapq.heappush(self._receipt_expire_heap, (expires_at, receipt.external_message_id))
+        self._trim_overflow()
         return pending_record
 
     def get_pending(
@@ -227,6 +234,29 @@ class OutboundTracker:
         self._cleanup_expired(time.monotonic())
         stored_receipt = self._receipts_by_external_id.get(external_message_id)
         return stored_receipt.receipt if stored_receipt else None
+
+    def discard_pending(self, internal_message_id: str, driver_id: str) -> None:
+        """取消尚未完成的跟踪，不写入回执。"""
+        self._pending.pop(self._build_pending_key(internal_message_id, driver_id), None)
+
+    def _trim_overflow(self) -> None:
+        """满载时淘汰最旧 pending 与回执，并在堆明显大于上限时重建。"""
+        while len(self._pending) > self._max_entries:
+            self._pending.popitem(last=False)
+        while len(self._receipts_by_external_id) > self._max_entries:
+            self._receipts_by_external_id.popitem(last=False)
+        if len(self._pending_expire_heap) > self._max_entries * 2:
+            self._pending_expire_heap = [
+                (record.expires_at, record.internal_message_id, record.driver_id)
+                for record in self._pending.values()
+            ]
+            heapq.heapify(self._pending_expire_heap)
+        if len(self._receipt_expire_heap) > self._max_entries * 2:
+            self._receipt_expire_heap = [
+                (stored.expires_at, external_id)
+                for external_id, stored in self._receipts_by_external_id.items()
+            ]
+            heapq.heapify(self._receipt_expire_heap)
 
     def clear(self) -> None:
         """清空全部待完成记录与已保存回执。"""

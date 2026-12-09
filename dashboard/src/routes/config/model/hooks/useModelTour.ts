@@ -95,7 +95,10 @@ export function useModelTour(options: UseModelTourOptions = {}): UseModelTourRet
   }, [tourState.stepIndex, tourState.activeTourId, tourState.isRunning, navigate])
 
   useEffect(() => {
-    const taskEditorActive = tourState.activeTourId === MODEL_ASSIGNMENT_TOUR_ID && tourState.isRunning && tourState.stepIndex === 19
+    const taskEditorActive =
+      tourState.activeTourId === MODEL_ASSIGNMENT_TOUR_ID &&
+      tourState.isRunning &&
+      tourState.stepIndex === 19
     if (taskEditorActive !== taskEditorActiveRef.current) {
       taskEditorActiveRef.current = taskEditorActive
       if (taskEditorActive) onOpenTaskEditor?.()
@@ -163,7 +166,10 @@ export function useModelTour(options: UseModelTourOptions = {}): UseModelTourRet
       if (currentStep === 1 && didClickTourTarget(event, '[data-tour="providers-tab-trigger"]')) {
         onOpenProvidersTab?.()
         setTimeout(() => goToStep(2), 300)
-      } else if (currentStep === 2 && didClickTourTarget(event, '[data-tour="add-provider-button"]')) {
+      } else if (
+        currentStep === 2 &&
+        didClickTourTarget(event, '[data-tour="add-provider-button"]')
+      ) {
         setTimeout(() => goToStep(3), 300)
       } else if (
         currentStep === 9 &&

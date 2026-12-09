@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 
 import { resolveApiPath } from '@/lib/api-base'
 import { backendApi } from '@/lib/http'
 import { isElectron } from '@/lib/runtime'
 import { getSetting } from '@/lib/settings-manager'
-import { scopeBotResourcePath, useHostRuntime } from '@/host/state'
+import { scopeBotResourcePath, useSelectedBotId } from '@/host/state'
 
 export type AvatarTargetType = 'user' | 'group'
 
@@ -17,29 +17,35 @@ export function isAvatarFetchEnabled(): boolean {
   return getSetting('enableAvatarFetch')
 }
 
+const avatarFetchListeners = new Set<() => void>()
+
+function emitAvatarFetch(): void {
+  for (const listener of avatarFetchListeners) listener()
+}
+
+function handleAvatarSettingsChange(event: Event): void {
+  const detail = (event as CustomEvent<{ key?: string }>).detail
+  if (!detail?.key || detail.key === 'enableAvatarFetch') emitAvatarFetch()
+}
+
+function subscribeAvatarFetch(listener: () => void): () => void {
+  avatarFetchListeners.add(listener)
+  if (avatarFetchListeners.size === 1) {
+    window.addEventListener('maibot-settings-change', handleAvatarSettingsChange)
+    window.addEventListener('maibot-settings-reset', emitAvatarFetch)
+    window.addEventListener('storage', emitAvatarFetch)
+  }
+  return () => {
+    avatarFetchListeners.delete(listener)
+    if (avatarFetchListeners.size > 0) return
+    window.removeEventListener('maibot-settings-change', handleAvatarSettingsChange)
+    window.removeEventListener('maibot-settings-reset', emitAvatarFetch)
+    window.removeEventListener('storage', emitAvatarFetch)
+  }
+}
+
 export function useAvatarFetchEnabled(): boolean {
-  const [enabled, setEnabled] = useState(() => isAvatarFetchEnabled())
-
-  useEffect(() => {
-    const syncEnabled = () => setEnabled(isAvatarFetchEnabled())
-    const handleSettingsChange = (event: Event) => {
-      const detail = (event as CustomEvent<{ key?: string }>).detail
-      if (!detail?.key || detail.key === 'enableAvatarFetch') {
-        syncEnabled()
-      }
-    }
-
-    window.addEventListener('maibot-settings-change', handleSettingsChange)
-    window.addEventListener('maibot-settings-reset', syncEnabled)
-    window.addEventListener('storage', syncEnabled)
-    return () => {
-      window.removeEventListener('maibot-settings-change', handleSettingsChange)
-      window.removeEventListener('maibot-settings-reset', syncEnabled)
-      window.removeEventListener('storage', syncEnabled)
-    }
-  }, [])
-
-  return enabled
+  return useSyncExternalStore(subscribeAvatarFetch, isAvatarFetchEnabled, isAvatarFetchEnabled)
 }
 
 export function buildWebuiAvatarPath(
@@ -71,15 +77,20 @@ export function useResolvedAvatarUrl(
   route?: AvatarRoute
 ): string | undefined {
   const avatarFetchEnabled = useAvatarFetchEnabled()
-  const { selected_bot_id } = useHostRuntime()
+  const selectedBotId = useSelectedBotId()
   const accountId = route?.accountId
   const scope = route?.scope
   const avatarPath = useMemo(
     () => {
-      const path = buildWebuiAvatarPath(platform, targetId, targetType, version, { accountId, scope })
+      const path = buildWebuiAvatarPath(platform, targetId, targetType, version, {
+        accountId,
+        scope,
+      })
       return path ? scopeBotResourcePath(path) : null
     },
-    [platform, targetId, targetType, version, accountId, scope, selected_bot_id]
+    // selectedBotId 不出现在拼接里，但切换 Bot 后 scopeBotResourcePath 的结果会变。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [platform, targetId, targetType, version, accountId, scope, selectedBotId]
   )
   const canResolve = Boolean(avatarFetchEnabled && avatarPath)
   // 浏览器里接口与页面同源，路径本身就是地址，首帧即可给出，已缓存的头像不会先闪一下默认头像；

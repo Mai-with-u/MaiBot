@@ -2,8 +2,8 @@
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from time import perf_counter
-from typing import Any, AsyncIterator, Dict, List
+from time import monotonic, perf_counter
+from typing import Any, AsyncIterator, Callable, Dict, List, cast
 
 import asyncio
 
@@ -17,8 +17,15 @@ from src.common.logger import get_logger
 
 logger = get_logger("model_task_usage")
 
+
+def _select(*entities: Any) -> Any:
+    """sqlmodel.select 的重载只覆盖到 4 列，更多列的查询运行时行为不变。"""
+    return cast(Callable[..., Any], select)(*entities)
+
 # 分钟汇总只保留最近七天，详细统计据此标注失败率的实际覆盖范围。
 MODEL_TASK_USAGE_RETENTION = timedelta(days=7)
+_PRUNE_INTERVAL_SECONDS = 3600.0
+_last_prune_at = float("-inf")
 
 
 def record_model_task_usage(
@@ -31,6 +38,7 @@ def record_model_task_usage(
     recorded_at: datetime,
 ) -> None:
     """原子累加分钟桶并清理七天前的汇总，存储量不随调用次数增长。"""
+    global _last_prune_at
     bucket_time = recorded_at.replace(second=0, microsecond=0)
     statement = insert(ModelTaskUsage).values(
         bucket_time=bucket_time,
@@ -52,9 +60,12 @@ def record_model_task_usage(
     )
     with get_db_session() as session:
         session.exec(statement)
-        session.exec(
-            delete(ModelTaskUsage).where(col(ModelTaskUsage.bucket_time) < bucket_time - MODEL_TASK_USAGE_RETENTION)
-        )
+        now = monotonic()
+        if now - _last_prune_at >= _PRUNE_INTERVAL_SECONDS:
+            session.exec(
+                delete(ModelTaskUsage).where(col(ModelTaskUsage.bucket_time) < bucket_time - MODEL_TASK_USAGE_RETENTION)
+            )
+            _last_prune_at = now
 
 
 @asynccontextmanager
@@ -87,7 +98,7 @@ def get_model_task_usage(task_name: str, hours: int = 24) -> Dict[str, Any]:
     start = (end - timedelta(hours=hours)).replace(second=0, microsecond=0)
     with get_db_session(auto_commit=False) as session:
         rows = session.exec(
-            select(
+            _select(
                 ModelTaskUsage.model_name,
                 ModelTaskUsage.model_identifier,
                 ModelTaskUsage.provider_name,
@@ -127,7 +138,7 @@ def fetch_model_task_usage_groups(start: datetime, end: datetime) -> List[Dict[s
     """按模型、供应商、任务聚合时间范围内的调用尝试，供详细统计计算失败率。"""
     with get_db_session(auto_commit=False) as session:
         rows = session.exec(
-            select(
+            _select(
                 ModelTaskUsage.model_name,
                 ModelTaskUsage.provider_name,
                 ModelTaskUsage.task_name,
@@ -161,7 +172,7 @@ def fetch_model_task_usage_minutes(start: datetime, end: datetime) -> List[Dict[
                 func.sum(ModelTaskUsage.failure_count),
             )
             .where(ModelTaskUsage.bucket_time >= start, ModelTaskUsage.bucket_time <= end)
-            .group_by(ModelTaskUsage.bucket_time)
+            .group_by(col(ModelTaskUsage.bucket_time))
         ).all()
     return [
         {"bucket_time": bucket_time, "attempt_count": int(attempts or 0), "failure_count": int(failures or 0)}

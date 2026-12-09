@@ -135,7 +135,7 @@ def parse_learning_candidates(response: str, source: str, kind: LearningKind) ->
 async def extract_text_candidates(text: str, kind: LearningKind) -> List[LearnedCandidate]:
     """在 bot 主循环使用 learner 任务；WebUI 只等待异步结果。"""
     from src.common.data_models.llm_service_data_models import LLMGenerationOptions
-    from src.llm_models.payload_content.context_item import ContextItemBuilder, RoleType
+    from src.llm_models.payload_content.context_item import ContextItem, ContextItemBuilder, RoleType
     from src.llm_models.payload_content.resp_format import RespFormat, RespFormatType
     from src.prompt.prompt_manager import prompt_manager
     from src.services.llm_service import LLMServiceClient
@@ -146,7 +146,7 @@ async def extract_text_candidates(text: str, kind: LearningKind) -> List[Learned
         [{"id": source_id, "text": excerpt} for source_id, excerpt in build_learning_sources(text).items()],
         ensure_ascii=False,
     )
-    messages = [
+    messages: List[ContextItem] = [
         ContextItemBuilder().set_role(RoleType.System).add_text_content(instructions).build(),
         ContextItemBuilder().set_role(RoleType.User).add_text_content(numbered_sources).build(),
     ]

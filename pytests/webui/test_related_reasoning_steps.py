@@ -1,10 +1,14 @@
+from datetime import datetime
 from types import SimpleNamespace
+from typing import cast
 import asyncio
 import json
 
 import pytest
 
+from src.chat.message_receive.message import SessionMessage
 from src.config.config import global_config
+from src.maisaka.runtime import MaisakaHeartFlowChatting
 from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
 from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
 from src.maisaka.display.reasoning_steps import (
@@ -65,6 +69,10 @@ def test_related_steps_keep_legacy_passive_source(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_trace_propagates_to_threads_and_preview_write_tasks(tmp_path, monkeypatch):
     monkeypatch.setattr(PromptPreviewLogger, "_BASE_DIR", tmp_path)
+    monkeypatch.setattr(
+        "src.maisaka.display.prompt_cli_renderer._build_webui_local_base_url",
+        lambda: "http://127.0.0.1:7999",
+    )
     tasks = []
     monkeypatch.setattr(PromptPreviewLogger, "_submit", tasks.append)
     token = reasoning_trace_id.set("b" * 32)
@@ -98,10 +106,11 @@ async def test_memory_steps_record_actual_host_injections(monkeypatch):
     monkeypatch.setattr("src.maisaka.reasoning_engine.image_memory_injector.build_injection_message", images)
     saved = []
     monkeypatch.setattr(PromptCLIVisualizer, "build_text_preview_access", lambda *args, **kwargs: saved.append(kwargs))
-    runtime = SimpleNamespace(session_id="chat", log_prefix="test")
+    runtime = cast(MaisakaHeartFlowChatting, SimpleNamespace(session_id="chat", log_prefix="test"))
     engine = MaisakaReasoningEngine(runtime)
     injected = await engine._build_planner_injected_user_messages(
-        profile_message=None, source_messages=[], deferred_tools_reminder="",
+        profile_message=SessionMessage(message_id="memory", timestamp=datetime.now(), platform="qq"),
+        source_messages=[],
     )
     assert injected == ["recalled memory", "person profile"]
     assert [record["category"] for record in saved] == ["memory_heuristic", "memory_profile", "memory_image"]

@@ -13,7 +13,7 @@ import sqlite3
 import tomllib
 import uuid
 
-from src.person_info.identity import load_aliases, person_id_for, resolve_alias
+from src.person_info.identity import invalidate_alias_cache, load_aliases, person_id_for, resolve_alias
 
 from .person_memory_migration import CurrentMemoryPlan
 from .person_migration_plan import DatabasePlan, dumps, fingerprint, loads, quote
@@ -254,6 +254,10 @@ def execute(plan: Dict[str, Any], *, expected_root: Path) -> Path:
             conn.execute("CREATE TABLE IF NOT EXISTS person_identity_state (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")
             conn.execute("INSERT OR REPLACE INTO person_identity_state VALUES (1, ?)", (fresh["aliases"]["after"],))
             conn.commit()
+            invalidate_alias_cache()
+            from src.person_info.person_info import invalidate_known_person_cache
+
+            invalidate_known_person_cache()
         except BaseException:
             conn.rollback()
             state["status"] = "failed"

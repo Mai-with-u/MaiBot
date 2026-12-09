@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Dict, List, Optional, Sequence, TYPE_CHECKING
 from uuid import uuid4
 
 import asyncio
+import json
 
 from src.chat.message_receive.message import SessionMessage
 from src.chat.utils.utils import (
@@ -317,19 +318,41 @@ class BuiltinToolRuntimeContext:
 
         return await resolve_context_image(self.runtime, target_message_id, image_index)
 
+    @staticmethod
+    def _normalize_emoji_attachment_reference(reference: Any) -> Any:
+        """把序列化成字符串的表情引用还原为对象。"""
+
+        if not isinstance(reference, str):
+            return reference
+        stripped = reference.strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
+            return reference
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError("attach_emoji 的 JSON 对象无法解析。") from exc
+        if isinstance(parsed, dict):
+            return parsed
+        raise ValueError("attach_emoji 需要上下文表情引用、情绪或画面描述。")
+
     async def _resolve_emoji_attachment(self, reference: Any) -> EmojiComponent:
         """把 attach_emoji 参数解析为表情包组件。"""
 
+        reference = self._normalize_emoji_attachment_reference(reference)
         if isinstance(reference, str):
             return await self.load_emoji_by_description(reference, self.runtime.session_id)
         if isinstance(reference, dict):
             if reference.keys() & {"emotion", "content"}:
                 if reference.keys() - {"emotion", "content"} or any(
-                    not isinstance(value, str) or not value.strip() for value in reference.values()
+                    not isinstance(value, str) for value in reference.values()
                 ):
-                    raise ValueError("语义表情引用只能填写非空的 emotion 和 content 文本。")
+                    raise ValueError("语义表情引用只能填写 emotion 和 content 文本。")
+                emotion = reference.get("emotion", "").strip()
+                content = reference.get("content", "").strip()
+                if not emotion and not content:
+                    raise ValueError("语义表情引用至少需要一项非空的情绪或画面描述。")
                 return await self.load_emoji_by_description(
-                    reference.get("emotion", ""), self.runtime.session_id, content=reference.get("content", ""),
+                    emotion, self.runtime.session_id, content=content,
                 )
             source_id = reference.get("msg_id")
             index = reference.get("index", 0)
@@ -500,16 +523,35 @@ class BuiltinToolRuntimeContext:
         emoji = None
         if raw_emoji is not None:
             source = {dict: "context", str: "semantic"}.get(type(raw_emoji), "invalid")
-            if isinstance(raw_emoji, dict) and raw_emoji.keys() & {"emotion", "content"}:
-                source = "semantic"
+            normalized_emoji = raw_emoji
             try:
-                emoji = await self._resolve_emoji_attachment(raw_emoji)
+                normalized_emoji = self._normalize_emoji_attachment_reference(raw_emoji)
+                source = {dict: "context", str: "semantic"}.get(type(normalized_emoji), "invalid")
+                if isinstance(normalized_emoji, dict) and normalized_emoji.keys() & {"emotion", "content"}:
+                    source = "semantic"
+                emoji = await self._resolve_emoji_attachment(normalized_emoji)
             except Exception as exc:
                 logger.warning(
                     f"attach_emoji resolution=failed source={source} error={type(exc).__name__}", exc_info=True
                 )
             else:
-                logger.info(f"attach_emoji resolution=resolved source={source}")
+                emotion = ""
+                content = ""
+                if isinstance(normalized_emoji, dict):
+                    raw_emotion = normalized_emoji.get("emotion", "")
+                    raw_content = normalized_emoji.get("content", "")
+                    if isinstance(raw_emotion, str):
+                        emotion = raw_emotion.strip()
+                    if isinstance(raw_content, str):
+                        content = raw_content.strip()
+                elif isinstance(normalized_emoji, str):
+                    emotion = normalized_emoji.strip()
+                detail = ""
+                if emotion:
+                    detail += f" emotion={emotion}"
+                if content:
+                    detail += f" content={content}"
+                logger.info(f"attach_emoji resolution=resolved source={source}{detail}")
 
         return ResolvedReplyAttachments(at_components, image_components, emoji)
 
