@@ -28,22 +28,34 @@ from src.llm_models.exceptions import (
 )
 from src.llm_models.payload_content.context_item import FunctionCallItem
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
+from src.maisaka.context.compaction import ContextSummaryMessage, build_context_summary
+from src.maisaka.context.history import build_prefixed_message_sequence, build_session_message_visible_text
 from src.maisaka.context.messages import (
+    ComplexSessionMessage,
     ContentContextMessage,
     InternalContextMessage,
     LLMContextMessage,
     ModelOutputContextMessage,
     ReferenceMessage,
     SessionBackedMessage,
-    ToolResultMessage,
     ToolResultMediaMessage,
+    ToolResultMessage,
+    contains_complex_message,
 )
-from src.maisaka.context.compaction import ContextSummaryMessage, build_context_summary
+from src.maisaka.context.planner_messages import build_planner_user_prefix_from_session_message
 from src.maisaka.context.post_processor import process_chat_history_after_cycle
+from src.maisaka.display.stage_status_board import remove_stage_status, update_stage_status
 from src.maisaka.mode_policy import build_consecutive_wait_reminders
 from src.maisaka.monitor.events import emit_flow_step, emit_planner_snapshot, emit_session_start
-from src.maisaka.display.stage_status_board import remove_stage_status, update_stage_status
 from src.maisaka.tool_result_condenser import condense_tool_result, should_condense_tool_result
+from src.maisaka.visual.chat_history_refresher import (
+    has_pending_image_recognition,
+    log_pending_image_recognition_before_text_planner,
+    refresh_chat_history_visual_placeholders,
+    subscribe_image_recognition_wake,
+    unsubscribe_image_recognition_wake,
+)
+from src.maisaka.visual.mode_utils import resolve_enable_visual_planner
 
 from .context import FocusCheckpointStore, FocusContextEntry
 from .tools import FocusToolRouter
@@ -430,6 +442,113 @@ class FocusGroupRuntime:
         self.entries.extend(self._sent)
         self._sent.clear()
 
+    async def _build_entry_history_message(
+        self,
+        message: SessionMessage,
+        source_kind: str,
+    ) -> Optional[LLMContextMessage]:
+        """按消息所属成员重建历史消息；成员已退出共享组时保持 Focus 前缀格式回退。"""
+        member = self.members.get(message.session_id)
+        if member is not None:
+            return await member._reasoning_engine._build_history_message(message, source_kind=source_kind)
+
+        visible_text = self._build_entry_visible_text(message, source_kind)
+        planner_prefix = build_planner_user_prefix_from_session_message(
+            message,
+            include_chat_id=True,
+            is_self_message=source_kind == "guided_reply",
+        )
+        if contains_complex_message(message.raw_message):
+            return ComplexSessionMessage.from_complex_session_message(
+                message,
+                planner_prefix=planner_prefix,
+                visible_text=visible_text,
+                source_kind=source_kind,
+            )
+        prefixed_sequence = build_prefixed_message_sequence(message.raw_message, planner_prefix)
+        if not prefixed_sequence.components:
+            return None
+        return SessionBackedMessage.from_session_message(
+            message,
+            raw_message=prefixed_sequence,
+            visible_text=visible_text,
+            source_kind=source_kind,
+        )
+
+    def _build_entry_visible_text(self, message: SessionMessage, source_kind: str) -> str:
+        member = self.members.get(message.session_id)
+        if member is not None:
+            return member._reasoning_engine._build_legacy_visible_text(
+                message,
+                message.raw_message,
+                source_kind=source_kind,
+            )
+        return build_session_message_visible_text(
+            message,
+            message.raw_message,
+            include_reply_components=source_kind != "guided_reply",
+        )
+
+    async def _refresh_visual_placeholders_once(self) -> int:
+        """刷新共享时间线及成员上下文中已完成识图的视觉占位文本。"""
+        refreshed_count = 0
+        for entry in self.entries:
+            refreshed_count += await refresh_chat_history_visual_placeholders(
+                chat_history=entry.messages,
+                build_history_message=self._build_entry_history_message,
+                build_visible_text=self._build_entry_visible_text,
+            )
+        if refreshed_count > 0:
+            for member in self.members.values():
+                await member._reasoning_engine._refresh_chat_history_visual_placeholders_once(member._chat_history)
+            self._schedule_checkpoint()
+        return refreshed_count
+
+    @staticmethod
+    def _resolve_image_recognition_wait_seconds() -> float:
+        if resolve_enable_visual_planner():
+            return 0.0
+        try:
+            wait_seconds = float(global_config.visual.wait_image_recognize_max_time)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, wait_seconds)
+
+    async def _refresh_visual_placeholders(self) -> int:
+        """进入共享规划前刷新视觉占位，并在纯文本规划模式下按预算等待待完成的 VLM 识图。"""
+        refreshed_count = await self._refresh_visual_placeholders_once()
+        wait_seconds = self._resolve_image_recognition_wait_seconds()
+        if wait_seconds <= 0:
+            return refreshed_count
+
+        if not await asyncio.to_thread(has_pending_image_recognition, self.history):
+            return refreshed_count
+
+        self._set_stage("等待识图", "等待组内图片识别完成后进入共享规划")
+        wake_event = asyncio.Event()
+        subscribe_image_recognition_wake(wake_event)
+        deadline = time.monotonic() + wait_seconds
+        try:
+            while not self._closed:
+                if not await asyncio.to_thread(has_pending_image_recognition, self.history):
+                    break
+                remaining_seconds = deadline - time.monotonic()
+                if remaining_seconds <= 0:
+                    break
+                wake_event.clear()
+                if not await asyncio.to_thread(has_pending_image_recognition, self.history):
+                    break
+                try:
+                    await asyncio.wait_for(wake_event.wait(), timeout=remaining_seconds)
+                except TimeoutError:
+                    break
+                refreshed_count += await self._refresh_visual_placeholders_once()
+        finally:
+            unsubscribe_image_recognition_wake(wake_event)
+
+        refreshed_count += await self._refresh_visual_placeholders_once()
+        return refreshed_count
+
     def _roster(self) -> str:
         chats = []
         for sid, runtime in self.members.items():
@@ -542,15 +661,25 @@ class FocusGroupRuntime:
             if self._closed or self._wait_until is not None:
                 return
             self._take_pending_inputs()
+            await self._refresh_visual_placeholders()
             await self._compact()
             await self.tools.refresh()
             generation = self._generation
             references = await self._build_references()
             # 整理参考信息期间到达的所有输入也接入本次请求；请求发出后使用固定快照。
+            had_late_inputs = bool(self._pending or self._sent)
             self._take_pending_inputs()
+            if had_late_inputs:
+                await self._refresh_visual_placeholders()
             related = set(self.members)
             covered = [(sid, sequence) for entry in self.entries for sid, sequence in entry.progress.items()]
             history = self.history
+            if not resolve_enable_visual_planner():
+                await asyncio.to_thread(
+                    log_pending_image_recognition_before_text_planner,
+                    history,
+                    log_prefix=f"[{self.monitor_name}]",
+                )
             self._cycle += 1
             logical_turn_id = uuid.uuid4().hex
             self._set_stage("Planner", f"汇合 {len(self.members)} 个聊天，等待模型响应")
