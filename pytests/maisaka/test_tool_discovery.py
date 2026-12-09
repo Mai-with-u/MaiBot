@@ -92,6 +92,22 @@ def append_search(chat, result):
     return call, message
 
 
+def test_search_checks_current_blocks_against_cached_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    chat = runtime()
+    name = "view_forward_message"
+    builtin = ToolSpec(name=name, provider_name="maisaka_builtin")
+    other = ToolSpec(name=f"plugin_{name}", provider_name="plugin")
+    chat.update_deferred_tool_specs([builtin, other])
+    monkeypatch.setattr(
+        "src.maisaka.runtime.get_blocked_builtin_tools",
+        lambda context: {name} if context.session_id == "real-session" else set(),
+    )
+
+    assert chat.search_deferred_tool_specs(name, limit=5) == [other]
+    chat.session_id = "another-session"
+    assert chat.search_deferred_tool_specs(name, limit=5) == [builtin, other]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("load_all", [False, True])
 async def test_search_keeps_top_level_tools_and_directory_stable_across_rounds(monkeypatch, load_all):

@@ -73,6 +73,7 @@ from .plugin_catalog import PluginCatalog
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
+    from src.core.tooling import ToolAvailabilityContext
     from src.plugin_runtime.host.message_utils import MessageDict
     from src.plugin_runtime.host.supervisor import PluginSupervisor
 
@@ -1114,6 +1115,10 @@ class PluginRuntimeManager(
     def supervisors(self) -> List["PluginSupervisor"]:
         """获取所有活跃的 Supervisor"""
         return [s for s in (self._builtin_supervisor, self._third_party_supervisor) if s is not None]
+
+    def get_blocked_builtin_tools(self, context: Optional["ToolAvailabilityContext"]) -> Set[str]:
+        """合并所有 Runner 对当前会话生效的内置工具禁用规则。"""
+        return {name for supervisor in self.supervisors for name in supervisor.get_blocked_builtin_tools(context)}
 
     def register_hook_spec(self, spec: HookSpec) -> None:
         """注册单个命名 Hook 规格。

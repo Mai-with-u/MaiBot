@@ -4,6 +4,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
+from pydantic import ValidationError
 import asyncio
 import contextlib
 import json
@@ -85,6 +86,12 @@ from src.services.bot_account_service import (
 
 from .authorization import AuthorizationManager
 from .api_registry import APIRegistry
+from .builtin_tool_blocks import (
+    BuiltinToolBlockScope,
+    BuiltinToolBlocks,
+    RemoveBuiltinToolBlockRequest,
+    SetBuiltinToolBlockRequest,
+)
 from .capability_service import CapabilityService
 from .component_registry import ComponentRegistry
 from .event_dispatcher import EventDispatcher
@@ -97,6 +104,7 @@ from .status_badges import RuntimeStatusBadges
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
+    from src.core.tooling import ToolAvailabilityContext
 
 _PROJECT_ROOT = get_instance_root()
 _RUNNER_DEBUG_FILE_PATH = _PROJECT_ROOT / "logs" / "plugin_runtime_debug" / "runner_rpc_debug.jsonl"
@@ -198,6 +206,7 @@ class PluginRunnerSupervisor:
 
         self._runner_process: Optional[asyncio.subprocess.Process] = None
         self._registered_plugins: Dict[str, RegisterPluginPayload] = {}
+        self._builtin_tool_blocks = BuiltinToolBlocks()
         # 注册早于 on_load 完成；只在 Runner 确认加载成功后才开始累计使用时长。
         self._usage_loaded_plugin_ids: Set[str] = set()
         self._message_gateway_states: Dict[str, Dict[str, _MessageGatewayRuntimeState]] = {}
@@ -331,8 +340,50 @@ class PluginRunnerSupervisor:
     def _handle_usage_connection_lost(self) -> None:
         """断连时立即停止累计，避免把等待健康检查和重启的间隔算作使用时长。"""
         self._usage_loaded_plugin_ids.clear()
+        self._builtin_tool_blocks.clear()
         self.runtime_status_badges.clear()
         self._notify_status_changed()
+
+    def get_blocked_builtin_tools(self, context: Optional["ToolAvailabilityContext"]) -> Set[str]:
+        """查询已完成加载的插件在当前会话禁用的内置工具。"""
+        if not self._builtin_tool_blocks:
+            return set()
+        return self._builtin_tool_blocks.active_tools(self.get_usage_active_plugin_ids(), context)
+
+    async def manage_builtin_tool_blocks(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> None:
+        """通过能力服务更新调用插件自己的规则。"""
+        del capability
+        registration = self._registered_plugins.get(plugin_id)
+        if registration is None or registration.config_error:
+            raise RPCError(ErrorCode.E_PLUGIN_NOT_FOUND, f"插件 {plugin_id} 尚未注册业务组件")
+
+        action = args.get("action")
+        if action == "remove":
+            try:
+                request = RemoveBuiltinToolBlockRequest.model_validate(args)
+            except ValidationError as exc:
+                raise RPCError(ErrorCode.E_BAD_PAYLOAD, str(exc)) from exc
+            self._builtin_tool_blocks.remove(plugin_id, request.rule_id)
+            return
+        if action != "set":
+            raise RPCError(ErrorCode.E_BAD_PAYLOAD, "内置工具规则操作必须为 set 或 remove")
+
+        rule = SetBuiltinToolBlockRequest.parse(args)
+        if isinstance(rule.scope, BuiltinToolBlockScope) and rule.scope.session_id is not None:
+            from src.chat.message_receive.chat_manager import chat_manager
+
+            session_id = rule.scope.session_id
+            token = self._authorization.get_token(plugin_id)
+            session = await asyncio.to_thread(chat_manager.get_existing_session_by_session_id, session_id)
+            if session is None:
+                raise RPCError(ErrorCode.E_BAD_PAYLOAD, f"未找到会话：{session_id}")
+            if (
+                self._registered_plugins.get(plugin_id) is not registration
+                or self._authorization.get_token(plugin_id) is not token
+                or not self._rpc_server.is_connected
+            ):
+                raise RPCError(ErrorCode.E_PLUGIN_NOT_FOUND, f"插件 {plugin_id} 已卸载或断开连接")
+        self._builtin_tool_blocks.set(plugin_id, rule)
 
     def get_plugin_config_error(self, plugin_id: str) -> str:
         """返回已加载插件的配置错误；非空时业务组件未注册。"""
@@ -1357,6 +1408,7 @@ class PluginRunnerSupervisor:
         self._authorization.revoke_permission_token(payload.plugin_id)
         removed_registration = self._registered_plugins.pop(payload.plugin_id, None) is not None
         self._usage_loaded_plugin_ids.discard(payload.plugin_id)
+        self._builtin_tool_blocks.remove_plugin(payload.plugin_id)
         await self._unregister_all_message_gateway_drivers_for_plugin(payload.plugin_id)
         self._message_gateway_states.pop(payload.plugin_id, None)
         self.runtime_status_badges.remove(payload.plugin_id)
@@ -2385,6 +2437,7 @@ class PluginRunnerSupervisor:
         self._component_registry.clear()
         self._registered_plugins.clear()
         self._usage_loaded_plugin_ids.clear()
+        self._builtin_tool_blocks.clear()
         self._message_gateway_states.clear()
         self.runtime_status_badges.clear()
         self._runner_ready_events = asyncio.Event()

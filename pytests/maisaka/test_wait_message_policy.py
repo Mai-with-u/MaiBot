@@ -43,6 +43,7 @@ async def test_stale_wait_decision_is_not_executed(tool):
     engine = object.__new__(MaisakaReasoningEngine)
     engine._turn_passive_replyer = False
     engine._active_logical_turn_id = "turn"
+    engine._build_tool_availability_context = Mock(return_value=ToolAvailabilityContext())
     runtime = SimpleNamespace(_has_pending_messages=lambda: True,
                              _wait_for_message_quiet_period=AsyncMock(), _chat_history=[])
     engine._runtime = cast(MaisakaHeartFlowChatting, runtime)
@@ -75,6 +76,7 @@ def test_wait_replaces_stop_in_ordinary_chat(is_group_chat: bool) -> None:
 async def test_untimed_wait_ends_ordinary_planner_turn(private_screen: bool) -> None:
     engine = object.__new__(MaisakaReasoningEngine)
     engine._turn_passive_replyer = False
+    engine._build_tool_availability_context = Mock(return_value=ToolAvailabilityContext())
     runtime = SimpleNamespace(
         _has_pending_messages=lambda: False,
         _end_planner_continuation=Mock(),
@@ -95,6 +97,39 @@ async def test_untimed_wait_ends_ordinary_planner_turn(private_screen: bool) -> 
     assert state.cycle_end == engine._cycle_end_for_pause_tool("wait:end")
     assert runtime._chat_history == []
     assert state.private_screen_tool_names == (["wait"] if private_screen else [])
+
+
+@pytest.mark.asyncio
+async def test_blocked_wait_does_not_take_the_shortcut(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = object.__new__(MaisakaReasoningEngine)
+    engine._turn_passive_replyer = False
+    scope = ToolAvailabilityContext(session_id="session")
+    engine._build_tool_availability_context = Mock(return_value=scope)
+    blocked_tools = Mock(return_value={"wait"})
+    monkeypatch.setattr("src.maisaka.reasoning_engine.get_blocked_builtin_tools", blocked_tools)
+    runtime = SimpleNamespace(
+        _has_pending_messages=Mock(return_value=True),
+        _wait_for_message_quiet_period=AsyncMock(),
+        _enter_stop_state=Mock(),
+        _chat_history=[],
+    )
+    engine._runtime = cast(MaisakaHeartFlowChatting, runtime)
+    engine._get_planner_content = Mock(return_value="")
+    engine._should_replace_reasoning = Mock(return_value=False)
+    engine._emit_planner_progress = AsyncMock()
+    engine._handle_tool_calls = AsyncMock(return_value=(False, "", [], []))
+    call = SimpleNamespace(func_name="wait", args={}, call_id="wait-call")
+    response = cast(ChatResponse, SimpleNamespace(tool_calls=[call], raw_messages=[]))
+    cycle_detail = cast(CycleDetail, SimpleNamespace(time_records={}))
+    state = CycleRuntimeState()
+
+    assert not await engine._handle_planner_response_actions(
+        response=response, cycle_detail=cycle_detail, state=state, planner_extra_lines=[]
+    )
+    blocked_tools.assert_called_once_with(scope)
+    engine._handle_tool_calls.assert_awaited_once_with([call], "", cycle_detail, state)
+    runtime._wait_for_message_quiet_period.assert_not_awaited()
+    runtime._enter_stop_state.assert_not_called()
 
 
 @pytest.mark.asyncio

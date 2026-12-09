@@ -32,13 +32,14 @@ from src.files.provider import FileToolProvider
 from src.desktop_pet.chat_tools import ChatSessionToolProvider
 from src.desktop_pet.exploration_tools import ExplorationToolProvider
 from src.desktop_pet.screen_tools import DesktopScreenToolProvider
-from src.core.tooling import ToolRegistry, ToolSpec
+from src.core.tooling import ToolAvailabilityContext, ToolRegistry, ToolSpec
 from src.learners.expression_learner import ExpressionLearner
 from src.learners.jargon_learner import JargonLearner
 from src.learners.jargon_miner import JargonMiner
 from src.maisaka.quote import ReplyQuoteContext, ReplyQuoteCounter
 from src.llm_models.payload_content.resp_format import RespFormat
 from src.llm_models.payload_content.tool_option import ToolDefinitionInput
+from src.maisaka.builtin_tool import get_blocked_builtin_tools
 from src.maisaka.builtin_tool.provider import MaisakaBuiltinToolProvider
 from src.maisaka.context.clear_context import select_messages_after_latest_clear_marker
 from src.maisaka.context.history import drop_leading_orphan_tool_results
@@ -158,6 +159,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._chat_loop_service = MaisakaChatLoopService(
             session_id=session_id,
             is_group_chat=self.chat_stream.is_group_session,
+            platform=self.chat_stream.platform,
         )
         self._chat_history: list[LLMContextMessage] = []
         self._quote_counter = ReplyQuoteCounter(session_id)
@@ -216,7 +218,11 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._planner_interrupt = PlannerInterruptController()
         self._monitor_session_start_task: Optional[asyncio.Task[None]] = None
         self._monitor_visual_refresh_keys: set[tuple[str, str]] = set()
-        self._tool_registry = ToolRegistry()
+        self._tool_registry = ToolRegistry(
+            blocked_tools=lambda context: {
+                (MaisakaBuiltinToolProvider.provider_name, name) for name in get_blocked_builtin_tools(context)
+            }
+        )
         self._register_tool_providers()
         self._emit_monitor_session_start()
 
@@ -1424,7 +1430,9 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             session_id=self.session_id,
             is_group_chat=self.chat_stream.is_group_session,
             model_task_name=model_task_name,
+            platform=self.chat_stream.platform,
         )
+        sub_agent.set_tool_registry(self._tool_registry)
         sub_agent.set_interrupt_flag(interrupt_flag)
         return await sub_agent.chat_loop_step(
             sub_agent_history,
@@ -1599,7 +1607,18 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     ) -> list[ToolSpec]:
         """按名称或简要描述搜索 deferred tools。"""
 
-        return search_tool_specs(list(self.deferred_tool_specs_by_name.values()), query, limit=limit)
+        scope = ToolAvailabilityContext(
+            session_id=self.session_id,
+            platform=self.chat_stream.platform,
+            is_group_chat=self.chat_stream.is_group_session,
+        )
+        blocked_tools = get_blocked_builtin_tools(scope)
+        search_specs = [
+            spec for spec in self.deferred_tool_specs_by_name.values()
+            if spec.provider_name != MaisakaBuiltinToolProvider.provider_name
+            or spec.metadata.get("registry_original_name", spec.name) not in blocked_tools
+        ]
+        return search_tool_specs(search_specs, query, limit=limit)
 
     def discover_deferred_tools(self, tool_names: Sequence[str]) -> list[str]:
         """将指定 deferred tools 标记为已发现，并返回本次新发现的工具名。"""
