@@ -55,6 +55,14 @@ git config --global rebase.autoStash true
 
 ---
 
+### 修复合入 dev 后的 Issue 状态
+
+修复 PR 的正文可写 `Fixes #123`、`Closes #123` 或 `Resolves #123`。合入 `dev` 后，机器人在本仓库仍打开的 Issue 中记录 PR，并添加已有的 `在下个版本修复` 标签。正式发布前保留 Issue，便于用户跟进修复版本。
+
+使用 Projects v2 的维护者可配置仓库变量 `MAIBOT_PROJECT_URL` 和具有目标看板读写权限的密钥 `MAIBOT_PROJECT_TOKEN`。同步使用看板的 `Status` 单选字段，默认把待发布的 Issue 放入 `In Progress`，已合并的 PR 放入 `Done`。如看板使用其他选项名，将 `MAIBOT_PROJECT_ISSUE_STATUS` 和 `MAIBOT_PROJECT_PR_STATUS` 分别设为实际名称。
+
+---
+
 ## 4. 本地开发与验证流程
 
 ### 环境要求

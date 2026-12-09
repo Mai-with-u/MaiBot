@@ -4,6 +4,7 @@
 		"dockerfile": "Dockerfile"
 	},
 	"features": {
+		"ghcr.io/devcontainers/features/node:1": { "version": "22" },
 		"ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
 			"moby": true,
 			"installDockerBuildx": true,
@@ -17,6 +18,10 @@
 		8000,
 		8001
 	],
+	"portsAttributes": {
+		"8000": { "label": "MaiBot API" },
+		"8001": { "label": "MaiBot WebUI" }
+	},
 	// 开发环境变量：对齐生产部署的必要 env 设定
 	"containerEnv": {
 		"MAIBOT_LOCALE": "zh-CN",
@@ -35,7 +40,7 @@
 		"COMPOSE_FILE": "docker-compose.yml:docker-compose.devcontainer.yml"
 	},
 	// 处理WSL/开发容器遗留的 safe.directory ；修复 Docker-outside-of-Docker 挂载路径；使用uv安装依赖
-	"postCreateCommand": "git config --global --get-all safe.directory | grep -qx '${containerWorkspaceFolder}' || git config --global --add safe.directory ${containerWorkspaceFolder}; chmod +x ${containerWorkspaceFolder}/.devcontainer/setup-dood-override.sh && ${containerWorkspaceFolder}/.devcontainer/setup-dood-override.sh ${containerWorkspaceFolder}; uv sync",
+	"postCreateCommand": "(git config --global --get-all safe.directory | grep -Fxq -- '${containerWorkspaceFolder}' || git config --global --add safe.directory '${containerWorkspaceFolder}') && sh .devcontainer/setup-dood-override.sh \"$PWD\" && uv sync && (cd dashboard && bun install --frozen-lockfile)",
 	// 启动时重置 safe.directory ;修改 docker-config 权限，使得 WSL 和容器内用户都能访问修改
 	"postStartCommand": "git config --global --unset-all safe.directory 2>/dev/null; git config --global --add safe.directory ${containerWorkspaceFolder}; sudo chmod -R a+rwX ${containerWorkspaceFolder}/docker-config ${containerWorkspaceFolder}/data 2>/dev/null || true",
 
@@ -60,9 +65,13 @@
 				"KevinRose.vsc-python-indent",
 				"ms-python.vscode-pylance",
 				"ms-python.autopep8",
-				"charliermarsh.ruff"
+				"charliermarsh.ruff",
+				"dbaeumer.vscode-eslint",
+				"esbenp.prettier-vscode",
+				"oven.bun-vscode"
 			],
 			"settings": {
+				"typescript.tsdk": "dashboard/node_modules/typescript/lib",
 				// 使用uv创建的虚拟环境
 				"python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
 				"python.terminal.activateEnvironment": true,
