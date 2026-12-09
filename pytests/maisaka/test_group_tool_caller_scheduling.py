@@ -331,3 +331,60 @@ async def test_pending_messages_before_request_keep_first_arrival(
     request_messages, payloads = tool_probe
     assert request_messages == [["msg-A", "msg-B", "msg-C"]]
     assert [payload.get("user_id") for payload in payloads] == ["B"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_turn", [False, True], ids=["mention-during-tool", "ordinary-after-mention-turn"])
+async def test_group_turn_consumes_mentions_received_during_tools(
+    group_runtime: MaisakaHeartFlowChatting, tool_probe: ToolProbe, monkeypatch: pytest.MonkeyPatch, after_turn: bool
+) -> None:
+    runtime = group_runtime
+    request_messages, payloads = tool_probe
+    tool = cast(Callable[..., Awaitable[ToolExecutionResult]], runtime._tool_registry.invoke)
+    model = cast(Callable[..., Awaitable[ChatResponse]], runtime._chat_loop_service.chat_loop_step)
+    scheduler = runtime._message_turn_scheduler
+    finish_turn = scheduler.finish_planner_turn
+    first_turn_finished = asyncio.Event()
+
+    async def model_with_continuation(*args: Any, **kwargs: Any) -> ChatResponse:
+        if not payloads:
+            return await model(*args, tool_arguments={"continue_test": True}, **kwargs)
+        return await model(*args, **kwargs)
+
+    async def tool_with_new_messages(invocation: ToolInvocation, context: ToolExecutionContext) -> ToolExecutionResult:
+        result = await tool(invocation, context)
+        if len(payloads) == 1:
+            await runtime.register_message(group_message("A", at_bot=True))
+            await runtime.register_message(group_message("B"))
+        elif len(payloads) == 2 and after_turn:
+            runtime._running = True
+        return result
+
+    def notify_turn_finished() -> None:
+        finish_turn()
+        first_turn_finished.set()
+
+    async def send_ordinary_message() -> None:
+        await first_turn_finished.wait()
+        await runtime.register_message(group_message("E"))
+
+    monkeypatch.setattr(global_config.chat.reply_timing, "planner_message_steering", False)
+    monkeypatch.setattr(scheduler, "_sample_view", Mock(return_value=(0.25, True)))
+    monkeypatch.setattr(scheduler, "finish_planner_turn", notify_turn_finished)
+    monkeypatch.setattr(runtime._chat_loop_service, "chat_loop_step", model_with_continuation)
+    monkeypatch.setattr(runtime._tool_registry, "invoke", tool_with_new_messages)
+    await runtime.register_message(group_message("seed", at_bot=True))
+
+    async with asyncio.timeout(5):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(runtime._reasoning_engine.run_loop())
+            if after_turn:
+                tasks.create_task(send_ordinary_message())
+
+    first_turn_context = [["msg-seed"], ["msg-seed", "msg-A", "msg-B"]]
+    if after_turn:
+        assert request_messages == [*first_turn_context, ["msg-seed", "msg-A", "msg-B", "msg-E"]]
+        assert payloads[-1].get("user_id") == "E"
+    else:
+        assert request_messages == first_turn_context
+        assert [payload.get("user_id") for payload in payloads] == ["seed", "A"]
