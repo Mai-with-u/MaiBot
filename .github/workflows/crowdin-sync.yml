@@ -43,12 +43,13 @@ concurrency:
   group: crowdin-sync
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   sync:
+    permissions:
+      contents: write
+      pull-requests: write
     name: Sync Translations (${{ matrix.base_branch }})
     if: github.event_name != 'workflow_dispatch' || inputs.mode != 'bootstrap'
     runs-on: ubuntu-24.04
@@ -57,12 +58,13 @@ jobs:
       matrix:
         base_branch: ${{ fromJSON(github.event_name == 'schedule' && '["main", "dev"]' || format('["{0}"]', inputs.base_branch || github.ref_name)) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ matrix.base_branch }}
+          persist-credentials: false
 
       - name: Sync translations with Crowdin
-        uses: crowdin/github-action@v3
+        uses: crowdin/github-action@c056ce8775da27bb0648edc1b2164349b2a25cc0 # v3.6.1
         with:
           config: crowdin.yml
           skip_ref_checkout: true
@@ -94,13 +96,13 @@ jobs:
           echo "Re-run with mode=bootstrap and confirm_bootstrap=yes-bootstrap-current-target-translations when you really want the bootstrap path." >&2
           exit 1
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.base_branch }}
           persist-credentials: false
 
       - name: Bootstrap committed target translations into Crowdin
-        uses: crowdin/github-action@v3
+        uses: crowdin/github-action@c056ce8775da27bb0648edc1b2164349b2a25cc0 # v3.6.1
         with:
           config: crowdin.yml
           skip_ref_checkout: true

@@ -17,12 +17,7 @@ concurrency:
   group: prepare-main-release
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  pull-requests: write
-  actions: read
-  statuses: write
-  id-token: write
+permissions: {}
 
 jobs:
   preflight:
@@ -34,7 +29,7 @@ jobs:
       dev_sha: ${{ steps.checkout-sha.outputs.sha }}
     steps:
       - name: Check out dev
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: dev
           fetch-depth: 0
@@ -45,23 +40,23 @@ jobs:
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
 
       - name: Set up Node for Pyright
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
       - name: Cache Pyright npm package
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.npm
           key: pyright-1.1.410-${{ runner.os }}
@@ -83,7 +78,7 @@ jobs:
         run: uv sync --group dev
 
       - name: Run Ruff check
-        uses: astral-sh/ruff-action@v3
+        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
         with:
           version: "0.15.11"
           args: "check --output-format=github"
@@ -95,7 +90,7 @@ jobs:
         run: uv run pytest -q pytests/ .github/scripts/
 
       - name: Setup Dashboard (Bun + Cache)
-        uses: ./.github/actions/setup-dashboard
+        uses: ./.github/actions/setup-dashboard # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
 
       - name: Run WebUI checks and build
         working-directory: dashboard
@@ -106,6 +101,11 @@ jobs:
           bun run build
 
   prepare-dashboard-release:
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+      id-token: write
     name: Prepare Dashboard Stable Release
     needs: preflight
     runs-on: ubuntu-24.04
@@ -115,18 +115,19 @@ jobs:
       commit: ${{ steps.push-release.outputs.commit }}
     steps:
       - name: Check out verified dev commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.preflight.outputs.dev_sha }}
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.0'
           enable-cache: true
@@ -181,10 +182,12 @@ jobs:
             git checkout -B "$BRANCH" "$DEV_SHA"
           fi
 
-          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "force_push=$FORCE_PUSH" >> "$GITHUB_OUTPUT"
-          echo "old_remote_sha=$OLD_REMOTE_SHA" >> "$GITHUB_OUTPUT"
+          {
+            echo "branch=$BRANCH"
+            echo "version=$VERSION"
+            echo "force_push=$FORCE_PUSH"
+            echo "old_remote_sha=$OLD_REMOTE_SHA"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Read Dashboard stable version
         id: dashboard-version
@@ -223,7 +226,7 @@ jobs:
 
       - name: Setup Dashboard (Bun + Cache)
         if: steps.dashboard-version.outputs.published == 'false'
-        uses: ./.github/actions/setup-dashboard
+        uses: ./.github/actions/setup-dashboard # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
 
       - name: Build Dashboard
         if: steps.dashboard-version.outputs.published == 'false'
@@ -328,6 +331,7 @@ jobs:
           OLD_REMOTE_SHA: ${{ steps.release-branch.outputs.old_remote_sha }}
         run: |
           set -euo pipefail
+          gh auth setup-git
           # 即使无需修改依赖，新发布分支也必须推送到远端；dev 推进后使用 force-with-lease 幂等更新未合并发布分支。
           if [ "$FORCE_PUSH" = "true" ]; then
             git push --force-with-lease="refs/heads/${RELEASE_BRANCH}:${OLD_REMOTE_SHA}" origin "HEAD:${RELEASE_BRANCH}"
@@ -381,9 +385,15 @@ jobs:
           fi
 
   validate-release:
+    permissions:
+      contents: write
+      id-token: write
+      actions: read
+      pull-requests: read
+      statuses: write
     needs: prepare-dashboard-release
     # GITHUB_TOKEN 创建的 PR 不触发 pull_request；显式复用同一验证流程。
-    uses: ./.github/workflows/publish-maibot.yml
+    uses: ./.github/workflows/publish-maibot.yml # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
     with:
       version: ${{ needs.prepare-dashboard-release.outputs.version }}
       ref: ${{ needs.prepare-dashboard-release.outputs.commit }}

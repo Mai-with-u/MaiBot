@@ -27,12 +27,12 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Dashboard (Bun + Cache)
-        uses: ./.github/actions/setup-dashboard
+        uses: ./.github/actions/setup-dashboard # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
 
       - name: Type check
         working-directory: dashboard

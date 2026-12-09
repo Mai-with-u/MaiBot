@@ -5,9 +5,7 @@ on:
     - cron: '23 2 * * *'
   workflow_dispatch:
 
-permissions:
-  issues: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: stale-cleanup
@@ -15,10 +13,13 @@ concurrency:
 
 jobs:
   stale-needs-info:
+    permissions:
+      issues: write
+      pull-requests: read
     name: Close unanswered needs-info issues
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/stale@v11
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         with:
           days-before-issue-stale: 7
           days-before-issue-close: 7
@@ -37,10 +38,13 @@ jobs:
           operations-per-run: 40
 
   stale-general:
+    permissions:
+      issues: write
+      pull-requests: write
     name: Mark and close long-inactive issues & PRs
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/stale@v11
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         with:
           days-before-issue-stale: 45
           days-before-issue-close: 14

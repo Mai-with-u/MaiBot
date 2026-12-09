@@ -30,6 +30,14 @@ on:
         required: false
       DOCKERHUB_TOKEN:
         required: false
+      MAIBOT_ANDROID_KEYSTORE_BASE64:
+        required: false
+      MAIBOT_ANDROID_STORE_PASSWORD:
+        required: false
+      MAIBOT_ANDROID_KEY_ALIAS:
+        required: false
+      MAIBOT_ANDROID_KEY_PASSWORD:
+        required: false
   workflow_dispatch:
     inputs:
       version:
@@ -82,7 +90,7 @@ jobs:
     steps:
       - name: Resolve release trigger and target version
         id: plan
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_REF: ${{ inputs.ref }}
@@ -157,14 +165,14 @@ jobs:
       prerelease: ${{ steps.manifest.outputs.prerelease }}
       update_latest: ${{ steps.main-check.outputs.update_latest }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.0'
-          enable-cache: true
+          enable-cache: false
           cache-dependency-glob: "pyproject.toml"
       - name: Resolve release identity
         id: identity
@@ -231,7 +239,7 @@ jobs:
           fi
       - name: Restore original validated artifact on retry
         if: steps.recovery.outputs.reuse == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: maibot-${{ steps.identity.outputs.version }}
           path: release-dist
@@ -239,7 +247,7 @@ jobs:
           github-token: ${{ github.token }}
       - name: Check out source to release
         if: steps.recovery.outputs.reuse != 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-trigger.outputs.source_ref }}
           path: source
@@ -291,7 +299,7 @@ jobs:
           set -euo pipefail
           UPDATE_LATEST="false"
           if [ "$IS_PRERELEASE" != "true" ]; then
-            MAIN_HEAD=$(git rev-parse --verify origin/main^{commit} 2>/dev/null || echo "")
+            MAIN_HEAD=$(git rev-parse --verify 'origin/main^{commit}' 2>/dev/null || echo "")
             if [ -n "$MAIN_HEAD" ] && [ "$MAIN_HEAD" = "$SOURCE_COMMIT" ]; then
               UPDATE_LATEST="true"
             fi
@@ -299,7 +307,7 @@ jobs:
           echo "update_latest=$UPDATE_LATEST" >> "$GITHUB_OUTPUT"
       - name: Save validated files and release notes for retry
         if: steps.recovery.outputs.reuse != 'true' || steps.recovery.outputs.run_id != github.run_id
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: maibot-${{ steps.identity.outputs.version }}
           path: release-dist/
@@ -315,22 +323,22 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.0'
-          enable-cache: true
+          enable-cache: false
           cache-dependency-glob: "pyproject.toml"
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: maibot-${{ needs.build-and-check.outputs.version }}
           path: release-dist
       - name: Reject conflicting PyPI files before upload
         run: uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py pypi-check
       - name: Upload the validated distributions using Trusted Publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: release-dist/dist/
           # 预先验证同名文件的 SHA256；只跳过完全相同的文件，补齐部分上传。
@@ -344,7 +352,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: ./.github/workflows/docker-image-main.yml
+    uses: ./.github/workflows/docker-image-main.yml # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
     with:
       source_ref: ${{ needs.build-and-check.outputs.commit }}
       version: ${{ needs.build-and-check.outputs.version }}
@@ -360,16 +368,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.0'
-          enable-cache: true
+          enable-cache: false
           cache-dependency-glob: "pyproject.toml"
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: maibot-${{ needs.build-and-check.outputs.version }}
           path: release-dist
@@ -433,7 +441,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Delete merged release branch after successful publishing
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RELEASE_VERSION: ${{ needs.build-and-check.outputs.version }}
           SOURCE_COMMIT: ${{ needs.build-and-check.outputs.commit }}
@@ -482,7 +490,11 @@ jobs:
     permissions:
       contents: write
       actions: read
-    uses: ./.github/workflows/publish-pet-clients.yml
+    uses: ./.github/workflows/publish-pet-clients.yml # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
     with:
       release_tag: ${{ needs.build-and-check.outputs.tag }}
-    secrets: inherit
+    secrets:
+      MAIBOT_ANDROID_KEYSTORE_BASE64: ${{ secrets.MAIBOT_ANDROID_KEYSTORE_BASE64 }}
+      MAIBOT_ANDROID_STORE_PASSWORD: ${{ secrets.MAIBOT_ANDROID_STORE_PASSWORD }}
+      MAIBOT_ANDROID_KEY_ALIAS: ${{ secrets.MAIBOT_ANDROID_KEY_ALIAS }}
+      MAIBOT_ANDROID_KEY_PASSWORD: ${{ secrets.MAIBOT_ANDROID_KEY_PASSWORD }}

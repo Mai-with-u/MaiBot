@@ -6,7 +6,7 @@ name: PR Automation
 # 3. Auto Label & Conflict Check：模块标签、改动规模标签与合并冲突标签同步；
 # 4. Approval Policy Integrity：受保护审批门禁文件防篡改校验。
 on:
-  pull_request_target:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] -- metadata only, scripts checked out at the trusted base SHA
     types: [opened, edited, reopened, synchronize, ready_for_review]
 
 concurrency:
@@ -26,7 +26,7 @@ jobs:
       statuses: write
     steps:
       - name: Checkout trusted guard script
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -35,7 +35,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Evaluate PR rules and report status
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const {
@@ -209,7 +209,7 @@ jobs:
     permissions:
       pull-requests: read
     steps:
-      - uses: amannn/action-semantic-pull-request@v6
+      - uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -238,13 +238,13 @@ jobs:
       pull-requests: write
     steps:
       - name: Apply area labels from path rules
-        uses: actions/labeler@v7
+        uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
         with:
           configuration-path: .github/labeler.yml
           sync-labels: false
 
       - name: Sync PR size label and merge conflict label
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const { owner, repo } = context.repo;
@@ -334,7 +334,7 @@ jobs:
       statuses: write
     steps:
       - name: Checkout trusted approval script
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -343,7 +343,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Check protected approval files
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const { evaluateApprovalPolicyIntegrity } = require('./.github/scripts/maintainer_approval.cjs');

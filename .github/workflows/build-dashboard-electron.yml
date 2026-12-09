@@ -32,13 +32,13 @@ jobs:
       matrix:
         include: ${{ fromJSON(inputs.platform == 'windows' && '[{"target":"windows","os":"windows-latest","script":"electron:dist:win"}]' || inputs.platform == 'macos' && '[{"target":"macos","os":"macos-latest","script":"electron:dist:mac"}]' || inputs.platform == 'linux' && '[{"target":"linux","os":"ubuntu-24.04","script":"electron:dist:linux"}]' || '[{"target":"windows","os":"windows-latest","script":"electron:dist:win"},{"target":"macos","os":"macos-latest","script":"electron:dist:mac"},{"target":"linux","os":"ubuntu-24.04","script":"electron:dist:linux"}]') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
 
       - name: Setup Dashboard (Bun + Electron Cache)
-        uses: ./.github/actions/setup-dashboard
+        uses: ./.github/actions/setup-dashboard # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
         with:
           skip-electron-download: "false"
 
@@ -54,13 +54,15 @@ jobs:
         working-directory: dashboard
         shell: bash
         env:
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/electron-builder-cache
+          BUILD_SCRIPT: ${{ matrix.script }}
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
-          bun run ${{ matrix.script }}
+          bun run "$BUILD_SCRIPT"
           bun run electron:verify
 
       - name: Upload Electron distributables
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dashboard-electron-${{ matrix.target }}
           path: |

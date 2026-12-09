@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { resolve } = require('node:path');
 const { test } = require('node:test');
 
 const {
@@ -132,5 +134,27 @@ test('evaluateApprovalPolicyIntegrity passes on normal files and fails when prot
     ]);
     assert.equal(renamedAway.passed, false);
     assert.deepEqual(renamedAway.touchedProtectedFiles, [protectedPath]);
+  }
+});
+
+test('approval automation loads the protected scripts from trusted revisions', () => {
+  assert.deepEqual(PROTECTED_APPROVAL_FILES, [
+    '.github/workflows/maintainer-approval.yml',
+    '.github/workflows/pr-automation.yml',
+    '.github/scripts/maintainer_approval.cjs',
+  ]);
+  for (const [workflow, ref] of [
+    ['maintainer-approval', 'github.event.pull_request.base.sha'],
+    ['pr-automation', 'github.sha'],
+  ]) {
+    const source = readFileSync(resolve(__dirname, `../workflows/${workflow}.yml`), 'utf8');
+    const checkouts = source.split(/(?=^      - (?:name:|uses:))/m).filter(step => step.includes('uses: actions/checkout@'));
+    assert.ok(checkouts.length > 0);
+    for (const checkout of checkouts) {
+      assert.match(checkout, /uses: actions\/checkout@[0-9a-f]{40} # v/);
+      assert.ok(checkout.includes('ref: ${{ ' + ref + ' }}'));
+      assert.ok(checkout.includes('persist-credentials: false'));
+      assert.ok(checkout.includes('sparse-checkout:'));
+    }
   }
 });
