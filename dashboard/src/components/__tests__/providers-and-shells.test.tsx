@@ -196,7 +196,7 @@ describe('HttpWarningBanner', () => {
     expect(sessionStorage.getItem('http-warning-dismissed')).toBe('true')
   })
 
-  it.each(['localhost', '127.0.0.1', '::1'])('本地地址 %s 不显示警告', (hostname) => {
+  it.each(['localhost', '127.0.0.1', '[::1]'])('本地地址 %s 不显示警告', (hostname) => {
     vi.stubGlobal('location', { protocol: 'http:', hostname })
     render(<HttpWarningBanner />)
     expect(screen.queryByText('httpWarning.title')).not.toBeInTheDocument()
