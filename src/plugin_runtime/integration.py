@@ -1838,7 +1838,7 @@ class PluginRuntimeManager(
             return None
 
         try:
-            route_key = platform_io_manager.build_route_key_from_message(message)
+            route_key = platform_io_manager.resolve_outbound_route_key(message)
         except Exception as exc:
             logger.warning(f"根据消息构造 Platform IO 路由键失败: {exc}")
             return None

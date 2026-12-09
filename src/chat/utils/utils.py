@@ -12,7 +12,7 @@ from src.common.data_models.message_component_data_model import AtComponent
 from src.common.logger import get_logger
 from src.config.config import global_config
 from src.person_info.person_info import Person
-from src.services.bot_account_service import get_bot_accounts
+from src.services.bot_account_service import get_bot_accounts, get_online_bot_accounts
 from src.services.embedding_service import EmbeddingServiceClient
 
 from .llm_sentence_splitter import split_text_with_llm
@@ -75,6 +75,8 @@ def get_bot_account(platform: str, preferred_account_id: Optional[str] = None) -
     if preferred:
         return preferred
     accounts = get_bot_accounts(platform)
+    if not accounts:
+        accounts = get_online_bot_accounts(platform)
     if len(accounts) == 1:
         return next(iter(accounts))
     if len(accounts) > 1:

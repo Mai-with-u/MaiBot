@@ -15,7 +15,15 @@ from .outbound_tracker import OutboundTracker
 from .route_key_factory import RouteKeyFactory
 from .registry import DriverRegistry
 from .routing import RouteTable
-from .types import DeliveryBatch, DeliveryReceipt, DeliveryStatus, InboundMessageEnvelope, RouteBinding, RouteKey
+from .types import (
+    DeliveryBatch,
+    DeliveryReceipt,
+    DeliveryStatus,
+    DriverKind,
+    InboundMessageEnvelope,
+    RouteBinding,
+    RouteKey,
+)
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
@@ -429,6 +437,30 @@ class PlatformIOManager:
         if drivers:
             return drivers
 
+        # 已指定明确 account_id 但缺少 scope 时，若该账号在发送表下仅绑定了唯一作用域，直接命中该驱动。
+        if route_key.account_id is not None and route_key.scope is None:
+            scoped_bindings = [
+                binding
+                for binding in self._send_route_table.list_bindings()
+                if binding.route_key.platform == route_key.platform
+                and binding.route_key.account_id == route_key.account_id
+                and self._driver_registry.get(binding.driver_id) is not None
+            ]
+            distinct_scopes = {binding.route_key.scope for binding in scoped_bindings}
+            if len(distinct_scopes) == 1:
+                for binding in scoped_bindings:
+                    driver = self._driver_registry.get(binding.driver_id)
+                    if driver is not None and driver.driver_id not in seen_driver_ids:
+                        drivers.append(driver)
+                        seen_driver_ids.add(driver.driver_id)
+                return drivers
+            if len(distinct_scopes) > 1:
+                logger.warning(
+                    f"平台 {route_key.platform} 的账号 {route_key.account_id} 存在多个作用域发送路由，"
+                    f"缺少明确 scope 时拒绝猜测: scopes={sorted(str(item or '') for item in distinct_scopes)}"
+                )
+                return []
+
         fallback_driver = self._legacy_send_drivers.get(route_key.platform)
         if fallback_driver is not None:
             descriptor = fallback_driver.descriptor
@@ -436,8 +468,119 @@ class PlatformIOManager:
             scope_matches = descriptor.scope is None or route_key.scope in (None, descriptor.scope)
             if account_matches and scope_matches and fallback_driver.driver_id not in seen_driver_ids:
                 drivers.append(fallback_driver)
+                return drivers
+
+        # 主动出站消息缺少 account_id 时，仅在该平台（及可选 scope）只有唯一发送路由时使用，多账号时拒绝猜测。
+        if route_key.account_id is None:
+            platform_bindings = [
+                binding
+                for binding in self._send_route_table.list_bindings()
+                if binding.route_key.platform == route_key.platform
+                and (route_key.scope is None or binding.route_key.scope == route_key.scope)
+                and self._driver_registry.get(binding.driver_id) is not None
+            ]
+            distinct_routes = {binding.route_key for binding in platform_bindings}
+            if len(distinct_routes) == 1:
+                for binding in platform_bindings:
+                    driver = self._driver_registry.get(binding.driver_id)
+                    if driver is not None and driver.driver_id not in seen_driver_ids:
+                        drivers.append(driver)
+                        seen_driver_ids.add(driver.driver_id)
+                return drivers
+            if len(distinct_routes) > 1:
+                logger.warning(
+                    f"平台 {route_key.platform} 存在多个账号或作用域发送路由，缺少 account_id 时拒绝猜测: "
+                    f"route={route_key}"
+                )
+                return []
 
         return drivers
+
+    def resolve_outbound_route_key(self, message: "SessionMessage") -> RouteKey:
+        """解析出站消息路由键；缺少归属时优先从唯一真实会话回填，再尝试唯一在线插件发送路由。"""
+        route_key = self.build_route_key_from_message(message)
+        if route_key.account_id is not None and route_key.scope is not None:
+            return route_key
+
+        from src.chat.message_receive.chat_manager import chat_manager
+
+        account_id = route_key.account_id
+        scope = route_key.scope
+
+        session_id = str(message.session_id or "").strip()
+        if session_id:
+            session = chat_manager.get_session_by_session_id(session_id)
+            if session is not None and session.platform == route_key.platform:
+                session_account = str(session.account_id or "").strip() or None
+                session_scope = str(session.scope or "").strip() or None
+                if account_id is None and session_account is not None:
+                    account_id = session_account
+                if scope is None and session_scope is not None and (
+                    account_id is None or session_account in (None, account_id)
+                ):
+                    scope = session_scope
+
+        if account_id is None or scope is None:
+            group_info = message.message_info.group_info
+            additional_config = message.message_info.additional_config or {}
+            if group_info is not None and str(group_info.group_id or "").strip():
+                chat_type = "group"
+                target_id = str(group_info.group_id).strip()
+            elif target_group := str(additional_config.get("platform_io_target_group_id") or "").strip():
+                chat_type = "group"
+                target_id = target_group
+            else:
+                chat_type = "private"
+                target_id = str(additional_config.get("platform_io_target_user_id") or "").strip()
+
+            if target_id:
+                matching_pairs = {
+                    (
+                        str(candidate.account_id).strip(),
+                        str(candidate.scope or "").strip() or None,
+                    )
+                    for candidate in chat_manager.sessions.values()
+                    if str(candidate.platform or "").strip().lower() == route_key.platform
+                    and candidate.is_group_session == (chat_type == "group")
+                    and str((candidate.group_id if chat_type == "group" else candidate.user_id) or "").strip()
+                    == target_id
+                    and str(candidate.account_id or "").strip()
+                    and (account_id is None or str(candidate.account_id).strip() == account_id)
+                    and (scope is None or (str(candidate.scope or "").strip() or None) == scope)
+                }
+                if len(matching_pairs) == 1:
+                    matched_account, matched_scope = next(iter(matching_pairs))
+                    account_id = account_id or matched_account
+                    scope = scope if scope is not None else matched_scope
+                elif len(matching_pairs) > 1 and account_id is None:
+                    logger.warning(
+                        f"目标 {route_key.platform}:{chat_type}:{target_id} 存在多个聊天流归属，"
+                        "缺少 account_id 时拒绝猜测出站路由"
+                    )
+                    return RouteKey(platform=route_key.platform, account_id=None, scope=scope)
+
+        # 若仍缺少归属，优先对齐唯一在线插件发送网关，避免被旧版备用 legacy 驱动遮蔽。
+        if account_id is None or scope is None:
+            plugin_routes = {
+                binding.route_key
+                for binding in self._send_route_table.list_bindings()
+                if binding.route_key.platform == route_key.platform
+                and (account_id is None or binding.route_key.account_id == account_id)
+                and (scope is None or binding.route_key.scope == scope)
+                and (driver := self._driver_registry.get(binding.driver_id)) is not None
+                and driver.descriptor.kind == DriverKind.PLUGIN
+            }
+            if len(plugin_routes) == 1:
+                unique_plugin_route = next(iter(plugin_routes))
+                account_id = account_id or unique_plugin_route.account_id
+                scope = scope if scope is not None else unique_plugin_route.scope
+
+        resolved = RouteKey(platform=route_key.platform, account_id=account_id, scope=scope)
+        if not message.account_id and resolved.account_id:
+            message.account_id = resolved.account_id
+        if not message.scope and resolved.scope:
+            message.scope = resolved.scope
+        return resolved
 
     @staticmethod
     def build_route_key_from_message(message: "SessionMessage") -> RouteKey:
@@ -545,6 +688,9 @@ class PlatformIOManager:
         """
         drivers = self.resolve_drivers(route_key)
         if not drivers:
+            logger.warning(
+                f"Platform IO 未找到可用发送驱动，消息未投递: route={route_key} message_id={message.message_id}"
+            )
             return DeliveryBatch(internal_message_id=message.message_id, route_key=route_key)
 
         receipts: List[DeliveryReceipt] = []
