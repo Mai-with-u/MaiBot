@@ -12,6 +12,11 @@ _CLIENT_MODULE_BY_TYPE: dict[str, str] = {
 _LOADED_CLIENT_TYPES: set[str] = set()
 
 
+def is_client_type_loaded(client_type: str) -> bool:
+    module_name = _CLIENT_MODULE_BY_TYPE.get(client_type)
+    return module_name is None or client_type in _LOADED_CLIENT_TYPES
+
+
 def ensure_client_type_loaded(client_type: str) -> None:
     if client_type in _LOADED_CLIENT_TYPES:
         return
@@ -20,6 +25,11 @@ def ensure_client_type_loaded(client_type: str) -> None:
         return
     import_module(module_name, package=__name__)
     _LOADED_CLIENT_TYPES.add(client_type)
+
+
+def ensure_builtin_client_types_loaded() -> None:
+    for client_type in _CLIENT_MODULE_BY_TYPE:
+        ensure_client_type_loaded(client_type)
 
 
 def ensure_configured_clients_loaded() -> None:

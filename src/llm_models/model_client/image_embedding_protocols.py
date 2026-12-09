@@ -13,6 +13,7 @@ Provider 地址指向官方域名，或显式通过 `embedding_protocol` 指定�
 - 硅基流动: https://docs.siliconflow.cn/docs/api/embeddings-post
 """
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Tuple
 from urllib.parse import urlsplit
@@ -111,7 +112,25 @@ class NativeEmbeddingProtocolSpec:
     extract_usage: Callable[[Any], UsageTuple | None]
 
 
+@dataclass(frozen=True)
+class CompatibleImageEmbeddingPreset:
+    """沿用标准 `/embeddings` 端点但需要专用图片输入模板的兼容预设。"""
+
+    name: str
+    matches_base_url: Callable[[str, str], bool]
+    input_template: Mapping[str, Any]
+
+
 _NATIVE_EMBEDDING_PROTOCOLS: Dict[str, NativeEmbeddingProtocolSpec] = {}
+_COMPATIBLE_IMAGE_EMBEDDING_PRESETS: Dict[str, CompatibleImageEmbeddingPreset] = {}
+
+
+def register_compatible_image_embedding_preset(preset: CompatibleImageEmbeddingPreset) -> None:
+    """注册标准 `/embeddings` 图片输入预设。"""
+    normalized_name = preset.name.strip().lower()
+    if not normalized_name:
+        raise ValueError("兼容图片嵌入预设名称不能为空")
+    _COMPATIBLE_IMAGE_EMBEDDING_PRESETS[normalized_name] = preset
 
 
 def register_native_embedding_protocol(spec: NativeEmbeddingProtocolSpec) -> None:
@@ -174,18 +193,25 @@ def _build_ark_endpoint_url(base_url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}{_ARK_NATIVE_SUFFIX}"
 
 
-def resolve_compatible_image_embedding_input(base_url: str) -> Dict[str, str] | None:
-    """识别硅基流动官方地址，并返回其 `/embeddings` 图片输入模板。"""
+def _matches_siliconflow_base_url(hostname: str, path: str) -> bool:
+    return hostname in {"api.siliconflow.cn", "api.siliconflow.com"} and path == "/v1"
+
+
+def resolve_compatible_image_embedding_input(base_url: str) -> Dict[str, Any] | None:
+    """识别已注册的 `/embeddings` 兼容官方地址，并返回图片输入模板副本。"""
     parsed = urlsplit(normalize_openai_base_url(str(base_url or "")))
-    if parsed.scheme not in ("https", "http") or parsed.path.rstrip("/") != "/v1":
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
         return None
-    if parsed.hostname not in {"api.siliconflow.cn", "api.siliconflow.com"}:
-        return None
-    return {"image": "{data_uri}"}
+    hostname = parsed.hostname.lower()
+    path = parsed.path.rstrip("/")
+    for preset in _COMPATIBLE_IMAGE_EMBEDDING_PRESETS.values():
+        if preset.matches_base_url(hostname, path):
+            return deepcopy(dict(preset.input_template))
+    return None
 
 
 def build_compatible_image_embedding_fingerprint(
-    input_template: Mapping[str, str], extra_params: Mapping[str, Any]
+    input_template: Mapping[str, Any], extra_params: Mapping[str, Any]
 ) -> str:
     """按编排器现有模板指纹格式记录自动适配后的实际图片输入。"""
     fingerprint_payload = {
@@ -560,5 +586,13 @@ register_native_embedding_protocol(
         build_text_payload=_build_ark_text_payload,
         extract_embedding=_extract_ark_embedding,
         extract_usage=_extract_total_tokens_usage,
+    )
+)
+
+register_compatible_image_embedding_preset(
+    CompatibleImageEmbeddingPreset(
+        name="siliconflow",
+        matches_base_url=_matches_siliconflow_base_url,
+        input_template={"image": "{data_uri}"},
     )
 )

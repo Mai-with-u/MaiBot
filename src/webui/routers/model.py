@@ -5,7 +5,7 @@
 """
 
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, cast
+from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple
 
 import asyncio
 import io
@@ -22,63 +22,33 @@ from pydantic import BaseModel, Field, SecretStr
 import httpx
 
 from src.chat.replyer.creative_language import GROUP_REPLY_GUIDANCE
+from src.common.http_client import get_shared_ssl_context_async
 from src.common.i18n import get_locale
 from src.common.logger import get_logger
+from src.common.network_security import validate_public_url
+from src.common.prompt_i18n import load_prompt
 from src.common.runtime_loop import run_on_main_loop
 from src.config.config import CONFIG_DIR
-from src.config.shared_models import read_effective_config
 from src.config.model_configs import APIProvider, TaskConfig
+from src.config.shared_models import read_effective_config
 from src.llm_models.exceptions import RespNotOkException, RespParseException
-from src.llm_models.model_client import ensure_client_type_loaded
-from src.llm_models.model_client.anthropic_client import build_anthropic_endpoint, build_anthropic_http_options
+from src.llm_models.model_client import (
+    ensure_builtin_client_types_loaded,
+    ensure_client_type_loaded,
+    is_client_type_loaded,
+)
 from src.llm_models.model_client.base_client import BaseClient, SpeechAudio, client_registry
-from src.llm_models.model_client.openai_client import STEP_TTS_DEFAULT_VOICES, OpenaiClient
-from src.llm_models.openai_compat import build_openai_compatible_client_config, normalize_openai_base_url
+from src.llm_models.model_client.openai_dialects import resolve_tts_official_base_url
+from src.llm_models.openai_compat import normalize_openai_base_url
 from src.llm_models.payload_content.context_item import ContextItem, ContextItemBuilder, RoleType
 from src.llm_models.payload_content.tool_option import ToolCall, ToolDefinitionInput
 from src.llm_models.request_snapshot import format_request_snapshot_log_info
 from src.llm_models.utils_model import LLMOrchestrator, LLMResponseResult
 from src.webui.services.thinking_probe import ThinkingProbeRequest, ThinkingProbeResponse, probe_thinking
-from src.common.http_client import get_shared_ssl_context_async
-from src.common.network_security import validate_public_url
-from src.common.prompt_i18n import load_prompt
 
 logger = get_logger("webui")
 
-
-class _ClosableClient(Protocol):
-    async def close(self) -> None: ...
-
-
-class _OpenAISpeechClient(Protocol):
-    client: _ClosableClient
-
-    async def synthesize_speech(self, model: str, text: str, voice_id: str | None) -> SpeechAudio: ...
-
-
 router = APIRouter(prefix="/models", tags=["models"])
-# 模型获取器配置
-MODEL_FETCHER_CONFIG = {
-    # OpenAI 兼容格式的提供商
-    "openai": {
-        "endpoint": "/models",
-        "parser": "openai",
-    },
-    # OpenAI Responses API 与 Chat Completions 共用模型列表格式
-    "openai_responses": {
-        "endpoint": "/models",
-        "parser": "openai",
-    },
-    "anthropic": {
-        "endpoint": "/models",
-        "parser": "openai",
-    },
-    # Gemini 格式
-    "gemini": {
-        "endpoint": "/models",
-        "parser": "gemini",
-    },
-}
 
 MODEL_TEST_IMAGE_BASE64 = (
     "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARn"
@@ -159,8 +129,7 @@ class _SingleModelTestOrchestrator(LLMOrchestrator):
 @router.get("/client-types")
 def get_registered_client_types():
     """返回当前主程序与插件已注册的 LLM Provider client_type。"""
-    for client_type in MODEL_FETCHER_CONFIG:
-        ensure_client_type_loaded(client_type)
+    ensure_builtin_client_types_loaded()
 
     client_types = []
     for registration in client_registry.client_registry.copy().values():
@@ -213,16 +182,19 @@ class SpeechPreviewRequest(BaseModel):
 
 async def _preview_audio(provider: APIProvider, request: SpeechPreviewRequest) -> SpeechAudio:
     text = "你好，我是麦麦，很高兴和你聊天。"
-    if provider.client_type in {"openai", "openai_responses"}:
-        client = cast(_OpenAISpeechClient, await asyncio.to_thread(OpenaiClient, provider))
+    if not is_client_type_loaded(provider.client_type):
+        await asyncio.to_thread(ensure_client_type_loaded, provider.client_type)
+    registration = client_registry.client_registry.get(provider.client_type)
+    if registration is not None and registration.builtin:
+        client = await asyncio.to_thread(registration.factory, provider)
         try:
             return await client.synthesize_speech(request.model_identifier, text, request.voice_id)
         finally:
-            await client.client.close()
+            await client.aclose()
 
     async def invoke_plugin() -> SpeechAudio:
-        registration = client_registry.client_registry.get(provider.client_type)
-        if registration is None or request.model_identifier not in registration.formats.tts:
+        plugin_reg = client_registry.client_registry.get(provider.client_type)
+        if plugin_reg is None or request.model_identifier not in plugin_reg.formats.tts:
             raise ValueError("插件未加载或没有声明此语音合成模板")
         plugin = await client_registry.get_client_class_instance_async(provider)
         return await plugin.synthesize_speech(request.model_identifier, text, request.voice_id)
@@ -236,12 +208,9 @@ async def preview_speech(request: SpeechPreviewRequest) -> Response:
     if (request.api_provider is None) == (request.draft_api_key is None):
         raise HTTPException(status_code=400, detail="请选择已有提供商，或填写新连接的 API Key")
     if request.draft_api_key is not None:
-        if request.model_identifier == "deepseek-tts":
-            official_url = "https://api.deepseek.com"
-        elif request.model_identifier in STEP_TTS_DEFAULT_VOICES:
-            official_url = "https://api.stepfun.com/v1"
-        else:
-            raise HTTPException(status_code=400, detail="插件模板请使用已保存的提供商连接")
+        official_url = resolve_tts_official_base_url(request.model_identifier)
+        if official_url is None:
+            raise HTTPException(status_code=400, detail="插件或未知模板请使用已保存的提供商连接")
         key = request.draft_api_key.get_secret_value().strip()
         if not key:
             raise HTTPException(status_code=400, detail="请填写 API Key")
@@ -338,73 +307,11 @@ def _normalize_url(url: str) -> str:
     return normalize_openai_base_url(url) if url else ""
 
 
-def _parse_openai_response(data: Dict) -> List[Dict]:
-    """
-    解析 OpenAI 格式的模型列表响应
-
-    格式: { "data": [{ "id": "gpt-4", "object": "model", ... }] }
-    """
-    if "data" not in data or not isinstance(data["data"], list):
-        return []
-
-    return [
-        {
-            "id": model["id"],
-            "name": model.get("name") or model.get("display_name") or model["id"],
-            "owned_by": model.get("owned_by", ""),
-        }
-        for model in data["data"]
-        if isinstance(model, dict) and "id" in model
-    ]
-
-
-def _parse_gemini_response(data: Dict) -> List[Dict]:
-    """
-    解析 Gemini 格式的模型列表响应
-
-    格式: { "models": [{ "name": "models/gemini-pro", "displayName": "Gemini Pro", ... }] }
-    """
-    models = []
-    if "models" in data and isinstance(data["models"], list):
-        for model in data["models"]:
-            if isinstance(model, dict) and "name" in model:
-                # Gemini 的 name 格式是 "models/gemini-pro"，我们只取后面部分
-                model_id = model["name"]
-                if model_id.startswith("models/"):
-                    model_id = model_id[7:]  # 去掉 "models/" 前缀
-                models.append(
-                    {
-                        "id": model_id,
-                        "name": model.get("displayName") or model_id,
-                        "owned_by": "google",
-                    }
-                )
-    return models
-
-
-def _provider_models_url(base_url: str, endpoint: str, client_type: str) -> str | httpx.URL:
-    if client_type != "anthropic":
-        return f"{base_url}{endpoint}"
-
-    base = httpx.URL(base_url)
-    if (
-        endpoint == "/models"
-        and base.scheme == "https"
-        and base.host == "api.deepseek.com"
-        and base.port is None
-        and base.path.rstrip("/") in {"/anthropic", "/anthropic/v1"}
-    ):
-        # DeepSeek 的 Messages 模型共用官方 /models 接口。
-        return base.copy_with(path="/models")
-
-    return build_anthropic_endpoint(base_url, endpoint)
-
-
 async def _fetch_models_from_provider(
     base_url: str,
     api_key: str,
     endpoint: str,
-    parser: str,
+    parser: Optional[str] = None,
     client_type: str = "openai",
     auth_type: str = "bearer",
     auth_header_name: str = "Authorization",
@@ -413,40 +320,26 @@ async def _fetch_models_from_provider(
     default_headers: Optional[Dict[str, str]] = None,
     default_query: Optional[Dict[str, str]] = None,
 ) -> List[Dict]:
-    """从提供商 API 获取模型列表。
-
-    Args:
-        base_url: 提供商的基础 URL。
-        api_key: API 密钥。
-        endpoint: 获取模型列表的端点。
-        parser: 响应解析器类型。
-        client_type: 客户端类型。
-        auth_type: OpenAI 兼容接口的鉴权方式。
-        auth_header_name: Header 鉴权时使用的请求头名称。
-        auth_header_prefix: Header 鉴权时使用的请求头前缀。
-        auth_query_name: Query 鉴权时使用的查询参数名称。
-        default_headers: 默认附带的请求头。
-        default_query: 默认附带的查询参数。
-
-    Returns:
-        List[Dict]: 解析后的模型列表。
-    """
+    """从提供商 API 获取模型列表（通过对应 `BaseClient` 子类多态构造与解析）。"""
     try:
         base_url = validate_public_url(_normalize_url(base_url), require_public_network=False)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    url = _provider_models_url(base_url, endpoint, client_type)
+    try:
+        client_cls = await client_registry.resolve_client_class_async(client_type)
+    except (KeyError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=f"不支持的客户端类型: {client_type}") from e
 
-    # 根据客户端类型设置请求头
-    headers = {}
-    params = {}
-
-    if client_type == "gemini":
-        # Gemini 使用 URL 参数传递 API Key
-        if api_key:
-            params["key"] = api_key
+    if parser is None:
+        parser_cls = client_cls
     else:
+        try:
+            parser_cls = await client_registry.resolve_client_class_async(parser)
+        except (KeyError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=f"不支持的解析器类型: {parser}") from e
+
+    try:
         provider = APIProvider(
             name="webui-model-fetcher",
             base_url=base_url,
@@ -459,20 +352,18 @@ async def _fetch_models_from_provider(
             default_headers=default_headers or {},
             default_query=default_query or {},
         )
-        if client_type == "anthropic":
-            headers, params = build_anthropic_http_options(provider)
-        else:
-            client_config = build_openai_compatible_client_config(provider)
-            headers.update(client_config.default_headers)
-            params.update(client_config.default_query)
-            # httpx 不像 OpenAI SDK 自动注入默认 Bearer 认证头。
-            if client_config.api_key and "Authorization" not in headers:
-                headers["Authorization"] = f"Bearer {client_config.api_key}"
+        request_spec = client_cls.build_model_list_request(provider, endpoint)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     try:
         # 复用共享 SSLContext，避免每次获取模型列表都重新加载整套 CA 证书（实测约 5s/次）
         async with httpx.AsyncClient(verify=await get_shared_ssl_context_async(), timeout=30.0) as client:
-            response = await client.get(url, headers=headers, params=params)
+            response = await client.get(
+                request_spec.url,
+                headers=request_spec.headers,
+                params=request_spec.params,
+            )
             response.raise_for_status()
             data = response.json()
     except httpx.TimeoutException as e:
@@ -494,13 +385,7 @@ async def _fetch_models_from_provider(
         logger.error(f"获取模型列表失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取模型列表失败: {str(e)}") from e
 
-    # 根据解析器类型解析响应
-    if parser == "openai":
-        return _parse_openai_response(data)
-    elif parser == "gemini":
-        return _parse_gemini_response(data)
-    else:
-        raise HTTPException(status_code=400, detail=f"不支持的解析器类型: {parser}")
+    return parser_cls.parse_model_list_response(data)
 
 
 def _get_provider_config(provider_name: str) -> Optional[Dict]:
@@ -856,16 +741,15 @@ def _build_model_test_response(
 
 @router.get("/list")
 async def get_provider_models(
-    provider_name: str = Query(..., description="提供商名称"),
-    parser: str = Query("openai", description="响应解析器类型 (openai | gemini)"),
-    endpoint: str = Query("/models", description="获取模型列表的端点"),
+    provider_name: Annotated[str, Query(description="提供商名称")],
+    parser: Annotated[Optional[str], Query(description="响应解析器类型（默认按 client_type 自动选择）")] = None,
+    endpoint: Annotated[str, Query(description="获取模型列表的端点")] = "/models",
 ):
     """获取指定提供商的可用模型列表。
 
     通过提供商名称查找配置，然后请求对应的模型列表端点。
     """
-    # 获取提供商配置
-    provider_config = _get_provider_config(provider_name)
+    provider_config = await asyncio.to_thread(_get_provider_config, provider_name)
     if not provider_config:
         raise HTTPException(status_code=404, detail=f"未找到提供商: {provider_name}")
 
@@ -876,9 +760,13 @@ async def get_provider_models(
     if not base_url:
         raise HTTPException(status_code=400, detail="提供商配置缺少 base_url")
 
-    resolved_endpoint = provider_config.get("model_list_endpoint", endpoint) if endpoint == "/models" else endpoint
+    configured_endpoint = provider_config.get("model_list_endpoint")
+    resolved_endpoint = (
+        (configured_endpoint if configured_endpoint is not None else endpoint)
+        if endpoint == "/models"
+        else endpoint
+    )
 
-    # 获取模型列表
     models = await _fetch_models_from_provider(
         base_url=base_url,
         api_key=api_key,
@@ -903,15 +791,15 @@ async def get_provider_models(
 
 @router.get("/list-by-url")
 async def get_models_by_url(
-    base_url: str = Query(..., description="提供商的基础 URL"),
-    api_key: str = Query("", description="API Key（无鉴权服务可留空）"),
-    parser: str = Query("openai", description="响应解析器类型 (openai | gemini)"),
-    endpoint: str = Query("/models", description="获取模型列表的端点"),
-    client_type: str = Query("openai", description="客户端类型"),
-    auth_type: str = Query("bearer", description="鉴权方式 (bearer | header | query | none)"),
-    auth_header_name: str = Query("Authorization", description="Header 鉴权名称"),
-    auth_header_prefix: str = Query("Bearer", description="Header 鉴权前缀"),
-    auth_query_name: str = Query("api_key", description="Query 鉴权参数名"),
+    base_url: Annotated[str, Query(description="提供商的基础 URL")],
+    api_key: Annotated[str, Query(description="API Key（无鉴权服务可留空）")] = "",
+    parser: Annotated[Optional[str], Query(description="响应解析器类型（默认按 client_type 自动选择）")] = None,
+    endpoint: Annotated[str, Query(description="获取模型列表的端点")] = "/models",
+    client_type: Annotated[str, Query(description="客户端类型")] = "openai",
+    auth_type: Annotated[str, Query(description="鉴权方式 (bearer | header | query | none)")] = "bearer",
+    auth_header_name: Annotated[str, Query(description="Header 鉴权名称")] = "Authorization",
+    auth_header_prefix: Annotated[str, Query(description="Header 鉴权前缀")] = "Bearer",
+    auth_query_name: Annotated[str, Query(description="Query 鉴权参数名")] = "api_key",
 ):
     """通过 URL 直接获取模型列表。"""
     models = await _fetch_models_from_provider(
@@ -1006,25 +894,20 @@ async def _test_provider_connection(
             async with httpx.AsyncClient(
                 verify=await get_shared_ssl_context_async(), timeout=15.0, follow_redirects=False
             ) as client:
-                headers = {"Content-Type": "application/json"}
-                params = {}
-
-                if client_type == "gemini":
-                    # Gemini 使用 URL 参数传递 API Key
-                    params["key"] = api_key
-                elif client_type == "anthropic":
-                    headers, params = build_anthropic_http_options(
-                        APIProvider(
-                            name="webui-connection-test", base_url=base_url, api_key=api_key, client_type=client_type
-                        )
-                    )
-                else:
-                    # OpenAI 兼容格式使用 Authorization 头
-                    headers["Authorization"] = f"Bearer {api_key}"
-
-                # 尝试获取模型列表
-                models_url = _provider_models_url(base_url, "/models", client_type)
-                response = await client.get(models_url, headers=headers, params=params)
+                client_cls = await client_registry.resolve_client_class_async(client_type)
+                provider = APIProvider(
+                    name="webui-connection-test",
+                    base_url=base_url,
+                    api_key=api_key,
+                    client_type=client_type,
+                )
+                request_spec = client_cls.build_model_list_request(provider, "/models")
+                headers = {"Content-Type": "application/json", **request_spec.headers}
+                response = await client.get(
+                    request_spec.url,
+                    headers=headers,
+                    params=request_spec.params,
+                )
 
                 if response.status_code == 200:
                     result["api_key_valid"] = True

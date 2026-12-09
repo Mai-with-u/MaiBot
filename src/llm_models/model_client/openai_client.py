@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Coroutine, Dict, List, Set, Tuple, cast
+from typing import Any, Callable, Coroutine, Dict, List, Mapping, Set, Tuple, cast
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -84,7 +84,7 @@ from .adapter_base import (
     ProviderStreamResponseHandler,
     await_task_with_interrupt,
 )
-from .asr_audio import prepare_deepseek_audio, transcription_filename
+from .asr_audio import transcription_filename
 from .base_client import (
     APIResponse,
     AudioTranscriptionRequest,
@@ -96,19 +96,34 @@ from .base_client import (
     UsageTuple,
     client_registry,
 )
-from .image_embedding_protocols import (
+from .openai_dialects import (
+    ASR_ONLY_EXTRA_KEYS,
+    CHAT_DIALECT_EXTRA_KEYS,
+    EMBEDDING_PROTOCOL_EXTRA_KEYS,
+    IMAGE_EMBEDDING_ONLY_EXTRA_KEYS,
+    OpenAIChatDialectSpec,
+    TEXT_EMBEDDING_ONLY_EXTRA_KEYS,
+    TTS_ONLY_EXTRA_KEYS,
     build_compatible_image_embedding_fingerprint,
     build_native_image_embedding_diagnostic_payload,
     build_native_image_embedding_fingerprint,
     build_native_image_embedding_request,
     build_native_text_embedding_request,
+    build_openai_tts_request,
     extract_embedding_from_mapping,
     extract_mapping_embedding_usage,
     get_native_embedding_protocol,
+    merge_chat_extra_tools,
+    normalize_protocol_name,
     parse_native_embedding_response,
     parse_native_image_embedding_response,
+    render_payload_template,
+    resolve_chat_dialect_options,
     resolve_compatible_image_embedding_input,
     resolve_native_embedding_protocol,
+    resolve_openai_asr_request,
+    resolve_openai_chat_dialect,
+    validate_tts_audio_response,
 )
 from ..request_snapshot import (
     attach_request_snapshot,
@@ -121,44 +136,9 @@ from ..request_snapshot import (
 )
 
 logger = get_logger("llm_models")
-STEP_TTS_DEFAULT_VOICES = {
-    "stepaudio-3-tts": "zixinnansheng", "stepaudio-2.5-tts": "zixinnansheng",
-    "step-tts-2": "zixinnansheng", "step-tts-mini": "cixingnansheng",
-}
 
 SUPPORTED_OPENAI_IMAGE_FORMATS = {"jpeg", "png", "webp"}
 """OpenAI 兼容图片输入稳定支持的格式集合。"""
-
-_IMAGE_EMBEDDING_ONLY_EXTRA_KEYS = frozenset({"image_embedding_input", "image_embedding_body"})
-_TEXT_EMBEDDING_ONLY_EXTRA_KEYS = frozenset(
-    {"embedding_path", "embedding_input", "embedding_body", "embedding_response_path"}
-)
-_ASR_ONLY_EXTRA_KEYS = frozenset({"audio_transcription_path"})
-
-
-def _render_embedding_template(value: Any, replacements: Dict[str, str]) -> Any:
-    """递归替换嵌入输入模板中的受控占位符。"""
-
-    if isinstance(value, str):
-        rendered = value
-        for name, replacement in replacements.items():
-            rendered = rendered.replace("{" + name + "}", replacement)
-        return rendered
-    if isinstance(value, list):
-        return [_render_embedding_template(item, replacements) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _render_embedding_template(item, replacements) for key, item in value.items()}
-    return value
-
-
-def _normalize_embedding_protocol_option(raw_protocol: Any) -> str | None:
-    """校验并规范化显式配置的 `embedding_protocol`。"""
-
-    if raw_protocol is None:
-        return None
-    if not isinstance(raw_protocol, str) or not raw_protocol.strip():
-        raise ValueError("embedding_protocol 必须是非空字符串")
-    return raw_protocol.strip().lower()
 
 THINK_CONTENT_PATTERN = re.compile(
     r"<think>(?P<think>.*?)</think>(?P<content>.*)|<think>(?P<think_unclosed>.*)|(?P<content_only>.+)",
@@ -212,12 +192,6 @@ OpenAIStreamResponseHandler = Callable[
 OpenAIResponseParser = Callable[[ChatCompletion], Tuple[APIResponse, UsageTuple | None]]
 """OpenAI 非流式响应解析函数类型。"""
 
-PROVIDER_REASONING_KEYS_BY_DOMAIN: Dict[str, str] = {
-    "api.groq.com": "reasoning",
-    "openrouter.ai": "reasoning",
-}
-"""按 provider 域名指定的原生推理字段名。"""
-
 
 def _build_fallback_tool_call_id(prefix: str) -> str:
     """为缺失原始调用 ID 的工具调用生成唯一兜底标识。"""
@@ -241,30 +215,19 @@ def _set_tool_call_source(tool_call: ToolCall, source: str) -> ToolCall:
     return tool_call
 
 
-def _build_reasoning_key(api_provider: APIProvider) -> str:
-    """根据 provider 构建可读取的原生推理字段名。"""
-    normalized_base_url = api_provider.base_url.strip()
-    if not normalized_base_url:
-        return "reasoning_content"
-    parsed_url = urlparse(normalized_base_url if "://" in normalized_base_url else f"//{normalized_base_url}")
-    provider_hostname = (parsed_url.hostname or "").lower()
-    return PROVIDER_REASONING_KEYS_BY_DOMAIN.get(provider_hostname, "reasoning_content")
+def _extract_reasoning_content(message_part: Any, reasoning_key: str | Tuple[str, ...]) -> str | None:
+    """从 OpenAI 兼容响应对象中按优先级读取原生推理内容。"""
+    if isinstance(reasoning_key, str):
+        candidate_keys: Tuple[str, ...] = (
+            (reasoning_key,) if reasoning_key == "reasoning" else (reasoning_key, "reasoning")
+        )
+    else:
+        candidate_keys = reasoning_key
 
-
-def _extract_reasoning_content(message_part: Any, reasoning_key: str) -> str | None:
-    """从 OpenAI 兼容响应对象中读取原生推理内容。
-
-    不同兼容服务商对推理字段命名并不完全一致。这里集中处理字段访问，
-    避免解析路径里散落 provider 特判；优先读取 provider 指定字段，
-    读取不到时再尝试兼容 ``reasoning`` 字段。
-    """
-    native_reasoning = getattr(message_part, reasoning_key, None)
-    if isinstance(native_reasoning, str) and native_reasoning:
-        return native_reasoning
-
-    fallback_reasoning = getattr(message_part, "reasoning", None)
-    if isinstance(fallback_reasoning, str) and fallback_reasoning:
-        return fallback_reasoning
+    for key in candidate_keys:
+        native_reasoning = getattr(message_part, key, None)
+        if isinstance(native_reasoning, str) and native_reasoning:
+            return native_reasoning
     return None
 
 
@@ -1048,7 +1011,7 @@ class _OpenAIStreamAccumulator:
         self,
         reasoning_parse_mode: ReasoningParseMode,
         tool_argument_parse_mode: ToolArgumentParseMode,
-        reasoning_key: str,
+        reasoning_key: str | Tuple[str, ...],
         logical_turn_id: str,
         reasoning_scope: ProviderScope | None = None,
     ) -> None:
@@ -1057,7 +1020,7 @@ class _OpenAIStreamAccumulator:
         Args:
             reasoning_parse_mode: 推理内容解析模式。
             tool_argument_parse_mode: 工具参数解析模式。
-            reasoning_key: 允许读取的原生推理字段名。
+            reasoning_key: 允许读取的原生推理字段名或候选元组。
             reasoning_scope: 允许回放原生推理的 Provider 范围。
         """
         self.reasoning_parse_mode = reasoning_parse_mode
@@ -1242,7 +1205,7 @@ async def _default_stream_response_handler(
     *,
     reasoning_parse_mode: ReasoningParseMode,
     tool_argument_parse_mode: ToolArgumentParseMode,
-    reasoning_key: str,
+    reasoning_key: str | Tuple[str, ...],
     logical_turn_id: str,
     max_tokens: int | None,
     trace_context: RequestTraceContext | None,
@@ -1306,7 +1269,7 @@ def _default_normal_response_parser(
     *,
     reasoning_parse_mode: ReasoningParseMode,
     tool_argument_parse_mode: ToolArgumentParseMode,
-    reasoning_key: str,
+    reasoning_key: str | Tuple[str, ...],
     logical_turn_id: str,
     max_tokens: int | None,
     trace_context: RequestTraceContext | None,
@@ -1398,6 +1361,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
 
     client: AsyncOpenAI
     reasoning_parse_mode: ReasoningParseMode
+    chat_dialect: OpenAIChatDialectSpec
+    reasoning_keys: Tuple[str, ...]
     reasoning_key: str
     tool_argument_parse_mode: ToolArgumentParseMode
 
@@ -1410,7 +1375,9 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         super().__init__(api_provider)
         client_config = build_openai_compatible_client_config(api_provider)
         self.reasoning_parse_mode = _normalize_reasoning_parse_mode(api_provider.reasoning_parse_mode)
-        self.reasoning_key = _build_reasoning_key(api_provider)
+        self.chat_dialect = resolve_openai_chat_dialect(client_config.base_url)
+        self.reasoning_keys = self.chat_dialect.reasoning_keys
+        self.reasoning_key = self.reasoning_keys[0]
         self.tool_argument_parse_mode = _normalize_tool_argument_parse_mode(api_provider.tool_argument_parse_mode)
         default_headers = _canonicalize_authorization_header(client_config.default_headers)
         # api_key 为空表示鉴权不交给 SDK（none/header/query 或自定义 Bearer 前缀）；
@@ -1472,10 +1439,18 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             request_headers.setdefault(_AUTHORIZATION_HEADER, omit)
         return request_headers or None
 
-    def _build_reasoning_scope(self, request: ResponseRequest) -> ProviderScope | None:
-        """只在 DeepSeek 官方端点启用 Chat Completions 原生推理回放。"""
+    def _build_reasoning_scope(
+        self,
+        request: ResponseRequest,
+        *,
+        replay_enabled: bool | None = None,
+    ) -> ProviderScope | None:
+        """按方言预设或请求显式覆盖决定是否启用 Chat Completions 原生推理回放。"""
 
-        if self.client.base_url.host != "api.deepseek.com":
+        if replay_enabled is None:
+            chat_options, _ = resolve_chat_dialect_options(self.chat_dialect, request.extra_params)
+            replay_enabled = chat_options.replay_reasoning_content
+        if not replay_enabled:
             return None
         return ProviderScope(
             schema_version=PROVIDER_REPLAY_SCHEMA_VERSION,
@@ -1497,6 +1472,11 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         Returns:
             ProviderStreamResponseHandler[AsyncStream[ChatCompletionChunk]]: 默认流式处理器。
         """
+        chat_options, _ = resolve_chat_dialect_options(self.chat_dialect, request.extra_params)
+        reasoning_scope = self._build_reasoning_scope(
+            request, replay_enabled=chat_options.replay_reasoning_content
+        )
+
         async def default_stream_handler(
             resp_stream: AsyncStream[ChatCompletionChunk],
             flag: asyncio.Event | None,
@@ -1507,11 +1487,11 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 flag,
                 reasoning_parse_mode=self.reasoning_parse_mode,
                 tool_argument_parse_mode=self.tool_argument_parse_mode,
-                reasoning_key=self.reasoning_key,
+                reasoning_key=chat_options.reasoning_keys,
                 logical_turn_id=request.logical_turn_id,
                 max_tokens=request.max_tokens,
                 trace_context=request.trace_context,
-                reasoning_scope=self._build_reasoning_scope(request),
+                reasoning_scope=reasoning_scope,
             )
 
         return default_stream_handler
@@ -1528,6 +1508,11 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         Returns:
             ProviderResponseParser[ChatCompletion]: 默认非流式解析器。
         """
+        chat_options, _ = resolve_chat_dialect_options(self.chat_dialect, request.extra_params)
+        reasoning_scope = self._build_reasoning_scope(
+            request, replay_enabled=chat_options.replay_reasoning_content
+        )
+
         def default_response_parser(
             response: ChatCompletion,
         ) -> Tuple[APIResponse, UsageTuple | None]:
@@ -1536,11 +1521,11 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 response,
                 reasoning_parse_mode=self.reasoning_parse_mode,
                 tool_argument_parse_mode=self.tool_argument_parse_mode,
-                reasoning_key=self.reasoning_key,
+                reasoning_key=chat_options.reasoning_keys,
                 logical_turn_id=request.logical_turn_id,
                 max_tokens=request.max_tokens,
                 trace_context=request.trace_context,
-                reasoning_scope=self._build_reasoning_scope(request),
+                reasoning_scope=reasoning_scope,
             )
 
         return default_response_parser
@@ -1561,6 +1546,16 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         Returns:
             Tuple[APIResponse, UsageTuple | None]: 统一响应对象与可选使用量信息。
         """
+        chat_options, sanitized_extra_params = resolve_chat_dialect_options(self.chat_dialect, request.extra_params)
+        chat_extra_params = {
+            key: value
+            for key, value in sanitized_extra_params.items()
+            if key not in IMAGE_EMBEDDING_ONLY_EXTRA_KEYS
+            and key not in TEXT_EMBEDDING_ONLY_EXTRA_KEYS
+            and key not in EMBEDDING_PROTOCOL_EXTRA_KEYS
+            and key not in ASR_ONLY_EXTRA_KEYS
+            and key not in TTS_ONLY_EXTRA_KEYS
+        }
         snapshot_provider_request = {
             "base_url": self.api_provider.base_url,
             "endpoint": "/chat/completions",
@@ -1580,24 +1575,30 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             )
             messages_payload = _convert_messages(
                 request_messages,
-                reasoning_scope=self._build_reasoning_scope(request) if request.tool_options else None,
+                reasoning_scope=(
+                    self._build_reasoning_scope(request, replay_enabled=chat_options.replay_reasoning_content)
+                    if request.tool_options
+                    else None
+                ),
             )
             tools_payload: List[ChatCompletionToolParam] | None = (
                 _convert_tool_options(request.tool_options) if request.tool_options else None
             )
             openai_response_format = _convert_response_format(request.response_format)
             request_overrides = split_openai_request_overrides(
-                request.extra_params,
+                chat_extra_params,
                 reserved_body_keys=CHAT_COMPLETIONS_RESERVED_EXTRA_BODY_KEYS,
             )
-            if self.client.base_url.host == "api.deepseek.com":
-                configured_tools = request.extra_params.get("tools", request_overrides.extra_body.get("tools"))
-                if isinstance(configured_tools, list) and any(
-                    isinstance(tool, dict) and tool.get("type") == "deepseek_web_search" for tool in configured_tools
-                ):
-                    # 服务端搜索与 MaiBot 函数一同发送，避免 extra_body.tools 覆盖 SDK 的 tools。
-                    request_overrides.extra_body.pop("tools", None)
-                    tools_payload = [*(tools_payload or []), *configured_tools]
+            tools_payload = cast(
+                List[ChatCompletionToolParam] | None,
+                merge_chat_extra_tools(
+                    self.chat_dialect,
+                    chat_options,
+                    raw_extra_params=request.extra_params,
+                    extra_body=request_overrides.extra_body,
+                    tools_payload=tools_payload,
+                ),
+            )
 
             temperature_argument = (
                 omit if "temperature" in request_overrides.extra_body else _coerce_openai_argument(request.temperature)
@@ -1797,9 +1798,15 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         extra_params = {
             key: value
             for key, value in request.extra_params.items()
-            if key not in _TEXT_EMBEDDING_ONLY_EXTRA_KEYS and key not in _ASR_ONLY_EXTRA_KEYS
+            if key not in TEXT_EMBEDDING_ONLY_EXTRA_KEYS
+            and key not in ASR_ONLY_EXTRA_KEYS
+            and key not in TTS_ONLY_EXTRA_KEYS
+            and key not in CHAT_DIALECT_EXTRA_KEYS
         }
-        embedding_protocol = _normalize_embedding_protocol_option(extra_params.pop("embedding_protocol", None))
+        embedding_protocol = normalize_protocol_name(
+            extra_params.pop("embedding_protocol", None),
+            param_name="embedding_protocol",
+        )
         if "image_embedding_input" in extra_params or "image_embedding_body" in extra_params:
             if embedding_protocol is not None and embedding_protocol != "openai":
                 raise ValueError("image_embedding_input/image_embedding_body 不能与原生 embedding_protocol 同时配置")
@@ -1838,11 +1845,11 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             "data_uri": f"data:{request.mime_type};base64,{encoded}",
             "mime_type": request.mime_type,
         }
-        image_input = _render_embedding_template(input_template, replacements)
+        image_input = render_payload_template(input_template, replacements)
         if body_template is not None:
             if not isinstance(body_template, dict):
                 raise ValueError("image_embedding_body 必须是对象")
-            rendered_body = _render_embedding_template(body_template, replacements)
+            rendered_body = render_payload_template(body_template, replacements)
             if "input" in rendered_body:
                 image_input = rendered_body.pop("input")
             extra_params.update(rendered_body)
@@ -2158,7 +2165,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
 
         replacements = {"text": request.embedding_input}
         rendered_input: Any = (
-            _render_embedding_template(input_template, replacements)
+            render_payload_template(input_template, replacements)
             if input_template is not None
             else request.embedding_input
         )
@@ -2166,7 +2173,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         if body_template is not None:
             if not isinstance(body_template, dict):
                 raise ValueError("embedding_body 必须是对象")
-            rendered_body = _render_embedding_template(body_template, replacements)
+            rendered_body = render_payload_template(body_template, replacements)
             if "input" in rendered_body:
                 rendered_input = rendered_body.pop("input")
             merged_extra.update(rendered_body)
@@ -2243,9 +2250,15 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         extra_params = {
             key: value
             for key, value in request.extra_params.items()
-            if key not in _IMAGE_EMBEDDING_ONLY_EXTRA_KEYS and key not in _ASR_ONLY_EXTRA_KEYS
+            if key not in IMAGE_EMBEDDING_ONLY_EXTRA_KEYS
+            and key not in ASR_ONLY_EXTRA_KEYS
+            and key not in TTS_ONLY_EXTRA_KEYS
+            and key not in CHAT_DIALECT_EXTRA_KEYS
         }
-        embedding_protocol = _normalize_embedding_protocol_option(extra_params.pop("embedding_protocol", None))
+        embedding_protocol = normalize_protocol_name(
+            extra_params.pop("embedding_protocol", None),
+            param_name="embedding_protocol",
+        )
         raw_path = extra_params.pop("embedding_path", None)
         input_template = extra_params.pop("embedding_input", None)
         body_template = extra_params.pop("embedding_body", None)
@@ -2374,44 +2387,37 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         usage_record = _extract_usage_record(getattr(raw_response, "usage", None))
         return response, usage_record
 
-    async def synthesize_speech(self, model: str, text: str, voice_id: str | None) -> SpeechAudio:
-        """按厂商协议合成整段正文，试听与正式发送共用 WAV 输出。"""
-        if model == "deepseek-tts":
-            if voice_id is None:
-                voice_id = "stella"
-            if voice_id not in ("stella", "tide"):
-                raise ValueError(f"未知的 DeepSeek TTS 音色：{voice_id}")
-            path = "/tools/tts"
-            body = {"text": text, "voice_id": voice_id, "format": "wav"}
-        elif model in STEP_TTS_DEFAULT_VOICES:
-            if voice_id is None:
-                voice_id = STEP_TTS_DEFAULT_VOICES[model]
-            if not 1 <= len(text) <= 1000:
-                raise ValueError("Step 单次合成支持 1 至 1000 个字符")
-            if not voice_id.strip():
-                raise ValueError("请选择 Step 音色")
-            path = "/audio/speech"
-            body = {"model": model, "input": text, "voice": voice_id, "response_format": "wav"}
-        else:
-            raise ValueError(f"不支持的语音合成模型：{model}")
-        endpoint = path if self.client.base_url.path.rstrip("/").endswith("/v1") else "/v1" + path
-        speech_headers = self._build_request_headers({"Accept": "audio/wav"})
-        if speech_headers is None:
-            raise RuntimeError("语音合成请求头为空")
+    async def synthesize_speech(
+        self,
+        model: str,
+        text: str,
+        voice_id: str | None,
+        *,
+        extra_params: Mapping[str, Any] | None = None,
+    ) -> SpeechAudio:
+        """按注册预设或声明式 `extra_params` 合成整段正文。"""
+        tts_request = build_openai_tts_request(
+            base_url=self.api_provider.base_url,
+            model=model,
+            text=text,
+            voice_id=voice_id,
+            extra_params=extra_params,
+        )
+        speech_headers = self._build_request_headers(tts_request.extra_headers)
+        options: RequestOptions = {}
+        if speech_headers:
+            options["headers"] = speech_headers
+        if tts_request.extra_query:
+            options["params"] = tts_request.extra_query
         response = await self.client.post(
-            endpoint,
+            tts_request.endpoint,
             cast_to=Response,
-            body=body,
-            options={"headers": speech_headers},
+            body=tts_request.body,
+            options=options,
         )
         audio = response.content
-        if len(audio) <= 44 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
-            raise ValueError(f"{model} 未返回有效的 WAV 音频")
-        # 流式 WAV 可用全 1 占位；有确定长度时拒绝发送被截断的音频。
-        declared_size = int.from_bytes(audio[4:8], "little")
-        if declared_size != 0xFFFFFFFF and declared_size + 8 > len(audio):
-            raise ValueError(f"{model} 返回的 WAV 音频不完整")
-        return SpeechAudio(audio, "audio/wav")
+        validate_tts_audio_response(model, audio, tts_request.media_type)
+        return SpeechAudio(audio, tts_request.media_type)
 
     async def _execute_audio_transcription_request(
         self,
@@ -2427,24 +2433,16 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         """
         model_info = request.model_info
         audio_base64 = request.audio_base64
-        extra_params = {key: value for key, value in request.extra_params.items()}
-        raw_custom_path = extra_params.pop("audio_transcription_path", None)
-        custom_path = (
-            normalize_openai_relative_endpoint(raw_custom_path, param_name="audio_transcription_path")
-            if raw_custom_path is not None
-            else None
+        asr_spec = resolve_openai_asr_request(
+            base_url=self.api_provider.base_url,
+            model_type=model_info.model_type,
+            model_identifier=model_info.model_identifier,
+            extra_params=request.extra_params,
         )
-        deepseek = custom_path is None and model_info.model_type == "asr" and model_info.model_identifier == "deepseek-asr"
-        if custom_path is not None:
-            endpoint = custom_path
-        elif deepseek:
-            endpoint = "/tools/asr" if self.client.base_url.path.rstrip("/").endswith("/v1") else "/v1/tools/asr"
-        else:
-            endpoint = "/audio/transcriptions"
-        operation = "deepseek.tools.asr" if deepseek else "audio.transcriptions.create"
+        operation = asr_spec.operation
         snapshot_provider_request = {
             "base_url": self.api_provider.base_url,
-            "endpoint": endpoint,
+            "endpoint": asr_spec.endpoint,
             "method": "POST",
             "operation": operation,
             "organization": self.api_provider.organization,
@@ -2453,60 +2451,58 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         }
 
         try:
-            request_overrides = split_openai_request_overrides(extra_params)
+            request_overrides = split_openai_request_overrides(asr_spec.remaining_extra_params)
             audio_bytes = await asyncio.to_thread(base64.b64decode, audio_base64)
             request_headers = self._build_request_headers(request_overrides.extra_headers)
-            snapshot_kwargs = {
+            snapshot_kwargs: Dict[str, Any] = {
                 "audio_base64": audio_base64,
                 "extra_body": request_overrides.extra_body or None,
                 "extra_headers": request_overrides.extra_headers or None,
                 "extra_query": request_overrides.extra_query or None,
             }
             snapshot_provider_request["request_kwargs"] = snapshot_kwargs
-            if deepseek:
-                audio_file = await asyncio.to_thread(prepare_deepseek_audio, audio_bytes)
-                snapshot_kwargs["file_name"] = audio_file[0]
+            if asr_spec.prepare_audio is not None:
+                audio_file: Any = await asyncio.to_thread(
+                    asr_spec.prepare_audio, audio_bytes, model_info.model_type
+                )
+                file_name = audio_file[0]
+            else:
+                file_name = transcription_filename(audio_bytes) if model_info.model_type == "asr" else "audio.wav"
+                audio_file = (file_name, audio_bytes)
+            snapshot_kwargs["file_name"] = file_name
+            if asr_spec.send_model:
+                snapshot_kwargs["model"] = model_info.model_identifier
+
+            if asr_spec.use_sdk_transcriptions:
+                raw_response = await self.client.audio.transcriptions.create(
+                    model=model_info.model_identifier,
+                    file=audio_file,
+                    extra_headers=request_headers,
+                    extra_query=request_overrides.extra_query or None,
+                    extra_body=request_overrides.extra_body or None,
+                )
+                transcription_text = raw_response if isinstance(raw_response, str) else raw_response.text
+            else:
+                form_body = dict(request_overrides.extra_body)
+                if asr_spec.send_model:
+                    form_body["model"] = model_info.model_identifier
+                asr_options: RequestOptions = {
+                    "headers": {**(request_headers or {}), "Content-Type": "multipart/form-data"},
+                }
+                if request_overrides.extra_query:
+                    asr_options["params"] = request_overrides.extra_query
                 raw_response = await self.client.post(
-                    endpoint,
+                    asr_spec.endpoint,
                     cast_to=object,
                     files={"file": audio_file},
-                    body=request_overrides.extra_body or None,
-                    options={
-                        "headers": {**(request_headers or {}), "Content-Type": "multipart/form-data"},
-                        "params": request_overrides.extra_query,
-                    },
-                )
-                transcription_text = raw_response.get("text") if isinstance(raw_response, dict) else None
-            elif custom_path is not None:
-                file_name = transcription_filename(audio_bytes) if model_info.model_type == "asr" else "audio.wav"
-                form_body: Dict[str, Any] = {**request_overrides.extra_body, "model": model_info.model_identifier}
-                snapshot_kwargs.update(file_name=file_name, model=model_info.model_identifier)
-                raw_response = await self.client.post(
-                    endpoint,
-                    cast_to=object,
-                    files={"file": (file_name, audio_bytes)},
-                    body=form_body,
-                    options={
-                        "headers": {**(request_headers or {}), "Content-Type": "multipart/form-data"},
-                        "params": request_overrides.extra_query or None,
-                    },
+                    body=form_body or None,
+                    options=asr_options,
                 )
                 transcription_text = (
                     raw_response
                     if isinstance(raw_response, str)
                     else raw_response.get("text") if isinstance(raw_response, dict) else None
                 )
-            else:
-                file_name = transcription_filename(audio_bytes) if model_info.model_type == "asr" else "audio.wav"
-                snapshot_kwargs.update(file_name=file_name, model=model_info.model_identifier)
-                raw_response = await self.client.audio.transcriptions.create(
-                    model=model_info.model_identifier,
-                    file=(file_name, audio_bytes),
-                    extra_headers=request_headers,
-                    extra_query=request_overrides.extra_query or None,
-                    extra_body=request_overrides.extra_body or None,
-                )
-                transcription_text = raw_response if isinstance(raw_response, str) else raw_response.text
         except APIConnectionError as exc:
             snapshot_path = await asyncio.to_thread(
                 save_failed_request_snapshot,
