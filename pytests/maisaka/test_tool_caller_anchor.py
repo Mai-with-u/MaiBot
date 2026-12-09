@@ -5,7 +5,7 @@
 """
 
 from types import SimpleNamespace
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, cast
 from unittest.mock import AsyncMock, Mock
 import asyncio
 
@@ -16,7 +16,7 @@ from src.llm_models.exceptions import ReqAbortException
 from src.maisaka import reasoning_engine
 from src.maisaka.chat_loop_service import ChatResponse
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine, PlannerInterruptResult, TurnStartContext
-from src.maisaka.runtime import PlannerInterruptController
+from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
 from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 from src.maisaka.turn_trigger.gates import MessageTurnTrigger
 from src.plugin_runtime.component_query import ComponentQueryService
@@ -48,7 +48,8 @@ def make_engine(monkeypatch: pytest.MonkeyPatch) -> MaisakaReasoningEngine:
         _has_forced_turn_trigger=lambda: False,
         _fixed_message_debouncer=SimpleNamespace(consume=Mock()),
     )
-    scheduler = GroupTurnScheduler(runtime)
+    typed_runtime = cast(MaisakaHeartFlowChatting, runtime)
+    scheduler = GroupTurnScheduler(typed_runtime)
     runtime._message_turn_scheduler = scheduler
     runtime._planner_interrupt = PlannerInterruptController()
     runtime._max_internal_rounds = 100
@@ -73,7 +74,7 @@ def make_engine(monkeypatch: pytest.MonkeyPatch) -> MaisakaReasoningEngine:
     runtime._start_planner_continuation = Mock()
     runtime._update_stage_status = Mock()
     runtime._internal_turn_queue = asyncio.Queue()
-    engine = MaisakaReasoningEngine(runtime)
+    engine = MaisakaReasoningEngine(typed_runtime)
     engine._end_cycle = AsyncMock(return_value=SimpleNamespace(time_records={}))
     monkeypatch.setattr("src.maisaka.reasoning_engine.emit_planner_snapshot", AsyncMock())
     return engine
@@ -214,7 +215,9 @@ async def test_newest_message_from_bot_or_notify_leaves_caller_unknown(monkeypat
 async def test_interrupt_retry_takes_the_interrupting_message(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = make_engine(monkeypatch)
     a, c = message("A"), message("C")
-    callers = await drive(engine, TurnStartContext([a], a, False, False, False, caller_message=a), [], interrupt_retry=[c])
+    callers = await drive(
+        engine, TurnStartContext([a], a, False, False, False, caller_message=a), [], interrupt_retry=[c]
+    )
     assert callers == ["A", "C"]
 
 
@@ -222,18 +225,21 @@ async def test_interrupt_retry_takes_the_interrupting_message(monkeypatch: pytes
 async def test_subagent_calls_tools_for_the_turn_that_dispatched_it(monkeypatch: pytest.MonkeyPatch) -> None:
     from src.core.tooling import ToolExecutionContext
     from src.maisaka.builtin_tool import subagent
+    from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 
     engine = make_engine(monkeypatch)
-    started = {}
+    started: Dict[str, Any] = {}
     runtime = engine._runtime
-    runtime._tool_registry = SimpleNamespace(
+    registry = SimpleNamespace(
         list_tools=AsyncMock(return_value=[SimpleNamespace(name="read_feed", enabled=True, annotation=None)])
     )
-    runtime._subagent_tasks = SimpleNamespace(
+    tasks = SimpleNamespace(
         running_count=0,
         allocate_task_id=lambda: "t1",
         start=lambda **kwargs: started.update(kwargs) or SimpleNamespace(task_id="t1"),
     )
+    monkeypatch.setattr(runtime, "_tool_registry", registry, raising=False)
+    monkeypatch.setattr(runtime, "_subagent_tasks", tasks, raising=False)
     runtime.deliver_subagent_result = Mock()
     monkeypatch.setattr(subagent, "emit_subagent_started", AsyncMock())
     run_and_report = AsyncMock()
@@ -247,6 +253,11 @@ async def test_subagent_calls_tools_for_the_turn_that_dispatched_it(monkeypatch:
     caller = engine._caller_anchor(message("A"))
     invocation = ToolInvocation(tool_name="subagent", arguments={"task": "查说说", "tools": ["read_feed"]})
 
-    await subagent.handle_tool(tool_ctx, invocation, ToolExecutionContext(metadata={"anchor_message": caller}))
+    await subagent.handle_tool(
+        cast(BuiltinToolRuntimeContext, tool_ctx),
+        invocation,
+        ToolExecutionContext(metadata={"anchor_message": caller}),
+    )
     await started["runner"](SimpleNamespace(tool_usage={}))
+    assert run_and_report.await_args is not None
     assert run_and_report.await_args.kwargs["caller_message"] is caller
