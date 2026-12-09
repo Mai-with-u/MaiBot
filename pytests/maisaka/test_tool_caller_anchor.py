@@ -16,6 +16,7 @@ from src.llm_models.exceptions import ReqAbortException
 from src.maisaka import reasoning_engine
 from src.maisaka.chat_loop_service import ChatResponse
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine, PlannerInterruptResult, TurnStartContext
+from src.maisaka.runtime import PlannerInterruptController
 from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 from src.plugin_runtime.component_query import ComponentQueryService
 
@@ -48,11 +49,13 @@ def make_engine(monkeypatch: pytest.MonkeyPatch) -> MaisakaReasoningEngine:
     )
     scheduler = GroupTurnScheduler(runtime)
     runtime._message_turn_scheduler = scheduler
+    runtime._planner_interrupt = PlannerInterruptController()
     runtime._max_internal_rounds = 100
     runtime._max_context_size = 100
     runtime._chat_history = []
     runtime._last_processed_index = len(runtime.message_cache)
     runtime._get_effective_reply_frequency = lambda: 0.5
+    runtime._schedule_message_turn = Mock()
     runtime._is_focus_mode_active_for_current_chat = lambda: False
     runtime._chat_loop_service = SimpleNamespace(passive_replyer_override=None)
     runtime._running = True
@@ -163,7 +166,9 @@ async def drive(
     engine._run_planner_request = AsyncMock(side_effect=request)
     engine._handle_planner_response_actions = AsyncMock(side_effect=actions)
     engine._handle_planner_interrupt = AsyncMock(
-        return_value=PlannerInterruptResult(response=planner_response(), extra_lines=[], retry_messages=interrupt_retry or [])
+        return_value=PlannerInterruptResult(
+            response=planner_response(), extra_lines=[], retry_messages=interrupt_retry or []
+        )
     )
     scheduler = runtime._message_turn_scheduler
     scheduler.finish_planner_turn = lambda: setattr(runtime, "_running", False)
