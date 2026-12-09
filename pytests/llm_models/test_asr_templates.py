@@ -93,3 +93,104 @@ def test_ogg_opus_can_be_uploaded_without_transcoding() -> None:
     ).stdout
     assert prepare_deepseek_audio(opus) == ("audio.ogg", opus, "audio/ogg")
     assert transcription_filename(opus) == "audio.ogg"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_cls", "base_url", "custom_path", "expected_path", "response_kwargs"),
+    [
+        (
+            OpenaiClient,
+            "https://api.minimax.cn/v1",
+            "/speech_to_text",
+            "/v1/speech_to_text",
+            {"json": {"text": "大家好啊", "duration": 1.0}},
+        ),
+        (
+            OpenAIResponsesClient,
+            "https://api.minimax.cn",
+            "v1/speech_to_text",
+            "/v1/speech_to_text",
+            {"text": "纯文本转录", "headers": {"content-type": "text/plain; charset=utf-8"}},
+        ),
+    ],
+)
+async def test_asr_custom_transcription_path_multipart_and_passthrough(
+    client_cls: Type[OpenaiClient],
+    base_url: str,
+    custom_path: str,
+    expected_path: str,
+    response_kwargs: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wav = make_wav()
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == expected_path
+        assert request.url.params["api-version"] == "2026"
+        assert request.headers["X-Trace"] == "asr-1"
+        content_type = request.headers["Content-Type"]
+        message = BytesParser(policy=default).parsebytes(
+            f"Content-Type: {content_type}\r\n\r\n".encode() + request.content
+        )
+        fields = {
+            part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+            for part in message.iter_parts()
+        }
+        assert "audio_transcription_path" not in fields
+        assert fields == {
+            "file": wav,
+            "model": b"asr-1.0",
+            "language": b"zh",
+        }
+        return httpx.Response(200, **response_kwargs)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as http_client:
+        monkeypatch.setattr(
+            "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient", lambda **kw: http_client
+        )
+        client = client_cls(APIProvider(name="minimax", api_key="test-key", base_url=base_url))
+        model = ModelInfo(
+            name="minimax-asr",
+            api_provider="minimax",
+            model_type="asr",
+            model_identifier="asr-1.0",
+            extra_params={
+                "audio_transcription_path": custom_path,
+                "language": "zh",
+                "headers": {"X-Trace": "asr-1"},
+                "query": {"api-version": "2026"},
+            },
+        )
+        result = await client.get_audio_transcriptions(
+            AudioTranscriptionRequest(model, base64.b64encode(wav).decode(), extra_params=dict(model.extra_params))
+        )
+        expected_text = response_kwargs.get("text") or response_kwargs["json"]["text"]
+        assert result.content == expected_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_path",
+    ["", "   ", "/", "https://evil.example/asr", "//evil.example/asr", "/../secret", "/asr?a=1", 123],
+)
+async def test_asr_custom_transcription_path_rejects_invalid_values(
+    bad_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wav = make_wav()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(500))) as http_client:
+        monkeypatch.setattr(
+            "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient", lambda **kw: http_client
+        )
+        client = OpenaiClient(APIProvider(name="test", api_key="test-key", base_url="https://asr.test/v1"))
+        model = ModelInfo(name="bad-asr", api_provider="test", model_type="asr", model_identifier="asr-1.0")
+        with pytest.raises(ValueError, match="audio_transcription_path"):
+            await client.get_audio_transcriptions(
+                AudioTranscriptionRequest(
+                    model,
+                    base64.b64encode(wav).decode(),
+                    extra_params={"audio_transcription_path": bad_path},
+                )
+            )

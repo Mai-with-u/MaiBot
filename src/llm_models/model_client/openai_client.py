@@ -44,6 +44,7 @@ from src.llm_models.exceptions import (
 )
 from src.llm_models.openai_compat import (
     build_openai_compatible_client_config,
+    normalize_openai_relative_endpoint,
     split_openai_request_overrides,
     validate_image_embedding_transport,
 )
@@ -100,9 +101,14 @@ from .image_embedding_protocols import (
     build_native_image_embedding_diagnostic_payload,
     build_native_image_embedding_fingerprint,
     build_native_image_embedding_request,
+    build_native_text_embedding_request,
+    extract_embedding_from_mapping,
+    extract_mapping_embedding_usage,
+    get_native_embedding_protocol,
+    parse_native_embedding_response,
     parse_native_image_embedding_response,
     resolve_compatible_image_embedding_input,
-    resolve_native_image_embedding_protocol,
+    resolve_native_embedding_protocol,
 )
 from ..request_snapshot import (
     attach_request_snapshot,
@@ -123,9 +129,15 @@ STEP_TTS_DEFAULT_VOICES = {
 SUPPORTED_OPENAI_IMAGE_FORMATS = {"jpeg", "png", "webp"}
 """OpenAI 兼容图片输入稳定支持的格式集合。"""
 
+_IMAGE_EMBEDDING_ONLY_EXTRA_KEYS = frozenset({"image_embedding_input", "image_embedding_body"})
+_TEXT_EMBEDDING_ONLY_EXTRA_KEYS = frozenset(
+    {"embedding_path", "embedding_input", "embedding_body", "embedding_response_path"}
+)
+_ASR_ONLY_EXTRA_KEYS = frozenset({"audio_transcription_path"})
 
-def _render_image_embedding_template(value: Any, replacements: Dict[str, str]) -> Any:
-    """递归替换图片嵌入输入模板中的受控占位符。"""
+
+def _render_embedding_template(value: Any, replacements: Dict[str, str]) -> Any:
+    """递归替换嵌入输入模板中的受控占位符。"""
 
     if isinstance(value, str):
         rendered = value
@@ -133,10 +145,20 @@ def _render_image_embedding_template(value: Any, replacements: Dict[str, str]) -
             rendered = rendered.replace("{" + name + "}", replacement)
         return rendered
     if isinstance(value, list):
-        return [_render_image_embedding_template(item, replacements) for item in value]
+        return [_render_embedding_template(item, replacements) for item in value]
     if isinstance(value, dict):
-        return {str(key): _render_image_embedding_template(item, replacements) for key, item in value.items()}
+        return {str(key): _render_embedding_template(item, replacements) for key, item in value.items()}
     return value
+
+
+def _normalize_embedding_protocol_option(raw_protocol: Any) -> str | None:
+    """校验并规范化显式配置的 `embedding_protocol`。"""
+
+    if raw_protocol is None:
+        return None
+    if not isinstance(raw_protocol, str) or not raw_protocol.strip():
+        raise ValueError("embedding_protocol 必须是非空字符串")
+    return raw_protocol.strip().lower()
 
 THINK_CONTENT_PATTERN = re.compile(
     r"<think>(?P<think>.*?)</think>(?P<content>.*)|<think>(?P<think_unclosed>.*)|(?P<content_only>.+)",
@@ -1753,19 +1775,42 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             attach_request_snapshot(exc, snapshot_path)
             raise
 
+    def _resolve_explicit_native_embedding_protocol(self, embedding_protocol: str) -> str:
+        """把显式声明的 `embedding_protocol` 解析为已注册的原生协议名。"""
+
+        if embedding_protocol in {"auto", "native"}:
+            resolved = resolve_native_embedding_protocol(self.api_provider.base_url)
+            if resolved is None:
+                raise ValueError(
+                    "当前 Provider 地址未匹配到内置原生多模态嵌入协议，请显式指定 embedding_protocol 或配置自定义模板"
+                )
+            return resolved
+        return get_native_embedding_protocol(embedding_protocol).name
+
     async def get_image_embedding(self, request: ImageEmbeddingRequest) -> APIResponse:
         """调用图片嵌入协议。
 
         显式配置 `image_embedding_input` / `image_embedding_body` 时走 OpenAI 兼容模板协议；
-        否则官方百炼/豆包地址切换原生协议，硅基流动地址自动使用其兼容图片输入模板。
+        否则可按 `embedding_protocol` 或官方百炼/豆包/硅基流动地址自动匹配对应协议。
         """
 
-        extra_params = dict(request.extra_params)
+        extra_params = {
+            key: value
+            for key, value in request.extra_params.items()
+            if key not in _TEXT_EMBEDDING_ONLY_EXTRA_KEYS and key not in _ASR_ONLY_EXTRA_KEYS
+        }
+        embedding_protocol = _normalize_embedding_protocol_option(extra_params.pop("embedding_protocol", None))
         if "image_embedding_input" in extra_params or "image_embedding_body" in extra_params:
+            if embedding_protocol is not None and embedding_protocol != "openai":
+                raise ValueError("image_embedding_input/image_embedding_body 不能与原生 embedding_protocol 同时配置")
             return await self._get_openai_compatible_image_embedding(request, extra_params)
-        native_protocol = resolve_native_image_embedding_protocol(self.api_provider.base_url)
-        if native_protocol is not None:
-            return await self._get_native_image_embedding(request, native_protocol)
+        if embedding_protocol is not None and embedding_protocol != "openai":
+            resolved_protocol = self._resolve_explicit_native_embedding_protocol(embedding_protocol)
+            return await self._get_native_image_embedding(request, resolved_protocol, extra_params=extra_params)
+        if embedding_protocol is None:
+            native_protocol = resolve_native_embedding_protocol(self.api_provider.base_url)
+            if native_protocol is not None:
+                return await self._get_native_image_embedding(request, native_protocol, extra_params=extra_params)
         compatible_input = resolve_compatible_image_embedding_input(self.api_provider.base_url)
         if compatible_input is not None:
             extra_params["image_embedding_input"] = compatible_input
@@ -1793,11 +1838,11 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             "data_uri": f"data:{request.mime_type};base64,{encoded}",
             "mime_type": request.mime_type,
         }
-        image_input = _render_image_embedding_template(input_template, replacements)
+        image_input = _render_embedding_template(input_template, replacements)
         if body_template is not None:
             if not isinstance(body_template, dict):
                 raise ValueError("image_embedding_body 必须是对象")
-            rendered_body = _render_image_embedding_template(body_template, replacements)
+            rendered_body = _render_embedding_template(body_template, replacements)
             if "input" in rendered_body:
                 image_input = rendered_body.pop("input")
             extra_params.update(rendered_body)
@@ -1859,8 +1904,14 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         attach_request_snapshot(wrapped_error, snapshot_path)
         raise wrapped_error
 
-    async def _get_native_image_embedding(self, request: ImageEmbeddingRequest, protocol: str) -> APIResponse:
-        """调用百炼/豆包官方原生多模态图片嵌入协议。
+    async def _get_native_image_embedding(
+        self,
+        request: ImageEmbeddingRequest,
+        protocol: str,
+        *,
+        extra_params: Dict[str, Any] | None = None,
+    ) -> APIResponse:
+        """调用已注册的多模态图片嵌入原生协议。
 
         复用同一个 AsyncOpenAI 客户端向原生端点的完整 URL 发送请求：
         绝对地址由 SDK 原样使用，鉴权头、默认 headers/query、超时与连接池均不变，
@@ -1875,7 +1926,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             model_identifier=model_info.model_identifier,
             image_bytes=request.image_bytes,
             mime_type=request.mime_type,
-            extra_params=request.extra_params,
+            extra_params=request.extra_params if extra_params is None else extra_params,
         )
         provider_request = {
             "base_url": self.api_provider.base_url,
@@ -1943,11 +1994,243 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         attach_request_snapshot(wrapped_error, snapshot_path)
         raise wrapped_error
 
+    async def _send_embedding_post(
+        self,
+        *,
+        request: EmbeddingRequest,
+        endpoint_or_url: str,
+        body: Dict[str, Any],
+        options: RequestOptions,
+        operation: str,
+        snapshot_provider_request: Dict[str, Any],
+        parser: Callable[[Any], Tuple[List[float], UsageTuple | None]],
+    ) -> Tuple[APIResponse, UsageTuple | None]:
+        """发送原生或自定义文本嵌入 POST 请求并统一处理解析与失败快照。"""
+
+        model_info = request.model_info
+        raw_response: Any = None
+        try:
+            raw_response = await self.client.post(
+                endpoint_or_url,
+                cast_to=object,
+                body=body,
+                options=options,
+            )
+            embedding, usage_record = parser(raw_response)
+        except APIConnectionError as exc:
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
+                api_provider=self.api_provider,
+                client_type="openai",
+                error=exc,
+                internal_request=serialize_embedding_request_snapshot(request),
+                model_info=model_info,
+                operation=operation,
+                provider_request=snapshot_provider_request,
+                trace_context=request.trace_context,
+            )
+            wrapped_error = NetworkConnectionError(str(exc))
+            attach_request_snapshot(wrapped_error, snapshot_path)
+            raise wrapped_error from exc
+        except APIStatusError as exc:
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
+                api_provider=self.api_provider,
+                client_type="openai",
+                error=exc,
+                internal_request=serialize_embedding_request_snapshot(request),
+                model_info=model_info,
+                operation=operation,
+                provider_request=snapshot_provider_request,
+                trace_context=request.trace_context,
+            )
+            wrapped_error = RespNotOkException(exc.status_code, _build_api_status_message(exc))
+            attach_request_snapshot(wrapped_error, snapshot_path)
+            raise wrapped_error from exc
+        except ValueError as exc:
+            parse_error = RespParseException(raw_response, str(exc))
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
+                api_provider=self.api_provider,
+                client_type="openai",
+                error=parse_error,
+                internal_request=serialize_embedding_request_snapshot(request),
+                model_info=model_info,
+                operation=operation,
+                provider_request=snapshot_provider_request,
+                trace_context=request.trace_context,
+            )
+            attach_request_snapshot(parse_error, snapshot_path)
+            raise parse_error from exc
+        except Exception as exc:
+            if has_request_snapshot(exc):
+                raise
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
+                api_provider=self.api_provider,
+                client_type="openai",
+                error=exc,
+                internal_request=serialize_embedding_request_snapshot(request),
+                model_info=model_info,
+                operation=operation,
+                provider_request=snapshot_provider_request,
+                trace_context=request.trace_context,
+            )
+            attach_request_snapshot(exc, snapshot_path)
+            raise
+
+        return APIResponse(embedding=embedding, raw_data=raw_response), usage_record
+
+    async def _execute_native_text_embedding_request(
+        self,
+        request: EmbeddingRequest,
+        protocol: str,
+        extra_params: Dict[str, Any],
+    ) -> Tuple[APIResponse, UsageTuple | None]:
+        """使用已注册的原生多模态嵌入协议执行文本嵌入请求。"""
+
+        model_info = request.model_info
+        native_request = build_native_text_embedding_request(
+            protocol,
+            base_url=self.api_provider.base_url,
+            model_identifier=model_info.model_identifier,
+            text=request.embedding_input,
+            extra_params=extra_params,
+        )
+        operation = f"{native_request.protocol}_text_embedding"
+        snapshot_provider_request = {
+            "base_url": self.api_provider.base_url,
+            "endpoint": urlparse(native_request.endpoint_url).path,
+            "method": "POST",
+            "operation": operation,
+            "request_kwargs": {
+                "extra_headers": native_request.extra_headers or None,
+                "extra_query": native_request.extra_query or None,
+                "input": request.embedding_input,
+                "model": model_info.model_identifier,
+                "payload": native_request.payload,
+            },
+        }
+        options: RequestOptions = {}
+        request_headers = self._build_request_headers(native_request.extra_headers)
+        if request_headers:
+            options["headers"] = request_headers
+        if native_request.extra_query:
+            options["params"] = native_request.extra_query
+
+        def _parse_response(raw_response: Any) -> Tuple[List[float], UsageTuple | None]:
+            parsed = parse_native_embedding_response(native_request.protocol, raw_response, media_label="文本")
+            return parsed.embedding, parsed.usage
+
+        return await self._send_embedding_post(
+            request=request,
+            endpoint_or_url=native_request.endpoint_url,
+            body=native_request.payload,
+            options=options,
+            operation=operation,
+            snapshot_provider_request=snapshot_provider_request,
+            parser=_parse_response,
+        )
+
+    async def _execute_custom_embedding_request(
+        self,
+        request: EmbeddingRequest,
+        *,
+        extra_params: Dict[str, Any],
+        raw_path: Any,
+        input_template: Any,
+        body_template: Any,
+        response_path: Any,
+    ) -> Tuple[APIResponse, UsageTuple | None]:
+        """使用声明式 `embedding_path`/`embedding_input`/`embedding_body`/`embedding_response_path` 发送文本嵌入。"""
+
+        model_info = request.model_info
+        endpoint = (
+            normalize_openai_relative_endpoint(raw_path, param_name="embedding_path")
+            if raw_path is not None
+            else "/embeddings"
+        )
+        normalized_response_path: str | None = None
+        if response_path is not None:
+            if not isinstance(response_path, str) or not response_path.strip():
+                raise ValueError("embedding_response_path 必须是非空点分路径")
+            normalized_response_path = response_path.strip()
+
+        replacements = {"text": request.embedding_input}
+        rendered_input: Any = (
+            _render_embedding_template(input_template, replacements)
+            if input_template is not None
+            else request.embedding_input
+        )
+        merged_extra = dict(extra_params)
+        if body_template is not None:
+            if not isinstance(body_template, dict):
+                raise ValueError("embedding_body 必须是对象")
+            rendered_body = _render_embedding_template(body_template, replacements)
+            if "input" in rendered_body:
+                rendered_input = rendered_body.pop("input")
+            merged_extra.update(rendered_body)
+
+        request_overrides = split_openai_request_overrides(merged_extra)
+        sdk_extra_body, snapshot_extra_body = _prepare_embedding_extra_body(request_overrides.extra_body)
+        body: Dict[str, Any] = {
+            "model": model_info.model_identifier,
+            "input": rendered_input,
+        }
+        for key, value in sdk_extra_body.items():
+            if value is omit or key in {"model", "input"}:
+                continue
+            body[key] = value
+
+        operation = "embeddings.create.custom"
+        snapshot_provider_request = {
+            "base_url": self.api_provider.base_url,
+            "endpoint": endpoint,
+            "method": "POST",
+            "operation": operation,
+            "organization": self.api_provider.organization,
+            "project": self.api_provider.project,
+            "request_kwargs": {
+                "extra_body": snapshot_extra_body,
+                "extra_headers": request_overrides.extra_headers or None,
+                "extra_query": request_overrides.extra_query or None,
+                "input": rendered_input,
+                "model": model_info.model_identifier,
+            },
+        }
+        options: RequestOptions = {}
+        request_headers = self._build_request_headers(request_overrides.extra_headers)
+        if request_headers:
+            options["headers"] = request_headers
+        if request_overrides.extra_query:
+            options["params"] = request_overrides.extra_query
+
+        def _parse_response(raw_response: Any) -> Tuple[List[float], UsageTuple | None]:
+            embedding = extract_embedding_from_mapping(
+                raw_response,
+                response_path=normalized_response_path,
+                media_label="文本",
+            )
+            usage = extract_mapping_embedding_usage(
+                raw_response.get("usage") if isinstance(raw_response, dict) else None
+            )
+            return embedding, usage
+
+        return await self._send_embedding_post(
+            request=request,
+            endpoint_or_url=endpoint,
+            body=body,
+            options=options,
+            operation=operation,
+            snapshot_provider_request=snapshot_provider_request,
+            parser=_parse_response,
+        )
+
     async def _execute_embedding_request(
         self,
         request: EmbeddingRequest,
     ) -> Tuple[APIResponse, UsageTuple | None]:
-        """执行 OpenAI 兼容的文本嵌入请求。
+        """执行文本嵌入请求（支持声明式模板、多模态原生协议与标准 `/embeddings`）。
 
         Args:
             request: 统一嵌入请求对象。
@@ -1957,7 +2240,42 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         """
         model_info = request.model_info
         embedding_input = request.embedding_input
-        extra_params = request.extra_params
+        extra_params = {
+            key: value
+            for key, value in request.extra_params.items()
+            if key not in _IMAGE_EMBEDDING_ONLY_EXTRA_KEYS and key not in _ASR_ONLY_EXTRA_KEYS
+        }
+        embedding_protocol = _normalize_embedding_protocol_option(extra_params.pop("embedding_protocol", None))
+        raw_path = extra_params.pop("embedding_path", None)
+        input_template = extra_params.pop("embedding_input", None)
+        body_template = extra_params.pop("embedding_body", None)
+        response_path = extra_params.pop("embedding_response_path", None)
+
+        if any(value is not None for value in (raw_path, input_template, body_template, response_path)):
+            if embedding_protocol is not None and embedding_protocol != "openai":
+                raise ValueError(
+                    "embedding_protocol 不能与自定义模板参数 "
+                    "embedding_path/embedding_input/embedding_body/embedding_response_path 同时配置"
+                )
+            return await self._execute_custom_embedding_request(
+                request,
+                extra_params=extra_params,
+                raw_path=raw_path,
+                input_template=input_template,
+                body_template=body_template,
+                response_path=response_path,
+            )
+
+        native_protocol: str | None = None
+        if embedding_protocol is not None:
+            if embedding_protocol != "openai":
+                native_protocol = self._resolve_explicit_native_embedding_protocol(embedding_protocol)
+        elif model_info.model_type == "image_embedding":
+            native_protocol = resolve_native_embedding_protocol(self.api_provider.base_url)
+
+        if native_protocol is not None:
+            return await self._execute_native_text_embedding_request(request, native_protocol, extra_params)
+
         snapshot_provider_request = {
             "base_url": self.api_provider.base_url,
             "endpoint": "/embeddings",
@@ -2109,11 +2427,20 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         """
         model_info = request.model_info
         audio_base64 = request.audio_base64
-        extra_params = request.extra_params
-        deepseek = model_info.model_type == "asr" and model_info.model_identifier == "deepseek-asr"
-        endpoint = "/audio/transcriptions"
-        if deepseek:
+        extra_params = {key: value for key, value in request.extra_params.items()}
+        raw_custom_path = extra_params.pop("audio_transcription_path", None)
+        custom_path = (
+            normalize_openai_relative_endpoint(raw_custom_path, param_name="audio_transcription_path")
+            if raw_custom_path is not None
+            else None
+        )
+        deepseek = custom_path is None and model_info.model_type == "asr" and model_info.model_identifier == "deepseek-asr"
+        if custom_path is not None:
+            endpoint = custom_path
+        elif deepseek:
             endpoint = "/tools/asr" if self.client.base_url.path.rstrip("/").endswith("/v1") else "/v1/tools/asr"
+        else:
+            endpoint = "/audio/transcriptions"
         operation = "deepseek.tools.asr" if deepseek else "audio.transcriptions.create"
         snapshot_provider_request = {
             "base_url": self.api_provider.base_url,
@@ -2150,6 +2477,25 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                     },
                 )
                 transcription_text = raw_response.get("text") if isinstance(raw_response, dict) else None
+            elif custom_path is not None:
+                file_name = transcription_filename(audio_bytes) if model_info.model_type == "asr" else "audio.wav"
+                form_body: Dict[str, Any] = {**request_overrides.extra_body, "model": model_info.model_identifier}
+                snapshot_kwargs.update(file_name=file_name, model=model_info.model_identifier)
+                raw_response = await self.client.post(
+                    endpoint,
+                    cast_to=object,
+                    files={"file": (file_name, audio_bytes)},
+                    body=form_body,
+                    options={
+                        "headers": {**(request_headers or {}), "Content-Type": "multipart/form-data"},
+                        "params": request_overrides.extra_query or None,
+                    },
+                )
+                transcription_text = (
+                    raw_response
+                    if isinstance(raw_response, str)
+                    else raw_response.get("text") if isinstance(raw_response, dict) else None
+                )
             else:
                 file_name = transcription_filename(audio_bytes) if model_info.model_type == "asr" else "audio.wav"
                 snapshot_kwargs.update(file_name=file_name, model=model_info.model_identifier)

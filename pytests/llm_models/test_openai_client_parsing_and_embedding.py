@@ -10,7 +10,13 @@ from openai.types.chat import ChatCompletion
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 
 from src.config.model_configs import APIProvider, ModelInfo, ReasoningParseMode, ToolArgumentParseMode
+from src.llm_models.exceptions import RespParseException
 from src.llm_models.model_client.base_client import EmbeddingRequest, ImageEmbeddingRequest
+from src.llm_models.model_client.image_embedding_protocols import (
+    _NATIVE_EMBEDDING_PROTOCOLS,
+    NativeEmbeddingProtocolSpec,
+    register_native_embedding_protocol,
+)
 from src.llm_models.model_client.openai_client import (
     OpenaiClient,
     _OpenAIStreamAccumulator,
@@ -213,3 +219,267 @@ async def test_embedding_omit_encoding_format_stays_out_of_snapshot(
     serialized = json.dumps(snapshot_extra_body)
     assert "encoding_format" not in serialized
     assert "encoding_format" not in (snapshot_extra_body or {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "expected_path", "response_json"),
+    [
+        (
+            "https://ark.cn-beijing.volces.com/api/v3",
+            "/api/v3/embeddings/multimodal",
+            {"data": {"embedding": [0.1, 0.2]}, "usage": {"total_tokens": 12}},
+        ),
+        (
+            "https://ark.cn-beijing.volces.com/api/coding/v3",
+            "/api/coding/v3/embeddings/multimodal",
+            {"data": {"embedding": [0.3, 0.4]}, "usage": {"total_tokens": 9}},
+        ),
+        (
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding",
+            {"output": {"embeddings": [{"embedding": [0.5, 0.6]}]}, "usage": {"total_tokens": 15}},
+        ),
+    ],
+)
+async def test_multimodal_model_type_routes_text_and_image_to_same_native_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    expected_path: str,
+    response_json: dict[str, Any],
+) -> None:
+    seen_requests: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json=response_json)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        monkeypatch.setattr(
+            "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient",
+            lambda **kwargs: http_client,
+        )
+        client = OpenaiClient(APIProvider(name="multimodal", base_url=base_url, api_key="test-key"))
+        model = ModelInfo(
+            name="mm-embed",
+            model_type="image_embedding",
+            model_identifier="doubao-embedding-vision-251215",
+            api_provider="multimodal",
+        )
+        text_resp = await client.get_embedding(EmbeddingRequest(model_info=model, embedding_input="记忆文本"))
+        img_resp = await client.get_image_embedding(
+            ImageEmbeddingRequest(
+                model_info=model,
+                image_bytes=b"png-bytes",
+                mime_type="image/png",
+                preprocess_version="v1",
+            )
+        )
+
+    assert len(seen_requests) == 2
+    assert seen_requests[0][0] == expected_path
+    assert seen_requests[1][0] == expected_path
+    assert text_resp.usage is not None and text_resp.usage.total_tokens == response_json["usage"]["total_tokens"]
+    if expected_path.endswith("/embeddings/multimodal"):
+        assert seen_requests[0][1]["input"] == [{"type": "text", "text": "记忆文本"}]
+        assert seen_requests[1][1]["input"][0]["type"] == "image_url"
+        assert text_resp.embedding == response_json["data"]["embedding"]
+        assert img_resp.embedding == response_json["data"]["embedding"]
+    else:
+        assert seen_requests[0][1]["input"] == {"contents": [{"text": "记忆文本"}]}
+        assert "image" in seen_requests[1][1]["input"]["contents"][0]
+        assert text_resp.embedding == response_json["output"]["embeddings"][0]["embedding"]
+        assert img_resp.embedding == response_json["output"]["embeddings"][0]["embedding"]
+
+
+@pytest.mark.asyncio
+async def test_standard_embedding_model_stays_on_embeddings_unless_protocol_explicitly_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        if request.url.path.endswith("/embeddings/multimodal"):
+            return httpx.Response(200, json={"data": {"embedding": [0.7, 0.8]}, "usage": {"total_tokens": 6}})
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "text-embed",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "usage": {"prompt_tokens": 3, "total_tokens": 3},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        monkeypatch.setattr(
+            "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient",
+            lambda **kwargs: http_client,
+        )
+        ark_client = OpenaiClient(
+            APIProvider(name="ark", base_url="https://ark.cn-beijing.volces.com/api/v3", api_key="test-key")
+        )
+        standard_model = _embedding_model("embedding")
+        standard_resp = await ark_client.get_embedding(
+            EmbeddingRequest(
+                model_info=standard_model,
+                embedding_input="普通文本",
+                extra_params={"image_embedding_input": {"image": "{data_uri}"}},
+            )
+        )
+        assert calls[0][0] == "/api/v3/embeddings"
+        assert "image_embedding_input" not in calls[0][1]
+        assert standard_resp.embedding == [0.1, 0.2]
+
+        proxy_client = OpenaiClient(
+            APIProvider(name="proxy", base_url="https://proxy.example.com/api/v3", api_key="test-key")
+        )
+        explicit_native = await proxy_client.get_embedding(
+            EmbeddingRequest(
+                model_info=standard_model,
+                embedding_input="走显式方舟协议",
+                extra_params={"embedding_protocol": "ark"},
+            )
+        )
+        assert calls[1][0] == "/api/v3/embeddings/multimodal"
+        assert calls[1][1]["input"] == [{"type": "text", "text": "走显式方舟协议"}]
+        assert explicit_native.embedding == [0.7, 0.8]
+
+        mm_model = _embedding_model("image_embedding")
+        forced_openai = await ark_client.get_embedding(
+            EmbeddingRequest(
+                model_info=mm_model,
+                embedding_input="强制兼容端点",
+                extra_params={"embedding_protocol": "openai"},
+            )
+        )
+        assert calls[2][0] == "/api/v3/embeddings"
+        assert forced_openai.embedding == [0.1, 0.2]
+
+
+@pytest.mark.asyncio
+async def test_declarative_custom_text_embedding_path_template_and_response_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(
+            (request.url.path, json.loads(request.content.decode("utf-8")), dict(request.headers))
+        )
+        return httpx.Response(
+            200,
+            json={
+                "output": {"embeddings": [{"embedding": [1.0, 2.0, 3.0]}]},
+                "usage": {"total_tokens": 11},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        monkeypatch.setattr(
+            "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient",
+            lambda **kwargs: http_client,
+        )
+        client = OpenaiClient(APIProvider(name="custom", base_url="https://gateway.test/v1", api_key="test-key"))
+        model = _embedding_model("embedding")
+        resp = await client.get_embedding(
+            EmbeddingRequest(
+                model_info=model,
+                embedding_input="自定义正文",
+                extra_params={
+                    "embedding_path": "/custom/embed",
+                    "embedding_body": {
+                        "input": [{"kind": "text", "value": "{text}"}],
+                        "parameters": {"dimension": 3},
+                    },
+                    "embedding_response_path": "output.embeddings.0.embedding",
+                    "encoding_format": "omit",
+                    "headers": {"X-Custom": "yes"},
+                },
+            )
+        )
+
+    path, body, headers = captured[0]
+    assert path == "/v1/custom/embed"
+    assert headers["x-custom"] == "yes"
+    assert body == {
+        "model": "embed-id",
+        "input": [{"kind": "text", "value": "自定义正文"}],
+        "parameters": {"dimension": 3},
+    }
+    assert resp.embedding == [1.0, 2.0, 3.0]
+    assert resp.usage is not None and resp.usage.total_tokens == 11
+
+
+@pytest.mark.asyncio
+async def test_protocol_registry_supports_custom_registered_spec_and_rejects_bad_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/custom-mm":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["text_payload"] == "注册表扩展"
+            return httpx.Response(200, json={"vec": [0.9, 0.1]})
+        return httpx.Response(200, json={"data": {"other": [1.0]}})
+
+    custom_spec = NativeEmbeddingProtocolSpec(
+        name="acme",
+        matches_base_url=lambda host, path: host == "acme.embed.test",
+        build_endpoint_url=lambda base: base.rstrip("/") + "/custom-mm",
+        build_image_payload=lambda extra, model_id, uri: ({"model": model_id, "img": uri}, {}),
+        build_text_payload=lambda extra, model_id, text: ({"model": model_id, "text_payload": text}, {}),
+        extract_embedding=lambda raw: raw["vec"],
+        extract_usage=lambda usage: None,
+    )
+    monkeypatch.setattr(
+        "src.llm_models.model_client.image_embedding_protocols._NATIVE_EMBEDDING_PROTOCOLS",
+        dict(_NATIVE_EMBEDDING_PROTOCOLS),
+    )
+    register_native_embedding_protocol(custom_spec)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        monkeypatch.setattr(
+            "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient",
+            lambda **kwargs: http_client,
+        )
+        client = OpenaiClient(APIProvider(name="acme", base_url="https://acme.embed.test", api_key="test-key"))
+        resp = await client.get_embedding(
+            EmbeddingRequest(
+                model_info=_embedding_model("image_embedding"),
+                embedding_input="注册表扩展",
+            )
+        )
+        assert resp.embedding == [0.9, 0.1]
+
+        with pytest.raises(ValueError, match="未知的嵌入原生协议"):
+            await client.get_embedding(
+                EmbeddingRequest(
+                    model_info=_embedding_model("embedding"),
+                    embedding_input="x",
+                    extra_params={"embedding_protocol": "unknown_proto"},
+                )
+            )
+        with pytest.raises(ValueError, match="同时配置"):
+            await client.get_embedding(
+                EmbeddingRequest(
+                    model_info=_embedding_model("embedding"),
+                    embedding_input="x",
+                    extra_params={"embedding_protocol": "ark", "embedding_path": "/v1/other"},
+                )
+            )
+        with pytest.raises(RespParseException):
+            monkeypatch.setattr(
+                "src.llm_models.model_client.openai_client.save_failed_request_snapshot",
+                lambda **kwargs: None,
+            )
+            bad_client = OpenaiClient(
+                APIProvider(name="bad", base_url="https://acme.embed.test", api_key="test-key")
+            )
+            await bad_client.get_embedding(
+                EmbeddingRequest(
+                    model_info=_embedding_model("embedding"),
+                    embedding_input="x",
+                    extra_params={"embedding_response_path": "missing.path"},
+                )
+            )
