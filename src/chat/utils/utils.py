@@ -436,6 +436,21 @@ class _PreparedResponse:
     kaomoji_mapping: Optional[Dict[str, str]] = None
 
 
+_CHINESE_BRACKET_CONTENT_PATTERN = re.compile(
+    r"[(\[（][^()\[\]（）\r\n]*[\u4e00-\u9fff][^()\[\]（）\r\n]*[)\]）]"
+)
+
+
+def _remove_chinese_bracket_content(text: str) -> str:
+    """移除括号内含中文的动作或旁白内容，保留纯符号、英文与数学括号。"""
+    cleaned = text
+    while True:
+        next_text = _CHINESE_BRACKET_CONTENT_PATTERN.sub("", cleaned)
+        if next_text == cleaned:
+            return cleaned
+        cleaned = next_text
+
+
 def _prepare_rule_response(text: str, enable_splitter: bool) -> _PreparedResponse:
     if not global_config.response_post_process.enable_response_post_process:
         return _PreparedResponse([ProcessedResponseSegment(text)])
@@ -449,11 +464,7 @@ def _prepare_rule_response(text: str, enable_splitter: bool) -> _PreparedRespons
         kaomoji_mapping = {}
     cleaned_text = protected_text
     if global_config.response_post_process.remove_bracket_content:
-        # 提取被 () 或 [] 或 （）包裹且包含中文的内容
-        pattern = re.compile(r"[(\[（](?=.*[一-鿿]).*?[)\]）]")
-        _extracted_contents = pattern.findall(protected_text)  # 在保护后的文本上查找
-        # 去除 () 和 [] 及其包裹的内容
-        cleaned_text = pattern.sub("", protected_text)
+        cleaned_text = _remove_chinese_bracket_content(protected_text)
 
     if cleaned_text == "":
         return _PreparedResponse([ProcessedResponseSegment("呃呃")])
@@ -625,7 +636,7 @@ def protect_kaomoji(sentence):
         r"("
         r"[(\[（【]"  # 左括号
         r"[^()\[\]（）【】]*?"  # 非括号字符（惰性匹配）
-        r"[^一-龥a-zA-Z0-9\s]"  # 非中文、非英文、非数字、非空格字符（必须包含至少一个）
+        r"[^一-龥a-zA-Z0-9\s()\[\]（）【】]"  # 非中文、非英文、非数字、非空白、非括号字符（必须包含至少一个）
         r"[^()\[\]（）【】]*?"  # 非括号字符（惰性匹配）
         r"[)\]）】"  # 右括号
         r"]"
