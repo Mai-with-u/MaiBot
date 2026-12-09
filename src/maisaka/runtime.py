@@ -1229,14 +1229,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         caller_message = None
         if by_message:
             if self._has_forced_turn_trigger():
-                caller_message = next(
-                    (
-                        message
-                        for message in reversed(self.message_cache[self._last_processed_index :])
-                        if message.message_id == self._forced_turn_message_id
-                    ),
-                    None,
-                )
+                caller_message = self._find_forced_turn_message(self.message_cache[self._last_processed_index :])
             else:
                 caller_message = self.message_cache[-1]
 
@@ -1303,6 +1296,13 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._forced_turn_message_id = str(message_id or "")
         self._forced_turn_reason = str(reason or "")
         return was_armed
+
+    def _find_forced_turn_message(self, messages: Sequence[SessionMessage]) -> Optional[SessionMessage]:
+        """从当前批次查找记录的强制触发消息，不查历史。"""
+        if not self._has_forced_turn_trigger():
+            return None
+
+        return next((message for message in reversed(messages) if message.message_id == self._forced_turn_message_id), None)
 
     def _consume_forced_turn_reason(self) -> str | None:
         """消费一次性强制触发状态，并返回原因描述。"""

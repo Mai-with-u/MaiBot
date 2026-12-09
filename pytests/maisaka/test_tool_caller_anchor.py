@@ -144,8 +144,8 @@ async def drive(
     engine._start_cycle_round = AsyncMock(return_value=(SimpleNamespace(cycle_id=1, time_records={}), "round"))
     engine._refresh_visual_placeholders_for_cycle = AsyncMock()
     engine._post_process_chat_history_after_cycle = AsyncMock()
-    pending = list(pending_by_round)
-    engine._ingest_pending_messages = AsyncMock(side_effect=lambda: pending.pop(0) if pending else [])
+    pending = [(batch, batch[-1] if batch else None) for batch in pending_by_round]
+    engine._ingest_pending_messages = AsyncMock(side_effect=lambda: pending.pop(0) if pending else ([], None))
     rounds = len(pending_by_round) + 1
     callers: List[Optional[str]] = []
     interrupted = [interrupt_retry is not None]

@@ -137,6 +137,7 @@ def make_engine(monkeypatch: pytest.MonkeyPatch) -> MaisakaReasoningEngine:
     runtime = scheduler._runtime
     runtime._message_turn_scheduler = scheduler
     runtime._planner_interrupt = PlannerInterruptController()
+    runtime._consume_forced_turn_reason = lambda: None
     runtime._max_internal_rounds = 100
     cast(_RuntimeOverrides, runtime)._max_context_size = 100
     runtime._chat_history = []
@@ -228,7 +229,6 @@ async def test_internal_loop_runs_to_frequency_limit(
     runtime._get_effective_reply_frequency = lambda: frequency
     runtime._internal_turn_queue = asyncio.Queue()
     runtime._internal_turn_queue.put_nowait(MessageTurnTrigger())
-    runtime._consume_forced_turn_reason = lambda: None
     runtime._has_pending_messages = lambda: False
     runtime._start_planner_continuation = Mock()
     runtime._update_stage_status = Mock()

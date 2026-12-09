@@ -991,7 +991,7 @@ class MaisakaReasoningEngine:
         if not self._runtime._has_pending_messages() or round_index >= self._runtime._max_internal_rounds:
             return PlannerInterruptResult(interrupted_response, extra_lines, [])
 
-        interrupted_messages = await self._ingest_pending_messages()
+        interrupted_messages, _ = await self._ingest_pending_messages()
         if not interrupted_messages:
             return PlannerInterruptResult(interrupted_response, extra_lines, [])
 
@@ -1035,23 +1035,30 @@ class MaisakaReasoningEngine:
 
         return CycleEnd("max_rounds", f"已达到内部思考轮次上限 {max_internal_rounds}，本轮处理结束。")
 
-    async def _ingest_pending_messages(self) -> List[SessionMessage]:
-        """等消息防抖收齐本批后，把待处理消息接入当前思考循环。"""
+    async def _ingest_pending_messages(self) -> Tuple[List[SessionMessage], Optional[SessionMessage]]:
+        """收齐并接入消息，同时保留本批选中的调用者来源。"""
 
         if not self._runtime._has_pending_messages():
-            return []
+            return [], None
 
         await self._runtime._wait_for_message_quiet_period()
         self._runtime._mark_message_turn_unscheduled()
         messages = self._runtime._collect_pending_messages()
-        if messages:
-            await self._ingest_messages(messages)
-            logger.info(f"{self._runtime.log_prefix} 已将 {len(messages)} 条新消息接入当前思考")
-            await self._emit_flow_step(
-                "messages.merged", "接入新消息", f"已将 {len(messages)} 条新消息接入当前思考，供下一轮判断。",
-                cycle_id=self._runtime._cycle_counter,
-            )
-        return messages
+        if not messages:
+            return [], None
+
+        forced_message = self._runtime._find_forced_turn_message(messages)
+        if forced_message is not None:
+            # 此消息已在当前思考接入，不能再强制放行后面的普通消息。
+            self._runtime._consume_forced_turn_reason()
+
+        await self._ingest_messages(messages)
+        logger.info(f"{self._runtime.log_prefix} 已将 {len(messages)} 条新消息接入当前思考")
+        await self._emit_flow_step(
+            "messages.merged", "接入新消息", f"已将 {len(messages)} 条新消息接入当前思考，供下一轮判断。",
+            cycle_id=self._runtime._cycle_counter,
+        )
+        return messages, forced_message if forced_message is not None else messages[-1]
 
     async def _start_cycle_round(self, round_index: int) -> tuple[CycleDetail, str]:
         """启动一轮内部循环。"""
@@ -1125,6 +1132,9 @@ class MaisakaReasoningEngine:
             self._runtime._mark_message_turn_unscheduled()
 
         cached_messages = self._runtime._collect_pending_messages() if self._runtime._has_pending_messages() else []
+        # 与收批同步消费，避免上下文整理期间收到的新 @ 被本轮清除。
+        if not silent_reply_frequency and (force_reason := self._runtime._consume_forced_turn_reason()):
+            logger.info(f"{self._runtime.log_prefix} {force_reason}")
         continuation_logical_turn_id: str | None = None
         if cached_messages:
             self._runtime._enter_running_state()
@@ -1311,21 +1321,21 @@ class MaisakaReasoningEngine:
                     self._active_logical_turn_id = turn_start_context.logical_turn_id or uuid.uuid4().hex
                     round_index = self._runtime._message_turn_scheduler.start_planner_turn(self._active_logical_turn_id)
                     self._runtime._planner_interrupt.start_turn(is_group=self._runtime.chat_stream.is_group_session)
-                    if force_continue_reason := self._runtime._consume_forced_turn_reason():
-                        logger.info(f"{self._runtime.log_prefix} {force_continue_reason}")
                     self._turn_tool_call_counts = {}
                     self._force_reply_without_tools = False
                     self._turn_has_visible_reply = False
                     while round_index < self._runtime._max_internal_rounds:
                         # 工具执行或整理上下文期间收到的消息，在下一次模型请求前补齐。
-                        pending_round_messages = await self._ingest_pending_messages() if round_index > 0 else []
+                        pending_round_messages, pending_caller = (
+                            await self._ingest_pending_messages() if round_index > 0 else ([], None)
+                        )
                         if pending_round_messages:
                             trigger_message = pending_round_messages[-1]
                             if caller_selected_for_request:
                                 cached_messages = [*cached_messages, *pending_round_messages]
                             else:
                                 cached_messages = pending_round_messages
-                                caller_message = self._caller_anchor(trigger_message)
+                                caller_message = self._caller_anchor(pending_caller)
                         caller_selected_for_request = False
                         if (
                             round_index == self._runtime._max_internal_rounds - 1
