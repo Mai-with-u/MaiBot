@@ -6,12 +6,14 @@ on:
   push:
     branches:
       - main
+      - dev
     paths:
       - "src/**"
-      - "dashboard/src/**"
+      - "dashboard/**"
+      - "pet-clients/**"
+      - "**/*.py"
       - "pyproject.toml"
       - "requirements.txt"
-      - "dashboard/package.json"
       - ".github/workflows/security-scan.yml"
   pull_request:
     branches:
@@ -19,10 +21,11 @@ on:
       - main
     paths:
       - "src/**"
-      - "dashboard/src/**"
+      - "dashboard/**"
+      - "pet-clients/**"
+      - "**/*.py"
       - "pyproject.toml"
       - "requirements.txt"
-      - "dashboard/package.json"
       - ".github/workflows/security-scan.yml"
   workflow_dispatch:
 
@@ -84,31 +87,25 @@ jobs:
         with:
           bun-version: "1.3.14"
 
-      - name: Sync Python runtime environment
-        run: uv sync --no-dev
+      - name: Resolve Python runtime dependencies for this runner
+        run: uv pip compile --python-version 3.13 pyproject.toml -o "$RUNNER_TEMP/runtime-reqs.txt"
 
       - name: Audit Python dependencies (pip-audit)
         id: pip-audit
-        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
-          uv pip freeze | grep -Ev '^(maibot\s*@|-e\s)' > "$RUNNER_TEMP/runtime-reqs.txt"
           {
             echo "## Python Dependency Audit (pip-audit)"
-            echo '```text'
+            echo '~~~text'
           } >> "$GITHUB_STEP_SUMMARY"
-          set +e
+          trap 'echo "~~~" >> "$GITHUB_STEP_SUMMARY"' EXIT
           uvx pip-audit -r "$RUNNER_TEMP/runtime-reqs.txt" --no-deps --disable-pip --progress-spinner off 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
-          STATUS=${PIPESTATUS[0]}
-          set -e
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          exit "$STATUS"
 
       - name: Audit Dashboard dependencies (bun audit)
         id: bun-audit
+        if: ${{ !cancelled() }}
         working-directory: dashboard
-        continue-on-error: true
         shell: bash
         env:
           BUN_CONFIG_REGISTRY: https://registry.npmjs.org
@@ -116,11 +113,49 @@ jobs:
           set -euo pipefail
           {
             echo "## Dashboard Dependency Audit (bun audit)"
-            echo '```text'
+            echo '~~~text'
           } >> "$GITHUB_STEP_SUMMARY"
-          set +e
-          bun audit 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
-          STATUS=${PIPESTATUS[0]}
-          set -e
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          exit "$STATUS"
+          trap 'echo "~~~" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          # Electron's packager still requires glob 7 and minimatch 9/10. The fixes
+          # shipped in glob 14.0.6 and minimatch 11.0.1/11.0.8. Retire each exception
+          # when the packager supports that major. High/critical findings always block.
+          bun audit --audit-level=high 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          bun audit --ignore GHSA-c6wh-w8c3-cv3g \
+            --ignore GHSA-g3hv-75wg-m249 --ignore GHSA-c859-jr93-m5j4 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  rust-audit:
+    name: Desktop Cargo.lock (RustSec)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install verified cargo-audit binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
+          gh release download cargo-audit/v0.23.0 -R rustsec/rustsec -p "$archive.tgz"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $archive.tgz" | sha256sum -c -
+          tar -xzf "$archive.tgz" "$archive/cargo-audit"
+      - name: Audit desktop dependencies
+        run: '"$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit" audit --file pet-clients/desktop/src-tauri/Cargo.lock'
+
+  android-lint:
+    name: Android release security and lint checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+      - name: Analyze Android release sources and manifest
+        working-directory: pet-clients/android
+        run: bash gradlew :app:lintRelease --console=plain
