@@ -575,9 +575,9 @@ class PluginRunner:
         logger.debug("Runner 已退出")
 
     async def _wait_for_shutdown(self) -> None:
-        """维持 Runner 生命周期，直到宿主关停或进程任务取消。"""
+        """维持 Runner 生命周期，直到宿主关停、连接断开或进程任务取消。"""
         with contextlib.suppress(asyncio.CancelledError):
-            while not self._shutting_down:
+            while not self._shutting_down and self._rpc_client.is_connected:
                 await asyncio.sleep(1.0)
 
     async def _initialize_plugins(
