@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   resolve:
-    if: github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft)
+    if: github.repository == 'Mai-with-u/MaiBot' && contains(fromJSON('["release","push","workflow_dispatch","workflow_call"]'), github.event_name) && (github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -156,6 +156,8 @@ jobs:
     permissions:
       contents: write
       actions: read
+      attestations: write
+      id-token: write
     concurrency:
       group: pet-assets-${{ needs.resolve.outputs.tag }}
       cancel-in-progress: false
@@ -169,6 +171,21 @@ jobs:
           pattern: pet-client-*
           path: packages
           merge-multiple: true
+      - name: Check installer digests before attesting
+        working-directory: packages
+        run: sha256sum --check --strict -- *.sha256
+      - name: Record the signed clients' release source
+        env:
+          SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: python .github/scripts/build_provenance.py publish-pet-clients.yml
+      - name: Attest collected Windows installers and signed APKs
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            packages/*.exe
+            packages/*.apk
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: ${{ runner.temp }}/provenance.json
       - name: Verify and attach packages without replacing existing assets
         env:
           GH_TOKEN: ${{ github.token }}

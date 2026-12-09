@@ -437,13 +437,15 @@ def _find_release_prs(repo_root: Path, repo_slug: str, version: Version, state: 
     return list(data or [])
 
 
-def _get_commit_status_state(repo_root: Path, repo_slug: str, sha: str, context_name: str) -> Optional[str]:
-    data = _gh_json(repo_root, "api", f"repos/{repo_slug}/commits/{sha}/status")
-    statuses = data.get("statuses", []) if isinstance(data, dict) else []
-    for item in statuses:
-        if isinstance(item, dict) and item.get("context") == context_name:
-            return str(item.get("state", ""))
-    return None
+def _unmet_release_checks(repo_root: Path, repo_slug: str, sha: str) -> Dict[str, str]:
+    """Return the required release PR statuses that are missing or have not passed."""
+    data = _gh_json(repo_root, "api", f"repos/{repo_slug}/commits/{sha}/status?per_page=100")
+    latest = {item["context"]: item["state"] for item in data["statuses"]}
+    return {
+        name: latest.get(name, "missing")
+        for name in ("Release validation", "Dependency Review")
+        if latest.get(name) != "success"
+    }
 
 
 def _get_github_release(repo_root: Path, repo_slug: str, tag: str) -> Optional[Dict[str, Any]]:
@@ -667,10 +669,9 @@ def _stage_prepare_release_pr(ctx: ReleaseContext, options: ReleaseOptions, dev_
         pr = open_prs[0]
         pr_sha = str(pr.get("headRefOid", ""))
         if _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head):
-            val_state = _get_commit_status_state(ctx.repo_root, ctx.repo_slug, pr_sha, "Release validation")
-            if val_state == "success":
+            if not _unmet_release_checks(ctx.repo_root, ctx.repo_slug, pr_sha):
                 print(
-                    f"[跳过] Release PR #{pr['number']} 已匹配当前 dev 且 Release validation 为绿灯: {pr['url']}",
+                    f"[跳过] Release PR #{pr['number']} 已匹配当前 dev 且两项发布检查均已通过: {pr['url']}",
                     flush=True,
                 )
                 return pr
@@ -725,9 +726,9 @@ def _stage_prepare_release_pr(ctx: ReleaseContext, options: ReleaseOptions, dev_
         raise RuntimeError(
             f"Release PR #{pr['number']} 的提交 ({pr_sha[:10]}) 与当前 dev ({dev_head[:10]}) 不匹配，拒绝自动合并"
         )
-    val_state = _get_commit_status_state(ctx.repo_root, ctx.repo_slug, pr_sha, "Release validation")
-    if val_state != "success":
-        raise RuntimeError(f"Release PR #{pr['number']} 的 Release validation 状态为 {val_state!r}，无法自动合并")
+    unmet = _unmet_release_checks(ctx.repo_root, ctx.repo_slug, pr_sha)
+    if unmet:
+        raise RuntimeError(f"Release PR #{pr['number']} 尚未通过发布检查：{unmet}")
     return pr
 
 

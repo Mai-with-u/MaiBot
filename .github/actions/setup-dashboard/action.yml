@@ -10,6 +10,10 @@ inputs:
     description: Set ELECTRON_SKIP_BINARY_DOWNLOAD=1 to skip downloading Electron binaries during web-only checks/builds
     required: false
     default: "true"
+  cache:
+    description: Restore dependency caches for development and pull request checks
+    required: false
+    default: "true"
   install:
     description: Whether to run install_dashboard_dependencies.sh inside dashboard/
     required: false
@@ -24,6 +28,7 @@ runs:
         bun-version: ${{ inputs.bun-version }}
 
     - name: Cache Bun packages
+      if: inputs.cache == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bun-cache
@@ -33,7 +38,7 @@ runs:
           bun-${{ runner.os }}-
 
     - name: Cache Electron and electron-builder binaries
-      if: inputs.skip-electron-download != 'true'
+      if: inputs.cache == 'true' && inputs.skip-electron-download != 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         # @electron/get 默认使用各系统标准缓存目录（electron/install.js 与 electron-builder 共用）

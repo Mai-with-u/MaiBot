@@ -163,12 +163,23 @@ jobs:
       tag: ${{ steps.manifest.outputs.tag }}
       commit: ${{ steps.manifest.outputs.commit }}
       prerelease: ${{ steps.manifest.outputs.prerelease }}
+      artifact_run: ${{ steps.recovery.outputs.run_id }}
       update_latest: ${{ steps.main-check.outputs.update_latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Lock a published branch or tag revision before running its build
+        id: release-source
+        if: needs.resolve-trigger.outputs.is_publish == 'true'
+        env:
+          REQUESTED_REF: ${{ needs.resolve-trigger.outputs.source_ref }}
+        run: |
+          commit=$(git rev-parse --verify --end-of-options "${REQUESTED_REF}^{commit}" 2>/dev/null ||
+            git rev-parse --verify --end-of-options "refs/remotes/origin/${REQUESTED_REF#refs/heads/}^{commit}")
+          test -n "$(git for-each-ref --format='%(refname)' --contains "$commit" refs/remotes/origin/ refs/tags/)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.0'
@@ -201,7 +212,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.identity.outputs.version }}
           RESUME_RUN_ID: ${{ inputs.resume_run_id }}
-          EXPECTED_REF: ${{ needs.resolve-trigger.outputs.source_ref }}
+          EXPECTED_REF: ${{ steps.release-source.outputs.commit || needs.resolve-trigger.outputs.source_ref }}
           IS_PUBLISH_RUN: ${{ needs.resolve-trigger.outputs.is_publish }}
         run: |
           set -euo pipefail
@@ -211,24 +222,22 @@ jobs:
           }
           RUN_ID="$GITHUB_RUN_ID"
           ID=$(find_artifact "$RUN_ID")
-          if [ -z "$ID" ] && [ -n "$RESUME_RUN_ID" ]; then
-            [[ "$RESUME_RUN_ID" =~ ^[0-9]+$ ]]
-            RUN_ID="$RESUME_RUN_ID"
-            ID=$(find_artifact "$RUN_ID")
-            if [ -z "$ID" ]; then
-              echo "原 run 中没有可用的对应版本产物，禁止重新构建已上传的版本" >&2
-              exit 1
+          if [ -z "$ID" ]; then
+            selected="$RESUME_RUN_ID"
+            if [ -n "$selected" ]; then [[ "$selected" =~ ^[0-9]+$ ]]; fi
+            if [ "$IS_PUBLISH_RUN" = true ]; then
+              selected=$(uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py \
+                find-recovery --version "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
+                --expected-commit "$EXPECTED_REF" --run-id "$RESUME_RUN_ID")
             fi
-          fi
-          # 幂等自动续跑：若 PyPI 已存在该版本文件但未手填 resume_run_id，自动查找并复用原已校验产物（不吞掉网络错误）。
-          if [ -z "$ID" ] && [ "$IS_PUBLISH_RUN" = "true" ]; then
-            EXPECTED_COMMIT=$(git rev-parse --verify "${EXPECTED_REF}^{commit}" 2>/dev/null || echo "")
-            RECOVERED_RUN=$(uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py \
-              find-recovery --version "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --expected-commit "$EXPECTED_COMMIT")
-            if [ -n "$RECOVERED_RUN" ]; then
-              RUN_ID="$RECOVERED_RUN"
+            if [ -n "$selected" ]; then
+              RUN_ID="$selected"
               ID=$(find_artifact "$RUN_ID")
-              echo "检测到 PyPI 已存在 maibot==$RELEASE_VERSION，自动复用 run $RUN_ID 的原始已校验产物"
+              if [ -z "$ID" ]; then
+                echo "No validated maibot-$RELEASE_VERSION artifact in run $RUN_ID" >&2
+                exit 1
+              fi
+              echo "Reusing validated maibot-$RELEASE_VERSION from run $RUN_ID"
             fi
           fi
           echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
@@ -249,7 +258,7 @@ jobs:
         if: steps.recovery.outputs.reuse != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve-trigger.outputs.source_ref }}
+          ref: ${{ steps.release-source.outputs.commit || needs.resolve-trigger.outputs.source_ref }}
           path: source
           fetch-depth: 0
           persist-credentials: false
@@ -281,6 +290,12 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.identity.outputs.version }}
         run: uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py verify --version "$RELEASE_VERSION"
+      - name: Match the artifact manifest to the locked release source
+        if: needs.resolve-trigger.outputs.is_publish == 'true'
+        env:
+          EXPECTED_COMMIT: ${{ steps.release-source.outputs.commit }}
+          SOURCE_COMMIT: ${{ steps.manifest.outputs.commit }}
+        run: test "$SOURCE_COMMIT" = "$EXPECTED_COMMIT"
       - name: Ensure existing tag belongs to the same source commit
         env:
           RELEASE_TAG: ${{ steps.manifest.outputs.tag }}
@@ -316,10 +331,11 @@ jobs:
 
   publish-pypi:
     needs: [resolve-trigger, build-and-check]
-    if: needs.resolve-trigger.outputs.is_publish == 'true'
+    if: github.repository == 'Mai-with-u/MaiBot' && contains(fromJSON('["push","workflow_dispatch","workflow_call"]'), github.event_name) && needs.resolve-trigger.outputs.is_publish == 'true'
     runs-on: ubuntu-24.04
     environment: maibot
     permissions:
+      attestations: write
       contents: read
       id-token: write
     steps:
@@ -337,6 +353,17 @@ jobs:
           path: release-dist
       - name: Reject conflicting PyPI files before upload
         run: uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py pypi-check
+      - name: Record the source of the validated distributions
+        env:
+          SOURCE_COMMIT: ${{ needs.build-and-check.outputs.commit }}
+          ARTIFACT_RUN: ${{ needs.build-and-check.outputs.artifact_run }}
+        run: python .github/scripts/build_provenance.py publish-maibot.yml
+      - name: Attest validated wheel and source distribution
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'release-dist/dist/*'
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: ${{ runner.temp }}/provenance.json
       - name: Upload the validated distributions using Trusted Publishing
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
@@ -352,6 +379,9 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      packages: write
+      attestations: write
+      id-token: write
     uses: ./.github/workflows/docker-image-main.yml # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
     with:
       source_ref: ${{ needs.build-and-check.outputs.commit }}
@@ -490,6 +520,8 @@ jobs:
     permissions:
       contents: write
       actions: read
+      attestations: write
+      id-token: write
     uses: ./.github/workflows/publish-pet-clients.yml # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
     with:
       release_tag: ${{ needs.build-and-check.outputs.tag }}

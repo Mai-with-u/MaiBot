@@ -16,9 +16,9 @@ permissions:
   contents: read
 
 jobs:
-  build-and-publish:
+  build:
+    if: github.repository == 'Mai-with-u/MaiBot'
     runs-on: ubuntu-24.04
-    environment: webui
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -159,12 +159,35 @@ jobs:
           EOF
           cp -a dashboard/dist/. .webui_dist_pkg/maibot_dashboard/dist/
 
-      - name: Build and publish
+      - name: Build and validate distributions
         working-directory: .webui_dist_pkg
         env:
           UV_INDEX: https://pypi.org/simple
-          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         run: |
-          uv build
-          uvx twine check --strict dist/*
-          uvx twine upload -u __token__ -p "$PYPI_API_TOKEN" dist/*
+          uv build --out-dir ../webui-dist
+          uvx twine check --strict ../webui-dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webui-dist
+          path: webui-dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: webui
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webui-dist
+          path: dist
+      - name: Attest Dashboard wheel and source distribution
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'dist/*'
+      - name: Publish Dashboard using PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

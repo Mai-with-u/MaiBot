@@ -277,8 +277,23 @@ def smoke(directory: Path) -> None:
         raise ValueError("重复初始化修改了配置或创建了数据库")
 
 
-def find_recoverable_run_id(repo: str, version: str, *, expected_commit: str = "") -> str:
+def is_publish_run(repo: str, run_id: str) -> bool:
+    run = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/actions/runs/{int(run_id)}"], text=True))
+    return (
+        run["event"] in {"push", "workflow_dispatch"}
+        and run["path"] == ".github/workflows/publish-maibot.yml"
+        and run["head_repository"] is not None
+        and run["head_repository"]["full_name"] == repo
+        and run["display_title"].endswith("(publish)")
+    )
+
+
+def find_recoverable_run_id(repo: str, version: str, *, expected_commit: str = "", requested_run: str = "") -> str:
     """若 PyPI 已存在该版本文件，从同仓库未过期 artifact 中筛选与目标提交匹配的最近一次构建 run ID。"""
+    if requested_run:
+        if not is_publish_run(repo, requested_run):
+            raise ValueError(f"Run {requested_run} is not a MaiBot publishing run from {repo}")
+        return requested_run
     remote = pypi_files("maibot", version)
     if not remote:
         return ""
@@ -305,14 +320,17 @@ def find_recoverable_run_id(repo: str, version: str, *, expected_commit: str = "
                 and item["workflow_run"].get("id") is not None
             ):
                 candidates.append(item)
-    candidates.sort(key=lambda item: str(item.get("created_at", "")), reverse=True)
-
-    # 优先选择与当前目标提交一致的 artifact；若无提交匹配记录则仅返回最近一次构建 run，由后续 verify + pypi-check 做 SHA256 硬校验。
-    if expected_commit:
-        for item in candidates:
-            if item["workflow_run"].get("head_sha") == expected_commit:
-                return str(item["workflow_run"]["id"])
-    return str(candidates[0]["workflow_run"]["id"]) if candidates else ""
+    # A manual publish may run the workflow on main while building a different release ref.
+    # The downloaded manifest binds that source commit before publication.
+    candidates.sort(
+        key=lambda item: (item["workflow_run"].get("head_sha") == expected_commit, item["created_at"]),
+        reverse=True,
+    )
+    for item in candidates:
+        run_id = str(item["workflow_run"]["id"])
+        if is_publish_run(repo, run_id):
+            return run_id
+    raise ValueError(f"PyPI already contains maibot=={version}, but its original publishing artifact is unavailable")
 
 
 def main() -> None:
@@ -326,6 +344,7 @@ def main() -> None:
     parser.add_argument("--version")
     parser.add_argument("--repo", default="")
     parser.add_argument("--expected-commit", default="")
+    parser.add_argument("--run-id", default="")
     parser.add_argument("--allow-prerelease", action="store_true")
     args = parser.parse_args()
     if args.command == "prepare":
@@ -339,7 +358,9 @@ def main() -> None:
     elif args.command == "find-recovery":
         if not args.version or not args.repo:
             parser.error("find-recovery 需要 --version 与 --repo")
-        run_id = find_recoverable_run_id(args.repo, args.version, expected_commit=args.expected_commit)
+        run_id = find_recoverable_run_id(
+            args.repo, args.version, expected_commit=args.expected_commit, requested_run=args.run_id
+        )
         if run_id:
             print(run_id)
     elif args.command.startswith("pypi-"):

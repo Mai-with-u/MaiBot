@@ -23,7 +23,26 @@ permissions:
   contents: read
 
 jobs:
+  source:
+    if: github.repository == 'Mai-with-u/MaiBot'
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Lock source reachable from a repository branch or tag
+        id: source
+        run: |
+          commit=$(git rev-parse HEAD)
+          test -n "$(git for-each-ref --format='%(refname)' --contains "$commit" refs/remotes/origin/ refs/tags/)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: source
     name: Build Electron (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -34,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
 
       - name: Setup Dashboard (Bun + Electron Cache)
@@ -73,3 +92,33 @@ jobs:
             dashboard/dist-electron/latest*.yml
           if-no-files-found: error
           retention-days: 30
+
+  attest:
+    needs: [source, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dashboard-electron-*
+          path: installers
+      - name: Record the Electron build source
+        env:
+          SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
+        run: python .github/scripts/build_provenance.py build-dashboard-electron.yml
+      - name: Attest Electron installers
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            installers/*/*.exe
+            installers/*/*.dmg
+            installers/*/*.AppImage
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: ${{ runner.temp }}/provenance.json

@@ -186,3 +186,15 @@ def test_publish_run_completed_all_steps_requires_pet_clients_for_stable(tmp_pat
         assert cli._publish_run_completed_all_steps(tmp_path, "Mai-with-u/MaiBot", 1, is_prerelease=False) is False
     with patch.object(cli, "_gh_json", return_value=full_jobs):
         assert cli._publish_run_completed_all_steps(tmp_path, "Mai-with-u/MaiBot", 1, is_prerelease=False) is True
+
+
+def test_release_pr_requires_both_commit_statuses(tmp_path: Path) -> None:
+    import release_cli as cli
+
+    statuses = [{"context": "Release validation", "state": "success"}]
+    with patch.object(cli, "_gh_json", return_value={"statuses": statuses}):
+        assert cli._unmet_release_checks(tmp_path, "Mai-with-u/MaiBot", "abc") == {"Dependency Review": "missing"}
+        statuses.append({"context": "Dependency Review", "state": "failure"})
+        assert cli._unmet_release_checks(tmp_path, "Mai-with-u/MaiBot", "abc") == {"Dependency Review": "failure"}
+        statuses[-1]["state"] = "success"
+        assert cli._unmet_release_checks(tmp_path, "Mai-with-u/MaiBot", "abc") == {}
