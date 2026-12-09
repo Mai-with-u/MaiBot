@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from functools import partial
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, cast
 from unittest.mock import AsyncMock, Mock
 import asyncio
 import json
@@ -109,6 +109,7 @@ def tool_probe(group_runtime: MaisakaHeartFlowChatting, monkeypatch: pytest.Monk
         messages: List[str] = []
         for item in selected:
             if isinstance(item, SessionBackedMessage):
+                assert item.message_id is not None
                 messages.append(item.message_id)
             elif isinstance(item, ModelOutputContextMessage) and PARTIAL_TEXT in item.content:
                 messages.append(PARTIAL_TEXT)
@@ -170,7 +171,7 @@ async def test_group_retry_keeps_first_interrupt_author(
 ) -> None:
     runtime = group_runtime
     service = runtime._chat_loop_service
-    reply_to_tool = service.chat_loop_step
+    reply_to_tool = cast(Callable[..., Awaitable[ChatResponse]], service.chat_loop_step)
     engine = runtime._reasoning_engine
     finalize_cycle = engine._finalize_cycle
     request_messages, payloads = tool_probe
@@ -239,7 +240,7 @@ async def test_plain_group_message_keeps_tool_argument_priority(
     runtime = group_runtime
     monkeypatch.setattr(runtime._message_turn_scheduler, "_sample_view", Mock(return_value=(0.25, True)))
     if explicit_user_id is not None:
-        model = runtime._chat_loop_service.chat_loop_step
+        model = cast(Callable[..., Awaitable[ChatResponse]], runtime._chat_loop_service.chat_loop_step)
         monkeypatch.setattr(
             runtime._chat_loop_service,
             "chat_loop_step",
