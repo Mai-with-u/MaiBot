@@ -1827,3 +1827,147 @@ def test_memory_correction_preview_resolves_fuzzy_chat_id(client: TestClient, mo
     assert spy.calls[0][1]["chat_id"] == "session-1"
 
 
+def test_webui_memory_profile_search_and_query_support_alias_overrides_and_ranking(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    store = MetadataStore(data_dir=tmp_path / "profile-alias-overrides")
+    store.connect()
+    try:
+        connection = store.get_connection()
+        now = 1_725_000_000.0
+        for pid, text, ts in (
+            ("person-exact-alias", "平时喜欢画画", now + 1),
+            ("person-prefix", "日常潜水", now + 20),
+            ("person-substring", "群里活跃", now + 50),
+            ("person-mention", "经常和可儿一起打游戏", now + 100),
+        ):
+            connection.execute(
+                """
+                INSERT INTO person_profile_snapshots (
+                    person_id, profile_version, profile_text, evidence_ids_json,
+                    fact_claim_ids_json, updated_at, source_note
+                ) VALUES (?, 1, ?, '[]', '[]', ?, 'seed')
+                """,
+                (pid, text, ts),
+            )
+        connection.commit()
+
+        store.set_person_profile_alias_override(
+            person_id="person-exact-alias",
+            aliases=["可儿", "KeEr"],
+            updated_by="webui",
+        )
+
+        monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+        monkeypatch.setattr(
+            memory_router_module,
+            "_get_person_identities",
+            lambda person_ids: {
+                "person-exact-alias": {
+                    "person_name": "某群友",
+                    "user_nickname": "画师A",
+                    "group_cardname_list": [],
+                },
+                "person-prefix": {
+                    "person_name": "可儿酱",
+                    "user_nickname": "",
+                    "group_cardname_list": [],
+                },
+                "person-substring": {
+                    "person_name": "路人乙",
+                    "user_nickname": "",
+                    "group_cardname_list": ["群可儿"],
+                },
+                "person-mention": {
+                    "person_name": "路人丙",
+                    "user_nickname": "",
+                    "group_cardname_list": [],
+                },
+            },
+        )
+        # Stub PersonInfo table scan in _find_person_ids_by_identity_keyword / exact resolution.
+        class _EmptyExec:
+            def __iter__(self):
+                return iter(())
+
+        class _EmptySession:
+            def exec(self, _statement):
+                return _EmptyExec()
+
+        monkeypatch.setattr(
+            memory_router_module,
+            "get_db_session",
+            lambda auto_commit=True: _FakeDbContext(_EmptySession()),
+        )
+
+        async def fake_profile_list(limit: int):
+            del limit
+            return {
+                "success": True,
+                "items": [
+                    {
+                        "person_id": "person-mention",
+                        "person_name": "路人丙",
+                        "group_cardname_list": [],
+                        "profile_text": "经常和可儿一起打游戏",
+                        "updated_at": now + 100,
+                    },
+                    {
+                        "person_id": "person-substring",
+                        "person_name": "路人乙",
+                        "group_cardname_list": ["群可儿"],
+                        "profile_text": "群里活跃",
+                        "updated_at": now + 50,
+                    },
+                    {
+                        "person_id": "person-prefix",
+                        "person_name": "可儿酱",
+                        "group_cardname_list": [],
+                        "profile_text": "日常潜水",
+                        "updated_at": now + 20,
+                    },
+                ],
+            }
+
+        monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
+
+        search_resp = client.get("/api/webui/memory/profiles/search", params={"person_keyword": "可儿"})
+        assert search_resp.status_code == 200
+        assert [item["person_id"] for item in search_resp.json()["items"]] == [
+            "person-exact-alias",
+            "person-prefix",
+            "person-substring",
+            "person-mention",
+        ]
+
+        spy = _patch_admin(
+            monkeypatch,
+            "profile_admin",
+            [{"success": True, "person_id": "person-exact-alias", "profile_text": "平时喜欢画画"}],
+        )
+        query_resp = client.get("/api/webui/memory/profiles/query", params={"person_keyword": "可儿"})
+        assert query_resp.status_code == 200
+        assert spy.calls[0][0] == "query"
+        assert spy.calls[0][1]["person_id"] == "person-exact-alias"
+
+        # Ambiguous exact alias across two people must not claim an arbitrary person_id.
+        store.set_person_profile_alias_override(
+            person_id="person-substring",
+            aliases=["可儿"],
+            updated_by="webui",
+        )
+        spy_ambiguous = _patch_admin(
+            monkeypatch,
+            "profile_admin",
+            [{"success": False, "error": "person_id 无效，且未能通过别名解析"}],
+        )
+        ambiguous_resp = client.get("/api/webui/memory/profiles/query", params={"person_keyword": "可儿"})
+        assert ambiguous_resp.status_code == 200
+        assert spy_ambiguous.calls[0][1]["person_id"] == ""
+    finally:
+        store.close()
+
+
+

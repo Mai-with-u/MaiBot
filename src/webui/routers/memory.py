@@ -3298,6 +3298,8 @@ async def _profile_query(
                 strict_known=False,
             )
         )
+    if not clean_person_id and str(person_keyword or "").strip() and _get_memory_metadata_store() is not None:
+        clean_person_id = await asyncio.to_thread(_resolve_exact_person_id_from_alias_overrides, person_keyword)
     return await memory_service.profile_admin(
         action="query",
         person_id=clean_person_id,
@@ -3504,38 +3506,219 @@ def _load_profile_search_items(person_ids: list[str]) -> list[dict[str, Any]]:
     return items
 
 
-def _find_person_ids_by_identity_keyword(keyword: str) -> list[str]:
-    """按姓名、平台昵称、群名片找出 person_id。"""
+def _get_person_profile_manual_aliases(person_ids: Optional[list[str]] = None) -> dict[str, list[str]]:
+    """批量读取人工维护的人物画像别名覆盖（person_profile_alias_overrides）。"""
 
-    needle = str(keyword or "").strip().lower()
+    if person_ids is not None:
+        clean_ids = [str(item or "").strip() for item in person_ids if str(item or "").strip()]
+        clean_ids = list(dict.fromkeys(clean_ids))
+        if not clean_ids:
+            return {}
+        rows: list[dict[str, Any]] = []
+        for chunk in _iter_token_chunks(clean_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            rows.extend(
+                _query_memory_rows(
+                    f"""
+                    SELECT person_id, aliases_json
+                    FROM person_profile_alias_overrides
+                    WHERE person_id IN ({placeholders})
+                    """,
+                    tuple(chunk),
+                )
+            )
+    else:
+        rows = _query_memory_rows(
+            """
+            SELECT person_id, aliases_json
+            FROM person_profile_alias_overrides
+            """
+        )
+
+    aliases_by_person: dict[str, list[str]] = {}
+    for row in rows:
+        pid = str(row.get("person_id") or "").strip()
+        if not pid:
+            continue
+        decoded = _decode_json_payload(row.get("aliases_json"), [])
+        if not isinstance(decoded, list):
+            continue
+        aliases = [str(alias).strip() for alias in decoded if isinstance(alias, str) and str(alias).strip()]
+        if aliases:
+            aliases_by_person[pid] = aliases
+    return aliases_by_person
+
+
+def _resolve_exact_person_id_from_alias_overrides(keyword: str) -> str:
+    """当人工别名覆盖精确命中唯一人物且与已知档案无同名冲突时，返回对应 person_id。"""
+
+    needle = str(keyword or "").strip()
+    if not needle:
+        return ""
+    folded = needle.casefold()
+    manual_aliases = _get_person_profile_manual_aliases()
+    override_candidates = {
+        pid
+        for pid, aliases in manual_aliases.items()
+        if pid.casefold() == folded or any(alias.casefold() == folded for alias in aliases)
+    }
+    if not override_candidates:
+        return ""
+
+    all_candidates = set(override_candidates)
+    for row in _query_memory_rows(
+        "SELECT DISTINCT person_id, alias FROM person_identity_aliases"
+    ):
+        pid = str(row.get("person_id") or "").strip()
+        alias = str(row.get("alias") or "").strip()
+        if pid and alias and alias.casefold() == folded:
+            all_candidates.add(pid)
+
+    try:
+        with get_db_session(auto_commit=False) as session:
+            statement = select(
+                PersonInfo.person_id,
+                PersonInfo.person_name,
+                PersonInfo.user_nickname,
+                PersonInfo.group_cardname,
+            )
+            for pid_raw, person_name, user_nickname, group_cardname in session.exec(statement):
+                pid = str(pid_raw or "").strip()
+                if not pid:
+                    continue
+                try:
+                    cardnames = parse_group_cardname_json(group_cardname) or []
+                except (json.JSONDecodeError, TypeError):
+                    cardnames = []
+                tokens = [
+                    pid,
+                    str(person_name or "").strip(),
+                    str(user_nickname or "").strip(),
+                    *(str(item.group_cardname or "").strip() for item in cardnames),
+                ]
+                if any(token and token.casefold() == folded for token in tokens):
+                    all_candidates.add(pid)
+    except Exception:
+        pass
+
+    return next(iter(all_candidates)) if len(all_candidates) == 1 else ""
+
+
+def _find_person_ids_by_identity_keyword(keyword: str) -> list[str]:
+    """按姓名、平台昵称、群名片及画像别名覆盖找出 person_id。"""
+
+    needle = str(keyword or "").strip().casefold()
     if not needle:
         return []
     matched: list[str] = []
-    with get_db_session(auto_commit=False) as session:
-        statement = select(
-            PersonInfo.person_id,
-            PersonInfo.person_name,
-            PersonInfo.user_nickname,
-            PersonInfo.group_cardname,
-        )
-        for person_id, person_name, user_nickname, group_cardname in session.exec(statement):
-            try:
-                cardnames = parse_group_cardname_json(group_cardname) or []
-            except (json.JSONDecodeError, TypeError):
-                cardnames = []
-            haystack = "\n".join(
-                [
-                    str(person_name or ""),
-                    str(user_nickname or ""),
-                    "\n".join(item.group_cardname for item in cardnames),
-                ]
-            ).lower()
-            if needle not in haystack:
-                continue
-            token = str(person_id or "").strip()
-            if token:
-                matched.append(token)
+    for pid, aliases in _get_person_profile_manual_aliases().items():
+        if needle in pid.casefold() or any(needle in alias.casefold() for alias in aliases):
+            matched.append(pid)
+
+    for row in _query_memory_rows(
+        "SELECT DISTINCT person_id, alias FROM person_identity_aliases"
+    ):
+        pid = str(row.get("person_id") or "").strip()
+        alias = str(row.get("alias") or "").strip()
+        if pid and alias and needle in alias.casefold():
+            matched.append(pid)
+
+    try:
+        with get_db_session(auto_commit=False) as session:
+            statement = select(
+                PersonInfo.person_id,
+                PersonInfo.person_name,
+                PersonInfo.user_nickname,
+                PersonInfo.group_cardname,
+            )
+            for person_id, person_name, user_nickname, group_cardname in session.exec(statement):
+                try:
+                    cardnames = parse_group_cardname_json(group_cardname) or []
+                except (json.JSONDecodeError, TypeError):
+                    cardnames = []
+                haystack = "\n".join(
+                    [
+                        str(person_name or ""),
+                        str(user_nickname or ""),
+                        "\n".join(item.group_cardname for item in cardnames),
+                    ]
+                ).casefold()
+                if needle not in haystack:
+                    continue
+                token = str(person_id or "").strip()
+                if token:
+                    matched.append(token)
+    except Exception:
+        pass
     return list(dict.fromkeys(matched))
+
+
+def _score_profile_search_match(
+    item: dict[str, Any],
+    needle: str,
+    manual_aliases: list[str],
+    *,
+    pre_matched: bool = False,
+) -> int:
+    """对人物画像搜索命中结果按精确度分层打分，0 表示未命中。"""
+
+    item_person_id = str(item.get("person_id", "") or "").strip()
+    folded_id = item_person_id.casefold()
+    if folded_id == needle:
+        return 100
+
+    person_name = str(item.get("person_name", "") or "").strip()
+    user_nickname = str(item.get("user_nickname", "") or "").strip()
+    raw_cardnames = item.get("group_cardname_list")
+    group_cardnames = [
+        str(name or "").strip()
+        for name in (raw_cardnames if isinstance(raw_cardnames, list) else [])
+        if str(name or "").strip()
+    ]
+    raw_aliases = item.get("aliases")
+    snapshot_aliases = [
+        str(name or "").strip()
+        for name in (raw_aliases if isinstance(raw_aliases, list) else [])
+        if str(name or "").strip()
+    ]
+
+    primary_tokens = [token for token in (person_name, *manual_aliases) if token]
+    if any(token.casefold() == needle for token in primary_tokens):
+        return 95
+
+    secondary_tokens = [token for token in (user_nickname, *group_cardnames, *snapshot_aliases) if token]
+    if any(token.casefold() == needle for token in secondary_tokens):
+        return 90
+
+    identity_tokens = [*primary_tokens, *secondary_tokens]
+    if (folded_id and folded_id.startswith(needle)) or any(
+        token.casefold().startswith(needle) for token in identity_tokens
+    ):
+        return 80
+
+    if (folded_id and needle in folded_id) or any(needle in token.casefold() for token in identity_tokens):
+        return 70
+
+    if pre_matched:
+        return 55
+
+    override = item.get("manual_override")
+    override_text = ""
+    if isinstance(override, dict):
+        override_text = str(override.get("override_text", "") or override.get("text", "") or "")
+    elif isinstance(override, str):
+        override_text = override
+
+    content_haystack = "\n".join(
+        [
+            str(item.get("profile_text", "") or ""),
+            str(item.get("source_note", "") or ""),
+            override_text,
+        ]
+    ).casefold()
+    if needle in content_haystack:
+        return 40
+    return 0
 
 
 async def _profile_list_covering(minimum: int) -> dict:
@@ -3570,48 +3753,32 @@ async def _profile_search(
             strict_known=False,
         )
 
-    keyword = str(person_keyword or "").strip().lower()
+    keyword = str(person_keyword or "").strip().casefold()
     matched_id_set: set[str] = set()
-
-    def _matches(item: dict) -> bool:
-        item_person_id = str(item.get("person_id", "") or "").strip()
-        if clean_person_id and item_person_id != clean_person_id:
-            return False
-        if not keyword:
-            return True
-        if item_person_id in matched_id_set:
-            return True
-
-        override = item.get("manual_override")
-        override_text = ""
-        if isinstance(override, dict):
-            override_text = str(override.get("override_text", "") or override.get("text", "") or "")
-        elif isinstance(override, str):
-            override_text = override
-
-        # 群名片是用户最常用来指代某人的说法，必须参与命中
-        group_cardnames = item.get("group_cardname_list")
-        cardname_text = "\n".join(
-            str(name or "") for name in (group_cardnames if isinstance(group_cardnames, list) else [])
+    manual_aliases_by_person: dict[str, list[str]] = {}
+    if keyword and _get_memory_metadata_store() is not None:
+        manual_aliases_by_person = await asyncio.to_thread(
+            _get_person_profile_manual_aliases,
+            [clean_person_id] if clean_person_id else None,
         )
 
-        haystack = "\n".join(
-            [
-                str(item.get("person_id", "") or ""),
-                str(item.get("person_name", "") or ""),
-                str(item.get("user_nickname", "") or ""),
-                cardname_text,
-                str(item.get("profile_text", "") or ""),
-                str(item.get("source_note", "") or ""),
-                override_text,
-            ]
-        ).lower()
-        return keyword in haystack
+    def _item_score(item: dict[str, Any]) -> int:
+        item_person_id = str(item.get("person_id", "") or "").strip()
+        if clean_person_id and item_person_id != clean_person_id:
+            return 0
+        if not keyword:
+            return 1
+        return _score_profile_search_match(
+            item,
+            keyword,
+            manual_aliases_by_person.get(item_person_id, []),
+            pre_matched=item_person_id in matched_id_set,
+        )
 
     if clean_person_id and _get_memory_metadata_store() is not None:
         direct_items = await asyncio.to_thread(_load_profile_search_items, [clean_person_id])
         return _profile_search_result(
-            [item for item in direct_items if _matches(item)],
+            [item for item in direct_items if _item_score(item) > 0],
             limit=limit,
             clean_person_id=clean_person_id,
             person_keyword=person_keyword,
@@ -3641,15 +3808,36 @@ async def _profile_search(
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return payload
 
-    items = [item for item in payload["items"] if isinstance(item, dict) and _matches(item)]
-    present = {str(item.get("person_id") or "").strip() for item in items}
+    scored_items: list[tuple[int, dict[str, Any]]] = []
+    for item in payload["items"]:
+        if not isinstance(item, dict):
+            continue
+        score = _item_score(item)
+        if score > 0:
+            scored_items.append((score, item))
+
+    present = {str(item.get("person_id") or "").strip() for _score, item in scored_items}
     missing = [
         candidate_id
         for candidate_id in matched_ids
         if candidate_id not in present and (not clean_person_id or candidate_id == clean_person_id)
     ]
     if missing and _get_memory_metadata_store() is not None:
-        items.extend(await asyncio.to_thread(_load_profile_search_items, missing))
+        for loaded_item in await asyncio.to_thread(_load_profile_search_items, missing):
+            score = _item_score(loaded_item)
+            if score > 0:
+                scored_items.append((score, loaded_item))
+
+    if keyword:
+        indexed_scored = [
+            (score, _safe_float(item.get("updated_at")) or 0.0, -index, item)
+            for index, (score, item) in enumerate(scored_items)
+        ]
+        indexed_scored.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
+        items = [entry[3] for entry in indexed_scored]
+    else:
+        items = [item for _score, item in scored_items]
+
     return _profile_search_result(
         items,
         limit=limit,
