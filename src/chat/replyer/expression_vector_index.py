@@ -70,7 +70,7 @@ class ExpressionEmbeddingProfile:
     embedding_fingerprint: Dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class IndexedExpression:
     """向量索引中的表达方式记录。"""
 
@@ -495,8 +495,9 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
     if not index_path.exists():
         return None
     try:
-        raw_content = index_path.read_text(encoding="utf-8")
-        payload = json.loads(raw_content)
+        # JSON 接受 CR 和 LF；大索引无需为换行符转换再分配一份文本。
+        with index_path.open(encoding="utf-8", newline="\n") as source:
+            payload = json.load(source)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         logger.error(
             "表达向量索引 JSON 已损坏，将忽略该生成文件并从数据库重建: "
@@ -515,6 +516,8 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
     valid_rows = []
     rejected = 0
     seen = set()
+    # 每份索引内共享重复的元数据；文本和指纹大多唯一，无需放入共享表。
+    shared_strings: Dict[str, str] = {}
     for position, row in enumerate(raw_rows):
         try:
             if not isinstance(row, dict):
@@ -530,6 +533,10 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
             seen.add(expression_id)
             # 旧版以记录位置关联向量；过滤坏记录前固定原位置，防止后续行错配。
             row.setdefault("vector_index", position)
+            for key in ("session_id", "modified_by", "embedding_profile_marker", "embedding_model"):
+                value = row.get(key)
+                if isinstance(value, str):
+                    row[key] = shared_strings.setdefault(value, value)
             valid_rows.append(row)
         except (ValueError, TypeError, OverflowError) as exc:
             rejected += 1
