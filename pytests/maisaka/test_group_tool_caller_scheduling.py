@@ -334,11 +334,12 @@ async def test_pending_messages_before_request_keep_first_arrival(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("after_turn", [False, True], ids=["mention-during-tool", "ordinary-after-mention-turn"])
+@pytest.mark.parametrize("arrival", ["mention-during-tool", "ordinary-after-mention-turn", "proactive-during-tool"])
 async def test_group_turn_consumes_mentions_received_during_tools(
-    group_runtime: MaisakaHeartFlowChatting, tool_probe: ToolProbe, monkeypatch: pytest.MonkeyPatch, after_turn: bool
+    group_runtime: MaisakaHeartFlowChatting, tool_probe: ToolProbe, monkeypatch: pytest.MonkeyPatch, arrival: str
 ) -> None:
     runtime = group_runtime
+    after_turn = arrival == "ordinary-after-mention-turn"
     request_messages, payloads = tool_probe
     tool = cast(Callable[..., Awaitable[ToolExecutionResult]], runtime._tool_registry.invoke)
     model = cast(Callable[..., Awaitable[ChatResponse]], runtime._chat_loop_service.chat_loop_step)
@@ -355,6 +356,8 @@ async def test_group_turn_consumes_mentions_received_during_tools(
         result = await tool(invocation, context)
         if len(payloads) == 1:
             await runtime.register_message(group_message("A", at_bot=True))
+            if arrival == "proactive-during-tool":
+                runtime.enqueue_internal_task(source_kind="test_task", text="合成后台任务", reason="测试主动触发")
             await runtime.register_message(group_message("B"))
         elif len(payloads) == 2 and after_turn:
             runtime._running = True
@@ -368,8 +371,9 @@ async def test_group_turn_consumes_mentions_received_during_tools(
         await first_turn_finished.wait()
         await runtime.register_message(group_message("E"))
 
+    sample_view = Mock(return_value=(0.25, True))
     monkeypatch.setattr(global_config.chat.reply_timing, "planner_message_steering", False)
-    monkeypatch.setattr(scheduler, "_sample_view", Mock(return_value=(0.25, True)))
+    monkeypatch.setattr(scheduler, "_sample_view", sample_view)
     monkeypatch.setattr(scheduler, "finish_planner_turn", notify_turn_finished)
     monkeypatch.setattr(runtime._chat_loop_service, "chat_loop_step", model_with_continuation)
     monkeypatch.setattr(runtime._tool_registry, "invoke", tool_with_new_messages)
@@ -385,6 +389,7 @@ async def test_group_turn_consumes_mentions_received_during_tools(
     if after_turn:
         assert request_messages == [*first_turn_context, ["msg-seed", "msg-A", "msg-B", "msg-E"]]
         assert payloads[-1].get("user_id") == "E"
+        sample_view.assert_called_once_with(0.5)
     else:
         assert request_messages == first_turn_context
         assert [payload.get("user_id") for payload in payloads] == ["seed", "A"]
