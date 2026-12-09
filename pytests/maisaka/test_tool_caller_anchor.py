@@ -18,6 +18,7 @@ from src.maisaka.chat_loop_service import ChatResponse
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine, PlannerInterruptResult, TurnStartContext
 from src.maisaka.runtime import PlannerInterruptController
 from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
+from src.maisaka.turn_trigger.gates import MessageTurnTrigger
 from src.plugin_runtime.component_query import ComponentQueryService
 
 SESSION = "group-session"
@@ -137,7 +138,7 @@ async def drive(
     """跑一个内部循环，返回每次模型请求时这一轮记下的调用者。"""
 
     runtime = engine._runtime
-    runtime._internal_turn_queue.put_nowait("message")
+    runtime._internal_turn_queue.put_nowait(MessageTurnTrigger())
     engine._prepare_turn_start_context = AsyncMock(return_value=turn)
     engine._start_cycle_round = AsyncMock(return_value=(SimpleNamespace(cycle_id=1, time_records={}), "round"))
     engine._refresh_visual_placeholders_for_cycle = AsyncMock()
@@ -167,7 +168,10 @@ async def drive(
     engine._handle_planner_response_actions = AsyncMock(side_effect=actions)
     engine._handle_planner_interrupt = AsyncMock(
         return_value=PlannerInterruptResult(
-            response=planner_response(), extra_lines=[], retry_messages=interrupt_retry or []
+            response=planner_response(),
+            extra_lines=[],
+            retry_messages=interrupt_retry or [],
+            caller_message=interrupt_retry[0] if interrupt_retry else None,
         )
     )
     scheduler = runtime._message_turn_scheduler
@@ -182,7 +186,7 @@ async def test_caller_is_fixed_before_the_request_and_follows_new_messages(monke
     a, b = message("A"), message("B")
     callers = await drive(
         engine,
-        TurnStartContext([a], a, False, False, False),
+        TurnStartContext([a], a, False, False, False, caller_message=a),
         # 第 2 轮没有新消息（工具结果回来接着想），第 3 轮带着 B 的新消息。
         [[], [b]],
         during_first_request=b,
@@ -202,7 +206,7 @@ async def test_proactive_turn_has_no_caller(monkeypatch: pytest.MonkeyPatch) -> 
 async def test_newest_message_from_bot_or_notify_leaves_caller_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = make_engine(monkeypatch)
     a = message("A")
-    callers = await drive(engine, TurnStartContext([a], a, False, False, False), [[message(BOT)]])
+    callers = await drive(engine, TurnStartContext([a], a, False, False, False, caller_message=a), [[message(BOT)]])
     assert callers == ["A", None]
 
 
@@ -210,7 +214,7 @@ async def test_newest_message_from_bot_or_notify_leaves_caller_unknown(monkeypat
 async def test_interrupt_retry_takes_the_interrupting_message(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = make_engine(monkeypatch)
     a, c = message("A"), message("C")
-    callers = await drive(engine, TurnStartContext([a], a, False, False, False), [], interrupt_retry=[c])
+    callers = await drive(engine, TurnStartContext([a], a, False, False, False, caller_message=a), [], interrupt_retry=[c])
     assert callers == ["A", "C"]
 
 

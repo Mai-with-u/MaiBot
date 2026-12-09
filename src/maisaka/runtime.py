@@ -71,7 +71,7 @@ from src.maisaka.monitor.message_payload import (
 )
 from src.maisaka.scenes.base import ChatScene
 from src.maisaka.scenes.factory import get_scene
-from src.maisaka.turn_trigger.gates import TurnTrigger, WaitTimeoutTrigger
+from src.maisaka.turn_trigger.gates import MessageTurnTrigger, TurnTrigger, WaitTimeoutTrigger
 from src.maisaka.turn_trigger.scheduler import MAX_INTERNAL_ROUNDS
 from src.mcp_module.provider import MCPToolProvider
 from src.mcp_module.service import get_mcp_service
@@ -104,6 +104,7 @@ class PlannerInterruptController:
 
     def __init__(self) -> None:
         self._flag: Optional[asyncio.Event] = None
+        self.interrupting_message: Optional[SessionMessage] = None
         self._remaining_interrupts: Optional[int] = None
 
     def start_turn(self, *, is_group: bool) -> None:
@@ -114,14 +115,16 @@ class PlannerInterruptController:
         """绑定当前可打断请求使用的中断标记。"""
 
         self._flag = interrupt_flag
+        self.interrupting_message = None
 
     def unbind(self, interrupt_flag: asyncio.Event) -> None:
         """解绑当前可打断请求的中断标记。"""
 
         if self._flag is interrupt_flag:
             self._flag = None
+            self.interrupting_message = None
 
-    def request(self) -> Literal["request", "duplicate", "idle", "limit"]:
+    def request(self, message: Optional[SessionMessage] = None) -> Literal["request", "duplicate", "idle", "limit"]:
         """尝试打断当前请求，只在首次发起打断时消耗次数。"""
 
         if self._flag is None:
@@ -132,6 +135,7 @@ class PlannerInterruptController:
             return "limit"
         if self._remaining_interrupts is not None:
             self._remaining_interrupts -= 1
+        self.interrupting_message = message
         self._flag.set()
         return "request"
 
@@ -1129,7 +1133,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         if self.scene.is_group and not global_config.chat.reply_timing.planner_message_steering:
             return
 
-        request_result = self._planner_interrupt.request()
+        request_result = self._planner_interrupt.request(message)
         if request_result in ("idle", "limit"):
             return
         if request_result == "duplicate":
@@ -1220,11 +1224,25 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._deferred_message_turn_task.cancel()
         self._deferred_message_turn_task = None
 
-    def _enqueue_message_turn(self) -> None:
-        """投递一次消息触发的内部循环。"""
+    def _enqueue_message_turn(self, *, by_message: bool = True) -> None:
+        """投递一次消息查看，记录门控放行时的调用者来源。"""
+        caller_message = None
+        if by_message:
+            if self._has_forced_turn_trigger():
+                caller_message = next(
+                    (
+                        message
+                        for message in reversed(self.message_cache[self._last_processed_index :])
+                        if message.message_id == self._forced_turn_message_id
+                    ),
+                    None,
+                )
+            else:
+                caller_message = self.message_cache[-1]
+
         self._cancel_deferred_message_turn_task()
         self._message_turn_scheduled = True
-        self._internal_turn_queue.put_nowait("message")
+        self._internal_turn_queue.put_nowait(MessageTurnTrigger(caller_message))
 
     def _defer_message_turn_check(self, delay_seconds: float) -> None:
         """延迟后重新检查是否应投递消息触发。"""

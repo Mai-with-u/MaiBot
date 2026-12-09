@@ -54,7 +54,7 @@ from src.services.bot_account_service import is_bot_self
 from src.maisaka.display.display_utils import format_tool_call_for_display
 from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
 from src.maisaka.display.reasoning_steps import reasoning_trace_id
-from src.maisaka.turn_trigger.gates import TurnTrigger, WaitTimeoutTrigger
+from src.maisaka.turn_trigger.gates import MessageTurnTrigger, TurnTrigger, WaitTimeoutTrigger
 from src.maisaka.utils.tool_post_execution import handle_tool_post_execution_effects
 from src.maisaka.utils.tool_record_payload import build_tool_record_payload, normalize_tool_record_value
 
@@ -195,6 +195,7 @@ class TurnStartContext:
     proactive_triggered: bool
     silent_reply_frequency: bool
     logical_turn_id: str | None = None
+    caller_message: Optional[SessionMessage] = None
 
 
 @dataclass(slots=True)
@@ -227,6 +228,15 @@ class PlannerInterruptResult:
     response: ChatResponse
     extra_lines: list[str]
     retry_messages: list[SessionMessage]
+    caller_message: Optional[SessionMessage] = None
+
+
+class PlannerMessageInterrupt(ReqAbortException):
+    """携带成功打断当前 Planner 请求的消息。"""
+
+    def __init__(self, error: ReqAbortException, message: SessionMessage) -> None:
+        super().__init__(error.message, partial_output=error.partial_output)
+        self.caller_message = message
 
 
 class MaisakaReasoningEngine:
@@ -293,7 +303,7 @@ class MaisakaReasoningEngine:
                 or global_config.chat.reply_timing.planner_message_steering
             ) and self._runtime._has_pending_messages():
                 # 覆盖整理上下文到绑定中断标记之间收到消息的窗口。
-                self._runtime._planner_interrupt.request()
+                self._runtime._planner_interrupt.request(self._runtime.message_cache[self._runtime._last_processed_index])
             planner_task = asyncio.create_task(
                 self._runtime._chat_loop_service.chat_loop_step(
                     self._runtime._chat_history,
@@ -312,6 +322,11 @@ class MaisakaReasoningEngine:
             )
             # 在完整请求期间监听中断，流暂时没有数据时也能取消，不采用迟到的输出。
             return await await_task_with_interrupt(planner_task, interrupt_flag)
+        except ReqAbortException as exc:
+            message = self._runtime._planner_interrupt.interrupting_message
+            if message is not None:
+                raise PlannerMessageInterrupt(exc, message) from exc
+            raise
         finally:
             self._runtime._planner_interrupt.unbind(interrupt_flag)
             self._runtime._chat_loop_service.set_interrupt_flag(None)
@@ -981,7 +996,10 @@ class MaisakaReasoningEngine:
             return PlannerInterruptResult(interrupted_response, extra_lines, [])
 
         logger.info(f"{self._runtime.log_prefix} 保持活跃状态，直接重试 Planner: 回合={round_index + 1}")
-        return PlannerInterruptResult(interrupted_response, extra_lines, interrupted_messages)
+        caller_message = exc.caller_message if isinstance(exc, PlannerMessageInterrupt) else None
+        return PlannerInterruptResult(
+            interrupted_response, extra_lines, interrupted_messages, self._caller_anchor(caller_message)
+        )
 
     @staticmethod
     def _get_planner_content(response: ChatResponse) -> str:
@@ -1063,8 +1081,8 @@ class MaisakaReasoningEngine:
     ) -> TurnStartContext:
         """消费触发信号并准备本轮初始消息与触发消息。"""
 
-        message_triggered, timeout_triggered, proactive_triggered, screen_trigger = self._drain_ready_turn_triggers(
-            queued_trigger
+        message_triggered, timeout_triggered, proactive_triggered, screen_trigger, queued_caller = (
+            self._drain_ready_turn_triggers(queued_trigger)
         )
         proactive_triggered = proactive_triggered or screen_trigger is not None
         silence_triggered = self._runtime._message_turn_scheduler.consume_silence_trigger()
@@ -1168,6 +1186,7 @@ class MaisakaReasoningEngine:
             proactive_triggered,
             silent_reply_frequency,
             continuation_logical_turn_id,
+            self._caller_anchor(queued_caller) if queued_caller in cached_messages else None,
         )
 
     async def _finalize_cycle(
@@ -1273,8 +1292,9 @@ class MaisakaReasoningEngine:
 
                 cached_messages = turn_start_context.cached_messages
                 trigger_message = turn_start_context.trigger_message
-                # 只有新消息触发的轮次才有调用者；主动、静默查看、等待超时复用的旧消息不是本轮的触发者。
-                caller_message = self._caller_anchor(trigger_message) if cached_messages else None
+                caller_message = turn_start_context.caller_message
+                # 启动及打断重试时已有选中的来源，随后接入的消息仍进入上下文。
+                caller_selected_for_request = True
 
                 if turn_start_context.silent_reply_frequency:
                     await self._handle_silent_turn(
@@ -1300,9 +1320,13 @@ class MaisakaReasoningEngine:
                         # 工具执行或整理上下文期间收到的消息，在下一次模型请求前补齐。
                         pending_round_messages = await self._ingest_pending_messages() if round_index > 0 else []
                         if pending_round_messages:
-                            cached_messages = pending_round_messages
                             trigger_message = pending_round_messages[-1]
-                            caller_message = self._caller_anchor(trigger_message)
+                            if caller_selected_for_request:
+                                cached_messages = [*cached_messages, *pending_round_messages]
+                            else:
+                                cached_messages = pending_round_messages
+                                caller_message = self._caller_anchor(trigger_message)
+                        caller_selected_for_request = False
                         if (
                             round_index == self._runtime._max_internal_rounds - 1
                             and self._turn_tool_call_counts
@@ -1360,7 +1384,8 @@ class MaisakaReasoningEngine:
 
                             cached_messages = interrupt_result.retry_messages
                             trigger_message = interrupt_result.retry_messages[-1]
-                            caller_message = self._caller_anchor(trigger_message)
+                            caller_message = interrupt_result.caller_message
+                            caller_selected_for_request = True
                             continue
                         except asyncio.CancelledError:
                             state.cycle_end = CycleEnd("cancelled", "思考任务已取消，本轮结束。")
@@ -1444,15 +1469,17 @@ class MaisakaReasoningEngine:
     def _drain_ready_turn_triggers(
         self,
         queued_trigger: TurnTrigger,
-    ) -> tuple[bool, bool, bool, Optional[SessionMessage]]:
-        """合并当前已就绪的消息触发信号。"""
+    ) -> tuple[bool, bool, bool, Optional[SessionMessage], Optional[SessionMessage]]:
+        """合并当前已就绪的消息触发信号，并保留消息门控选中的来源。"""
 
         message_triggered = timeout_triggered = proactive_triggered = False
-        screen_trigger = None
+        screen_trigger = caller_message = None
 
         while True:
-            if queued_trigger == "message":
+            if isinstance(queued_trigger, MessageTurnTrigger):
                 message_triggered = True
+                if caller_message is None:
+                    caller_message = queued_trigger.caller_message
             elif queued_trigger == "proactive":
                 proactive_triggered = True
             elif queued_trigger == "desktop_pet_screen":
@@ -1466,7 +1493,7 @@ class MaisakaReasoningEngine:
             except asyncio.QueueEmpty:
                 break
 
-        return message_triggered, timeout_triggered, proactive_triggered, screen_trigger
+        return message_triggered, timeout_triggered, proactive_triggered, screen_trigger, caller_message
 
     def _build_wait_completed_message(self, *, has_new_messages: bool) -> ToolResultMessage | WaitCompletedMessage:
         """独立 wait 补齐工具结果，reply 后的等待只追加上下文提醒。"""
@@ -1861,9 +1888,9 @@ class MaisakaReasoningEngine:
             stream_id=self._runtime.session_id,
             reasoning=latest_thought,
             is_group_chat=chat_stream.is_group_session,
-            group_id=str(getattr(chat_stream, "group_id", "") or "").strip(),
-            user_id=str(getattr(chat_stream, "user_id", "") or "").strip(),
-            platform=str(getattr(chat_stream, "platform", "") or "").strip(),
+            group_id=(chat_stream.group_id or "").strip(),
+            user_id=(chat_stream.user_id or "").strip(),
+            platform=chat_stream.platform.strip(),
             metadata={"anchor_message": caller_message} if caller_message is not None else {},
         )
 

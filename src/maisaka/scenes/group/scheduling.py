@@ -227,7 +227,7 @@ class GroupTurnScheduler(MessageTurnScheduler):
                 if runtime._agent_state == runtime._STATE_WAIT:
                     self.accepted_wait_started_at = runtime._pending_wait_started_at
                     runtime._cancel_wait_timeout_task()
-                runtime._enqueue_message_turn()
+                runtime._enqueue_message_turn(by_message=False)
                 return
         except asyncio.CancelledError:
             return
