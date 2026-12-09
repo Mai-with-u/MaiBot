@@ -3,7 +3,8 @@ name: PR Automation
 # 统一承载全部 pull_request_target 元数据治理（绝不检出或执行 PR head 不可信代码）：
 # 1. PR Guard：外部准入、AI 使用披露与第二层受保护路径/启发式核验；
 # 2. Conventional PR Title：Squash 合并标题规范校验；
-# 3. Auto Label & Conflict Check：模块标签、改动规模标签与合并冲突标签同步。
+# 3. Auto Label & Conflict Check：模块标签、改动规模标签与合并冲突标签同步；
+# 4. Approval Policy Integrity：受保护审批门禁文件防篡改校验。
 on:
   pull_request_target:
     types: [opened, edited, reopened, synchronize, ready_for_review]
@@ -320,3 +321,53 @@ jobs:
               });
             }
             core.info(`PR #${prNumber}: ${totalChanges} lines -> ${targetSize}, added=[${toAdd}], removed=[${toRemove}]`);
+
+  approval-policy-integrity:
+    name: Approval Policy Integrity
+    if: >-
+      github.event.pull_request.base.ref == 'dev' &&
+      contains(fromJSON('["opened","reopened","synchronize","ready_for_review"]'), github.event.action)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Checkout trusted approval script
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/maintainer_approval.cjs
+          sparse-checkout-cone-mode: false
+
+      - name: Check protected approval files
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { evaluateApprovalPolicyIntegrity } = require('./.github/scripts/maintainer_approval.cjs');
+            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+            const result = evaluateApprovalPolicyIntegrity(files);
+
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: pr.head.sha,
+              state: result.passed ? 'success' : 'failure',
+              context: 'Approval Policy Integrity',
+              description: result.description.slice(0, 140),
+              target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+            });
+
+            if (!result.passed) {
+              core.setFailed(result.description);
+            }

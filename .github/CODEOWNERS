@@ -1,4 +1,0 @@
-# MaiBot CODEOWNERS
-# dev 分支已开启强制 Code Owner 审批（main 仅用于发版，不强制 PR 审批）。
-# GitHub CODEOWNERS 按最后一条匹配规则生效；使用全局规则统一授权以下 6 位维护者审批任意指向 dev 的 PR，避免子路径规则意外收窄审批名单。
-* @DrSmoothl @SengokuCola @BBleae @UnCLAS-Prommer @tcmofashi @A-Dawn

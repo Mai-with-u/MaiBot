@@ -1,0 +1,52 @@
+name: Maintainer Approval
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+concurrency:
+  group: maintainer-approval-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  maintainer-approval:
+    name: Maintainer Approval
+    if: github.event.pull_request.base.ref == 'dev'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout maintainer approval script
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/maintainer_approval.cjs
+          sparse-checkout-cone-mode: false
+
+      - name: Verify maintainer whitelist approval
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { evaluateMaintainerApproval } = require('./.github/scripts/maintainer_approval.cjs');
+            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner,
+              repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+
+            const result = evaluateMaintainerApproval({
+              authorLogin: pr.user?.login || '',
+              reviews,
+            });
+            core.info(result.summary);
+            if (!result.approved) {
+              core.setFailed(result.reason);
+            }
