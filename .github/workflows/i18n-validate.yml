@@ -1,6 +1,8 @@
 name: i18n Validate
 
 on:
+  merge_group:
+    types: [checks_requested]
   pull_request:
     paths:
       - "locales/**/*.json"
@@ -37,7 +39,7 @@ on:
         type: string
 
 concurrency:
-  group: i18n-validate-${{ github.event.pull_request.number || github.ref }}
+  group: i18n-validate-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -63,7 +65,7 @@ jobs:
         shell: bash
         env:
           INPUT_BASELINE_REF: ${{ inputs.baseline_ref }}
-          EVENT_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT_BASE_REF: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
           UV_DEFAULT_INDEX: https://pypi.org/simple
         run: |
           set -euo pipefail

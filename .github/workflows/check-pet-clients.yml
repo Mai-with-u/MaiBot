@@ -1,12 +1,15 @@
 name: Check Pet Clients
 
 on:
+  merge_group:
+    types: [checks_requested]
   pull_request:
     branches:
       - dev
       - main
     paths:
       - "pet-clients/**"
+      - ".github/scripts/ci_summary.py"
       - "src/desktop_pet/web/**"
       - ".github/workflows/check-pet-clients.yml"
   push:
@@ -15,12 +18,13 @@ on:
       - main
     paths:
       - "pet-clients/**"
+      - ".github/scripts/ci_summary.py"
       - "src/desktop_pet/web/**"
       - ".github/workflows/check-pet-clients.yml"
   workflow_dispatch:
 
 concurrency:
-  group: check-pet-clients-${{ github.event.pull_request.number || github.ref }}
+  group: check-pet-clients-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -43,6 +47,7 @@ jobs:
           cache-dependency-path: pet-clients/desktop/package-lock.json
 
       - name: Install Rust stable
+        id: rust
         run: |
           rustup toolchain install stable --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -61,6 +66,7 @@ jobs:
             pet-desktop-check-${{ runner.os }}-
 
       - name: Install desktop dependencies and prepare web assets
+        id: install
         working-directory: pet-clients/desktop
         run: |
           npm ci
@@ -69,12 +75,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check and test Rust backend
+        id: cargo
         working-directory: pet-clients/desktop/src-tauri
         run: |
           cargo check --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Summarize Desktop pet
+        if: always()
+        env:
+          CI_STEPS: |
+            Rust toolchain|${{ steps.rust.outcome }}
+            Desktop dependencies and web assets|${{ steps.install.outcome }}
+            Cargo check and tests|${{ steps.cargo.outcome }}
+        run: python .github/scripts/ci_summary.py "Desktop pet"
 
   android:
     name: Android Pet (Gradle Debug & Lint)
@@ -98,8 +114,24 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;35.0.0"
 
-      - name: Run Android debug unit tests, lint, and assembleDebug
+      - name: Test Android
+        id: tests
         working-directory: pet-clients/android
-        run: |
-          chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --console=plain
+        run: bash gradlew :app:testDebugUnitTest --console=plain
+      - name: Lint Android
+        id: lint
+        working-directory: pet-clients/android
+        run: bash gradlew :app:lintDebug --console=plain
+      - name: Assemble debug APK
+        id: build
+        working-directory: pet-clients/android
+        run: bash gradlew :app:assembleDebug --console=plain
+
+      - name: Summarize Android pet
+        if: always()
+        env:
+          CI_STEPS: |
+            Unit tests|${{ steps.tests.outcome }}
+            Android lint|${{ steps.lint.outcome }}
+            Assemble APK|${{ steps.build.outcome }}
+        run: python .github/scripts/ci_summary.py "Android pet" --allow-no-tests --junit "pet-clients/android/app/build/test-results/testDebugUnitTest/*.xml"

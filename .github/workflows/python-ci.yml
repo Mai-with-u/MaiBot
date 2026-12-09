@@ -1,6 +1,8 @@
 name: Python CI
 
 on:
+  merge_group:
+    types: [checks_requested]
   pull_request:
     branches:
       - dev
@@ -12,7 +14,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: python-ci-${{ github.event.pull_request.number || github.ref }}
+  group: python-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -48,15 +50,21 @@ jobs:
           PYTHON_CHANGED="false"
           WINDOWS_CHANGED="false"
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          BASE_REF=""
+          case "$EVENT_NAME" in
+            pull_request) BASE_REF='HEAD^1' ;;
+            push)
+              if [[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                BASE_REF="$PUSH_BEFORE"
+              fi
+              ;;
+          esac
+          # Merge groups, manual runs and new branches require both test suites.
+          if [ -z "$BASE_REF" ]; then
             PYTHON_CHANGED="true"
             WINDOWS_CHANGED="true"
           else
-            if [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [[ ! "$PUSH_BEFORE" =~ ^0+$ ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-              CHANGED=$(git -c core.quotepath=false diff --name-only "$PUSH_BEFORE" HEAD)
-            else
-              CHANGED=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD 2>/dev/null || true)
-            fi
+            CHANGED=$(git -c core.quotepath=false diff --name-only "$BASE_REF" HEAD)
             if [ "$EVENT_NAME" = "push" ]; then
               PYTHON_CHANGED="true"
             elif printf '%s\n' "$CHANGED" | grep -E '(^|/)(pyproject\.toml|requirements\.txt|uv\.lock|pyrightconfig\.json|\.?ruff\.toml|setup\.py|MANIFEST\.in|\.pre-commit-config\.yaml)$|\.py$|^(src|prompts|locales|config|pytests|scripts|\.github/scripts)/|^\.github/workflows/python-ci\.yml$' > /dev/null; then
@@ -93,7 +101,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          fetch-depth: ${{ github.event_name != 'push' && '0' || '1' }}
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -106,18 +114,39 @@ jobs:
           cache-dependency-glob: "pyproject.toml"
 
       - name: Check pyproject.toml and requirements.txt sync
+        id: sync
         run: uv run --isolated --no-project --with packaging python .github/scripts/check_dependencies_sync.py
 
       - name: Run Ruff Check (No Fix)
+        id: ruff
         uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
         with:
           version: "0.15.11"
           args: "check --output-format=github"
 
-      - name: Run Ruff Format Regression Check (PR only)
-        if: github.event_name == 'pull_request'
-        # checkout 默认检出 PR 合并提交；第一父提交才是该次合并实际使用的目标基线。
-        run: python .github/scripts/check_ruff_format_regressions.py --baseline-ref 'HEAD^1'
+      - name: Run Ruff Format Regression Check
+        id: format
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          EVENT_BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+        run: |
+          for base in "$EVENT_BASE" 'HEAD^1'; do
+            if [[ -n "$base" ]] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              echo "Checking Ruff formatting against $base"
+              exec python .github/scripts/check_ruff_format_regressions.py --baseline-ref "$base"
+            fi
+          done
+          echo "No baseline commit is available. Checking formatting for all files."
+          ruff format --check
+
+      - name: Summarize Python lint and dependencies
+        if: always()
+        env:
+          CI_STEPS: |
+            Dependency sync|${{ steps.sync.outcome }}
+            Ruff|${{ steps.ruff.outcome }}
+            Format regressions|${{ steps.format.outcome }}
+        run: python .github/scripts/ci_summary.py "Python lint and dependencies"
 
   typecheck:
     name: Pyright Typecheck
@@ -149,10 +178,20 @@ jobs:
           key: pyright-1.1.410-${{ runner.os }}
 
       - name: Install project and dev dependencies
+        id: install
         run: uv sync --group dev
 
       - name: Run Pyright
+        id: pyright
         run: npx --yes pyright@1.1.410
+
+      - name: Summarize Python type checking
+        if: always()
+        env:
+          CI_STEPS: |
+            Dependency installation|${{ steps.install.outcome }}
+            Pyright|${{ steps.pyright.outcome }}
+        run: python .github/scripts/ci_summary.py "Python type checking"
 
   pytest:
     name: Pytest (${{ matrix.name }})
@@ -180,17 +219,20 @@ jobs:
           cache-suffix: ${{ matrix.os }}
 
       - name: Install project and dev dependencies
+        id: install
         run: uv sync --group dev
 
       - name: Run full pytest suite (Linux)
+        id: linux
         if: matrix.suite == 'full'
-        run: uv run pytest -q pytests/ .github/scripts/
+        run: uv run pytest -q --junitxml=pytest-results.xml pytests/ .github/scripts/
 
       - name: Run Windows-sensitive test suite
+        id: windows
         if: matrix.suite == 'windows-smoke'
         shell: pwsh
         run: |
-          uv run pytest -q `
+          uv run pytest -q --junitxml=pytest-results.xml `
             pytests/test_host_windows_job_and_archive.py `
             pytests/plugin_runtime/test_desktop_pet_clipboard.py `
             pytests/webui/test_plugin_webui_extensions.py `
@@ -200,6 +242,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify CLI entrypoint on Windows
+        id: cli
         if: matrix.suite == 'windows-smoke'
         shell: pwsh
         run: |
@@ -207,6 +250,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv run maibot --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Summarize pytest
+        if: always()
+        shell: bash
+        env:
+          SUITE_NAME: ${{ matrix.name }}
+          CI_STEPS: |
+            Dependency installation|${{ steps.install.outcome }}
+            Linux full|${{ steps.linux.outcome }}
+            Windows smoke|${{ steps.windows.outcome }}
+            Windows CLI|${{ steps.cli.outcome }}
+        run: python .github/scripts/ci_summary.py "Pytest ($SUITE_NAME)" --junit "pytest-results.xml"
 
   python-ci:
     name: Python CI
@@ -223,6 +278,12 @@ jobs:
           PYTEST_RESULT: ${{ needs.pytest.result }}
         run: |
           set -euo pipefail
+          {
+            echo '## Python CI'
+            echo '| Change detection | Lint and dependencies | Pyright | Pytest |'
+            echo '| --- | --- | --- | --- |'
+            echo "| $CHANGES_RESULT | $LINT_RESULT | $TYPECHECK_RESULT | $PYTEST_RESULT |"
+          } >> "$GITHUB_STEP_SUMMARY"
           echo "changes=${CHANGES_RESULT} lint-and-deps=${LINT_RESULT} typecheck=${TYPECHECK_RESULT} pytest=${PYTEST_RESULT}"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "路径变更检测失败" >&2
