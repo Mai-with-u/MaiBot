@@ -27,12 +27,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Always execute the trusted script, even for tag/deletion/other-branch events.
           ref: main
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
       - name: Verify synchronization script
@@ -47,7 +47,7 @@ jobs:
         run: node .github/scripts/sync_cnb_mirror.cjs
       - name: Upload synchronization status
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: maibot-cnb-mirror-status
           path: cnb-sync-output/maibot.json
