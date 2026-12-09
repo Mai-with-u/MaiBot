@@ -1,0 +1,5 @@
+# Request review for frozen code and repository automation.
+/src/A_memorix/core/ @SengokuCola @DrSmoothl @BBleae @UnCLAS-Prommer
+/src/config/legacy_migration.py @SengokuCola @DrSmoothl @BBleae @UnCLAS-Prommer
+/.github/workflows/ @SengokuCola @DrSmoothl @BBleae @UnCLAS-Prommer
+/.github/scripts/ @SengokuCola @DrSmoothl @BBleae @UnCLAS-Prommer
