@@ -1275,7 +1275,9 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         """在检测到 @ 或提及时，强制下一轮思考绕过普通频率阈值。"""
 
         trigger_reason = "@消息" if is_at else "提及消息" if is_mentioned else "触发消息"
-        was_armed = self._arm_forced_turn_state(message_id=message.message_id, reason=trigger_reason)
+        was_armed = self._arm_forced_turn_state(
+            message_id=message.message_id, reason=trigger_reason, by_message=True
+        )
         self._message_turn_scheduler.reset_backoff()
 
         if was_armed:
@@ -1288,10 +1290,16 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             f"{self.log_prefix} 检测到{trigger_reason}，下一轮 Planner 将强制触发；消息编号={message.message_id}"
         )
 
-    def _arm_forced_turn_state(self, *, message_id: str, reason: str) -> bool:
+    def _arm_forced_turn_state(self, *, message_id: str, reason: str, by_message: bool = False) -> bool:
         """启用一次强制触发，并返回启用前是否已存在强制触发。"""
 
         was_armed = self._forced_turn_enabled
+        if was_armed and not by_message:
+            pending_messages = self.message_cache[self._last_processed_index :]
+            if self._find_forced_turn_message(pending_messages) is not None:
+                # 主动任务另有入队信号，待处理的 @ 仍负责当前消息批。
+                return was_armed
+
         self._forced_turn_enabled = True
         self._forced_turn_message_id = str(message_id or "")
         self._forced_turn_reason = str(reason or "")
