@@ -2512,7 +2512,14 @@ class MaisakaReasoningEngine:
                 else:
                     result = await self._runtime._tool_registry.invoke(invocation, execution_context)
             tool_ended_at = time.time()
-            if invocation.tool_name != "wait":
+            is_timed_reply_wait = (
+                result.success
+                and invocation.tool_name == "reply"
+                and not self.passive_replyer_enabled
+                and result.metadata.get("after_reply", "continue") == "wait"
+                and result.metadata.get("wait_seconds") is not None
+            )
+            if not reply_pause and invocation.tool_name != "wait" and not is_timed_reply_wait:
                 self._runtime._reset_consecutive_wait_count(f"tool:{invocation.tool_name}")
             if result.success and invocation.tool_name == "reply" and not self.passive_replyer_enabled:
                 self._turn_has_visible_reply = True

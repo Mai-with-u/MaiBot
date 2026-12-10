@@ -143,3 +143,61 @@ async def test_wait_seconds_and_validation():
     invocation.arguments = {"seconds": -1}
     with pytest.raises(ValueError):
         await handle_tool(cast(BuiltinToolRuntimeContext, ctx), cast(ToolInvocation, invocation))
+
+
+@pytest.mark.asyncio
+async def test_private_resume_wait_filters_self_messages_and_defers_running_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any
+
+    from src.maisaka.scenes.private.scheduling import PrivateTurnScheduler
+
+    monkeypatch.setattr(
+        "src.maisaka.turn_trigger.messages.get_online_bot_accounts",
+        lambda _platform: {"bot-1"},
+    )
+
+    def _make_message(user_id: str) -> Any:
+        return SimpleNamespace(
+            platform="qq",
+            message_info=SimpleNamespace(user_info=SimpleNamespace(user_id=user_id)),
+        )
+
+    runtime = SimpleNamespace(
+        _STATE_STOP="stop",
+        _STATE_WAIT="wait",
+        _agent_state="wait",
+        _pending_wait_started_at=None,
+        _message_turn_scheduled=False,
+        log_prefix="[private]",
+        message_cache=[_make_message("bot-1")],
+        _last_processed_index=0,
+        _has_forced_turn_trigger=Mock(return_value=False),
+        _get_pending_message_count=Mock(return_value=1),
+        _get_effective_reply_frequency=Mock(return_value=1.0),
+        _is_reply_frequency_silent=Mock(return_value=False),
+        _get_debounce_remaining_seconds=Mock(return_value=0.0),
+        _get_message_quiet_period_remaining_seconds=Mock(return_value=0.0),
+        _enter_running_state=Mock(),
+        _enter_stop_state=Mock(),
+        _fixed_message_debouncer=SimpleNamespace(consume=Mock()),
+        _cancel_wait_timeout_task=Mock(),
+        _update_stage_status=Mock(),
+        _enqueue_message_turn=Mock(),
+    )
+    scheduler = PrivateTurnScheduler(cast(Any, runtime))
+
+    scheduler.schedule_message_turn()
+    runtime._enter_running_state.assert_not_called()
+    runtime._cancel_wait_timeout_task.assert_not_called()
+    runtime._enqueue_message_turn.assert_not_called()
+
+    runtime.message_cache.append(_make_message("user-1"))
+    runtime._get_pending_message_count.return_value = 2
+    scheduler.schedule_message_turn()
+
+    assert runtime._agent_state == "wait"
+    runtime._enter_running_state.assert_not_called()
+    runtime._cancel_wait_timeout_task.assert_called_once_with()
+    runtime._enqueue_message_turn.assert_called_once_with()
