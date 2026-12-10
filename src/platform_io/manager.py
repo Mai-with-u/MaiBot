@@ -461,16 +461,8 @@ class PlatformIOManager:
                 )
                 return []
 
-        fallback_driver = self._legacy_send_drivers.get(route_key.platform)
-        if fallback_driver is not None:
-            descriptor = fallback_driver.descriptor
-            account_matches = descriptor.account_id is None or route_key.account_id in (None, descriptor.account_id)
-            scope_matches = descriptor.scope is None or route_key.scope in (None, descriptor.scope)
-            if account_matches and scope_matches and fallback_driver.driver_id not in seen_driver_ids:
-                drivers.append(fallback_driver)
-                return drivers
-
-        # 主动出站消息缺少 account_id 时，仅在该平台（及可选 scope）只有唯一发送路由时使用，多账号时拒绝猜测。
+        platform_bindings: List[RouteBinding] = []
+        distinct_routes: set[RouteKey] = set()
         if route_key.account_id is None:
             platform_bindings = [
                 binding
@@ -480,19 +472,30 @@ class PlatformIOManager:
                 and self._driver_registry.get(binding.driver_id) is not None
             ]
             distinct_routes = {binding.route_key for binding in platform_bindings}
-            if len(distinct_routes) == 1:
-                for binding in platform_bindings:
-                    driver = self._driver_registry.get(binding.driver_id)
-                    if driver is not None and driver.driver_id not in seen_driver_ids:
-                        drivers.append(driver)
-                        seen_driver_ids.add(driver.driver_id)
-                return drivers
             if len(distinct_routes) > 1:
                 logger.warning(
                     f"平台 {route_key.platform} 存在多个账号或作用域发送路由，缺少 account_id 时拒绝猜测: "
                     f"route={route_key}"
                 )
                 return []
+
+        fallback_driver = self._legacy_send_drivers.get(route_key.platform)
+        if fallback_driver is not None:
+            descriptor = fallback_driver.descriptor
+            account_matches = descriptor.account_id is None or route_key.account_id in (None, descriptor.account_id)
+            scope_matches = descriptor.scope is None or route_key.scope in (None, descriptor.scope)
+            if account_matches and scope_matches and fallback_driver.driver_id not in seen_driver_ids:
+                drivers.append(fallback_driver)
+                return drivers
+
+        # 主动出站消息缺少 account_id 时，仅在该平台（及可选 scope）只有唯一发送路由时使用。
+        if route_key.account_id is None and len(distinct_routes) == 1:
+            for binding in platform_bindings:
+                driver = self._driver_registry.get(binding.driver_id)
+                if driver is not None and driver.driver_id not in seen_driver_ids:
+                    drivers.append(driver)
+                    seen_driver_ids.add(driver.driver_id)
+            return drivers
 
         return drivers
 

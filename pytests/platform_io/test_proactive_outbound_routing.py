@@ -211,3 +211,52 @@ async def test_proactive_message_refuses_ambiguous_multi_account_platform_with_w
     assert driver_b.sent_messages == []
     assert any("拒绝猜测" in item for item in warnings)
     assert any("未找到可用发送驱动" in item for item in warnings)
+
+
+@pytest.mark.asyncio
+async def test_resolve_drivers_refuses_ambiguous_multi_route_even_when_legacy_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = PlatformIOManager()
+    driver_a = _DummyPluginSendDriver("gateway:qq:a", platform="qq", account_id="bot-a", scope="onebot")
+    broker.register_driver(driver_a)
+    broker.bind_send_route(
+        RouteBinding(
+            route_key=driver_a.descriptor.route_key,
+            driver_id=driver_a.driver_id,
+            driver_kind=driver_a.descriptor.kind,
+        )
+    )
+    single_route = RouteKey(platform="qq", account_id=None, scope=None)
+    assert broker.resolve_drivers(single_route) == [driver_a]
+
+    driver_b = _DummyPluginSendDriver("gateway:qq:b", platform="qq", account_id="bot-b", scope="official")
+    broker.register_driver(driver_b)
+    broker.bind_send_route(
+        RouteBinding(
+            route_key=driver_b.descriptor.route_key,
+            driver_id=driver_b.driver_id,
+            driver_kind=driver_b.descriptor.kind,
+        )
+    )
+    legacy = LegacyPlatformDriver(driver_id="legacy.send.qq", platform="qq")
+    broker.register_driver(legacy)
+    broker._legacy_send_drivers["qq"] = legacy
+    await broker.start()
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        platform_io_manager_module.logger,
+        "warning",
+        Mock(side_effect=lambda text: warnings.append(str(text))),
+    )
+    monkeypatch.setattr(chat_manager, "sessions", {})
+
+    assert broker.resolve_drivers(single_route) == []
+    msg = _build_proactive_group_message("proactive-multi-legacy", platform="qq", group_id="555666", account_id=None)
+    resolved_key = broker.resolve_outbound_route_key(msg)
+    batch = await broker.send_message(msg, resolved_key)
+    assert not batch.has_success
+    assert driver_a.sent_messages == []
+    assert driver_b.sent_messages == []
+    assert any("拒绝猜测" in item for item in warnings)
