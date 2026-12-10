@@ -210,15 +210,47 @@ class RPCClient:
         )
 
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_ms / 1000.0
+        encoded = self._codec.encode_envelope(envelope)
         future: asyncio.Future[Envelope] = loop.create_future()
         self._pending_requests[request_id] = future
+        send_completed = False
 
         try:
-            await connection.send_frame(self._codec.encode_envelope(envelope))
-            return await asyncio.wait_for(future, timeout=timeout_ms / 1000.0)
+            await asyncio.wait_for(
+                connection.send_frame(encoded),
+                timeout=max(0.0, deadline - loop.time()),
+            )
+            send_completed = True
+            return await asyncio.wait_for(
+                future,
+                timeout=max(0.0, deadline - loop.time()),
+            )
         except asyncio.TimeoutError:
+            self._pending_requests.pop(request_id, None)
+            if not send_completed:
+                if self._connection is connection:
+                    self._running = False
+                    self._connection = None
+                self._fail_pending_requests(
+                    ErrorCode.E_SHUTTING_DOWN,
+                    f"Host 发送超时，连接已关闭 ({timeout_ms}ms)",
+                )
+                with contextlib.suppress(Exception):
+                    await connection.close()
             raise RPCError(ErrorCode.E_TIMEOUT, f"请求 {method} 超时 ({timeout_ms}ms)") from None
+        except asyncio.CancelledError:
+            self._pending_requests.pop(request_id, None)
+            if not send_completed:
+                if self._connection is connection:
+                    self._running = False
+                    self._connection = None
+                self._fail_pending_requests(ErrorCode.E_SHUTTING_DOWN, "请求发送阶段被取消，连接已关闭")
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(connection.close())
+            raise
         except (ConnectionError, ConnectionClosed) as exc:
+            self._pending_requests.pop(request_id, None)
             if self._connection is connection:
                 self._running = False
                 self._connection = None
