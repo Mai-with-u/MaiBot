@@ -561,3 +561,60 @@ def test_v55_drops_retired_columns_and_preserves_identity(engine):
         assert sources[0]["person_id"] == "p0"
     with Session(engine) as session:
         assert len(get_individual_members(session, owner)) == 1
+
+
+def test_update_person_invalidates_registration_cache_for_all_merged_accounts(engine, monkeypatch):
+    from src.person_info import person_info as person_runtime
+    from src.webui.routers import person as router
+
+    @contextmanager
+    def isolated_session():
+        with Session(engine) as session:
+            yield session
+            session.commit()
+
+    monkeypatch.setattr(router, "get_db_session", isolated_session)
+    person_runtime.invalidate_known_person_cache()
+    try:
+        with Session(engine) as session:
+            people = add_people(session)
+            target = people[0].individual_id
+            merge_individuals(
+                session,
+                target_individual_id=target,
+                expected_members={person.person_id: person.individual_id for person in people[:2]},
+            )
+            session.commit()
+            individual = session.get(Individual, target)
+            assert individual is not None
+            old_profile = profile_of(individual)
+            unrelated_individual_id = people[2].individual_id
+
+        for pid, ind_id in (("p0", target), ("p1", target), ("p2", unrelated_individual_id)):
+            person_runtime._store_known_person(
+                pid,
+                person_runtime._KnownPersonSnapshot(
+                    nickname=f"nick-{pid}",
+                    person_name="人物0",
+                    individual_id=ind_id,
+                    know_times=1,
+                    know_since=1.0,
+                    last_know=1.0,
+                    cards={},
+                ),
+            )
+
+        request = router.PersonUpdateRequest(
+            expected_individual_id=target,
+            expected_profile=old_profile,
+            person_name="合并新名称",
+            is_known=False,
+        )
+        router.update_person("p1", request)
+
+        with person_runtime._known_person_cache_lock:
+            assert "p0" not in person_runtime._KNOWN_PERSON_CACHE
+            assert "p1" not in person_runtime._KNOWN_PERSON_CACHE
+            assert "p2" in person_runtime._KNOWN_PERSON_CACHE
+    finally:
+        person_runtime.invalidate_known_person_cache()

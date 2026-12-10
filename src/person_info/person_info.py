@@ -43,13 +43,26 @@ _KNOWN_PERSON_CACHE: OrderedDict[str, _KnownPersonSnapshot] = OrderedDict()
 _known_person_cache_lock = threading.Lock()
 
 
-def invalidate_known_person_cache(person_id: Optional[str] = None) -> None:
-    """使指定人物或全部已认识人物的内存注册缓存失效。"""
+def invalidate_known_person_cache(
+    person_id: Optional[str] = None,
+    *,
+    individual_id: Optional[str] = None,
+) -> None:
+    """使指定人物、同一自然人下全部合并账号或全部已认识人物的内存注册缓存失效。"""
     with _known_person_cache_lock:
-        if person_id is None:
+        if person_id is None and individual_id is None:
             _KNOWN_PERSON_CACHE.clear()
-        else:
+            return
+        if person_id is not None:
             _KNOWN_PERSON_CACHE.pop(person_id, None)
+        if individual_id is not None:
+            matched_ids = [
+                cached_person_id
+                for cached_person_id, snapshot in _KNOWN_PERSON_CACHE.items()
+                if snapshot.individual_id == individual_id
+            ]
+            for cached_person_id in matched_ids:
+                _KNOWN_PERSON_CACHE.pop(cached_person_id, None)
 
 
 def _group_cards_from_list(group_cardname_list: List[dict[str, str]]) -> Dict[str, str]:
@@ -539,6 +552,7 @@ class Person:
             last_known_time = datetime.fromtimestamp(self.last_know) if self.last_know else None
 
             saved_profile = self._loaded_individual_profile
+            updated_individual = False
             with get_db_session() as session:
                 session.execute(text("BEGIN IMMEDIATE"))
                 statement = select(PersonInfo).where(col(PersonInfo.person_id) == self.person_id).limit(1)
@@ -562,6 +576,7 @@ class Person:
                         individual.is_known = self.is_known
                         session.add(individual)
                         saved_profile = (individual.individual_id, individual.display_name, individual.is_known)
+                        updated_individual = True
                     record.know_counts = self.know_times
                     record.first_known_time = first_known_time
                     record.last_known_time = last_known_time
@@ -590,6 +605,8 @@ class Person:
                 self.individual_id = saved_profile[0]
                 self._loaded_individual_profile = saved_profile
             logger.debug(f"已同步用户 {self.person_id} 的信息到数据库")
+            if updated_individual:
+                invalidate_known_person_cache(individual_id=self.individual_id)
             _remember_known_person(self)
 
         except Exception as e:

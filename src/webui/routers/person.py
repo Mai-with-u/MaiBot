@@ -308,6 +308,7 @@ def update_person(
         if not update_data:
             raise HTTPException(status_code=400, detail="未提供任何需要更新的字段")
 
+        updated_individual_id: Optional[str] = None
         # 执行更新
         with get_db_session() as session:
             session.execute(text("BEGIN IMMEDIATE"))
@@ -320,6 +321,7 @@ def update_person(
                     individual
                 ):
                     raise HTTPException(status_code=409, detail="人物资料或归属已变化，请重新打开编辑窗口")
+                updated_individual_id = individual.individual_id
             if "person_name" in update_data:
                 if update_data["person_name"] is None or not update_data["person_name"].strip():
                     raise HTTPException(status_code=400, detail="人物名称不能为空")
@@ -334,7 +336,10 @@ def update_person(
             session.add(db_person)
             data = person_to_response(db_person)
 
-        invalidate_known_person_cache(person_id)
+        if updated_individual_id is not None:
+            invalidate_known_person_cache(person_id, individual_id=updated_individual_id)
+        else:
+            invalidate_known_person_cache(person_id)
         logger.info(f"人物信息已更新: {person_id}, 字段: {list(update_data.keys())}")
 
         return PersonUpdateResponse(success=True, message=f"成功更新 {len(update_data)} 个字段", data=data)
