@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Coroutine, Dict, List, Literal, Mapping, Set, Tuple, Type
+from typing import Any, Callable, ClassVar, Coroutine, Dict, List, Literal, Mapping, Set, Tuple, Type, TypeVar
 
 import asyncio
 import copy
@@ -29,6 +29,7 @@ from src.llm_models.payload_content.tool_option import ToolCall, ToolOption
 from src.plugin_runtime.provider_formats import ProviderFormats
 
 logger = get_logger("model_client_registry")
+ClientT = TypeVar("ClientT", bound="BaseClient")
 
 
 @dataclass
@@ -562,24 +563,24 @@ class ClientRegistry:
         ] = {}
         config_manager.register_reload_callback(self.clear_client_instance_cache)
 
-    def register_client_class(self, client_type: str) -> Callable[[Type[BaseClient]], Type[BaseClient]]:
+    def register_client_class(self, client_type: str) -> Callable[[Type[ClientT]], Type[ClientT]]:
         """注册主程序内置 API 客户端类。
 
         Args:
             client_type: 客户端类型标识。
 
         Returns:
-            Callable[[Type[BaseClient]], Type[BaseClient]]: 装饰器函数。
+            Callable[[Type[ClientT]], Type[ClientT]]: 装饰器函数。
         """
 
-        def decorator(cls: Type[BaseClient]) -> Type[BaseClient]:
+        def decorator(cls: Type[ClientT]) -> Type[ClientT]:
             """将内置客户端类注册到全局客户端注册表。
 
             Args:
                 cls: 待注册的客户端类。
 
             Returns:
-                Type[BaseClient]: 原始客户端类。
+                Type[ClientT]: 原始客户端类。
             """
             if not issubclass(cls, BaseClient):
                 raise TypeError(f"{cls.__name__} is not a subclass of BaseClient")

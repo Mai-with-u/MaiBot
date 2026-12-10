@@ -128,7 +128,9 @@ async def test_custom_registered_web_adapter_works_across_config_service_and_pro
     provider = WebSearchToolProvider(service, lambda: runtime_cfg, store=ToolResultStore())
 
     specs = {spec.name: spec for spec in await provider.list_tools()}
-    search_props = specs["web_search"].parameters_schema["properties"]
+    search_schema = specs["web_search"].parameters_schema
+    assert search_schema is not None
+    search_props = search_schema["properties"]
     assert search_props["query"]["maxLength"] == 64
     assert search_props["max_results"]["maximum"] == 7
     assert "region" in search_props

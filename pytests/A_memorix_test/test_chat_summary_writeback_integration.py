@@ -94,6 +94,9 @@ class _FakePlatformIOManager:
         del message
         return SimpleNamespace(platform="qq", account_id="bot-qq")
 
+    def resolve_outbound_route_key(self, message: Any) -> Any:
+        return self.build_route_key_from_message(message)
+
     async def send_message(self, message: Any, route_key: Any, metadata: Dict[str, Any]) -> Any:
         del message, metadata
         return SimpleNamespace(

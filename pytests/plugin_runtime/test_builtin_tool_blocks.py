@@ -45,8 +45,8 @@ def request(owner: str, **payload) -> Envelope:
 def supervisor(monkeypatch):
     supervisor = PluginRunnerSupervisor(plugin_dirs=[])
     supervisor._running = True
-    supervisor._runner_process = SimpleNamespace(returncode=None)
-    supervisor._rpc_server._connection = SimpleNamespace(is_closed=False)
+    monkeypatch.setattr(supervisor, "_runner_process", SimpleNamespace(returncode=None))
+    monkeypatch.setattr(supervisor._rpc_server, "_connection", SimpleNamespace(is_closed=False))
     manager = integration.PluginRuntimeManager()
     manager._third_party_supervisor = supervisor
     monkeypatch.setattr(integration, "_manager", manager)
@@ -91,6 +91,7 @@ async def test_tool_block_rules_scope_ownership_and_stable_routes(supervisor, mo
 
     rule = {"action": "set", "rule_id": "mute-wait", "tool_names": ["wait"]}
     denied = await change_rule(supervisor, "unprivileged", **rule, scope={"chat_type": "group"})
+    assert denied.error is not None
     assert denied.error["code"] == "E_CAPABILITY_DENIED"
     assert (await change_rule(supervisor, "first", **rule, scope={"platform": "QQ", "chat_type": "group"})).error is None
     assert (await change_rule(supervisor, "second", **rule, scope={"session_id": "chat-b"})).error is None
@@ -109,6 +110,7 @@ async def test_tool_block_rules_scope_ownership_and_stable_routes(supervisor, mo
 
     for invalid in ({}, {"session_id": "missing"}, {"chat_type": "unexpected"}):
         reply = await change_rule(supervisor, "first", **rule, scope=invalid)
+        assert reply.error is not None
         assert reply.error["code"] == "E_BAD_PAYLOAD"
     assert not await registry.has_tool("wait", qq_group)
 

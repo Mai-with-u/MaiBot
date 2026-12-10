@@ -3,6 +3,7 @@
 from glob import glob
 from html import escape
 from pathlib import Path
+from typing import Dict
 import argparse
 import os
 import xml.etree.ElementTree as ET
@@ -22,7 +23,7 @@ def main() -> None:
     missing_report = False
     if args.junit:
         files = sorted(glob(args.junit, recursive=True))
-        counts = dict.fromkeys(("passed", "failure", "error", "skipped"), 0)
+        counts: Dict[str, int] = dict.fromkeys(("passed", "failure", "error", "skipped"), 0)
         failed = []
         for path in files:
             for case in ET.parse(path).iter("testcase"):

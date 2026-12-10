@@ -323,10 +323,12 @@ async def test_asr_protocol_registry_and_custom_path_override(monkeypatch: pytes
         message = BytesParser(policy=default).parsebytes(
             f"Content-Type: {request.headers['Content-Type']}\r\n\r\n".encode() + request.content
         )
-        fields = {
-            part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
-            for part in message.iter_parts()
-        }
+        fields: Dict[str, bytes] = {}
+        for part in message.iter_parts():
+            name = part.get_param("name", header="content-disposition")
+            payload = part.get_payload(decode=True)
+            if isinstance(name, str) and isinstance(payload, bytes):
+                fields[name] = payload
         seen.append((request.url.path, fields))
         return httpx.Response(200, json={"text": "识别成功"})
 
