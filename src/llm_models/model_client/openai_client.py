@@ -602,14 +602,29 @@ def _extract_usage_record(usage: Any) -> UsageTuple | None:
     """
     if usage is None:
         return None
-    prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
-    # 用 None 哨兵区分「字段缺失」与「字段为 0」：StepFun 等供应商只在命中时返回缓存字段
-    reported_hit_tokens = getattr(usage, "prompt_cache_hit_tokens", None)
-    reported_miss_tokens = getattr(usage, "prompt_cache_miss_tokens", None)
-    prompt_tokens_details = getattr(usage, "prompt_tokens_details", None)
-    reported_cached_tokens = (
-        getattr(prompt_tokens_details, "cached_tokens", None) if prompt_tokens_details is not None else None
-    )
+    if isinstance(usage, Mapping):
+        prompt_tokens = usage.get("prompt_tokens", 0) or 0
+        reported_hit_tokens = usage.get("prompt_cache_hit_tokens")
+        reported_miss_tokens = usage.get("prompt_cache_miss_tokens")
+        prompt_tokens_details = usage.get("prompt_tokens_details")
+        reported_cached_tokens = (
+            prompt_tokens_details.get("cached_tokens")
+            if isinstance(prompt_tokens_details, Mapping)
+            else None
+        )
+        completion_tokens = usage.get("completion_tokens", 0) or 0
+        total_tokens = usage.get("total_tokens", 0) or 0
+    else:
+        prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
+        # 用 None 哨兵区分「字段缺失」与「字段为 0」：StepFun 等供应商只在命中时返回缓存字段
+        reported_hit_tokens = getattr(usage, "prompt_cache_hit_tokens", None)
+        reported_miss_tokens = getattr(usage, "prompt_cache_miss_tokens", None)
+        prompt_tokens_details = getattr(usage, "prompt_tokens_details", None)
+        reported_cached_tokens = (
+            getattr(prompt_tokens_details, "cached_tokens", None) if prompt_tokens_details is not None else None
+        )
+        completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+        total_tokens = getattr(usage, "total_tokens", 0) or 0
     prompt_cache_reported = (
         reported_hit_tokens is not None or reported_miss_tokens is not None or reported_cached_tokens is not None
     )
@@ -619,12 +634,41 @@ def _extract_usage_record(usage: Any) -> UsageTuple | None:
         prompt_cache_miss_tokens = max(prompt_tokens - prompt_cache_hit_tokens, 0)
     return (
         prompt_tokens,
-        getattr(usage, "completion_tokens", 0) or 0,
-        getattr(usage, "total_tokens", 0) or 0,
+        completion_tokens,
+        total_tokens,
         prompt_cache_hit_tokens,
         prompt_cache_miss_tokens,
         prompt_cache_reported,
     )
+
+
+def _extract_chat_completion_transcription_text(raw_response: Any) -> str | None:
+    """从 Chat Completions 音频转写响应中提取文本结果。"""
+
+    if not isinstance(raw_response, Mapping):
+        return None
+    choices = raw_response.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first_choice = choices[0]
+    if not isinstance(first_choice, Mapping):
+        return None
+    message = first_choice.get("message")
+    if not isinstance(message, Mapping):
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        text_parts: List[str] = []
+        for part in content:
+            if isinstance(part, Mapping):
+                text = part.get("text")
+                if isinstance(text, str):
+                    text_parts.append(text)
+        if text_parts:
+            return "".join(text_parts)
+    return None
 
 
 def _parse_tool_arguments(
@@ -2479,7 +2523,48 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             if asr_spec.send_model:
                 snapshot_kwargs["model"] = model_info.model_identifier
 
-            if asr_spec.use_sdk_transcriptions:
+            usage_record: UsageTuple | None = None
+            if asr_spec.request_format == "chat_completions_input_audio":
+                prepared_bytes = audio_file[1]
+                audio_format = "mp3" if file_name.lower().endswith(".mp3") else "wav"
+                mime_type = (
+                    audio_file[2]
+                    if len(audio_file) > 2 and isinstance(audio_file[2], str) and audio_file[2]
+                    else f"audio/{audio_format}"
+                )
+                encoded_audio = await asyncio.to_thread(lambda: base64.b64encode(prepared_bytes).decode("ascii"))
+                chat_body: Dict[str, Any] = dict(request_overrides.extra_body)
+                if asr_spec.send_model:
+                    chat_body["model"] = model_info.model_identifier
+                chat_body["messages"] = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": f"data:{mime_type};base64,{encoded_audio}",
+                                    "format": audio_format,
+                                },
+                            }
+                        ],
+                    }
+                ]
+                chat_options: RequestOptions = {}
+                if request_headers:
+                    chat_options["headers"] = request_headers
+                if request_overrides.extra_query:
+                    chat_options["params"] = request_overrides.extra_query
+                raw_response = await self.client.post(
+                    asr_spec.endpoint,
+                    cast_to=object,
+                    body=chat_body,
+                    options=chat_options,
+                )
+                transcription_text = _extract_chat_completion_transcription_text(raw_response)
+                if isinstance(raw_response, Mapping):
+                    usage_record = _extract_usage_record(raw_response.get("usage"))
+            elif asr_spec.use_sdk_transcriptions:
                 raw_response = await self.client.audio.transcriptions.create(
                     model=model_info.model_identifier,
                     file=audio_file,
@@ -2577,7 +2662,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             tool_calls=None,
             logical_turn_id=uuid4().hex,
             raw_data=raw_response,
-        ), None
+        ), usage_record
 
     def get_support_image_formats(self) -> List[str]:
         """获取支持的图片格式列表。

@@ -7,7 +7,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Tuple
+from typing import Any, Callable, Dict, List, Literal, Mapping, Tuple
 from urllib.parse import urlsplit
 
 from src.llm_models.openai_compat import (
@@ -16,7 +16,7 @@ from src.llm_models.openai_compat import (
     split_openai_request_overrides,
 )
 
-from .asr_audio import prepare_deepseek_audio
+from .asr_audio import prepare_chat_completions_audio, prepare_deepseek_audio
 from .image_embedding_protocols import (
     ARK_PROTOCOL,
     DASHSCOPE_PROTOCOL,
@@ -43,6 +43,7 @@ from .image_embedding_protocols import (
 __all__ = [
     "ARK_PROTOCOL",
     "ASR_ONLY_EXTRA_KEYS",
+    "CHAT_COMPLETIONS_ASR_PROTOCOL",
     "CHAT_DIALECT_EXTRA_KEYS",
     "CompatibleImageEmbeddingPreset",
     "DASHSCOPE_PROTOCOL",
@@ -124,6 +125,7 @@ REPLYER_METADATA_EXTRA_KEYS = frozenset({"prompt_profile"})
 
 OPENAI_ASR_PROTOCOL = "openai"
 DEEPSEEK_ASR_PROTOCOL = "deepseek"
+CHAT_COMPLETIONS_ASR_PROTOCOL = "chat_completions"
 
 OPENAI_TTS_PROTOCOL = "openai"
 DEEPSEEK_TTS_PROTOCOL = "deepseek"
@@ -363,6 +365,7 @@ class OpenAIAsrProtocolSpec:
     send_model: bool = True
     ensure_v1_prefix: bool = False
     use_sdk_transcriptions: bool = False
+    request_format: Literal["multipart", "chat_completions_input_audio"] = "multipart"
     matches_model: Callable[[str, str, str], bool] | None = None
     prepare_audio: Callable[[bytes, str], Tuple[str, bytes] | Tuple[str, bytes, str]] | None = None
 
@@ -376,6 +379,7 @@ class ResolvedAsrRequestSpec:
     operation: str
     send_model: bool
     use_sdk_transcriptions: bool
+    request_format: Literal["multipart", "chat_completions_input_audio"]
     prepare_audio: Callable[[bytes, str], Tuple[str, bytes] | Tuple[str, bytes, str]] | None
     remaining_extra_params: Dict[str, Any]
 
@@ -473,9 +477,24 @@ def resolve_openai_asr_request(
         operation=spec.operation,
         send_model=spec.send_model,
         use_sdk_transcriptions=use_sdk_transcriptions,
+        request_format=spec.request_format,
         prepare_audio=spec.prepare_audio,
         remaining_extra_params=extra,
     )
+
+
+def _matches_mimo_asr_model(base_url: str, model_type: str, model_identifier: str) -> bool:
+    """匹配小米 MiMo 官方或 `mimo-*-asr` 命名模型的语音识别协议。"""
+
+    if model_type != "asr":
+        return False
+    normalized_model = model_identifier.strip().lower()
+    if "asr" not in normalized_model:
+        return False
+    if normalized_model.startswith("mimo-"):
+        return True
+    parsed = _parse_base_url_host_path(base_url)
+    return parsed is not None and parsed[0] == "api.xiaomimimo.com"
 
 
 register_openai_asr_protocol(
@@ -488,6 +507,20 @@ register_openai_asr_protocol(
         use_sdk_transcriptions=False,
         matches_model=lambda _base, model_type, model_id: model_type == "asr" and model_id == "deepseek-asr",
         prepare_audio=lambda data, _model_type: prepare_deepseek_audio(data),
+    )
+)
+
+register_openai_asr_protocol(
+    OpenAIAsrProtocolSpec(
+        name=CHAT_COMPLETIONS_ASR_PROTOCOL,
+        endpoint_path="/chat/completions",
+        operation="chat.completions.audio_transcription",
+        send_model=True,
+        ensure_v1_prefix=False,
+        use_sdk_transcriptions=False,
+        request_format="chat_completions_input_audio",
+        matches_model=_matches_mimo_asr_model,
+        prepare_audio=lambda data, _model_type: prepare_chat_completions_audio(data),
     )
 )
 

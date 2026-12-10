@@ -26,11 +26,13 @@ from src.llm_models.model_client.openai_dialects import (
     _ASR_PROTOCOLS,
     _CHAT_DIALECTS,
     _TTS_PROTOCOLS,
+    CHAT_COMPLETIONS_ASR_PROTOCOL,
     OpenAIAsrProtocolSpec,
     OpenAITtsProtocolSpec,
     register_openai_asr_protocol,
     register_openai_tts_protocol,
     resolve_chat_dialect_options,
+    resolve_openai_asr_request,
     resolve_tts_official_base_url,
 )
 from src.llm_models.model_client.openai_responses_client import OpenAIResponsesClient
@@ -500,3 +502,33 @@ def test_compatible_image_embedding_preset_registry_returns_isolated_copy(
     first["nested"]["img"] = "mutated"
     second = resolve_compatible_image_embedding_input("https://embed.acme.test/v1")
     assert second == {"nested": {"img": "{base64}"}}
+
+
+def test_resolve_openai_asr_request_matches_mimo_and_preserves_chat_completions_format() -> None:
+    mimo_spec = resolve_openai_asr_request(
+        base_url="https://relay.example/v1",
+        model_type="asr",
+        model_identifier="mimo-v2.5-asr",
+        extra_params=None,
+    )
+    assert mimo_spec.protocol == CHAT_COMPLETIONS_ASR_PROTOCOL
+    assert mimo_spec.request_format == "chat_completions_input_audio"
+    assert mimo_spec.endpoint == "/chat/completions"
+
+    host_spec = resolve_openai_asr_request(
+        base_url="https://api.xiaomimimo.com/v1",
+        model_type="asr",
+        model_identifier="speech-asr-preview",
+        extra_params=None,
+    )
+    assert host_spec.protocol == CHAT_COMPLETIONS_ASR_PROTOCOL
+    assert host_spec.request_format == "chat_completions_input_audio"
+
+    default_spec = resolve_openai_asr_request(
+        base_url="https://api.openai.com/v1",
+        model_type="asr",
+        model_identifier="gpt-transcribe",
+        extra_params=None,
+    )
+    assert default_spec.protocol == "openai"
+    assert default_spec.request_format == "multipart"
