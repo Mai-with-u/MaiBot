@@ -856,14 +856,25 @@ class ChatBot:
             # 确保所有任务已启动
             await self._ensure_started()
 
-            if message_data["message_info"].get("group_info") is not None:
-                message_data["message_info"]["group_info"]["group_id"] = str(
-                    message_data["message_info"]["group_info"]["group_id"]
+            if not isinstance(message_data, dict):
+                logger.error(f"预处理消息失败: 入站消息必须为 dict，实际类型为 {type(message_data).__name__}")
+                return
+
+            message_info = message_data.get("message_info")
+            if not isinstance(message_info, dict):
+                keys_summary = sorted(str(key) for key in message_data.keys())
+                logger.error(
+                    "预处理消息失败: 入站消息缺少有效的 message_info 字典，"
+                    f"keys={keys_summary}, message_info_type={type(message_info).__name__}"
                 )
-            if message_data["message_info"].get("user_info") is not None:
-                message_data["message_info"]["user_info"]["user_id"] = str(
-                    message_data["message_info"]["user_info"]["user_id"]
-                )
+                return
+
+            group_info = message_info.get("group_info")
+            if isinstance(group_info, dict) and group_info.get("group_id") is not None:
+                group_info["group_id"] = str(group_info["group_id"])
+            user_info = message_info.get("user_info")
+            if isinstance(user_info, dict) and user_info.get("user_id") is not None:
+                user_info["user_id"] = str(user_info["user_id"])
             # print(message_data)
             # logger.debug(str(message_data))
             maim_raw_message = MessageBase.from_dict(message_data)
