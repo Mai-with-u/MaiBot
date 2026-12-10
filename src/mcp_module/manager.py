@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, FrozenSet, List, Optional, Tupl
 import asyncio
 
 from src.cli.console import console
+from src.common.logger import get_logger
 from src.common.startup_diagnostics import diagnostic_stage
 from src.core.tooling import (
     ToolExecutionResult,
@@ -55,6 +56,21 @@ BUILTIN_TOOL_NAMES = frozenset(
         "view_table",
     }
 )
+
+logger = get_logger("mcp_manager")
+
+
+def resolve_mcp_connect_timeout_seconds(
+    transport: str,
+    *,
+    http_timeout_seconds: float,
+    read_timeout_seconds: float,
+) -> float:
+    """计算 MCP 服务连接建立阶段的等待超时秒数。"""
+
+    if transport == "stdio":
+        return min(300.0, max(5.0, float(read_timeout_seconds)))
+    return min(60.0, max(5.0, float(http_timeout_seconds) + 5.0))
 
 
 class MCPManager:
@@ -158,10 +174,10 @@ class MCPManager:
                 discover_extended_features=self._discover_extended_features,
             )
             pending_connections.append(connection)
-            connect_timeout_seconds = (
-                min(60.0, max(5.0, config.http_timeout_seconds + 5.0))
-                if config.transport != "stdio"
-                else 30.0
+            connect_timeout_seconds = resolve_mcp_connect_timeout_seconds(
+                config.transport,
+                http_timeout_seconds=config.http_timeout_seconds,
+                read_timeout_seconds=config.read_timeout_seconds,
             )
             try:
                 success = await asyncio.wait_for(
@@ -183,7 +199,11 @@ class MCPManager:
             raise
         for config, connection, success in connection_results:
             if not success:
-                self._connection_errors[config.name] = connection.last_error or "连接失败"
+                error_detail = connection.last_error or "连接失败"
+                self._connection_errors[config.name] = error_detail
+                logger.warning(
+                    f"MCP 服务器连接失败: name={config.name} transport={config.transport} error={error_detail}"
+                )
                 continue
 
             self._connections[config.name] = connection
