@@ -616,6 +616,14 @@ class MaisakaReasoningEngine:
 
         if self.passive_replyer_enabled:
             logger.warning(f"{self._runtime.log_prefix} Planner 未返回正文或工具调用，不启动回复")
+        else:
+            content_preview = " ".join(planner_content.split())
+            if len(content_preview) > 120:
+                content_preview = f"{content_preview[:119]}…"
+            logger.warning(
+                f"{self._runtime.log_prefix} 本轮 Planner 未返回工具调用: "
+                f"content_preview={content_preview!r}"
+            )
         self._end_planner_no_tool_cycle(
             planner_extra_lines,
             status_line="状态：已结束本轮思考",

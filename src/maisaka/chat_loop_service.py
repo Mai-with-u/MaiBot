@@ -28,6 +28,7 @@ from src.llm_models.model_client.base_client import (
     client_supports_reasoning_continuation,
 )
 from src.llm_models.payload_content.context_item import (
+    AssistantMessageItem,
     CONTEXT_ITEM_SCHEMA_VERSION,
     ContextItem,
     ContextItemBuilder,
@@ -1048,6 +1049,15 @@ class MaisakaChatLoopService:
             lines.append(notice)
         return (" " if get_locale() == "en-US" else "").join(lines)
 
+    def _should_strip_assistant_messages(self, *, request_kind: str) -> bool:
+        """判断是否在非被动回复 Planner 请求前移除历史纯文本助手分析消息。"""
+
+        return (
+            request_kind == "planner"
+            and global_config.capabilities.strip_assistant_messages
+            and self._get_chat_prompt_name() not in {"planner_passive_group", "planner_passive_private"}
+        )
+
     @defer_context_image_encoding(_select_built_request_items)
     def _build_request_messages(
         self,
@@ -1055,6 +1065,7 @@ class MaisakaChatLoopService:
         *,
         enable_visual_message: bool,
         include_day_boundary_time_messages: bool = False,
+        strip_assistant_messages: bool = False,
         history_sections: Optional[Dict[str, str]] = None,
         deferred_tools_reminder: str = "",
         injected_user_messages: Sequence[str] | None = None,
@@ -1121,6 +1132,19 @@ class MaisakaChatLoopService:
         previous_context_timestamp: datetime | None = None
         deferred_boundary_timestamps: List[datetime] = []
         history_context_items: List[ContextItem] = []
+        tool_turn_ids: set[str] = set()
+        stripped_turn_ids: set[str] = set()
+        if strip_assistant_messages:
+            for msg in selected_history:
+                if not isinstance(msg, ModelOutputContextMessage):
+                    continue
+                turn_id = msg.output_item.meta.logical_turn_id
+                if not turn_id:
+                    continue
+                if isinstance(msg.output_item, FunctionCallItem):
+                    tool_turn_ids.add(turn_id)
+                elif isinstance(msg.output_item, AssistantMessageItem):
+                    stripped_turn_ids.add(turn_id)
         for msg in selected_history:
             context_items = build_context_items_from_history_entry(
                 msg,
@@ -1128,6 +1152,17 @@ class MaisakaChatLoopService:
                 limit_emoji_size=True,
                 max_image_side=IMAGE_QUALITY_MAX_SIDE[global_config.visual.image_quality],
             )
+            if strip_assistant_messages:
+                context_items = [
+                    item
+                    for item in context_items
+                    if not isinstance(item, AssistantMessageItem)
+                    and not (
+                        isinstance(item, ReasoningItem)
+                        and item.meta.logical_turn_id in stripped_turn_ids
+                        and item.meta.logical_turn_id not in tool_turn_ids
+                    )
+                ]
             if not context_items:
                 continue
 
@@ -1360,6 +1395,7 @@ class MaisakaChatLoopService:
             selected_history,
             enable_visual_message=enable_visual_message,
             include_day_boundary_time_messages=request_kind == "planner",
+            strip_assistant_messages=self._should_strip_assistant_messages(request_kind=request_kind),
             history_sections=history_sections,
             deferred_tools_reminder=deferred_tools_reminder,
             injected_user_messages=injected_user_messages,

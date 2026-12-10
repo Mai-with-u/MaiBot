@@ -1070,6 +1070,20 @@ class CapabilitiesConfig(ConfigBase):
     )
     """搜索后立刻将工具强制注入tool列表，会破坏缓存"""
 
+    strip_assistant_messages: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "移除历史纯文本分析",
+                "en_US": "Strip assistant text messages",
+                "ja_JP": "履歴のテキスト分析を除外",
+            },
+            "x-widget": "switch",
+            "advanced": True,
+        },
+    )
+    """仅在非被动回复的 Planner 中生效：发送请求前过滤历史中的纯文本助手分析消息（保留工具调用链），缓解部分模型受历史纯文本分析影响而不调用工具的问题。"""
+
     tool_result_condense: bool = Field(
         default=False,
         json_schema_extra={

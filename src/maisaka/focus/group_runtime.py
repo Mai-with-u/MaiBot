@@ -738,6 +738,14 @@ class FocusGroupRuntime:
                 event_type="planner.progress",
                 active_tool_call_id=response.tool_calls[0].call_id if response.tool_calls else "",
             )
+            if not response.tool_calls:
+                content_preview = " ".join((response.content or "").split())
+                if len(content_preview) > 120:
+                    content_preview = f"{content_preview[:119]}…"
+                logger.warning(
+                    f"Focus Planner 本轮未返回工具调用: scope={self.scope_id} "
+                    f"content_preview={content_preview!r}"
+                )
             monitor_tools, paused = await self._execute_tools(response, batch, generation)
             if self._sent:
                 self.entries.extend(self._sent)
