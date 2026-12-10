@@ -21,7 +21,7 @@ from jsonschema import ValidationError, validate
 
 if TYPE_CHECKING:
     from .model_client.base_client import APIResponse, ResponseRequest
-    from .payload_content.context_item import ContextContentPart, ContextItemMeta, ModelOutputItem
+    from .payload_content.context_item import ContextContentPart, ContextItem, ContextItemMeta, ModelOutputItem
     from .payload_content.tool_option import ToolOption
 
 
@@ -382,6 +382,63 @@ def recover_text_tool_calls(
     return tuple(output) if changed else items
 
 
+def _extract_tool_search_discovered_options(context_items: Sequence[ContextItem]) -> List[ToolOption]:
+    """从当前上下文里成功且已加载的 tool_search 结果中提取临时可用工具定义。"""
+
+    from .payload_content.context_item import FunctionCallItem, FunctionCallOutputItem
+    from .payload_content.tool_option import ToolOption
+
+    tool_search_call_ids = {
+        item.tool_call.call_id
+        for item in context_items
+        if isinstance(item, FunctionCallItem)
+        and item.tool_call.func_name == "tool_search"
+        and item.tool_call.call_id
+    }
+    if not tool_search_call_ids:
+        return []
+
+    discovered_by_name: Dict[str, ToolOption] = {}
+    for item in context_items:
+        if not isinstance(item, FunctionCallOutputItem):
+            continue
+        if not item.success or item.call_id not in tool_search_call_ids:
+            continue
+        if item.tool_name and item.tool_name != "tool_search":
+            continue
+        try:
+            payload = json.loads(item.output)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(payload, dict) or payload.get("status") != "loaded":
+            continue
+        raw_tools = payload.get("tools")
+        if not isinstance(raw_tools, list):
+            continue
+        for entry in raw_tools:
+            if not isinstance(entry, dict):
+                continue
+            raw_name = entry.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            name = raw_name.strip()
+            raw_params = entry.get("parameters")
+            if raw_params is None:
+                schema: Dict[str, Any] = {"type": "object", "properties": {}}
+            elif isinstance(raw_params, dict) and raw_params.get("type") == "object":
+                schema = raw_params
+            else:
+                continue
+            raw_desc = entry.get("description")
+            description = raw_desc.strip() if isinstance(raw_desc, str) and raw_desc.strip() else name
+            discovered_by_name[name] = ToolOption(
+                name=name,
+                description=description,
+                parameters_schema_override=schema,
+            )
+    return list(discovered_by_name.values())
+
+
 def normalize_text_tool_response(response: APIResponse, request: ResponseRequest) -> None:
     """统一响应入口；同步解析由调用方放入线程池执行，不改 Provider 原始诊断数据。"""
 
@@ -393,8 +450,14 @@ def normalize_text_tool_response(response: APIResponse, request: ResponseRequest
         item.tool_call.call_id if isinstance(item, FunctionCallItem) else item.call_id
         for item in request.context_items if isinstance(item, (FunctionCallItem, FunctionCallOutputItem))
     ]
+    effective_tools: List[ToolOption] = list(request.tool_options or ())
+    top_level_names = {tool.name for tool in effective_tools}
+    if "tool_search" in top_level_names:
+        for discovered in _extract_tool_search_discovered_options(request.context_items):
+            if discovered.name not in top_level_names:
+                effective_tools.append(discovered)
     output = recover_text_tool_calls(
-        response.output_items, request.tool_options or [], request.logical_turn_id,
+        response.output_items, effective_tools, request.logical_turn_id,
         tool_choice=request.tool_choice, occupied_call_ids=occupied_ids,
     )
     if output is response.output_items:
