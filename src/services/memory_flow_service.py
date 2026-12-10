@@ -36,6 +36,15 @@ logger = get_logger("memory_flow_service")
 _CHAT_SUMMARY_STATE_LIMIT = 512
 
 
+def _format_raw_response_preview(raw: str, max_chars: int = 200) -> str:
+    """将模型原始输出折叠为单行并截断，便于诊断 JSON 提取失败。"""
+
+    collapsed = " ".join(str(raw or "").split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return f"{collapsed[:max_chars]}..."
+
+
 def _read_person_fact_reclassify_state(state_path: Path) -> Dict[str, Any]:
     if not state_path.exists():
         return {}
@@ -482,21 +491,26 @@ class PersonFactWritebackService:
             response_result = await self._extractor.generate_response(prompt)
         except Exception as exc:
             raise RuntimeError("人物事实提取模型调用失败") from exc
-        return self._parse_fact_items(response_result.response)
+        model_name = response_result.model_name.strip()
+        return self._parse_fact_items(response_result.response, model_name=model_name)
 
     @staticmethod
-    def _parse_fact_items(raw: str) -> List[Any]:
+    def _parse_fact_items(raw: str, *, model_name: str = "") -> List[Any]:
         """解析提取结果，同时兼容字符串数组格式。"""
 
+        model_tag = f"model={model_name}, " if model_name else ""
         text = str(raw or "").strip()
         if not text:
-            raise ValueError("人物事实提取响应为空")
+            raise ValueError(f"人物事实提取响应为空 ({model_tag}preview='')")
+        preview = _format_raw_response_preview(text)
         try:
             payload = parse_llm_json(text, repair=True)
         except Exception as exc:
-            raise ValueError("人物事实提取响应不是有效 JSON") from exc
+            raise ValueError(f"人物事实提取响应不是有效 JSON ({model_tag}preview={preview!r})") from exc
         if not isinstance(payload, list):
-            raise ValueError("人物事实提取响应必须为数组")
+            raise ValueError(f"人物事实提取响应必须为数组 ({model_tag}preview={preview!r})")
+        if not payload:
+            return []
         items: List[Any] = []
         seen = set()
         for raw_item in payload:
@@ -505,6 +519,10 @@ class PersonFactWritebackService:
                 continue
             seen.add(fact)
             items.append(raw_item if isinstance(raw_item, dict) else fact)
+        if not items:
+            raise ValueError(
+                f"人物事实提取数组无有效条目 ({model_tag}raw_count={len(payload)}, preview={preview!r})"
+            )
         return items[:5]
 
     @staticmethod
