@@ -2,7 +2,7 @@
 
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Sequence, TypedDict, cast
 
@@ -13,7 +13,7 @@ from rich.console import RenderableType
 
 from src.chat.message_receive.chat_manager import chat_manager
 
-from src.common.data_models.llm_service_data_models import LLMGenerationOptions
+from src.common.data_models.llm_service_data_models import LLMGenerationOptions, LLMResponseResult
 from src.common.data_models.message_component_data_model import AtComponent, ImageComponent
 from src.common.i18n import get_locale
 from src.common.logger import get_logger
@@ -22,7 +22,11 @@ from src.common.utils.utils_config import ChatConfigUtils
 from src.common.utils.system_utils import is_bot_self
 from src.config.config import global_config
 from src.core.tooling import ToolAvailabilityContext, ToolRegistry
-from src.llm_models.model_client.base_client import BaseClient, GenerationAttempt
+from src.llm_models.model_client.base_client import (
+    BaseClient,
+    GenerationAttempt,
+    client_supports_reasoning_continuation,
+)
 from src.llm_models.payload_content.context_item import (
     CONTEXT_ITEM_SCHEMA_VERSION,
     ContextItem,
@@ -31,6 +35,7 @@ from src.llm_models.payload_content.context_item import (
     FunctionCallOutputItem,
     ModelOutputItem,
     ProviderActivityItem,
+    ReasoningItem,
     RoleType,
     UserMessageItem,
     bind_output_items_to_turn,
@@ -1210,6 +1215,107 @@ class MaisakaChatLoopService:
                     f"请求上下文中的 function call 缺少前置 user/function output 锚点: call_id={item.tool_call.call_id}"
                 )
 
+    @staticmethod
+    def _is_reasoning_only_planner_response(generation_result: LLMResponseResult) -> bool:
+        """判断 Planner 响应是否仅包含内部推理且未产出任何正文或工具调用。"""
+
+        has_reasoning = any(isinstance(item, ReasoningItem) for item in generation_result.output_items)
+        has_visible_text = bool(get_response_text(generation_result.output_items).strip())
+        has_tool_calls = bool(get_response_tool_calls(generation_result.output_items))
+        return has_reasoning and not has_visible_text and not has_tool_calls
+
+    async def _recover_reasoning_only_planner_response(
+        self,
+        *,
+        llm_chat: Any,
+        request_messages: List[ContextItem],
+        generation_result: LLMResponseResult,
+        generation_options: LLMGenerationOptions,
+        supports_reasoning_continuation: bool,
+    ) -> tuple[LLMResponseResult, List[ContextItem]]:
+        """当 Planner 仅返回推理内容时，执行至多一次同上下文续写或显式行动提示重试。"""
+
+        trace_status = (
+            generation_result.generation_trace.status
+            if generation_result.generation_trace is not None
+            else None
+        )
+        can_continue_in_place = supports_reasoning_continuation and (
+            trace_status is None or trace_status == "completed"
+        )
+        if can_continue_in_place:
+            followup_messages = [*request_messages, *generation_result.output_items]
+            mode = "continuation"
+            followup_purpose = "planner.reasoning_continuation"
+        else:
+            retry_prompt = (
+                "上一轮请求只返回了内部推理内容，未输出任何可用回复或工具调用。"
+                "请立即给出明确决策，并调用相应工具或返回明确动作结果，不要仅输出思考过程。"
+            )
+            followup_messages = [
+                *request_messages,
+                ContextItemBuilder().set_role(RoleType.User).add_text_content(retry_prompt).build(),
+            ]
+            mode = "retry"
+            followup_purpose = "planner.reasoning_retry"
+
+        reasoning_preview = " ".join(get_response_reasoning(generation_result.output_items).split())
+        if len(reasoning_preview) > 200:
+            reasoning_preview = f"{reasoning_preview[:199]}…"
+        model_name = generation_result.model_name.strip() or (generation_options.model_name or "").strip()
+        logger.warning(
+            "Planner 仅返回推理内容，将执行单次恢复: "
+            f"session={self._session_id} mode={mode} model={model_name or 'unknown'} "
+            f"reasoning={reasoning_preview!r}"
+        )
+
+        def followup_context_factory(_client: BaseClient) -> List[ContextItem]:
+            del _client
+            return followup_messages
+
+        followup_options = replace(
+            generation_options,
+            model_name=generation_result.model_name.strip() or generation_options.model_name,
+        )
+        followup_result = await llm_chat.generate_response_with_context(
+            context_factory=followup_context_factory,
+            options=followup_options,
+        )
+        followup_result.prompt_tokens += generation_result.prompt_tokens
+        followup_result.completion_tokens += generation_result.completion_tokens
+        followup_result.total_tokens += generation_result.total_tokens
+        followup_result.prompt_cache_hit_tokens += generation_result.prompt_cache_hit_tokens
+        followup_result.prompt_cache_miss_tokens += generation_result.prompt_cache_miss_tokens
+        followup_result.prompt_cache_reported = (
+            generation_result.prompt_cache_reported or followup_result.prompt_cache_reported
+        )
+        followup_result.generation_attempts = (
+            *(
+                replace(attempt, workflow_purpose="planner.reasoning_initial")
+                for attempt in generation_result.generation_attempts
+            ),
+            *(
+                replace(attempt, workflow_purpose=followup_purpose)
+                for attempt in followup_result.generation_attempts
+            ),
+        )
+
+        has_visible_text = bool(get_response_text(followup_result.output_items).strip())
+        has_tool_calls = bool(get_response_tool_calls(followup_result.output_items))
+        if self._is_reasoning_only_planner_response(followup_result) or (
+            not has_visible_text and not has_tool_calls
+        ):
+            logger.warning(
+                "Planner 单次恢复后仍无有效行动或可见输出: "
+                f"session={self._session_id} mode={mode} model={followup_result.model_name.strip() or model_name or 'unknown'}"
+            )
+        else:
+            logger.info(
+                "Planner 推理恢复成功: "
+                f"session={self._session_id} mode={mode} tool_calls={len(get_response_tool_calls(followup_result.output_items))}"
+            )
+        return followup_result, followup_messages
+
     async def chat_loop_step(
         self,
         chat_history: List[LLMContextMessage],
@@ -1269,17 +1375,20 @@ class MaisakaChatLoopService:
                 max_image_num=global_config.visual.max_image_num,
             )
 
-        def context_factory(_client: BaseClient) -> List[ContextItem]:
+        supports_reasoning_continuation = False
+
+        def context_factory(client: BaseClient) -> List[ContextItem]:
             """返回当前轮次已经构建好的请求 Context Items。
 
             Args:
-                _client: 当前模型客户端；此处不依赖客户端能力。
+                client: 当前模型客户端，用于判定是否支持同上下文推理续写。
 
             Returns:
                 List[ContextItem]: 已经构建好的 Context Items。
             """
 
-            del _client
+            nonlocal supports_reasoning_continuation
+            supports_reasoning_continuation = client_supports_reasoning_continuation(client)
             return built_messages
 
         availability_context = ToolAvailabilityContext(
@@ -1427,18 +1536,32 @@ class MaisakaChatLoopService:
             llm_chat = self._get_llm_chat_client(request_kind)
             if private_screen_items and on_private_screen is not None:
                 on_private_screen()
+            generation_options = LLMGenerationOptions(
+                tool_options=all_tools if all_tools else None,
+                response_format=response_format,
+                interrupt_flag=self._interrupt_flag,
+                force_stream_mode=request_kind == "planner" and (
+                    self._is_group_chat is False or global_config.chat.reply_timing.planner_message_steering
+                ),
+            )
             with suppress_request_snapshots() if private_screen_items else nullcontext():
                 generation_result = await llm_chat.generate_response_with_context(
                     context_factory=context_factory,
-                    options=LLMGenerationOptions(
-                        tool_options=all_tools if all_tools else None,
-                        response_format=response_format,
-                        interrupt_flag=self._interrupt_flag,
-                        force_stream_mode=request_kind == "planner" and (
-                            self._is_group_chat is False or global_config.chat.reply_timing.planner_message_steering
-                        ),
-                    ),
+                    options=generation_options,
                 )
+                is_interrupted = self._interrupt_flag is not None and self._interrupt_flag.is_set()
+                if (
+                    request_kind == "planner"
+                    and not is_interrupted
+                    and self._is_reasoning_only_planner_response(generation_result)
+                ):
+                    generation_result, built_messages = await self._recover_reasoning_only_planner_response(
+                        llm_chat=llm_chat,
+                        request_messages=built_messages,
+                        generation_result=generation_result,
+                        generation_options=generation_options,
+                        supports_reasoning_continuation=supports_reasoning_continuation,
+                    )
         private_reply_snapshot = None
         if private_screen_items and generation_result.request_snapshot is not None:
             screen_ids = {item.meta.item_id for item in private_screen_items}
