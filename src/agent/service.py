@@ -198,6 +198,7 @@ class AgentService:
 
     async def stop(self) -> None:
         self._closing = True
+        self._wake.set()
         try:
             # 按依赖逆序清理；前一步失败时仍执行后续清理，异常继续向上传播。
             async with AsyncExitStack() as cleanup:
@@ -263,7 +264,8 @@ class AgentService:
             agent.register_scope_turn(scope_key, resolved_token)
         try:
             await agent.run_batch(scope_key, batch)
-            self.error = ""
+            if not self.paused:
+                self.error = ""
             await self.persist()
         except AgentCapacityDeferredError:
             # 远端会话容量因并发竞态暂时满额：批次尚未从 inbox 认领，静默留队等待空闲名额，绝不暂停全局队列。
@@ -275,7 +277,8 @@ class AgentService:
             await self.persist()
         except AgentTurnError as exc:
             turn_error = str(exc)
-            self.error = turn_error
+            if not self.paused:
+                self.error = turn_error
             logger.exception("Agent 本轮执行失败，等待后续请求，不重发原任务")
             await self.persist()
             from .messaging import report_failure
@@ -303,13 +306,15 @@ class AgentService:
         while True:
             try:
                 self._wake.clear()
+                if self._closing:
+                    return
                 agent = self.require_agent()
                 if self.paused:
                     await self._wake.wait()
                     continue
 
                 max_concurrent = agent.effective_max_concurrent_turns
-                while not self.paused and len(self._active_turns) < max_concurrent:
+                while not self.paused and not self._closing and len(self._active_turns) < max_concurrent:
                     selected = agent.select_next_runnable_batch(
                         busy_scopes=set(self._active_turns),
                         excluded_scopes=set(self._resetting_scopes),
@@ -572,7 +577,7 @@ class AgentService:
             "paused": self.paused,
             "error": "" if is_scoped else self.error,
             "agent_state": agent.state if agent is not None else "stopped",
-            "session_scope": self.config.session_scope,
+            "session_scope": "shared" if self.config.connection == "dsh_desktop" else self.config.session_scope,
             "permission_policy": self.config.acp_permission_policy,
             "max_concurrent_turns": agent.effective_max_concurrent_turns
             if agent is not None
@@ -596,7 +601,7 @@ class AgentService:
             own_session = own_sessions[0] if own_sessions else None
             base["external_session_id"] = own_session["external_session_id"] if own_session is not None else None
             base["error"] = own_session["last_error"] if own_session is not None else ""
-            base["active_turns_count"] = len(tracked["active_tasks"])
+            base["active_turns_count"] = 1 if tracked["active_tasks"] else 0
             if own_session is not None:
                 base["agent_state"] = own_session["state"]
             elif tracked["active_tasks"]:

@@ -1,6 +1,6 @@
 # DSH / ACP 连接
 
-独立 Agent 和实验性外接 Planner 共用 `[agent]` 的连接设置。模型、凭据及 ACP 会话由外部 Agent 管理。外部程序需要支持 ACP v1 和 HTTP MCP；恢复已保存的会话还需要 `session/resume`。
+独立 Agent 和实验性外接 Planner 共用 `[agent]` 的连接设置。模型、凭据及 ACP 会话由外部 Agent 管理。外部程序需要支持 ACP v1；远程连接（配置了 `acp_remote_cwd`）要求对端支持 HTTP MCP，本机连接在未声明 HTTP MCP 时会自动回退到内置 stdio↔HTTP 桥接。恢复已保存的会话优先使用 `session/resume`，独立 Agent 在对端仅声明 `loadSession` 时也可通过 `session/load` 恢复（具体恢复能力取决于连接方式与使用场景）。
 
 ## 本机 dsh CLI
 
@@ -108,7 +108,7 @@ Desktop 重启后桥接端口和令牌可能改变，需要更新隧道和 manif
 任务观测与单点生命周期控制：
 
 - 普通聊天调用 `agent_status` 时仅返回自身聊天的在途任务、本聊天排队序号、已耗时与最近工具活动，不暴露其他聊天信息；`per_chat` 模式下同时返回自身会话的 ACP 计划步骤，`shared` / `dsh_desktop` 模式下共享会话的计划与思考仅在 WebUI Dashboard 展示。
-- 聊天侧和 WebUI 均支持按任务或按会话精准取消（`agent_cancel` / `POST /api/webui/agent/cancel`）以及重置单个聊天流的外部 ACP 会话（`agent_reset_session` / `POST /api/webui/agent/sessions/reset`），不影响其他并发聊天的运行。
+- 聊天侧和 WebUI 均支持按任务或按会话精准取消（`agent_cancel` / `POST /api/webui/agent/cancel`）以及重置会话（`agent_reset_session` / `POST /api/webui/agent/sessions/reset`），不影响其他并发聊天的运行；其中普通聊天仅在实际启用按聊天隔离（`per_chat` 且非 `dsh_desktop`）时可重置自身会话，共享会话请由 WebUI 执行重置。
 
 ## 权限审批、动态会话控制与跨 Agent 协议兼容
 

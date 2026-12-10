@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { type AgentApi, type AgentEventsResponse } from '@/lib/agent-api'
+import { type AgentApi, type AgentEventsResponse, type AgentSessionSummary } from '@/lib/agent-api'
 
 import { AgentWorkspace } from '../AgentWorkspace'
 
@@ -259,7 +259,9 @@ describe('AgentWorkspace', () => {
     expect(screen.getByText('交叉核对')).toBeInTheDocument()
     expect(screen.getByText('web_fetch')).toBeInTheDocument()
     expect(screen.getByText('正在对比两篇论文的实验口径')).toBeInTheDocument()
-    expect(screen.getByText('chat.agent.tokensBadge 4,200')).toBeInTheDocument()
+    expect(
+      screen.getByText(`chat.agent.tokensBadge ${(4200).toLocaleString()}`)
+    ).toBeInTheDocument()
 
     // 取消运行中的单任务
     const cancelButton = screen.getByRole('button', { name: 'chat.agent.cancelTask 群聊 Alpha' })
@@ -646,5 +648,181 @@ describe('AgentWorkspace', () => {
       )
     })
     expect(screen.queryByLabelText('模型')).not.toBeInTheDocument()
+  })
+
+  it('keeps chat B permissions enabled while chat A mode change is pending and guards drafts when a target session disappears', async () => {
+    const modeDeferred: { resolve?: (value: unknown) => void } = {}
+    let currentSessions: AgentSessionSummary[] = [
+      {
+        scope_key: 'chat_a',
+        chat_id: 'chat_a',
+        chat_name: '群聊 Alpha',
+        external_session_id: 'ext-a',
+        state: 'thinking',
+        active_task_ids: ['t-a'],
+        queued_count: 0,
+        started_at: 1,
+        elapsed_sec: 119.6,
+        last_activity_at: 2,
+        active_tool: null,
+        last_tool: null,
+        plan: [],
+        modes: {
+          current_mode_id: 'custom_hidden',
+          available_modes: [
+            { id: 'code', name: 'Code' },
+            { id: 'plan', name: 'Plan' },
+          ],
+        },
+        config_options: [],
+        stop_reason: null,
+        last_error: '',
+      },
+      {
+        scope_key: 'chat_b',
+        chat_id: 'chat_b',
+        chat_name: '私聊 Beta',
+        external_session_id: 'ext-b',
+        state: 'tool',
+        active_task_ids: ['t-b'],
+        queued_count: 0,
+        started_at: 1,
+        elapsed_sec: 5,
+        last_activity_at: 2,
+        active_tool: 'run_shell',
+        last_tool: 'run_shell',
+        plan: [],
+        modes: null,
+        config_options: [],
+        stop_reason: null,
+        last_error: '',
+      },
+    ]
+
+    const api = makeMockApi()
+    api.events = vi.fn().mockImplementation(async () => ({
+      events: [],
+      state: 'thinking',
+      error: '',
+      backend: 'acp',
+      pending: true,
+      queued: [],
+      history_generation: 'gen-pr2627',
+      history_base_index: 0,
+      history_next_index: 0,
+      history_reset: false,
+      session_scope: 'per_chat',
+      permission_policy: 'approval_required',
+      max_concurrent_turns: 2,
+      active_turns_count: 2,
+      sessions: currentSessions,
+      active_tasks: [
+        {
+          task_id: 't-a',
+          scope_key: 'chat_a',
+          chat_id: 'chat_a',
+          chat_name: '群聊 Alpha',
+          summary: 'A',
+          status: 'running',
+          created_at: 1,
+          started_at: 1,
+          finished_at: null,
+          elapsed_sec: 119.6,
+          external_session_id: 'ext-a',
+          active_tool: null,
+          last_tool: null,
+          tool_calls_count: 0,
+          error: '',
+        },
+      ],
+      queued_tasks: [],
+      recent_tasks: [],
+      pending_permissions: [
+        {
+          request_id: 'perm-b',
+          scope_key: 'chat_b',
+          chat_id: 'chat_b',
+          chat_name: '私聊 Beta',
+          session_id: 'ext-b',
+          tool_call_id: 'call-b',
+          tool_kind: 'execute',
+          title: 'Run shell',
+          detail: 'echo hi',
+          changed_paths: [],
+          paths_unknown: false,
+          within_workspace: true,
+          options: [{ option_id: 'opt-allow', kind: 'allow_once', name: 'Allow once' }],
+          created_at: 1,
+          waiting_sec: 1,
+        },
+      ],
+    }))
+    api.setSessionMode = vi.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          modeDeferred.resolve = resolve
+        })
+    )
+
+    render(<AgentWorkspace api={api} titleKey="sidebar.menu.agent" />)
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /群聊 Alpha/ })).toBeInTheDocument()
+    })
+
+    // 119.6s 应四舍五入进位为 2m0s 而不是 1m60s
+    expect(screen.getByText('2m0s')).toBeInTheDocument()
+
+    // 选中群聊 Alpha，未在列表中的 current_mode_id 也应正常显示
+    fireEvent.click(screen.getByRole('tab', { name: /群聊 Alpha/ }))
+    const modeSelect = screen.getByLabelText('chat.agent.sessionMode') as HTMLSelectElement
+    expect(modeSelect.value).toBe('custom_hidden')
+
+    // 发起慢模式切换（挂起 actionBusy），同时切到全部会话点击聊 B 的审批按钮应仍可用
+    fireEvent.change(modeSelect, { target: { value: 'plan' } })
+    fireEvent.click(screen.getByRole('tab', { name: 'chat.agent.allSessions' }))
+    const allowBtn = screen.getByRole('button', { name: /chat\.agent\.allowOnce/ })
+    expect(allowBtn).not.toBeDisabled()
+    fireEvent.click(allowBtn)
+    await waitFor(() => {
+      expect(api.respondPermission).toHaveBeenCalledWith('perm-b', 'allow_once', 'opt-allow')
+    })
+
+    // 结束模式切换
+    modeDeferred.resolve?.({
+      updated: true,
+      scope_key: 'chat_a',
+      chat_id: 'chat_a',
+      chat_name: '群聊 Alpha',
+      session_id: 'ext-a',
+      mode_id: 'plan',
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'chat.agent.pause' })).not.toBeDisabled()
+    })
+
+    // 在群聊 Alpha 输入草稿，随后另一窗口重置群聊 Alpha 使其在下一次轮询中消失
+    fireEvent.click(screen.getByRole('tab', { name: /群聊 Alpha/ }))
+    const input = screen.getByLabelText('chat.agent.message') as HTMLInputElement
+    fireEvent.change(input, { target: { value: '发给群A的草稿' } })
+    currentSessions = currentSessions.filter((s) => s.scope_key !== 'chat_a')
+
+    await waitFor(
+      () => {
+        expect(screen.getByText(/原目标会话（群聊 Alpha）已消失/)).toBeInTheDocument()
+      },
+      { timeout: 3000 }
+    )
+    expect(input.value).toBe('发给群A的草稿')
+    const sendBtn = screen.getByRole('button', { name: 'chat.agent.send' })
+    expect(sendBtn).toBeDisabled()
+    expect(api.message).not.toHaveBeenCalled()
+
+    // 用户点击“确认改发至当前目标”后方可显式发送
+    fireEvent.click(screen.getByRole('button', { name: '确认改发至当前目标' }))
+    expect(sendBtn).not.toBeDisabled()
+    fireEvent.click(sendBtn)
+    await waitFor(() => {
+      expect(api.message).toHaveBeenCalledWith('发给群A的草稿', '')
+    })
   })
 })

@@ -11,6 +11,7 @@ from urllib import error as urllib_error
 from urllib import request as urllib_request
 
 import json
+import math
 import os
 import sys
 import threading
@@ -199,7 +200,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     token = os.environ.get(ENV_BRIDGE_TOKEN, "").strip()
     raw_timeout = os.environ.get(ENV_BRIDGE_TIMEOUT, "60").strip()
     try:
-        timeout = max(1.0, float(raw_timeout))
+        parsed_timeout = float(raw_timeout)
+        timeout = max(1.0, parsed_timeout) if math.isfinite(parsed_timeout) else 60.0
     except ValueError:
         timeout = 60.0
     return run_bridge(url=url, token=token, timeout=timeout)

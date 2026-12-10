@@ -30,19 +30,28 @@ _SECRET_KEY_ALT = (
     r"x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token"
     r"|client[_-]?secret|secret|password|passwd|token"
 )
+_QUOTED_SECRET_KEY_ALT = rf"authorization|{_SECRET_KEY_ALT}"
 _SENSITIVE_JSON_KEY_RE = re.compile(rf"^(?:authorization|{_SECRET_KEY_ALT})$", re.IGNORECASE)
 _STDERR_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _STDERR_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=/]+", re.IGNORECASE)
-_STDERR_BASIC_AUTH_RE = re.compile(r"\bAuthorization:\s*Basic\s+\S+", re.IGNORECASE)
+_AUTH_TOKEN_OR_PARAM = (
+    r'(?:[A-Za-z0-9._-]+\s*=\s*(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;}\])]+)'
+    r'|[^\s"\',;}\])]+)'
+)
+_STDERR_AUTH_HEADER_RE = re.compile(
+    rf"(?i)(\bauthorization\s*[:=]\s*)(?!Bearer\s+\[redacted\](?=$|[\s,;}}\]\)]))(?!\[redacted\](?=$|[\s,;}}\]\)]))"
+    rf"(?:[A-Za-z][A-Za-z0-9._-]{{0,31}}[ \t]+)?"
+    rf"{_AUTH_TOKEN_OR_PARAM}(?:[ \t]*,[ \t]*{_AUTH_TOKEN_OR_PARAM})*"
+)
 _STDERR_API_KEY_RE = re.compile(r'\bx-api-key:\s*[^\s"\']+', re.IGNORECASE)
 _STDERR_ESCAPED_D_SECRET_RE = re.compile(
-    rf'(?i)((?:\\")?(?:{_SECRET_KEY_ALT})(?:\\")?\s*[:=]\s*\\")((?:\\\\|\\[^"\\]|[^"\\])*)(\\"|"|$)'
+    rf'(?i)((?:\\")?(?:{_QUOTED_SECRET_KEY_ALT})(?:\\")?\s*[:=]\s*\\")((?:\\\\|\\[^"\\]|[^"\\])*)(\\"|"|$)'
 )
 _STDERR_ESCAPED_S_SECRET_RE = re.compile(
-    rf"(?i)((?:\\')?(?:{_SECRET_KEY_ALT})(?:\\')?\s*[:=]\s*\\')((?:\\\\|\\[^'\\]|[^'\\])*)(\\'|'|$)"
+    rf"(?i)((?:\\')?(?:{_QUOTED_SECRET_KEY_ALT})(?:\\')?\s*[:=]\s*\\')((?:\\\\|\\[^'\\]|[^'\\])*)(\\'|'|$)"
 )
-_STDERR_QUOTED_D_SECRET_RE = re.compile(rf'(?i)("?(?:{_SECRET_KEY_ALT})"?\s*[:=]\s*")((?:\\.|[^"\\])*)(?:"|$)')
-_STDERR_QUOTED_S_SECRET_RE = re.compile(rf"(?i)('?(?:{_SECRET_KEY_ALT})'?\s*[:=]\s*')((?:\\.|[^'\\])*)(?:'|$)")
+_STDERR_QUOTED_D_SECRET_RE = re.compile(rf'(?i)("?(?:{_QUOTED_SECRET_KEY_ALT})"?\s*[:=]\s*")((?:\\.|[^"\\])*)(?:"|$)')
+_STDERR_QUOTED_S_SECRET_RE = re.compile(rf"(?i)('?(?:{_QUOTED_SECRET_KEY_ALT})'?\s*[:=]\s*')((?:\\.|[^'\\])*)(?:'|$)")
 _STDERR_UNQUOTED_SECRET_RE = re.compile(rf'(?i)(["\']?(?:{_SECRET_KEY_ALT})["\']?\s*[:=]\s*)([^\s"\',;}}{{&]+)')
 _STDERR_STRUCTURED_KEY_PREFIX_RE = re.compile(
     rf'(?i)(?:\\"|["\'])?\s*(?:authorization|{_SECRET_KEY_ALT})\s*(?:\\"|["\'])?\s*[:=]\s*(?=[{{\[])'
@@ -377,7 +386,7 @@ def _sanitize_stderr_fragment(
     cleaned = _STDERR_QUOTED_D_SECRET_RE.sub(r'\1[redacted]"', cleaned)
     cleaned = _STDERR_QUOTED_S_SECRET_RE.sub(r"\1[redacted]'", cleaned)
     cleaned = _STDERR_BEARER_RE.sub("Bearer [redacted]", cleaned)
-    cleaned = _STDERR_BASIC_AUTH_RE.sub("Authorization: Basic [redacted]", cleaned)
+    cleaned = _STDERR_AUTH_HEADER_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _STDERR_API_KEY_RE.sub("x-api-key: [redacted]", cleaned)
     cleaned = _STDERR_UNQUOTED_SECRET_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _STDERR_SECRET_TOKEN_RE.sub("[redacted]", cleaned)
@@ -1157,8 +1166,9 @@ class ACPConnection:
             if not line:
                 raise ConnectionError("dsh Desktop 桥接拒绝了连接，请重启 Desktop 后重试。")
             reply = json.loads(line)
-            if not isinstance(reply, dict) or not reply.get("ok"):
-                raise PermissionError(f"dsh Desktop 桥接鉴权失败：{reply.get('error', '未知错误')}")
+            if not isinstance(reply, dict) or (reply.get("authenticated") is not True and reply.get("ok") is not True):
+                err_msg = reply.get("error", "未知错误") if isinstance(reply, dict) else "未知错误"
+                raise PermissionError(f"dsh Desktop 桥接鉴权失败：{err_msg}")
         except BaseException:
             writer.close()
             await writer.wait_closed()
@@ -1188,28 +1198,42 @@ class ACPConnection:
         if self.failure is not None:
             raise self.failure
 
-        async def _write_locked() -> None:
-            async with self._write_lock:
-                if self.stdin is None or self._closing:
-                    raise RuntimeError("ACP 连接未启动或正在关闭")
-                if self.failure is not None:
-                    raise self.failure
-                effective_payload = before_write() if before_write is not None else payload
-                if effective_payload is None:
-                    return
-                data = (json.dumps(effective_payload, ensure_ascii=False) + "\n").encode("utf-8")
-                self.stdin.write(data)
-                await self.stdin.drain()
-
-        effective_timeout = self._write_timeout if timeout is None else timeout
-        if not math.isfinite(effective_timeout) or effective_timeout <= 0:
+        if timeout is None or not math.isfinite(timeout):
             effective_timeout = self._write_timeout
+        elif timeout <= 0:
+            raise ACPWriteTimeoutError("ACP 写入超时")
+        else:
+            effective_timeout = timeout
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + effective_timeout
+        # 区分取得写锁前的排队超时与写出字节后的背压超时：未写出任何字节时不使共享传输失效。
         try:
-            await asyncio.wait_for(_write_locked(), effective_timeout)
+            await asyncio.wait_for(self._write_lock.acquire(), max(0.0, deadline - loop.time()))
         except asyncio.TimeoutError:
-            err = ACPWriteTimeoutError("ACP stdin 写入超时，对端可能已停止读取管道")
-            self._fail_transport(err)
-            raise err from None
+            raise ACPWriteTimeoutError("ACP 写入锁等待超时") from None
+
+        try:
+            if self.stdin is None or self._closing:
+                raise RuntimeError("ACP 连接未启动或正在关闭")
+            if self.failure is not None:
+                raise self.failure
+            effective_payload = before_write() if before_write is not None else payload
+            if effective_payload is None:
+                return
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise ACPWriteTimeoutError("ACP 写入锁等待超时")
+            data = (json.dumps(effective_payload, ensure_ascii=False) + "\n").encode("utf-8")
+            self.stdin.write(data)
+            try:
+                await asyncio.wait_for(self.stdin.drain(), remaining)
+            except asyncio.TimeoutError:
+                err = ACPWriteTimeoutError("ACP stdin 写入超时，对端可能已停止读取管道")
+                self._fail_transport(err)
+                raise err from None
+        finally:
+            self._write_lock.release()
 
     async def request_with_seq(
         self,
@@ -1228,11 +1252,13 @@ class ACPConnection:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout if timeout is not None else None
         try:
-            send_timeout = (
-                min(self._write_timeout, max(0.05, deadline - loop.time()))
-                if deadline is not None
-                else self._write_timeout
-            )
+            if deadline is not None:
+                remaining_send = deadline - loop.time()
+                if remaining_send <= 0:
+                    raise asyncio.TimeoutError()
+                send_timeout = min(self._write_timeout, remaining_send)
+            else:
+                send_timeout = self._write_timeout
             await self.send(
                 {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
                 timeout=send_timeout,
@@ -1247,6 +1273,8 @@ class ACPConnection:
             self._pending.pop(request_id, None)
             self._pending_response_seq.pop(request_id, None)
             self._pending_response_hooks.pop(request_id, None)
+            if future.done() and not future.cancelled():
+                _ = future.exception()
 
     async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         result, _resp_seq = await self.request_with_seq(method, params, timeout)
@@ -1490,6 +1518,7 @@ class ACPConnection:
 
                 pgid = self._process_pgid
                 group_alive = False
+                killpg_failed = False
                 try:
                     # 无论父进程是否已提前退出，均按启动时记录的进程组清理可能残留的 MCP 后代进程。
                     os.killpg(pgid, signal.SIGTERM)
@@ -1498,6 +1527,7 @@ class ACPConnection:
                     group_alive = False
                 except (PermissionError, OSError):
                     group_alive = False
+                    killpg_failed = True
                 if group_alive:
                     if self.process.returncode is None:
                         with contextlib.suppress(asyncio.TimeoutError):
@@ -1507,9 +1537,18 @@ class ACPConnection:
                         await asyncio.sleep(min(max(timeout, 0.05), 0.3))
                     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                         os.killpg(pgid, signal.SIGKILL)
+                if (killpg_failed or self.process.returncode is None) and self.process.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        self.process.terminate()
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self.process.wait(), min(max(timeout, 0.1), 1.0))
+                    if self.process.returncode is None:
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            self.process.kill()
             if self.process.returncode is None:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self.process.wait(), max(timeout, 2.0))
+        process_still_alive = self.process is not None and self.process.returncode is None
         for task in (self._reader, self._stderr):
             if task is not None:
                 task.cancel()
@@ -1519,3 +1558,5 @@ class ACPConnection:
                     pass
                 except Exception:
                     logger.warning("ACP 后台读取任务关闭时返回异常", exc_info=True)
+        if process_still_alive:
+            raise RuntimeError(f"ACP 子进程退出未确认: pid={self._process_pid}")

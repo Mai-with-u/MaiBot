@@ -106,9 +106,10 @@ function mergeTextEvents(events: AgentEvent[]): AgentEvent[] {
 
 function formatElapsed(seconds: number | null): string {
   if (seconds === null || Number.isNaN(seconds)) return ''
-  if (seconds < 60) return `${Math.round(seconds)}s`
-  const mins = Math.floor(seconds / 60)
-  const rem = Math.round(seconds % 60)
+  const total = Math.round(seconds)
+  if (total < 60) return `${total}s`
+  const mins = Math.floor(total / 60)
+  const rem = total % 60
   return `${mins}m${rem}s`
 }
 
@@ -308,6 +309,8 @@ function AgentHistory({
   onUpdateSessions,
   effectiveScope,
   onSelectScope,
+  onResetScope,
+  onCancelSubmitted,
 }: {
   submitted: AgentEvent[]
   api: AgentApi
@@ -316,6 +319,8 @@ function AgentHistory({
   onUpdateSessions: Dispatch<SetStateAction<AgentSessionSummary[]>>
   effectiveScope: string
   onSelectScope: (scopeKey: string) => void
+  onResetScope: (scopeKey: string) => void
+  onCancelSubmitted: (taskId: string) => void
 }) {
   const { t } = useTranslation()
   const [events, setEvents] = useState<AgentEvent[]>([])
@@ -332,6 +337,7 @@ function AgentHistory({
   const [state, setState] = useState('idle')
   const [pending, setPending] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
+  const [busyPermissionIds, setBusyPermissionIds] = useState<ReadonlySet<string>>(() => new Set())
   const scroll = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({})
@@ -532,6 +538,9 @@ function AgentHistory({
     setActionBusy(true)
     try {
       const res = await api.cancel({ taskId, scopeKey })
+      if (taskId) {
+        onCancelSubmitted(taskId)
+      }
       if (res.session_detached) {
         setActionNotice('取消请求未获外部 Agent 确认，已摘除原会话绑定，后续将开启新会话。')
       } else if (res.acknowledged === false) {
@@ -552,9 +561,7 @@ function AgentHistory({
     try {
       await api.resetSession(scopeKey)
       setError('')
-      if (effectiveScope === scopeKey) {
-        onSelectScope(ALL_SCOPES)
-      }
+      onResetScope(scopeKey)
     } catch (cause) {
       setError(String(cause))
     } finally {
@@ -567,7 +574,11 @@ function AgentHistory({
     decision: AgentPermissionDecision,
     optionId?: string
   ) => {
-    setActionBusy(true)
+    setBusyPermissionIds((current) => {
+      const next = new Set(current)
+      next.add(requestId)
+      return next
+    })
     try {
       await api.respondPermission(requestId, decision, optionId ?? '')
       setPendingPermissions((current) =>
@@ -578,7 +589,11 @@ function AgentHistory({
     } catch (cause) {
       setActionNotice(String(cause))
     } finally {
-      setActionBusy(false)
+      setBusyPermissionIds((current) => {
+        const next = new Set(current)
+        next.delete(requestId)
+        return next
+      })
     }
   }
 
@@ -806,7 +821,7 @@ function AgentHistory({
         <div className="bg-muted/10 space-y-2 border-b px-5 py-3">
           <AgentPermissionCards
             permissions={scopedPermissions}
-            disabled={actionBusy}
+            busyRequestIds={busyPermissionIds}
             resolveScopeLabel={(scopeKey, chatName) => resolveScopeLabel(scopeKey, chatName, t)}
             onRespond={(requestId, decision, optionId) =>
               void handleRespondPermission(requestId, decision, optionId)
@@ -1017,12 +1032,13 @@ function AgentHistory({
               </article>
             )
           })}
-          {pending && state !== 'paused' && (
-            <div className="text-muted-foreground flex items-center gap-2 pl-6 text-sm">
-              <span aria-hidden="true" className="bg-primary size-1.5 animate-pulse rounded-full" />
-              {t('chat.agent.running')}
-            </div>
-          )}
+          {(effectiveScope === ALL_SCOPES ? pending : scopedActiveTasks.length > 0) &&
+            state !== 'paused' && (
+              <div className="text-muted-foreground flex items-center gap-2 pl-6 text-sm">
+                <span aria-hidden="true" className="bg-primary size-1.5 animate-pulse rounded-full" />
+                {t('chat.agent.running')}
+              </div>
+            )}
         </div>
       </div>
     </div>
@@ -1038,15 +1054,68 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
   const [submitted, setSubmitted] = useState<AgentEvent[]>([])
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
   const [selectedScope, setSelectedScope] = useState(ALL_SCOPES)
+  const [staleDraftTarget, setStaleDraftTarget] = useState<{
+    scopeKey: string
+    label: string
+  } | null>(null)
+  const textRef = useRef(text)
+  const sessionsRef = useRef(sessions)
+  const selectedScopeRef = useRef(selectedScope)
+  useEffect(() => {
+    textRef.current = text
+    sessionsRef.current = sessions
+    selectedScopeRef.current = selectedScope
+  }, [text, sessions, selectedScope])
 
-  const handleSessionsChange = useCallback((nextSessions: AgentSessionSummary[]) => {
-    setSessions(nextSessions)
-    setSelectedScope((current) =>
-      current === ALL_SCOPES || nextSessions.some((session) => session.scope_key === current)
-        ? current
-        : ALL_SCOPES
-    )
+  const markDraftStaleIfNeeded = useCallback((lostScope: string) => {
+    if (
+      lostScope === ALL_SCOPES ||
+      lostScope === SHARED_SCOPE ||
+      lostScope === DIRECT_SCOPE ||
+      !textRef.current.trim()
+    ) {
+      return
+    }
+    const prevSession = sessionsRef.current.find((session) => session.scope_key === lostScope)
+    const label = prevSession?.chat_name || lostScope
+    setStaleDraftTarget({ scopeKey: lostScope, label })
   }, [])
+
+  const handleSelectScope = useCallback((scopeKey: string) => {
+    selectedScopeRef.current = scopeKey
+    setSelectedScope(scopeKey)
+    setStaleDraftTarget(null)
+    setError('')
+  }, [])
+
+  const handleResetScope = useCallback(
+    (scopeKey: string) => {
+      if (selectedScopeRef.current === scopeKey) {
+        markDraftStaleIfNeeded(scopeKey)
+        setSelectedScope(ALL_SCOPES)
+      }
+    },
+    [markDraftStaleIfNeeded]
+  )
+
+  const handleCancelSubmitted = useCallback((taskId: string) => {
+    setSubmitted((current) => current.filter((item) => item.id !== taskId))
+  }, [])
+
+  const handleSessionsChange = useCallback(
+    (nextSessions: AgentSessionSummary[]) => {
+      const currentScope = selectedScopeRef.current
+      if (
+        currentScope !== ALL_SCOPES &&
+        !nextSessions.some((session) => session.scope_key === currentScope)
+      ) {
+        markDraftStaleIfNeeded(currentScope)
+        setSelectedScope(ALL_SCOPES)
+      }
+      setSessions(nextSessions)
+    },
+    [markDraftStaleIfNeeded]
+  )
 
   const effectiveScope = useMemo(
     () =>
@@ -1075,13 +1144,34 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
         onSessionsChange={handleSessionsChange}
         onUpdateSessions={setSessions}
         effectiveScope={effectiveScope}
-        onSelectScope={setSelectedScope}
+        onSelectScope={handleSelectScope}
+        onResetScope={handleResetScope}
+        onCancelSubmitted={handleCancelSubmitted}
       />
+      {staleDraftTarget && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 border-t border-amber-500/30 bg-amber-500/5 px-4 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <span className="min-w-0 flex-1">
+            原目标会话（{staleDraftTarget.label}）已消失，草稿已保留。请重新选择目标会话，或确认改发至当前目标。
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-6 px-2 text-xs"
+            onClick={() => setStaleDraftTarget(null)}
+          >
+            确认改发至当前目标
+          </Button>
+        </div>
+      )}
       <form
         className="flex gap-2 border-t p-4"
         onSubmit={async (event) => {
           event.preventDefault()
-          if (!text.trim() || busy) return
+          if (!text.trim() || busy || staleDraftTarget !== null) return
           setBusy(true)
           setError('')
           try {
@@ -1101,6 +1191,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
               },
             ])
             setText('')
+            setStaleDraftTarget(null)
           } catch (cause) {
             setError(String(cause))
           } finally {
@@ -1110,12 +1201,19 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
       >
         <Input
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => {
+            const nextText = event.target.value
+            textRef.current = nextText
+            setText(nextText)
+            if (!nextText.trim()) {
+              setStaleDraftTarget(null)
+            }
+          }}
           disabled={busy}
           placeholder={t(messageKey)}
           aria-label={t(messageKey)}
         />
-        <Button type="submit" disabled={busy || !text.trim()}>
+        <Button type="submit" disabled={busy || !text.trim() || staleDraftTarget !== null}>
           <Send aria-hidden="true" className="mr-1.5 size-4" />
           {t('chat.agent.send')}
         </Button>

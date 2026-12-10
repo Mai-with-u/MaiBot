@@ -2397,3 +2397,152 @@ async def test_r7_queued_cancel_save_race_keeps_sibling_and_close_timeout_blocks
         assert prompt_sids4[1] != prompt_sids4[0]
     finally:
         await svc4.stop()
+
+
+@pytest.mark.asyncio
+async def test_pr2627_service_fault_pause_shutdown_dispatch_and_pre_prompt_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #2627 评审回归：并发成功回合不清除故障暂停原因、stop 关停后不再派发、认领后发 prompt 前取消按 cancelled 收口、Desktop 有效作用域。"""
+    # 1. Major #11: 聊天 A 异常触发故障暂停，并发聊天 B 正常完成后不得清空 service.error，确保 resume_after_error 可恢复
+    svc = _make_service(
+        tmp_path,
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat", max_concurrent_turns=2),
+    )
+    b_started = asyncio.Event()
+    release_b = asyncio.Event()
+
+    async def _fault_pause_handler(
+        _conn: Any,
+        sid: str,
+        prompt: List[Dict[str, Any]],
+        _cancel_ev: asyncio.Event,
+    ) -> Dict[str, Any]:
+        text = " ".join(str(p.get("text", "")) for p in prompt)
+        if "TASK_B" in text:
+            b_started.set()
+            await asyncio.wait_for(release_b.wait(), timeout=2.0)
+            return {"stopReason": "end_turn"}
+        raise RuntimeError("transport exploded on A")
+
+    _install_fake_transport(monkeypatch, prompt_handler=_fault_pause_handler)
+    await svc._reload()
+    try:
+        ag = svc.require_agent()
+        await ag.enqueue("TASK_B", reply_to="chat_b")
+        await asyncio.wait_for(b_started.wait(), timeout=2.0)
+        await ag.enqueue("TASK_A", reply_to="chat_a")
+        for _ in range(100):
+            if svc.paused and svc.error:
+                break
+            await asyncio.sleep(0.01)
+        assert svc.paused is True
+        assert "transport exploded on A" in svc.error
+        release_b.set()
+        for _ in range(100):
+            if "chat_b" not in svc._active_turns:
+                break
+            await asyncio.sleep(0.01)
+        # B 成功后故障暂停原因必须保留，新用户输入可正常触发 resume_after_error
+        assert svc.paused is True
+        assert "transport exploded on A" in svc.error
+        await svc.resume_after_error()
+        assert svc.paused is False
+    finally:
+        await svc.stop()
+
+    # 2. Major #12: stop() 设置 _closing 后，先结束的回合唤醒调度器不得再派发排队任务
+    svc2 = _make_service(
+        tmp_path / "s2",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat", max_concurrent_turns=2),
+    )
+    started_s2: List[str] = []
+    both_running = asyncio.Event()
+    allow_c2_exit = asyncio.Event()
+
+    async def _shutdown_handler(
+        _conn: Any,
+        _sid: str,
+        prompt: List[Dict[str, Any]],
+        cancel_ev: asyncio.Event,
+    ) -> Dict[str, Any]:
+        text = " ".join(str(p.get("text", "")) for p in prompt)
+        if "TURN_1" in text:
+            started_s2.append("TURN_1")
+            if len(started_s2) >= 2:
+                both_running.set()
+            await asyncio.wait_for(cancel_ev.wait(), timeout=2.0)
+            return {"stopReason": "cancelled"}
+        if "TURN_2" in text:
+            started_s2.append("TURN_2")
+            if len(started_s2) >= 2:
+                both_running.set()
+            await asyncio.wait_for(cancel_ev.wait(), timeout=2.0)
+            await asyncio.wait_for(allow_c2_exit.wait(), timeout=2.0)
+            return {"stopReason": "cancelled"}
+        started_s2.append("TURN_3_SHOULD_STAY_QUEUED")
+        return {"stopReason": "end_turn"}
+
+    _install_fake_transport(monkeypatch, prompt_handler=_shutdown_handler)
+    await svc2._reload()
+    try:
+        ag2 = svc2.require_agent()
+        await ag2.enqueue("TURN_1", reply_to="chat_1")
+        await ag2.enqueue("TURN_2", reply_to="chat_2")
+        await asyncio.wait_for(both_running.wait(), timeout=2.0)
+        # 第三个聊天入队，因并发上限 2 暂留在 inbox
+        await ag2.enqueue("TURN_3", reply_to="chat_3")
+        stop_task = asyncio.create_task(svc2.stop())
+        # 让 TURN_1 先完成并触发 _wake.set()，同时 TURN_2 仍在收尾
+        await asyncio.sleep(0.05)
+        allow_c2_exit.set()
+        await asyncio.wait_for(stop_task, timeout=3.0)
+        assert "TURN_3_SHOULD_STAY_QUEUED" not in started_s2
+    finally:
+        if svc2.agent is not None:
+            await svc2.stop()
+
+    # 3. Major #5: 认领后在 save()/history.append() 阶段收到取消，应清除 pending_turns 并标为 cancelled
+    svc3 = _make_service(tmp_path / "s3", monkeypatch, AgentConfig(enabled=True, session_scope="per_chat"))
+    _install_fake_transport(monkeypatch)
+    await svc3._reload()
+    try:
+        ag3 = svc3.require_agent()
+        orig_save = ag3.save
+        save_entered = asyncio.Event()
+        release_save = asyncio.Event()
+        intercept_once = {"armed": True}
+
+        async def _slow_save() -> None:
+            if intercept_once["armed"] and "chat_pre" in ag3.pending_turns:
+                intercept_once["armed"] = False
+                save_entered.set()
+                await release_save.wait()
+            await orig_save()
+
+        monkeypatch.setattr(ag3, "save", _slow_save)
+        tid = await ag3.enqueue("PRE_PROMPT_CANCEL", reply_to="chat_pre")
+        await asyncio.wait_for(save_entered.wait(), timeout=2.0)
+        cancel_res = await svc3.cancel_task(task_id=tid, scope_key="chat_pre")
+        assert cancel_res["cancelled"] is True
+        release_save.set()
+        for _ in range(100):
+            rec = ag3.tracker.find_task(tid)
+            if rec is not None and rec.status == "cancelled":
+                break
+            await asyncio.sleep(0.01)
+        rec = ag3.tracker.find_task(tid)
+        assert rec is not None and rec.status == "cancelled"
+        assert "chat_pre" not in ag3.pending_turns
+    finally:
+        await svc3.stop()
+
+    # 4. Minor: dsh_desktop 有效会话范围应报告为 shared
+    svc4 = _make_service(
+        tmp_path / "s4",
+        monkeypatch,
+        AgentConfig(enabled=True, connection="dsh_desktop", session_scope="per_chat"),
+    )
+    assert svc4.status()["session_scope"] == "shared"

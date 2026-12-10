@@ -243,7 +243,7 @@ def extract_changed_paths(tool_call: Dict[str, Any]) -> ChangedPaths:
                 complete = False
                 continue
             entry_type = entry.get("type")
-            if entry_type in {"content", "terminal"}:
+            if isinstance(entry_type, str) and entry_type in {"content", "terminal"}:
                 continue
             if entry_type != "diff":
                 complete = False
@@ -265,7 +265,7 @@ def extract_changed_paths(tool_call: Dict[str, Any]) -> ChangedPaths:
                 if operation == "move":
                     require_path(change.get("oldPath"))
                     require_path(change.get("path"))
-                elif operation in {"add", "delete", "modify", "copy"}:
+                elif isinstance(operation, str) and operation in {"add", "delete", "modify", "copy"}:
                     require_path(change.get("path"))
                 else:
                     complete = False
@@ -593,7 +593,8 @@ def has_exec_evidence(
         for entry in content:
             if not isinstance(entry, dict):
                 return True
-            if entry.get("type") not in {"content", "diff"}:
+            entry_type = entry.get("type")
+            if not isinstance(entry_type, str) or entry_type not in {"content", "diff"}:
                 return True
     elif content is not None:
         return True

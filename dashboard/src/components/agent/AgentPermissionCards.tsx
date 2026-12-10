@@ -7,7 +7,8 @@ import { type AgentPendingPermission, type AgentPermissionDecision } from '@/lib
 
 interface AgentPermissionCardsProps {
   permissions: AgentPendingPermission[]
-  disabled: boolean
+  disabled?: boolean
+  busyRequestIds?: ReadonlySet<string>
   resolveScopeLabel: (scopeKey: string, chatName: string) => string
   onRespond: (requestId: string, decision: AgentPermissionDecision, optionId?: string) => void
 }
@@ -21,7 +22,8 @@ const VALID_DECISIONS = new Set<AgentPermissionDecision>([
 
 export function AgentPermissionCards({
   permissions,
-  disabled,
+  disabled = false,
+  busyRequestIds,
   resolveScopeLabel,
   onRespond,
 }: AgentPermissionCardsProps) {
@@ -49,6 +51,7 @@ export function AgentPermissionCards({
             Boolean(opt.option_id) && VALID_DECISIONS.has(opt.kind as AgentPermissionDecision)
         )
         const hasNonPersistentReject = supportedOptions.some((opt) => opt.kind === 'reject_once')
+        const cardBusy = Boolean(disabled || busyRequestIds?.has(perm.request_id))
         let primaryAssigned = false
         return (
           <div
@@ -96,7 +99,7 @@ export function AgentPermissionCards({
                     type="button"
                     size="sm"
                     variant={usePrimary ? 'default' : 'outline'}
-                    disabled={disabled}
+                    disabled={cardBusy}
                     title={opt.name || opt.kind}
                     onClick={() => onRespond(perm.request_id, opt.kind, opt.option_id)}
                   >
@@ -110,7 +113,7 @@ export function AgentPermissionCards({
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={disabled}
+                  disabled={cardBusy}
                   onClick={() => onRespond(perm.request_id, 'reject_once')}
                 >
                   {t('chat.agent.rejectOnce')}

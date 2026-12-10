@@ -50,7 +50,11 @@ def normalize_plan_entries(raw_entries: Sequence[Any]) -> List[Dict[str, Any]]:
         if not isinstance(content, str) or not content.strip():
             continue
         raw_status = entry.get("status")
-        status = raw_status if raw_status in {"pending", "in_progress", "completed"} else "pending"
+        status = (
+            raw_status
+            if isinstance(raw_status, str) and raw_status in {"pending", "in_progress", "completed"}
+            else "pending"
+        )
         item: Dict[str, Any] = {"content": content.strip(), "status": status}
         priority = entry.get("priority")
         if isinstance(priority, str) and priority.strip():
@@ -276,14 +280,18 @@ def deduplicate_modes_with_config_options(
         return None
     mode_ids = {str(item.get("id", "")) for item in available if isinstance(item, dict) and item.get("id")}
     for option in config_options:
-        if option.get("category") == "mode":
+        if option.get("type") != "select":
+            continue
+        opt_choices = option.get("options")
+        if not isinstance(opt_choices, list):
+            continue
+        choice_ids = {
+            str(item.get("value", "")) for item in opt_choices if isinstance(item, dict) and item.get("value")
+        }
+        if not choice_ids:
+            continue
+        if choice_ids == mode_ids or (option.get("category") == "mode" and mode_ids.issubset(choice_ids)):
             return None
-        if option.get("type") == "select":
-            opt_choices = option.get("options")
-            if isinstance(opt_choices, list):
-                choice_ids = {str(item.get("value", "")) for item in opt_choices if isinstance(item, dict)}
-                if choice_ids and choice_ids == mode_ids:
-                    return None
     return {
         "current_mode_id": modes["current_mode_id"],
         "available_modes": [dict(item) for item in available],
@@ -396,10 +404,12 @@ class ScopeRuntimeState:
     started_at: Optional[float] = None
     last_activity_at: float = field(default_factory=time.time)
     active_tool: Optional[str] = None
+    active_tools: Dict[str, str] = field(default_factory=dict)
     last_tool: Optional[str] = None
     plan: List[Dict[str, Any]] = field(default_factory=list)
     plans_by_id: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     last_thought: str = ""
+    thought_tail: str = ""
     usage: Optional[Dict[str, int]] = None
     modes: Optional[Dict[str, Any]] = None
     config_options: List[Dict[str, Any]] = field(default_factory=list)
@@ -529,8 +539,10 @@ class AgentTaskTracker:
         scope.started_at = now
         scope.last_activity_at = now
         scope.active_tool = None
+        scope.active_tools.clear()
         scope.last_error = ""
         scope.last_thought = ""
+        scope.thought_tail = ""
         scope.usage = None
         scope.plan = []
         scope.plans_by_id = {}
@@ -554,17 +566,26 @@ class AgentTaskTracker:
             scope.last_activity_at = time.time()
 
     def note_thought(self, scope_key: str, text: str) -> None:
-        """记录外接 Agent 实时思考摘要预览（仅保留最新一行，上限 240 字符）。"""
+        """记录外接 Agent 实时思考摘要预览（仅保留最新一行，上限 240 字符，跨分片保留换行边界）。"""
         if not text:
             return
         scope = self._ensure_scope(scope_key)
         scope.last_activity_at = time.time()
-        combined = (scope.last_thought + text).strip()
-        lines = [line.strip() for line in combined.splitlines() if line.strip()]
-        latest = lines[-1] if lines else combined
-        if len(latest) > 240:
-            latest = "…" + latest[-239:]
-        scope.last_thought = latest
+        raw = scope.thought_tail + text
+        if len(raw) > 2048:
+            raw = raw[-2048:]
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        if lines:
+            latest = lines[-1]
+            if len(latest) > 240:
+                latest = "…" + latest[-239:]
+            scope.last_thought = latest
+        if raw.endswith(("\n", "\r")):
+            scope.thought_tail = "\n"
+        else:
+            last_sep = max(raw.rfind("\n"), raw.rfind("\r"))
+            tail_line = raw[last_sep + 1 :] if last_sep >= 0 else raw
+            scope.thought_tail = tail_line[-512:]
 
     def note_usage(self, scope_key: str, raw_usage: Any) -> Optional[Dict[str, int]]:
         """记录外接 Agent 上报的 token 用量统计。"""
@@ -586,15 +607,24 @@ class AgentTaskTracker:
         now = time.time()
         scope = self._ensure_scope(scope_key)
         scope.last_activity_at = now
-        is_active = status in {"pending", "in_progress"}
-        scope.state = "tool" if is_active else ("thinking" if scope.active_task_ids else "idle")
-        scope.active_tool = title if is_active else None
+        is_active = isinstance(status, str) and status in {"pending", "in_progress"}
+        if call_id:
+            if is_active:
+                scope.active_tools.pop(call_id, None)
+                scope.active_tools[call_id] = title
+            else:
+                scope.active_tools.pop(call_id, None)
+            effective_active_tool = next(reversed(scope.active_tools.values()), None)
+        else:
+            effective_active_tool = title if is_active else next(reversed(scope.active_tools.values()), None)
+        scope.state = "tool" if effective_active_tool is not None else ("thinking" if scope.active_task_ids else "idle")
+        scope.active_tool = effective_active_tool
         scope.last_tool = title
         for task_id in scope.active_task_ids:
             record = self._tasks.get(task_id)
             if record is None:
                 continue
-            record.active_tool = title if is_active else None
+            record.active_tool = effective_active_tool
             record.last_tool = title
             if call_id:
                 if call_id not in record.seen_tool_call_ids:
@@ -675,7 +705,9 @@ class AgentTaskTracker:
         scope.started_at = None
         scope.last_activity_at = now
         scope.active_tool = None
+        scope.active_tools.clear()
         scope.last_thought = ""
+        scope.thought_tail = ""
         if stop_reason is not None:
             scope.stop_reason = stop_reason
         scope.last_error = error

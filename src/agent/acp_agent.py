@@ -247,6 +247,7 @@ class AcpAgent:
         self._turn_cancel_results: OrderedDict[str, Tuple[bool, bool]] = OrderedDict()
         self._turn_claimed_task_ids: OrderedDict[str, Set[str]] = OrderedDict()
         self._recycling_task: Optional[asyncio.Task[None]] = None
+        self._recycle_pending: bool = False
         self._scope_activity_events: Dict[str, asyncio.Event] = {}
         self._tracked_tool_calls: Dict[str, OrderedDict[str, Dict[str, Any]]] = {}
         self._session_write_exec_calls: Dict[str, Set[str]] = {}
@@ -275,6 +276,10 @@ class AcpAgent:
     @property
     def uses_per_chat_sessions(self) -> bool:
         return self.config.connection != "dsh_desktop" and self.config.session_scope == "per_chat"
+
+    @property
+    def effective_session_scope(self) -> str:
+        return "per_chat" if self.uses_per_chat_sessions else "shared"
 
     @property
     def effective_max_concurrent_turns(self) -> int:
@@ -554,29 +559,56 @@ class AcpAgent:
         self._connected_session_id = None
         self._mount = None
         if connection is None and mcp is None:
+            self._recycle_pending = False
             self._abandoned_sessions.clear()
             self._unclosed_remote_sessions.clear()
+            self._pending_open_slots.clear()
+            self._reaping_saved_sids.clear()
             return
 
+        self._recycle_pending = True
+
         async def _finish_recycle() -> None:
+            close_error: Optional[Exception] = None
+            mcp_closed = mcp is None
+            conn_closed = connection is None
             try:
-                async with AsyncExitStack() as cleanup:
-                    if mcp is not None:
-                        cleanup.push_async_callback(mcp.close)
-                    if connection is not None:
-                        cleanup.push_async_callback(connection.close, 1)
-            except Exception:
-                logger.warning("回收旧 ACP 底层连接时出现异常", exc_info=True)
+                if mcp is not None:
+                    try:
+                        await mcp.close()
+                        mcp_closed = True
+                        if self.mcp is mcp:
+                            self.mcp = None
+                    except Exception as exc:
+                        close_error = exc
+                        logger.warning("关闭旧 ACP MCP 服务时出现异常", exc_info=True)
+                if connection is not None:
+                    try:
+                        await connection.close(1)
+                    except Exception as exc:
+                        close_error = exc
+                        logger.warning("关闭旧 ACP 底层连接时出现异常", exc_info=True)
+                    else:
+                        proc = getattr(connection, "process", None)
+                        if proc is not None and proc.returncode is None:
+                            close_error = RuntimeError("ACP 旧进程退出未确认，暂不释放连接")
+                            logger.warning("%s", close_error)
+                        else:
+                            conn_closed = True
+                if conn_closed and mcp_closed:
+                    # 仅在旧进程已确认退出且 MCP 真正关闭后才释放连接所有权与旧容量记录。
+                    if self.connection is connection:
+                        self.connection = None
+                    if self.mcp is mcp:
+                        self.mcp = None
+                    self._recycle_pending = False
+                    self._abandoned_sessions.clear()
+                    self._unclosed_remote_sessions.clear()
+                    self._pending_open_slots.clear()
+                    self._reaping_saved_sids.clear()
+                elif close_error is not None:
+                    raise close_error
             finally:
-                # 仅在旧进程树与 MCP 真正关闭完成后才释放连接所有权和旧连接会话记录。
-                if self.connection is connection:
-                    self.connection = None
-                if self.mcp is mcp:
-                    self.mcp = None
-                self._abandoned_sessions.clear()
-                self._unclosed_remote_sessions.clear()
-                self._pending_open_slots.clear()
-                self._reaping_saved_sids.clear()
                 if self._recycling_task is asyncio.current_task():
                     self._recycling_task = None
                 self.service._wake.set()
@@ -638,7 +670,7 @@ class AcpAgent:
     async def _ensure_transport_locked(self) -> None:
         if self._recycling_task is not None:
             await asyncio.shield(self._recycling_task)
-        if self.connection is not None and self.connection.failure is not None:
+        if self.connection is not None and (self.connection.failure is not None or self._recycle_pending):
             await self._recycle_transport_locked()
         if self.connection is not None:
             return
@@ -3402,6 +3434,7 @@ class AcpAgent:
                             chat_id=self.chat_id_for_scope(resolved_scope),
                         )
                         if not saved_sid:
+                            self.tracker.clear_session_controls(resolved_scope)
                             self._raw_session_mode_meta.pop(resolved_scope, None)
                             self._scope_channel_revs.pop(resolved_scope, None)
                             self._scope_channel_wire_seqs.pop(resolved_scope, None)
@@ -3913,16 +3946,19 @@ class AcpAgent:
         cwd = self._remote_cwd or str(self.service.workspace)
         policy = self.service.config.acp_permission_policy
 
-        disposition, within_ws = evaluate_permission_policy(
+        disposition, within_ws = await asyncio.to_thread(
+            evaluate_permission_policy,
             policy,
-            enriched_call,
-            subject=subject_dict,
-            changed_paths=changed_paths,
+            deepcopy(enriched_call),
+            subject=deepcopy(subject_dict) if subject_dict is not None else None,
+            changed_paths=list(changed_paths) if isinstance(changed_paths, list) else changed_paths,
             cwd=cwd,
             remote_workspace=bool(self.config.acp_remote_cwd),
             has_prior_write_exec=prior_write_exec,
             has_prior_exec=prior_exec,
         )
+        if self._is_permission_stale(session_id, scope_key, captured_turn_token):
+            return {"outcome": {"outcome": "cancelled"}}
         if disposition == "allow":
             response, matched_kind = select_permission_option(options, auto_allow_decision(policy))
             if matched_kind == "allow_always":
@@ -4893,17 +4929,32 @@ class AcpAgent:
                 self.tracker.mark_running(scope_key, origin, task_ids, session_id)
                 break
 
-            await self.save()
-            for record in batch:
-                if "scope_key" not in record:
-                    record["scope_key"] = scope_key
-                if origin and "chat_id" not in record:
-                    record["chat_id"] = origin
-                await self.history.append(record)
+            try:
+                await self.save()
+                for record in batch:
+                    if "scope_key" not in record:
+                        record["scope_key"] = scope_key
+                    if origin and "chat_id" not in record:
+                        record["chat_id"] = origin
+                    await self.history.append(record)
 
-            connection = self.connection
-            if connection is None:
-                raise RuntimeError("ACP 连接未就绪")
+                connection = self.connection
+                if connection is None:
+                    raise RuntimeError("ACP 连接未就绪")
+            except asyncio.CancelledError:
+                # 批次已从 inbox 认领但尚未发出 session/prompt：清理 pending 并按 cancelled 收口，不留脏状态。
+                self.backend_state["stop_reason"] = "cancelled"
+                self.pending_turns.pop(scope_key, None)
+                self.tracker.mark_finished(
+                    scope_key,
+                    task_ids,
+                    status="cancelled",
+                    stop_reason="cancelled",
+                    error="任务已取消",
+                )
+                finished_recorded = True
+                await self.save()
+                raise
             turn_timeout = self.config.acp_turn_timeout
             idle_timeout = self.config.acp_idle_timeout
             activity_event = asyncio.Event()
@@ -5168,13 +5219,30 @@ class AcpAgent:
             self._clear_session_tool_state()
             self._connected_session_id = None
             self._mount = None
-            self.connection, self.mcp = None, None
+            self._recycle_pending = connection is not None
+
+            async def _close_mcp_owned() -> None:
+                assert mcp is not None
+                await mcp.close()
+                if self.mcp is mcp:
+                    self.mcp = None
+
+            async def _close_connection_owned() -> None:
+                assert connection is not None
+                await connection.close(1)
+                proc = getattr(connection, "process", None)
+                if proc is not None and proc.returncode is None:
+                    raise RuntimeError("ACP 旧进程退出未确认，暂不释放连接")
+                if self.connection is connection:
+                    self.connection = None
+                self._recycle_pending = False
+
             async with AsyncExitStack() as cleanup:
                 cleanup.push_async_callback(self.save)
                 if mcp is not None:
-                    cleanup.push_async_callback(mcp.close)
+                    cleanup.push_async_callback(_close_mcp_owned)
                 if connection is not None:
-                    cleanup.push_async_callback(connection.close, 1)
+                    cleanup.push_async_callback(_close_connection_owned)
                     if connection.failure is None and "close" in self.capabilities.get("sessionCapabilities", {}):
                         for session_id in open_sids:
                             try:

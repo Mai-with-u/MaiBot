@@ -66,8 +66,11 @@ def _decorate_event_chat_names(records: List[Dict[str, Any]]) -> List[Dict[str, 
 
 
 @router.get("")
-def status() -> Dict[str, Any]:
-    return agent_service.status()
+async def status() -> Dict[str, Any]:
+    async def snapshot() -> Dict[str, Any]:
+        return agent_service.status()
+
+    return await run_on_main_loop(snapshot())
 
 
 @router.post("/control")
@@ -179,7 +182,9 @@ async def events(after: int = 0, generation: str = "") -> Dict[str, Any]:
                 "history_base_index": 0,
                 "history_next_index": 0,
                 "history_reset": False,
-                "session_scope": agent_service.config.session_scope,
+                "session_scope": (
+                    "shared" if agent_service.config.connection == "dsh_desktop" else agent_service.config.session_scope
+                ),
                 "permission_policy": agent_service.config.acp_permission_policy,
                 "max_concurrent_turns": agent_service.config.max_concurrent_turns,
                 "active_turns_count": 0,
@@ -211,7 +216,7 @@ async def events(after: int = 0, generation: str = "") -> Dict[str, Any]:
             "history_base_index": base_idx,
             "history_next_index": next_idx,
             "history_reset": history_reset,
-            "session_scope": agent_service.config.session_scope,
+            "session_scope": agent.effective_session_scope,
             "permission_policy": agent_service.config.acp_permission_policy,
             "max_concurrent_turns": agent.effective_max_concurrent_turns,
             "active_turns_count": len(agent_service._active_turns),

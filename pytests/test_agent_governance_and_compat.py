@@ -160,6 +160,12 @@ class _GovernanceFakeACPConnection:
         _ = timeout
 
 
+async def _wait_for_permission_waiters(agent: AcpAgent, expected: int = 1, timeout: float = 1.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while len(agent._permission_waiters) < expected and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.005)
+
+
 def _make_service(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1330,7 +1336,7 @@ async def test_r3_sticky_exec_kind_inf_timeout_rejection_and_recycled_session_pe
             }
         )
     )
-    await asyncio.sleep(0)
+    await _wait_for_permission_waiters(agent, 1)
     assert not perm_task_read.done() and len(agent._permission_waiters) == 1
     req_id_r = next(iter(agent._permission_waiters))
     agent.resolve_permission(req_id_r, "reject_once")
@@ -1353,7 +1359,7 @@ async def test_r3_sticky_exec_kind_inf_timeout_rejection_and_recycled_session_pe
             }
         )
     )
-    await asyncio.sleep(0)
+    await _wait_for_permission_waiters(agent, 1)
     assert not perm_task_edit.done() and len(agent._permission_waiters) == 1
     req_id_e = next(iter(agent._permission_waiters))
     agent.resolve_permission(req_id_e, "reject_once")
@@ -1490,35 +1496,75 @@ async def test_acp_write_timeout_and_process_group_cleanup_after_parent_exit(tmp
             # 确认后代进程在父进程退出后确实还活着
             os.kill(child_pid, 0)
             await asyncio.wait_for(proc_conn.close(0.3), timeout=3.0)
-            # 确认进程组已被彻底清理
-            for _ in range(30):
+
+            def _is_pid_running(pid: int) -> bool:
                 try:
-                    os.kill(child_pid, 0)
+                    os.kill(pid, 0)
                 except ProcessLookupError:
+                    return False
+                stat_path = Path(f"/proc/{pid}/stat")
+                if stat_path.exists():
+                    try:
+                        stat_text = stat_path.read_text(encoding="utf-8", errors="ignore")
+                        rparen = stat_text.rfind(")")
+                        if rparen >= 0:
+                            state = stat_text[rparen + 2 : rparen + 3]
+                            if state == "Z":
+                                return False
+                    except OSError:
+                        return False
+                return True
+
+            # 确认进程组已被彻底清理（在未及时回收孤儿的容器中也把僵尸态视为已退出）
+            for _ in range(30):
+                if not _is_pid_running(child_pid):
                     break
                 await asyncio.sleep(0.05)
-            with pytest.raises(ProcessLookupError):
-                os.kill(child_pid, 0)
+            assert not _is_pid_running(child_pid)
 
 
 def test_mcp_stdio_bridge_handles_bad_utf8_and_http_errors() -> None:
     """P2-4 回归：非法 UTF-8 与未预期异常均返回规范 JSON-RPC 错误且不卡死退出。"""
     import io
+    import threading
     from src.agent.mcp_stdio_bridge import run_bridge
 
-    in_buf = io.BytesIO(
-        b"\xff\xfe invalid utf8\n"
-        b'{"jsonrpc":"2.0","id":7,"method":"tools/list"}\n'
-        b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
-    )
     out_buf = io.BytesIO()
+    done_ev = threading.Event()
+
+    class _SyncOutBuf(io.BytesIO):
+        def write(self, b: Any) -> int:
+            written = super().write(b)
+            if self.getvalue().count(b"\n") >= 2:
+                done_ev.set()
+            return written
+
+    class _DelayedEofInBuf:
+        def __init__(self, lines: List[bytes]) -> None:
+            self._lines = list(lines)
+            self._idx = 0
+
+        def __iter__(self) -> Any:
+            for line in self._lines:
+                yield line
+            done_ev.wait(timeout=2.0)
+
+    sync_out = _SyncOutBuf()
+    in_buf = _DelayedEofInBuf(
+        [
+            b"\xff\xfe invalid utf8\n",
+            b'{"jsonrpc":"2.0","id":7,"method":"tools/list"}\n',
+            b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n',
+        ]
+    )
     rc = run_bridge(
         url="http://127.0.0.1:1/unreachable",
         timeout=0.5,
         stdin_buffer=in_buf,
-        stdout_buffer=out_buf,
+        stdout_buffer=sync_out,
         max_workers=2,
     )
+    out_buf = sync_out
     assert rc == 0
     lines = [json.loads(line.decode("utf-8")) for line in out_buf.getvalue().splitlines() if line.strip()]
     codes = {(msg.get("id"), msg.get("error", {}).get("code")) for msg in lines}
@@ -1653,7 +1699,7 @@ async def test_r4_turn_scoped_cancel_write_lock_token_lru_evidence_json_stderr_a
             }
         )
     )
-    await asyncio.sleep(0)
+    await _wait_for_permission_waiters(ag_ro, 1)
     assert not evicted_task.done() and len(ag_ro._permission_waiters) == 1
     ag_ro.resolve_permission(next(iter(ag_ro._permission_waiters)), "reject_once")
     assert await evicted_task == {"outcome": {"outcome": "selected", "optionId": "deny-1"}}
@@ -1919,7 +1965,7 @@ async def test_r5_overflow_stays_fail_closed_and_non_string_json_secret_redacted
             }
         )
     )
-    await asyncio.sleep(0)
+    await _wait_for_permission_waiters(ag_ov, 1)
     assert not ov_task.done() and len(ag_ov._permission_waiters) == 1
     ag_ov.resolve_permission(next(iter(ag_ov._permission_waiters)), "reject_once")
     assert await ov_task == {"outcome": {"outcome": "selected", "optionId": "deny-1"}}
@@ -2344,7 +2390,7 @@ async def test_t3_code_permission_modes_auto_negotiation_and_auto_accept_edits(
             }
         )
     )
-    await asyncio.sleep(0)
+    await _wait_for_permission_waiters(ag_edit, 1)
     assert not out_ws_task.done() and len(ag_edit._permission_waiters) == 1
     ag_edit.resolve_permission(next(iter(ag_edit._permission_waiters)), "reject_once")
     assert await out_ws_task == {"outcome": {"outcome": "selected", "optionId": "deny-1"}}
@@ -3252,7 +3298,7 @@ async def test_r15_edit_metadata_write_evidence_mode_conflict_dual_downgrade_tim
             }
         )
     )
-    await asyncio.sleep(0)
+    await _wait_for_permission_waiters(ag_man, 1)
     ag_man.resolve_permission(next(iter(ag_man._permission_waiters)), "allow_always", option_id="always-1")
     assert await man_task == {"outcome": {"outcome": "cancelled"}}
     assert "persistent_allow_policy" not in ag_man._session_record("chat_man")
@@ -8831,3 +8877,249 @@ async def test_r35_boolean_option_blocks_previous_value_string_target(
         ("session/set_config_option", "consent", "ask"),
     ]
     await ag.close()
+
+
+@pytest.mark.asyncio
+async def test_pr2627_protocol_policy_config_and_recycle_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #2627 评审回归：Authorization 整值脱敏、Desktop v1 鉴权回执、写锁排队超时隔离、进程退出未确认保留所有权、线程化路径校验、非字符串字段防护、配置迁移与 tracker 细节。"""
+    import math
+    from typing import cast
+    from src.agent.acp import ACPConnection, ACPWriteTimeoutError, sanitize_acp_stderr
+    from src.agent.mcp_stdio_bridge import ENV_BRIDGE_TIMEOUT, ENV_BRIDGE_URL, main as bridge_main
+    from src.agent.policy import extract_changed_paths, has_exec_evidence
+    from src.agent.tracker import AgentTaskTracker, deduplicate_modes_with_config_options, normalize_plan_entries
+    from src.config.config_upgrade_hooks import apply_config_upgrade_hooks
+
+    # 1. Major #6: Authorization 任意认证方案均完整脱敏并保留非凭据诊断
+    redacted_apikey = sanitize_acp_stderr("HTTP 401 Authorization: ApiKey my_secret_key_999 status=401")
+    assert "my_secret_key_999" not in redacted_apikey
+    assert "Authorization: [redacted]" in redacted_apikey
+    assert "status=401" in redacted_apikey
+
+    redacted_digest = sanitize_acp_stderr('Authorization: Digest username="alice", response="deadbeef1234" retry=1')
+    assert "deadbeef1234" not in redacted_digest
+    assert "alice" not in redacted_digest
+    assert "retry=1" in redacted_digest
+
+    redacted_quoted = sanitize_acp_stderr('Authorization: "ApiKey secret with spaces" ok=1')
+    assert "secret" not in redacted_quoted
+    assert "spaces" not in redacted_quoted
+    assert "ok=1" in redacted_quoted
+
+    # 2. Major #7: Desktop v1 {"authenticated": true} 必须通过，非布尔真值与非对象必须拒绝
+    async def _serve_desktop_once(reply_payload: Any) -> Tuple[asyncio.AbstractServer, int]:
+        async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await reader.readline()
+                writer.write((json.dumps(reply_payload) + "\n").encode("utf-8"))
+                await writer.drain()
+            finally:
+                writer.close()
+
+        srv = await asyncio.start_server(_handle, "127.0.0.1", 0)
+        port = int(srv.sockets[0].getsockname()[1])
+        return srv, port
+
+    async def _noop_update(_params: Dict[str, Any]) -> None:
+        return None
+
+    for good_reply in ({"authenticated": True}, {"ok": True}):
+        srv, port = await _serve_desktop_once(good_reply)
+        try:
+            manifest = tmp_path / f"desktop-{port}.json"
+            manifest.write_text(json.dumps({"version": 1, "host": "127.0.0.1", "port": port, "token": "tok"}))
+            conn = ACPConnection(_noop_update)
+            await conn.connect_desktop(manifest, 2.0)
+            await conn.close(0.2)
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    for bad_reply in ({"authenticated": "yes"}, {"ok": 1}, {"authenticated": False, "error": "bad"}, ["ok"]):
+        srv, port = await _serve_desktop_once(bad_reply)
+        try:
+            manifest = tmp_path / f"desktop-bad-{port}.json"
+            manifest.write_text(json.dumps({"version": 1, "host": "127.0.0.1", "port": port, "token": "tok"}))
+            conn = ACPConnection(_noop_update)
+            with pytest.raises(PermissionError):
+                await conn.connect_desktop(manifest, 2.0)
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    # 3. Major #8: 写锁排队超时不能使共享传输失效；写出后 drain 超时才使传输失效
+    class _ControlledWriter:
+        def __init__(self) -> None:
+            self.written: List[bytes] = []
+            self.block_drain = asyncio.Event()
+            self.drain_entered = asyncio.Event()
+            self.closed = False
+
+        def write(self, data: bytes) -> None:
+            self.written.append(data)
+
+        async def drain(self) -> None:
+            self.drain_entered.set()
+            await self.block_drain.wait()
+
+        def close(self) -> None:
+            self.closed = True
+
+    conn_lock = ACPConnection(_noop_update)
+    writer = _ControlledWriter()
+    conn_lock.stdin = cast(Any, writer)
+    holder = asyncio.create_task(conn_lock.send({"jsonrpc": "2.0", "method": "big"}, timeout=2.0))
+    await asyncio.wait_for(writer.drain_entered.wait(), timeout=1.0)
+    # 第二个发送等待写锁超时，不应关闭 stdin 或设置 failure
+    with pytest.raises(ACPWriteTimeoutError):
+        await conn_lock.send({"jsonrpc": "2.0", "id": 99, "result": {}}, timeout=0.05)
+    assert conn_lock.failure is None
+    assert writer.closed is False
+    # 释放前一个 drain，原发送顺利完成
+    writer.block_drain.set()
+    await holder
+    # 写出后 drain 背压超时则必须触发 _fail_transport
+    writer.block_drain.clear()
+    writer.drain_entered.clear()
+    with pytest.raises(ACPWriteTimeoutError):
+        await conn_lock.send({"jsonrpc": "2.0", "method": "stuck"}, timeout=0.05)
+    assert isinstance(conn_lock.failure, ACPWriteTimeoutError)
+    assert writer.closed is True
+
+    # 4. Major #3: 旧 ACP 进程退出未确认时，_recycle_transport_locked 保留所有权并报错，待退出后重试成功释放
+    service = _make_service(tmp_path, monkeypatch, AgentConfig(enabled=True, session_scope="per_chat"))
+    agent = AcpAgent(service)
+    await agent.load()
+    service.agent = agent
+
+    class _StubbornProc:
+        def __init__(self) -> None:
+            self.returncode: Optional[int] = None
+
+    class _StubbornConn:
+        def __init__(self) -> None:
+            self.process = _StubbornProc()
+            self.failure: Optional[Exception] = RuntimeError("broken")
+            self.close_calls = 0
+
+        async def close(self, _timeout: float) -> None:
+            self.close_calls += 1
+            if self.process.returncode is None:
+                raise RuntimeError("ACP 子进程退出未确认")
+
+    stubborn = _StubbornConn()
+    agent.connection = cast(Any, stubborn)
+    agent._abandoned_sessions.add("sid-old")
+    with pytest.raises(RuntimeError, match="退出未确认"):
+        async with agent._connect_lock:
+            await agent._recycle_transport_locked()
+    assert agent.connection is stubborn
+    assert agent._recycle_pending is True
+    assert "sid-old" in agent._abandoned_sessions
+    # 模拟旧进程最终退出，再次回收应确认退出并释放所有权
+    stubborn.process.returncode = 0
+    async with agent._connect_lock:
+        await agent._recycle_transport_locked()
+    assert agent.connection is None
+    assert agent._recycle_pending is False
+    assert not agent._abandoned_sessions
+
+    # 5. Major #4: 权限检查在线程中运行，返回后若回合已失效必须 fail-closed 返回 cancelled
+    agent._session_to_scope["sid-p4"] = "chat_p4"
+    agent._open_sessions["chat_p4"] = "sid-p4"
+    agent.register_scope_turn("chat_p4", "tok-p4")
+    in_thread = asyncio.Event()
+    release_thread = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _slow_eval(*_args: Any, **_kwargs: Any) -> Tuple[str, bool]:
+        loop.call_soon_threadsafe(in_thread.set)
+        fut = asyncio.run_coroutine_threadsafe(release_thread.wait(), loop)
+        fut.result(timeout=2.0)
+        return ("ask", True)
+
+    monkeypatch.setattr("src.agent.acp_agent.evaluate_permission_policy", _slow_eval)
+    perm_task = asyncio.create_task(
+        agent._handle_permission_request(
+            {
+                "sessionId": "sid-p4",
+                "toolCall": {"toolCallId": "tc-1", "kind": "edit", "title": "edit"},
+                "options": [{"optionId": "allow_1", "kind": "allow_once", "name": "Allow"}],
+            }
+        )
+    )
+    await asyncio.wait_for(in_thread.wait(), timeout=2.0)
+    # 在线程运行期间取消该回合，事件循环仍保持响应
+    agent.mark_scope_cancelling("chat_p4")
+    release_thread.set()
+    outcome = await asyncio.wait_for(perm_task, timeout=2.0)
+    assert outcome == {"outcome": {"outcome": "cancelled"}}
+    assert not agent._permission_waiters
+    assert not agent.tracker.has_pending_permissions("chat_p4")
+
+    # 6. Major #9: 旧配置 agent.acp_timeout = inf 升级到 8.16.46 时自动迁移，新版本仍拒绝
+    legacy_data: Dict[str, Any] = {"agent": {"acp_timeout": float("inf")}}
+    upgraded = apply_config_upgrade_hooks(legacy_data, "bot_config.toml", "8.16.45", "8.16.46")
+    assert upgraded.migrated is True
+    assert upgraded.data["agent"]["acp_timeout"] == 60.0
+    same_ver_data: Dict[str, Any] = {"agent": {"acp_timeout": float("inf")}}
+    not_upgraded = apply_config_upgrade_hooks(same_ver_data, "bot_config.toml", "8.16.46", "8.16.46")
+    assert not_upgraded.migrated is False
+    assert math.isinf(not_upgraded.data["agent"]["acp_timeout"])
+
+    # 7. Major #10 & #13: 非字符串/不可哈希 JSON 字段不能抛 TypeError
+    bad_tool = {
+        "kind": "edit",
+        "content": [
+            {"type": ["bad"]},
+            {"type": "diff", "changes": [{"operation": {"nested": 1}, "path": "a.py"}]},
+        ],
+    }
+    assert extract_changed_paths(bad_tool) == "unknown"
+    assert has_exec_evidence(bad_tool, None) is True
+    entries = normalize_plan_entries(
+        [
+            {"content": "Step A", "status": {"bad": 1}},
+            {"content": "Step B", "status": "completed"},
+        ]
+    )
+    assert entries == [
+        {"content": "Step A", "status": "pending"},
+        {"content": "Step B", "status": "completed"},
+    ]
+
+    # 8. Minor: bridge 非有限超时、tracker 思考换行边界、多活动工具与布尔 mode 配置不去重
+    captured_timeouts: List[float] = []
+    monkeypatch.setenv(ENV_BRIDGE_URL, "http://127.0.0.1:1/mcp")
+    monkeypatch.setenv(ENV_BRIDGE_TIMEOUT, "nan")
+    monkeypatch.setattr(
+        "src.agent.mcp_stdio_bridge.run_bridge",
+        lambda **kwargs: (captured_timeouts.append(kwargs["timeout"]), 0)[1],
+    )
+    assert bridge_main([]) == 0
+    assert captured_timeouts == [60.0]
+
+    tracker = AgentTaskTracker()
+    tracker.mark_running("s1", "c1", ["t1"], "ext1")
+    tracker.note_thought("s1", "line 1\n")
+    tracker.note_thought("s1", "line 2")
+    assert tracker._scopes["s1"].last_thought == "line 2"
+    tracker.note_tool_update("s1", title="Tool A", status="in_progress", call_id="a")
+    tracker.note_tool_update("s1", title="Tool B", status="in_progress", call_id="b")
+    tracker.note_tool_update("s1", title="Tool A", status="completed", call_id="a")
+    assert tracker._scopes["s1"].state == "tool"
+    assert tracker._scopes["s1"].active_tool == "Tool B"
+    tracker.note_tool_update("s1", title="Tool B", status="completed", call_id="b")
+    assert tracker._scopes["s1"].state == "thinking"
+    assert tracker._scopes["s1"].active_tool is None
+
+    modes_kept = deduplicate_modes_with_config_options(
+        {
+            "current_mode_id": "code",
+            "available_modes": [{"id": "code", "name": "Code"}, {"id": "plan", "name": "Plan"}],
+        },
+        [{"id": "auto_toggle", "name": "Auto", "category": "mode", "type": "boolean", "current_value": False}],
+    )
+    assert modes_kept is not None and len(modes_kept["available_modes"]) == 2
