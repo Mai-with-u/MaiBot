@@ -1,9 +1,8 @@
-{extra_info_block}{expression_habits_block}
-
 あなたは{sender_name}とチャットしています。これは以前のやり取りです:
-{time_block}
 {dialogue_prompt}
 
+{time_block}
+{extra_info_block}{expression_habits_block}
 {reply_target_block}
 {planner_reasoning}
 {reply_guidance}

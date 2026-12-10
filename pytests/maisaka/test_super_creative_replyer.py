@@ -601,3 +601,23 @@ async def test_classical_chinese_generates_then_translates_to_modern_chinese(rep
     assert "如果已经是中文，不用翻译。" not in get_item_text(translation[0])
     assert get_item_text(translation[0]).endswith("待翻译内容：月色甚美，何不共赏？")
     assert replyer.calls[1]["options"].model_name == "actual-replyer"
+
+
+@pytest.mark.parametrize("locale", ["zh-CN", "en-US", "ja-JP"])
+@pytest.mark.parametrize(
+    "template_name",
+    ["reply_group", "reply_private", "reply_private_followup"],
+)
+def test_generic_reply_prompts_place_dynamic_blocks_after_dialogue_history(
+    locale: str,
+    template_name: str,
+) -> None:
+    clear_prompt_cache()
+    with use_locale(locale):
+        template = load_prompt_template(template_name).template
+
+    assert template.count("{dialogue_prompt}") == 1
+    dialogue_pos = template.index("{dialogue_prompt}")
+    for dynamic_placeholder in ("{time_block}", "{extra_info_block}", "{expression_habits_block}"):
+        assert dynamic_placeholder in template
+        assert template.index(dynamic_placeholder) > dialogue_pos
