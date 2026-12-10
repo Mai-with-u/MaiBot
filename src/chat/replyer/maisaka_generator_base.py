@@ -29,7 +29,7 @@ from src.common.utils.utils_config import ChatConfigUtils
 from src.config.config import global_config
 from src.config.model_configs import ModelInfo
 from src.llm_models.exceptions import LLMRequestError
-from src.llm_models.model_client.base_client import GenerationAttempt
+from src.llm_models.model_client.base_client import GenerationAttempt, client_supports_reasoning_continuation
 from src.llm_models.payload_content.context_item import (
     CONTEXT_ITEM_SCHEMA_VERSION,
     AssistantMessageItem,
@@ -68,6 +68,7 @@ from .creative_language import (
 )
 from .gemini_output import GeminiReplyFormatError, normalize_gemini_reply
 from .maisaka_expression_selector import maisaka_expression_selector
+from .prompt_profiles import get_reply_prompt_profile, resolve_reply_prompt_profile
 from .reply_prompt import ChatReplyPromptMixin
 
 logger = get_logger("replyer")
@@ -420,11 +421,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
 
     def _resolve_prompt_profile(self, model_info: Optional[ModelInfo] = None) -> str:
         """按本次实际模型选适配；不修改会话实例状态，避免并发请求互相污染。"""
-        if model_info is not None:
-            names = (value.strip().lower().replace("_", "-") for value in (model_info.name, model_info.model_identifier))
-            if any("mai-replier" in name or name in {"v2p1-contract", "v2p1-raw"} for name in names):
-                return "mai_replier"
-        return "reply"
+        return resolve_reply_prompt_profile(model_info).name
 
     @defer_context_image_encoding(_select_context_items)
     def _build_request_messages(
@@ -440,11 +437,9 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         think_level: int = 1,
         prompt_profile: Optional[str] = None,
     ) -> List[ContextItem]:
-        profile = prompt_profile or self._resolve_prompt_profile()
-        if profile not in {"reply", "mai_replier"}:
-            raise ValueError(f"不支持的聊天回复模板模式：{profile}")
+        profile_spec = get_reply_prompt_profile(prompt_profile or self._resolve_prompt_profile())
         return self._build_reply_request_messages(
-            mai_replier=profile == "mai_replier",
+            mai_replier=profile_spec.uses_mai_replier_templates,
             chat_history=chat_history,
             reply_message=reply_message,
             reply_reason=reply_reason,
@@ -838,7 +833,8 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
 
     def _build_generation_messages(self, *, super_creative_mode: bool, language: Optional[str] = None, **kwargs: Any) -> List[ContextItem]:
         """只在本次请求构建期间切换语言，避免影响 Planner、其他会话及全局配置。"""
-        if not super_creative_mode or kwargs.get("prompt_profile") == "mai_replier":
+        selected_profile = get_reply_prompt_profile(kwargs.get("prompt_profile") or self._resolve_prompt_profile())
+        if not super_creative_mode or not selected_profile.allows_super_creative_mode:
             return self._build_request_messages(**kwargs)
         language = language or global_config.experimental.super_creative_language
         with use_locale("zh-CN" if language == "zh-classical" else language):
@@ -889,7 +885,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
 
     def generation_dependencies(self, model_info: Optional[ModelInfo]) -> Tuple[str, ...]:
         """按实际模型声明生成所需的输入。"""
-        return ("reply_target",) if self._resolve_prompt_profile(model_info) == "mai_replier" else ()
+        return get_reply_prompt_profile(self._resolve_prompt_profile(model_info)).generation_dependencies
 
     async def generate_reply_with_context(
         self,
@@ -962,6 +958,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         result.selected_expression_ids = list(selected_expression_ids or [])
         result.selected_expression_details = list(selected_expressions or [])
         active_prompt_profile = self._resolve_prompt_profile()
+        active_profile_spec = get_reply_prompt_profile(active_prompt_profile)
         active_expression_habits = ""
 
         # logger.info(
@@ -1035,7 +1032,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
             prompt_preview = ""
             request_messages: List[ContextItem] = []
 
-            active_client_type = ""
+            active_supports_reasoning_continuation = False
 
             async def context_factory(
                 _client: object,
@@ -1047,12 +1044,12 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                 reply_tool_args_for_attempt: tuple[tuple[str, Any], ...] = tuple(active_reply_tool_args.items()),
             ) -> List[ContextItem]:
                 nonlocal reply_message
-                nonlocal active_client_type, prompt_ms, prompt_preview, request_messages
-                nonlocal reply_context, reply_history, active_prompt_profile, active_expression_habits
-                api_provider = getattr(_client, "api_provider", None)
-                active_client_type = str(getattr(api_provider, "client_type", "") or "")
+                nonlocal active_supports_reasoning_continuation, prompt_ms, prompt_preview, request_messages
+                nonlocal reply_context, reply_history, active_prompt_profile, active_profile_spec, active_expression_habits
+                active_supports_reasoning_continuation = client_supports_reasoning_continuation(_client)
                 prompt_started_at = time.perf_counter()
                 active_prompt_profile = self._resolve_prompt_profile(model_info)
+                active_profile_spec = get_reply_prompt_profile(active_prompt_profile)
                 if "reply_target" in self.generation_dependencies(model_info) and resolve_reply_target is not None:
                     reply_message = await resolve_reply_target()
                 attempt_history = filtered_history
@@ -1061,7 +1058,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                         reply_history = await reply_history_builder()
                     attempt_history = reply_history
                 attempt_expression_habits = ""
-                if active_prompt_profile != "mai_replier":
+                if active_profile_spec.uses_expression_habits:
                     if reply_context is None:
                         reply_context = await self._build_reply_context(
                             chat_history=attempt_history, reply_message=reply_message,
@@ -1151,7 +1148,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
 
                 if (
                     reasoning_continuation_count == 0
-                    and active_client_type == "openai_responses"
+                    and active_supports_reasoning_continuation
                     and self._is_reasoning_only_response(generation_result)
                 ):
                     reasoning_continuation_count = 1
@@ -1189,7 +1186,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                         "Maisaka 回复器推理续写完成: "
                         f"session={preview_chat_id} response={self._normalize_content(generation_result.response, limit=300)!r}"
                     )
-                is_super_creative_reply = super_creative_mode and active_prompt_profile != "mai_replier"
+                is_super_creative_reply = super_creative_mode and active_profile_spec.allows_super_creative_mode
                 generation_result.generation_attempts = tuple(
                     replace(
                         attempt,
@@ -1386,22 +1383,22 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                         generation_result.output_items = replace_output_projection(
                             generation_result.output_items, content=response_text, replace_content=True,
                         )
-            # Mai Replier 偶尔会脱离话题询问句号；每次生成流程仅为这两种句式重生成一次。
+            # 专用回复档位禁用特定异常句式；每次生成流程仅为该档位拦截词重生成一次。
             if (
-                active_prompt_profile == "mai_replier"
+                active_profile_spec.blocked_phrases
                 and not mai_period_regeneration_requested
-                and any(phrase in response_text for phrase in ("发个句号", "一个句号"))
+                and any(phrase in response_text for phrase in active_profile_spec.blocked_phrases)
                 and retry_count < REPLYER_MAX_HOOK_RETRIES
             ):
                 mai_period_regeneration_requested = True
                 retry_requested = True
                 retry_reason = "；".join(filter(None, (
                     retry_reason,
-                    "上一次回复出现了异常的句号问话，请根据实际聊天内容重新生成回复。",
+                    active_profile_spec.blocked_phrase_retry_reason,
                 )))
-            # Chat 不回放推理项；纯推理且 Hook 未补正文时，复用重生成流程尝试一次。
+            # 不支持原位续写的客户端遇到纯推理空正文时，复用重生成流程尝试一次。
             if (
-                active_client_type == "openai"
+                not active_supports_reasoning_continuation
                 and not reasoning_regeneration_requested
                 and not response_text
                 and generation_result.output_items
@@ -1503,7 +1500,9 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         result.metrics.extra["prompt_cache_hit_rate"] = round(prompt_cache_hit_rate, 2)
         result.metrics.extra["replyer_retry_count"] = retry_count
         result.metrics.extra["replyer_reasoning_continuation_count"] = reasoning_continuation_count
-        result.metrics.extra["replyer_super_creative_mode"] = super_creative_mode and active_prompt_profile != "mai_replier"
+        result.metrics.extra["replyer_super_creative_mode"] = (
+            super_creative_mode and active_profile_spec.allows_super_creative_mode
+        )
         result.metrics.extra["replyer_translation_count"] = translation_count
         result.metrics.extra["replyer_generation_language"] = creative_language
         result.metrics.extra["replyer_attempt_count"] = retry_count + reasoning_continuation_count + translation_count + 1

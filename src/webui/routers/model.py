@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field, SecretStr
 import httpx
 
 from src.chat.replyer.creative_language import GROUP_REPLY_GUIDANCE
+from src.chat.replyer.prompt_profiles import is_dedicated_replyer_model, select_dedicated_replyer_test_model
 from src.common.http_client import get_shared_ssl_context_async
 from src.common.i18n import get_locale
 from src.common.logger import get_logger
@@ -591,9 +592,8 @@ def _format_model_test_error(error: Exception) -> str:
 
 
 def _is_replyer_test_model(model_config: Dict[str, Any]) -> bool:
-    """按模型标识识别专用回复模型，允许修改显示名称或提供商名称。"""
-    identifier = model_config["model_identifier"].lower().replace("-", "_")
-    return identifier in {"v2p1_raw", "v2p1_contract"} or "mai_replier" in identifier
+    """按统一档位注册表识别专用回复模型，允许修改显示名称或提供商名称。"""
+    return is_dedicated_replyer_model(model_config)
 
 
 def _build_replyer_test_context_factory() -> Callable[[BaseClient], List[ContextItem]]:
@@ -970,18 +970,16 @@ async def test_provider_connection_by_name(
     if not base_url:
         raise HTTPException(status_code=400, detail="提供商配置缺少 base_url")
 
-    if _normalize_url(base_url).lower() == "https://openzako.ai/v1":
-        # 专用回复服务通过实际生成验证连接，不依赖 /models 或工具调用能力。
-        candidates = [
-            model for model in config.get("models", [])
-            if model.get("api_provider") == provider_name
-            and model.get("model_type") == "llm"
-            and _is_replyer_test_model(model)
-        ]
-        if not candidates:
-            raise HTTPException(status_code=400, detail="请先为麦麦特调回复添加一个回复模型")
-        model = next((item for item in candidates if item["model_identifier"] == "mai_replier"), candidates[0])
-        result = await test_model_capability(ModelTestRequest(model_name=model["name"]))
+    provider_models = [model for model in config.get("models", []) if model.get("api_provider") == provider_name]
+    dedicated = select_dedicated_replyer_test_model(base_url, provider_models)
+    if dedicated is not None:
+        profile_spec, selected_model = dedicated
+        if selected_model is None:
+            raise HTTPException(
+                status_code=400,
+                detail=profile_spec.dedicated_connection_test_empty_error or "请先为专用回复服务添加一个回复模型",
+            )
+        result = await test_model_capability(ModelTestRequest(model_name=selected_model["name"]))
         return {
             "network_ok": result.success,
             "api_key_valid": result.success,

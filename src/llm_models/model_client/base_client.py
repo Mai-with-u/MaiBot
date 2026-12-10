@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable, Coroutine, Dict, List, Literal, Mapping, Set, Tuple, Type
+from typing import Any, Callable, ClassVar, Coroutine, Dict, List, Literal, Mapping, Set, Tuple, Type
 
 import asyncio
 import copy
@@ -385,6 +385,8 @@ class BaseClient(ABC):
     """
 
     api_provider: APIProvider
+    requires_base_url: ClassVar[bool] = True
+    supports_reasoning_continuation: ClassVar[bool] = False
 
     async def synthesize_speech(
         self,
@@ -873,7 +875,9 @@ class ClientRegistry:
         此方法是兼容同步入口；协程应使用 get_client_class_instance_async。
 
         Args:
-            api_provider: APIProvider 实例。
+            api_provider: APIProvider
+    requires_base_url: ClassVar[bool] = True
+    supports_reasoning_continuation: ClassVar[bool] = False 实例。
             force_new: 是否强制创建新实例。
 
         Returns:
@@ -967,3 +971,46 @@ class ClientRegistry:
 
 
 client_registry = ClientRegistry()
+
+
+def client_type_requires_base_url(client_type: str) -> bool:
+    """按已注册客户端类或内置能力表判断该类型是否要求配置 `base_url`（不阻塞导入 SDK）。"""
+    from . import builtin_client_requires_base_url
+
+    normalized_client_type = str(client_type or "").strip()
+    if not normalized_client_type:
+        return True
+    registration = client_registry.client_registry.get(normalized_client_type)
+    if (
+        registration is not None
+        and isinstance(registration.factory, type)
+        and issubclass(registration.factory, BaseClient)
+    ):
+        return registration.factory.requires_base_url
+    return builtin_client_requires_base_url(normalized_client_type)
+
+
+def client_type_supports_reasoning_continuation(client_type: str) -> bool:
+    """按已注册客户端类或内置能力表判断该类型是否支持原位推理续写。"""
+    from . import builtin_client_supports_reasoning_continuation
+
+    normalized_client_type = str(client_type or "").strip()
+    if not normalized_client_type:
+        return False
+    registration = client_registry.client_registry.get(normalized_client_type)
+    if (
+        registration is not None
+        and isinstance(registration.factory, type)
+        and issubclass(registration.factory, BaseClient)
+    ):
+        return registration.factory.supports_reasoning_continuation
+    return builtin_client_supports_reasoning_continuation(normalized_client_type)
+
+
+def client_supports_reasoning_continuation(client: object) -> bool:
+    """判断运行时客户端实例或测试替身是否支持原位推理续写。"""
+    if isinstance(client, BaseClient):
+        return client.supports_reasoning_continuation
+    api_provider = getattr(client, "api_provider", None)
+    client_type = getattr(api_provider, "client_type", "") if api_provider is not None else ""
+    return client_type_supports_reasoning_continuation(str(client_type or ""))

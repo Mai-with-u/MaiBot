@@ -1,4 +1,4 @@
-from typing import Any, AsyncIterator, Callable, Coroutine, Dict, List, Mapping, Optional, Tuple, cast
+from typing import Any, AsyncIterator, Callable, ClassVar, Coroutine, Dict, List, Mapping, Optional, Tuple, cast
 
 import asyncio
 import base64
@@ -802,6 +802,7 @@ def _build_embed_content_config(extra_params: Dict[str, Any]) -> EmbedContentCon
 class GeminiClient(AdapterClient[AsyncIterator[GenerateContentResponse], GenerateContentResponse]):
     """Gemini 官方 SDK 客户端适配器。"""
 
+    requires_base_url: ClassVar[bool] = False
     client: genai.Client
 
     def __init__(self, api_provider: APIProvider) -> None:

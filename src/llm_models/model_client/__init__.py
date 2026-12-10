@@ -11,6 +11,17 @@ _CLIENT_MODULE_BY_TYPE: dict[str, str] = {
 
 _LOADED_CLIENT_TYPES: set[str] = set()
 
+_BUILTIN_CLIENT_REQUIRES_BASE_URL: dict[str, bool] = {"gemini": False}
+_BUILTIN_CLIENT_SUPPORTS_REASONING_CONTINUATION: dict[str, bool] = {"openai_responses": True}
+
+
+def builtin_client_requires_base_url(client_type: str) -> bool:
+    return _BUILTIN_CLIENT_REQUIRES_BASE_URL.get(client_type, True)
+
+
+def builtin_client_supports_reasoning_continuation(client_type: str) -> bool:
+    return _BUILTIN_CLIENT_SUPPORTS_REASONING_CONTINUATION.get(client_type, False)
+
 
 def is_client_type_loaded(client_type: str) -> bool:
     module_name = _CLIENT_MODULE_BY_TYPE.get(client_type)

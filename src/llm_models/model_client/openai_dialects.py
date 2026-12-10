@@ -59,6 +59,7 @@ __all__ = [
     "OpenAIAsrProtocolSpec",
     "OpenAIChatDialectSpec",
     "OpenAITtsProtocolSpec",
+    "REPLYER_METADATA_EXTRA_KEYS",
     "ResolvedAsrRequestSpec",
     "ResolvedChatDialectOptions",
     "ResolvedTtsRequest",
@@ -117,6 +118,9 @@ ASR_ONLY_EXTRA_KEYS = frozenset({"audio_transcription_path", "asr_protocol"})
 
 TTS_ONLY_EXTRA_KEYS = frozenset({"voice_id", "tts_protocol", "tts_path", "tts_body"})
 """仅 TTS 语音合成路径使用的声明式键。"""
+
+REPLYER_METADATA_EXTRA_KEYS = frozenset({"prompt_profile"})
+"""仅回复器模板档位路由消费的元数据键，禁止泄露到上游请求体。"""
 
 OPENAI_ASR_PROTOCOL = "openai"
 DEEPSEEK_ASR_PROTOCOL = "deepseek"
@@ -254,6 +258,8 @@ def resolve_chat_dialect_options(
     """结合方言预设与单次请求 `extra_params` 产出最终选项与清理后的参数副本。"""
 
     sanitized = dict(extra_params or {})
+    for key in REPLYER_METADATA_EXTRA_KEYS:
+        sanitized.pop(key, None)
     raw_replay = sanitized.pop("replay_reasoning_content", None)
     raw_merge_tools = sanitized.pop("merge_extra_tools", None)
     raw_reasoning_field = sanitized.pop("reasoning_field", None)
@@ -425,6 +431,7 @@ def resolve_openai_asr_request(
         and key not in EMBEDDING_PROTOCOL_EXTRA_KEYS
         and key not in TTS_ONLY_EXTRA_KEYS
         and key not in CHAT_DIALECT_EXTRA_KEYS
+        and key not in REPLYER_METADATA_EXTRA_KEYS
     }
     raw_protocol = extra.pop("asr_protocol", None)
     raw_custom_path = extra.pop("audio_transcription_path", None)
@@ -611,6 +618,7 @@ def build_openai_tts_request(
         and key not in EMBEDDING_PROTOCOL_EXTRA_KEYS
         and key not in ASR_ONLY_EXTRA_KEYS
         and key not in CHAT_DIALECT_EXTRA_KEYS
+        and key not in REPLYER_METADATA_EXTRA_KEYS
     }
     extra_voice_id = extra.pop("voice_id", None)
     effective_voice_input = voice_id if voice_id is not None else extra_voice_id

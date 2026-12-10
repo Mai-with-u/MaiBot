@@ -102,6 +102,7 @@ from .openai_dialects import (
     EMBEDDING_PROTOCOL_EXTRA_KEYS,
     IMAGE_EMBEDDING_ONLY_EXTRA_KEYS,
     OpenAIChatDialectSpec,
+    REPLYER_METADATA_EXTRA_KEYS,
     TEXT_EMBEDDING_ONLY_EXTRA_KEYS,
     TTS_ONLY_EXTRA_KEYS,
     build_compatible_image_embedding_fingerprint,
@@ -1802,6 +1803,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             and key not in ASR_ONLY_EXTRA_KEYS
             and key not in TTS_ONLY_EXTRA_KEYS
             and key not in CHAT_DIALECT_EXTRA_KEYS
+            and key not in REPLYER_METADATA_EXTRA_KEYS
         }
         embedding_protocol = normalize_protocol_name(
             extra_params.pop("embedding_protocol", None),
@@ -2254,6 +2256,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             and key not in ASR_ONLY_EXTRA_KEYS
             and key not in TTS_ONLY_EXTRA_KEYS
             and key not in CHAT_DIALECT_EXTRA_KEYS
+            and key not in REPLYER_METADATA_EXTRA_KEYS
         }
         embedding_protocol = normalize_protocol_name(
             extra_params.pop("embedding_protocol", None),
