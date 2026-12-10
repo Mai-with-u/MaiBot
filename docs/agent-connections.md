@@ -79,7 +79,7 @@ Desktop 重启后桥接端口和令牌可能改变，需要更新隧道和 manif
 
 - 日志中的 `ACP stderr:` 实时显示外部进程诊断，连接超时也附带最近 20 行 stderr。先检查 SSH 认证、端口转发、dsh 模型凭据及远端目录。
 - ACP stdout 只能包含 JSON-RPC 协议行，启动脚本的调试信息应输出到 stderr；SSH 不要分配伪终端。
-- Agent 的单轮错误会在 WebUI 展示，并通知发起传话的聊天；后续新请求仍可执行。断线、超时或连接配置错误会暂停，修复后可发送新请求或在 WebUI 恢复；不会自动重发执行结果未知的任务。
+- Agent 的单轮错误或单轮超时（`acp_turn_timeout` / `acp_idle_timeout`）会在 WebUI 展示，中止当前回合后通知发起传话的聊天，不暂停全局队列，后续新请求仍可执行。断线、握手/连接超时或连接配置错误会暂停全局队列，修复后可发送新请求或在 WebUI 恢复；不会自动重发执行结果未知的任务。
 - MCP 工具服务保留独立 Bearer 认证和 Host 校验。修改 MCP 监听地址不是建立远程连接的必要条件。
 
 ## 回复、身份与暂停
@@ -93,3 +93,31 @@ Desktop 重启后桥接端口和令牌可能改变，需要更新隧道和 manif
 换模型本身不会触发麦麦重试。换好模型后发送“继续”或新请求，会进入同一个外部会话，旧失败任务不会自动重放。执行中的回合失败后，已经到达的后续请求也可继续处理；成功后清除当前错误状态。
 
 重启保留暂停状态。旧版本记录的故障暂停可由新的用户请求或 WebUI 恢复，系统输入不能解除暂停。手动暂停始终需要在 WebUI 恢复，暂停期间传话的回执会明确提示仅入队。MCP 已通过工具 schema 校验参数，未知工具会返回错误。结果不确定时应检查真实错误与外部会话，避免重复执行已完成的操作。
+
+## 多会话隔离、并发调度与任务可观测性
+
+独立 Agent 支持按聊天流隔离外部 ACP 会话并追踪每个任务的实时进度：
+
+- `session_scope`：默认 `per_chat`，为每个真实聊天流维护独立的外部 ACP 会话，避免不同群聊与私聊串味；设为 `shared` 时恢复全局共享单会话（从旧版本升级且需继续沿用原有顶层共享 `session_id` 时，将 `session_scope` 设为 `shared` 即可恢复续接）。`dsh_desktop` 始终使用桌面单会话。
+- `max_chat_sessions`：`per_chat` 模式下最多同时保活的外部 ACP 会话数（默认 `8`），超出时按 LRU 自动关闭最旧的空闲会话（对端声明 `session/close` 时先确认远端关闭，失败且无其他并发回合时自动回收连接），不会驱逐正在运行中的会话。
+- `max_concurrent_turns`：`per_chat` 模式下允许不同聊天流同时执行的 ACP 回合上限（默认 `1` 保持向后兼容，可按外部 Agent 承载能力调高至 `2`–`16`），消除单个长任务阻塞其他聊天的队头阻塞；同一聊天流内的请求始终严格串行。
+- `acp_turn_timeout`：单轮 `session/prompt` 的最长执行时间（默认 `600` 秒，`0` 表示不限制）。超时后通过标准 ACP `session/cancel` 中止该会话当前回合、向来源聊天回报失败，不暂停全局队列。
+- `acp_idle_timeout`：单轮执行期间允许连续无真实进展（正文、思考、工具调用、计划变更）的最长静音时间（默认 `0` 关闭，可按需设为 `180`–`300` 秒）；元数据与心跳事件不会重置该计时器。
+- 会话恢复与协议兼容：优先使用 `session/resume`，若外部 Agent 仅声明 `loadSession` 则自动改用 `session/load` 并在加载期屏蔽历史回放；同时支持 ACP `plan` / `plan_update`（条目与 Markdown）/ `plan_removed`、`agent_thought` 实时预览与 `usage_update`，并对落盘工具输出截断及对 stderr 敏感令牌自动脱敏。
+
+任务观测与单点生命周期控制：
+
+- 普通聊天调用 `agent_status` 时仅返回自身聊天的在途任务、本聊天排队序号、已耗时与最近工具活动，不暴露其他聊天信息；`per_chat` 模式下同时返回自身会话的 ACP 计划步骤，`shared` / `dsh_desktop` 模式下共享会话的计划与思考仅在 WebUI Dashboard 展示。
+- 聊天侧和 WebUI 均支持按任务或按会话精准取消（`agent_cancel` / `POST /api/webui/agent/cancel`）以及重置单个聊天流的外部 ACP 会话（`agent_reset_session` / `POST /api/webui/agent/sessions/reset`），不影响其他并发聊天的运行。
+
+## 权限审批、动态会话控制与跨 Agent 协议兼容
+
+独立 Agent 支持面向多款 ACP Agent 的权限治理与传输自适应：
+
+- `acp_permission_policy`：参考 T3 Code 的四档权限审批模式（默认 `full_access`，同时兼容历史别名 `always_allow`/`allow`/`ask` 及连字符写法）：
+  - `approval_required`（需审批）：执行命令和修改文件前询问。仅对纯只读工具（`read`/`search`/`think` 且无写/执行证据）自动单次放行；写文件、删除、移动、命令执行与其他操作均在 WebUI 弹出实时审批卡片（支持按对端提供的 `optionId` 响应，并通过 `POST /api/webui/agent/permissions/respond` 回传），审批等待期间暂停无进展静音超时。
+  - `auto_accept_edits`（自动接受编辑）：自动批准编辑，其他操作前询问。除纯只读工具外，对全部变更路径均通过 `realpath` 核验严格位于本机工作区内且无执行/终端证据的文件修改（`edit`/`delete`/`move`）自动单次放行（绝不静默提权为 `allow_always`）；工作区外编辑、远程工作区或不可校验路径、命令执行与其他操作前均询问。
+  - `auto`（自动）：支持此模式的提供方会自动批准常规操作，其他提供方仍会询问。会话建立时若外部 Agent 在 `modes` 或 `configOptions` 中公布了原生 `auto` 模式则自动切入（不支持或拒绝时静默跳过）；对端仍上报的权限请求除纯只读外均交由 WebUI 人工询问。
+  - `full_access`（完全访问，默认）：允许执行命令和编辑，无需确认。所有 `session/request_permission` 自动放行并优先选择 `allow_always`（无该选项时回退 `allow_once`）。
+- 动态模式与配置协商：自动读取外部 Agent 返回的 `modes` 与 `configOptions`（并对重复暴露的模式项去重），实时跟踪 `current_mode_update` / `config_option_update`，可在 WebUI 中通过 `POST /api/webui/agent/sessions/mode` 与 `POST /api/webui/agent/sessions/config` 动态切换会话模式、思考深度或布尔开关。
+- MCP 传输自动降级与认证提示：当外部 Agent 声明 `mcpCapabilities.http = true` 时直接挂载本机 Streamable HTTP MCP；未声明 HTTP MCP 能力的本机 ACP Agent（如仅支持 stdio MCP 的 CLI）会自动启用内置 stdio↔HTTP 桥接（`python -m src.agent.mcp_stdio_bridge`，经环境变量传递地址与令牌，不暴露在命令行参数中）；配置 `acp_remote_cwd` 的远程连接仍要求对端支持 HTTP MCP。对标准 ACP `-32000`（`auth_required`）错误会自动结合 `authMethods` 输出中文登录指引。
