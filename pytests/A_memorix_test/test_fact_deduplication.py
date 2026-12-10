@@ -56,6 +56,7 @@ def model(monkeypatch, decide, supports=None):
     requests = []
 
     async def generate(request):
+        assert request.temperature is None
         payload = json.loads(request.prompt[request.prompt.index("{") :])
         requests.append(payload)
         return SimpleNamespace(

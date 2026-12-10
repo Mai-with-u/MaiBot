@@ -336,7 +336,6 @@ class FactDeduplicator:
                             ensure_ascii=False,
                         ),
                     ),
-                    temperature=0.0,
                 )
             )
             if not response.success:
