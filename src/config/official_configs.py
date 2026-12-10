@@ -4437,6 +4437,7 @@ class EmojiConfig(ConfigBase):
 
     check_interval: int = Field(
         default=10,
+        ge=1,
         json_schema_extra={
             "label": {
                 "zh_CN": "检查间隔",

@@ -1251,7 +1251,7 @@ class EmojiManager:
         except Exception:
             logger.exception("启动时补算表情包向量索引失败")
         while True:
-            wait_seconds = max(global_config.emoji.check_interval * 60, 0)
+            wait_seconds = max(global_config.emoji.check_interval * 60, 60)
             try:
                 await asyncio.wait_for(self._maintenance_wakeup_event.wait(), timeout=wait_seconds)
                 self._maintenance_wakeup_event.clear()
