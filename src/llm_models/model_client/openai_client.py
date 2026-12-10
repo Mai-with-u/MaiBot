@@ -1828,7 +1828,10 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 compatible_input, request.extra_params
             )
             return response
-        raise ValueError("图片嵌入必须配置 Provider 对应的 image_embedding_input 或 image_embedding_body")
+        raise ValueError(
+            "图片嵌入必须配置 Provider 对应的 embedding_protocol（如 dashscope、ark）"
+            "或 image_embedding_input / image_embedding_body"
+        )
 
     async def _get_openai_compatible_image_embedding(
         self,

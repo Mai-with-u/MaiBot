@@ -483,3 +483,29 @@ async def test_protocol_registry_supports_custom_registered_spec_and_rejects_bad
                     extra_params={"embedding_response_path": "missing.path"},
                 )
             )
+
+
+@pytest.mark.asyncio
+async def test_image_embedding_error_mentions_embedding_protocol_and_template(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(500))) as http_client:
+        monkeypatch.setattr(
+            "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient",
+            lambda **kwargs: http_client,
+        )
+        client = OpenaiClient(APIProvider(name="relay", base_url="https://relay.example.com/v1", api_key="test-key"))
+
+        with pytest.raises(ValueError) as exc_info:
+            await client.get_image_embedding(
+                ImageEmbeddingRequest(
+                    model_info=_embedding_model("image_embedding"),
+                    image_bytes=b"png-bytes",
+                    mime_type="image/png",
+                    preprocess_version="v1",
+                )
+            )
+
+        message = str(exc_info.value)
+        assert "embedding_protocol" in message
+        assert "image_embedding_input" in message
