@@ -66,6 +66,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project --link-mode=copy \
         --no-install-package maibot-dashboard
 
+# Expose the bundled imageio-ffmpeg binary on PATH for plugins invoking ffmpeg directly.
+RUN ln -sf "$(/MaiMBot/.venv/bin/python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" /usr/local/bin/ffmpeg
+
 # Copy project source and install freshly built maibot-dashboard wheel offline into .venv
 COPY . .
 RUN --mount=type=bind,from=webui-builder,source=/webui/dist,target=/tmp/webui-dist \
