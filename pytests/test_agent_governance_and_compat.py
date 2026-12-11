@@ -3365,7 +3365,6 @@ async def test_pr2627_maintainer_review_points_and_r4_fixes(
     assert tr._scopes["s-ws"].last_thought == "fresh line"
 
 
-
 @pytest.mark.asyncio
 async def test_pr2627_round4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """验证 Round-4 审查修复：

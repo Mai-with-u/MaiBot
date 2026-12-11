@@ -556,9 +556,9 @@ function AgentHistory({
         onCancelSubmitted(taskId)
       }
       if (res.session_detached) {
-        setActionNotice('取消请求未获外部 Agent 确认，已摘除原会话绑定，后续将开启新会话。')
+        setActionNotice(t('chat.agent.cancelDetachedNotice'))
       } else if (res.acknowledged === false) {
-        setActionNotice('取消请求未获远端确认（本轮可能已在取消前结束），原会话绑定已保留。')
+        setActionNotice(t('chat.agent.cancelPreservedNotice'))
       } else {
         setActionNotice('')
       }
@@ -824,18 +824,16 @@ function AgentHistory({
           data-legacy-shared-session-notice="true"
           className="flex items-center justify-between gap-2 border-b border-blue-500/30 bg-blue-500/10 px-5 py-2 text-xs text-blue-900 dark:text-blue-200"
         >
-          <span>
-            检测到旧版本留下的共享会话（session_id），当前配置为按聊天隔离（per_chat），旧共享上下文不会自动加载。如需继续沿用原共享会话，请在设置中将 agent.session_scope 切回 shared。
-          </span>
+          <span>{t('chat.agent.legacySharedSessionNotice')}</span>
           <Button
             type="button"
             size="sm"
             variant="ghost"
-            aria-label="关闭旧共享会话提示"
+            aria-label={t('chat.agent.dismissLegacyNotice')}
             className="h-6 shrink-0 px-2 text-xs"
             onClick={() => setLegacyNoticeDismissed(true)}
           >
-            关闭
+            {t('chat.agent.closeNotice')}
           </Button>
         </div>
       )}
@@ -1249,7 +1247,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
           className="flex flex-wrap items-center gap-2 border-t border-amber-500/30 bg-amber-500/5 px-4 py-2 text-xs text-amber-700 dark:text-amber-300"
         >
           <span className="min-w-0 flex-1">
-            原目标会话（{staleDraftTarget.label}）已消失，草稿已保留。请重新选择目标会话，或确认改发至当前目标。
+            {t('chat.agent.staleDraftNotice', { label: staleDraftTarget.label })}
           </span>
           <Button
             type="button"
@@ -1258,7 +1256,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
             className="h-6 px-2 text-xs"
             onClick={() => setStaleDraftTarget(null)}
           >
-            确认改发至当前目标
+            {t('chat.agent.confirmSendToCurrentTarget')}
           </Button>
         </div>
       )}
@@ -1277,19 +1275,22 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
           {targetScopeForSend ? (
             willReplyToChat ? (
               <>
-                目标会话：<strong className="font-medium text-foreground">{targetDisplayLabel}</strong>
-                （已开启回传：回复将发回原聊天）
+                {t('chat.agent.targetSessionPrefix')}
+                <strong className="font-medium text-foreground">{targetDisplayLabel}</strong>
+                {t('chat.agent.targetReplyToChatEnabled')}
               </>
             ) : (
               <>
-                目标会话：<strong className="font-medium text-foreground">{targetDisplayLabel}</strong>
-                （共用该聊天上下文，结果仅在 WebUI 显示，不发回原聊天）
+                {t('chat.agent.targetSessionPrefix')}
+                <strong className="font-medium text-foreground">{targetDisplayLabel}</strong>
+                {t('chat.agent.targetContextWebuiOnly')}
               </>
             )
           ) : (
             <>
-              当前发往：<strong className="font-medium text-foreground">{targetDisplayLabel}</strong>
-              （仅在 WebUI 显示）
+              {t('chat.agent.directTargetPrefix')}
+              <strong className="font-medium text-foreground">{targetDisplayLabel}</strong>
+              {t('chat.agent.directTargetWebuiOnly')}
             </>
           )}
         </span>
@@ -1302,7 +1303,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
               onChange={(event) => setReplyToChat(event.target.checked)}
               className="accent-primary size-3.5 rounded"
             />
-            <span>允许将回复发回原聊天</span>
+            <span>{t('chat.agent.allowReplyToChat')}</span>
           </label>
         )}
       </div>

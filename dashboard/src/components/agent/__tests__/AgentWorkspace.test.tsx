@@ -13,6 +13,9 @@ vi.mock('react-i18next', () => {
     if (opts && 'count' in opts) {
       return `${key} ${String(opts.count)}`
     }
+    if (opts && 'label' in opts) {
+      return `${key} ${String(opts.label)}`
+    }
     return key
   }
   return {
@@ -389,10 +392,10 @@ describe('AgentWorkspace', () => {
       )
     })
 
-    // 点击取消并收到 acknowledged: false 且 session_detached: false 时，显示“原会话绑定已保留”独立提示。
+    // 点击取消并收到 acknowledged: false 且 session_detached: false 时，显示取消保留绑定独立提示。
     fireEvent.click(screen.getByRole('button', { name: 'chat.agent.cancelTask 群聊 Alpha' }))
     await waitFor(() => {
-      expect(screen.getByText(/原会话绑定已保留/)).toBeInTheDocument()
+      expect(screen.getByText('chat.agent.cancelPreservedNotice')).toBeInTheDocument()
     })
   })
 
@@ -808,7 +811,7 @@ describe('AgentWorkspace', () => {
 
     await waitFor(
       () => {
-        expect(screen.getByText(/原目标会话（群聊 Alpha）已消失/)).toBeInTheDocument()
+        expect(screen.getByText('chat.agent.staleDraftNotice 群聊 Alpha')).toBeInTheDocument()
       },
       { timeout: 3000 }
     )
@@ -821,7 +824,7 @@ describe('AgentWorkspace', () => {
     expect(api.message).not.toHaveBeenCalled()
 
     // 用户点击“确认改发至当前目标”后方可显式发送
-    fireEvent.click(screen.getByRole('button', { name: '确认改发至当前目标' }))
+    fireEvent.click(screen.getByRole('button', { name: 'chat.agent.confirmSendToCurrentTarget' }))
     expect(sendBtn).not.toBeDisabled()
     fireEvent.click(sendBtn)
     await waitFor(() => {
@@ -843,22 +846,24 @@ describe('AgentWorkspace', () => {
     // 1. 升级提示条可见且可关闭
     const legacyBanner = document.querySelector('[data-legacy-shared-session-notice="true"]')
     expect(legacyBanner).not.toBeNull()
-    expect(legacyBanner?.textContent).toContain('session_id')
-    fireEvent.click(screen.getByRole('button', { name: '关闭旧共享会话提示' }))
+    expect(legacyBanner?.textContent).toContain('chat.agent.legacySharedSessionNotice')
+    fireEvent.click(screen.getByRole('button', { name: 'chat.agent.dismissLegacyNotice' }))
     expect(document.querySelector('[data-legacy-shared-session-notice="true"]')).toBeNull()
 
     // 2. 全部会话视图下目标栏显示直连，不显示回传复选框
     const targetBar = document.querySelector('[data-composer-target-bar="true"]')
     expect(targetBar).not.toBeNull()
-    expect(screen.queryByRole('checkbox', { name: '允许将回复发回原聊天' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: 'chat.agent.allowReplyToChat' })).not.toBeInTheDocument()
 
     // 3. 切换到真实聊天标签：默认仅 WebUI 显示，不发回原聊天
     fireEvent.click(screen.getByRole('tab', { name: /群聊 Alpha/ }))
-    const replyToggle = screen.getByRole('checkbox', { name: '允许将回复发回原聊天' }) as HTMLInputElement
+    const replyToggle = screen.getByRole('checkbox', {
+      name: 'chat.agent.allowReplyToChat',
+    }) as HTMLInputElement
     expect(replyToggle.checked).toBe(false)
     const composerBar = document.querySelector('[data-composer-target-bar="true"]')
     expect(composerBar).toHaveAttribute('data-reply-to-chat', 'false')
-    expect(composerBar?.textContent).toContain('共用该聊天上下文')
+    expect(composerBar?.textContent).toContain('chat.agent.targetContextWebuiOnly')
 
     const input = screen.getByLabelText('chat.agent.message') as HTMLInputElement
     fireEvent.change(input, { target: { value: '仅在WebUI执行' } })
@@ -883,7 +888,7 @@ describe('AgentWorkspace', () => {
     // 5. 切换到另一个聊天标签后，复选框必须自动复位为未勾选
     fireEvent.click(screen.getByRole('tab', { name: /私聊 Beta/ }))
     const replyToggleAfterSwitch = screen.getByRole('checkbox', {
-      name: '允许将回复发回原聊天',
+      name: 'chat.agent.allowReplyToChat',
     }) as HTMLInputElement
     expect(replyToggleAfterSwitch.checked).toBe(false)
   })
