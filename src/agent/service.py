@@ -42,6 +42,7 @@ class AgentService:
         instance = get_instance_root()
         self.root = root if root is not None else instance / "data" / "agent"
         self.agent: Optional[AcpAgent] = None
+        self._pending_close_agent: Optional[AcpAgent] = None
         self._closing = False
         self.agent_id = "__maibot_agent__"
         self.paused = False
@@ -129,7 +130,7 @@ class AgentService:
     async def _reload(self) -> None:
         async with self._lifecycle_lock:
             settings = self.config.model_dump()
-            if self.agent is not None and self._settings == settings:
+            if self.agent is not None and self._pending_close_agent is None and self._settings == settings:
                 return
             await self.stop()
             if not self.config.enabled:
@@ -199,16 +200,30 @@ class AgentService:
     async def stop(self) -> None:
         self._closing = True
         self._wake.set()
+        active_agent = self.agent
+        agent_to_close = active_agent if active_agent is not None else self._pending_close_agent
+        close_confirmed = agent_to_close is None
+
+        async def _close_tracked_agent() -> None:
+            nonlocal close_confirmed
+            assert agent_to_close is not None
+            await agent_to_close.close()
+            if agent_to_close.connection is None and not getattr(agent_to_close, "_recycle_pending", False):
+                close_confirmed = True
+
         try:
             # 按依赖逆序清理；前一步失败时仍执行后续清理，异常继续向上传播。
             async with AsyncExitStack() as cleanup:
-                if self.agent is not None:
+                if active_agent is not None:
                     cleanup.push_async_callback(self.persist)
-                    cleanup.push_async_callback(self.agent.close)
+                if agent_to_close is not None:
+                    cleanup.push_async_callback(_close_tracked_agent)
                 cleanup.push_async_callback(_cancel_task, self._task)
                 await self._cancel_all_turns()
         finally:
             self.agent = None
+            # 若旧连接进程退出未确认，保留仅用于清理重试的引用，阻止下次重载在旧进程未退时启动替代连接。
+            self._pending_close_agent = None if close_confirmed else agent_to_close
             self._active_turns.clear()
             self._active_turn_tokens.clear()
             self._active_turn_batches.clear()
@@ -384,6 +399,7 @@ class AgentService:
                     if cleaned_task_id in batch_ids:
                         batch_ids[:] = [tid for tid in batch_ids if tid != cleaned_task_id]
                 await agent.save()
+                self._wake.set()
                 queued_result["chat_name"] = self.resolve_chat_name(queued_result["chat_id"])
                 return queued_result
 

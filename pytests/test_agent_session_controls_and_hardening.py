@@ -1397,7 +1397,7 @@ async def test_pr2627_maintainer_review_points_and_r4_fixes(
 
     notices: List[Tuple[str, str]] = []
 
-    async def _fake_report_approval(_svc: Any, target: str, tool_title: str) -> None:
+    async def _fake_report_approval(_svc: Any, target: str, tool_title: str, **_kwargs: Any) -> None:
         notices.append((target, tool_title))
 
     monkeypatch.setattr(agent_messaging, "report_approval_pending", _fake_report_approval)
@@ -1828,7 +1828,7 @@ async def test_pr2627_round4_review_fixes(tmp_path: Path, monkeypatch: pytest.Mo
 
     notices3: List[Tuple[str, str]] = []
 
-    async def _fake_report3(_svc: Any, target: str, tool_title: str) -> None:
+    async def _fake_report3(_svc: Any, target: str, tool_title: str, **_kwargs: Any) -> None:
         notices3.append((target, tool_title))
 
     monkeypatch.setattr(agent_messaging, "report_approval_pending", _fake_report3)
@@ -1903,3 +1903,322 @@ async def test_pr2627_round4_review_fixes(tmp_path: Path, monkeypatch: pytest.Mo
     assert snap4["sessions"][0]["external_session_id"] == "shared-sid-1"
     assert snap4["sessions"][0]["queued_count"] == 1
     await ag4.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_followup_wire_seq_opening_buffer_rollback_wake_and_stop_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #2627 follow-up 回归：
+    1. _active_wire_update_seq 读取 _active_update_seq（通知先到、响应后到仍允许更新）；
+    2. session/new 同批紧随的 config_option_update / current_mode_update 不丢失且未提交前不开审批；
+    3. connect() 保存失败回滚同步恢复 tracker 绑定 SID；
+    4. service.stop() 旧进程退出未确认时保留 _pending_close_agent，阻止下次重载启动替代连接并在退出后完成清理；
+    5. cancel_task() 取消队首排队任务后立即唤醒调度器；
+    6. report_approval_pending() 在等待运行时就绪后若审批已解决/取消则跳过入队；
+    7. policy 单文件 edits 片段识别 old_str/new_str；
+    8. tracker.note_thought 非换行超长尾随空白实际进入截断分支并保留尾部制表符。
+    """
+    from typing import cast
+    from src.agent import messaging as agent_messaging
+    from src.agent.policy import evaluate_permission_policy
+    from src.agent.tracker import AgentTaskTracker
+
+    # 1. Major #1: 通知先到（pro）、随后 set_session_config 响应后到（mini），必须按 _active_update_seq 正确更新为 mini
+    svc1 = _make_service(
+        tmp_path / "f1_wire_seq",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat", acp_permission_policy="approval_required"),
+    )
+    ag1 = AcpAgent(svc1)
+    await ag1.load()
+    svc1.agent = ag1
+
+    reader1 = asyncio.StreamReader()
+    model_pro = {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "pro",
+        "options": [{"value": "pro"}, {"value": "mini"}],
+    }
+    model_mini = {**model_pro, "currentValue": "mini"}
+
+    class _NotifyBeforeResponseStdin:
+        def write(self, data: bytes) -> None:
+            for line in data.decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                rid = msg.get("id")
+                if msg.get("method") == "session/set_config_option" and isinstance(rid, int):
+                    # 同一批里先发旧值 pro 通知，再发确认 mini 响应
+                    payload = (
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sid-f1",
+                                    "update": {
+                                        "sessionUpdate": "config_option_update",
+                                        "configOptions": [model_pro],
+                                    },
+                                },
+                            }
+                        )
+                        + "\n"
+                        + json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": [model_mini]}})
+                        + "\n"
+                    )
+                    reader1.feed_data(payload.encode("utf-8"))
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    conn1 = ACPConnection(ag1._update)
+    conn1.stdout = reader1
+    conn1.stdin = cast(Any, _NotifyBeforeResponseStdin())
+    conn1.capabilities = {"mcpCapabilities": {"http": True}, "sessionCapabilities": {"resume": {}, "close": {}}}
+    conn1._reader = asyncio.create_task(conn1._read_loop())
+    ag1.connection = conn1
+    ag1._mount = {"type": "http", "url": "http://127.0.0.1:1/mcp"}
+    ag1._remote_cwd = str(svc1.workspace)
+    ag1.capabilities = dict(conn1.capabilities)
+    ag1._open_sessions["chat_f1"] = "sid-f1"
+    ag1._session_to_scope["sid-f1"] = "chat_f1"
+    ag1._session_record("chat_f1")["session_id"] = "sid-f1"
+    ag1._record_and_sync_config_options("chat_f1", [model_pro])
+
+    res_f1 = await ag1.set_session_config("chat_f1", "model", "mini")
+    assert res_f1["value"] == "mini"
+    assert ag1.tracker.session_config_options("chat_f1")[0]["current_value"] == "mini"
+
+    # 2. Major #5: session/new 同批紧随 config_option_update 与 current_mode_update，必须在提交后完整保留
+    reader2 = asyncio.StreamReader()
+    mode_payload = {
+        "currentModeId": "ask",
+        "availableModes": [{"id": "ask", "name": "Ask"}, {"id": "code", "name": "Code"}],
+    }
+
+    class _OpenWithImmediateUpdateStdin:
+        def write(self, data: bytes) -> None:
+            for line in data.decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                rid = msg.get("id")
+                if msg.get("method") == "session/new" and isinstance(rid, int):
+                    batch = (
+                        json.dumps(
+                            {"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sid-new-buf", "modes": mode_payload}}
+                        )
+                        + "\n"
+                        + json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sid-new-buf",
+                                    "update": {
+                                        "sessionUpdate": "config_option_update",
+                                        "configOptions": [model_mini],
+                                    },
+                                },
+                            }
+                        )
+                        + "\n"
+                        + json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sid-new-buf",
+                                    "update": {
+                                        "sessionUpdate": "current_mode_update",
+                                        "currentModeId": "code",
+                                    },
+                                },
+                            }
+                        )
+                        + "\n"
+                    )
+                    reader2.feed_data(batch.encode("utf-8"))
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    conn2 = ACPConnection(ag1._update)
+    conn2.stdout = reader2
+    conn2.stdin = cast(Any, _OpenWithImmediateUpdateStdin())
+    conn2.capabilities = {"mcpCapabilities": {"http": True}, "sessionCapabilities": {"resume": {}, "close": {}}}
+    conn2._reader = asyncio.create_task(conn2._read_loop())
+    ag1.connection = conn2
+    ag1._open_sessions.clear()
+    ag1._session_to_scope.clear()
+
+    sid_new = await ag1.connect("chat_buf")
+    assert sid_new == "sid-new-buf"
+    assert [opt["id"] for opt in ag1.tracker.session_config_options("chat_buf")] == ["model"]
+    assert ag1.tracker.session_config_options("chat_buf")[0]["current_value"] == "mini"
+    assert ag1.tracker.session_mode_metadata("chat_buf")["modes"]["currentModeId"] == "code"
+    assert not ag1._opening_control_updates
+
+    # 3. Minor #3: connect() 保存失败回滚必须恢复 tracker 原 SID（原为空时清空）
+    class _OneShotFailConn:
+        failure: Optional[Exception] = None
+
+        async def open_session(self, *_a: Any, **_kw: Any) -> Dict[str, Any]:
+            return {"sessionId": "sid-will-fail-save"}
+
+        async def request(self, *_a: Any, **_kw: Any) -> Dict[str, Any]:
+            return {}
+
+        async def close(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    ag1.connection = cast(Any, _OneShotFailConn())
+    ag1.tracker.bind_session("chat_rb", "sid-prev-bound")
+    orig_save1 = ag1.save
+
+    async def _boom_save() -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ag1, "save", _boom_save)
+    with pytest.raises(OSError, match="disk full"):
+        await ag1.connect("chat_rb")
+    assert ag1.tracker.bound_session_id("chat_rb") == "sid-prev-bound"
+    monkeypatch.setattr(ag1, "save", orig_save1)
+
+    reader1.feed_eof()
+    reader2.feed_eof()
+    conn1._reader.cancel()
+    conn2._reader.cancel()
+    await asyncio.gather(conn1._reader, conn2._reader, return_exceptions=True)
+    ag1.connection = None
+    await ag1.close()
+
+    # 4. Outside-diff: service.stop() 关闭旧进程退出未确认时保留 _pending_close_agent，阻止重载启动替代连接并在退出后完成清理
+    svc_stop = _make_service(
+        tmp_path / "f4_stop_retry",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat"),
+    )
+    ag_stubborn = AcpAgent(svc_stop)
+    await ag_stubborn.load()
+
+    class _StubbornProc4:
+        returncode: Optional[int] = None
+
+    class _StubbornConn4:
+        def __init__(self) -> None:
+            self.process = _StubbornProc4()
+            self.failure: Optional[Exception] = None
+            self.close_calls = 0
+
+        async def close(self, _timeout: float) -> None:
+            self.close_calls += 1
+            if self.process.returncode is None:
+                raise RuntimeError("ACP 子进程退出未确认")
+
+    stub_conn4 = _StubbornConn4()
+    ag_stubborn.connection = cast(Any, stub_conn4)
+    svc_stop.agent = ag_stubborn
+    svc_stop._settings = svc_stop.config.model_dump()
+
+    # 第一次重载（修改配置触发重启）因旧进程未退出报错，必须保留 _pending_close_agent 且不启动新 agent
+    monkeypatch.setattr(svc_stop.config, "acp_timeout", 99.0)
+    with pytest.raises(RuntimeError, match="退出未确认"):
+        await svc_stop._reload()
+    assert svc_stop.agent is None
+    assert svc_stop._pending_close_agent is ag_stubborn
+    assert stub_conn4.close_calls == 1
+
+    # 旧进程仍未退出时第二次重载仍必须阻断，不能悄悄启动第二个连接
+    with pytest.raises(RuntimeError, match="退出未确认"):
+        await svc_stop._reload()
+    assert svc_stop.agent is None
+    assert svc_stop._pending_close_agent is ag_stubborn
+    assert stub_conn4.close_calls == 2
+
+    # 模拟旧进程最终退出后，重载成功清理旧引用并启动新 Agent
+    stub_conn4.process.returncode = 0
+    await svc_stop._reload()
+    assert svc_stop._pending_close_agent is None
+    assert svc_stop.agent is not None and svc_stop.agent is not ag_stubborn
+    await svc_stop.stop()
+
+    # 5. Minor #2: cancel_task() 取消队首排队任务后必须设置 _wake 唤醒调度器
+    svc_wake = _make_service(
+        tmp_path / "f5_cancel_wake",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat"),
+    )
+    ag_wake = AcpAgent(svc_wake)
+    await ag_wake.load()
+    svc_wake.agent = ag_wake
+    tid_wake = await ag_wake.enqueue("队首阻塞任务", reply_to="chat_w")
+    svc_wake._wake.clear()
+    c_res = await svc_wake.cancel_task(task_id=tid_wake)
+    assert c_res["cancelled"] is True
+    assert svc_wake._wake.is_set() is True
+    await ag_wake.close()
+
+    # 6. Minor #5: report_approval_pending 在等待运行时就绪期间若审批已解决则跳过入队
+    svc_msg = _make_service(
+        tmp_path / "f6_approval_recheck",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat"),
+    )
+    ag_msg = AcpAgent(svc_msg)
+    await ag_msg.load()
+    svc_msg.agent = ag_msg
+    enqueued_notices: List[str] = []
+
+    class _FakeRuntime:
+        def enqueue_internal_task(self, *, source_kind: str, text: str, reason: str) -> None:
+            _ = (source_kind, reason)
+            enqueued_notices.append(text)
+
+    async def _slow_get_runtime(target: str) -> _FakeRuntime:
+        _ = target
+        # 模拟等待 runtime 期间 WebUI 已批准该请求
+        ag_msg._permission_waiters.pop("req-fast", None)
+        return _FakeRuntime()
+
+    from src.chat.heart_flow import heartflow_manager as hf_mod
+
+    monkeypatch.setattr(agent_messaging, "resolve_chat", lambda t: t)
+    monkeypatch.setattr(hf_mod.heartflow_manager, "get_or_create_heartflow_chat", _slow_get_runtime)
+    ag_msg._permission_waiters["req-fast"] = ("chat_m", asyncio.get_running_loop().create_future(), [])
+    await agent_messaging.report_approval_pending(svc_msg, "chat_m", "run cmd", request_id="req-fast")
+    assert enqueued_notices == []
+    # 仍在等待中时正常入队
+    ag_msg._permission_waiters["req-still"] = ("chat_m", asyncio.get_running_loop().create_future(), [])
+    await agent_messaging.report_approval_pending(svc_msg, "chat_m", "run cmd", request_id="req-still")
+    assert len(enqueued_notices) == 1
+    ag_msg._permission_waiters.clear()
+    await ag_msg.close()
+
+    # 7. Minor #1: auto_accept_edits 下单文件 edits 片段包含 old_str/new_str 时正常自动放行
+    ws7 = tmp_path / "ws7"
+    ws7.mkdir()
+    assert evaluate_permission_policy(
+        "auto_accept_edits",
+        {"kind": "edit", "rawInput": {"path": "notes.md", "edits": [{"old_str": "a", "new_str": "b"}]}},
+        cwd=str(ws7),
+    ) == ("allow", True)
+
+    # 8. Minor #2-test: 非换行超长尾随空白截断实际进入 trailing_ws[-ws_keep:] 分支并保留尾部制表符
+    tr8 = AgentTaskTracker()
+    tr8.mark_running("s8", "c8", ["t8"], "ext8")
+    tr8.note_thought("s8", "x" + (" " * 256) + ("\t" * 256))
+    tr8.note_thought("s8", "y")
+    assert tr8._scopes["s8"].last_thought.endswith("\ty")

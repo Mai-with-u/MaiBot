@@ -23,7 +23,7 @@ class _AcpModeControlMixin(_MixinBase):
 
     def _active_wire_update_seq(self) -> int:
         conn = self.connection
-        seq = getattr(conn, "_current_update_seq", 0) if conn is not None else 0
+        seq = getattr(conn, "_active_update_seq", 0) if conn is not None else 0
         return seq if isinstance(seq, int) and seq > 0 else 0
 
     def _bump_scope_channel_rev(

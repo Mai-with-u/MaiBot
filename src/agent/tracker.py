@@ -556,6 +556,10 @@ class AgentTaskTracker:
             )
             self._ensure_scope(scope_key, chat_id)
 
+    def bound_session_id(self, scope_key: str) -> Optional[str]:
+        scope = self._scopes.get(scope_key)
+        return scope.external_session_id if scope is not None else None
+
     def bind_session(self, scope_key: str, external_session_id: Optional[str], chat_id: str = "") -> None:
         scope = self._ensure_scope(scope_key, chat_id)
         scope.external_session_id = external_session_id
