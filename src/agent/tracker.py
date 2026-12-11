@@ -900,6 +900,10 @@ class AgentTaskTracker:
     def remove_pending_permission(self, request_id: str) -> Optional[PendingPermissionRecord]:
         return self._pending_permissions.pop(request_id, None)
 
+    def pending_permission_title(self, request_id: str) -> str:
+        record = self._pending_permissions.get(request_id)
+        return record.title if record is not None else ""
+
     def clear_scope_permissions(self, scope_key: str) -> List[str]:
         removed = [req_id for req_id, rec in self._pending_permissions.items() if rec.scope_key == scope_key]
         for req_id in removed:

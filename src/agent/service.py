@@ -208,7 +208,7 @@ class AgentService:
             nonlocal close_confirmed
             assert agent_to_close is not None
             await agent_to_close.close()
-            if agent_to_close.connection is None and not getattr(agent_to_close, "_recycle_pending", False):
+            if agent_to_close.connection is None and not agent_to_close._recycle_pending:
                 close_confirmed = True
 
         try:

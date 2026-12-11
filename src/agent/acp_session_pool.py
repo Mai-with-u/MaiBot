@@ -516,8 +516,11 @@ class _AcpSessionPoolMixin(_MixinBase):
                 rpc_timeout: Optional[float] = None if is_real_acp else self.config.acp_timeout
                 staged_opening_sids: Set[str] = set()
                 open_resp_seq_box = [0]
+                open_attempt_active = True
 
                 def _stage_opening_controls(resp_seq: int, resp_result: Any) -> None:
+                    if not open_attempt_active:
+                        return
                     open_resp_seq_box[0] = resp_seq
                     candidate_sid = saved_sid
                     if not candidate_sid and isinstance(resp_result, dict):
@@ -526,11 +529,13 @@ class _AcpSessionPoolMixin(_MixinBase):
                             candidate_sid = raw_sid
                     if not candidate_sid:
                         return
+                    # session/load 响应到达后立即结束回放屏蔽态，使同批后续控件通知进入暂存缓冲而非提前写入后被响应覆盖。
+                    self._replaying_sessions.pop(candidate_sid, None)
                     if candidate_sid not in self._opening_control_updates:
                         while len(self._opening_control_updates) >= 16:
                             oldest_sid = next(iter(self._opening_control_updates))
                             self._opening_control_updates.pop(oldest_sid, None)
-                        self._opening_control_updates[candidate_sid] = []
+                    self._opening_control_updates[candidate_sid] = {}
                     staged_opening_sids.add(candidate_sid)
 
                 async def _call_open(target_sid: Optional[str], *, method_arg: str = "resume") -> Dict[str, Any]:
@@ -622,16 +627,14 @@ class _AcpSessionPoolMixin(_MixinBase):
                     if self.config.acp_model:
                         effective_session_for_model = session
                         if not isinstance(session.get("configOptions"), list):
-                            buffered_for_model = self._opening_control_updates.get(connected_session_id, [])
-                            for _bseq, _bupd in reversed(buffered_for_model):
-                                if _bupd.get("sessionUpdate") == "config_option_update" and isinstance(
-                                    _bupd.get("configOptions"), list
-                                ):
-                                    effective_session_for_model = {
-                                        **session,
-                                        "configOptions": _bupd["configOptions"],
-                                    }
-                                    break
+                            buffered_cfg = self._opening_control_updates.get(connected_session_id, {}).get(
+                                "config_option_update"
+                            )
+                            if buffered_cfg is not None and isinstance(buffered_cfg[1].get("configOptions"), list):
+                                effective_session_for_model = {
+                                    **session,
+                                    "configOptions": buffered_cfg[1]["configOptions"],
+                                }
                         try:
                             if use_native_select_model_seq:
                                 model_result, model_resp_seq = await connection.select_model_with_seq(
@@ -681,7 +684,8 @@ class _AcpSessionPoolMixin(_MixinBase):
                         self._connected_session_id = connected_session_id
                         self._open_sessions[resolved_scope] = connected_session_id
                         self._session_to_scope[connected_session_id] = resolved_scope
-                        buffered_updates = self._opening_control_updates.pop(connected_session_id, [])
+                        buffered_map = self._opening_control_updates.pop(connected_session_id, {})
+                        buffered_updates = sorted(buffered_map.values(), key=lambda item: item[0])
                         self.tracker.bind_session(
                             resolved_scope,
                             connected_session_id,
@@ -815,6 +819,7 @@ class _AcpSessionPoolMixin(_MixinBase):
                         raise
                     return connected_session_id
                 finally:
+                    open_attempt_active = False
                     for staged_sid in staged_opening_sids:
                         self._opening_control_updates.pop(staged_sid, None)
             except BaseException:

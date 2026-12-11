@@ -2222,3 +2222,404 @@ async def test_acp_followup_wire_seq_opening_buffer_rollback_wake_and_stop_retry
     tr8.note_thought("s8", "x" + (" " * 256) + ("\t" * 256))
     tr8.note_thought("s8", "y")
     assert tr8._scopes["s8"].last_thought.endswith("\ty")
+
+
+@pytest.mark.asyncio
+async def test_acp_opening_buffer_late_timeout_load_batch_and_approval_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #2629 合入后收尾加固：
+    1. 存在活跃兄弟会话时开会话超时，宽限期内到达的迟到响应不再重建 _opening_control_updates 脏缓冲；
+    2. session/load 同批紧随的 current_mode_update / config_option_update 在响应后立即退出回放态并按序生效；
+    3. _opening_control_updates 按控件频道保留最新通知，大量 config_option_update 不会挤掉 current_mode_update；
+    4. report_approval_pending 同步校验 future.done()、回合令牌一致性和同作用域剩余待审批请求回退。
+    """
+    from typing import cast
+    from src.agent import messaging as agent_messaging
+
+    # 1. 开会话超时（存在活跃兄弟会话不回收连接）-> 迟到响应与同批通知不能污染后续恢复
+    svc1 = _make_service(
+        tmp_path / "c1_late_open",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat", acp_timeout=0.05, max_chat_sessions=4),
+    )
+    ag1 = AcpAgent(svc1)
+    await ag1.load()
+    svc1.agent = ag1
+
+    reader1 = asyncio.StreamReader()
+    resume_ids: List[int] = []
+    stale_opt = {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "stale-old",
+        "options": [{"value": "stale-old"}, {"value": "fresh"}],
+    }
+
+    class _LateResumeStdin:
+        def write(self, data: bytes) -> None:
+            for line in data.decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                rid = msg.get("id")
+                method = msg.get("method")
+                if not isinstance(rid, int):
+                    continue
+                if method == "session/resume":
+                    resume_ids.append(rid)
+                    if len(resume_ids) == 2:
+                        # 第二次恢复：仅返回 modes，不再携带 configOptions，验证不会回放首次迟到的 stale-old
+                        resp = json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "sessionId": "sid-late-1",
+                                    "modes": {"currentModeId": "code", "availableModes": [{"id": "code"}]},
+                                },
+                            }
+                        )
+                        reader1.feed_data((resp + "\n").encode("utf-8"))
+                elif method == "session/close":
+                    reader1.feed_data((json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}) + "\n").encode("utf-8"))
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    conn1 = ACPConnection(ag1._update)
+    conn1.stdout = reader1
+    conn1.stdin = cast(Any, _LateResumeStdin())
+    conn1.capabilities = {"mcpCapabilities": {"http": True}, "sessionCapabilities": {"resume": {}, "close": {}}}
+    conn1._reader = asyncio.create_task(conn1._read_loop())
+    ag1.connection = conn1
+    ag1._mount = {"type": "http", "url": "http://127.0.0.1:1/mcp"}
+    ag1._remote_cwd = str(svc1.workspace)
+    ag1.capabilities = dict(conn1.capabilities)
+    ag1._open_sessions["chat_sib"] = "sid-sib"
+    ag1._session_to_scope["sid-sib"] = "chat_sib"
+    ag1._active_scopes.add("chat_sib")
+    ag1.backend_state["sessions"] = {"chat_late": {"session_id": "sid-late-1"}}
+
+    with pytest.raises(asyncio.TimeoutError):
+        await ag1.connect("chat_late")
+    assert len(resume_ids) == 1
+    reaper_task = ag1._reaping_saved_sids.get("sid-late-1")
+    assert reaper_task is not None
+
+    late_batch = (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": resume_ids[0],
+                "result": {
+                    "sessionId": "sid-late-1",
+                    "modes": {"currentModeId": "ask", "availableModes": [{"id": "ask"}, {"id": "code"}]},
+                },
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sid-late-1",
+                    "update": {"sessionUpdate": "config_option_update", "configOptions": [stale_opt]},
+                },
+            }
+        )
+        + "\n"
+    )
+    reader1.feed_data(late_batch.encode("utf-8"))
+    await reaper_task
+    assert not ag1._opening_control_updates
+
+    ag1._active_scopes.discard("chat_sib")
+    sid_retry = await ag1.connect("chat_late")
+    assert sid_retry == "sid-late-1"
+    assert ag1.tracker.session_config_options("chat_late") == []
+
+    # 2. session/load 响应与紧随控件通知同批到达：响应后即退出回放态，通知不被 response 覆盖
+    svc2 = _make_service(
+        tmp_path / "c2_load_batch",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat"),
+    )
+    ag2 = AcpAgent(svc2)
+    await ag2.load()
+    svc2.agent = ag2
+
+    reader2 = asyncio.StreamReader()
+    opt_mini = {**stale_opt, "currentValue": "mini", "options": [{"value": "pro"}, {"value": "mini"}]}
+
+    class _LoadBatchStdin:
+        def write(self, data: bytes) -> None:
+            for line in data.decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                rid = msg.get("id")
+                if msg.get("method") == "session/load" and isinstance(rid, int):
+                    batch = (
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "sessionId": "sid-load-1",
+                                    "modes": {
+                                        "currentModeId": "ask",
+                                        "availableModes": [{"id": "ask"}, {"id": "code"}],
+                                    },
+                                },
+                            }
+                        )
+                        + "\n"
+                        + json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sid-load-1",
+                                    "update": {"sessionUpdate": "current_mode_update", "currentModeId": "code"},
+                                },
+                            }
+                        )
+                        + "\n"
+                        + json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sid-load-1",
+                                    "update": {"sessionUpdate": "config_option_update", "configOptions": [opt_mini]},
+                                },
+                            }
+                        )
+                        + "\n"
+                    )
+                    reader2.feed_data(batch.encode("utf-8"))
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    conn2 = ACPConnection(ag2._update)
+    conn2.stdout = reader2
+    conn2.stdin = cast(Any, _LoadBatchStdin())
+    conn2.capabilities = {"mcpCapabilities": {"http": True}, "loadSession": True, "sessionCapabilities": {}}
+    conn2._reader = asyncio.create_task(conn2._read_loop())
+    ag2.connection = conn2
+    ag2._mount = {"type": "http", "url": "http://127.0.0.1:1/mcp"}
+    ag2._remote_cwd = str(svc2.workspace)
+    ag2.capabilities = dict(conn2.capabilities)
+    ag2.backend_state["sessions"] = {"chat_load": {"session_id": "sid-load-1"}}
+
+    sid_loaded = await ag2.connect("chat_load")
+    assert sid_loaded == "sid-load-1"
+    assert ag2.tracker.session_mode_metadata("chat_load")["modes"]["currentModeId"] == "code"
+    assert ag2.tracker.session_config_options("chat_load")[0]["current_value"] == "mini"
+    assert not ag2._replaying_sessions
+    assert not ag2._opening_control_updates
+
+    # 3. 40 条 config_option_update 不挤掉同批的 current_mode_update
+    reader3 = asyncio.StreamReader()
+
+    class _BurstOpeningStdin:
+        def write(self, data: bytes) -> None:
+            for line in data.decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                rid = msg.get("id")
+                if msg.get("method") == "session/new" and isinstance(rid, int):
+                    lines = [
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "sessionId": "sid-burst-1",
+                                    "modes": {
+                                        "currentModeId": "ask",
+                                        "availableModes": [{"id": "ask"}, {"id": "code"}],
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sid-burst-1",
+                                    "update": {"sessionUpdate": "current_mode_update", "currentModeId": "code"},
+                                },
+                            }
+                        ),
+                    ]
+                    for idx in range(40):
+                        val = f"v{idx}"
+                        opt = {
+                            "id": "model",
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": val,
+                            "options": [{"value": val}],
+                        }
+                        lines.append(
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "sid-burst-1",
+                                        "update": {"sessionUpdate": "config_option_update", "configOptions": [opt]},
+                                    },
+                                }
+                            )
+                        )
+                    reader3.feed_data(("\n".join(lines) + "\n").encode("utf-8"))
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    conn3 = ACPConnection(ag2._update)
+    conn3.stdout = reader3
+    conn3.stdin = cast(Any, _BurstOpeningStdin())
+    conn3.capabilities = {"mcpCapabilities": {"http": True}, "sessionCapabilities": {"resume": {}, "close": {}}}
+    conn3._reader = asyncio.create_task(conn3._read_loop())
+    ag2.connection = conn3
+    ag2._open_sessions.clear()
+    ag2._session_to_scope.clear()
+    ag2.capabilities = dict(conn3.capabilities)
+
+    sid_burst = await ag2.connect("chat_burst")
+    assert sid_burst == "sid-burst-1"
+    assert ag2.tracker.session_mode_metadata("chat_burst")["modes"]["currentModeId"] == "code"
+    assert ag2.tracker.session_config_options("chat_burst")[0]["current_value"] == "v39"
+    assert not ag2._opening_control_updates
+
+    for rd, cn in ((reader1, conn1), (reader2, conn2), (reader3, conn3)):
+        rd.feed_eof()
+        assert cn._reader is not None
+        cn._reader.cancel()
+        await asyncio.gather(cn._reader, return_exceptions=True)
+    ag1.connection = None
+    ag2.connection = None
+    await ag1.close()
+    await ag2.close()
+
+    # 4. report_approval_pending：future.done() 拦截、同作用域剩余待审批回退、回合切换跳过
+    svc4 = _make_service(
+        tmp_path / "c4_approval_race",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat"),
+    )
+    ag4 = AcpAgent(svc4)
+    await ag4.load()
+    svc4.agent = ag4
+    notices: List[str] = []
+
+    class _FakeRuntime4:
+        def enqueue_internal_task(self, *, source_kind: str, text: str, reason: str) -> None:
+            _ = (source_kind, reason)
+            notices.append(text)
+
+    async def _get_runtime_hook(target: str) -> _FakeRuntime4:
+        _ = target
+        if hook_action is not None:
+            hook_action()
+        return _FakeRuntime4()
+
+    from src.chat.heart_flow import heartflow_manager as hf_mod
+
+    monkeypatch.setattr(agent_messaging, "resolve_chat", lambda t: t)
+    monkeypatch.setattr(hf_mod.heartflow_manager, "get_or_create_heartflow_chat", _get_runtime_hook)
+
+    loop = asyncio.get_running_loop()
+    ag4._scope_turn_tokens["chat_m"] = "turn-1"
+
+    # 4a: req-done 仍在字典中，但等待 runtime 期间 Future 已完成（无剩余待审批）-> 跳过
+    fut_done: asyncio.Future[Tuple[Any, str]] = loop.create_future()
+    ag4._permission_waiters["req-done"] = ("chat_m", fut_done, [])
+
+    def _complete_done() -> None:
+        fut_done.set_result(("allow", ""))
+
+    hook_action: Optional[Callable[[], None]] = _complete_done
+    await agent_messaging.report_approval_pending(
+        svc4, "chat_m", "命令A", request_id="req-done", scope_key="chat_m", turn_token="turn-1"
+    )
+    assert notices == []
+    ag4._permission_waiters.clear()
+
+    # 4b: 同回合并发 A/B，等待 runtime 期间 A 被解决但 B 仍等待 -> 不丢提醒，且展示 B 的标题
+    fut_a: asyncio.Future[Tuple[Any, str]] = loop.create_future()
+    fut_b: asyncio.Future[Tuple[Any, str]] = loop.create_future()
+    ag4._permission_waiters["req-a"] = ("chat_m", fut_a, [])
+    ag4._permission_waiters["req-b"] = ("chat_m", fut_b, [])
+    ag4.tracker.add_pending_permission(
+        request_id="req-a",
+        scope_key="chat_m",
+        chat_id="chat_m",
+        session_id="sid-m",
+        tool_call_id="tc-a",
+        tool_kind="execute",
+        title="命令A",
+        detail="",
+        changed_paths=[],
+        paths_unknown=False,
+        within_workspace=True,
+        options=[],
+    )
+    ag4.tracker.add_pending_permission(
+        request_id="req-b",
+        scope_key="chat_m",
+        chat_id="chat_m",
+        session_id="sid-m",
+        tool_call_id="tc-b",
+        tool_kind="edit",
+        title="编辑B",
+        detail="",
+        changed_paths=[],
+        paths_unknown=False,
+        within_workspace=True,
+        options=[],
+    )
+
+    def _finish_a() -> None:
+        fut_a.set_result(("allow", ""))
+        ag4.tracker.remove_pending_permission("req-a")
+
+    hook_action = _finish_a
+    await agent_messaging.report_approval_pending(
+        svc4, "chat_m", "命令A", request_id="req-a", scope_key="chat_m", turn_token="turn-1"
+    )
+    assert len(notices) == 1
+    assert "编辑B" in notices[0]
+
+    # 4c: 等待 runtime 期间回合已切换为 turn-2 -> 旧 turn-1 通知跳过
+    def _switch_turn() -> None:
+        ag4._scope_turn_tokens["chat_m"] = "turn-2"
+
+    hook_action = _switch_turn
+    await agent_messaging.report_approval_pending(
+        svc4, "chat_m", "编辑B", request_id="req-b", scope_key="chat_m", turn_token="turn-1"
+    )
+    assert len(notices) == 1
+
+    ag4._permission_waiters.clear()
+    await ag4.close()

@@ -122,7 +122,7 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
         self._session_to_scope: Dict[str, str] = {}
         self._active_scopes: Set[str] = set()
         self._replaying_sessions: Dict[str, str] = {}
-        self._opening_control_updates: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+        self._opening_control_updates: Dict[str, Dict[str, Tuple[int, Dict[str, Any]]]] = {}
         self._abandoned_sessions: Set[str] = set()
         self._unclosed_remote_sessions: Set[str] = set()
         self._pending_open_slots: Set[str] = set()
@@ -518,9 +518,8 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
         if scope_key is None:
             opening_buf = self._opening_control_updates.get(session_id)
             if opening_buf is not None and kind in {"current_mode_update", "config_option_update"}:
-                if len(opening_buf) >= 32:
-                    del opening_buf[0]
-                opening_buf.append((self._active_wire_update_seq(), deepcopy(update)))
+                opening_buf.pop(kind, None)
+                opening_buf[kind] = (self._active_wire_update_seq(), deepcopy(update))
             return
         chat_id = self.chat_id_for_scope(scope_key)
 

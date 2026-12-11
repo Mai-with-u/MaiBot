@@ -266,7 +266,7 @@ if TYPE_CHECKING:
         _session_to_scope: Dict[str, str]
         _active_scopes: Set[str]
         _replaying_sessions: Dict[str, str]
-        _opening_control_updates: Dict[str, List[Tuple[int, Dict[str, Any]]]]
+        _opening_control_updates: Dict[str, Dict[str, Tuple[int, Dict[str, Any]]]]
         _abandoned_sessions: Set[str]
         _unclosed_remote_sessions: Set[str]
         _pending_open_slots: Set[str]
