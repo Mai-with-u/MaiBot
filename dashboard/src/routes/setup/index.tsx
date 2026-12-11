@@ -29,6 +29,11 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { cn } from '@/lib/utils'
+import {
+  LANGUAGE_CODES,
+  LANGUAGE_NAMES,
+  resolveLanguageCode,
+} from '@/components/layout/language-options'
 import { findTemplateByBaseUrl } from '@/routes/config/providerTemplates'
 import { APP_NAME } from '@/lib/version'
 import { useToast } from '@/hooks/use-toast'
@@ -79,13 +84,6 @@ import { PERSONALITY_MODES, readSetupDraft, writeSetupDraft } from './draft'
 import type { PersonalityMode } from './draft'
 
 const MODEL_FETCH_MAX_ATTEMPTS = 3
-const LANGUAGE_CODES = ['zh', 'en', 'ja', 'ko'] as const
-const LANGUAGE_NAMES: Record<(typeof LANGUAGE_CODES)[number], string> = {
-  zh: '中文',
-  en: 'English',
-  ja: '日本語',
-  ko: '한국어',
-}
 
 export function SetupPage() {
   const { host, selected_bot_id } = useHostRuntime()
@@ -116,7 +114,7 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
   const { toast } = useToast()
   const { theme, setTheme, themeConfig, updateThemeConfig } = useTheme()
   const setDashboardStylePreview = useContext(DashboardStylePreviewContext)
-  const currentLang = i18nInstance.resolvedLanguage || i18nInstance.language || 'zh'
+  const currentLang = resolveLanguageCode(i18nInstance.resolvedLanguage || i18nInstance.language)
   const createDefaultPersonalityConfig = (): PersonalityConfig => ({
     personality: t('setupPage.defaults.personality.personality'),
     behavior_style: t('setupPage.defaults.personality.behaviorStyle'),
@@ -1039,10 +1037,7 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="sm" className="gap-2">
               <Globe className="h-4 w-4" />
-              <span className="hidden text-xs sm:inline">
-                {LANGUAGE_NAMES[currentLang.split('-')[0] as (typeof LANGUAGE_CODES)[number]] ??
-                  currentLang}
-              </span>
+              <span className="hidden text-xs sm:inline">{LANGUAGE_NAMES[currentLang]}</span>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
@@ -1052,10 +1047,10 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
                 onClick={() => i18nInstance.changeLanguage(code)}
                 className={cn(
                   'cursor-pointer',
-                  currentLang.split('-')[0] === code && 'text-primary font-semibold'
+                  currentLang === code && 'text-primary font-semibold'
                 )}
               >
-                {currentLang.split('-')[0] === code && <span className="mr-2">✓</span>}
+                {currentLang === code && <span className="mr-2">✓</span>}
                 {LANGUAGE_NAMES[code]}
               </DropdownMenuItem>
             ))}

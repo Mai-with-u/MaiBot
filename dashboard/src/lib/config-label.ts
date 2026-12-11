@@ -1,23 +1,33 @@
+import { normalizeLanguageCode } from '@/i18n/languages'
+import type { LanguageCode } from '@/i18n/languages'
 import type { FieldSchema, LocalizedText } from '@/types/config-schema'
 
-const LANGUAGE_ALIASES: Record<string, string[]> = {
-  zh: ['zh_CN', 'zh-CN', 'zh'],
+const LANGUAGE_ALIASES: Record<LanguageCode, string[]> = {
+  zh: ['zh_CN', 'zh-CN', 'zh_Hans', 'zh-Hans', 'zh'],
+  'zh-TW': ['zh_TW', 'zh-TW', 'zh_Hant', 'zh-Hant', 'zh_HK', 'zh-HK', 'zh_CN', 'zh-CN', 'zh'],
   en: ['en_US', 'en-US', 'en'],
   ja: ['ja_JP', 'ja-JP', 'ja'],
   ko: ['ko_KR', 'ko-KR', 'ko'],
 }
 
-function getLanguageCandidates(language?: string) {
-  const normalized = (language || '').replace('-', '_')
-  const baseLanguage = normalized.split('_')[0]
-  return [
-    normalized,
-    language || '',
-    ...(LANGUAGE_ALIASES[baseLanguage] ?? []),
-    'zh_CN',
-    'zh-CN',
-    'zh',
-  ].filter(Boolean)
+export function getLanguageCandidates(language?: string): string[] {
+  const normalizedUnderscore = (language || '').replace(/-/g, '_')
+  const normalizedHyphen = (language || '').replace(/_/g, '-')
+  const canonical = normalizeLanguageCode(language)
+
+  return Array.from(
+    new Set(
+      [
+        normalizedUnderscore,
+        normalizedHyphen,
+        language || '',
+        ...(canonical ? LANGUAGE_ALIASES[canonical] : []),
+        'zh_CN',
+        'zh-CN',
+        'zh',
+      ].filter(Boolean)
+    )
+  )
 }
 
 export function resolveLocalizedText(

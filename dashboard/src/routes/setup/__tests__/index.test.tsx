@@ -21,6 +21,8 @@ const mocks = vi.hoisted(() => {
     navigate: vi.fn(),
     toast: vi.fn(),
     changeLanguage: vi.fn(),
+    resolvedLanguage: 'zh',
+    language: 'zh',
     loadSetupStatus: vi.fn(),
     loadBotBasicConfig: vi.fn(),
     loadBasicSetupConfig: vi.fn(),
@@ -54,8 +56,8 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: mocks.t,
     i18n: {
-      resolvedLanguage: 'zh',
-      language: 'zh',
+      resolvedLanguage: mocks.resolvedLanguage,
+      language: mocks.language,
       changeLanguage: mocks.changeLanguage,
     },
   }),
@@ -188,6 +190,9 @@ async function clickNextAndWaitStep(current: number, total = 3) {
 
 beforeEach(() => {
   sessionStorage.clear()
+  mocks.resolvedLanguage = 'zh'
+  mocks.language = 'zh'
+  mocks.changeLanguage.mockReset()
   mocks.loadSetupStatus.mockResolvedValue({ ...defaultStatus })
   mocks.loadBotBasicConfig.mockResolvedValue({ ...defaultBotBasic })
   mocks.loadBasicSetupConfig.mockResolvedValue({
@@ -546,11 +551,26 @@ describe('SetupPage 语言切换', () => {
     render(<SetupPage />)
     await waitLoadingDone()
 
+    fireEvent.click(screen.getByRole('button', { name: '繁體中文' }))
+    expect(mocks.changeLanguage).toHaveBeenCalledWith('zh-TW')
+
     fireEvent.click(screen.getByRole('button', { name: 'English' }))
     expect(mocks.changeLanguage).toHaveBeenCalledWith('en')
 
     fireEvent.click(screen.getByRole('button', { name: '한국어' }))
     expect(mocks.changeLanguage).toHaveBeenCalledWith('ko')
+  })
+
+  it('当前语言为 zh-TW 时展示繁體中文且不会被截断为简体中文', async () => {
+    mocks.resolvedLanguage = 'zh-TW'
+    mocks.language = 'zh-TW'
+
+    render(<SetupPage />)
+    await waitLoadingDone()
+
+    const triggerButton = screen.getByRole('button', { name: '繁體中文' })
+    expect(triggerButton).toHaveTextContent('繁體中文')
+    expect(triggerButton).not.toHaveTextContent('简体中文')
   })
 })
 
