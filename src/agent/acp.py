@@ -34,21 +34,12 @@ _QUOTED_SECRET_KEY_ALT = rf"authorization|{_SECRET_KEY_ALT}"
 _SENSITIVE_JSON_KEY_RE = re.compile(rf"^(?:authorization|{_SECRET_KEY_ALT})$", re.IGNORECASE)
 _STDERR_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _STDERR_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=/]+", re.IGNORECASE)
-_AUTH_PARAM_KEY = (
-    r"(?:credential|signedheaders|signature|username|realm|nonce|uri|qop|nc|cnonce"
-    r"|response|opaque|algorithm|charset|userhash|domain|stale|oauth_[a-z0-9_]+|sid|k|r|c|p|s|v)"
-)
-_AUTH_PARAM_PAIR = rf'(?:{_AUTH_PARAM_KEY}\s*=\s*(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;}}\])]+))'
-_STDERR_PARAM_AUTH_HEADER_RE = re.compile(
-    rf"(?i)(\bauthorization\s*[:=]\s*)(?!Bearer\s+\[redacted\](?=$|[\s,;}}\]\)]))(?!\[redacted\](?=$|[\s,;}}\]\)]))"
-    rf"(?:Digest|AWS4-HMAC-SHA256|OAuth|HOBA|Mutual|SCRAM-[A-Za-z0-9._-]+)[ \t]+"
-    rf"{_AUTH_PARAM_PAIR}(?:[ \t]*,[ \t]*{_AUTH_PARAM_PAIR})*"
-)
-_STDERR_SINGLE_AUTH_HEADER_RE = re.compile(
-    r"(?i)(\bauthorization\s*[:=]\s*)(?!Bearer\s+\[redacted\](?=$|[\s,;}\]\)]))(?!\[redacted\](?=$|[\s,;}\]\)]))"
-    r"(?:[A-Za-z][A-Za-z0-9._-]{0,31}[ \t]+)?"
-    r'[^\s"\',;}\])]+'
-)
+_STDERR_AUTH_HEADER_PREFIX_RE = re.compile(r"(?i)\bauthorization\s*[:=]\s*")
+_STDERR_AUTH_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,31}")
+_STDERR_AUTH_PARAM_HEAD_RE = re.compile(r"([A-Za-z0-9!#$%&'*+\-.^_`|~]+)[ \t]*=[ \t]*")
+_STDERR_AUTH_SINGLE_SCHEMES = frozenset({"basic", "bearer"})
+_STDERR_AUTH_PARAM_SCHEMES = frozenset({"digest", "aws4-hmac-sha256", "oauth", "hoba", "mutual"})
+_STDERR_AUTH_BOUNDARY_CHARS = frozenset("\r\n;]})")
 _STDERR_API_KEY_RE = re.compile(r'\bx-api-key:\s*[^\s"\']+', re.IGNORECASE)
 _STDERR_ESCAPED_D_SECRET_RE = re.compile(
     rf'(?i)((?:\\")?(?:{_QUOTED_SECRET_KEY_ALT})(?:\\")?\s*[:=]\s*\\")((?:\\\\|\\[^"\\]|[^"\\])*)(\\"|"|$)'
@@ -348,6 +339,191 @@ def _redact_structured_secret_values(text: str) -> str:
     return "".join(out)
 
 
+def _is_auth_param_start(text: str, pos: int) -> bool:
+    m = _STDERR_AUTH_PARAM_HEAD_RE.match(text, pos)
+    if m is None:
+        return False
+    val_pos = m.end()
+    if val_pos >= len(text):
+        return False
+    ch = text[val_pos]
+    # 排除 base64 尾部的 '=' / '==' 填充误判（如 Basic dXNlcj1hYmM=）。
+    return ch not in ("=", " ", "\t", "\r", "\n", ",", ";", "}", "]", ")")
+
+
+def _scan_auth_param_list_end(text: str, start: int) -> int:
+    """按参数列表语法扫描认证参数段；遇到未知扩展参数继续扫描，遇未闭合引号或不确定边界时 fail-closed。"""
+    n = len(text)
+    i = start
+    matched_any = False
+    while i < n:
+        while i < n and text[i] in (" ", "\t"):
+            i += 1
+        if i >= n or text[i] in _STDERR_AUTH_BOUNDARY_CHARS:
+            break
+        m = _STDERR_AUTH_PARAM_HEAD_RE.match(text, i)
+        if m is None:
+            # 认证方案后或逗号后遇到非 key=value 片段：无法确定边界，fail-closed 遮盖至明确分隔符。
+            while i < n and text[i] not in _STDERR_AUTH_BOUNDARY_CHARS:
+                i += 1
+            return i
+        val_pos = m.end()
+        if val_pos >= n or text[val_pos] in (",", ";", "}", "]", ")", "\r", "\n"):
+            while i < n and text[i] not in _STDERR_AUTH_BOUNDARY_CHARS:
+                i += 1
+            return i
+        ch = text[val_pos]
+        if ch in ('"', "'") or (ch == "\\" and val_pos + 1 < n and text[val_pos + 1] in ('"', "'")):
+            escaped_quote = ch == "\\"
+            quote = text[val_pos + 1] if escaped_quote else ch
+            j = val_pos + (2 if escaped_quote else 1)
+            closed = False
+            while j < n:
+                if escaped_quote:
+                    if text[j] == "\\" and j + 1 < n and text[j + 1] == quote:
+                        j += 2
+                        closed = True
+                        break
+                    if text[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                else:
+                    if text[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if text[j] == quote:
+                        j += 1
+                        closed = True
+                        break
+                if text[j] in ("\r", "\n"):
+                    break
+                j += 1
+            if not closed or (j < n and text[j] not in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")")):
+                # 未闭合引号或引号错位（如日志截断）：fail-closed 遮盖至行尾。
+                while j < n and text[j] not in ("\r", "\n"):
+                    j += 1
+                return j
+            i = j
+        else:
+            j = val_pos
+            while j < n and text[j] not in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")"):
+                j += 1
+            i = j
+        matched_any = True
+        k = i
+        while k < n and text[k] in (" ", "\t"):
+            k += 1
+        if k < n and text[k] == ",":
+            i = k + 1
+            continue
+        break
+    if not matched_any:
+        while i < n and text[i] not in _STDERR_AUTH_BOUNDARY_CHARS:
+            i += 1
+    return i
+
+
+def _redact_authorization_headers(text: str) -> str:
+    """对明文 Authorization 头值脱敏：单值方案保留逗号后的诊断字段，参数型方案（含 RFC 7616 扩展参数）完整遮盖参数列表。"""
+    n = len(text)
+    out: List[str] = []
+    cursor = 0
+    while cursor < n:
+        match = _STDERR_AUTH_HEADER_PREFIX_RE.search(text, cursor)
+        if match is None:
+            out.append(text[cursor:])
+            break
+        val_start = match.end()
+        if val_start >= n:
+            out.append(text[cursor:])
+            break
+        rest = text[val_start:]
+        # 保留已由前序规则脱敏且边界清晰的字面量。
+        skip_len = 0
+        for sentinel in ("Bearer [redacted]", "[redacted]", '"[redacted]"', "'[redacted]'"):
+            if rest.startswith(sentinel):
+                end_pos = val_start + len(sentinel)
+                if end_pos == n or text[end_pos] in _STDERR_FIELD_DELIMITERS:
+                    skip_len = len(sentinel)
+                    break
+        if skip_len:
+            out.append(text[cursor : val_start + skip_len])
+            cursor = val_start + skip_len
+            continue
+        if text[val_start] in _STDERR_FIELD_DELIMITERS:
+            out.append(text[cursor:val_start])
+            cursor = val_start
+            continue
+        if text[val_start] in ('"', "'"):
+            # 前序引号规则未匹配到的未闭合引号：fail-closed 至行尾。
+            val_end = val_start
+            while val_end < n and text[val_end] not in ("\r", "\n"):
+                val_end += 1
+            out.append(text[cursor:val_start])
+            out.append("[redacted]")
+            cursor = val_end
+            continue
+
+        # 读取首个 token，判断是 "<Scheme> <credentials>" 还是裸 token。
+        tok_end = val_start
+        while tok_end < n and text[tok_end] not in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")", '"', "'"):
+            tok_end += 1
+        first_tok = text[val_start:tok_end]
+        ws_end = tok_end
+        while ws_end < n and text[ws_end] in (" ", "\t"):
+            ws_end += 1
+
+        has_second = (
+            ws_end > tok_end
+            and ws_end < n
+            and text[ws_end] not in ("\r", "\n", ",", ";", "}", "]", ")")
+            and _STDERR_AUTH_SCHEME_RE.fullmatch(first_tok) is not None
+        )
+        if has_second:
+            scheme_lower = first_tok.lower()
+            is_param_scheme = (
+                scheme_lower in _STDERR_AUTH_PARAM_SCHEMES
+                or scheme_lower.startswith("scram-")
+                or (scheme_lower not in _STDERR_AUTH_SINGLE_SCHEMES and _is_auth_param_start(text, ws_end))
+            )
+            if is_param_scheme:
+                val_end = _scan_auth_param_list_end(text, ws_end)
+            elif text[ws_end] in ('"', "'"):
+                quote = text[ws_end]
+                j = ws_end + 1
+                closed = False
+                while j < n:
+                    if text[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if text[j] == quote:
+                        j += 1
+                        closed = True
+                        break
+                    if text[j] in ("\r", "\n"):
+                        break
+                    j += 1
+                if not closed or (j < n and text[j] not in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")")):
+                    while j < n and text[j] not in ("\r", "\n"):
+                        j += 1
+                val_end = j
+            else:
+                val_end = ws_end
+                while val_end < n and text[val_end] not in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")"):
+                    val_end += 1
+        else:
+            val_end = tok_end
+
+        if val_end <= val_start:
+            out.append(text[cursor : val_start + 1])
+            cursor = val_start + 1
+            continue
+        out.append(text[cursor:val_start])
+        out.append("[redacted]")
+        cursor = val_end
+    return "".join(out)
+
+
 def _sanitize_stderr_fragment(
     text: str,
     homes: Sequence[str],
@@ -392,8 +568,7 @@ def _sanitize_stderr_fragment(
     cleaned = _STDERR_QUOTED_D_SECRET_RE.sub(r'\1[redacted]"', cleaned)
     cleaned = _STDERR_QUOTED_S_SECRET_RE.sub(r"\1[redacted]'", cleaned)
     cleaned = _STDERR_BEARER_RE.sub("Bearer [redacted]", cleaned)
-    cleaned = _STDERR_PARAM_AUTH_HEADER_RE.sub(r"\1[redacted]", cleaned)
-    cleaned = _STDERR_SINGLE_AUTH_HEADER_RE.sub(r"\1[redacted]", cleaned)
+    cleaned = _redact_authorization_headers(cleaned)
     cleaned = _STDERR_API_KEY_RE.sub("x-api-key: [redacted]", cleaned)
     cleaned = _STDERR_UNQUOTED_SECRET_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _STDERR_SECRET_TOKEN_RE.sub("[redacted]", cleaned)
@@ -904,8 +1079,12 @@ class ACPConnection:
         self.permission_can_send: Optional[Callable[[Dict[str, Any], Dict[str, Any]], bool]] = None
         self.permission_guard: Optional[Callable[[Dict[str, Any]], Callable[[Dict[str, Any]], bool]]] = None
         self.permission_delivery_failed: Optional[Callable[[str, str], Awaitable[None]]] = None
+        self.permission_delivery_failure_factory: Optional[
+            Callable[[Dict[str, Any]], Optional[Callable[[str], Awaitable[None]]]]
+        ] = None
         self._permission_send_slice_timeout: float = 2.0
         self._permission_send_total_timeout: float = 10.0
+        self._permission_send_drain_timeout: float = 2.0
         self.process: Optional[asyncio.subprocess.Process] = None
         self.stdout: Optional[asyncio.StreamReader] = None
         self.stdin: Optional[asyncio.StreamWriter] = None
@@ -1201,6 +1380,7 @@ class ACPConnection:
         payload: Dict[str, Any],
         *,
         timeout: Optional[float] = None,
+        drain_timeout: Optional[float] = None,
         before_write: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     ) -> None:
         if self.stdin is None or self._closing:
@@ -1214,6 +1394,15 @@ class ACPConnection:
             raise ACPWriteTimeoutError("ACP 写入超时")
         else:
             effective_timeout = timeout
+
+        separate_drain_budget: Optional[float] = None
+        if drain_timeout is not None:
+            if not math.isfinite(drain_timeout):
+                separate_drain_budget = self._write_timeout
+            elif drain_timeout <= 0:
+                raise ACPWriteTimeoutError("ACP 写后排空预算不足")
+            else:
+                separate_drain_budget = drain_timeout
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + effective_timeout
@@ -1232,11 +1421,16 @@ class ACPConnection:
             if effective_payload is None:
                 return
             data = (json.dumps(effective_payload, ensure_ascii=False) + "\n").encode("utf-8")
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise ACPWriteTimeoutError("ACP 写入截止时间已到")
+            if separate_drain_budget is not None:
+                drain_remaining = separate_drain_budget
+            else:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise ACPWriteTimeoutError("ACP 写入截止时间已到")
+                drain_remaining = remaining
             self.stdin.write(data)
-            drain_remaining = max(0.0, deadline - loop.time())
+            if separate_drain_budget is None:
+                drain_remaining = max(0.0, deadline - loop.time())
             try:
                 await asyncio.wait_for(self.stdin.drain(), drain_remaining)
             except asyncio.TimeoutError:
@@ -1378,17 +1572,23 @@ class ACPConnection:
                         finally:
                             self._active_update_seq = 0
                     elif "id" in message:
-                        # 收到权限请求当下即同步捕获回合令牌守卫，杜绝 create_task 调度间隙回合已切换。
+                        # 收到权限请求当下即同步捕获回合令牌守卫与投递失败回调，杜绝 create_task 调度间隙回合已切换。
                         captured_guard: Optional[Callable[[Dict[str, Any]], bool]] = None
-                        if (
-                            message["method"] == "session/request_permission"
-                            and self.permission_guard is not None
-                            and isinstance(message.get("params"), dict)
+                        captured_delivery_failed: Optional[Callable[[str], Awaitable[None]]] = None
+                        if message["method"] == "session/request_permission" and isinstance(
+                            message.get("params"), dict
                         ):
-                            captured_guard = self.permission_guard(message["params"])
+                            if self.permission_guard is not None:
+                                captured_guard = self.permission_guard(message["params"])
+                            if self.permission_delivery_failure_factory is not None:
+                                captured_delivery_failed = self.permission_delivery_failure_factory(message["params"])
                         # 服务端请求（尤其是人工审批权限）必须异步派发，防止阻塞读循环导致并发会话卡死。
                         req_task = asyncio.create_task(
-                            self._server_request(message, permission_guard=captured_guard),
+                            self._server_request(
+                                message,
+                                permission_guard=captured_guard,
+                                permission_delivery_failed=captured_delivery_failed,
+                            ),
                             name=f"agent.acp.server.{message['id']}",
                         )
                         self._server_tasks.add(req_task)
@@ -1425,17 +1625,28 @@ class ACPConnection:
         message: Dict[str, Any],
         *,
         permission_guard: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        permission_delivery_failed: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> None:
         response: Dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
         before_write: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
         is_permission = message["method"] == "session/request_permission"
         perm_session_id = ""
+        use_native_send = (
+            type(self).send is ACPConnection.send
+            and getattr(self.send, "__func__", None) is ACPConnection.send
+        )
         if is_permission:
             params = message.get("params") or {}
             if isinstance(params, dict):
                 perm_session_id = str(params.get("sessionId") or "").strip()
             if permission_guard is None and self.permission_guard is not None and isinstance(params, dict):
                 permission_guard = self.permission_guard(params)
+            if (
+                permission_delivery_failed is None
+                and self.permission_delivery_failure_factory is not None
+                and isinstance(params, dict)
+            ):
+                permission_delivery_failed = self.permission_delivery_failure_factory(params)
             if self.permission_handler is not None:
                 try:
                     response["result"] = await self.permission_handler(params)
@@ -1443,7 +1654,10 @@ class ACPConnection:
                     if not self._closing and self.failure is None:
                         response["result"] = {"outcome": {"outcome": "cancelled"}}
                         with contextlib.suppress(Exception):
-                            await self.send(response, timeout=1.0)
+                            if use_native_send:
+                                await self.send(response, timeout=1.0, drain_timeout=1.0)
+                            else:
+                                await self.send(response, timeout=1.0)
                     return
                 except Exception:
                     logger.warning("ACP 权限审批处理异常，已按取消返回", exc_info=True)
@@ -1473,21 +1687,18 @@ class ACPConnection:
                 response["result"] = pick_permission_option(options, "allow_once")
         else:
             response["error"] = {"code": -32601, "message": "客户端未提供此能力：" + str(message["method"])}
-        use_guarded_send = (
-            before_write is not None
-            and type(self).send is ACPConnection.send
-            and getattr(self.send, "__func__", None) is ACPConnection.send
-        )
         if not is_permission:
             with contextlib.suppress(ConnectionError, RuntimeError, TimeoutError):
                 await self.send(response, timeout=2.0)
             return
 
-        # 审批回执在写锁排队超时（未写字节）时不得静默丢弃：在有界预算内重试并每次复核写前守卫；
-        # 若仍无法送达则显式通知受影响回合中止（不误杀共享连接上的其他健康会话）。
+        # 审批回执将“写锁等待预算”与“写后 drain 预算”解耦：
+        # 锁等待超时（未写字节）时在总预算内分片重试并复核写前守卫；取得写锁后独立保证完整 drain 预算，
+        # 一旦写入若发生真实写后背压超时则 _fail_transport 且绝不重发；若锁等待耗尽总预算则仅通知受影响回合中止。
         loop = asyncio.get_running_loop()
         slice_budget = max(0.01, self._permission_send_slice_timeout)
         total_budget = max(slice_budget, self._permission_send_total_timeout)
+        drain_budget = self._permission_send_drain_timeout
         deadline = loop.time() + total_budget
         delivered = False
         last_timeout_err: Optional[ACPWriteTimeoutError] = None
@@ -1495,10 +1706,18 @@ class ACPConnection:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
+            if use_native_send and (not math.isfinite(drain_budget) or drain_budget <= 0):
+                last_timeout_err = ACPWriteTimeoutError("ACP 审批回执写后排空预算不足")
+                break
             attempt_timeout = min(slice_budget, remaining)
             try:
-                if use_guarded_send:
-                    await self.send(response, timeout=attempt_timeout, before_write=before_write)
+                if use_native_send:
+                    await self.send(
+                        response,
+                        timeout=attempt_timeout,
+                        drain_timeout=drain_budget,
+                        before_write=before_write,
+                    )
                 else:
                     payload_to_send = before_write() if before_write is not None else response
                     if payload_to_send is None:
@@ -1517,10 +1736,13 @@ class ACPConnection:
         if not delivered and last_timeout_err is not None and not self._closing and self.failure is None:
             reason = "审批回执等待 ACP 写锁超时未能送达，已中止受影响回合"
             logger.warning("%s: session=%s", reason, perm_session_id or "<unknown>")
-            if self.permission_delivery_failed is not None and perm_session_id:
+            if permission_delivery_failed is not None:
+                with contextlib.suppress(Exception):
+                    await permission_delivery_failed(reason)
+            elif self.permission_delivery_failed is not None and perm_session_id:
                 with contextlib.suppress(Exception):
                     await self.permission_delivery_failed(perm_session_id, reason)
-            elif last_timeout_err is not None:
+            else:
                 self._fail_transport(last_timeout_err)
 
     async def close(self, timeout: float) -> None:

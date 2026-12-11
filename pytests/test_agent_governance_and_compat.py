@@ -8902,13 +8902,26 @@ async def test_pr2627_protocol_policy_config_and_recycle_hardening(
     assert "dXNlcjpwYXNz" not in redacted_basic_diag
     assert "Authorization: [redacted], status=401" in redacted_basic_diag
 
-    redacted_digest = sanitize_acp_stderr(
-        'Authorization: Digest username="alice", response="deadbeef1234", status=401 retry=1'
+    redacted_digest_semi = sanitize_acp_stderr(
+        'Authorization: Digest username="alice", x-ext="v1", response="deadbeef1234"; status=401 retry=1'
     )
-    assert "deadbeef1234" not in redacted_digest
-    assert "alice" not in redacted_digest
-    assert "status=401" in redacted_digest
-    assert "retry=1" in redacted_digest
+    assert "deadbeef1234" not in redacted_digest_semi
+    assert "alice" not in redacted_digest_semi
+    assert "v1" not in redacted_digest_semi
+    assert "; status=401 retry=1" in redacted_digest_semi
+
+    redacted_digest_ext = sanitize_acp_stderr(
+        'Authorization: Digest username="alice", x-ext="opaque,val", response="deadbeef1234", unknown_tail=401 retry=1'
+    )
+    assert "deadbeef1234" not in redacted_digest_ext
+    assert "alice" not in redacted_digest_ext
+    assert "opaque" not in redacted_digest_ext
+    assert "unknown_tail=401" not in redacted_digest_ext
+    assert "retry=1" in redacted_digest_ext
+
+    redacted_digest_unclosed = sanitize_acp_stderr('Authorization: Digest username="alice, response="deadbeef1234"')
+    assert "deadbeef1234" not in redacted_digest_unclosed
+    assert "alice" not in redacted_digest_unclosed
 
     redacted_quoted = sanitize_acp_stderr('Authorization: "ApiKey secret with spaces" ok=1')
     assert "secret" not in redacted_quoted
@@ -9118,6 +9131,11 @@ async def test_pr2627_protocol_policy_config_and_recycle_hardening(
     assert tracker._scopes["s1"].last_thought == "line 2"
     tracker.note_thought("s1", "\nline 3" + (" " * 2500))
     assert tracker._scopes["s1"].last_thought == "line 3"
+    tracker.note_thought("s1", " " * 2500)
+    assert tracker._scopes["s1"].last_thought == "line 3"
+    tracker.note_thought("s1", "\nhello  ")
+    tracker.note_thought("s1", "world")
+    assert tracker._scopes["s1"].last_thought == "hello  world"
     tracker.note_tool_update("s1", title="Tool A", status="in_progress", call_id="a")
     tracker.note_tool_update("s1", title="Tool B", status="in_progress", call_id="b")
     tracker.note_tool_update("s1", title="Tool A", status="completed", call_id="a")
@@ -9179,7 +9197,8 @@ async def test_pr2627_protocol_policy_config_and_recycle_hardening(
 
     retry_writer.block_drain.clear()
     retry_writer.drain_entered.clear()
-    conn_perm._permission_send_total_timeout = 0.06
+    conn_perm._permission_send_slice_timeout = 0.03
+    conn_perm._permission_send_total_timeout = 0.08
     failed_deliveries: List[Tuple[str, str]] = []
 
     async def _on_perm_fail(sid: str, reason: str) -> None:
@@ -9188,10 +9207,174 @@ async def test_pr2627_protocol_policy_config_and_recycle_hardening(
     conn_perm.permission_delivery_failed = _on_perm_fail
     holder3 = asyncio.create_task(conn_perm.send({"jsonrpc": "2.0", "method": "stuck_big"}, timeout=2.0))
     await asyncio.wait_for(retry_writer.drain_entered.wait(), timeout=1.0)
+    t_start = asyncio.get_running_loop().time()
     await conn_perm._server_request(
         {"id": 56, "method": "session/request_permission", "params": {"sessionId": "sid-stuck"}}
     )
+    elapsed_stuck = asyncio.get_running_loop().time() - t_start
     assert len(failed_deliveries) == 1 and failed_deliveries[0][0] == "sid-stuck"
+    assert elapsed_stuck >= 0.06  # 确认历经多个分片重试并耗尽总预算后才触发失败回调
     assert conn_perm.failure is None
     retry_writer.block_drain.set()
     await holder3
+
+    # 10. R3 Major #5: 写锁等待预算与写后 drain 预算完全分离；锁在分片末获取仍可顺利 drain，真实 drain 超时则失败且不重发
+    class _DelayedDrainWriter:
+        def __init__(self, drain_delay: float) -> None:
+            self.written: List[bytes] = []
+            self.drain_delay = drain_delay
+            self.closed = False
+
+        def write(self, data: bytes) -> None:
+            self.written.append(data)
+
+        async def drain(self) -> None:
+            await asyncio.sleep(self.drain_delay)
+
+        def close(self) -> None:
+            self.closed = True
+
+    sep_writer = _DelayedDrainWriter(drain_delay=0.035)
+    conn_sep = ACPConnection(_noop_update)
+    conn_sep.stdin = cast(Any, sep_writer)
+    conn_sep._permission_send_slice_timeout = 0.04
+    conn_sep._permission_send_total_timeout = 0.25
+    conn_sep._permission_send_drain_timeout = 0.20
+    conn_sep.permission_handler = _allow_perm
+    await conn_sep._write_lock.acquire()
+    req_sep = asyncio.create_task(
+        conn_sep._server_request({"id": 57, "method": "session/request_permission", "params": {"sessionId": "sid-sep"}})
+    )
+    # 在分片接近尾声（32ms / 40ms）才释放写锁；drain 需 35ms，旧版共享分片只剩 8ms 必炸传输，新版独立 drain 预算应成功
+    await asyncio.sleep(0.032)
+    conn_sep._write_lock.release()
+    await req_sep
+    assert conn_sep.failure is None
+    assert len(sep_writer.written) == 1
+    assert json.loads(sep_writer.written[0].decode("utf-8"))["id"] == 57
+
+    # drain_timeout <= 0 时不得开始写入，也不破坏健康传输
+    zero_drain_writer = _DelayedDrainWriter(drain_delay=0.0)
+    conn_zero = ACPConnection(_noop_update)
+    conn_zero.stdin = cast(Any, zero_drain_writer)
+    conn_zero._permission_send_drain_timeout = 0.0
+    conn_zero.permission_handler = _allow_perm
+    zero_fails: List[str] = []
+
+    async def _on_zero_fail(sid: str, _reason: str) -> None:
+        zero_fails.append(sid)
+
+    conn_zero.permission_delivery_failed = _on_zero_fail
+    await conn_zero._server_request(
+        {"id": 58, "method": "session/request_permission", "params": {"sessionId": "sid-zero"}}
+    )
+    assert zero_drain_writer.written == []
+    assert conn_zero.failure is None
+    assert zero_fails == ["sid-zero"]
+
+    # 真实写后 drain 超时：仅写入一次、绝不重发，并清理传输
+    slow_drain_writer = _DelayedDrainWriter(drain_delay=0.20)
+    conn_bp = ACPConnection(_noop_update)
+    conn_bp.stdin = cast(Any, slow_drain_writer)
+    conn_bp._permission_send_slice_timeout = 0.05
+    conn_bp._permission_send_total_timeout = 0.30
+    conn_bp._permission_send_drain_timeout = 0.03
+    conn_bp.permission_handler = _allow_perm
+    await conn_bp._server_request({"id": 59, "method": "session/request_permission", "params": {"sessionId": "sid-bp"}})
+    assert isinstance(conn_bp.failure, ACPWriteTimeoutError)
+    assert len(slow_drain_writer.written) == 1
+
+    # 11. R3 Major #1/#2/#3: 捕获回合令牌不误杀新回合、不二次 cancel 正在收尾的回合、摘除空闲会话保留 _unclosed_remote_sessions 计数
+    cfg_r3 = AgentConfig(
+        enabled=True,
+        session_scope="per_chat",
+        max_chat_sessions=2,
+        acp_permission_policy="approval_required",
+    )
+    svc_r3 = _make_service(tmp_path / "r3_perm_fail", monkeypatch, cfg_r3)
+    agent_r3 = AcpAgent(svc_r3)
+    svc_r3.agent = agent_r3
+    fake_conn_r3 = ACPConnection(_noop_update)
+    agent_r3.connection = fake_conn_r3
+    agent_r3._open_sessions["chat_a"] = "sid-a"
+    agent_r3._session_to_scope["sid-a"] = "chat_a"
+    agent_r3._open_sessions["chat_b"] = "sid-b"
+    agent_r3._session_to_scope["sid-b"] = "chat_b"
+    agent_r3.backend_state["sessions"] = {
+        "chat_a": {"session_id": "sid-a", "policy": "ask"},
+        "chat_b": {"session_id": "sid-b", "policy": "ask"},
+    }
+    agent_r3.register_scope_turn("chat_a", "tok-a1")
+    fail_handler_a1 = agent_r3._make_permission_delivery_failure_handler(fake_conn_r3, {"sessionId": "sid-a"})
+
+    # Major #1: 回合 A1 已结束且同一 SID 启动了新回合 A2，A1 的陈旧失败回调不得取消 A2 或摘除 sid-a
+    agent_r3.clear_scope_turn("chat_a", "tok-a1")
+    agent_r3.register_scope_turn("chat_a", "tok-a2")
+    turn_a2_cancelled = False
+
+    async def _run_a2() -> None:
+        nonlocal turn_a2_cancelled
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            turn_a2_cancelled = True
+            raise
+
+    task_a2 = asyncio.create_task(_run_a2())
+    svc_r3._active_turns["chat_a"] = task_a2
+    svc_r3._active_turn_tokens["chat_a"] = "tok-a2"
+    await fail_handler_a1("stale-timeout")
+    await asyncio.sleep(0)
+    assert not task_a2.cancelled() and not turn_a2_cancelled
+    assert agent_r3._open_sessions.get("chat_a") == "sid-a"
+
+    # Major #2: 若同一回合 A2 已进入取消收尾（在 _cancelled_scopes / _cancelling_turn_tokens 中），失败回调不得二次 cancel()
+    fail_handler_a2 = agent_r3._make_permission_delivery_failure_handler(fake_conn_r3, {"sessionId": "sid-a"})
+    cancel_count = 0
+    cleanup_gate = asyncio.Event()
+
+    async def _run_a2_unwinding() -> None:
+        nonlocal cancel_count
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancel_count += 1
+            await cleanup_gate.wait()
+            raise
+
+    task_a2.cancel()
+    await asyncio.gather(task_a2, return_exceptions=True)
+    task_unwinding = asyncio.create_task(_run_a2_unwinding())
+    svc_r3._active_turns["chat_a"] = task_unwinding
+    svc_r3._active_turn_tokens["chat_a"] = "tok-a2"
+    await asyncio.sleep(0)
+    # 模拟用户先发起取消，回合进入收尾阶段
+    agent_r3.mark_scope_cancelling("chat_a")
+    svc_r3._cancelled_scopes.add("chat_a")
+    task_unwinding.cancel()
+    await asyncio.sleep(0)
+    assert cancel_count == 1
+    # 此时审批回执投递失败回调到达：不得触发第二次 cancel()
+    await fail_handler_a2("timeout-during-unwind")
+    await asyncio.sleep(0)
+    assert cancel_count == 1 and not task_unwinding.done()
+    cleanup_gate.set()
+    await asyncio.gather(task_unwinding, return_exceptions=True)
+    svc_r3._active_turns.pop("chat_a", None)
+    svc_r3._active_turn_tokens.pop("chat_a", None)
+    svc_r3._cancelled_scopes.discard("chat_a")
+    agent_r3.clear_scope_turn("chat_a", "tok-a2")
+
+    # 更早回合 A1 的回调在 A2 已完成后仍不得摘除 sid-a
+    await fail_handler_a1("ancient-timeout")
+    assert agent_r3._open_sessions.get("chat_a") == "sid-a"
+
+    # Major #3: 当前最新回合 A2 已结束且无活跃回合时，摘除 A 必须复用 _detach_abandoned_session，保留 _unclosed_remote_sessions 计数并清持久化 SID
+    await fail_handler_a2("idle-timeout")
+    assert "sid-a" in agent_r3._abandoned_sessions
+    assert "sid-a" in agent_r3._unclosed_remote_sessions
+    assert "chat_a" not in agent_r3._open_sessions
+    assert "sid-a" not in agent_r3._session_to_scope
+    assert "session_id" not in agent_r3.backend_state["sessions"]["chat_a"]
+    # max_chat_sessions=2 时 B 活跃 + A 未确认关闭 = 2，不得放行 C 建第 3 个远端会话
+    assert not agent_r3._can_schedule_scope("chat_c", {"chat_b"})

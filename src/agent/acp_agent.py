@@ -5,7 +5,7 @@ from contextlib import AsyncExitStack, suppress
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 from uuid import uuid4
 
 import asyncio
@@ -617,27 +617,114 @@ class AcpAgent:
         self._recycling_task = recycle_task
         await asyncio.shield(recycle_task)
 
-    async def _handle_permission_delivery_failed(self, session_id: str, reason: str) -> None:
-        """审批回执因写锁长时间竞争无法送达时，仅中止受影响会话的当前回合，不影响其他健康会话。"""
+    def _make_permission_delivery_failure_handler(
+        self,
+        connection: Any,
+        params: Dict[str, Any],
+    ) -> Callable[[str], Awaitable[None]]:
+        """在收到权限请求当下同步捕获 (connection, session_id, scope_key, turn_token)，防止陈旧失败回调误伤新回合。"""
+        session_id = str(params.get("sessionId") or "").strip()
+        captured_scope = self._session_to_scope.get(session_id) if session_id else None
+        captured_token = self._scope_turn_tokens.get(captured_scope) if captured_scope is not None else None
+
+        async def _on_failure(reason: str) -> None:
+            await self._handle_permission_delivery_failed(
+                session_id,
+                reason,
+                expected_connection=connection,
+                expected_scope=captured_scope,
+                expected_turn_token=captured_token,
+                strict_turn_match=True,
+            )
+
+        return _on_failure
+
+    async def _handle_permission_delivery_failed(
+        self,
+        session_id: str,
+        reason: str,
+        *,
+        expected_connection: Any = None,
+        expected_scope: Optional[str] = None,
+        expected_turn_token: Optional[str] = None,
+        strict_turn_match: bool = False,
+    ) -> None:
+        """审批回执因写锁长时间竞争无法送达时，按捕获的连接/作用域/回合令牌精确处置，不误伤新回合也不丢容量计数。"""
+        if expected_connection is not None and self.connection is not expected_connection:
+            return
+        if not session_id:
+            return
         scope_key = self._session_to_scope.get(session_id)
         if scope_key is None:
             return
+        if expected_scope is not None and scope_key != expected_scope:
+            return
+        if self._open_sessions.get(scope_key) != session_id:
+            return
+
+        current_token = self._scope_turn_tokens.get(scope_key)
+        active_turn_token = self.service._active_turn_tokens.get(scope_key)
+        turn_task = self.service._active_turns.get(scope_key)
+        has_active_turn = (
+            current_token is not None
+            or scope_key in self._active_scopes
+            or (turn_task is not None and not turn_task.done())
+        )
+
+        if strict_turn_match:
+            if expected_turn_token is not None:
+                last_token = self._last_scope_turn_tokens.get(scope_key)
+                if has_active_turn:
+                    if current_token != expected_turn_token or (
+                        active_turn_token is not None and active_turn_token != expected_turn_token
+                    ):
+                        # 同一 SID 已切换到后续新回合，忽略上一回合陈旧的审批投递失败回调。
+                        logger.debug(
+                            "忽略旧回合陈旧审批投递失败回调: scope=%s session=%s expected_token=%s current_token=%s",
+                            scope_key,
+                            session_id,
+                            expected_turn_token,
+                            current_token,
+                        )
+                        return
+                elif last_token is not None and last_token != expected_turn_token:
+                    # 后续新回合已在同一 SID 上完成，说明该会话未被旧回合审批卡死，忽略更早回合的陈旧回调。
+                    return
+            elif has_active_turn:
+                # 收到权限请求时无活跃回合，如今已有新回合在跑，绝不误取消或摘除该会话。
+                return
+
+        if has_active_turn and turn_task is not None and not turn_task.done():
+            already_cancelling = (
+                scope_key in self.service._cancelled_scopes
+                or (current_token is not None and current_token in self._cancelling_turn_tokens)
+                or (expected_turn_token is not None and expected_turn_token in self._cancelling_turn_tokens)
+            )
+            logger.warning(
+                "ACP 审批回执未能送达，主动中止受影响会话回合: scope=%s session=%s already_cancelling=%s reason=%s",
+                scope_key,
+                session_id,
+                already_cancelling,
+                reason,
+            )
+            self.mark_scope_cancelling(scope_key)
+            self.service._cancelled_scopes.add(scope_key)
+            if not already_cancelling:
+                # 幂等取消：若原回合已在等待远端取消收尾，绝不二次 cancel() 打断清理与 pending_turns 落盘。
+                turn_task.cancel()
+            return
+
+        # 无活跃回合时复用完整摘除逻辑，继续将未确认关闭的远端会话计入 _unclosed_remote_sessions。
         logger.warning(
-            "ACP 审批回执未能送达，主动中止受影响会话回合: scope=%s session=%s reason=%s",
+            "ACP 审批回执未能送达，完整摘除受影响空闲会话并保留远端容量计数: scope=%s session=%s reason=%s",
             scope_key,
             session_id,
             reason,
         )
-        self.mark_scope_cancelling(scope_key)
-        turn_task = self.service._active_turns.get(scope_key)
-        if turn_task is not None and not turn_task.done():
-            self.service._cancelled_scopes.add(scope_key)
-            turn_task.cancel()
-            return
-        self._abandoned_sessions.add(session_id)
-        if self._open_sessions.get(scope_key) == session_id:
-            self._open_sessions.pop(scope_key, None)
-        self._session_to_scope.pop(session_id, None)
+        self._detach_abandoned_session(scope_key, session_id)
+        with suppress(Exception):
+            await self.save()
+        self.service._wake.set()
 
     def _can_send_permission_outcome(
         self,
@@ -720,6 +807,10 @@ class AcpAgent:
             connection.permission_guard = self._make_permission_write_guard
         if hasattr(connection, "permission_can_send"):
             connection.permission_can_send = self._can_send_permission_outcome
+        if hasattr(connection, "permission_delivery_failure_factory"):
+            connection.permission_delivery_failure_factory = (
+                lambda params, conn=connection: self._make_permission_delivery_failure_handler(conn, params)
+            )
         if hasattr(connection, "permission_delivery_failed"):
             connection.permission_delivery_failed = self._handle_permission_delivery_failed
         self.connection = connection
@@ -4667,7 +4758,6 @@ class AcpAgent:
                 self.backend_state.pop("session_id", None)
                 self.backend_state.pop("policy", None)
                 self.backend_state.pop("auto_mode_negotiated", None)
-                self.backend_state.pop("persistent_allow_policy", None)
                 self.backend_state.pop("persistent_allow_policy", None)
         else:
             sessions = self.backend_state.get("sessions")

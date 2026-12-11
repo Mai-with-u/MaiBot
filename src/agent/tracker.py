@@ -585,8 +585,13 @@ class AgentTaskTracker:
             tail_line = raw[last_sep + 1 :] if last_sep >= 0 else raw
             stripped_tail = tail_line.rstrip(" \t")
             if stripped_tail:
-                had_ws = len(stripped_tail) < len(tail_line)
-                scope.thought_tail = (stripped_tail[-511:] + " ") if had_ws else stripped_tail[-512:]
+                if len(tail_line) <= 512:
+                    scope.thought_tail = tail_line
+                else:
+                    trailing_ws = tail_line[len(stripped_tail) :]
+                    ws_keep = min(len(trailing_ws), 256)
+                    prefix_keep = 512 - ws_keep
+                    scope.thought_tail = stripped_tail[-prefix_keep:] + trailing_ws[:ws_keep]
             else:
                 scope.thought_tail = "\n" if last_sep >= 0 else ""
 
