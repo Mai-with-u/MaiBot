@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from src.agent.acp import ACPWriteTimeoutError
 from src.agent.service import agent_service
-from src.agent.tracker import DIRECT_SCOPE_KEY, SHARED_SCOPE_KEY
+from src.agent.tracker import DIRECT_SCOPE_KEY, SHARED_SCOPE_KEY, resolve_record_scope
 from src.chat.message_receive.chat_manager import chat_manager
 from src.common.runtime_loop import run_on_main_loop
 
@@ -202,7 +202,18 @@ async def events(after: int = 0, generation: str = "") -> Dict[str, Any]:
             }
         agent = agent_service.require_agent()
         # 先取队列，再读原子历史快照；输入即使此时被消费，也只会重复而不会漏掉，前端按 ID 合并。
-        queued = _decorate_event_chat_names([{"index": -1, **record} for record in agent.inbox])
+        queued = _decorate_event_chat_names(
+            [
+                {
+                    "index": -1,
+                    **record,
+                    "scope_key": resolve_record_scope(
+                        record, agent.scope_key_for, uses_per_chat=agent.uses_per_chat_sessions
+                    ),
+                }
+                for record in agent.inbox
+            ]
+        )
         raw_events, base_idx, next_idx, history_reset, history_generation = await asyncio.to_thread(
             agent.history.snapshot_events, after, client_generation=generation
         )
@@ -210,6 +221,7 @@ async def events(after: int = 0, generation: str = "") -> Dict[str, Any]:
             inbox=agent.inbox,
             scope_resolver=agent.scope_key_for,
             chat_name_resolver=agent_service.resolve_chat_name,
+            uses_per_chat=agent.uses_per_chat_sessions,
         )
         return {
             "events": _decorate_event_chat_names(raw_events),
@@ -261,12 +273,21 @@ async def message(request: AgentMessage) -> Dict[str, Any]:
             target_scope if (target_scope and agent.uses_per_chat_sessions) else agent.scope_key_for(reply_to)
         )
         chat_id_for_meta = target_scope if target_scope else reply_to
+        chat_name = agent_service.resolve_chat_name(chat_id_for_meta) if chat_id_for_meta else ""
+        enqueue_text = request.text
+        if reply_to:
+            target_label = chat_name or reply_to
+            enqueue_text = (
+                f"[传话 WebUI，目标聊天 {target_label}，回复目标 {reply_to}]\n"
+                f"{request.text}\n"
+                f"操作者在 WebUI 开启了回传：请通过 {agent_service.relay_tool} 向目标 {reply_to} 回复结果。"
+            )
         return {
-            "id": await agent.enqueue(request.text, reply_to=reply_to, scope_key=target_scope),
+            "id": await agent.enqueue(enqueue_text, reply_to=reply_to, scope_key=target_scope),
             "backend": agent.backend,
             "scope_key": resolved_scope,
             "chat_id": reply_to,
-            "chat_name": agent_service.resolve_chat_name(chat_id_for_meta) if chat_id_for_meta else "",
+            "chat_name": chat_name,
             "reply_to_chat": bool(reply_to),
         }
 

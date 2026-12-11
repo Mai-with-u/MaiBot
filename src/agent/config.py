@@ -164,6 +164,14 @@ class AgentConfig(ConfigBase):
     )
     """单轮执行期间允许连续无真实进展（正文、思考、工具调用、计划变更）的最长静音时间；0 表示关闭静音看门狗。"""
 
+    acp_approval_timeout: float = Field(
+        default=1800,
+        ge=0,
+        allow_inf_nan=False,
+        json_schema_extra={"label": {"zh_CN": "ACP 权限审批等待超时（秒）"}, "advanced": True},
+    )
+    """单轮等待 WebUI 人工权限审批的最长累计等待时间（秒）；超时后自动取消本轮任务并释放并发槽位，避免默认并发 1 下永久阻塞全局队列；0 表示不限制。"""
+
     acp_permission_policy: Annotated[PermissionPolicyMode, BeforeValidator(normalize_permission_policy)] = Field(
         default="full_access",
         json_schema_extra={

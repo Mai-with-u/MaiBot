@@ -110,14 +110,14 @@ Desktop 重启后桥接端口和令牌可能改变，需要更新隧道和 manif
 - 普通聊天调用 `agent_status` 时仅返回自身聊天的在途任务、本聊天排队序号、已耗时与最近工具活动，不暴露其他聊天信息；`per_chat` 模式下同时返回自身会话的 ACP 计划步骤，`shared` / `dsh_desktop` 模式下共享会话的计划与思考仅在 WebUI Dashboard 展示。
 - 聊天侧和 WebUI 均支持按任务或按会话精准取消（`agent_cancel` / `POST /api/webui/agent/cancel`），不影响其他并发聊天的运行。
 - 会话重置（`agent_reset_session` / `POST /api/webui/agent/sessions/reset`）属于破坏性操作，**不对群聊开放**（避免群内成员诱导清空全群长期上下文）；仅 WebUI、受信任的 Agent 自身，以及在 `allow_users` 中显式授权的私聊（且处于 `per_chat` 非 `dsh_desktop` 模式）可执行重置。
-- WebUI 发送目标与回传隔离：在 WebUI 中选中某个真实聊天会话标签并发送消息时，输入框上方会明确显示目标会话，且**默认仅在 WebUI 内显示、不发回原 IM 聊天**；仅当操作者显式勾选「允许将回复发回原聊天」（切换标签自动重置为关闭）时才设置 `reply_to_chat=true` 并回传结果。
+- WebUI 发送目标与回传隔离：在 WebUI 中选中某个真实聊天会话标签并发送消息时，输入框上方会明确显示目标会话，默认**共用该聊天的外部会话上下文，但结果仅在 WebUI 内显示、不发回原 IM 聊天**，且私下指令触发的待审批卡片不会通过 `agent_status` 暴露给原群聊；仅当操作者显式勾选「允许将回复发回原聊天」（切换标签自动重置为关闭）时才设置 `reply_to_chat=true`，后端会附带目标聊天与 `agent_talk` 回传指令，并允许审批/失败提醒回到原聊天。
 
 ## 权限审批、动态会话控制与跨 Agent 协议兼容
 
 独立 Agent 支持纯客户端三档权限治理与传输自适应（绝不暗中猜测或强改外部 Agent 原生模式）：
 
 - `acp_permission_policy`：纯客户端三档审批策略（默认 `full_access`，同时兼容历史别名 `always_allow`/`allow`/`ask`/`auto` 及连字符写法；历史值 `auto` 会打印一次性废弃警告并收敛为 `auto_accept_edits`）：
-  - `approval_required`（需审批）：执行命令和修改文件前询问。仅对纯只读工具（`read`/`search`/`think` 且无写/执行证据）自动单次放行（`allow_once`）；写文件、删除、移动、命令执行与其他操作均在 WebUI 弹出实时审批卡片（支持按对端提供的 `optionId` 响应，并通过 `POST /api/webui/agent/permissions/respond` 回传）。审批等待期间同时暂停单轮总超时与无进展静音超时；由 IM 聊天触发且进入人工审批等待时，会向来源聊天发送一次提示（每轮节流一次）。
+  - `approval_required`（需审批）：执行命令和修改文件前询问。仅对纯只读工具（`read`/`search`/`think` 且无写/执行证据）自动单次放行（`allow_once`）；写文件、删除、移动、命令执行与其他操作均在 WebUI 弹出实时审批卡片（支持按对端提供的 `optionId` 响应，并通过 `POST /api/webui/agent/permissions/respond` 回传）。审批等待期间暂停单轮执行超时与无进展静音超时，但受独立的 `acp_approval_timeout`（默认 1800s，0 表示不限）约束，超时自动取消本轮并释放队列槽位；由 IM 聊天触发进入人工审批等待时会提醒来源聊天，同批并发审批不重复刷屏，审批全部解决后若同轮后续再次阻塞审批则会重新提醒。
   - `auto_accept_edits`（自动接受编辑）：自动批准本机工作区内编辑，其他操作前询问。除纯只读工具外，对全部变更路径均通过 `realpath` 核验严格位于本机工作区内且无执行/终端证据的文件修改（`edit`/`delete`/`move`）自动单次放行（`allow_once`）；工作区外编辑、远程工作区或不可校验路径、命令执行与其他操作前均询问。
   - `full_access`（完全访问，默认）：自动以 `allow_once` 放行所有 `session/request_permission`，免审批且不污染外部 Agent 的持久化授权表；仅当用户在 WebUI 审批卡片主动点击「本会话始终允许」时才向对端返回 `allow_always`。
 - 显式原生会话控制：自动读取外部 Agent 声明的 `modes` 与 `configOptions`（并对重复暴露的模式项去重），实时跟踪 `current_mode_update` / `config_option_update`，供用户在 WebUI 通过 `POST /api/webui/agent/sessions/mode` 与 `POST /api/webui/agent/sessions/config` 显式手动切换会话模式、思考深度或布尔开关。

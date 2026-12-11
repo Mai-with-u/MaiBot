@@ -1283,7 +1283,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
             ) : (
               <>
                 目标会话：<strong className="font-medium text-foreground">{targetDisplayLabel}</strong>
-                （仅在 WebUI 显示，不发回原聊天）
+                （共用该聊天上下文，结果仅在 WebUI 显示，不发回原聊天）
               </>
             )
           ) : (

@@ -583,6 +583,7 @@ class AgentService:
             if agent is not None
             else self.config.max_concurrent_turns,
             "acp_turn_timeout": self.config.acp_turn_timeout,
+            "acp_approval_timeout": self.config.acp_approval_timeout,
             "active_turns_count": 0 if is_scoped else len(self._active_turns),
             "total_queued_count": 0 if is_scoped else (len(agent.inbox) if agent is not None else 0),
             "legacy_shared_session_present": False
@@ -597,6 +598,7 @@ class AgentService:
             scope_resolver=agent.scope_key_for,
             chat_name_resolver=self.resolve_chat_name,
             chat_id=chat_id,
+            uses_per_chat=agent.uses_per_chat_sessions,
         )
         base.update(tracked)
         if is_scoped:

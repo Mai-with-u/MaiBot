@@ -175,9 +175,15 @@ async def report_approval_pending(
 
     resolve_chat(target)
     clean_title = tool_title.strip() or "外部工具操作"
+    approval_timeout = float(getattr(service.config, "acp_approval_timeout", 0) or 0)
+    timeout_hint = (
+        f"等待审批期间不计入单轮执行超时，但超过 {approval_timeout:g}s 未处理将自动取消本轮并释放队列"
+        if approval_timeout > 0
+        else "等待审批期间不计入单轮执行超时"
+    )
     message = (
         f"[审批等待] {service.name} 正在请求执行「{clean_title}」，"
-        "当前策略需要人工审批，请在 WebUI 的 Agent 页面批准或拒绝后继续执行（等待审批期间不会计入单轮超时）。"
+        f"当前策略需要人工审批，请在 WebUI 的 Agent 页面批准或拒绝后继续执行（{timeout_hint}）。"
     )
     runtime = await heartflow_manager.get_or_create_heartflow_chat(target)
     runtime.enqueue_internal_task(

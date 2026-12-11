@@ -17,6 +17,25 @@ _RELAY_HEADER_RE = re.compile(r"^\[传话 [^\n\]]+\]\s*\n?")
 _SUMMARY_MAX_CHARS = 120
 
 
+def resolve_record_scope(
+    record: Dict[str, Any],
+    scope_resolver: Callable[[str], str],
+    *,
+    uses_per_chat: Optional[bool] = None,
+) -> str:
+    """按当前会话隔离模式解析队列记录归属的 scope_key，避免切回 shared 后仍挂在旧聊天 Tab 下。"""
+    origin = str(record.get("reply_to", ""))
+    explicit = str(record.get("scope_key") or "").strip()
+    if explicit:
+        if uses_per_chat is False:
+            return SHARED_SCOPE_KEY
+        if uses_per_chat is True or (
+            explicit not in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY} and scope_resolver(explicit) == explicit
+        ):
+            return explicit
+    return scope_resolver(origin)
+
+
 def summarize_request_text(text: str) -> str:
     """提取任务请求的简洁单行摘要，剥离传话固定头。"""
     cleaned = _RELAY_HEADER_RE.sub("", text.strip())
@@ -498,10 +517,16 @@ class AgentTaskTracker:
         inbox: Sequence[Dict[str, Any]],
         backend_state: Dict[str, Any],
         scope_resolver: Callable[[str], str],
+        *,
+        uses_per_chat: Optional[bool] = None,
     ) -> None:
         """从持久化的 state.json 恢复已知会话与排队任务摘要。"""
         sessions = backend_state.get("sessions")
-        if isinstance(sessions, dict):
+        if uses_per_chat is False:
+            if isinstance(backend_state.get("session_id"), str) and backend_state["session_id"]:
+                scope = self._ensure_scope(SHARED_SCOPE_KEY)
+                scope.external_session_id = backend_state["session_id"]
+        elif isinstance(sessions, dict):
             for scope_key, entry in sessions.items():
                 if not isinstance(scope_key, str) or not isinstance(entry, dict):
                     continue
@@ -521,8 +546,7 @@ class AgentTaskTracker:
             if not isinstance(task_id, str) or not task_id or task_id in self._tasks:
                 continue
             chat_id = str(record.get("reply_to", ""))
-            explicit_scope = str(record.get("scope_key") or "").strip()
-            scope_key = explicit_scope if explicit_scope else scope_resolver(chat_id)
+            scope_key = resolve_record_scope(record, scope_resolver, uses_per_chat=uses_per_chat)
             self._tasks[task_id] = AgentTaskRecord(
                 task_id=task_id,
                 scope_key=scope_key,
@@ -918,6 +942,7 @@ class AgentTaskTracker:
         chat_name_resolver: Callable[[str], str],
         chat_id: Optional[str] = None,
         recent_limit: int = 10,
+        uses_per_chat: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """生成状态快照；传入 chat_id 时仅暴露该聊天自己的任务与会话，避免跨聊信息泄露。"""
         now = time.time()
@@ -929,8 +954,7 @@ class AgentTaskTracker:
         for position, record in enumerate(inbox, start=1):
             task_id = str(record.get("id", ""))
             origin = str(record.get("reply_to", ""))
-            explicit_scope = str(record.get("scope_key") or "").strip()
-            scope_key = explicit_scope if explicit_scope else scope_resolver(origin)
+            scope_key = resolve_record_scope(record, scope_resolver, uses_per_chat=uses_per_chat)
             queued_per_scope[scope_key] = queued_per_scope.get(scope_key, 0) + 1
             if is_scoped and origin != chat_id:
                 continue
@@ -944,14 +968,17 @@ class AgentTaskTracker:
                     summary=extract_record_summary(record),
                     status="queued",
                 )
-            queued_tasks.append(
-                tracked.to_dict(
-                    chat_name_resolver=chat_name_resolver,
-                    now=now,
-                    queue_position=own_queue_pos if is_scoped else position,
-                    redact_shared_session=is_scoped,
-                )
+            task_dict = tracked.to_dict(
+                chat_name_resolver=chat_name_resolver,
+                now=now,
+                queue_position=own_queue_pos if is_scoped else position,
+                redact_shared_session=is_scoped,
             )
+            if task_dict["scope_key"] != scope_key:
+                task_dict["scope_key"] = scope_key
+                if scope_key == SHARED_SCOPE_KEY and is_scoped:
+                    task_dict["external_session_id"] = None
+            queued_tasks.append(task_dict)
 
         active_tasks: List[Dict[str, Any]] = []
         for task in self._tasks.values():

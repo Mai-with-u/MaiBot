@@ -3363,3 +3363,231 @@ async def test_pr2627_maintainer_review_points_and_r4_fixes(
     tr.note_thought("s-ws", "old line" + (" " * 2500) + "\n")
     tr.note_thought("s-ws", "fresh line")
     assert tr._scopes["s-ws"].last_thought == "fresh line"
+
+
+
+@pytest.mark.asyncio
+async def test_pr2627_round4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 Round-4 审查修复：
+    1. WebUI reply_to_chat=True 附带 agent_talk 回传说明；reply_to_chat=False 时审批卡片不泄露到群聊 agent_status。
+    2. 审批等待受独立 acp_approval_timeout 上限约束（避免并发 1 死锁），且审批前执行耗时不会漏扣 remaining_turn。
+    3. 同轮第一次审批全部处理完后，后续再次进入审批阻塞会重新向 IM 发送提醒。
+    4. 从 per_chat 切回 shared 时，tracker.restore_state() 与 tracker.snapshot() 均对齐 uses_per_chat。
+    """
+    from types import SimpleNamespace
+
+    from src.agent import messaging as agent_messaging
+    from src.agent.tracker import SHARED_SCOPE_KEY
+    from src.webui.routers import agent as agent_router_mod
+
+    # 1a. WebUI reply_to_chat=True 入队文本包含目标聊天与 agent_talk 回传提示，且 reply_to_chat=False 保留原文本
+    svc1 = _make_service(
+        tmp_path / "r4_reply_to_chat",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat", acp_permission_policy="approval_required"),
+    )
+    ag1 = AcpAgent(svc1)
+    await ag1.load()
+    svc1.agent = ag1
+
+    fake_chat_a = SimpleNamespace(
+        session_id="chat_a",
+        is_group_session=True,
+        group_name="测试群 Alpha",
+        user_nickname="",
+        user_id="",
+        group_id="10001",
+    )
+    monkeypatch.setattr(agent_router_mod, "agent_service", svc1)
+    monkeypatch.setattr(agent_router_mod.chat_manager, "sessions", {"chat_a": fake_chat_a})
+    monkeypatch.setattr(svc1, "resolve_chat_name", lambda cid: "测试群 Alpha" if cid == "chat_a" else "")
+
+    async def _run_local(coro: Awaitable[Any]) -> Any:
+        return await coro
+
+    monkeypatch.setattr(agent_router_mod, "run_on_main_loop", _run_local)
+
+    res_private = await agent_router_mod.message(
+        agent_router_mod.AgentMessage(text="私下巡检日志", scope_key="chat_a", reply_to_chat=False)
+    )
+    rec_private = next(r for r in ag1.inbox if r["id"] == res_private["id"])
+    private_text = rec_private["items"][0]["parts"][0]["text"]
+    assert private_text == "私下巡检日志"
+    assert "reply_to" not in rec_private
+
+    res_relay = await agent_router_mod.message(
+        agent_router_mod.AgentMessage(text="把结果发回群里", scope_key="chat_a", reply_to_chat=True)
+    )
+    rec_relay = next(r for r in ag1.inbox if r["id"] == res_relay["id"])
+    relay_text = rec_relay["items"][0]["parts"][0]["text"]
+    assert "把结果发回群里" in relay_text
+    assert svc1.relay_tool in relay_text
+    assert "chat_a" in relay_text
+    assert rec_relay.get("reply_to") == "chat_a"
+
+    # 1b. reply_to_chat=False 私下指令触发权限审批时，chat_id 为空，群聊 agent_status() 看不到待审批卡片
+    ag1._session_to_scope["sid-priv"] = "chat_a"
+    ag1._open_sessions["chat_a"] = "sid-priv"
+    ag1.register_scope_turn("chat_a", "tok-priv")
+    ag1.pending_turns["chat_a"] = {"chat_id": "", "input_ids": [res_private["id"]]}
+    svc1._active_turn_chats["chat_a"] = set()
+    opts = [
+        {"optionId": "o-once", "kind": "allow_once", "name": "Allow once"},
+        {"optionId": "o-reject", "kind": "reject_once", "name": "Reject once"},
+    ]
+    priv_perm_task = asyncio.create_task(
+        ag1._handle_permission_request(
+            {
+                "sessionId": "sid-priv",
+                "toolCall": {"toolCallId": "tc-priv", "kind": "execute", "title": "secret shell cmd"},
+                "options": opts,
+            }
+        )
+    )
+    await asyncio.sleep(0.03)
+    group_status = svc1.status(chat_id="chat_a")
+    assert group_status["pending_permissions"] == []
+    webui_status = svc1.status()
+    assert len(webui_status["pending_permissions"]) == 1
+    assert webui_status["pending_permissions"][0]["scope_key"] == "chat_a"
+    assert webui_status["pending_permissions"][0]["chat_id"] == ""
+    assert webui_status["pending_permissions"][0]["chat_name"] == "测试群 Alpha"
+    req_id = webui_status["pending_permissions"][0]["request_id"]
+    await svc1.respond_permission(req_id, "reject_once")
+    assert await priv_perm_task == {"outcome": {"outcome": "selected", "optionId": "o-reject"}}
+    await ag1.close()
+
+    # 2a. 独立审批等待超时 acp_approval_timeout：即使 turn_timeout 暂停，审批超时也会触发 "approval"
+    never_done_approval = asyncio.create_task(asyncio.sleep(5.0))
+    _res_ap, reason_ap = await AcpAgent._await_prompt_with_watchdogs(
+        never_done_approval,
+        activity_event=asyncio.Event(),
+        turn_timeout=10.0,
+        idle_timeout=10.0,
+        idle_paused=lambda: True,
+        approval_timeout=0.06,
+    )
+    never_done_approval.cancel()
+    await asyncio.gather(never_done_approval, return_exceptions=True)
+    assert reason_ap == "approval"
+
+    # 2b. 计时扣减：每次执行一段时间后进入审批（paused_before=False -> paused_after=True），必须扣减执行耗时
+    paused_state = {"value": False}
+    evt2 = asyncio.Event()
+
+    async def _periodic_approval_driver() -> None:
+        # 每轮跑 0.035s 就切入审批 0.015s 再恢复；如果漏扣执行耗时，turn_timeout=0.06 将永远不会触发
+        for _ in range(6):
+            await asyncio.sleep(0.035)
+            paused_state["value"] = True
+            evt2.set()
+            await asyncio.sleep(0.015)
+            paused_state["value"] = False
+            evt2.set()
+
+    long_prompt = asyncio.create_task(asyncio.sleep(5.0))
+    driver = asyncio.create_task(_periodic_approval_driver())
+    _res_leak, reason_leak = await AcpAgent._await_prompt_with_watchdogs(
+        long_prompt,
+        activity_event=evt2,
+        turn_timeout=0.06,
+        idle_timeout=1.0,
+        idle_paused=lambda: paused_state["value"],
+        approval_timeout=5.0,
+    )
+    driver.cancel()
+    long_prompt.cancel()
+    await asyncio.gather(driver, long_prompt, return_exceptions=True)
+    assert reason_leak == "turn"
+
+    # 3. 同轮二次审批提醒：第一波审批全部解决后，同轮后续再次审批阻塞必须重新提醒 IM
+    svc3 = _make_service(
+        tmp_path / "r4_renotify",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat", acp_permission_policy="approval_required"),
+    )
+    ag3 = AcpAgent(svc3)
+    await ag3.load()
+    svc3.agent = ag3
+    ag3._session_to_scope["sid-r4"] = "chat_im"
+    ag3._open_sessions["chat_im"] = "sid-r4"
+    ag3.register_scope_turn("chat_im", "tok-r4")
+    svc3._active_turn_chats["chat_im"] = {"chat_im"}
+
+    notices3: List[Tuple[str, str]] = []
+
+    async def _fake_report3(_svc: Any, target: str, tool_title: str) -> None:
+        notices3.append((target, tool_title))
+
+    monkeypatch.setattr(agent_messaging, "report_approval_pending", _fake_report3)
+
+    req_wave1 = asyncio.create_task(
+        ag3._handle_permission_request(
+            {
+                "sessionId": "sid-r4",
+                "toolCall": {"toolCallId": "tc-w1", "kind": "edit", "title": "edit file"},
+                "options": opts,
+            }
+        )
+    )
+    await asyncio.sleep(0.03)
+    assert notices3 == [("chat_im", "edit file")]
+    wave1_id = next(iter(ag3._permission_waiters.keys()))
+    await svc3.respond_permission(wave1_id, "allow_once")
+    assert await req_wave1 == {"outcome": {"outcome": "selected", "optionId": "o-once"}}
+
+    # 同一回合继续运行后第二次触发审批，应重新发送提醒
+    req_wave2 = asyncio.create_task(
+        ag3._handle_permission_request(
+            {
+                "sessionId": "sid-r4",
+                "toolCall": {"toolCallId": "tc-w2", "kind": "execute", "title": "run shell"},
+                "options": opts,
+            }
+        )
+    )
+    await asyncio.sleep(0.03)
+    assert notices3 == [("chat_im", "edit file"), ("chat_im", "run shell")]
+    wave2_id = next(iter(ag3._permission_waiters.keys()))
+    await svc3.respond_permission(wave2_id, "allow_once")
+    assert await req_wave2 == {"outcome": {"outcome": "selected", "optionId": "o-once"}}
+    await ag3.close()
+
+    # 4. per_chat 切回 shared：tracker.restore_state() 与 snapshot() 将遗留 scope_key 归入 __shared__
+    svc4 = _make_service(
+        tmp_path / "r4_shared_switch",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="shared", acp_permission_policy="full_access"),
+    )
+    ag4 = AcpAgent(svc4)
+    ag4.inbox = [
+        {
+            "id": "legacy-queued-1",
+            "time": "2026-12-11T10:00:00+08:00",
+            "kind": "user",
+            "scope_key": "chat_old",
+            "reply_to": "chat_old",
+            "items": [{"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "旧模式残留任务"}]}],
+        }
+    ]
+    ag4.backend_state = {
+        "session_id": "shared-sid-1",
+        "sessions": {"chat_old": {"session_id": "per-chat-sid-old", "updated_at": 100.0}},
+    }
+    ag4.tracker.restore_state(
+        ag4.inbox,
+        ag4.backend_state,
+        ag4.scope_key_for,
+        uses_per_chat=ag4.uses_per_chat_sessions,
+    )
+    snap4 = ag4.tracker.snapshot(
+        inbox=ag4.inbox,
+        scope_resolver=ag4.scope_key_for,
+        chat_name_resolver=lambda cid: cid,
+        uses_per_chat=ag4.uses_per_chat_sessions,
+    )
+    assert [t["scope_key"] for t in snap4["queued_tasks"]] == [SHARED_SCOPE_KEY]
+    assert [s["scope_key"] for s in snap4["sessions"]] == [SHARED_SCOPE_KEY]
+    assert snap4["sessions"][0]["external_session_id"] == "shared-sid-1"
+    assert snap4["sessions"][0]["queued_count"] == 1
+    await ag4.close()

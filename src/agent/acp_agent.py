@@ -66,6 +66,7 @@ from .tracker import (
     SHARED_SCOPE_KEY,
     AgentTaskTracker,
     ScopeActivityState,
+    resolve_record_scope,
 )
 
 if TYPE_CHECKING:
@@ -151,22 +152,7 @@ def _bound_tool_output(raw_value: Any, *, max_bytes: int = _MAX_PERSISTED_TOOL_O
     return prefix + suffix
 
 
-def _resolve_record_scope(
-    record: Dict[str, Any],
-    scope_resolver: Callable[[str], str],
-    *,
-    uses_per_chat: Optional[bool] = None,
-) -> str:
-    origin = str(record.get("reply_to", ""))
-    explicit = str(record.get("scope_key") or "").strip()
-    if explicit:
-        if uses_per_chat is False:
-            return SHARED_SCOPE_KEY
-        if uses_per_chat is True or (
-            explicit not in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY} and scope_resolver(explicit) == explicit
-        ):
-            return explicit
-    return scope_resolver(origin)
+_resolve_record_scope = resolve_record_scope
 
 
 def select_next_runnable_batch(
@@ -416,7 +402,12 @@ class AcpAgent:
                 legacy_pending = current.get("pending")
                 if isinstance(legacy_pending, dict) and not self.pending_turns:
                     self.pending_turns[_LEGACY_PENDING_KEY] = dict(legacy_pending)
-        self.tracker.restore_state(self.inbox, self.backend_state, self.scope_key_for)
+        self.tracker.restore_state(
+            self.inbox,
+            self.backend_state,
+            self.scope_key_for,
+            uses_per_chat=self.uses_per_chat_sessions,
+        )
         if self.has_legacy_shared_session:
             logger.warning(
                 "检测到升级前的旧版全局共享 ACP 会话，当前默认使用按聊天流独立会话（per_chat），"
@@ -1755,7 +1746,6 @@ class AcpAgent:
         if not reply_chat_id:
             active_chats = self.service._active_turn_chats.get(scope_key) or ()
             reply_chat_id = next((str(cid).strip() for cid in active_chats if str(cid).strip()), "")
-        display_chat_id = reply_chat_id or self.chat_id_for_scope(scope_key)
         cwd = self._remote_cwd or str(self.service.workspace)
         policy = self.service.config.acp_permission_policy
 
@@ -1793,7 +1783,7 @@ class AcpAgent:
         self.tracker.add_pending_permission(
             request_id=request_id,
             scope_key=scope_key,
-            chat_id=display_chat_id,
+            chat_id=reply_chat_id,
             session_id=session_id,
             tool_call_id=str(enriched_call.get("toolCallId") or ""),
             tool_kind=resolve_tool_kind(enriched_call, subject=subject_dict),
@@ -1867,6 +1857,10 @@ class AcpAgent:
                 raise ValueError(f"权限审批选项 {option_id} 的类型（{opt_kind}）与提交决策 {decision} 不一致。")
         future.set_result((decision, option_id))
         self.tracker.remove_pending_permission(request_id)
+        if not self.tracker.has_pending_permissions(scope_key):
+            active_token = self._scope_turn_tokens.get(scope_key)
+            if active_token is not None:
+                self._turn_approval_notified.discard(active_token)
         self._pulse_prompt_activity(scope_key)
         return {
             "resolved": True,
@@ -2252,19 +2246,25 @@ class AcpAgent:
         turn_timeout: float,
         idle_timeout: float,
         idle_paused: Optional[Callable[[], bool]] = None,
+        approval_timeout: float = 0,
     ) -> Tuple[Any, Optional[str]]:
-        """等待单轮 session/prompt 完成，同时监测总超时与无进展看门狗；等待人工审批期间两者均暂停计时。"""
-        if turn_timeout <= 0 and idle_timeout <= 0:
+        """等待单轮 session/prompt 完成，同时监测执行总超时、无进展超时与人工审批等待超时。"""
+        if turn_timeout <= 0 and idle_timeout <= 0 and approval_timeout <= 0:
             return await asyncio.shield(task), None
         loop = asyncio.get_running_loop()
         remaining_turn: Optional[float] = float(turn_timeout) if turn_timeout > 0 else None
         remaining_idle: Optional[float] = float(idle_timeout) if idle_timeout > 0 else None
+        remaining_approval: Optional[float] = float(approval_timeout) if approval_timeout > 0 else None
         while not task.done():
             paused_before = bool(idle_paused is not None and idle_paused())
             if paused_before:
+                if remaining_approval is not None and remaining_approval <= 0:
+                    return None, "approval"
                 if remaining_idle is not None:
                     remaining_idle = float(idle_timeout)
-                step_timeout: Optional[float] = 0.5
+                step_timeout: Optional[float] = (
+                    min(0.5, max(0.0, remaining_approval)) if remaining_approval is not None else 0.5
+                )
             else:
                 if remaining_turn is not None and remaining_turn <= 0:
                     return None, "turn"
@@ -2296,13 +2296,25 @@ class AcpAgent:
 
             elapsed = max(0.0, loop.time() - wait_started)
             paused_after = bool(idle_paused is not None and idle_paused())
-            if not paused_before and not paused_after:
+            if not paused_before:
                 if remaining_turn is not None:
                     remaining_turn -= elapsed
-                if remaining_idle is not None:
+                if paused_after:
+                    if remaining_idle is not None:
+                        remaining_idle = float(idle_timeout)
+                elif remaining_idle is not None:
                     remaining_idle -= elapsed
-            elif paused_after and remaining_idle is not None:
-                remaining_idle = float(idle_timeout)
+            else:
+                if remaining_approval is not None:
+                    remaining_approval -= elapsed
+                if remaining_idle is not None:
+                    remaining_idle = float(idle_timeout)
+
+            if paused_before and remaining_approval is not None and remaining_approval <= 0:
+                return None, "approval"
+
+            if not paused_before and remaining_turn is not None and remaining_turn <= 0:
+                return None, "turn"
 
             if activity_waiter in done and remaining_idle is not None:
                 remaining_idle = float(idle_timeout)
@@ -2647,6 +2659,7 @@ class AcpAgent:
                 raise
             turn_timeout = self.config.acp_turn_timeout
             idle_timeout = self.config.acp_idle_timeout
+            approval_timeout = self.config.acp_approval_timeout
             activity_event = asyncio.Event()
             self._scope_activity_events[scope_key] = activity_event
             task = asyncio.create_task(
@@ -2661,6 +2674,7 @@ class AcpAgent:
                     turn_timeout=turn_timeout,
                     idle_timeout=idle_timeout,
                     idle_paused=lambda sk=scope_key: self.tracker.has_pending_permissions(sk),
+                    approval_timeout=approval_timeout,
                 )
                 if timeout_reason is not None:
                     try:
@@ -2674,11 +2688,19 @@ class AcpAgent:
                         entry["policy"] = policy_key
                     self.backend_state["stop_reason"] = "timeout"
                     self.pending_turns.pop(scope_key, None)
-                    timeout_error = (
-                        f"外接 Agent 连续无真实进展超过 {idle_timeout:g}s，已发送 session/cancel 中止本轮任务"
-                        if timeout_reason == "idle"
-                        else f"外接 Agent 单轮执行超过 {turn_timeout:g}s 超时，已发送 session/cancel 中止本轮任务"
-                    )
+                    if timeout_reason == "approval":
+                        timeout_error = (
+                            f"等待 WebUI 权限审批超过 {approval_timeout:g}s 超时，"
+                            "已发送 session/cancel 中止本轮任务并释放队列槽位"
+                        )
+                    elif timeout_reason == "idle":
+                        timeout_error = (
+                            f"外接 Agent 连续无真实进展超过 {idle_timeout:g}s，已发送 session/cancel 中止本轮任务"
+                        )
+                    else:
+                        timeout_error = (
+                            f"外接 Agent 单轮执行超过 {turn_timeout:g}s 超时，已发送 session/cancel 中止本轮任务"
+                        )
                     self.tracker.mark_finished(
                         scope_key,
                         task_ids,

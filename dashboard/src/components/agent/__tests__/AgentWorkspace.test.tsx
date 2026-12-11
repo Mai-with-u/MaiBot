@@ -856,10 +856,9 @@ describe('AgentWorkspace', () => {
     fireEvent.click(screen.getByRole('tab', { name: /群聊 Alpha/ }))
     const replyToggle = screen.getByRole('checkbox', { name: '允许将回复发回原聊天' }) as HTMLInputElement
     expect(replyToggle.checked).toBe(false)
-    expect(document.querySelector('[data-composer-target-bar="true"]')).toHaveAttribute(
-      'data-reply-to-chat',
-      'false'
-    )
+    const composerBar = document.querySelector('[data-composer-target-bar="true"]')
+    expect(composerBar).toHaveAttribute('data-reply-to-chat', 'false')
+    expect(composerBar?.textContent).toContain('共用该聊天上下文')
 
     const input = screen.getByLabelText('chat.agent.message') as HTMLInputElement
     fireEvent.change(input, { target: { value: '仅在WebUI执行' } })
