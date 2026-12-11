@@ -815,6 +815,9 @@ describe('AgentWorkspace', () => {
     expect(input.value).toBe('发给群A的草稿')
     const sendBtn = screen.getByRole('button', { name: 'chat.agent.send' })
     expect(sendBtn).toBeDisabled()
+    // 再次点击当前已选中的“全部会话”标签不得解除草稿保护
+    fireEvent.click(screen.getByRole('tab', { name: 'chat.agent.allSessions' }))
+    expect(sendBtn).toBeDisabled()
     expect(api.message).not.toHaveBeenCalled()
 
     // 用户点击“确认改发至当前目标”后方可显式发送

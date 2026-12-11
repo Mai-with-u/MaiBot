@@ -34,14 +34,20 @@ _QUOTED_SECRET_KEY_ALT = rf"authorization|{_SECRET_KEY_ALT}"
 _SENSITIVE_JSON_KEY_RE = re.compile(rf"^(?:authorization|{_SECRET_KEY_ALT})$", re.IGNORECASE)
 _STDERR_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _STDERR_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=/]+", re.IGNORECASE)
-_AUTH_TOKEN_OR_PARAM = (
-    r'(?:[A-Za-z0-9._-]+\s*=\s*(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;}\])]+)'
-    r'|[^\s"\',;}\])]+)'
+_AUTH_PARAM_KEY = (
+    r"(?:credential|signedheaders|signature|username|realm|nonce|uri|qop|nc|cnonce"
+    r"|response|opaque|algorithm|charset|userhash|domain|stale|oauth_[a-z0-9_]+|sid|k|r|c|p|s|v)"
 )
-_STDERR_AUTH_HEADER_RE = re.compile(
+_AUTH_PARAM_PAIR = rf'(?:{_AUTH_PARAM_KEY}\s*=\s*(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;}}\])]+))'
+_STDERR_PARAM_AUTH_HEADER_RE = re.compile(
     rf"(?i)(\bauthorization\s*[:=]\s*)(?!Bearer\s+\[redacted\](?=$|[\s,;}}\]\)]))(?!\[redacted\](?=$|[\s,;}}\]\)]))"
-    rf"(?:[A-Za-z][A-Za-z0-9._-]{{0,31}}[ \t]+)?"
-    rf"{_AUTH_TOKEN_OR_PARAM}(?:[ \t]*,[ \t]*{_AUTH_TOKEN_OR_PARAM})*"
+    rf"(?:Digest|AWS4-HMAC-SHA256|OAuth|HOBA|Mutual|SCRAM-[A-Za-z0-9._-]+)[ \t]+"
+    rf"{_AUTH_PARAM_PAIR}(?:[ \t]*,[ \t]*{_AUTH_PARAM_PAIR})*"
+)
+_STDERR_SINGLE_AUTH_HEADER_RE = re.compile(
+    r"(?i)(\bauthorization\s*[:=]\s*)(?!Bearer\s+\[redacted\](?=$|[\s,;}\]\)]))(?!\[redacted\](?=$|[\s,;}\]\)]))"
+    r"(?:[A-Za-z][A-Za-z0-9._-]{0,31}[ \t]+)?"
+    r'[^\s"\',;}\])]+'
 )
 _STDERR_API_KEY_RE = re.compile(r'\bx-api-key:\s*[^\s"\']+', re.IGNORECASE)
 _STDERR_ESCAPED_D_SECRET_RE = re.compile(
@@ -386,7 +392,8 @@ def _sanitize_stderr_fragment(
     cleaned = _STDERR_QUOTED_D_SECRET_RE.sub(r'\1[redacted]"', cleaned)
     cleaned = _STDERR_QUOTED_S_SECRET_RE.sub(r"\1[redacted]'", cleaned)
     cleaned = _STDERR_BEARER_RE.sub("Bearer [redacted]", cleaned)
-    cleaned = _STDERR_AUTH_HEADER_RE.sub(r"\1[redacted]", cleaned)
+    cleaned = _STDERR_PARAM_AUTH_HEADER_RE.sub(r"\1[redacted]", cleaned)
+    cleaned = _STDERR_SINGLE_AUTH_HEADER_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _STDERR_API_KEY_RE.sub("x-api-key: [redacted]", cleaned)
     cleaned = _STDERR_UNQUOTED_SECRET_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _STDERR_SECRET_TOKEN_RE.sub("[redacted]", cleaned)
@@ -896,6 +903,9 @@ class ACPConnection:
         self.permission_handler = permission_handler
         self.permission_can_send: Optional[Callable[[Dict[str, Any], Dict[str, Any]], bool]] = None
         self.permission_guard: Optional[Callable[[Dict[str, Any]], Callable[[Dict[str, Any]], bool]]] = None
+        self.permission_delivery_failed: Optional[Callable[[str, str], Awaitable[None]]] = None
+        self._permission_send_slice_timeout: float = 2.0
+        self._permission_send_total_timeout: float = 10.0
         self.process: Optional[asyncio.subprocess.Process] = None
         self.stdout: Optional[asyncio.StreamReader] = None
         self.stdin: Optional[asyncio.StreamWriter] = None
@@ -1221,13 +1231,14 @@ class ACPConnection:
             effective_payload = before_write() if before_write is not None else payload
             if effective_payload is None:
                 return
+            data = (json.dumps(effective_payload, ensure_ascii=False) + "\n").encode("utf-8")
             remaining = deadline - loop.time()
             if remaining <= 0:
-                raise ACPWriteTimeoutError("ACP 写入锁等待超时")
-            data = (json.dumps(effective_payload, ensure_ascii=False) + "\n").encode("utf-8")
+                raise ACPWriteTimeoutError("ACP 写入截止时间已到")
             self.stdin.write(data)
+            drain_remaining = max(0.0, deadline - loop.time())
             try:
-                await asyncio.wait_for(self.stdin.drain(), remaining)
+                await asyncio.wait_for(self.stdin.drain(), drain_remaining)
             except asyncio.TimeoutError:
                 err = ACPWriteTimeoutError("ACP stdin 写入超时，对端可能已停止读取管道")
                 self._fail_transport(err)
@@ -1417,8 +1428,12 @@ class ACPConnection:
     ) -> None:
         response: Dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
         before_write: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
-        if message["method"] == "session/request_permission":
+        is_permission = message["method"] == "session/request_permission"
+        perm_session_id = ""
+        if is_permission:
             params = message.get("params") or {}
+            if isinstance(params, dict):
+                perm_session_id = str(params.get("sessionId") or "").strip()
             if permission_guard is None and self.permission_guard is not None and isinstance(params, dict):
                 permission_guard = self.permission_guard(params)
             if self.permission_handler is not None:
@@ -1458,17 +1473,55 @@ class ACPConnection:
                 response["result"] = pick_permission_option(options, "allow_once")
         else:
             response["error"] = {"code": -32601, "message": "客户端未提供此能力：" + str(message["method"])}
-        with contextlib.suppress(ConnectionError, RuntimeError, TimeoutError):
-            if (
-                before_write is not None
-                and type(self).send is ACPConnection.send
-                and getattr(self.send, "__func__", None) is ACPConnection.send
-            ):
-                await self.send(response, timeout=2.0, before_write=before_write)
-            else:
-                payload_to_send = before_write() if before_write is not None else response
-                if payload_to_send is not None:
-                    await self.send(payload_to_send, timeout=2.0)
+        use_guarded_send = (
+            before_write is not None
+            and type(self).send is ACPConnection.send
+            and getattr(self.send, "__func__", None) is ACPConnection.send
+        )
+        if not is_permission:
+            with contextlib.suppress(ConnectionError, RuntimeError, TimeoutError):
+                await self.send(response, timeout=2.0)
+            return
+
+        # 审批回执在写锁排队超时（未写字节）时不得静默丢弃：在有界预算内重试并每次复核写前守卫；
+        # 若仍无法送达则显式通知受影响回合中止（不误杀共享连接上的其他健康会话）。
+        loop = asyncio.get_running_loop()
+        slice_budget = max(0.01, self._permission_send_slice_timeout)
+        total_budget = max(slice_budget, self._permission_send_total_timeout)
+        deadline = loop.time() + total_budget
+        delivered = False
+        last_timeout_err: Optional[ACPWriteTimeoutError] = None
+        while not self._closing and self.failure is None:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            attempt_timeout = min(slice_budget, remaining)
+            try:
+                if use_guarded_send:
+                    await self.send(response, timeout=attempt_timeout, before_write=before_write)
+                else:
+                    payload_to_send = before_write() if before_write is not None else response
+                    if payload_to_send is None:
+                        delivered = True
+                        break
+                    await self.send(payload_to_send, timeout=attempt_timeout)
+                delivered = True
+                break
+            except ACPWriteTimeoutError as exc:
+                last_timeout_err = exc
+                if self.failure is not None or self._closing:
+                    break
+            except (ConnectionError, RuntimeError, TimeoutError):
+                break
+
+        if not delivered and last_timeout_err is not None and not self._closing and self.failure is None:
+            reason = "审批回执等待 ACP 写锁超时未能送达，已中止受影响回合"
+            logger.warning("%s: session=%s", reason, perm_session_id or "<unknown>")
+            if self.permission_delivery_failed is not None and perm_session_id:
+                with contextlib.suppress(Exception):
+                    await self.permission_delivery_failed(perm_session_id, reason)
+            elif last_timeout_err is not None:
+                self._fail_transport(last_timeout_err)
 
     async def close(self, timeout: float) -> None:
         self._closing = True
@@ -1548,7 +1601,6 @@ class ACPConnection:
             if self.process.returncode is None:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self.process.wait(), max(timeout, 2.0))
-        process_still_alive = self.process is not None and self.process.returncode is None
         for task in (self._reader, self._stderr):
             if task is not None:
                 task.cancel()
@@ -1558,5 +1610,5 @@ class ACPConnection:
                     pass
                 except Exception:
                     logger.warning("ACP 后台读取任务关闭时返回异常", exc_info=True)
-        if process_still_alive:
+        if self.process is not None and self.process.returncode is None:
             raise RuntimeError(f"ACP 子进程退出未确认: pid={self._process_pid}")

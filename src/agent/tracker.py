@@ -286,7 +286,7 @@ def deduplicate_modes_with_config_options(
         if not isinstance(opt_choices, list):
             continue
         choice_ids = {
-            str(item.get("value", "")) for item in opt_choices if isinstance(item, dict) and item.get("value")
+            item["value"] for item in opt_choices if isinstance(item, dict) and isinstance(item.get("value"), str)
         }
         if not choice_ids:
             continue
@@ -572,8 +572,6 @@ class AgentTaskTracker:
         scope = self._ensure_scope(scope_key)
         scope.last_activity_at = time.time()
         raw = scope.thought_tail + text
-        if len(raw) > 2048:
-            raw = raw[-2048:]
         lines = [line.strip() for line in raw.splitlines() if line.strip()]
         if lines:
             latest = lines[-1]
@@ -585,7 +583,12 @@ class AgentTaskTracker:
         else:
             last_sep = max(raw.rfind("\n"), raw.rfind("\r"))
             tail_line = raw[last_sep + 1 :] if last_sep >= 0 else raw
-            scope.thought_tail = tail_line[-512:]
+            stripped_tail = tail_line.rstrip(" \t")
+            if stripped_tail:
+                had_ws = len(stripped_tail) < len(tail_line)
+                scope.thought_tail = (stripped_tail[-511:] + " ") if had_ws else stripped_tail[-512:]
+            else:
+                scope.thought_tail = "\n" if last_sep >= 0 else ""
 
     def note_usage(self, scope_key: str, raw_usage: Any) -> Optional[Dict[str, int]]:
         """记录外接 Agent 上报的 token 用量统计。"""

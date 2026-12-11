@@ -617,6 +617,28 @@ class AcpAgent:
         self._recycling_task = recycle_task
         await asyncio.shield(recycle_task)
 
+    async def _handle_permission_delivery_failed(self, session_id: str, reason: str) -> None:
+        """审批回执因写锁长时间竞争无法送达时，仅中止受影响会话的当前回合，不影响其他健康会话。"""
+        scope_key = self._session_to_scope.get(session_id)
+        if scope_key is None:
+            return
+        logger.warning(
+            "ACP 审批回执未能送达，主动中止受影响会话回合: scope=%s session=%s reason=%s",
+            scope_key,
+            session_id,
+            reason,
+        )
+        self.mark_scope_cancelling(scope_key)
+        turn_task = self.service._active_turns.get(scope_key)
+        if turn_task is not None and not turn_task.done():
+            self.service._cancelled_scopes.add(scope_key)
+            turn_task.cancel()
+            return
+        self._abandoned_sessions.add(session_id)
+        if self._open_sessions.get(scope_key) == session_id:
+            self._open_sessions.pop(scope_key, None)
+        self._session_to_scope.pop(session_id, None)
+
     def _can_send_permission_outcome(
         self,
         params: Dict[str, Any],
@@ -698,6 +720,8 @@ class AcpAgent:
             connection.permission_guard = self._make_permission_write_guard
         if hasattr(connection, "permission_can_send"):
             connection.permission_can_send = self._can_send_permission_outcome
+        if hasattr(connection, "permission_delivery_failed"):
+            connection.permission_delivery_failed = self._handle_permission_delivery_failed
         self.connection = connection
         try:
             self._mount = await self.mcp.start()

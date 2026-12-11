@@ -8898,9 +8898,16 @@ async def test_pr2627_protocol_policy_config_and_recycle_hardening(
     assert "Authorization: [redacted]" in redacted_apikey
     assert "status=401" in redacted_apikey
 
-    redacted_digest = sanitize_acp_stderr('Authorization: Digest username="alice", response="deadbeef1234" retry=1')
+    redacted_basic_diag = sanitize_acp_stderr("Authorization: Basic dXNlcjpwYXNz, status=401")
+    assert "dXNlcjpwYXNz" not in redacted_basic_diag
+    assert "Authorization: [redacted], status=401" in redacted_basic_diag
+
+    redacted_digest = sanitize_acp_stderr(
+        'Authorization: Digest username="alice", response="deadbeef1234", status=401 retry=1'
+    )
     assert "deadbeef1234" not in redacted_digest
     assert "alice" not in redacted_digest
+    assert "status=401" in redacted_digest
     assert "retry=1" in redacted_digest
 
     redacted_quoted = sanitize_acp_stderr('Authorization: "ApiKey secret with spaces" ok=1')
@@ -9059,11 +9066,14 @@ async def test_pr2627_protocol_policy_config_and_recycle_hardening(
     assert not agent._permission_waiters
     assert not agent.tracker.has_pending_permissions("chat_p4")
 
-    # 6. Major #9: 旧配置 agent.acp_timeout = inf 升级到 8.16.46 时自动迁移，新版本仍拒绝
-    legacy_data: Dict[str, Any] = {"agent": {"acp_timeout": float("inf")}}
-    upgraded = apply_config_upgrade_hooks(legacy_data, "bot_config.toml", "8.16.45", "8.16.46")
-    assert upgraded.migrated is True
-    assert upgraded.data["agent"]["acp_timeout"] == 60.0
+    # 6. Major #9 + R2: 旧配置 agent.acp_timeout = inf 或带引号 "inf" / "+Infinity" 升级到 8.16.46 时均自动迁移，新版本仍拒绝
+    for legacy_val in (float("inf"), "inf", " +Infinity "):
+        legacy_data: Dict[str, Any] = {"agent": {"acp_timeout": legacy_val}}
+        upgraded = apply_config_upgrade_hooks(legacy_data, "bot_config.toml", "8.16.45", "8.16.46")
+        assert upgraded.migrated is True
+        assert upgraded.data["agent"]["acp_timeout"] == 60.0
+    neg_inf_data: Dict[str, Any] = {"agent": {"acp_timeout": "-inf"}}
+    assert apply_config_upgrade_hooks(neg_inf_data, "bot_config.toml", "8.16.45", "8.16.46").migrated is False
     same_ver_data: Dict[str, Any] = {"agent": {"acp_timeout": float("inf")}}
     not_upgraded = apply_config_upgrade_hooks(same_ver_data, "bot_config.toml", "8.16.46", "8.16.46")
     assert not_upgraded.migrated is False
@@ -9106,6 +9116,8 @@ async def test_pr2627_protocol_policy_config_and_recycle_hardening(
     tracker.note_thought("s1", "line 1\n")
     tracker.note_thought("s1", "line 2")
     assert tracker._scopes["s1"].last_thought == "line 2"
+    tracker.note_thought("s1", "\nline 3" + (" " * 2500))
+    assert tracker._scopes["s1"].last_thought == "line 3"
     tracker.note_tool_update("s1", title="Tool A", status="in_progress", call_id="a")
     tracker.note_tool_update("s1", title="Tool B", status="in_progress", call_id="b")
     tracker.note_tool_update("s1", title="Tool A", status="completed", call_id="a")
@@ -9123,3 +9135,63 @@ async def test_pr2627_protocol_policy_config_and_recycle_hardening(
         [{"id": "auto_toggle", "name": "Auto", "category": "mode", "type": "boolean", "current_value": False}],
     )
     assert modes_kept is not None and len(modes_kept["available_modes"]) == 2
+    modes_not_hidden_by_empty = deduplicate_modes_with_config_options(
+        {"current_mode_id": "low", "available_modes": [{"id": "low", "name": "Low"}, {"id": "high", "name": "High"}]},
+        [
+            {
+                "id": "thought_level",
+                "name": "Thought",
+                "type": "select",
+                "current_value": "low",
+                "options": [
+                    {"value": "", "name": "Default"},
+                    {"value": "low", "name": "Low"},
+                    {"value": "high", "name": "High"},
+                ],
+            }
+        ],
+    )
+    assert modes_not_hidden_by_empty is not None and len(modes_not_hidden_by_empty["available_modes"]) == 2
+
+    # 9. R2 Major #8: 审批回执等待写锁短暂超 1 个分片时有界重试成功送达；超过总预算则回调中止受影响回合而不杀健康传输
+    retry_writer = _ControlledWriter()
+    conn_perm = ACPConnection(_noop_update)
+    conn_perm.stdin = cast(Any, retry_writer)
+    conn_perm._permission_send_slice_timeout = 0.03
+    conn_perm._permission_send_total_timeout = 0.25
+
+    async def _allow_perm(_params: Dict[str, Any]) -> Dict[str, Any]:
+        return {"outcome": {"outcome": "selected", "optionId": "allow-1"}}
+
+    conn_perm.permission_handler = _allow_perm
+    holder2 = asyncio.create_task(conn_perm.send({"jsonrpc": "2.0", "method": "big"}, timeout=2.0))
+    await asyncio.wait_for(retry_writer.drain_entered.wait(), timeout=1.0)
+    srv_req = asyncio.create_task(
+        conn_perm._server_request(
+            {"id": 55, "method": "session/request_permission", "params": {"sessionId": "sid-retry"}}
+        )
+    )
+    await asyncio.sleep(0.05)
+    retry_writer.block_drain.set()
+    await asyncio.gather(holder2, srv_req)
+    assert conn_perm.failure is None
+    assert any(json.loads(raw.decode("utf-8")).get("id") == 55 for raw in retry_writer.written)
+
+    retry_writer.block_drain.clear()
+    retry_writer.drain_entered.clear()
+    conn_perm._permission_send_total_timeout = 0.06
+    failed_deliveries: List[Tuple[str, str]] = []
+
+    async def _on_perm_fail(sid: str, reason: str) -> None:
+        failed_deliveries.append((sid, reason))
+
+    conn_perm.permission_delivery_failed = _on_perm_fail
+    holder3 = asyncio.create_task(conn_perm.send({"jsonrpc": "2.0", "method": "stuck_big"}, timeout=2.0))
+    await asyncio.wait_for(retry_writer.drain_entered.wait(), timeout=1.0)
+    await conn_perm._server_request(
+        {"id": 56, "method": "session/request_permission", "params": {"sessionId": "sid-stuck"}}
+    )
+    assert len(failed_deliveries) == 1 and failed_deliveries[0][0] == "sid-stuck"
+    assert conn_perm.failure is None
+    retry_writer.block_drain.set()
+    await holder3

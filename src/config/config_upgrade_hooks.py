@@ -623,13 +623,27 @@ def _group_talk_value_rules(data: Dict[str, Any]) -> List[str]:
     return ["chat.reply_timing.talk_rule_groups"]
 
 
+def _is_positive_infinity_timeout(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return math.isinf(value) and value > 0
+    if isinstance(value, str):
+        try:
+            parsed = float(value.strip())
+        except ValueError:
+            return False
+        return math.isinf(parsed) and parsed > 0
+    return False
+
+
 def _migrate_nonfinite_agent_acp_timeout(data: Dict[str, Any]) -> List[str]:
-    """将旧配置中允许的 agent.acp_timeout = inf 迁移为有限默认值，同时保留新配置的有限值校验。"""
+    """将旧配置中允许的 agent.acp_timeout 正无穷（含裸 inf 与引号字符串）迁移为有限默认值，保留新配置的有限值校验。"""
     agent_table = data.get("agent")
     if not isinstance(agent_table, dict):
         return []
     raw_timeout = agent_table.get("acp_timeout")
-    if isinstance(raw_timeout, float) and math.isinf(raw_timeout) and raw_timeout > 0:
+    if _is_positive_infinity_timeout(raw_timeout):
         agent_table["acp_timeout"] = 60.0
         return ["agent.acp_timeout"]
     return []

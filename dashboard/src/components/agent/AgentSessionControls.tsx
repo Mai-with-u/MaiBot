@@ -86,12 +86,11 @@ export function AgentSessionControls({
                 }
                 className="bg-background border-input h-7 rounded-md border px-2 text-xs"
               >
-                {String(option.current_value) &&
-                  !option.options.some((choice) => choice.value === String(option.current_value)) && (
-                    <option value={String(option.current_value)}>
-                      {String(option.current_value)}
-                    </option>
-                  )}
+                {!option.options.some((choice) => choice.value === String(option.current_value)) && (
+                  <option value={String(option.current_value)}>
+                    {String(option.current_value) || '—'}
+                  </option>
+                )}
                 {option.options.map((choice) => (
                   <option key={choice.value} value={choice.value}>
                     {choice.name}
