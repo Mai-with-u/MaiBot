@@ -293,6 +293,7 @@ describe('AgentWorkspace', () => {
     })
 
     // 校验动态会话模式与配置项控件
+    expect(screen.getByText('chat.agent.sessionControlsTempHint')).toBeInTheDocument()
     const modeSelect = screen.getByLabelText('chat.agent.sessionMode')
     fireEvent.change(modeSelect, { target: { value: 'plan' } })
     await waitFor(() => {

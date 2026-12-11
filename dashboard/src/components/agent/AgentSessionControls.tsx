@@ -101,6 +101,9 @@ export function AgentSessionControls({
           )
         )
       )}
+      <span className="text-muted-foreground ml-auto text-[11px]">
+        {t('chat.agent.sessionControlsTempHint')}
+      </span>
     </div>
   )
 }

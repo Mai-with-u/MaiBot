@@ -175,7 +175,7 @@ async def report_approval_pending(
 
     resolve_chat(target)
     clean_title = tool_title.strip() or "外部工具操作"
-    approval_timeout = float(getattr(service.config, "acp_approval_timeout", 0) or 0)
+    approval_timeout = float(service.config.acp_approval_timeout)
     timeout_hint = (
         f"等待审批期间不计入单轮执行超时，但超过 {approval_timeout:g}s 未处理将自动取消本轮并释放队列"
         if approval_timeout > 0

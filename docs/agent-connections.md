@@ -1,6 +1,6 @@
 # DSH / ACP 连接
 
-独立 Agent 和实验性外接 Planner 共用 `[agent]` 的连接设置。模型、凭据及 ACP 会话由外部 Agent 管理。外部程序需要支持 ACP v1；远程连接（配置了 `acp_remote_cwd`）要求对端支持 HTTP MCP，本机连接在未声明 HTTP MCP 时会自动回退到内置 stdio↔HTTP 桥接。恢复已保存的会话优先使用 `session/resume`，独立 Agent 在对端仅声明 `loadSession` 时也可通过 `session/load` 恢复（具体恢复能力取决于连接方式与使用场景）。
+独立 Agent 和实验性外接 Planner 共用 `[agent]` 的连接设置。模型、凭据及 ACP 会话由外部 Agent 管理。外部程序需要支持 ACP v1；远程连接（配置了 `acp_remote_cwd`）要求对端支持 HTTP MCP，本机连接在未声明 HTTP MCP 时会自动回退到内置 stdio↔HTTP 桥接。恢复已保存的会话优先使用 `session/resume`，当对端仅声明 `loadSession` 或 `session/resume` 返回未实现时，独立 Agent 与外接 Planner 均会自动回退通过 `session/load` 恢复（具体恢复能力取决于连接方式与使用场景）。
 
 ## 本机 dsh CLI
 

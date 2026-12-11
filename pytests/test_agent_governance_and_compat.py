@@ -3590,3 +3590,147 @@ async def test_pr2627_round4_review_fixes(tmp_path: Path, monkeypatch: pytest.Mo
     assert snap4["sessions"][0]["external_session_id"] == "shared-sid-1"
     assert snap4["sessions"][0]["queued_count"] == 1
     await ag4.close()
+
+
+@pytest.mark.asyncio
+async def test_planner_supports_session_load_and_fallback_and_replay_suppression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """外接 Planner 对齐 session/load：支持仅声明 loadSession、-32601 回退与回放隔离。"""
+    from src.agent import planner as planner_mod
+    from src.agent import planner_state as planner_state_mod
+    from src.llm_models.payload_content.context_item import ContextItemBuilder
+
+    monkeypatch.setattr(planner_mod, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(planner_state_mod, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(planner_mod, "load_prompt", lambda name: f"PROMPT:{name}")
+    monkeypatch.setattr(planner_mod, "ToolMCPServer", _FakeMCPServer)
+
+    class _FakePlannerConn:
+        scenario: str = "load_only"
+        calls: List[Tuple[str, Optional[str], str]] = []
+
+        def __init__(self, update: Callable[[Dict[str, Any]], Awaitable[None]]) -> None:
+            self.update = update
+            self.failure: Optional[Exception] = None
+            self.capabilities: Dict[str, Any] = {}
+
+        async def initialize(self, *_args: Any, **_kwargs: Any) -> Dict[str, Any]:
+            if self.scenario == "load_only":
+                self.capabilities = {
+                    "loadSession": True,
+                    "sessionCapabilities": {"close": {}},
+                }
+            elif self.scenario == "resume_fallback":
+                self.capabilities = {
+                    "loadSession": True,
+                    "sessionCapabilities": {"resume": {}, "close": {}},
+                }
+            else:
+                self.capabilities = {"sessionCapabilities": {}}
+            return self.capabilities
+
+        async def open_session(
+            self,
+            _cwd: str,
+            _mount: Dict[str, Any],
+            session_id: Optional[str],
+            _timeout: Optional[float],
+            *,
+            resume_method: str = "resume",
+        ) -> Dict[str, Any]:
+            type(self).calls.append(("open_session", session_id, resume_method))
+            if self.scenario == "resume_fallback" and session_id and resume_method == "resume":
+                raise ACPRequestError({"code": -32601, "message": "Method not found"})
+            if session_id and resume_method == "load":
+                await self.update(
+                    {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "[历史回放不应进入本轮]"},
+                        },
+                    }
+                )
+            return {"sessionId": session_id or "planner-sess-1"}
+
+        async def select_model(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def request(
+            self, method: str, params: Dict[str, Any], _timeout: Optional[float] = None
+        ) -> Dict[str, Any]:
+            if method == "session/prompt":
+                sid = str(params["sessionId"])
+                await self.update(
+                    {
+                        "sessionId": sid,
+                        "_meta": {"isReplay": True},
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "[带 isReplay 的思考应丢弃]"},
+                        },
+                    }
+                )
+                await self.update(
+                    {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "本轮真实思考"},
+                        },
+                    }
+                )
+                await self.update(
+                    {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "本轮真实回复"},
+                        },
+                    }
+                )
+                return {"stopReason": "end_turn"}
+            return {}
+
+        async def notify(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def close(self, _timeout: float) -> None:
+            return None
+
+    monkeypatch.setattr(planner_mod, "ACPConnection", _FakePlannerConn)
+    cfg = AgentConfig(enabled=True)
+    user_item = ContextItemBuilder().add_text_content("你好 Planner").build()
+
+    # 1. 仅声明 loadSession=True：首次建会话，后续通过 session/load 恢复且屏蔽回放内容
+    _FakePlannerConn.scenario = "load_only"
+    _FakePlannerConn.calls = []
+    first = await planner_mod.generate_planner_response(cfg, "chat-load", [user_item], ())
+    assert first.response == "本轮真实回复"
+    assert first.reasoning == "本轮真实思考"
+    assert _FakePlannerConn.calls == [("open_session", None, "resume")]
+
+    second_item = ContextItemBuilder().add_text_content("继续下一步").build()
+    second = await planner_mod.generate_planner_response(cfg, "chat-load", [user_item, second_item], ())
+    assert second.response == "本轮真实回复"
+    assert second.reasoning == "本轮真实思考"
+    assert _FakePlannerConn.calls[-1] == ("open_session", "planner-sess-1", "load")
+
+    # 2. 同时声明 resume 与 loadSession，但 session/resume 返回 -32601 时自动回退 session/load
+    _FakePlannerConn.scenario = "resume_fallback"
+    _FakePlannerConn.calls = []
+    fallback_first = await planner_mod.generate_planner_response(cfg, "chat-fb", [user_item], ())
+    assert fallback_first.response == "本轮真实回复"
+    _FakePlannerConn.calls.clear()
+    fallback_second = await planner_mod.generate_planner_response(cfg, "chat-fb", [user_item, second_item], ())
+    assert fallback_second.response == "本轮真实回复"
+    assert _FakePlannerConn.calls == [
+        ("open_session", "planner-sess-1", "resume"),
+        ("open_session", "planner-sess-1", "load"),
+    ]
+
+    # 3. 既未声明 resume 也未声明 loadSession 时明确报错
+    _FakePlannerConn.scenario = "unsupported"
+    with pytest.raises(ValueError, match="session/resume 或 session/load"):
+        await planner_mod.generate_planner_response(cfg, "chat-unsupported", [user_item], ())

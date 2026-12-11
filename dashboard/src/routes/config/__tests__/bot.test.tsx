@@ -292,6 +292,7 @@ const EXPECTED_FIELD_HOOKS: Array<[string, 'replace' | 'wrapper' | 'hidden']> = 
   ['agent.acp_timeout', 'wrapper'],
   ['agent.acp_turn_timeout', 'wrapper'],
   ['agent.acp_idle_timeout', 'wrapper'],
+  ['agent.acp_approval_timeout', 'wrapper'],
   ['agent.acp_permission_policy', 'wrapper'],
   ['agent.session_scope', 'wrapper'],
   ['agent.max_chat_sessions', 'wrapper'],
