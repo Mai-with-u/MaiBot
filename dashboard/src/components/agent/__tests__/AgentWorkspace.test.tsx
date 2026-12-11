@@ -828,4 +828,64 @@ describe('AgentWorkspace', () => {
       expect(api.message).toHaveBeenCalledWith('发给群A的草稿', '')
     })
   })
+
+  it('shows composer target bar, defaults chat tab sends to WebUI-only, resets reply-to-chat toggle on tab switch, and renders dismissible legacy notice', async () => {
+    const snap = buildSnapshot()
+    snap.legacy_shared_session_present = true
+    const api = makeMockApi()
+    api.events = vi.fn().mockResolvedValue(snap)
+
+    render(<AgentWorkspace api={api} titleKey="sidebar.menu.agent" />)
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /群聊 Alpha/ })).toBeInTheDocument()
+    })
+
+    // 1. 升级提示条可见且可关闭
+    const legacyBanner = document.querySelector('[data-legacy-shared-session-notice="true"]')
+    expect(legacyBanner).not.toBeNull()
+    expect(legacyBanner?.textContent).toContain('session_id')
+    fireEvent.click(screen.getByRole('button', { name: '关闭旧共享会话提示' }))
+    expect(document.querySelector('[data-legacy-shared-session-notice="true"]')).toBeNull()
+
+    // 2. 全部会话视图下目标栏显示直连，不显示回传复选框
+    const targetBar = document.querySelector('[data-composer-target-bar="true"]')
+    expect(targetBar).not.toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '允许将回复发回原聊天' })).not.toBeInTheDocument()
+
+    // 3. 切换到真实聊天标签：默认仅 WebUI 显示，不发回原聊天
+    fireEvent.click(screen.getByRole('tab', { name: /群聊 Alpha/ }))
+    const replyToggle = screen.getByRole('checkbox', { name: '允许将回复发回原聊天' }) as HTMLInputElement
+    expect(replyToggle.checked).toBe(false)
+    expect(document.querySelector('[data-composer-target-bar="true"]')).toHaveAttribute(
+      'data-reply-to-chat',
+      'false'
+    )
+
+    const input = screen.getByLabelText('chat.agent.message') as HTMLInputElement
+    fireEvent.change(input, { target: { value: '仅在WebUI执行' } })
+    fireEvent.submit(input.closest('form')!)
+    await waitFor(() => {
+      expect(api.message).toHaveBeenCalledWith('仅在WebUI执行', 'chat_a')
+    })
+
+    // 4. 显式勾选回传复选框后，发送携带 replyToChat=true
+    fireEvent.click(replyToggle)
+    expect(replyToggle.checked).toBe(true)
+    expect(document.querySelector('[data-composer-target-bar="true"]')).toHaveAttribute(
+      'data-reply-to-chat',
+      'true'
+    )
+    fireEvent.change(input, { target: { value: '回传到群聊' } })
+    fireEvent.submit(input.closest('form')!)
+    await waitFor(() => {
+      expect(api.message).toHaveBeenCalledWith('回传到群聊', 'chat_a', true)
+    })
+
+    // 5. 切换到另一个聊天标签后，复选框必须自动复位为未勾选
+    fireEvent.click(screen.getByRole('tab', { name: /私聊 Beta/ }))
+    const replyToggleAfterSwitch = screen.getByRole('checkbox', {
+      name: '允许将回复发回原聊天',
+    }) as HTMLInputElement
+    expect(replyToggleAfterSwitch.checked).toBe(false)
+  })
 })

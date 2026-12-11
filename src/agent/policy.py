@@ -1,4 +1,4 @@
-"""ACP 工具权限审批策略引擎：对齐 T3 Code 四档模式、工作区路径 containment 校验与选项匹配。"""
+"""ACP 工具权限审批策略引擎：三档纯客户端拦截策略、工作区路径 containment 校验与选项匹配。"""
 
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
@@ -6,24 +6,30 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Uni
 import os
 import re
 
-PermissionPolicyMode = Literal["approval_required", "auto_accept_edits", "auto", "full_access"]
+from src.common.logger import get_logger
+
+logger = get_logger("agent.policy")
+
+PermissionPolicyMode = Literal["approval_required", "auto_accept_edits", "full_access"]
 PermissionDisposition = Literal["allow", "ask", "deny"]
 PermissionDecision = Literal["allow_once", "allow_always", "reject_once", "reject_always"]
 ChangedPaths = Union[List[str], Literal["unknown"]]
 
-# 仅保留语义完全等价的别名与 T3 Code 连字符写法；禁止将 allow_once/read_only/deny 静默升级到更宽松档位。
+# 仅保留语义等价别名与连字符写法；旧版 auto 兼容收敛为纯客户端 auto_accept_edits，禁止静默升级到 full_access。
 _PERMISSION_POLICY_ALIASES: Dict[str, PermissionPolicyMode] = {
     "approval_required": "approval_required",
     "approval-required": "approval_required",
     "ask": "approval_required",
     "auto_accept_edits": "auto_accept_edits",
     "auto-accept-edits": "auto_accept_edits",
-    "auto": "auto",
+    "auto": "auto_accept_edits",
     "full_access": "full_access",
     "full-access": "full_access",
     "always_allow": "full_access",
     "allow": "full_access",
 }
+_DEPRECATED_AUTO_VALUES = frozenset({"auto"})
+_warned_deprecated_auto = False
 
 READ_TOOL_KINDS = frozenset({"read", "search", "think"})
 MUTATION_TOOL_KINDS = frozenset({"edit", "delete", "move"})
@@ -103,6 +109,10 @@ _EDIT_METADATA_RAW_INPUT_KEYS = _PURE_TEXT_HUNK_MUTATION_KEYS | frozenset(
         "dryRun",
         "recursive",
         "force",
+        "old_str",
+        "new_str",
+        "oldStr",
+        "newStr",
         "expected_replacements",
         "expectedReplacements",
         "allow_multiple",
@@ -156,44 +166,27 @@ _WRITE_RAW_INPUT_KEYS = (
     | _EDIT_METADATA_RAW_INPUT_KEYS
     | frozenset({"operation"})
 )
-_POLICY_PERMISSIVENESS_RANK: Dict[PermissionPolicyMode, int] = {
-    "approval_required": 0,
-    "auto_accept_edits": 1,
-    "auto": 2,
-    "full_access": 3,
-}
 _WRITE_OR_EXEC_RAW_INPUT_KEYS = _EXEC_RAW_INPUT_KEYS | _WRITE_RAW_INPUT_KEYS
-_SUPERVISED_MODE_CANDIDATES = (
-    "ask",
-    "approval-required",
-    "approval_required",
-    "supervised",
-    "default",
-    "plan",
-)
-_PERMISSIVE_MODE_IDS = frozenset(
-    {
-        "auto",
-        "full-access",
-        "full_access",
-        "always_allow",
-        "bypasspermissions",
-        "bypass_permissions",
-        "yolo",
-        "danger-full-access",
-    }
-)
 MAX_CHANGED_PATHS = 256
 
 _URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 def normalize_permission_policy(value: Any) -> Any:
-    """将 T3 Code 连字符写法与语义等价的历史别名（always_allow/allow/ask）归一化为标准四档策略。"""
+    """将兼容旧别名与连字符写法归一化为三档纯客户端权限模式；非法值原样返回交由 Pydantic 报校验错。"""
+    global _warned_deprecated_auto
     if not isinstance(value, str):
         return value
     cleaned = value.strip().lower()
-    return _PERMISSION_POLICY_ALIASES.get(cleaned, value)
+    if cleaned in _PERMISSION_POLICY_ALIASES:
+        if cleaned in _DEPRECATED_AUTO_VALUES and not _warned_deprecated_auto:
+            _warned_deprecated_auto = True
+            logger.warning(
+                "acp_permission_policy='auto' 已废弃并收敛为纯客户端 'auto_accept_edits'；"
+                "如需切换外部 Agent 原生模式，请在 WebUI 会话控制栏手动操作。"
+            )
+        return _PERMISSION_POLICY_ALIASES[cleaned]
+    return value
 
 
 def _checkable_path(value: Any) -> Optional[str]:
@@ -630,552 +623,6 @@ def has_write_or_exec_evidence(
     return False
 
 
-def _flatten_config_choices(raw_choices: Any) -> List[Dict[str, Any]]:
-    if not isinstance(raw_choices, list):
-        return []
-    choices: List[Dict[str, Any]] = []
-    for entry in raw_choices:
-        if not isinstance(entry, dict):
-            continue
-        nested = entry.get("options")
-        if isinstance(nested, list):
-            choices.extend(c for c in nested if isinstance(c, dict))
-        else:
-            choices.append(entry)
-    return choices
-
-
-def _iter_mode_config_options(session_payload: Dict[str, Any]) -> List[Tuple[str, str, List[str]]]:
-    result: List[Tuple[str, str, List[str]]] = []
-    config_options = session_payload.get("configOptions")
-    if not isinstance(config_options, list):
-        return result
-    for opt in config_options:
-        if not isinstance(opt, dict) or opt.get("type") == "boolean":
-            continue
-        opt_id = str(opt.get("id") or "").strip()
-        category = str(opt.get("category") or "").strip().lower()
-        if not opt_id or (category != "mode" and opt_id.lower() != "mode"):
-            continue
-        current_val = str(opt.get("currentValue") or "").strip()
-        values = [
-            str(choice.get("value") or "").strip()
-            for choice in _flatten_config_choices(opt.get("options"))
-            if str(choice.get("value") or "").strip()
-        ]
-        result.append((opt_id, current_val, values))
-    return result
-
-
-def find_auto_session_mode(
-    session_payload: Dict[str, Any],
-) -> Optional[Tuple[Literal["mode", "config"], str, str, str]]:
-    """查找外部 ACP 会话公布的原生 'auto' 模式；返回 (kind, config_id, target_value, previous_value)。"""
-    modes = session_payload.get("modes")
-    if isinstance(modes, dict):
-        current_mode = str(modes.get("currentModeId") or "").strip()
-        available = modes.get("availableModes")
-        if isinstance(available, list):
-            for item in available:
-                if not isinstance(item, dict):
-                    continue
-                mode_id = str(item.get("id") or "").strip()
-                if mode_id.lower() == "auto":
-                    if current_mode.lower() == "auto":
-                        return None
-                    return ("mode", "", mode_id, current_mode)
-
-    for opt_id, current_val, values in _iter_mode_config_options(session_payload):
-        for val in values:
-            if val.lower() == "auto":
-                if current_val.lower() == "auto":
-                    return None
-                return ("config", opt_id, val, current_val)
-    return None
-
-
-def extract_payload_mode_ids(session_payload: Dict[str, Any]) -> List[str]:
-    """提取载荷中所有已报告的模式值（同时检查 modes.currentModeId 与顶层 currentModeId）。"""
-    values: List[str] = []
-    modes = session_payload.get("modes")
-    if isinstance(modes, dict):
-        nested = str(modes.get("currentModeId") or "").strip()
-        if nested:
-            values.append(nested)
-    if isinstance(session_payload.get("currentModeId"), str):
-        top = session_payload["currentModeId"].strip()
-        if top and top not in values:
-            values.append(top)
-    return values
-
-
-def has_conflicting_payload_mode_ids(session_payload: Dict[str, Any]) -> bool:
-    """判断同一载荷中的 modes.currentModeId 与顶层 currentModeId 是否报告了互相冲突的模式值。"""
-    mode_ids = extract_payload_mode_ids(session_payload)
-    return len({mid.lower() for mid in mode_ids}) > 1
-
-
-def is_permissive_session_mode(mode_value: Any) -> bool:
-    """判断对端模式/配置选项值是否属于自动放行或宽松模式。"""
-    return isinstance(mode_value, str) and mode_value.strip().lower() in _PERMISSIVE_MODE_IDS
-
-
-def is_session_in_auto_mode(session_payload: Dict[str, Any]) -> bool:
-    """判断外部 ACP 会话响应当前是否正处于原生 'auto' 模式。"""
-    if any(mid.lower() == "auto" for mid in extract_payload_mode_ids(session_payload)):
-        return True
-    for _opt_id, current_val, _values in _iter_mode_config_options(session_payload):
-        if current_val.lower() == "auto":
-            return True
-    return False
-
-
-def is_session_in_permissive_mode(session_payload: Dict[str, Any]) -> bool:
-    """判断外部 ACP 会话所有已报告模式字段（modes、顶层 currentModeId 与全部 mode configOptions）是否包含宽松模式。"""
-    if any(is_permissive_session_mode(mid) for mid in extract_payload_mode_ids(session_payload)):
-        return True
-    for _opt_id, current_val, _values in _iter_mode_config_options(session_payload):
-        if is_permissive_session_mode(current_val):
-            return True
-    return False
-
-
-def describe_all_permissive_channels(session_payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """提取载荷中所有处于宽松模式或存在模式值冲突的通道记录（支持多通道并行保留）。"""
-    records: List[Dict[str, Any]] = []
-    seen: Set[Tuple[str, str]] = set()
-    mode_ids = extract_payload_mode_ids(session_payload)
-    mode_conflict = has_conflicting_payload_mode_ids(session_payload)
-    permissive_mode = next((mid for mid in mode_ids if is_permissive_session_mode(mid)), "")
-    if permissive_mode or mode_conflict:
-        rec: Dict[str, Any] = {
-            "kind": "mode",
-            "id": "",
-            "value": permissive_mode or (mode_ids[0] if mode_ids else "auto"),
-            "previous_value": "",
-        }
-        if mode_conflict:
-            rec["uncertain"] = True
-        records.append(rec)
-        seen.add(("mode", ""))
-    for opt_id, current_val, _values in _iter_mode_config_options(session_payload):
-        if is_permissive_session_mode(current_val) and ("config", opt_id) not in seen:
-            records.append({"kind": "config", "id": opt_id, "value": current_val, "previous_value": ""})
-            seen.add(("config", opt_id))
-    return records
-
-
-def describe_permissive_session_mode(session_payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """若外部会话任一通道当前处于 auto/宽松模式或存在模式冲突，返回首条通道记录。"""
-    all_recs = describe_all_permissive_channels(session_payload)
-    return all_recs[0] if all_recs else None
-
-
-def describe_auto_session_mode(session_payload: Dict[str, Any]) -> Optional[Dict[str, str]]:
-    """兼容导出：若外部会话当前处于原生 'auto' 模式，生成用于后续降级核验的持久化记录。"""
-    for current_mode in extract_payload_mode_ids(session_payload):
-        if current_mode.lower() == "auto":
-            return {"kind": "mode", "id": "", "value": current_mode, "previous_value": ""}
-    for opt_id, current_val, _values in _iter_mode_config_options(session_payload):
-        if current_val.lower() == "auto":
-            return {"kind": "config", "id": opt_id, "value": current_val, "previous_value": ""}
-    return None
-
-
-def extract_tracked_permissive_records(previous_negotiated: Any) -> List[Dict[str, Any]]:
-    """将持久化存储的 auto_mode_negotiated（兼容旧单条字典与新多通道列表）归一化为独立通道记录列表。"""
-    if not isinstance(previous_negotiated, dict):
-        return []
-    raw_channels = previous_negotiated.get("channels")
-    items: List[Any] = raw_channels if isinstance(raw_channels, list) and raw_channels else [previous_negotiated]
-    normalized: List[Dict[str, Any]] = []
-    seen: Set[Tuple[str, str]] = set()
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        kind = str(item.get("kind") or "").strip()
-        if kind not in {"mode", "config"}:
-            continue
-        cid = "" if kind == "mode" else str(item.get("id") or "").strip()
-        if kind == "config" and not cid:
-            continue
-        key = (kind, cid)
-        if key in seen:
-            continue
-        seen.add(key)
-        rec: Dict[str, Any] = {
-            "kind": kind,
-            "id": cid,
-            "value": str(item.get("value") or "auto").strip() or "auto",
-            "previous_value": str(item.get("previous_value") or "").strip(),
-        }
-        if item.get("uncertain"):
-            rec["uncertain"] = True
-        normalized.append(rec)
-    return normalized
-
-
-def merge_tracked_permissive_records(
-    existing: Any,
-    additions: Sequence[Dict[str, Any]] = (),
-    *,
-    remove_channels: Sequence[Tuple[str, str]] = (),
-) -> Optional[Dict[str, Any]]:
-    """按 (kind, id) 合并或精准移除待核验通道，互不覆盖；保留顶层兼容字段并在 channels 中保存全部通道。"""
-    by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    order: List[Tuple[str, str]] = []
-    for rec in extract_tracked_permissive_records(existing):
-        key = (str(rec["kind"]), str(rec["id"]))
-        by_key[key] = dict(rec)
-        order.append(key)
-    for raw in additions:
-        for rec in extract_tracked_permissive_records(raw):
-            key = (str(rec["kind"]), str(rec["id"]))
-            if key in by_key:
-                merged = dict(by_key[key])
-                merged["value"] = rec["value"]
-                if not merged.get("previous_value") and rec.get("previous_value"):
-                    merged["previous_value"] = rec["previous_value"]
-                if rec.get("uncertain"):
-                    merged["uncertain"] = True
-                by_key[key] = merged
-            else:
-                by_key[key] = dict(rec)
-                order.append(key)
-    remove_set = {(str(k), "" if k == "mode" else str(cid).strip()) for k, cid in remove_channels}
-    remaining = [by_key[key] for key in order if key not in remove_set and key in by_key]
-    if not remaining:
-        return None
-    primary = dict(remaining[0])
-    result: Dict[str, Any] = {
-        "kind": primary["kind"],
-        "id": primary["id"],
-        "value": primary["value"],
-        "previous_value": primary["previous_value"],
-        "channels": remaining,
-    }
-    if any(bool(rec.get("uncertain")) for rec in remaining):
-        result["uncertain"] = True
-    return result
-
-
-def is_channel_confirmed_supervised(
-    session_payload: Dict[str, Any],
-    channel_record: Dict[str, Any],
-    *,
-    respect_uncertain: bool = False,
-    freshly_confirmed_channels: Optional[Set[Tuple[str, str]]] = None,
-) -> bool:
-    """按单个通道独立核验其是否已在 session_payload 中明确处于非宽松受控值（不受其他通道状态干扰）。"""
-    ch_kind = str(channel_record.get("kind") or "").strip()
-    ch_id = "" if ch_kind == "mode" else str(channel_record.get("id") or "").strip()
-    if (
-        respect_uncertain
-        and channel_record.get("uncertain")
-        and (freshly_confirmed_channels is None or (ch_kind, ch_id) not in freshly_confirmed_channels)
-    ):
-        return False
-    if ch_kind == "mode":
-        if has_conflicting_payload_mode_ids(session_payload):
-            return False
-        mode_ids = extract_payload_mode_ids(session_payload)
-        return bool(mode_ids) and all(not is_permissive_session_mode(mid) for mid in mode_ids)
-    if ch_kind == "config":
-        if not ch_id:
-            return False
-        config_options = session_payload.get("configOptions")
-        if not isinstance(config_options, list):
-            return False
-        for opt in config_options:
-            if isinstance(opt, dict) and str(opt.get("id") or "").strip() == ch_id:
-                current_val = str(opt.get("currentValue") or "").strip()
-                return bool(current_val) and not is_permissive_session_mode(current_val)
-        return False
-    return False
-
-
-def is_session_confirmed_supervised(
-    session_payload: Dict[str, Any],
-    previous_negotiated: Optional[Dict[str, Any]],
-    *,
-    confirmation_payload: Optional[Dict[str, Any]] = None,
-    respect_uncertain: bool = False,
-    freshly_confirmed_channels: Optional[Set[Tuple[str, str]]] = None,
-) -> bool:
-    """基于完整会话状态核验：全部可见通道均非宽松且无冲突，且全部历史待核验通道均在确认载荷中明确受控。"""
-    if is_session_in_permissive_mode(session_payload) or has_conflicting_payload_mode_ids(session_payload):
-        return False
-    records = extract_tracked_permissive_records(previous_negotiated)
-    if not records:
-        if isinstance(previous_negotiated, dict) and previous_negotiated:
-            return False
-        return True
-    confirm_src = confirmation_payload if confirmation_payload is not None else session_payload
-    return all(
-        is_channel_confirmed_supervised(
-            confirm_src,
-            rec,
-            respect_uncertain=respect_uncertain,
-            freshly_confirmed_channels=freshly_confirmed_channels,
-        )
-        for rec in records
-    )
-
-
-def higher_permission_policy(
-    existing_policy: Any,
-    new_policy: PermissionPolicyMode,
-) -> PermissionPolicyMode:
-    """合并记录曾向对端发过 allow_always 的最高权限档位。"""
-    normalized_new = normalize_permission_policy(new_policy)
-    normalized_existing = normalize_permission_policy(existing_policy)
-    if normalized_existing in _POLICY_PERMISSIVENESS_RANK and (
-        _POLICY_PERMISSIVENESS_RANK[normalized_existing] >= _POLICY_PERMISSIVENESS_RANK[normalized_new]
-    ):
-        return normalized_existing
-    return normalized_new
-
-
-def is_persistent_allow_downgraded(
-    recorded_policy: Any,
-    current_policy: PermissionPolicyMode,
-) -> bool:
-    """判断会话曾持久授予的 allow_always 是否比当前权限策略更宽松（未知/损坏标记在非 full_access 下 fail-closed）。"""
-    if recorded_policy is None or (isinstance(recorded_policy, str) and not recorded_policy.strip()):
-        return False
-    normalized_current = normalize_permission_policy(current_policy)
-    normalized_recorded = normalize_permission_policy(recorded_policy)
-    if normalized_recorded not in _POLICY_PERMISSIVENESS_RANK:
-        return normalized_current != "full_access"
-    return _POLICY_PERMISSIVENESS_RANK[normalized_current] < _POLICY_PERMISSIVENESS_RANK[normalized_recorded]
-
-
-def verify_mode_switch_response(
-    kind: Literal["mode", "config"],
-    target_id: str,
-    requested_value: str,
-    response: Any,
-    *,
-    require_non_permissive: bool,
-    check_other_channels: bool = True,
-) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
-    """核验 session/set_mode 或 session/set_config_option 响应中的实际模式状态。
-
-    返回 (confirmed, applied_mode_id, applied_config_update)：
-    - require_non_permissive=True：确认目标通道已切换到非宽松值且无模式值冲突；
-      当 check_other_channels=True 时同时要求整份响应中其他通道也全部非宽松，
-      多通道顺序降级可传 check_other_channels=False 逐次确认目标通道并在全部切换后再核验整会话。
-    - require_non_permissive=False（进入 auto）：若对端返回体明确报告未进入 auto 或存在冲突，则 confirmed=False。
-    """
-    req_clean = requested_value.strip()
-    if kind == "mode":
-        if response is None or response == {}:
-            ok = (
-                (not is_permissive_session_mode(req_clean)) if require_non_permissive else (req_clean.lower() == "auto")
-            )
-            return ok, req_clean, None
-        if not isinstance(response, dict):
-            return False, None, None
-        mode_ids = extract_payload_mode_ids(response)
-        mode_conflict = has_conflicting_payload_mode_ids(response)
-        reported_mode = mode_ids[0] if len(mode_ids) == 1 else ""
-        cfg_update: Optional[Dict[str, Any]] = response if isinstance(response.get("configOptions"), list) else None
-        if mode_conflict:
-            return False, None, cfg_update
-        if require_non_permissive:
-            if any(is_permissive_session_mode(mid) for mid in mode_ids):
-                return False, reported_mode or None, cfg_update
-            if check_other_channels and is_session_in_permissive_mode(response):
-                return False, reported_mode or None, cfg_update
-            if reported_mode:
-                return True, reported_mode, cfg_update
-            return (not is_permissive_session_mode(req_clean)), req_clean, cfg_update
-        if mode_ids:
-            return all(mid.lower() == "auto" for mid in mode_ids), reported_mode or None, cfg_update
-        if cfg_update is not None:
-            return is_session_in_auto_mode(cfg_update), None, cfg_update
-        return req_clean.lower() == "auto", req_clean, None
-
-    # kind == "config"
-    if response is None or response == {}:
-        ok = (not is_permissive_session_mode(req_clean)) if require_non_permissive else (req_clean.lower() == "auto")
-        return ok, None, {"configId": target_id, "value": req_clean}
-    if not isinstance(response, dict):
-        return False, None, None
-    mode_ids = extract_payload_mode_ids(response)
-    mode_conflict = has_conflicting_payload_mode_ids(response)
-    reported_mode = mode_ids[0] if len(mode_ids) == 1 else ""
-    cfg_out: Optional[Dict[str, Any]] = None
-    if isinstance(response.get("configOptions"), list):
-        cfg_out = response
-    elif "currentValue" in response or "value" in response:
-        raw_shorthand = response.get("currentValue") if "currentValue" in response else response.get("value")
-        actual_shorthand = str(raw_shorthand or "").strip()
-        if actual_shorthand:
-            cfg_out = {"configId": target_id, "value": actual_shorthand}
-    if check_other_channels:
-        if mode_conflict:
-            return False, None, cfg_out
-        if require_non_permissive and is_session_in_permissive_mode(response):
-            return False, reported_mode or None, cfg_out
-    if isinstance(response.get("configOptions"), list):
-        matched_opt: Optional[Dict[str, Any]] = None
-        for opt in response["configOptions"]:
-            if isinstance(opt, dict) and str(opt.get("id") or "").strip() == target_id:
-                matched_opt = opt
-                break
-        actual_val = str(matched_opt.get("currentValue") or "").strip() if matched_opt is not None else ""
-        if require_non_permissive:
-            if matched_opt is None or not actual_val or is_permissive_session_mode(actual_val):
-                return False, reported_mode or None, response
-            return True, reported_mode or None, response
-        return (
-            (matched_opt is not None and actual_val.lower() == "auto" and not mode_conflict),
-            reported_mode or None,
-            response,
-        )
-    if "currentValue" in response or "value" in response:
-        raw_val = response.get("currentValue") if "currentValue" in response else response.get("value")
-        actual_val = str(raw_val or "").strip()
-        cfg_update = {"configId": target_id, "value": actual_val} if actual_val else None
-        if require_non_permissive:
-            ok = bool(actual_val) and not is_permissive_session_mode(actual_val)
-            return ok, reported_mode or None, cfg_update
-        return (actual_val.lower() == "auto" and not mode_conflict), reported_mode or None, cfg_update
-    if mode_ids:
-        if mode_conflict:
-            return False, None, None
-        if require_non_permissive:
-            ok = all(not is_permissive_session_mode(mid) for mid in mode_ids) and not is_permissive_session_mode(
-                req_clean
-            )
-            return ok, reported_mode or None, {"configId": target_id, "value": req_clean} if ok else None
-        return all(mid.lower() == "auto" for mid in mode_ids), reported_mode or None, None
-    ok = (not is_permissive_session_mode(req_clean)) if require_non_permissive else (req_clean.lower() == "auto")
-    return ok, None, {"configId": target_id, "value": req_clean}
-
-
-def _pick_supervised_from_values(values: Sequence[str]) -> Optional[str]:
-    lowered_map = {val.lower(): val for val in values if val}
-    for candidate in _SUPERVISED_MODE_CANDIDATES:
-        if candidate in lowered_map:
-            return lowered_map[candidate]
-    return None
-
-
-def find_supervised_session_mode(
-    session_payload: Dict[str, Any],
-    *,
-    previous_negotiated: Optional[Dict[str, Any]] = None,
-) -> Optional[Tuple[Literal["mode", "config"], str, str]]:
-    """在离开宽松模式时，优先寻找一个可安全退出的非宽松受控目标。"""
-    targets, unresolved = find_supervised_exit_targets(session_payload, previous_negotiated=previous_negotiated)
-    if targets:
-        return targets[0]
-    _ = unresolved
-    return None
-
-
-def find_supervised_exit_targets(
-    session_payload: Dict[str, Any],
-    *,
-    previous_negotiated: Optional[Dict[str, Any]] = None,
-    confirmation_payload: Optional[Dict[str, Any]] = None,
-    respect_uncertain: bool = False,
-    freshly_confirmed_channels: Optional[Set[Tuple[str, str]]] = None,
-) -> Tuple[List[Tuple[Literal["mode", "config"], str, str]], bool]:
-    """收集将全部宽松/未确认通道拉回受控模式所需的切换目标列表，跳过已明确受控的通道，避免冗余设值。"""
-    modes = session_payload.get("modes")
-    available_mode_ids: List[str] = []
-    if isinstance(modes, dict) and isinstance(modes.get("availableModes"), list):
-        available_mode_ids = [
-            str(item.get("id") or "").strip()
-            for item in modes["availableModes"]
-            if isinstance(item, dict) and str(item.get("id") or "").strip()
-        ]
-    mode_config_opts = _iter_mode_config_options(session_payload)
-    raw_cfg_opts = session_payload.get("configOptions")
-    boolean_config_ids: Set[str] = {
-        str(opt.get("id") or "").strip()
-        for opt in (raw_cfg_opts if isinstance(raw_cfg_opts, list) else [])
-        if isinstance(opt, dict) and opt.get("type") == "boolean" and str(opt.get("id") or "").strip()
-    }
-    confirm_src = confirmation_payload if confirmation_payload is not None else session_payload
-    targets: List[Tuple[Literal["mode", "config"], str, str]] = []
-    covered_channels: Set[Tuple[str, str]] = set()
-    unresolved = False
-
-    def _add_mode_target(preferred: str = "") -> bool:
-        if ("mode", "") in covered_channels:
-            return True
-        chosen: Optional[str] = None
-        if preferred and not is_permissive_session_mode(preferred):
-            if not available_mode_ids or preferred in available_mode_ids:
-                chosen = preferred
-        if chosen is None and available_mode_ids:
-            chosen = _pick_supervised_from_values(available_mode_ids)
-        if chosen is None:
-            return False
-        covered_channels.add(("mode", ""))
-        targets.append(("mode", "", chosen))
-        return True
-
-    def _add_config_target(opt_id: str, preferred: str = "") -> bool:
-        if ("config", opt_id) in covered_channels:
-            return True
-        if opt_id in boolean_config_ids:
-            return False
-        matching = [vals for oid, _cur, vals in mode_config_opts if oid == opt_id]
-        chosen: Optional[str] = None
-        if preferred and not is_permissive_session_mode(preferred):
-            if not matching or preferred in matching[0]:
-                chosen = preferred
-        if chosen is None and matching:
-            chosen = _pick_supervised_from_values(matching[0])
-        if chosen is None:
-            return False
-        covered_channels.add(("config", opt_id))
-        targets.append(("config", opt_id, chosen))
-        return True
-
-    # 1. 逐通道检查所有历史待核验记录：仅对尚未在确认载荷中明确受控的通道生成退出目标，跳过已受控通道。
-    prev_records = extract_tracked_permissive_records(previous_negotiated)
-    if isinstance(previous_negotiated, dict) and previous_negotiated and not prev_records:
-        unresolved = True
-    for rec in prev_records:
-        if is_channel_confirmed_supervised(
-            confirm_src,
-            rec,
-            respect_uncertain=respect_uncertain,
-            freshly_confirmed_channels=freshly_confirmed_channels,
-        ):
-            continue
-        prev_kind = rec["kind"]
-        prev_id = str(rec.get("id") or "").strip()
-        prev_val = str(rec.get("previous_value") or "").strip()
-        if prev_kind == "mode":
-            if not _add_mode_target(prev_val):
-                unresolved = True
-        elif prev_kind == "config" and prev_id:
-            if not _add_config_target(prev_id, prev_val):
-                unresolved = True
-        else:
-            unresolved = True
-
-    # 2. 再检查完整会话状态中所有仍处于宽松模式或存在冲突的通道（modes、顶层 currentModeId 与全部 mode configOptions）。
-    if any(is_permissive_session_mode(mid) for mid in extract_payload_mode_ids(session_payload)) or (
-        has_conflicting_payload_mode_ids(session_payload)
-    ):
-        if not _add_mode_target():
-            unresolved = True
-    for opt_id, current_val, _values in mode_config_opts:
-        if is_permissive_session_mode(current_val):
-            if not _add_config_target(opt_id):
-                unresolved = True
-
-    return targets, unresolved
-
-
 def evaluate_permission_policy(
     policy: PermissionPolicyMode,
     tool_call: Dict[str, Any],
@@ -1188,11 +635,10 @@ def evaluate_permission_policy(
     has_prior_write_exec: bool = False,
     has_prior_exec: bool = False,
 ) -> Tuple[PermissionDisposition, Optional[bool]]:
-    """按 T3 Code 四档权限语义与工作区边界决定放行或询问。
+    """按三档纯客户端权限策略与工作区边界决定放行或询问（不自动猜测或改写对端原生 mode）。
 
-    - full_access：所有权限请求自动放行（允许执行命令和编辑，无需确认）。
+    - full_access：所有权限请求自动单次放行（allow_once，不创建外部持久授权）。
     - auto_accept_edits：纯只读以及本机工作区内、路径可核验且无执行/终端证据的文件编辑自动单次放行；其余操作询问。
-    - auto：支持此模式的外部 Agent 会在对端自主批准常规操作；对端仍上报的请求（或不支持此模式的 Agent）除纯只读外均询问。
     - approval_required：仅纯只读自动单次放行，修改文件、执行命令与其他操作前均询问。
 
     返回 (disposition, within_workspace)，其中 within_workspace 仅在涉及文件路径时为布尔值，否则为 None。
@@ -1225,7 +671,7 @@ def evaluate_permission_policy(
             return "allow", True
         return "ask", within_ws
 
-    # approval_required 与 auto：所有非纯只读且上报到客户端的权限请求均交由 WebUI 人工审批。
+    # approval_required：所有非纯只读请求均交由 WebUI 人工审批。
     return "ask", within_ws
 
 
@@ -1263,6 +709,6 @@ def pick_permission_option(
     return response
 
 
-def auto_allow_decision(policy: PermissionPolicyMode) -> PermissionDecision:
-    """自动放行时的 ACP 授权决策：仅 full_access 优先持久放行，其余策略严格使用单次放行。"""
-    return "allow_always" if normalize_permission_policy(policy) == "full_access" else "allow_once"
+def auto_allow_decision(_policy: PermissionPolicyMode) -> PermissionDecision:
+    """自动放行时的 ACP 授权决策：始终返回 allow_once，不替用户写入外部 CLI 持久授权表。"""
+    return "allow_once"

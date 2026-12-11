@@ -163,3 +163,25 @@ async def report_failure(service: "AgentService", target: str, task_ids: List[st
         text=message,
         reason=service.name + "执行失败",
     )
+
+
+async def report_approval_pending(
+    service: "AgentService",
+    target: str,
+    tool_title: str,
+) -> None:
+    """当来自 IM 的任务在非 full_access 模式下进入 WebUI 人工审批时，主动通知原聊天避免静默卡顿。"""
+    from src.chat.heart_flow.heartflow_manager import heartflow_manager
+
+    resolve_chat(target)
+    clean_title = tool_title.strip() or "外部工具操作"
+    message = (
+        f"[审批等待] {service.name} 正在请求执行「{clean_title}」，"
+        "当前策略需要人工审批，请在 WebUI 的 Agent 页面批准或拒绝后继续执行（等待审批期间不会计入单轮超时）。"
+    )
+    runtime = await heartflow_manager.get_or_create_heartflow_chat(target)
+    runtime.enqueue_internal_task(
+        source_kind=service.relay_kind,
+        text=message,
+        reason=service.name + "等待人工审批",
+    )

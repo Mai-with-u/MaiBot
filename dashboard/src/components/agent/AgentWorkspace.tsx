@@ -14,7 +14,6 @@ import {
   Play,
   RotateCcw,
   Send,
-  ShieldCheck,
   ShieldOff,
   Square,
   Wrench,
@@ -116,7 +115,6 @@ function formatElapsed(seconds: number | null): string {
 const VALID_PERMISSION_POLICIES = new Set<AgentPermissionPolicy>([
   'approval_required',
   'auto_accept_edits',
-  'auto',
   'full_access',
 ])
 
@@ -133,13 +131,6 @@ function permissionPolicyMeta(policy: AgentPermissionPolicy, t: (key: string) =>
       Icon: PenLine,
       label: t('chat.agent.policyAutoAcceptEdits'),
       description: t('chat.agent.policyAutoAcceptEditsDesc'),
-    }
-  }
-  if (policy === 'auto') {
-    return {
-      Icon: ShieldCheck,
-      label: t('chat.agent.policyAuto'),
-      description: t('chat.agent.policyAutoDesc'),
     }
   }
   return {
@@ -311,6 +302,7 @@ function AgentHistory({
   onSelectScope,
   onResetScope,
   onCancelSubmitted,
+  onSessionScopeChange,
 }: {
   submitted: AgentEvent[]
   api: AgentApi
@@ -321,6 +313,7 @@ function AgentHistory({
   onSelectScope: (scopeKey: string) => void
   onResetScope: (scopeKey: string) => void
   onCancelSubmitted: (taskId: string) => void
+  onSessionScopeChange: (scope: 'per_chat' | 'shared') => void
 }) {
   const { t } = useTranslation()
   const [events, setEvents] = useState<AgentEvent[]>([])
@@ -329,6 +322,8 @@ function AgentHistory({
   const [queuedTasks, setQueuedTasks] = useState<AgentTaskSummary[]>([])
   const [pendingPermissions, setPendingPermissions] = useState<AgentPendingPermission[]>([])
   const [sessionScope, setSessionScope] = useState<'per_chat' | 'shared'>('per_chat')
+  const [legacySharedSessionPresent, setLegacySharedSessionPresent] = useState(false)
+  const [legacyNoticeDismissed, setLegacyNoticeDismissed] = useState(false)
   const [permissionPolicy, setPermissionPolicy] = useState<AgentPermissionPolicy | null>(null)
   const [maxConcurrent, setMaxConcurrent] = useState(1)
   const [activeTurnsCount, setActiveTurnsCount] = useState(0)
@@ -396,7 +391,13 @@ function AgentHistory({
               return next
             })
           }
-          if (result.session_scope) setSessionScope(result.session_scope)
+          if (result.session_scope) {
+            setSessionScope(result.session_scope)
+            onSessionScopeChange(result.session_scope)
+          }
+          if (typeof result.legacy_shared_session_present === 'boolean') {
+            setLegacySharedSessionPresent(result.legacy_shared_session_present)
+          }
           if (
             result.permission_policy &&
             VALID_PERMISSION_POLICIES.has(result.permission_policy)
@@ -421,7 +422,7 @@ function AgentHistory({
       abort.abort()
       clearTimeout(timer)
     }
-  }, [api, onSessionsChange])
+  }, [api, onSessionsChange, onSessionScopeChange])
 
   const sessionMap = useMemo(() => {
     const map = new Map<string, AgentSessionSummary>()
@@ -817,6 +818,28 @@ function AgentHistory({
         />
       )}
 
+      {legacySharedSessionPresent && !legacyNoticeDismissed && (
+        <div
+          role="status"
+          data-legacy-shared-session-notice="true"
+          className="flex items-center justify-between gap-2 border-b border-blue-500/30 bg-blue-500/10 px-5 py-2 text-xs text-blue-900 dark:text-blue-200"
+        >
+          <span>
+            检测到旧版本留下的共享会话（session_id），当前配置为按聊天隔离（per_chat），旧共享上下文不会自动加载。如需继续沿用原共享会话，请在设置中将 agent.session_scope 切回 shared。
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-label="关闭旧共享会话提示"
+            className="h-6 shrink-0 px-2 text-xs"
+            onClick={() => setLegacyNoticeDismissed(true)}
+          >
+            关闭
+          </Button>
+        </div>
+      )}
+
       {actionNotice && (
         <div
           role="status"
@@ -1097,7 +1120,9 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
   const [error, setError] = useState('')
   const [submitted, setSubmitted] = useState<AgentEvent[]>([])
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
+  const [sessionScope, setSessionScope] = useState<'per_chat' | 'shared'>('per_chat')
   const [selectedScope, setSelectedScope] = useState(ALL_SCOPES)
+  const [replyToChat, setReplyToChat] = useState(false)
   const [staleDraftTarget, setStaleDraftTarget] = useState<{
     scopeKey: string
     label: string
@@ -1131,6 +1156,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
     if (scopeKey === selectedScopeRef.current) return
     selectedScopeRef.current = scopeKey
     setSelectedScope(scopeKey)
+    setReplyToChat(false)
     setStaleDraftTarget(null)
     setError('')
   }, [])
@@ -1140,6 +1166,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
       if (selectedScopeRef.current === scopeKey) {
         markDraftStaleIfNeeded(scopeKey)
         setSelectedScope(ALL_SCOPES)
+        setReplyToChat(false)
       }
     },
     [markDraftStaleIfNeeded]
@@ -1164,6 +1191,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
       ) {
         markDraftStaleIfNeeded(currentScope)
         setSelectedScope(ALL_SCOPES)
+        setReplyToChat(false)
       }
       setSessions(nextSessions)
     },
@@ -1184,6 +1212,19 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
     effectiveScope === DIRECT_SCOPE
       ? ''
       : effectiveScope
+  const targetChatSession = useMemo(
+    () =>
+      targetScopeForSend
+        ? (sessions.find((session) => session.scope_key === targetScopeForSend) ?? null)
+        : null,
+    [sessions, targetScopeForSend]
+  )
+  const targetDisplayLabel = targetScopeForSend
+    ? resolveScopeLabel(targetScopeForSend, targetChatSession?.chat_name, t)
+    : sessionScope === 'shared'
+      ? t('chat.agent.sharedSession')
+      : t('chat.agent.directSession')
+  const willReplyToChat = Boolean(targetScopeForSend && replyToChat)
 
   return (
     <PageFrame className="flex h-full min-h-0 flex-col">
@@ -1200,6 +1241,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
         onSelectScope={handleSelectScope}
         onResetScope={handleResetScope}
         onCancelSubmitted={handleCancelSubmitted}
+        onSessionScopeChange={setSessionScope}
       />
       {staleDraftTarget && (
         <div
@@ -1220,6 +1262,50 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
           </Button>
         </div>
       )}
+      <div
+        data-composer-target-bar="true"
+        data-target-scope={targetScopeForSend || (sessionScope === 'shared' ? SHARED_SCOPE : DIRECT_SCOPE)}
+        data-reply-to-chat={willReplyToChat ? 'true' : 'false'}
+        className={cn(
+          'flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-xs',
+          willReplyToChat
+            ? 'bg-amber-500/10 text-amber-800 dark:text-amber-200'
+            : 'bg-muted/20 text-muted-foreground'
+        )}
+      >
+        <span className="min-w-0 truncate">
+          {targetScopeForSend ? (
+            willReplyToChat ? (
+              <>
+                目标会话：<strong className="font-medium text-foreground">{targetDisplayLabel}</strong>
+                （已开启回传：回复将发回原聊天）
+              </>
+            ) : (
+              <>
+                目标会话：<strong className="font-medium text-foreground">{targetDisplayLabel}</strong>
+                （仅在 WebUI 显示，不发回原聊天）
+              </>
+            )
+          ) : (
+            <>
+              当前发往：<strong className="font-medium text-foreground">{targetDisplayLabel}</strong>
+              （仅在 WebUI 显示）
+            </>
+          )}
+        </span>
+        {targetScopeForSend && (
+          <label className="flex shrink-0 cursor-pointer items-center gap-1.5 select-none">
+            <input
+              type="checkbox"
+              checked={replyToChat}
+              disabled={busy}
+              onChange={(event) => setReplyToChat(event.target.checked)}
+              className="accent-primary size-3.5 rounded"
+            />
+            <span>允许将回复发回原聊天</span>
+          </label>
+        )}
+      </div>
       <form
         className="flex gap-2 border-t p-4"
         onSubmit={async (event) => {
@@ -1228,7 +1314,9 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
           setBusy(true)
           setError('')
           try {
-            const sent = await api.message(text, targetScopeForSend)
+            const sent = willReplyToChat
+              ? await api.message(text, targetScopeForSend, true)
+              : await api.message(text, targetScopeForSend)
             if (!cancelledTaskIdsRef.current.delete(sent.id)) {
               setSubmitted((current) => [
                 ...current,

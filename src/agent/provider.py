@@ -18,7 +18,7 @@ from src.core.tooling import (
 from . import messaging
 from .service import AgentService, agent_service
 
-CHAT_TOOLS = {"agent_talk", "agent_status", "agent_cancel", "agent_reset_session"}
+CHAT_TOOLS = {"agent_talk", "agent_status", "agent_cancel"}
 
 
 def tool_specs() -> List[ToolSpec]:
@@ -54,7 +54,7 @@ def tool_specs() -> List[ToolSpec]:
         ),
         (
             "agent_reset_session",
-            "重置外部 ACP 会话上下文，使下一次任务重新建立全新外部会话。普通聊天在按会话隔离模式下仅可重置本聊天的会话。",
+            "重置外部 ACP 会话上下文，使下一次任务重新建立全新外部会话。仅限 WebUI、受信任 Agent 或明确在 allow_users 中的私聊用户调用；群聊默认禁止通过对话重置。",
             {
                 "target": {"type": "string", "description": "仅 Agent 自身调用时可指定目标会话 scope_key。"},
             },
@@ -111,16 +111,35 @@ class AgentToolProvider:
         target = build_scoped_user_id(context.platform, context.user_id)
         return bool(target) and target in normalize_operator_permissions(users)
 
+    def _can_reset_session(self, context: Optional[ToolAvailabilityContext | ToolExecutionContext]) -> bool:
+        """破坏性会话重置仅允许 Agent 自身受信任会话或明确在 allow_users 中的私聊用户；群聊默认禁用。"""
+        if context is None:
+            return False
+        if context.session_id and context.session_id == self.service.agent_id:
+            return True
+        if context.is_group_chat or context.group_id:
+            return False
+        users = normalize_operator_permissions(self.service.config.allow_users)
+        if not users:
+            return False
+        target = build_scoped_user_id(context.platform, context.user_id)
+        return bool(target) and target in users
+
     async def list_tools(self, context: Optional[ToolAvailabilityContext] = None) -> List[ToolSpec]:
         if not self.service.config.enabled:
             return []
         if not self._allowed_chat(context):
             return []
         trusted = context is not None and context.session_id == self.service.agent_id
+        can_reset = self._can_reset_session(context)
         tools = []
         for spec in tool_specs():
-            if not trusted and spec.name not in CHAT_TOOLS:
-                continue
+            if not trusted:
+                if spec.name == "agent_reset_session":
+                    if not can_reset:
+                        continue
+                elif spec.name not in CHAT_TOOLS:
+                    continue
             if trusted:
                 spec.metadata["visibility"] = "visible"
             tools.append(spec)
@@ -139,7 +158,10 @@ class AgentToolProvider:
             self.service.require_agent()
             name, args = invocation.tool_name, invocation.arguments
             trusted = context.session_id == self.service.agent_id
-            if name not in CHAT_TOOLS:
+            if name == "agent_reset_session":
+                if not self._can_reset_session(context):
+                    raise PermissionError("群聊或未显式授权的私聊不支持通过对话重置外部 Agent 会话，请在 WebUI 操作。")
+            elif name not in CHAT_TOOLS:
                 self.service.require_owner(context.session_id)
             result: Dict[str, Any]
             if name == "agent_talk":

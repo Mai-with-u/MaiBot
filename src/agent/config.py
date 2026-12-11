@@ -169,14 +169,13 @@ class AgentConfig(ConfigBase):
         json_schema_extra={
             "label": {"zh_CN": "ACP 工具权限策略"},
             "x-widget": "select",
-            "options": ["approval_required", "auto_accept_edits", "auto", "full_access"],
+            "options": ["approval_required", "auto_accept_edits", "full_access"],
             "x-option-labels": {
-                "approval_required": "需审批（执行命令和修改文件前询问）",
-                "auto_accept_edits": "自动接受编辑（自动批准编辑，其他操作前询问）",
-                "auto": "自动（支持此模式的提供方自动批准常规操作，其他仍会询问）",
-                "full_access": "完全访问（允许执行命令和编辑，无需确认）",
+                "approval_required": "需审批（执行命令和修改文件前在 WebUI 询问）",
+                "auto_accept_edits": "自动接受编辑（本机工作区内编辑自动放行，其余询问）",
+                "full_access": "完全访问（自动单次放行所有操作，不写入外部持久授权）",
             },
             "advanced": True,
         },
     )
-    """参考 T3 Code 的四档审批模式：approval_required（需审批）在执行命令和修改文件前询问；auto_accept_edits（自动接受编辑）自动批准工作区内编辑，其他操作前询问；auto（自动）优先协商对端原生 auto 模式自动批准常规操作，不支持或上报的请求仍询问；full_access（完全访问，默认）允许执行命令和编辑无需确认。兼容 always_allow/allow/ask 及连字符别名。"""
+    """纯客户端三档工具审批策略（不会暗中改写外部 Agent 原生模式，如需切换原生模式请在 WebUI 会话控制栏手动操作）：full_access（默认）自动单次放行（allow_once）所有权限请求且不写入外部持久授权；auto_accept_edits 自动单次放行纯只读与本机工作区内编辑，其余询问；approval_required 除纯只读外均需在 WebUI 审批。兼容 always_allow/allow/ask/auto 旧值。"""

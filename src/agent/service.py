@@ -585,6 +585,9 @@ class AgentService:
             "acp_turn_timeout": self.config.acp_turn_timeout,
             "active_turns_count": 0 if is_scoped else len(self._active_turns),
             "total_queued_count": 0 if is_scoped else (len(agent.inbox) if agent is not None else 0),
+            "legacy_shared_session_present": False
+            if is_scoped
+            else (agent.has_legacy_shared_session if agent is not None else False),
         }
         if agent is None:
             base.update(active_tasks=[], queued_tasks=[], recent_tasks=[], sessions=[], pending_permissions=[])

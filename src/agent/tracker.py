@@ -325,7 +325,13 @@ class PendingPermissionRecord:
             "request_id": self.request_id,
             "scope_key": self.scope_key,
             "chat_id": self.chat_id,
-            "chat_name": chat_name_resolver(self.chat_id) if self.chat_id else "",
+            "chat_name": chat_name_resolver(
+                self.chat_id
+                if self.chat_id
+                else (self.scope_key if self.scope_key not in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY} else "")
+            )
+            if (self.chat_id or self.scope_key not in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY})
+            else "",
             "session_id": "" if (redact_shared_session and self.scope_key == SHARED_SCOPE_KEY) else self.session_id,
             "tool_call_id": self.tool_call_id,
             "tool_kind": self.tool_kind,
@@ -376,7 +382,13 @@ class AgentTaskRecord:
             "task_id": self.task_id,
             "scope_key": self.scope_key,
             "chat_id": self.chat_id,
-            "chat_name": chat_name_resolver(self.chat_id) if self.chat_id else "",
+            "chat_name": chat_name_resolver(
+                self.chat_id
+                if self.chat_id
+                else (self.scope_key if self.scope_key not in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY} else "")
+            )
+            if (self.chat_id or self.scope_key not in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY})
+            else "",
             "summary": self.summary,
             "status": self.status,
             "created_at": self.created_at,
@@ -509,7 +521,8 @@ class AgentTaskTracker:
             if not isinstance(task_id, str) or not task_id or task_id in self._tasks:
                 continue
             chat_id = str(record.get("reply_to", ""))
-            scope_key = scope_resolver(chat_id)
+            explicit_scope = str(record.get("scope_key") or "").strip()
+            scope_key = explicit_scope if explicit_scope else scope_resolver(chat_id)
             self._tasks[task_id] = AgentTaskRecord(
                 task_id=task_id,
                 scope_key=scope_key,
@@ -591,7 +604,8 @@ class AgentTaskTracker:
                     trailing_ws = tail_line[len(stripped_tail) :]
                     ws_keep = min(len(trailing_ws), 256)
                     prefix_keep = 512 - ws_keep
-                    scope.thought_tail = stripped_tail[-prefix_keep:] + trailing_ws[:ws_keep]
+                    ws_tail = trailing_ws[-ws_keep:] if ws_keep > 0 else ""
+                    scope.thought_tail = stripped_tail[-prefix_keep:] + ws_tail
             else:
                 scope.thought_tail = "\n" if last_sep >= 0 else ""
 
@@ -915,7 +929,8 @@ class AgentTaskTracker:
         for position, record in enumerate(inbox, start=1):
             task_id = str(record.get("id", ""))
             origin = str(record.get("reply_to", ""))
-            scope_key = scope_resolver(origin)
+            explicit_scope = str(record.get("scope_key") or "").strip()
+            scope_key = explicit_scope if explicit_scope else scope_resolver(origin)
             queued_per_scope[scope_key] = queued_per_scope.get(scope_key, 0) + 1
             if is_scoped and origin != chat_id:
                 continue

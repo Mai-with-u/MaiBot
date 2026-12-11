@@ -658,8 +658,6 @@
       "policyApprovalRequiredDesc": "执行命令和修改文件前询问",
       "policyAutoAcceptEdits": "自动接受编辑",
       "policyAutoAcceptEditsDesc": "自动批准编辑，其他操作前询问",
-      "policyAuto": "自动",
-      "policyAutoDesc": "支持此模式的提供方会自动批准常规操作，其他提供方仍会询问",
       "policyFullAccess": "完全访问",
       "policyFullAccessDesc": "允许执行命令和编辑，无需确认"
     },

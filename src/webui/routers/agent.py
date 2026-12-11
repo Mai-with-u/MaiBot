@@ -32,6 +32,7 @@ class AgentSessionResetRequest(BaseModel):
 class AgentMessage(BaseModel):
     text: str
     scope_key: str = ""
+    reply_to_chat: bool = False
 
 
 class AgentPermissionResponseRequest(BaseModel):
@@ -56,9 +57,14 @@ def _decorate_event_chat_names(records: List[Dict[str, Any]]) -> List[Dict[str, 
     for record in records:
         item = dict(record)
         chat_id = str(item.get("chat_id") or item.get("reply_to") or "")
+        scope_key = str(item.get("scope_key") or "")
         if chat_id:
             item["chat_id"] = chat_id
-            chat_name = agent_service.resolve_chat_name(chat_id)
+        name_lookup_id = chat_id or (
+            scope_key if scope_key and scope_key not in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY} else ""
+        )
+        if name_lookup_id:
+            chat_name = agent_service.resolve_chat_name(name_lookup_id)
             if chat_name:
                 item["chat_name"] = chat_name
         decorated.append(item)
@@ -220,6 +226,7 @@ async def events(after: int = 0, generation: str = "") -> Dict[str, Any]:
             "permission_policy": agent_service.config.acp_permission_policy,
             "max_concurrent_turns": agent.effective_max_concurrent_turns,
             "active_turns_count": len(agent_service._active_turns),
+            "legacy_shared_session_present": agent.has_legacy_shared_session,
             "sessions": tracked["sessions"],
             "active_tasks": tracked["active_tasks"],
             "queued_tasks": tracked["queued_tasks"],
@@ -238,21 +245,29 @@ async def message(request: AgentMessage) -> Dict[str, Any]:
         raise HTTPException(status_code=409, detail="Agent 未启动")
 
     scope_key = request.scope_key.strip()
+    target_scope = ""
     reply_to = ""
     if scope_key and scope_key not in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY}:
         if scope_key not in chat_manager.sessions:
             raise HTTPException(status_code=400, detail="目标聊天流不存在或尚未加载。")
-        reply_to = scope_key
+        target_scope = scope_key
+        # 仅当用户在 WebUI 显式勾选“回传至原聊天”时才设置 reply_to，避免误向群聊发言。
+        if request.reply_to_chat:
+            reply_to = scope_key
 
     async def enqueue() -> Dict[str, Any]:
         agent = agent_service.require_agent()
-        resolved_scope = agent.scope_key_for(reply_to)
+        resolved_scope = (
+            target_scope if (target_scope and agent.uses_per_chat_sessions) else agent.scope_key_for(reply_to)
+        )
+        chat_id_for_meta = target_scope if target_scope else reply_to
         return {
-            "id": await agent.enqueue(request.text, reply_to=reply_to),
+            "id": await agent.enqueue(request.text, reply_to=reply_to, scope_key=target_scope),
             "backend": agent.backend,
             "scope_key": resolved_scope,
             "chat_id": reply_to,
-            "chat_name": agent_service.resolve_chat_name(reply_to) if reply_to else "",
+            "chat_name": agent_service.resolve_chat_name(chat_id_for_meta) if chat_id_for_meta else "",
+            "reply_to_chat": bool(reply_to),
         }
 
     return await run_on_main_loop(enqueue())

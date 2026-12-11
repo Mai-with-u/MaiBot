@@ -16,11 +16,7 @@ export interface AgentUsageSummary {
   context_size?: number
 }
 
-export type AgentPermissionPolicy =
-  | 'approval_required'
-  | 'auto_accept_edits'
-  | 'auto'
-  | 'full_access'
+export type AgentPermissionPolicy = 'approval_required' | 'auto_accept_edits' | 'full_access'
 
 export type AgentPermissionDecision =
   | 'allow_once'
@@ -149,6 +145,7 @@ export interface AgentEventsResponse {
   permission_policy?: AgentPermissionPolicy
   max_concurrent_turns?: number
   active_turns_count?: number
+  legacy_shared_session_present?: boolean
   sessions?: AgentSessionSummary[]
   active_tasks?: AgentTaskSummary[]
   queued_tasks?: AgentTaskSummary[]
@@ -164,14 +161,21 @@ export const agentApi = {
       query: generation ? { after, generation } : { after },
       signal,
     }),
-  message: (text: string, scopeKey = '') =>
+  message: (text: string, scopeKey = '', replyToChat = false) =>
     backendApi.post<{
       id: string
       backend: string
       scope_key?: string
       chat_id?: string
       chat_name?: string
-    }>(`${root}/message`, { body: scopeKey ? { text, scope_key: scopeKey } : { text } }),
+      reply_to_chat?: boolean
+    }>(`${root}/message`, {
+      body: scopeKey
+        ? replyToChat
+          ? { text, scope_key: scopeKey, reply_to_chat: true }
+          : { text, scope_key: scopeKey }
+        : { text },
+    }),
   resume: (signal: AbortSignal) =>
     backendApi.post<{ agent_state: string; error: string }>(`${root}/control`, {
       body: { operation: 'resume' },
