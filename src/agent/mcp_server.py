@@ -23,7 +23,12 @@ from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, Tool
 
 class ToolMCPServer:
     def __init__(
-        self, providers: Sequence[ToolProvider], session_id: str, timeout: float, *, port: int = 0,
+        self,
+        providers: Sequence[ToolProvider],
+        session_id: str,
+        timeout: float,
+        *,
+        port: int = 0,
     ) -> None:
         self.registry = ToolRegistry()
         for provider in providers:
@@ -56,11 +61,15 @@ class ToolMCPServer:
         @server.call_tool()
         async def call_tool(name: str, arguments: Dict[str, Any]) -> types.CallToolResult:
             result = await provider.invoke(
-                ToolInvocation(name, arguments), ToolExecutionContext(session_id=self.session_id),
+                ToolInvocation(name, arguments),
+                ToolExecutionContext(session_id=self.session_id),
             )
             content: List[types.ContentBlock] = [types.TextContent(type="text", text=result.get_history_content())]
-            content.extend(types.ImageContent(type="image", data=item.data, mimeType=item.mime_type)
-                           for item in result.content_items if item.content_type == "image")
+            content.extend(
+                types.ImageContent(type="image", data=item.data, mimeType=item.mime_type)
+                for item in result.content_items
+                if item.content_type == "image"
+            )
             return types.CallToolResult(content=content, isError=not result.success)
 
         sock = socket.socket()
@@ -73,9 +82,16 @@ class ToolMCPServer:
         port = sock.getsockname()[1]
         self.port = port
         self.url = f"http://127.0.0.1:{port}/mcp"
-        manager = StreamableHTTPSessionManager(server, json_response=True, stateless=True, security_settings=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True, allowed_hosts=[f"127.0.0.1:{port}"], allowed_origins=[],
-        ))
+        manager = StreamableHTTPSessionManager(
+            server,
+            json_response=True,
+            stateless=True,
+            security_settings=TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=[f"127.0.0.1:{port}"],
+                allowed_origins=[],
+            ),
+        )
         endpoint = StreamableHTTPASGIApp(manager)
         token = self.token
 
@@ -96,24 +112,32 @@ class ToolMCPServer:
             async with manager.run():
                 yield
 
-        app = Starlette(routes=[Route("/mcp", AuthorizedEndpoint(), methods=["GET", "POST", "DELETE"])], lifespan=lifespan)
+        app = Starlette(
+            routes=[Route("/mcp", AuthorizedEndpoint(), methods=["GET", "POST", "DELETE"])], lifespan=lifespan
+        )
         server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, log_level="warning", ws="none"))
         task = asyncio.create_task(server.serve(sockets=[sock]), name="agent.mcp")
         self.server = server
         self.task = task
         try:
+
             async def ready() -> None:
                 while not server.started:
                     if task.done():
                         await task
                         raise RuntimeError("外接 Agent MCP 服务未能启动")
                     await asyncio.sleep(0.01)
+
             await asyncio.wait_for(ready(), self.timeout)
         except BaseException:
             await self.close()
             raise
-        return {"type": "http", "name": "maibot-agent", "url": self.url,
-                "headers": [{"name": "Authorization", "value": "Bearer " + self.token}]}
+        return {
+            "type": "http",
+            "name": "maibot-agent",
+            "url": self.url,
+            "headers": [{"name": "Authorization", "value": "Bearer " + self.token}],
+        }
 
     async def close(self) -> None:
         try:

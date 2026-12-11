@@ -1632,8 +1632,7 @@ class ACPConnection:
         is_permission = message["method"] == "session/request_permission"
         perm_session_id = ""
         use_native_send = (
-            type(self).send is ACPConnection.send
-            and getattr(self.send, "__func__", None) is ACPConnection.send
+            type(self).send is ACPConnection.send and getattr(self.send, "__func__", None) is ACPConnection.send
         )
         if is_permission:
             params = message.get("params") or {}
