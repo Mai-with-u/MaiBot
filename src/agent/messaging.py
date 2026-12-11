@@ -169,6 +169,8 @@ async def report_approval_pending(
     service: "AgentService",
     target: str,
     tool_title: str,
+    *,
+    request_id: str = "",
 ) -> None:
     """当来自 IM 的任务在非 full_access 模式下进入 WebUI 人工审批时，主动通知原聊天避免静默卡顿。"""
     from src.chat.heart_flow.heartflow_manager import heartflow_manager
@@ -186,6 +188,10 @@ async def report_approval_pending(
         f"当前策略需要人工审批，请在 WebUI 的 Agent 页面批准或拒绝后继续执行（{timeout_hint}）。"
     )
     runtime = await heartflow_manager.get_or_create_heartflow_chat(target)
+    if request_id:
+        agent = service.agent
+        if agent is None or request_id not in agent._permission_waiters:
+            return
     runtime.enqueue_internal_task(
         source_kind=service.relay_kind,
         text=message,

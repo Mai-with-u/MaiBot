@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 
 import asyncio
@@ -13,6 +13,7 @@ from src.files.provider import FileToolProvider
 
 from .acp import (
     ACPConnection,
+    ACPConnection as _REAL_ACP_CONNECTION,
     ACPRequestError,
     build_mcp_server_mount,
     resolve_resume_method,
@@ -47,6 +48,7 @@ class _AcpSessionPoolMixin(_MixinBase):
         self._open_sessions.clear()
         self._session_to_scope.clear()
         self._replaying_sessions.clear()
+        self._opening_control_updates.clear()
         self._scope_channel_wire_seqs.clear()
         self._raw_session_mode_meta.clear()
         self._scope_channel_revs.clear()
@@ -497,12 +499,53 @@ class _AcpSessionPoolMixin(_MixinBase):
                 )
                 conn_cls = self._acp_connection_cls()
                 is_real_acp = isinstance(conn_cls, type) and isinstance(connection, conn_cls)
+                use_native_open_seq = (
+                    isinstance(connection, _REAL_ACP_CONNECTION)
+                    and type(connection).open_session is _REAL_ACP_CONNECTION.open_session
+                    and getattr(connection.open_session, "__func__", None) is _REAL_ACP_CONNECTION.open_session
+                    and type(connection).request is _REAL_ACP_CONNECTION.request
+                    and getattr(connection.request, "__func__", None) is _REAL_ACP_CONNECTION.request
+                )
+                use_native_select_model_seq = (
+                    isinstance(connection, _REAL_ACP_CONNECTION)
+                    and type(connection).select_model is _REAL_ACP_CONNECTION.select_model
+                    and getattr(connection.select_model, "__func__", None) is _REAL_ACP_CONNECTION.select_model
+                    and type(connection).request is _REAL_ACP_CONNECTION.request
+                    and getattr(connection.request, "__func__", None) is _REAL_ACP_CONNECTION.request
+                )
                 rpc_timeout: Optional[float] = None if is_real_acp else self.config.acp_timeout
+                staged_opening_sids: Set[str] = set()
+                open_resp_seq_box = [0]
 
-                async def _open_with_load(target_sid: str) -> Dict[str, Any]:
-                    # session/load 会先回放历史 session/update；通过 _replaying_sessions 屏蔽回放避免污染历史。
-                    self._replaying_sessions[target_sid] = resolved_scope
-                    try:
+                def _stage_opening_controls(resp_seq: int, resp_result: Any) -> None:
+                    open_resp_seq_box[0] = resp_seq
+                    candidate_sid = saved_sid
+                    if not candidate_sid and isinstance(resp_result, dict):
+                        raw_sid = resp_result.get("sessionId")
+                        if isinstance(raw_sid, str) and raw_sid:
+                            candidate_sid = raw_sid
+                    if not candidate_sid:
+                        return
+                    if candidate_sid not in self._opening_control_updates:
+                        while len(self._opening_control_updates) >= 16:
+                            oldest_sid = next(iter(self._opening_control_updates))
+                            self._opening_control_updates.pop(oldest_sid, None)
+                        self._opening_control_updates[candidate_sid] = []
+                    staged_opening_sids.add(candidate_sid)
+
+                async def _call_open(target_sid: Optional[str], *, method_arg: str = "resume") -> Dict[str, Any]:
+                    if use_native_open_seq:
+                        res, seq = await connection.open_session_with_seq(
+                            self._remote_cwd,
+                            effective_mount,
+                            target_sid,
+                            rpc_timeout,
+                            resume_method=method_arg,
+                            on_response=_stage_opening_controls,
+                        )
+                        open_resp_seq_box[0] = seq
+                        return res
+                    if method_arg == "load":
                         return await connection.open_session(
                             self._remote_cwd,
                             effective_mount,
@@ -510,26 +553,28 @@ class _AcpSessionPoolMixin(_MixinBase):
                             rpc_timeout,
                             resume_method="load",
                         )
+                    return await connection.open_session(
+                        self._remote_cwd,
+                        effective_mount,
+                        target_sid,
+                        rpc_timeout,
+                    )
+
+                async def _open_with_load(target_sid: str) -> Dict[str, Any]:
+                    # session/load 会先回放历史 session/update；通过 _replaying_sessions 屏蔽回放避免污染历史。
+                    self._replaying_sessions[target_sid] = resolved_scope
+                    try:
+                        return await _call_open(target_sid, method_arg="load")
                     finally:
                         self._replaying_sessions.pop(target_sid, None)
 
                 async def _perform_open() -> Dict[str, Any]:
                     if saved_sid is None:
-                        return await connection.open_session(
-                            self._remote_cwd,
-                            effective_mount,
-                            None,
-                            rpc_timeout,
-                        )
+                        return await _call_open(None)
                     if resume_method == "load":
                         return await _open_with_load(saved_sid)
                     try:
-                        return await connection.open_session(
-                            self._remote_cwd,
-                            effective_mount,
-                            saved_sid,
-                            rpc_timeout,
-                        )
+                        return await _call_open(saved_sid)
                     except ACPRequestError as exc:
                         if (
                             exc.error.get("code") == _ACP_METHOD_NOT_FOUND_CODE
@@ -538,167 +583,240 @@ class _AcpSessionPoolMixin(_MixinBase):
                             return await _open_with_load(saved_sid)
                         raise
 
-                open_slot_id = f"open:{uuid4().hex}"
-                open_task: asyncio.Task[Dict[str, Any]] = asyncio.create_task(
-                    _perform_open(),
-                    name=f"agent.acp.open.{resolved_scope[:12]}",
-                )
                 try:
-                    if is_real_acp:
-                        session = await asyncio.wait_for(asyncio.shield(open_task), self.config.acp_timeout)
-                    else:
-                        session = await asyncio.shield(open_task)
-                except ACPRequestError:
-                    raise
-                except BaseException:
-                    self._schedule_aborted_open_cleanup(
-                        connection,
-                        open_task,
-                        open_slot_id,
-                        saved_sid=saved_sid,
-                        reserve_slot=reusing_unclosed is None,
+                    open_slot_id = f"open:{uuid4().hex}"
+                    open_task: asyncio.Task[Dict[str, Any]] = asyncio.create_task(
+                        _perform_open(),
+                        name=f"agent.acp.open.{resolved_scope[:12]}",
                     )
-                    raise
-
-                if not isinstance(session, dict):
-                    if saved_sid is not None:
-                        await self._close_uncommitted_session_locked(
-                            connection, resolved_scope, saved_sid, was_saved=True
-                        )
-                    raise ValueError("ACP 会话响应格式无效")
-
-                connected_session_id = saved_sid if saved_sid else session.get("sessionId")
-                if not isinstance(connected_session_id, str) or not connected_session_id:
-                    raise ValueError("ACP 会话未返回 sessionId")
-
-                model_result: Optional[Dict[str, Any]] = None
-                if self.config.acp_model:
                     try:
-                        model_result = await connection.select_model(self.config, session, connected_session_id)
+                        if is_real_acp:
+                            session = await asyncio.wait_for(asyncio.shield(open_task), self.config.acp_timeout)
+                        else:
+                            session = await asyncio.shield(open_task)
+                    except ACPRequestError:
+                        raise
                     except BaseException:
+                        self._schedule_aborted_open_cleanup(
+                            connection,
+                            open_task,
+                            open_slot_id,
+                            saved_sid=saved_sid,
+                            reserve_slot=reusing_unclosed is None,
+                        )
+                        raise
+
+                    if not isinstance(session, dict):
+                        if saved_sid is not None:
+                            await self._close_uncommitted_session_locked(
+                                connection, resolved_scope, saved_sid, was_saved=True
+                            )
+                        raise ValueError("ACP 会话响应格式无效")
+
+                    connected_session_id = saved_sid if saved_sid else session.get("sessionId")
+                    if not isinstance(connected_session_id, str) or not connected_session_id:
+                        raise ValueError("ACP 会话未返回 sessionId")
+
+                    model_result: Optional[Dict[str, Any]] = None
+                    model_resp_seq = 0
+                    if self.config.acp_model:
+                        effective_session_for_model = session
+                        if not isinstance(session.get("configOptions"), list):
+                            buffered_for_model = self._opening_control_updates.get(connected_session_id, [])
+                            for _bseq, _bupd in reversed(buffered_for_model):
+                                if _bupd.get("sessionUpdate") == "config_option_update" and isinstance(
+                                    _bupd.get("configOptions"), list
+                                ):
+                                    effective_session_for_model = {
+                                        **session,
+                                        "configOptions": _bupd["configOptions"],
+                                    }
+                                    break
+                        try:
+                            if use_native_select_model_seq:
+                                model_result, model_resp_seq = await connection.select_model_with_seq(
+                                    self.config, effective_session_for_model, connected_session_id
+                                )
+                            else:
+                                model_result = await connection.select_model(
+                                    self.config, effective_session_for_model, connected_session_id
+                                )
+                        except BaseException:
+                            await self._close_uncommitted_session_locked(
+                                connection, resolved_scope, connected_session_id, was_saved=bool(saved_sid)
+                            )
+                            raise
+
+                    prev_entry_snapshot = deepcopy(entry)
+                    prev_shared_sid_present = "session_id" in self.backend_state
+                    prev_shared_sid_val = self.backend_state.get("session_id")
+                    prev_cwd_present = "cwd" in self.backend_state
+                    prev_cwd_val = self.backend_state.get("cwd")
+                    prev_connected_sid = self._connected_session_id
+                    prev_tracked_sid = self.tracker.bound_session_id(resolved_scope)
+                    prev_raw_mode = deepcopy(self._raw_session_mode_meta.get(resolved_scope))
+                    prev_ch_revs = deepcopy(self._scope_channel_revs.get(resolved_scope))
+                    prev_ch_wires = deepcopy(self._scope_channel_wire_seqs.get(resolved_scope))
+                    prev_ch_directs = deepcopy(self._scope_channel_direct_revs.get(resolved_scope))
+                    pre_save_write_seq = self._save_write_seq
+                    save_attempted = False
+                    saved_once = False
+
+                    def _apply_buffered_control_update(buf_seq: int, buf_upd: Dict[str, Any]) -> None:
+                        buf_kind = buf_upd.get("sessionUpdate")
+                        if buf_kind == "current_mode_update" and isinstance(buf_upd.get("currentModeId"), str):
+                            new_mode = buf_upd["currentModeId"]
+                            self.tracker.update_current_mode(resolved_scope, new_mode)
+                            self._record_raw_mode_state(resolved_scope, current_mode_id=new_mode)
+                            self._bump_scope_channel_rev(resolved_scope, [("mode", "")], wire_seq=buf_seq)
+                        elif buf_kind == "config_option_update" and isinstance(buf_upd.get("configOptions"), list):
+                            _opts, chans = self._apply_full_config_options_with_freshness(
+                                resolved_scope, buf_upd["configOptions"]
+                            )
+                            self._bump_scope_channel_rev(resolved_scope, chans, wire_seq=buf_seq)
+
+                    try:
+                        self._unclosed_remote_sessions.discard(connected_session_id)
+                        self._abandoned_sessions.discard(connected_session_id)
+                        self._connected_session_id = connected_session_id
+                        self._open_sessions[resolved_scope] = connected_session_id
+                        self._session_to_scope[connected_session_id] = resolved_scope
+                        buffered_updates = self._opening_control_updates.pop(connected_session_id, [])
+                        self.tracker.bind_session(
+                            resolved_scope,
+                            connected_session_id,
+                            chat_id=self.chat_id_for_scope(resolved_scope),
+                        )
+                        # 同步外部 Agent 声明的原生 modes 与 configOptions（仅展示与供用户在 WebUI 手动切换，绝不自动篡改）。
+                        open_seq = open_resp_seq_box[0]
+                        session_top_mode = (
+                            session["currentModeId"].strip()
+                            if isinstance(session.get("currentModeId"), str) and session["currentModeId"].strip()
+                            else None
+                        )
+                        if isinstance(session.get("modes"), dict):
+                            self._record_and_sync_modes(
+                                resolved_scope, session["modes"], top_current_mode_id=session_top_mode
+                            )
+                            if open_seq > 0:
+                                self._bump_scope_channel_rev(resolved_scope, [("mode", "")], wire_seq=open_seq)
+                        elif session_top_mode is not None:
+                            self.tracker.update_current_mode(resolved_scope, session_top_mode)
+                            self._record_raw_mode_state(resolved_scope, top_current_mode_id=session_top_mode)
+                            if open_seq > 0:
+                                self._bump_scope_channel_rev(resolved_scope, [("mode", "")], wire_seq=open_seq)
+                        if isinstance(session.get("configOptions"), list):
+                            _s_opts, s_chans = self._apply_full_config_options_with_freshness(
+                                resolved_scope, session["configOptions"]
+                            )
+                            if open_seq > 0:
+                                self._bump_scope_channel_rev(resolved_scope, s_chans, wire_seq=open_seq)
+
+                        # 按接收序回放紧随 session/new 响应到达、且早于 select_model 响应的控件通知。
+                        later_updates: List[Tuple[int, Dict[str, Any]]] = []
+                        for buf_seq, buf_upd in buffered_updates:
+                            if model_result is not None and model_resp_seq > 0 and buf_seq > model_resp_seq:
+                                later_updates.append((buf_seq, buf_upd))
+                            else:
+                                _apply_buffered_control_update(buf_seq, buf_upd)
+
+                        if isinstance(model_result, dict):
+                            m_top_mode = (
+                                model_result["currentModeId"].strip()
+                                if isinstance(model_result.get("currentModeId"), str)
+                                and model_result["currentModeId"].strip()
+                                else None
+                            )
+                            if isinstance(model_result.get("modes"), dict):
+                                self._record_and_sync_modes(
+                                    resolved_scope, model_result["modes"], top_current_mode_id=m_top_mode
+                                )
+                                if model_resp_seq > 0:
+                                    self._bump_scope_channel_rev(
+                                        resolved_scope, [("mode", "")], wire_seq=model_resp_seq
+                                    )
+                            elif m_top_mode is not None:
+                                self.tracker.update_current_mode(resolved_scope, m_top_mode)
+                                self._record_raw_mode_state(resolved_scope, top_current_mode_id=m_top_mode)
+                                if model_resp_seq > 0:
+                                    self._bump_scope_channel_rev(
+                                        resolved_scope, [("mode", "")], wire_seq=model_resp_seq
+                                    )
+                            if isinstance(model_result.get("configOptions"), list):
+                                _m_opts, m_chans = self._apply_full_config_options_with_freshness(
+                                    resolved_scope, model_result["configOptions"]
+                                )
+                                if model_resp_seq > 0:
+                                    self._bump_scope_channel_rev(resolved_scope, m_chans, wire_seq=model_resp_seq)
+
+                        for buf_seq, buf_upd in later_updates:
+                            _apply_buffered_control_update(buf_seq, buf_upd)
+
+                        if resolve_resume_method(self.capabilities) is not None:
+                            entry["session_id"] = connected_session_id
+                            if resolved_scope == SHARED_SCOPE_KEY:
+                                self.backend_state["session_id"] = connected_session_id
+                        else:
+                            entry.pop("session_id", None)
+                            if resolved_scope == SHARED_SCOPE_KEY:
+                                self.backend_state.pop("session_id", None)
+                        entry["updated_at"] = time.time()
+                        self.backend_state["cwd"] = self._remote_cwd
+                        save_attempted = True
+                        await self.save()
+                        saved_once = True
+                    except BaseException as commit_exc:
+                        if self._open_sessions.get(resolved_scope) == connected_session_id:
+                            self._open_sessions.pop(resolved_scope, None)
+                        if self._session_to_scope.get(connected_session_id) == resolved_scope:
+                            self._session_to_scope.pop(connected_session_id, None)
+                        self._connected_session_id = prev_connected_sid
+                        entry.clear()
+                        entry.update(prev_entry_snapshot)
+                        if prev_shared_sid_present:
+                            self.backend_state["session_id"] = prev_shared_sid_val
+                        else:
+                            self.backend_state.pop("session_id", None)
+                        if prev_cwd_present:
+                            self.backend_state["cwd"] = prev_cwd_val
+                        else:
+                            self.backend_state.pop("cwd", None)
+                        if prev_raw_mode is not None:
+                            self._raw_session_mode_meta[resolved_scope] = prev_raw_mode
+                        else:
+                            self._raw_session_mode_meta.pop(resolved_scope, None)
+                        if prev_ch_revs is not None:
+                            self._scope_channel_revs[resolved_scope] = prev_ch_revs
+                        else:
+                            self._scope_channel_revs.pop(resolved_scope, None)
+                        if prev_ch_wires is not None:
+                            self._scope_channel_wire_seqs[resolved_scope] = prev_ch_wires
+                        else:
+                            self._scope_channel_wire_seqs.pop(resolved_scope, None)
+                        if prev_ch_directs is not None:
+                            self._scope_channel_direct_revs[resolved_scope] = prev_ch_directs
+                        else:
+                            self._scope_channel_direct_revs.pop(resolved_scope, None)
+                        self.tracker.clear_session_controls(resolved_scope)
+                        self.tracker.bind_session(resolved_scope, prev_tracked_sid)
+                        need_disk_rollback = saved_once or (
+                            save_attempted
+                            and (
+                                self._save_write_seq != pre_save_write_seq
+                                or isinstance(commit_exc, asyncio.CancelledError)
+                                or self._inflight_save_task is not None
+                            )
+                        )
+                        if need_disk_rollback:
+                            await self._save_rollback_best_effort(retries=1)
                         await self._close_uncommitted_session_locked(
                             connection, resolved_scope, connected_session_id, was_saved=bool(saved_sid)
                         )
                         raise
-
-                prev_entry_snapshot = deepcopy(entry)
-                prev_shared_sid_present = "session_id" in self.backend_state
-                prev_shared_sid_val = self.backend_state.get("session_id")
-                prev_cwd_present = "cwd" in self.backend_state
-                prev_cwd_val = self.backend_state.get("cwd")
-                prev_connected_sid = self._connected_session_id
-                prev_raw_mode = deepcopy(self._raw_session_mode_meta.get(resolved_scope))
-                prev_ch_revs = deepcopy(self._scope_channel_revs.get(resolved_scope))
-                prev_ch_wires = deepcopy(self._scope_channel_wire_seqs.get(resolved_scope))
-                prev_ch_directs = deepcopy(self._scope_channel_direct_revs.get(resolved_scope))
-                pre_save_write_seq = self._save_write_seq
-                save_attempted = False
-                saved_once = False
-
-                try:
-                    self._unclosed_remote_sessions.discard(connected_session_id)
-                    self._abandoned_sessions.discard(connected_session_id)
-                    self._connected_session_id = connected_session_id
-                    self._open_sessions[resolved_scope] = connected_session_id
-                    self._session_to_scope[connected_session_id] = resolved_scope
-                    self.tracker.bind_session(
-                        resolved_scope,
-                        connected_session_id,
-                        chat_id=self.chat_id_for_scope(resolved_scope),
-                    )
-                    # 同步外部 Agent 声明的原生 modes 与 configOptions（仅展示与供用户在 WebUI 手动切换，绝不自动篡改）。
-                    session_top_mode = (
-                        session["currentModeId"].strip()
-                        if isinstance(session.get("currentModeId"), str) and session["currentModeId"].strip()
-                        else None
-                    )
-                    if isinstance(session.get("modes"), dict):
-                        self._record_and_sync_modes(
-                            resolved_scope, session["modes"], top_current_mode_id=session_top_mode
-                        )
-                    elif session_top_mode is not None:
-                        self.tracker.update_current_mode(resolved_scope, session_top_mode)
-                        self._record_raw_mode_state(resolved_scope, top_current_mode_id=session_top_mode)
-                    if isinstance(session.get("configOptions"), list):
-                        self._record_and_sync_config_options(resolved_scope, session["configOptions"])
-                    if isinstance(model_result, dict):
-                        m_top_mode = (
-                            model_result["currentModeId"].strip()
-                            if isinstance(model_result.get("currentModeId"), str)
-                            and model_result["currentModeId"].strip()
-                            else None
-                        )
-                        if isinstance(model_result.get("modes"), dict):
-                            self._record_and_sync_modes(
-                                resolved_scope, model_result["modes"], top_current_mode_id=m_top_mode
-                            )
-                        elif m_top_mode is not None:
-                            self.tracker.update_current_mode(resolved_scope, m_top_mode)
-                            self._record_raw_mode_state(resolved_scope, top_current_mode_id=m_top_mode)
-                        if isinstance(model_result.get("configOptions"), list):
-                            self._record_and_sync_config_options(resolved_scope, model_result["configOptions"])
-
-                    if resolve_resume_method(self.capabilities) is not None:
-                        entry["session_id"] = connected_session_id
-                        if resolved_scope == SHARED_SCOPE_KEY:
-                            self.backend_state["session_id"] = connected_session_id
-                    else:
-                        entry.pop("session_id", None)
-                        if resolved_scope == SHARED_SCOPE_KEY:
-                            self.backend_state.pop("session_id", None)
-                    entry["updated_at"] = time.time()
-                    self.backend_state["cwd"] = self._remote_cwd
-                    save_attempted = True
-                    await self.save()
-                    saved_once = True
-                except BaseException as commit_exc:
-                    if self._open_sessions.get(resolved_scope) == connected_session_id:
-                        self._open_sessions.pop(resolved_scope, None)
-                    if self._session_to_scope.get(connected_session_id) == resolved_scope:
-                        self._session_to_scope.pop(connected_session_id, None)
-                    self._connected_session_id = prev_connected_sid
-                    entry.clear()
-                    entry.update(prev_entry_snapshot)
-                    if prev_shared_sid_present:
-                        self.backend_state["session_id"] = prev_shared_sid_val
-                    else:
-                        self.backend_state.pop("session_id", None)
-                    if prev_cwd_present:
-                        self.backend_state["cwd"] = prev_cwd_val
-                    else:
-                        self.backend_state.pop("cwd", None)
-                    if prev_raw_mode is not None:
-                        self._raw_session_mode_meta[resolved_scope] = prev_raw_mode
-                    else:
-                        self._raw_session_mode_meta.pop(resolved_scope, None)
-                    if prev_ch_revs is not None:
-                        self._scope_channel_revs[resolved_scope] = prev_ch_revs
-                    else:
-                        self._scope_channel_revs.pop(resolved_scope, None)
-                    if prev_ch_wires is not None:
-                        self._scope_channel_wire_seqs[resolved_scope] = prev_ch_wires
-                    else:
-                        self._scope_channel_wire_seqs.pop(resolved_scope, None)
-                    if prev_ch_directs is not None:
-                        self._scope_channel_direct_revs[resolved_scope] = prev_ch_directs
-                    else:
-                        self._scope_channel_direct_revs.pop(resolved_scope, None)
-                    self.tracker.clear_session_controls(resolved_scope)
-                    need_disk_rollback = saved_once or (
-                        save_attempted
-                        and (
-                            self._save_write_seq != pre_save_write_seq
-                            or isinstance(commit_exc, asyncio.CancelledError)
-                            or self._inflight_save_task is not None
-                        )
-                    )
-                    if need_disk_rollback:
-                        await self._save_rollback_best_effort(retries=1)
-                    await self._close_uncommitted_session_locked(
-                        connection, resolved_scope, connected_session_id, was_saved=bool(saved_sid)
-                    )
-                    raise
-                return connected_session_id
+                    return connected_session_id
+                finally:
+                    for staged_sid in staged_opening_sids:
+                        self._opening_control_updates.pop(staged_sid, None)
             except BaseException:
                 if not self._open_sessions and not any(s != resolved_scope for s in self._active_scopes):
                     await self._recycle_transport_locked()

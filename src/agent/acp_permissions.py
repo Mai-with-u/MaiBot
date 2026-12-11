@@ -401,16 +401,16 @@ class _AcpPermissionMixin(_MixinBase):
         if reply_chat_id and captured_turn_token not in self._turn_approval_notified:
             self._turn_approval_notified.add(captured_turn_token)
 
-            async def _notify_im_approval_pending(target_chat: str, op_title: str) -> None:
+            async def _notify_im_approval_pending(target_chat: str, op_title: str, req_id: str) -> None:
                 try:
                     from .messaging import report_approval_pending
 
-                    await report_approval_pending(self.service, target_chat, op_title)
+                    await report_approval_pending(self.service, target_chat, op_title, request_id=req_id)
                 except Exception:
                     logger.debug("发送 IM 待审批提示失败: chat=%s", target_chat, exc_info=True)
 
             asyncio.create_task(
-                _notify_im_approval_pending(reply_chat_id, title),
+                _notify_im_approval_pending(reply_chat_id, title, request_id),
                 name=f"agent.acp.notify_approval.{request_id[:8]}",
             )
 

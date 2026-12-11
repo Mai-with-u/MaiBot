@@ -266,6 +266,7 @@ if TYPE_CHECKING:
         _session_to_scope: Dict[str, str]
         _active_scopes: Set[str]
         _replaying_sessions: Dict[str, str]
+        _opening_control_updates: Dict[str, List[Tuple[int, Dict[str, Any]]]]
         _abandoned_sessions: Set[str]
         _unclosed_remote_sessions: Set[str]
         _pending_open_slots: Set[str]
@@ -351,6 +352,21 @@ if TYPE_CHECKING:
             scope_key: str,
             raw_options: Sequence[Any],
         ) -> List[Dict[str, Any]]: ...
+
+        def _bump_scope_channel_rev(
+            self,
+            scope_key: str,
+            channels: Sequence[Tuple[str, str]],
+            *,
+            wire_seq: int = 0,
+        ) -> int: ...
+
+        def _apply_full_config_options_with_freshness(
+            self,
+            scope_key: str,
+            raw_options: Sequence[Any],
+            channel_fresh: Optional[Callable[[Tuple[str, str]], bool]] = None,
+        ) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]: ...
 
         async def _handle_permission_request(self, params: Dict[str, Any]) -> Dict[str, Any]: ...
 
