@@ -214,8 +214,11 @@ def resolved_members(group: Dict[str, Any]) -> Set[str]:
     from src.chat.message_receive.chat_manager import chat_manager
 
     ids = set(group["resolved_ids"])
+    rules = group["rules"]
+    if not rules:
+        return ids
     for chat in tuple(chat_manager.sessions.values()):
-        for rule in group["rules"]:
+        for rule in rules:
             target = chat.group_id if chat.is_group_session else chat.user_id
             kind = "group" if chat.is_group_session else "private"
             if rule["rule_type"] not in ("all", kind):
@@ -275,7 +278,10 @@ def jargon_group_ids(session_id: str) -> List[str]:
         return [group for group, _ in stored_jargon_members(session.connection(), session_id)]
 
 
-def jargon_group_overlap(left: Dict[str, Any], right: Dict[str, Any]) -> Optional[str]:
+def jargon_group_overlap(
+    left: Dict[str, Any], right: Dict[str, Any], left_members: Set[str], right_members: Set[str],
+) -> Optional[str]:
+    """规则覆盖未来的聊天，已解析的成员集合用于比较当前聊天。"""
     all_chats = {"platform": "*", "item_id": "*", "rule_type": "all"}
     if all_chats in left["rules"] or all_chats in right["rules"]:
         return "覆盖所有聊天"
@@ -288,7 +294,7 @@ def jargon_group_overlap(left: Dict[str, Any], right: Dict[str, Any]) -> Optiona
                 return (
                     f"{a['platform']}/{a['item_id']}/{a['rule_type']} ↔ {b['platform']}/{b['item_id']}/{b['rule_type']}"
                 )
-    common = resolved_members(left) & resolved_members(right)
+    common = left_members & right_members
     return min(common) if common else None
 
 
@@ -376,7 +382,7 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
                 after = resolved_members(candidate)
                 for other in groups:
                     if other["id"] != group_id and other["enabled"] and other["capabilities"].get("jargon"):
-                        conflict = jargon_group_overlap(candidate, other)
+                        conflict = jargon_group_overlap(candidate, other, after, resolved_members(other))
                         if conflict:
                             raise ValueError(f"黑话共享范围与「{other['name']}」重叠：{conflict}")
             now = time()

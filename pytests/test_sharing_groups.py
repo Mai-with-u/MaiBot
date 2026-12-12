@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Optional, Protocol, TypeVar, cast
+from unittest.mock import Mock
 from uuid import UUID
 
 from sqlalchemy import Table
@@ -205,6 +206,30 @@ def test_api_revision_conflict_and_missing_group(store):
     assert client.delete(url, params={"revision": 1}).status_code == 409
     assert client.delete(url, params={"revision": 2}).status_code == 200
     assert client.put(url, json=created).status_code == 404
+
+
+def test_group_listing_expands_members_once_per_group(monkeypatch):
+    from src.chat.message_receive.chat_manager import chat_manager
+    from src.webui.routers.sharing_groups import list_groups
+
+    groups = [
+        {"name": str(i), "enabled": True, "capabilities": {"jargon": True}, "rules": [], "resolved_ids": [str(i)]}
+        for i in range(20)
+    ]
+    groups[0]["rules"] = [{"platform": "qq", "item_id": "*", "rule_type": "private"}]
+    monkeypatch.setattr(
+        chat_manager,
+        "sessions",
+        {"1": SimpleNamespace(session_id="1", platform="qq", is_group_session=False, user_id="123")},
+    )
+    monkeypatch.setattr(service, "list_groups", lambda: groups)
+    expand = Mock(wraps=service.resolved_members)
+    monkeypatch.setattr(service, "resolved_members", expand)
+
+    result = list_groups()
+    assert result["data"][0]["resolved_ids"] == ["0", "1"]
+    assert result["jargon_conflicts"] == [{"left": "0", "right": "1", "member": "1"}]
+    assert expand.call_count == len(groups)
 
 
 def test_dynamic_rule_uses_new_real_sessions_without_transitive_expansion(store, monkeypatch):

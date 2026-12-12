@@ -317,6 +317,7 @@ export function SharedGroupsSettings({
     memory: true,
   })
   const groups = query.data?.data ?? []
+  const chatsById = new Map(chats.data?.map((chat) => [chat.session_id, chat]))
   const nodes: RelationshipNode[] = []
   const edges: RelationshipEdge[] = []
   const memberNodes = new Map<string, RelationshipNode>()
@@ -345,7 +346,7 @@ export function SharedGroupsSettings({
     })
     if (isGlobal) continue
     for (const id of group.resolved_ids) {
-      const chat = chats.data?.find((item) => item.session_id === id)
+      const chat = chatsById.get(id)
       const nodeId = `member:${id}`
       const existing = memberNodes.get(nodeId)
       const owners = [...(memberGroupNames.get(nodeId) ?? []), group.name]
@@ -361,13 +362,15 @@ export function SharedGroupsSettings({
       edges.push({ from: group.id, to: nodeId, color: group.color, opacity })
     }
     group.rules.forEach((rule, index) => {
-      const resolved = chats.data?.some(
-        (chat) =>
-          group.resolved_ids.includes(chat.session_id) &&
+      const resolved = group.resolved_ids.some((id) => {
+        const chat = chatsById.get(id)
+        return (
+          chat &&
           (rule.platform === '*' || rule.platform === chat.platform) &&
           (rule.item_id === '*' || rule.item_id === chat.target_id) &&
           (rule.rule_type === 'all' || rule.rule_type === chat.chat_type)
-      )
+        )
+      })
       if (resolved) return
       const id = `rule:${group.id}:${index}`
       nodes.push({

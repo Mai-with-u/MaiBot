@@ -85,6 +85,7 @@ describe('useDataList', () => {
         page: 1,
         pageSize: 20,
         search: '',
+        signal: expect.any(AbortSignal),
         filters: { status: undefined, flagged: undefined },
       })
     })
@@ -199,6 +200,43 @@ describe('useDataList', () => {
 
       act(() => result.current.goToPage(2))
       expect(result.current.selectedCount).toBe(0)
+    })
+
+    it('切到另一范围时只保留分页总数，不能把原范围的行选进新列表', async () => {
+      const { result } = renderDataList({
+        queryFn: async ({ filters }) => ({
+          items: [{ id: filters.flagged ? 2 : 1, name: '同名记录' }],
+          total: 95,
+        }),
+      })
+      await waitFor(() => expect(result.current.items[0]?.id).toBe(1))
+      act(() => result.current.setFilter('flagged', true))
+      expect(result.current.isPending).toBe(true)
+      expect(result.current.items).toEqual([])
+      expect(result.current.totalPages).toBe(5)
+      act(() => result.current.toggleAll())
+      await waitFor(() => expect(result.current.items[0]?.id).toBe(2))
+      expect(result.current.selectedCount).toBe(0)
+    })
+
+    it('搜索防抖期间不可操作旧行，重置页码时不请求旧关键词的第一页', async () => {
+      const { result, queryFn } = renderDataList({ searchDebounceMs: 300 })
+      await waitFor(() => expect(result.current.items[0]?.id).toBe(1))
+      act(() => result.current.goToPage(2))
+      await waitFor(() => expect(result.current.items[0]?.id).toBe(21))
+      vi.useFakeTimers()
+      act(() => result.current.setSearchInput('新范围'))
+      expect(result.current.isPending).toBe(true)
+      expect(result.current.items).toEqual([])
+      act(() => result.current.toggleAll())
+      expect(result.current.selectedCount).toBe(0)
+      expect(queryFn).toHaveBeenCalledTimes(2)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300)
+      })
+      expect(queryFn).toHaveBeenLastCalledWith(
+        expect.objectContaining({ search: '新范围', page: 1 })
+      )
     })
 
     it('改筛选/改搜索时清空选中', async () => {

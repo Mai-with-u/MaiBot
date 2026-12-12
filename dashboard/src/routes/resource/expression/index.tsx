@@ -11,7 +11,7 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { useImperativeHandle, useState } from 'react'
 import type { Ref } from 'react'
 
 import { useQuery } from '@tanstack/react-query'
@@ -148,13 +148,6 @@ export function ExpressionManagementPage({
   const [activeView, setActiveView] = useState<'list' | 'logs' | 'quick' | 'clusters'>(() =>
     window.matchMedia('(max-width: 1023.98px)').matches ? 'quick' : 'list'
   )
-  const expressionListAbortRef = useRef<AbortController | null>(null)
-  useEffect(
-    () => () => {
-      expressionListAbortRef.current?.abort()
-    },
-    []
-  )
 
   // 兄弟读：聊天流 / 共享组 / 统计 / 审核统计统一以 'expression' 前缀分层，
   // list.invalidate() 失效 ['expression'] 前缀时一并刷新（读失败局部呈现，不弹全局 toast）
@@ -165,10 +158,7 @@ export function ExpressionManagementPage({
     getId: (expression) => expression.id,
     initialFilters: INITIAL_FILTERS,
     searchDebounceMs: 280,
-    queryFn: async ({ page, pageSize, search, filters }) => {
-      expressionListAbortRef.current?.abort()
-      const controller = new AbortController()
-      expressionListAbortRef.current = controller
+    queryFn: async ({ page, pageSize, search, filters, signal }) => {
       // 按共享组浏览时取该组的 chat_ids（全局组传 undefined，让后端返回全部）
       const selectedGroup =
         filters.browseMode === 'group'
@@ -181,25 +171,18 @@ export function ExpressionManagementPage({
       ) {
         return { items: [], total: 0 }
       }
-      try {
-        const response = await getExpressionList({
-          page,
-          page_size: pageSize,
-          search: search || undefined,
-          chat_id: filters.browseMode === 'chat' ? filters.selectedChatId || undefined : undefined,
-          chat_ids: selectedGroup && !selectedGroup.is_global ? selectedGroup.chat_ids : undefined,
-          include_legacy: true,
-          review_filter: filters.reviewFilter,
-          sort_by: filters.sortBy,
-          signal: controller.signal,
-        })
-        return { items: response.data, total: response.total }
-      } catch (error) {
-        if (controller.signal.aborted) {
-          throw new DOMException('Aborted', 'AbortError')
-        }
-        throw error
-      }
+      const response = await getExpressionList({
+        page,
+        page_size: pageSize,
+        search: search || undefined,
+        chat_id: filters.browseMode === 'chat' ? filters.selectedChatId || undefined : undefined,
+        chat_ids: selectedGroup && !selectedGroup.is_global ? selectedGroup.chat_ids : undefined,
+        include_legacy: true,
+        review_filter: filters.reviewFilter,
+        sort_by: filters.sortBy,
+        signal,
+      })
+      return { items: response.data, total: response.total }
     },
   })
 
@@ -717,6 +700,16 @@ export function ExpressionManagementPage({
             }
             expressions={list.items}
             loading={list.isPending}
+            loadError={
+              list.error && (
+                <div role="alert" className="flex flex-col items-center gap-2 py-8">
+                  <p className="text-destructive text-sm">{list.error.message}</p>
+                  <Button size="sm" variant="outline" onClick={() => list.refetch()}>
+                    重试
+                  </Button>
+                </div>
+              )
+            }
             total={list.total}
             page={list.page}
             pageSize={list.pageSize}
