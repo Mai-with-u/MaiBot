@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
-import { useState, type ReactNode } from 'react'
+import { render, screen } from '@testing-library/react'
+import type { ReactNode } from 'react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -53,28 +53,14 @@ const modelStats = [
   },
 ]
 
-const fetchDashboardDataMock = vi.hoisted(() => vi.fn(() => Promise.resolve()))
-
-vi.mock('@/routes/home/hooks/useDashboardData', () => ({
-  useDashboardData: () => {
-    const [timeRange, setTimeRange] = useState(24)
-    return {
-      dashboardData: {
-        summary: null,
-        model_stats: modelStats,
-        hourly_data: [],
-        daily_data: [],
-        recent_activity: [],
-      },
-      timeRange,
-      setTimeRange,
-      fetchDashboardData: fetchDashboardDataMock,
-      loading: false,
-      loadingProgress: 100,
-      error: null,
-    }
-  },
-}))
+const dashboardPath = '/api/webui/statistics/dashboard'
+const dashboardData = {
+  summary: null,
+  model_stats: modelStats,
+  hourly_data: [],
+  daily_data: [],
+  recent_activity: [],
+}
 
 function renderHome() {
   const client = new QueryClient({
@@ -94,7 +80,10 @@ describe('ObservationHome 模型花费分布', () => {
     localStorage.setItem('maibot-locale', 'zh')
     localStorage.removeItem('maibot-observation-home-layout')
     await i18n.changeLanguage('zh')
-    vi.mocked(backendApi.get).mockRejectedValue(new Error('offline'))
+    vi.mocked(backendApi.get).mockImplementation(async (path) => {
+      if (path === dashboardPath) return dashboardData
+      throw new Error('offline')
+    })
     vi.stubGlobal(
       'fetch',
       vi.fn(() => Promise.reject(new Error('offline')))
@@ -105,8 +94,9 @@ describe('ObservationHome 模型花费分布', () => {
     vi.unstubAllGlobals()
   })
 
-  it('按 total_cost 降序展示前几名，柱宽与百分比都按花费而不是调用次数', () => {
+  it('按 total_cost 降序展示前几名，柱宽与百分比都按花费而不是调用次数', async () => {
     const { container } = renderHome()
+    await screen.findByText('chat-main')
     const row0 = container.querySelector('[data-observation-model-row="0"]')
     const row1 = container.querySelector('[data-observation-model-row="1"]')
     const bar0 = container.querySelector('[data-model-index="0"]') as HTMLElement | null
@@ -124,14 +114,33 @@ describe('ObservationHome 模型花费分布', () => {
   it('切换时间范围只重拉仪表盘统计', async () => {
     const user = userEvent.setup()
     renderHome()
-    await waitFor(() => expect(fetchDashboardDataMock).toHaveBeenCalledTimes(1))
+    await screen.findByText('chat-main')
     const statusCalls = () =>
       vi.mocked(backendApi.get).mock.calls.filter((call) => call[0] === '/api/webui/system/status')
         .length
     const statusCount = statusCalls()
 
     await user.click(screen.getByRole('radio', { name: '7D' }))
-    await waitFor(() => expect(fetchDashboardDataMock).toHaveBeenCalledTimes(2))
+    expect(backendApi.get).toHaveBeenCalledWith(dashboardPath, { query: { hours: 168 } })
     expect(statusCalls()).toBe(statusCount)
+  })
+
+  it('30D 请求 720 小时，失败时显示错误并允许原地重试', async () => {
+    let attempts = 0
+    vi.mocked(backendApi.get).mockImplementation(async (path, options) => {
+      if (path !== dashboardPath) throw new Error('offline')
+      if (options?.query?.hours === 720 && ++attempts === 1) throw new Error('统计接口暂不可用')
+      return dashboardData
+    })
+    const user = userEvent.setup()
+    renderHome()
+    await screen.findByText('chat-main')
+    await user.click(screen.getByRole('radio', { name: '30D' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('统计接口暂不可用')
+    expect(screen.queryByText('chat-main')).toBeNull()
+    await user.click(screen.getByRole('button', { name: '重试' }))
+    await screen.findByText('chat-main')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(attempts).toBe(2)
   })
 })

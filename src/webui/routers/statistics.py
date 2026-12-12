@@ -37,7 +37,7 @@ def get_detailed_statistics() -> DetailedStatisticsData:
 
 
 @router.get("/dashboard", response_model=DashboardData)
-async def get_dashboard_data(hours: int = Query(24, ge=1, le=168)) -> DashboardData:
+async def get_dashboard_data(hours: int = Query(24, ge=1, le=720)) -> DashboardData:
     """获取仪表盘统计数据。"""
     try:
         return await get_dashboard_statistics(hours=hours)

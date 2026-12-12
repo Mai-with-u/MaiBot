@@ -29,6 +29,7 @@ import { useTranslation } from 'react-i18next'
 import { RestartOverlay } from '@/components/restart-overlay'
 import { SearchSuggestions } from '@/components/search-suggestions'
 import { ActionBar } from '@/components/ui/action-bar'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Board, BoardGrid, BoardModule, BoardRule, BoardScreen } from '@/components/ui/board'
 import { Button } from '@/components/ui/button'
 import { CHART_INITIAL_DIMENSION } from '@/components/chart-initial-dimension'
@@ -159,7 +160,14 @@ function ObservationHomeContent() {
   const locale = i18n.resolvedLanguage ?? i18n.language
   const { triggerRestart, isRestarting } = useRestart()
   const { botStatus, fetchBotStatus } = useBotStatus()
-  const { dashboardData, timeRange, setTimeRange, fetchDashboardData } = useDashboardData()
+  const {
+    dashboardData,
+    error: dashboardError,
+    loading: dashboardLoading,
+    timeRange,
+    setTimeRange,
+    fetchDashboardData,
+  } = useDashboardData()
   const { featureStatus, fetchFeatureStatus } = useFeatureStatus()
   const { localCacheStats, isLocalCacheStatsLoading, fetchLocalCacheStats } = useLocalCacheMetrics()
   const { uncheckedCount, fetchReviewStats } = useReviewStats()
@@ -209,7 +217,7 @@ function ObservationHomeContent() {
   // 时间范围只重拉仪表盘统计；状态、缓存、审核和一言不跟着刷新。
   useEffect(() => {
     void fetchDashboardData()
-  }, [fetchDashboardData, timeRange])
+  }, [fetchDashboardData])
 
   const openNews = (item: NewsItem) => {
     newsReadState.markRead(item)
@@ -672,7 +680,7 @@ function ObservationHomeContent() {
         <BoardScreen className="flex flex-col justify-between gap-2">
           {models.rows.length === 0 ? (
             <p data-board-label="true" className="m-auto">
-              {t('observation.noData')}
+              {dashboardData ? t('observation.noData') : pending}
             </p>
           ) : (
             <>
@@ -841,12 +849,23 @@ function ObservationHomeContent() {
           {statsSlots.length > 0 && (
             <>
               <BoardRule code="STATS">
+                {dashboardLoading && <span role="status">{t('observation.loading')}</span>}
                 <PeriodSwitch
                   value={timeRange}
                   label={t('home.stats.timeRange')}
                   onChange={setTimeRange}
                 />
               </BoardRule>
+              {dashboardError && (
+                <Alert variant="destructive" className="flex items-center gap-2">
+                  <AlertDescription className="min-w-0 flex-1 break-words">
+                    {dashboardError}
+                  </AlertDescription>
+                  <Button variant="outline" size="sm" onClick={() => void fetchDashboardData(true)}>
+                    {t('common.retry')}
+                  </Button>
+                </Alert>
+              )}
               <BoardGrid
                 grow
                 rows={homeGridRows(statsSlots, 'var(--obs-stat-row)', 'var(--obs-chart-row)')}
