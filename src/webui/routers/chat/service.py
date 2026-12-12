@@ -1284,8 +1284,8 @@ async def handle_chat_message(
         )
         await chat_bot.message_process(message_data)
     except Exception as exc:
-        logger.error(f"处理消息时出错: {exc}")
-        await send_chat_error(session_id, f"处理消息时出错: {str(exc)}")
+        logger.exception(f"处理聊天消息失败: session_id={session_id} message_id={message_id}")
+        await send_chat_error(session_id, f"处理消息时出错: {exc}")
     finally:
         await chat_manager.broadcast_to_group(
             target_group_id,

@@ -28,7 +28,7 @@ from src.core.local_operator import (
     is_local_operator,
     is_plugin_relayed,
 )
-from src.platform_io.dedupe import mark_inbound_consumed
+from src.platform_io.dedupe import InboundDelivery, current_delivery, mark_inbound_consumed
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.core.plugin_usage import can_use_plugin
 from src.plugin_runtime.component_query import component_query_service
@@ -856,44 +856,50 @@ class ChatBot:
             message_data: 适配器整理后的统一消息字典。
         """
         received_at = datetime.now()
+        # 确保所有任务已启动
+        await self._ensure_started()
+
+        if not isinstance(message_data, dict):
+            logger.error(f"预处理消息失败: 入站消息必须为 dict，实际类型为 {type(message_data).__name__}")
+            return
+
+        message_info = message_data.get("message_info")
+        if not isinstance(message_info, dict):
+            keys_summary = sorted(str(key) for key in message_data.keys())
+            logger.error(
+                "预处理消息失败: 入站消息缺少有效的 message_info 字典，"
+                f"keys={keys_summary}, message_info_type={type(message_info).__name__}"
+            )
+            return
+
+        group_info = message_info.get("group_info")
+        if isinstance(group_info, dict) and group_info.get("group_id") is not None:
+            group_info["group_id"] = str(group_info["group_id"])
+        user_info = message_info.get("user_info")
+        if isinstance(user_info, dict) and user_info.get("user_id") is not None:
+            user_info["user_id"] = str(user_info["user_id"])
+        # print(message_data)
+        # logger.debug(str(message_data))
+        maim_raw_message = MessageBase.from_dict(message_data)
+        # MessageBase 不保留顶层归属字段，必须从原始字典解析并传入内部消息。
+        route_key = RouteKeyFactory.from_message_dict(
+            {**message_data, "platform": maim_raw_message.message_info.platform}
+        )
+        message = SessionMessage.from_maim_message(
+            maim_raw_message, route_key=route_key, received_at=received_at
+        )
+
+        # 字典入口可能由另一次分发中的插件调用，每条消息单独记录提交状态。
+        delivery = InboundDelivery(key=None)
+        token = current_delivery.set(delivery)
         try:
-            # 确保所有任务已启动
-            await self._ensure_started()
-
-            if not isinstance(message_data, dict):
-                logger.error(f"预处理消息失败: 入站消息必须为 dict，实际类型为 {type(message_data).__name__}")
-                return
-
-            message_info = message_data.get("message_info")
-            if not isinstance(message_info, dict):
-                keys_summary = sorted(str(key) for key in message_data.keys())
-                logger.error(
-                    "预处理消息失败: 入站消息缺少有效的 message_info 字典，"
-                    f"keys={keys_summary}, message_info_type={type(message_info).__name__}"
-                )
-                return
-
-            group_info = message_info.get("group_info")
-            if isinstance(group_info, dict) and group_info.get("group_id") is not None:
-                group_info["group_id"] = str(group_info["group_id"])
-            user_info = message_info.get("user_info")
-            if isinstance(user_info, dict) and user_info.get("user_id") is not None:
-                user_info["user_id"] = str(user_info["user_id"])
-            # print(message_data)
-            # logger.debug(str(message_data))
-            maim_raw_message = MessageBase.from_dict(message_data)
-            # MessageBase 不保留顶层归属字段，必须从原始字典解析并传入内部消息。
-            route_key = RouteKeyFactory.from_message_dict(
-                {**message_data, "platform": maim_raw_message.message_info.platform}
-            )
-            message = SessionMessage.from_maim_message(
-                maim_raw_message, route_key=route_key, received_at=received_at
-            )
             await self.receive_message(message)
-
-        except Exception as e:
-            logger.error(f"预处理消息失败: {e}")
-            traceback.print_exc()
+        except Exception as exc:
+            if delivery.consumed:
+                raise RuntimeError(f"消息 {message.message_id} 已接收，后续处理失败，请勿重复发送：{exc}") from exc
+            raise
+        finally:
+            current_delivery.reset(token)
 
     async def receive_message(self, message: SessionMessage) -> None:
         await run_on_main_loop(self._receive_with_migration_gate(message))

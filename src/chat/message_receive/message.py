@@ -1,5 +1,5 @@
 from asyncio import Task
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from rich.traceback import install
 from sqlmodel import col, select
@@ -113,6 +113,25 @@ class MsgIDMapping:
         self.mention_names: Optional[Dict[str, _MentionName]] = None
 
 
+async def _gather_component_texts(tasks: Sequence[Awaitable[str]]) -> List[str]:
+    """等并行组件完成后再报告失败，避免重试时上一轮仍在写入原件。"""
+    texts: List[str] = []
+    failures: List[BaseException] = []
+    for index, result in enumerate(await asyncio.gather(*tasks, return_exceptions=True)):
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, BaseException):
+            result.add_note(f"消息组件或转发节点处理失败: index={index}")
+            failures.append(result)
+        else:
+            texts.append(result)
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise BaseExceptionGroup("多个消息组件处理失败", failures)
+    return texts
+
+
 class SessionMessage(MaiMessage):
     # 仅由 Host 入站链路写入，不接受消息字典或 Hook 序列化恢复。
     file_source: Optional[Dict[str, Any]] = None
@@ -123,6 +142,9 @@ class SessionMessage(MaiMessage):
     # 仅记录适配器成功回执明确提供的平台最终 ID；没有回执时保持 None，
     # 不得使用发送前生成的内部 message_id 代替。
     platform_message_id: Optional[str] = None
+
+    # 仅在内存中记录平台确认送达后失败的处理步骤，供调用方区分投递与后处理结果。
+    post_delivery_errors: Tuple[str, ...] = ()
 
     #便于调试的打印函数
     def __str__(self) -> str:
@@ -238,23 +260,12 @@ class SessionMessage(MaiMessage):
         missing_ids = list(dict.fromkeys(_missing_mention_ids(self.raw_message.components)))
         if missing_ids:
             id_content_map.mention_names = await self._resolve_mention_names(missing_ids)
-        tasks = [
-            self.process_single_component(
-                component,
-                id_content_map,
-                enable_heavy_media_analysis=enable_heavy_media_analysis,
-                enable_voice_transcription=enable_voice_transcription,
-            )
-            for component in self.raw_message.components
-        ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        processed_texts: List[str] = []
-        for result in results:
-            if isinstance(result, BaseException):
-                logger.error(f"处理消息组件时发生错误: {result}")
-            else:
-                processed_texts.append(result)
-        self.processed_plain_text = " ".join(processed_texts)
+        self.processed_plain_text = await self._process_multiple_components(
+            self.raw_message.components,
+            id_content_map,
+            enable_heavy_media_analysis=enable_heavy_media_analysis,
+            enable_voice_transcription=enable_voice_transcription,
+        )
 
     def _remove_voice_placeholder_text_components(self) -> None:
         """移除适配器随语音片段附带的文本占位，避免污染处理后的文本。"""
@@ -424,21 +435,15 @@ class SessionMessage(MaiMessage):
             return normalized_content
         from src.emoji_system.emoji_manager import emoji_manager
 
-        # 获取表情包描述
-        try:
-            tuple_content = await emoji_manager.get_emoji_description(
-                emoji_bytes=component.binary_data,
-                session_id=self.session_id,
-                wait_for_build=enable_heavy_media_analysis,
-            )
-        except Exception:
-            tuple_content = None  # 失败置空
+        # 获取表情包描述。原件缓存失败时保留字节，供入站重试。
+        tuple_content = await emoji_manager.get_emoji_description(
+            emoji_bytes=component.binary_data,
+            session_id=self.session_id,
+            wait_for_build=enable_heavy_media_analysis,
+        )
 
-        if tuple_content:
-            desc, _ = tuple_content
-            content = f"[表情包: {desc}]"
-        else:
-            content = "[表情包]"
+        desc = tuple_content[0].strip() if tuple_content else ""
+        content = f"[表情包: {desc}]" if desc else "[表情包]"
         component.content = content
         component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
         return content
@@ -572,7 +577,7 @@ class SessionMessage(MaiMessage):
         Returns:
             str: 合并转发组件对应的文本表示。
         """
-        task_list: List[Task] = []
+        task_list: List[Task[str]] = []
         node_user_info_list: List[UserInfo] = []
         for node in component.forward_components:
             task = asyncio.create_task(
@@ -591,15 +596,11 @@ class SessionMessage(MaiMessage):
             task_list.append(task)
             node_user_info_list.append(node_user_info)
 
-        results = await asyncio.gather(*task_list, return_exceptions=True)  # 并行处理节点内容
+        results = await _gather_component_texts(task_list)  # 并行处理节点内容
         forward_texts = []
-        for idx, result in enumerate(results):
-            if isinstance(result, BaseException):
-                logger.error(f"处理转发消息组件时发生错误: {result}")
-            else:
-                usr_info = node_user_info_list[idx]
-                msg_sender_name = usr_info.user_cardname or usr_info.user_nickname or usr_info.user_id or "未知用户"
-                forward_texts.append(f"{'-' * recursion_depth * 2} 【{msg_sender_name}】: {result}")
+        for usr_info, result in zip(node_user_info_list, results, strict=True):
+            msg_sender_name = usr_info.user_cardname or usr_info.user_nickname or usr_info.user_id or "未知用户"
+            forward_texts.append(f"{'-' * recursion_depth * 2} 【{msg_sender_name}】: {result}")
         return "【合并转发消息: \n" + "\n".join(forward_texts) + "\n】"
 
     async def _process_multiple_components(
@@ -633,11 +634,4 @@ class SessionMessage(MaiMessage):
             )
             for component in components
         ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)  # 并行处理多个组件
-        processed_texts: List[str] = []
-        for result in results:
-            if isinstance(result, BaseException):
-                logger.error(f"处理消息组件时发生错误: {result}")
-            else:
-                processed_texts.append(result)
-        return " ".join(processed_texts)
+        return " ".join(await _gather_component_texts(tasks))
