@@ -1,5 +1,5 @@
 /**
- * use-auth 模块测试：useAuthGuard 认证守卫与 checkAuth / checkFirstSetup 辅助函数。
+ * use-auth 模块测试：useAuthGuard 认证守卫与 checkAuth 入口检查。
  *
  * use-auth 内部有模块级的 30 秒认证状态缓存与并发请求去重 Promise，
  * 为避免跨用例污染，每个用例都通过 vi.resetModules + 动态 import 拿到全新模块实例。
@@ -8,10 +8,9 @@ import { renderHook, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
 // vi.hoisted 保证 mock 工厂内引用的是同一批稳定的 vi.fn（模块重置后依然复用）
-const { navigateMock, getAuthStatusMock, authApiGetMock } = vi.hoisted(() => ({
+const { navigateMock, getAuthStatusMock } = vi.hoisted(() => ({
   navigateMock: vi.fn(),
   getAuthStatusMock: vi.fn(),
-  authApiGetMock: vi.fn(),
 }))
 
 vi.mock('@tanstack/react-router', () => ({
@@ -23,10 +22,6 @@ vi.mock('@/lib/auth', () => ({
   getAuthStatus: getAuthStatusMock,
 }))
 
-vi.mock('@/lib/http', () => ({
-  authApi: { get: authApiGetMock },
-}))
-
 /** 每次拿到全新的 use-auth 模块实例（清空模块级缓存与去重 Promise） */
 async function loadUseAuth() {
   vi.resetModules()
@@ -34,7 +29,7 @@ async function loadUseAuth() {
 }
 
 describe('useAuthGuard', () => {
-  it('未认证时跳转到 /auth 并结束检查态', async () => {
+  it('未认证时跳转到 /auth，跳转期间继续隐藏受保护内容', async () => {
     getAuthStatusMock.mockResolvedValue({ authenticated: false })
     const { useAuthGuard } = await loadUseAuth()
 
@@ -42,8 +37,8 @@ describe('useAuthGuard', () => {
     // 无缓存时初始处于检查态
     expect(result.current.checking).toBe(true)
 
-    await waitFor(() => expect(result.current.checking).toBe(false))
-    expect(navigateMock).toHaveBeenCalledWith({ to: '/auth' })
+    await waitFor(() => expect(navigateMock).toHaveBeenCalledWith({ to: '/auth' }))
+    expect(result.current.checking).toBe(true)
   })
 
   it('已认证但要求自定义 Token 时跳转到 /setup', async () => {
@@ -51,8 +46,8 @@ describe('useAuthGuard', () => {
     const { useAuthGuard } = await loadUseAuth()
 
     const { result } = renderHook(() => useAuthGuard())
-    await waitFor(() => expect(result.current.checking).toBe(false))
-    expect(navigateMock).toHaveBeenCalledWith({ to: '/setup' })
+    await waitFor(() => expect(navigateMock).toHaveBeenCalledWith({ to: '/setup' }))
+    expect(result.current.checking).toBe(true)
   })
 
   it('已认证且无需自定义 Token 时不发生跳转', async () => {
@@ -64,13 +59,16 @@ describe('useAuthGuard', () => {
     expect(navigateMock).not.toHaveBeenCalled()
   })
 
-  it('认证状态请求抛错时按未认证处理，跳转到 /auth', async () => {
-    getAuthStatusMock.mockRejectedValue(new Error('网络错误'))
+  it('认证状态请求抛错时跳转到 /auth 重试', async () => {
+    const logError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const error = new Error('网络错误')
+    getAuthStatusMock.mockRejectedValue(error)
     const { useAuthGuard } = await loadUseAuth()
 
     const { result } = renderHook(() => useAuthGuard())
-    await waitFor(() => expect(result.current.checking).toBe(false))
-    expect(navigateMock).toHaveBeenCalledWith({ to: '/auth' })
+    await waitFor(() => expect(navigateMock).toHaveBeenCalledWith({ to: '/auth' }))
+    expect(result.current.checking).toBe(true)
+    expect(logError).toHaveBeenCalledWith('检查认证状态失败:', error)
   })
 
   it('30 秒内命中缓存时初始即为非检查态，且不再请求认证状态', async () => {
@@ -132,24 +130,28 @@ describe('checkAuth', () => {
     getAuthStatusMock.mockResolvedValue({ authenticated: false })
     await expect(checkAuth()).resolves.toBe(false)
   })
-})
 
-describe('checkFirstSetup', () => {
-  it('请求 setup 状态接口并返回 is_first_setup', async () => {
-    authApiGetMock.mockResolvedValue({ is_first_setup: true })
-    const { checkFirstSetup } = await loadUseAuth()
+  it('首页认证成功后页面守卫直接复用该次结果', async () => {
+    const { checkAuth, useAuthGuard } = await loadUseAuth()
+    getAuthStatusMock.mockResolvedValue({ authenticated: true, requires_custom_token: false })
+    await expect(checkAuth()).resolves.toBe(true)
 
-    await expect(checkFirstSetup()).resolves.toBe(true)
-    expect(authApiGetMock).toHaveBeenCalledWith('/api/webui/setup/status')
+    const { result } = renderHook(() => useAuthGuard())
+    expect(result.current.checking).toBe(false)
+    expect(getAuthStatusMock).toHaveBeenCalledTimes(1)
   })
 
-  it('接口失败时记录错误并返回 false', async () => {
-    // 静默并断言错误日志（该函数吞掉异常并返回 false）
-    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    authApiGetMock.mockRejectedValue(new Error('请求失败'))
-    const { checkFirstSetup } = await loadUseAuth()
+  it('最新检查失败后不再沿用之前的授权结果', async () => {
+    const { checkAuth, useAuthGuard } = await loadUseAuth()
+    getAuthStatusMock
+      .mockResolvedValueOnce({ authenticated: true })
+      .mockRejectedValueOnce(new Error('网络错误'))
+      .mockResolvedValueOnce({ authenticated: false })
+    await expect(checkAuth()).resolves.toBe(true)
+    await expect(checkAuth()).rejects.toThrow('网络错误')
 
-    await expect(checkFirstSetup()).resolves.toBe(false)
-    expect(consoleErrorSpy).toHaveBeenCalled()
+    const { result } = renderHook(() => useAuthGuard())
+    await waitFor(() => expect(navigateMock).toHaveBeenCalledWith({ to: '/auth' }))
+    expect(result.current.checking).toBe(true)
   })
 })

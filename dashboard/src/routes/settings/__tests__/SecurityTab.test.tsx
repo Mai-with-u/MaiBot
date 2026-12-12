@@ -263,6 +263,22 @@ describe('SecurityTab', () => {
     expect(mocks.logout).toHaveBeenCalledTimes(1)
   })
 
+  it('登出失败时展示原因并留在当前页面', async () => {
+    mocks.logout.mockRejectedValue(new Error('会话撤销失败'))
+    render(<SecurityTab />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'header.logoutLabel' }))
+
+    await waitFor(() =>
+      expect(mocks.toast).toHaveBeenCalledWith({
+        title: 'settings.security.logoutFailed',
+        description: '会话撤销失败',
+        variant: 'destructive',
+      })
+    )
+    expect(mocks.navigate).not.toHaveBeenCalled()
+  })
+
   it('更新失败且无 message 时回退默认失败文案', async () => {
     fetchMock.mockResolvedValue({
       ok: false,

@@ -55,6 +55,18 @@ export function SecurityTab() {
   // 实时验证新 Token
   const tokenValidation = useMemo(() => validateToken(newToken), [newToken])
 
+  const handleLogout = async () => {
+    try {
+      await logout()
+    } catch (error) {
+      toast({
+        title: t('settings.security.logoutFailed'),
+        description: error instanceof Error ? error.message : String(error),
+        variant: 'destructive',
+      })
+    }
+  }
+
   // 更新 token
   const handleUpdateToken = async () => {
     if (!newToken.trim()) {
@@ -214,7 +226,7 @@ export function SecurityTab() {
     <div className="space-y-4 sm:space-y-6">
       {/* 登出按钮 */}
       <div className="flex justify-end">
-        <Button variant="destructive" onClick={() => void logout()} className="gap-2">
+        <Button variant="destructive" onClick={handleLogout} className="gap-2">
           <LogOut className="h-4 w-4" />
           {t('header.logoutLabel')}
         </Button>
