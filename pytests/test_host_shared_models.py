@@ -1,4 +1,5 @@
 from pathlib import Path
+from tomlkit.exceptions import ParseError
 from typing import Any, Dict, List, Tuple
 
 import copy
@@ -145,6 +146,21 @@ def test_pending_import_blocks_shared_changes_but_allows_other_local_settings(wo
     with pytest.raises(ValueError, match="未完成的数据导入"):
         save_effective_config(catalog_path, paths[0], submitted, None)
     assert all(path.read_bytes() == original for path, original in originals.items())
+
+
+def test_local_save_only_depends_on_the_selected_bot(workspace):
+    catalog_path, paths, submitted = workspace
+    paths[1].write_text("[broken", encoding="utf-8")
+    submitted["model_task_config"]["replyer"]["temperature"] = 0.71
+    save_effective_config(catalog_path, paths[0], submitted, None)
+    assert tomllib.loads(paths[0].read_text(encoding="utf-8"))["model_task_config"]["replyer"]["temperature"] == 0.71
+    submitted["model_task_config"]["replyer"]["model_list"].append("unknown")
+    with pytest.raises(ValueError, match="unknown"):
+        save_effective_config(catalog_path, paths[0], submitted, None)
+    submitted["model_task_config"]["replyer"]["model_list"].pop()
+    submitted["models"].pop()
+    with pytest.raises(ParseError):
+        save_effective_config(catalog_path, paths[0], submitted, None)
 
 
 @pytest.mark.parametrize("invalid_change", ["new-reference", "web-service", "revision"])

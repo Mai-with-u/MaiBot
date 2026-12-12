@@ -19,14 +19,23 @@ def shared_models_path() -> Optional[Path]:
     return Path(value) if value else None
 
 
-def catalog_revision() -> str:
-    path = shared_models_path()
-    return hashlib.sha256(path.read_bytes() if path is not None and path.exists() else b"").hexdigest()
+def read_catalog_bytes(path: Optional[Path]) -> Optional[bytes]:
+    """宿主尚未创建共享目录时，按空目录处理。"""
+    if path is None:
+        return None
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def catalog_revision(content: Optional[bytes]) -> str:
+    return hashlib.sha256(content if content is not None else b"").hexdigest()
 
 
 def read_catalog(path: Optional[Path] = None) -> Dict[str, Any]:
     path = path if path is not None else shared_models_path()
-    return parse_catalog(path.read_bytes() if path is not None and path.exists() else None)
+    return parse_catalog(read_catalog_bytes(path))
 
 
 def parse_catalog(content: Optional[bytes]) -> Dict[str, Any]:

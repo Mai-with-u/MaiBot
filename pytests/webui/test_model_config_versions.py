@@ -1,10 +1,14 @@
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
+import hashlib
+
 import pytest
 
+from src.config.shared_models import CATALOG_VERSION, SHARED_MODELS_ENV
 from src.webui.routers import config as config_routes
 
 
@@ -31,6 +35,7 @@ api_provider = "openai"
 
 @pytest.fixture()
 def model_config_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(SHARED_MODELS_ENV, raising=False)
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     active_path = config_dir / "model_config.toml"
@@ -48,6 +53,75 @@ def model_config_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(config_routes, "CONFIG_DIR", config_dir)
     monkeypatch.setattr(config_routes, "config_manager", FakeConfigManager())
     return SimpleNamespace(config_dir=config_dir, active_path=active_path, reload_calls=reload_calls)
+
+
+def test_local_models_are_only_used_without_a_shared_catalog(model_config_workspace, monkeypatch):
+    local = config_routes.get_model_config()["config"]
+    monkeypatch.setenv(SHARED_MODELS_ENV, str(model_config_workspace.config_dir / "missing.toml"))
+    shared = config_routes.get_model_config()["config"]
+    assert local["models"][0]["name"] == "active-model"
+    assert shared["models"] == shared["api_providers"] == []
+    assert local["_shared_catalog"] == shared["_shared_catalog"] == {"revision": hashlib.sha256(b"").hexdigest()}
+
+
+def test_model_content_and_revision_use_the_same_snapshot(model_config_workspace, monkeypatch):
+    catalog = model_config_workspace.config_dir / "catalog.toml"
+    monkeypatch.setenv(SHARED_MODELS_ENV, str(catalog))
+    old = (
+        f'[inner]\nversion = "{CATALOG_VERSION}"\n[[api_providers]]\nname = "Fake"\n'
+        '[[models]]\nname = "old"\nmodel_type = "llm"\nmodel_identifier = "chat"\napi_provider = "Fake"\n'
+    ).encode()
+    catalog.write_bytes(old)
+    read_bytes = Path.read_bytes
+    reads = 0
+
+    def replace_after_read(path: Path) -> bytes:
+        nonlocal reads
+        content = read_bytes(path)
+        if path == catalog:
+            reads += 1
+            catalog.write_bytes(old.replace(b"old", b"new"))
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    config = config_routes.get_model_config()["config"]
+    assert config["models"][0]["name"] == "old"
+    revision = config["_shared_catalog"]["revision"]
+    assert revision == hashlib.sha256(old).hexdigest()
+    with pytest.raises(config_routes.HTTPException) as stale:
+        config_routes._save_effective_model_config(config, revision)
+    assert stale.value.status_code == 409
+    assert reads == 2
+
+
+def test_model_versions_read_each_file_once(model_config_workspace, monkeypatch):
+    active = model_config_workspace.active_path
+    catalog = active.parent / "catalog.toml"
+    catalog.write_text(f'[inner]\nversion = "{CATALOG_VERSION}"\n', encoding="utf-8")
+    monkeypatch.setenv(SHARED_MODELS_ENV, str(catalog))
+    versions_dir = active.parent / "versions" / "model"
+    versions_dir.mkdir(parents=True)
+    saved = versions_dir / "saved.toml"
+    saved.write_bytes(active.read_bytes())
+    broken = versions_dir / "broken.toml"
+    broken.write_text("[broken", encoding="utf-8")
+    manifest = versions_dir / "manifest.json"
+    manifest.write_text('{"active_label":"当前","versions":[{"id":"saved","label":"备用"}]}', encoding="utf-8")
+    reads: Counter[Path] = Counter()
+    open_file = Path.open
+
+    def count_reads(path: Path, *args, **kwargs):
+        reads[path] += 1
+        return open_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", count_reads)
+    response = config_routes.list_model_config_versions()
+    by_id = {version.id: version for version in response.versions}
+    assert response.active_version.label == "当前"
+    assert by_id["saved"].label == "备用"
+    assert by_id["saved"].valid and by_id["saved"].inner_config_version == "1.17.6"
+    assert not by_id["broken"].valid and by_id["broken"].error
+    assert [reads[path] for path in (active, saved, broken, catalog, manifest)] == [1, 1, 1, 1, 1]
 
 
 @pytest.mark.asyncio

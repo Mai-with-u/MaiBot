@@ -3,18 +3,18 @@
 from pathlib import Path
 from typing import Any, Dict, Set
 
-import hashlib
-import tomllib
 import tomlkit
 
 from src.common.process_lease import ProcessLease
 from src.config.shared_models import (
     CATALOG_SECTIONS,
+    catalog_revision,
     extract_bot_model_settings,
     extract_catalog,
     merge_catalog,
     missing_references,
-    read_catalog,
+    parse_catalog,
+    read_catalog_bytes,
     validate_catalog,
 )
 
@@ -23,8 +23,8 @@ from .layout import pending_import_error
 from .registry import Registry
 
 
-def _revision(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes() if path.exists() else b"").hexdigest()
+class CatalogRevisionConflict(ValueError):
+    """提交的版本已被另一个实例更新。"""
 
 
 def _remove_task_references(data: Dict[str, Any], removed_models: Set[str]) -> None:
@@ -49,34 +49,44 @@ def _prepare_bot_configs(
     previous: Dict[str, Any],
     catalog: Dict[str, Any],
     selected_path: Path,
-    selected: tomlkit.TOMLDocument,
+    submitted: Dict[str, Any],
     removed_models: Set[str],
 ) -> Dict[Path, str]:
-    """校验清理后的全部实例配置，只将当前实例及发生清理的文件纳入事务。"""
+    """公共目录变更时校验全部实例，只将当前实例及发生清理的文件纳入事务。"""
+    selected = tomlkit.parse(selected_path.read_text(encoding="utf-8"))
+    previous_selected = selected.unwrap()
+    for section in CATALOG_SECTIONS:
+        selected.pop(section, None)
+    if "web" in selected:
+        selected["web"].pop("services", None)
+    for key, value in extract_bot_model_settings(submitted).items():
+        selected[key] = value
     _remove_task_references(selected, removed_models)
     files = {selected_path: tomlkit.dumps(selected)}
     catalog_changed = catalog != previous
+    selected_file = selected_path.resolve()
     for bot in registry.list_bots():
         local_path = bot.directory / "config" / "model_config.toml"
         if bot.initialization != "initialized":
             continue
-        is_selected = local_path.resolve() == selected_path.resolve()
-        if blocker := pending_import_error(bot):
-            # 公共目录变更会校验并清理所有 Bot 的引用，仅保存其他 Bot 的本地设置时可跳过。
-            if is_selected or catalog_changed:
-                raise ValueError(blocker)
+        is_selected = local_path.resolve() == selected_file
+        if not is_selected and not catalog_changed:
             continue
-        original = local_path.read_text(encoding="utf-8")
-        local = tomllib.loads(original)
-        current = selected if is_selected else tomlkit.parse(original)
-        if not is_selected:
+        if blocker := pending_import_error(bot):
+            raise ValueError(blocker)
+        if is_selected:
+            current, local = selected, previous_selected
+        else:
+            current = tomlkit.parse(local_path.read_text(encoding="utf-8"))
+            local = current.unwrap()
             _remove_task_references(current, removed_models)
-        new_errors = missing_references(merge_catalog(current.unwrap(), catalog)) - missing_references(
+        updated = current.unwrap()
+        new_errors = missing_references(merge_catalog(updated, catalog)) - missing_references(
             merge_catalog(local, previous)
         )
         if new_errors:
             raise ValueError(f"{bot.name}: {'；'.join(sorted(new_errors))}")
-        if not is_selected and tomlkit.dumps(current) != original:
+        if not is_selected and updated != local:
             files[local_path] = tomlkit.dumps(current)
     return files
 
@@ -86,9 +96,11 @@ def save_effective_config(catalog_path: Path, local_path: Path, submitted: Dict[
     host = catalog_path.parent
     with ProcessLease(host / "model-config.lock"):
         recover_config_transaction(host)
-        if revision is not None and revision != _revision(catalog_path):
-            raise ValueError("公共模型配置已改变，请重新加载后保存")
-        previous = read_catalog(catalog_path)
+        content = read_catalog_bytes(catalog_path)
+        current_revision = catalog_revision(content)
+        if revision is not None and revision != current_revision:
+            raise CatalogRevisionConflict("公共模型配置已改变，请重新加载后保存")
+        previous = parse_catalog(content)
         catalog = extract_catalog(submitted)
         removed_providers = {item["name"] for item in previous.get("api_providers", [])} - {
             item["name"] for item in catalog["api_providers"]
@@ -100,16 +112,9 @@ def save_effective_config(catalog_path: Path, local_path: Path, submitted: Dict[
             item["name"] for item in catalog["models"]
         }
         validate_catalog(catalog)
-        local = tomlkit.parse(local_path.read_text(encoding="utf-8"))
-        local_data = extract_bot_model_settings(submitted)
-        for section in CATALOG_SECTIONS:
-            local.pop(section, None)
-        if "web" in local:
-            local["web"].pop("services", None)
-        for key, value in local_data.items():
-            local[key] = value
-        files = _prepare_bot_configs(Registry(host.parent), previous, catalog, local_path, local, removed_models)
+        files = _prepare_bot_configs(Registry(host.parent), previous, catalog, local_path, submitted, removed_models)
         if catalog != previous:
             files = {catalog_path: tomlkit.dumps(catalog), **files}
+            current_revision = catalog_revision(files[catalog_path].encode("utf-8"))
         commit_config_files(host, files)
-        return _revision(catalog_path)
+        return current_revision

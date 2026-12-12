@@ -40,6 +40,9 @@ from src.config.shared_models import (
     merge_catalog,
     missing_references,
     model_config_warnings,
+    parse_catalog,
+    read_catalog,
+    read_catalog_bytes,
     shared_models_path,
 )
 from src.config.config_upgrade_hooks import apply_config_upgrade_hooks
@@ -437,16 +440,10 @@ def _write_model_version_manifest(manifest: Dict[str, Any]) -> None:
     write_private(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2))
 
 
-def _get_active_model_config_label() -> str:
-    manifest = _read_model_version_manifest()
-    active_label = manifest.get("active_label")
-    return active_label.strip() if isinstance(active_label, str) and active_label.strip() else "默认配置"
-
-
-def _model_version_metadata_by_id() -> Dict[str, Dict[str, Any]]:
+def _model_version_metadata_by_id(manifest: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return {
-        str(version.get("id")): version
-        for version in _read_model_version_manifest().get("versions", [])
+        version["id"]: version
+        for version in manifest["versions"]
         if isinstance(version.get("id"), str)
     }
 
@@ -503,40 +500,24 @@ def _default_model_config_version_label() -> str:
     return f"分工方案 {time.strftime('%Y-%m-%d %H:%M:%S')}"
 
 
-def _default_model_config_archive_label() -> str:
-    return _get_active_model_config_label()
-
-
-def _read_model_config_version_inner_version(config_path: Path) -> str | None:
-    try:
-        with config_path.open("r", encoding="utf-8") as handle:
-            config_data = tomlkit.load(handle)
-    except Exception:
-        return None
-
-    inner_table = config_data.get("inner")
-    if not isinstance(inner_table, dict):
-        return None
-    inner_version = inner_table.get("version")
-    return inner_version if isinstance(inner_version, str) else None
+def _validate_model_config_version(data: Dict[str, Any], catalog: Dict[str, Any] | None = None) -> None:
+    """旧副本先按同一升级钩子校验，切换后的实际写回由配置加载链路完成。"""
+    data = _coerce_config_numeric_values(data, ModelConfig)
+    upgraded = apply_config_upgrade_hooks(data, "model_config.toml", data["inner"]["version"], MODEL_CONFIG_VERSION)
+    ModelConfig.from_dict(AttributeData(), merge_catalog(upgraded.data, catalog))
 
 
 def _read_validated_model_config(config_path: Path, *, activating: bool = False) -> str:
-    """读取并校验同一份模型配置，供展示、复制或切换。"""
+    """读取并校验即将复制或切换的模型配置，保留原文及换行格式。"""
 
     try:
         content = config_path.read_bytes().decode("utf-8")
-        config_data = tomlkit.parse(content)
+        config_data = tomlkit.parse(content).unwrap()
         if activating and shared_models_path() is not None and (
             "models" in config_data or "api_providers" in config_data or "services" in config_data.get("web", {})
         ):
             raise HTTPException(409, "旧模型配置副本尚未迁移，请重启宿主完成统一迁移后再激活")
-        plain_config_data = _coerce_config_numeric_values(_toml_to_plain_dict(config_data), ModelConfig)
-        # 旧副本先按同一升级钩子校验；切换后的实际写回由配置加载链路完成。
-        plain_config_data = apply_config_upgrade_hooks(
-            plain_config_data, "model_config.toml", plain_config_data["inner"]["version"], MODEL_CONFIG_VERSION
-        ).data
-        ModelConfig.from_dict(AttributeData(), merge_catalog(plain_config_data))
+        _validate_model_config_version(config_data)
     except HTTPException:
         raise
     except Exception as exc:
@@ -549,6 +530,7 @@ def _build_model_config_version_info(
     version_id: str,
     label: str,
     config_path: Path,
+    catalog: Dict[str, Any] | None = None,
     created_at: float | None = None,
     active: bool = False,
 ) -> ModelConfigVersionInfo:
@@ -556,13 +538,17 @@ def _build_model_config_version_info(
         raise HTTPException(status_code=404, detail="模型配置副本文件不存在")
 
     stat = config_path.stat()
-    valid = True
+    inner_version: str | None = None
     error: str | None = None
     try:
-        _read_validated_model_config(config_path)
-    except HTTPException as exc:
-        valid = False
-        error = str(exc.detail)
+        data = tomlkit.parse(config_path.read_text(encoding="utf-8")).unwrap()
+        version = data["inner"]["version"]
+        if not isinstance(version, str):
+            raise ValueError("inner.version 必须是字符串")
+        inner_version = version
+        _validate_model_config_version(data, catalog)
+    except Exception as exc:
+        error = f"模型配置副本无效: {exc}"
 
     return ModelConfigVersionInfo(
         id=version_id,
@@ -571,20 +557,19 @@ def _build_model_config_version_info(
         modified_at=stat.st_mtime,
         size=stat.st_size,
         active=active,
-        inner_config_version=_read_model_config_version_inner_version(config_path),
-        valid=valid,
+        inner_config_version=inner_version,
+        valid=error is None,
         error=error,
     )
 
 
-def _list_model_config_versions() -> List[ModelConfigVersionInfo]:
+def _list_model_config_versions(
+    manifest: Dict[str, Any], catalog: Dict[str, Any] | None
+) -> List[ModelConfigVersionInfo]:
     versions_dir = _model_config_versions_dir()
-    metadata_by_id = _model_version_metadata_by_id()
-    if not versions_dir.exists():
-        return []
-
+    metadata_by_id = _model_version_metadata_by_id(manifest)
     versions: List[ModelConfigVersionInfo] = []
-    for version_path in sorted(versions_dir.glob("*.toml"), key=lambda path: path.stat().st_mtime, reverse=True):
+    for version_path in versions_dir.glob("*.toml"):
         version_id = version_path.stem
         metadata = metadata_by_id.get(version_id, {})
         versions.append(
@@ -592,11 +577,12 @@ def _list_model_config_versions() -> List[ModelConfigVersionInfo]:
                 version_id=version_id,
                 label=str(metadata.get("label") or version_id),
                 config_path=version_path,
+                catalog=catalog,
                 created_at=metadata.get("created_at") if isinstance(metadata.get("created_at"), (int, float)) else None,
             )
         )
 
-    return versions
+    return sorted(versions, key=lambda version: version.modified_at, reverse=True)
 
 
 def _copy_model_config_to_version(source_path: Path, label: str) -> ModelConfigVersionInfo:
@@ -804,15 +790,6 @@ def _safe_maisaka_prompt_preview_path(relative_path: str) -> Path:
     if preview_path.suffix.lower() not in {".html", ".json", ".txt"}:
         raise HTTPException(status_code=400, detail="只允许打开 Prompt 预览文件")
     return preview_path
-
-
-def _toml_to_plain_dict(obj: Any) -> Any:
-    """递归转换 tomlkit 文档/Table 为纯 Python 字典，避免 from_dict 触发 tomlkit __setitem__"""
-    if isinstance(obj, dict):
-        return {str(k): _toml_to_plain_dict(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_toml_to_plain_dict(v) for v in obj]
-    return obj
 
 
 def _coerce_numeric_value(value: Any, target_type: Any) -> Any:
@@ -1409,29 +1386,36 @@ def get_model_config():
         if not path.exists():
             raise HTTPException(404, "配置文件不存在")
         local = tomlkit.parse(path.read_text(encoding="utf-8")).unwrap()
-        effective = merge_catalog(local)
-        effective["_shared_catalog"] = {"revision": catalog_revision()}
+        # 目录可能由其他 Bot 同时更新，版本号必须对应返回的那份内容。
+        catalog_path = shared_models_path()
+        content = read_catalog_bytes(catalog_path)
+        catalog = parse_catalog(content) if catalog_path is not None else None
+        effective = merge_catalog(local, catalog)
+        effective["_shared_catalog"] = {"revision": catalog_revision(content)}
         effective["_warnings"] = model_config_warnings(effective)
         return {"success": True, "config": effective}
 
 
 def _save_effective_model_config(data: Dict[str, Any], revision: str | None = None) -> str:
     with _MODEL_CONFIG_LOCK:
-        if revision is not None and revision != catalog_revision():
-            raise HTTPException(409, "公共模型配置已改变，请重新加载后再保存")
+        catalog_path = shared_models_path()
         path = Path(CONFIG_DIR) / "model_config.toml"
-        document = tomlkit.parse(path.read_text(encoding="utf-8"))
-        previous = document.unwrap()
         submitted = copy.deepcopy(data)
         submitted.pop("_shared_catalog", None)
         submitted.pop("_warnings", None)
         submitted = _coerce_config_numeric_values(submitted, ModelConfig)
         ModelConfig.from_dict(AttributeData(), copy.deepcopy(submitted))
-        catalog_path = shared_models_path()
         if catalog_path is not None:
-            from src.host.shared_models import save_effective_config
+            from src.host.shared_models import CatalogRevisionConflict, save_effective_config
 
-            return save_effective_config(catalog_path, path, submitted, revision)
+            try:
+                return save_effective_config(catalog_path, path, submitted, revision)
+            except CatalogRevisionConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
+        if revision is not None and revision != catalog_revision(None):
+            raise HTTPException(409, "公共模型配置已改变，请重新加载后再保存")
+        document = tomlkit.parse(path.read_text(encoding="utf-8"))
+        previous = document.unwrap()
         new_errors = missing_references(submitted) - missing_references(previous)
         if new_errors:
             raise ValueError("；".join(sorted(new_errors)))
@@ -1440,7 +1424,7 @@ def _save_effective_model_config(data: Dict[str, Any], revision: str | None = No
         if "web" in submitted:
             document["web"] = submitted["web"]
         save_toml_with_format(document, str(path))
-        return catalog_revision()
+        return catalog_revision(None)
 
 
 @router.get("/model/versions", response_model=ModelConfigVersionListResponse)
@@ -1452,15 +1436,18 @@ def list_model_config_versions():
         if not active_path.exists():
             raise HTTPException(status_code=404, detail="当前模型配置文件不存在")
 
+        manifest = _read_model_version_manifest()
+        catalog = read_catalog() if shared_models_path() is not None else None
         active_version = _build_model_config_version_info(
             version_id="active",
-            label=_get_active_model_config_label(),
+            label=manifest["active_label"],
             config_path=active_path,
+            catalog=catalog,
             active=True,
         )
         return ModelConfigVersionListResponse(
             active_version=active_version,
-            versions=_list_model_config_versions(),
+            versions=_list_model_config_versions(manifest, catalog),
         )
 
 
@@ -1520,12 +1507,13 @@ def _activate_model_config_version(version_id: str, request: ModelConfigVersionS
         if not active_path.exists():
             raise HTTPException(status_code=404, detail="当前模型配置文件不存在")
 
-        selected_metadata = _model_version_metadata_by_id().get(normalized_version_id, {})
+        manifest = _read_model_version_manifest()
+        selected_metadata = _model_version_metadata_by_id(manifest).get(normalized_version_id, {})
         selected_label = str(selected_metadata.get("label") or normalized_version_id).strip() or "默认配置"
 
         content = _read_validated_model_config(version_path, activating=True)
         if request.archive_current:
-            archive_label = request.archive_label.strip() or _default_model_config_archive_label()
+            archive_label = request.archive_label.strip() or manifest["active_label"]
             _copy_model_config_to_version(active_path, archive_label)
 
         write_private(active_path, content)
