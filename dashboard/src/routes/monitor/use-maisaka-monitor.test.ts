@@ -1433,6 +1433,42 @@ describe('历史分页', () => {
     expect(clientMocks.loadHistory).toHaveBeenCalledTimes(2)
   })
 
+  it('翻页中断时保留分页状态，手动重试沿用收到部分事件前的游标', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    clientMocks.loadHistory
+      .mockResolvedValueOnce({ count: 1, oldestEventId: 50, hasMore: true })
+      .mockRejectedValueOnce(new Error('请求超时'))
+    const view = await mountMonitor(await importHookModule())
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 50 }))
+    await flushHistory()
+    act(() => view.result.current.loadOlderHistory())
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 40, message_id: 'old' }))
+    await flushHistory()
+
+    expect(view.result.current.historyError).toContain('请求超时')
+    expect(view.result.current.hasMoreHistory).toBe(true)
+    expect(view.result.current.historyLoading).toBe(false)
+    expect(clientMocks.loadHistory).toHaveBeenCalledTimes(2)
+    act(() => view.result.current.loadOlderHistory())
+    expect(clientMocks.loadHistory).toHaveBeenLastCalledWith('session-a', 50)
+    await flushHistory()
+    expect(view.result.current.historyError).toBeUndefined()
+    expect(view.result.current.hasMoreHistory).toBe(false)
+  })
+
+  it('最新一页失败后重试仍从最新记录开始', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    clientMocks.loadHistory.mockRejectedValueOnce(new Error('加载失败'))
+    const view = await mountMonitor(await importHookModule())
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 50 }))
+    await flushHistory()
+    expect(view.result.current.historyError).toContain('加载失败')
+    act(() => view.result.current.loadOlderHistory())
+    expect(clientMocks.loadHistory).toHaveBeenLastCalledWith('session-a', undefined)
+    await flushHistory()
+    expect(view.result.current.historyError).toBeUndefined()
+  })
+
   it('翻页带来同一轮更早的 Planner 事件时，卡片移到起始位置且内容不回滚', async () => {
     const view = await mountMonitor(await importHookModule())
     const planner = { session_id: 'session-a', run_id: 'r', cycle_id: 1, timestamp: 100, tools: [] }

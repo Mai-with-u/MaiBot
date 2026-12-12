@@ -2540,9 +2540,11 @@ const MonitorTimeline = memo(function MonitorTimeline({
     selectedStageStatus,
     clearTimeline,
     historyLoading,
+    historyError,
     hasMoreHistory,
     loadOlderHistory,
   } = useMaisakaMonitorSession()
+  const canAutoLoadHistory = hasMoreHistory && !historyLoading && historyError === undefined
 
   // 展开状态放在虚拟列表外，屏外轮次重新挂载时仍保留用户选择。
   const [roundExpansion, setRoundExpansion] = useState<{
@@ -3050,21 +3052,19 @@ const MonitorTimeline = memo(function MonitorTimeline({
       if (
         !userScrollingRef.current &&
         scrollTop < HISTORY_LOAD_THRESHOLD_PX &&
-        hasMoreHistory &&
-        !historyLoading
+        canAutoLoadHistory
       ) {
         loadOlderHistory()
       }
     },
-    [hasMoreHistory, historyLoading, loadOlderHistory, scrollViewport]
+    [canAutoLoadHistory, loadOlderHistory, scrollViewport]
   )
 
   // 撑不满视口时继续加载；用户滑到顶部则等惯性结束再插入历史，避免中途改变滚动范围。
   useEffect(() => {
     if (
       !scrollViewport ||
-      !hasMoreHistory ||
-      historyLoading ||
+      !canAutoLoadHistory ||
       userScrollingRef.current ||
       revealScrollLockRef.current
     )
@@ -3075,14 +3075,7 @@ const MonitorTimeline = memo(function MonitorTimeline({
     ) {
       loadOlderHistory()
     }
-  }, [
-    scrollViewport,
-    hasMoreHistory,
-    historyLoading,
-    loadOlderHistory,
-    timelineTotalSize,
-    scrollIdleRevision,
-  ])
+  }, [scrollViewport, canAutoLoadHistory, loadOlderHistory, timelineTotalSize, scrollIdleRevision])
 
   // 统计当前会话的各事件类型计数，以及上下文构成与缓存命中情况
   const stats = useMemo(() => {
@@ -3243,15 +3236,27 @@ const MonitorTimeline = memo(function MonitorTimeline({
                     : undefined
                 }
               >
-                {visibleTimelineEntries.length > 0 && (
-                  // 固定高度：文案切换不改变下方条目的位置，避免加载前后视口跳动。
-                  <p className="text-muted-foreground h-7 text-center text-xs">
-                    {historyLoading
-                      ? '正在加载更早的记录…'
-                      : hasMoreHistory
-                        ? '上滑加载更早的记录'
-                        : '没有更早的记录了'}
-                  </p>
+                {/* 固定高度：文案切换不改变下方条目的位置，避免加载前后视口跳动。 */}
+                {historyError !== undefined ? (
+                  <div
+                    role="alert"
+                    className="text-destructive flex h-7 items-center justify-center gap-2 text-xs"
+                  >
+                    <span className="truncate">历史记录加载失败，{historyError}</span>
+                    <Button variant="outline" size="sm" onClick={loadOlderHistory}>
+                      重试
+                    </Button>
+                  </div>
+                ) : (
+                  visibleTimelineEntries.length > 0 && (
+                    <p className="text-muted-foreground h-7 text-center text-xs">
+                      {historyLoading
+                        ? '正在加载更早的记录…'
+                        : hasMoreHistory
+                          ? '上滑加载更早的记录'
+                          : '没有更早的记录了'}
+                    </p>
+                  )
                 )}
                 {visibleTimelineEntries.length === 0 ? (
                   <div className="text-muted-foreground flex flex-col items-center justify-center gap-3 py-20">

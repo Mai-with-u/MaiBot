@@ -179,6 +179,7 @@ interface SessionHistoryState {
   loaded: boolean
   loading: boolean
   hasMore: boolean
+  failure?: { message: string; beforeEventId?: number }
 }
 const defaultHistoryState: SessionHistoryState = { loaded: false, loading: false, hasMore: true }
 const historyStates = new Map<string, SessionHistoryState>()
@@ -1171,8 +1172,11 @@ function loadSessionHistory(sessionId: string, mode: 'latest' | 'older') {
   if (state.loading || monitorInitialSyncPending) return
   if (mode === 'latest' ? state.loaded : !state.loaded || !state.hasMore) return
 
+  // 历史事件可能先于分页响应到达。重试沿用原游标，避免漏掉只收到一部分的页。
   const beforeEventId =
-    mode === 'older' ? timelinesBySession.get(sessionId)?.[0]?.eventId : undefined
+    mode === 'older'
+      ? (state.failure?.beforeEventId ?? timelinesBySession.get(sessionId)?.[0]?.eventId)
+      : undefined
   if (mode === 'older' && beforeEventId === undefined) {
     historyStates.set(sessionId, { ...state, hasMore: false })
     notifyStoreListeners()
@@ -1180,7 +1184,7 @@ function loadSessionHistory(sessionId: string, mode: 'latest' | 'older') {
   }
 
   // 删除单个聊天流、清空或重新订阅后，只接受当前分页请求的结果。
-  const loadingState = { ...state, loading: true }
+  const loadingState = { ...state, loading: true, failure: undefined }
   historyStates.set(sessionId, loadingState)
   notifyStoreListeners()
   maisakaMonitorClient
@@ -1197,15 +1201,19 @@ function loadSessionHistory(sessionId: string, mode: 'latest' | 'older') {
     })
     .catch((error) => {
       if (historyStates.get(sessionId) !== loadingState) return
-      console.error('MaiSaka 监控历史加载失败:', error)
-      // 失败后不自动重试，避免触顶加载反复请求；重新订阅时会重置。
-      historyStates.set(sessionId, { loaded: mode === 'older', loading: false, hasMore: false })
+      console.error('MaiSaka 监控历史加载失败', { sessionId, beforeEventId, error })
+      historyStates.set(sessionId, {
+        ...state,
+        failure: { message: String(error), beforeEventId },
+      })
       notifyStoreListeners()
     })
 }
 
 function loadOlderHistory() {
-  if (cachedSelectedSession !== null) loadSessionHistory(cachedSelectedSession, 'older')
+  if (cachedSelectedSession === null) return
+  const state = getHistoryState(cachedSelectedSession)
+  loadSessionHistory(cachedSelectedSession, state.loaded ? 'older' : 'latest')
 }
 
 // connected 跟随底层连接实时变化；订阅失败（如后端尚未就绪）后，连接恢复时自动补订阅
@@ -1364,6 +1372,7 @@ function setSelectedSession(sessionId: string | null) {
 
 let sessionSnapshot = {
   historyLoading: false,
+  historyError: undefined as string | undefined,
   // 尚未同步最新一页时还不能向上翻页。
   hasMoreHistory: false,
   loadOlderHistory,
@@ -1429,6 +1438,7 @@ function publishSnapshots() {
 
   const historyState = cachedSelectedSession ? getHistoryState(cachedSelectedSession) : undefined
   const historyLoading = historyState?.loading ?? false
+  const historyError = historyState?.failure?.message
   const hasMoreHistory = Boolean(historyState?.loaded && historyState.hasMore)
   const timeline = cachedSelectedSession
     ? (publishedSessionTimelines.get(cachedSelectedSession) ?? emptyTimeline)
@@ -1445,12 +1455,14 @@ function publishSnapshots() {
     cachedSelectedSession !== sessionSnapshot.selectedSession ||
     selectedStageStatus !== sessionSnapshot.selectedStageStatus ||
     historyLoading !== sessionSnapshot.historyLoading ||
+    historyError !== sessionSnapshot.historyError ||
     hasMoreHistory !== sessionSnapshot.hasMoreHistory ||
     subagentTasks !== sessionSnapshot.subagentTasks
   selectedSessionDirty = false
   if (sessionChanged) {
     sessionSnapshot = {
       historyLoading,
+      historyError,
       hasMoreHistory,
       loadOlderHistory,
       timeline,
