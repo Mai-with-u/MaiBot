@@ -14,6 +14,7 @@ from src.services.person_migration_plan import dumps, loads
 from src.services.person_migration_service import _atomic_write, execute, preview
 
 from .maintenance import HostMaintenance
+from .registry import BotRecord
 
 
 class ConfirmRequest(BaseModel):
@@ -60,10 +61,9 @@ def _public(state: Dict[str, Any]) -> Dict[str, Any]:
 def register_person_migration(app: FastAPI, maintenance: HostMaintenance, require_session: Callable) -> None:
     supervisor = maintenance.supervisor
 
-    async def root_for(bot_id: str) -> Path:
+    async def bot_for(bot_id: str) -> BotRecord:
         try:
-            bot = await asyncio.to_thread(supervisor.workspace.registry.get_bot, bot_id)
-            return bot.directory.resolve()
+            return await asyncio.to_thread(supervisor.workspace.registry.get_bot, bot_id)
         except (KeyError, ValueError) as exc:
             raise HTTPException(404, "未找到 Bot") from exc
 
@@ -71,7 +71,7 @@ def register_person_migration(app: FastAPI, maintenance: HostMaintenance, requir
 
     @app.get(prefix, dependencies=[Depends(require_session)])
     async def get_preview(bot_id: str) -> Dict[str, Any]:
-        root = await root_for(bot_id)
+        root = (await bot_for(bot_id)).directory
         try:
             return {"preview": await asyncio.to_thread(lambda: _public(_read(root)))}
         except (ValueError, OSError) as exc:
@@ -80,8 +80,11 @@ def register_person_migration(app: FastAPI, maintenance: HostMaintenance, requir
     async def operation(bot_id: str, action: str, request: Any) -> Dict[str, Any]:
         if maintenance.busy:
             raise HTTPException(409, "宿主正在执行其他维护操作")
-        root = await root_for(bot_id)
         async with maintenance._lock:
+            bot = await bot_for(bot_id)
+            if blocker := await supervisor._bot_operation_blocker(bot):
+                raise HTTPException(409, blocker)
+            root = bot.directory
             state = await asyncio.to_thread(_read, root)
             if action == "execute" and state.get("kind", "union") != "injection":
                 raise HTTPException(410, "Union 身份迁移已停用，请取消旧预览")

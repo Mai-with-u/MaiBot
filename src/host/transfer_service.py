@@ -187,7 +187,7 @@ class TransferService:
             if self.run_operation is None:
                 await asyncio.to_thread(operation, job_id, *args)
             else:
-                await self.run_operation(operation, job_id, *args)
+                await self.run_operation(operation, job_id, *args, importing=job.kind == "import")
         except Exception as exc:
             detail = f"数据传输已完成，但恢复 Bot 失败: {exc}" if job.status == "completed" else str(exc)
             job.status, job.error, job.message = "failed", detail, "传输失败"

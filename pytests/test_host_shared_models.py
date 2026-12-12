@@ -132,6 +132,21 @@ def test_deletion_rolls_back_every_file_on_write_failure(workspace, monkeypatch,
     assert not (catalog_path.parent / "model-config-transaction.json").exists()
 
 
+def test_pending_import_blocks_shared_changes_but_allows_other_local_settings(workspace):
+    catalog_path, paths, submitted = workspace
+    journal = paths[1].parent.parent / "temp" / "data-import" / "transaction.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text("{}", encoding="utf-8")
+    submitted["model_task_config"]["replyer"]["temperature"] = 0.8
+    save_effective_config(catalog_path, paths[0], submitted, None)
+    assert tomllib.loads(paths[0].read_text(encoding="utf-8"))["model_task_config"]["replyer"]["temperature"] == 0.8
+    originals = {path: path.read_bytes() for path in [catalog_path, *paths]}
+    submitted["models"] = [item for item in submitted["models"] if item["name"] != "removed-model"]
+    with pytest.raises(ValueError, match="未完成的数据导入"):
+        save_effective_config(catalog_path, paths[0], submitted, None)
+    assert all(path.read_bytes() == original for path, original in originals.items())
+
+
 @pytest.mark.parametrize("invalid_change", ["new-reference", "web-service", "revision"])
 def test_invalid_save_does_not_write_any_files(workspace, invalid_change):
     catalog_path, paths, submitted = workspace

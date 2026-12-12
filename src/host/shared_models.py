@@ -19,6 +19,7 @@ from src.config.shared_models import (
 )
 
 from .config_transaction import commit_config_files, recover_config_transaction
+from .layout import pending_import_error
 from .registry import Registry
 
 
@@ -54,13 +55,19 @@ def _prepare_bot_configs(
     """校验清理后的全部实例配置，只将当前实例及发生清理的文件纳入事务。"""
     _remove_task_references(selected, removed_models)
     files = {selected_path: tomlkit.dumps(selected)}
+    catalog_changed = catalog != previous
     for bot in registry.list_bots():
         local_path = bot.directory / "config" / "model_config.toml"
         if bot.initialization != "initialized":
             continue
+        is_selected = local_path.resolve() == selected_path.resolve()
+        if blocker := pending_import_error(bot):
+            # 公共目录变更会校验并清理所有 Bot 的引用，仅保存其他 Bot 的本地设置时可跳过。
+            if is_selected or catalog_changed:
+                raise ValueError(blocker)
+            continue
         original = local_path.read_text(encoding="utf-8")
         local = tomllib.loads(original)
-        is_selected = local_path.resolve() == selected_path.resolve()
         current = selected if is_selected else tomlkit.parse(original)
         if not is_selected:
             _remove_task_references(current, removed_models)
