@@ -15,7 +15,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Ban, CheckCircle2, Edit3, Plus, Save, Trash2, Undo2 } from 'lucide-react'
 import type { CSSProperties, ReactNode } from 'react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -235,28 +235,26 @@ function TalkFrequencyRuleStackItem({ rule }: { rule: ChatTalkFrequencyRule }) {
   )
 }
 
+type TalkFrequencyDraft = Pick<ChatTalkFrequencyRule, 'time' | 'value' | 'enabled'>
+
 function TalkFrequencyRuleEditor({
   detail,
   rule,
+  mode,
+  closeDraft,
 }: {
   detail: ChatStreamDetail
-  rule: ChatTalkFrequencyRule
+  rule?: ChatTalkFrequencyRule
+  mode: TalkFrequencyEditMode
+  closeDraft: () => void
 }) {
   const queryClient = useQueryClient()
   const { toast } = useToast()
-  const [time, setTime] = useState(rule.time)
-  const [value, setValue] = useState(() => clampTalkFrequencyValue(rule.value))
-  const [enabled, setEnabled] = useState(rule.enabled)
-
-  useEffect(() => {
-    const frameId = window.requestAnimationFrame(() => {
-      setTime(rule.time)
-      setValue(clampTalkFrequencyValue(rule.value))
-      setEnabled(rule.enabled)
-    })
-
-    return () => window.cancelAnimationFrame(frameId)
-  }, [detail.session_id, rule])
+  const [draft, setDraft] = useState<TalkFrequencyDraft>()
+  const { time, value, enabled } = draft ?? rule ?? { time: '00:00-23:59', value: 1, enabled: true }
+  const update = (patch: Partial<TalkFrequencyDraft>) =>
+    setDraft({ time, value, enabled, ...patch })
+  const activeGroup = detail.talk_frequency.active_group
 
   const updateDetailCache = (updatedDetail: ChatStreamDetail) => {
     queryClient.setQueryData(['chat-stream-detail', detail.session_id], updatedDetail)
@@ -266,110 +264,33 @@ function TalkFrequencyRuleEditor({
   const saveMutation = useMutation({
     mutationFn: () =>
       updateChatStreamTalkFrequency(detail.session_id, {
-        active_group: detail.talk_frequency.active_group,
-        enabled,
-        previous_time: rule.time,
+        active_group: activeGroup,
+        previous_time: rule?.time ?? null,
         time: time.trim(),
-        value: clampTalkFrequencyValue(value),
+        value,
+        enabled,
       }),
     onSuccess: (updatedDetail) => {
       updateDetailCache(updatedDetail)
-      toast({
-        title: '查看频率规则已保存',
-        description: '已写入当前聊天流的精确动态频率规则。',
-      })
+      setDraft(undefined)
+      if (!rule) closeDraft()
+      toast({ title: rule ? '查看频率规则已保存' : '查看频率规则已新增' })
     },
-    onError: (error) => {
-      toast({
-        title: '保存查看频率失败',
-        description: error instanceof Error ? error.message : '请稍后重试',
-        variant: 'destructive',
-      })
-    },
+    onError: (error) =>
+      toast({ title: '保存查看频率失败', description: error.message, variant: 'destructive' }),
   })
-
   const deleteMutation = useMutation({
-    mutationFn: () =>
-      deleteChatStreamTalkFrequency(
-        detail.session_id,
-        rule.time,
-        detail.talk_frequency.active_group
-      ),
+    mutationFn: (originalTime: string) =>
+      deleteChatStreamTalkFrequency(detail.session_id, originalTime, activeGroup),
     onSuccess: (updatedDetail) => {
       updateDetailCache(updatedDetail)
-      toast({
-        title: '查看频率规则已删除',
-        description: '已删除当前聊天流的这条精确规则。',
-      })
+      toast({ title: '查看频率规则已删除' })
     },
-    onError: (error) => {
-      toast({
-        title: '删除查看频率规则失败',
-        description: error instanceof Error ? error.message : '请稍后重试',
-        variant: 'destructive',
-      })
-    },
+    onError: (error) =>
+      toast({ title: '删除查看频率失败', description: error.message, variant: 'destructive' }),
   })
-
-  return (
-    <div className="bg-muted/25 grid gap-3 rounded-md border p-3 sm:grid-cols-[minmax(8rem,12rem)_1fr_auto] sm:items-end">
-      <div className="space-y-2">
-        <Label className="text-xs">时间段</Label>
-        <Input
-          value={time}
-          placeholder="* 或 HH:MM-HH:MM"
-          onChange={(event) => setTime(event.target.value)}
-        />
-      </div>
-      <div className="space-y-2">
-        <Label className="text-xs">查看频率</Label>
-        <Input
-          type="number"
-          min={0}
-          max={1}
-          step={0.01}
-          value={value}
-          onChange={(event) => setValue(clampTalkFrequencyValue(Number(event.target.value)))}
-        />
-      </div>
-      <div className="flex items-center justify-end gap-2">
-        <Switch checked={enabled} onCheckedChange={setEnabled} aria-label="启用查看频率规则" />
-        <Button
-          type="button"
-          className="shrink-0"
-          disabled={saveMutation.isPending}
-          onClick={() => saveMutation.mutate()}
-        >
-          {saveMutation.isPending ? '保存中...' : '保存'}
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="text-destructive hover:text-destructive shrink-0"
-          disabled={deleteMutation.isPending}
-          aria-label={`删除时间段 ${rule.time || '默认'} 的查看频率规则`}
-          onClick={() => deleteMutation.mutate()}
-        >
-          <Trash2 className="h-4 w-4" />
-        </Button>
-      </div>
-    </div>
-  )
-}
-
-function TalkFrequencyTimelineRule({
-  detail,
-  rule,
-}: {
-  detail: ChatStreamDetail
-  rule: ChatTalkFrequencyRule
-}) {
-  const queryClient = useQueryClient()
-  const { toast } = useToast()
-  const [time, setTime] = useState(rule.time)
-  const [value, setValue] = useState(() => clampTalkFrequencyValue(rule.value))
-  const [enabled, setEnabled] = useState(rule.enabled)
+  const busy = saveMutation.isPending || deleteMutation.isPending
+  const timeline = mode === 'timeline'
   const range =
     !time.trim() || time.trim() === '*'
       ? { start: 0, end: DAY_MINUTES - 1 }
@@ -381,221 +302,143 @@ function TalkFrequencyTimelineRule({
   const startLabelTransform = startLabelLeft < 4 ? 'translateX(0)' : 'translateX(-50%)'
   const endLabelTransform = endLabelLeft > 96 ? 'translateX(-100%)' : 'translateX(-50%)'
 
-  useEffect(() => {
-    const frameId = window.requestAnimationFrame(() => {
-      setTime(rule.time)
-      setValue(clampTalkFrequencyValue(rule.value))
-      setEnabled(rule.enabled)
-    })
-
-    return () => window.cancelAnimationFrame(frameId)
-  }, [detail.session_id, rule])
-
-  const updateDetailCache = (updatedDetail: ChatStreamDetail) => {
-    queryClient.setQueryData(['chat-stream-detail', detail.session_id], updatedDetail)
-    void queryClient.invalidateQueries({ queryKey: ['chat-streams'] })
-  }
-
-  const saveMutation = useMutation({
-    mutationFn: () =>
-      updateChatStreamTalkFrequency(detail.session_id, {
-        active_group: detail.talk_frequency.active_group,
-        enabled,
-        previous_time: rule.time,
-        time: time.trim(),
-        value: clampTalkFrequencyValue(value),
-      }),
-    onSuccess: (updatedDetail) => {
-      updateDetailCache(updatedDetail)
-      toast({
-        title: '查看频率规则已保存',
-        description: '已写入当前聊天流的精确动态频率规则。',
-      })
-    },
-    onError: (error) => {
-      toast({
-        title: '保存查看频率失败',
-        description: error instanceof Error ? error.message : '请稍后重试',
-        variant: 'destructive',
-      })
-    },
-  })
-
-  const deleteMutation = useMutation({
-    mutationFn: () =>
-      deleteChatStreamTalkFrequency(
-        detail.session_id,
-        rule.time,
-        detail.talk_frequency.active_group
-      ),
-    onSuccess: (updatedDetail) => {
-      updateDetailCache(updatedDetail)
-      toast({
-        title: '查看频率规则已删除',
-        description: '已删除当前聊天流的这条精确规则。',
-      })
-    },
-    onError: (error) => {
-      toast({
-        title: '删除查看频率规则失败',
-        description: error instanceof Error ? error.message : '请稍后重试',
-        variant: 'destructive',
-      })
-    },
-  })
-
   return (
-    <div className="bg-muted/25 grid min-w-0 gap-3 rounded-md border p-3 xl:grid-cols-[minmax(12rem,1fr)_8rem_auto] xl:items-center">
-      <div className="min-w-0">
-        <TimeRangeTicks />
-        <TimeRangeTrack
-          range={range}
-          segments={segments}
-          disabled={!draggableRange}
-          colorClassName={cn(talkValueColor(value), range && enabled ? 'opacity-85' : 'opacity-35')}
-          onChange={(next) => setTime(formatTalkTimeRange(next))}
-        />
-        <div className="text-muted-foreground relative mt-1 h-4 text-[11px]">
-          {range ? (
-            <>
-              <span
-                className="absolute top-0 font-mono tabular-nums"
-                style={{ left: `${startLabelLeft}%`, transform: startLabelTransform }}
-              >
-                {formatTimelineMinute(range.start)}
-              </span>
-              <span
-                className="absolute top-0 font-mono tabular-nums"
-                style={{ left: `${endLabelLeft}%`, transform: endLabelTransform }}
-              >
-                {formatTimelineMinute(range.end)}
-              </span>
-            </>
-          ) : (
-            <span className="font-mono tabular-nums">{time || '-'}</span>
-          )}
-        </div>
-      </div>
-      <div className="flex min-w-0 items-center gap-2">
-        <Slider
-          value={[value]}
-          min={0}
-          max={1}
-          step={0.01}
-          onValueChange={(values) => setValue(clampTalkFrequencyValue(values[0] ?? 0))}
-          variant="value"
-          valueFormat="fixed-2"
-        />
-        <span className="w-12 text-right font-mono text-xs tabular-nums">{value.toFixed(2)}</span>
-      </div>
-      <div className="flex items-center justify-end gap-2">
-        <Switch checked={enabled} onCheckedChange={setEnabled} aria-label="启用查看频率规则" />
-        <Button
-          type="button"
-          size="sm"
-          disabled={saveMutation.isPending}
-          onClick={() => saveMutation.mutate()}
-        >
-          {saveMutation.isPending ? '保存中...' : '保存'}
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="text-destructive hover:text-destructive h-8 w-8"
-          disabled={deleteMutation.isPending}
-          aria-label={`删除时间段 ${rule.time || '默认'} 的查看频率规则`}
-          onClick={() => deleteMutation.mutate()}
-        >
-          <Trash2 className="h-4 w-4" />
-        </Button>
-      </div>
-    </div>
-  )
-}
-
-function TalkFrequencyTimelineEditor({
-  detail,
-  exactRules,
-}: {
-  detail: ChatStreamDetail
-  exactRules: ChatTalkFrequencyRule[]
-}) {
-  return (
-    <div className="space-y-2">
-      <div className="text-muted-foreground hidden grid-cols-[minmax(12rem,1fr)_8rem_8rem] gap-3 px-3 text-[11px] xl:grid">
-        <div>时间轴</div>
-        <div>频率</div>
-        <div className="text-right">操作</div>
-      </div>
-      {exactRules.length === 0 ? (
-        <div className="text-muted-foreground rounded-md border border-dashed px-3 py-2 text-sm">
-          当前聊天流还没有专属查看频率规则。
-        </div>
-      ) : (
-        <div className="space-y-2">
-          {exactRules.map((rule, index) => (
-            <TalkFrequencyTimelineRule key={`${rule.time}:${index}`} detail={detail} rule={rule} />
-          ))}
-        </div>
+    <fieldset
+      disabled={busy}
+      className={cn(
+        'bg-muted/25 grid min-w-0 gap-3 rounded-md border p-3',
+        timeline
+          ? 'xl:grid-cols-[minmax(12rem,1fr)_8rem_auto] xl:items-center'
+          : 'sm:grid-cols-[minmax(8rem,12rem)_1fr_auto] sm:items-end'
       )}
-    </div>
-  )
-}
-
-/** 一键新增规则：直接写入一条频率 1.0 的全天精确规则，时间可在保存后再调整。 */
-function AddTalkFrequencyRuleButton({ detail }: { detail: ChatStreamDetail }) {
-  const queryClient = useQueryClient()
-  const { toast } = useToast()
-  const addMutation = useMutation({
-    mutationFn: () =>
-      updateChatStreamTalkFrequency(detail.session_id, {
-        active_group: detail.talk_frequency.active_group,
-        previous_time: null,
-        time: '00:00-23:59',
-        value: 1,
-      }),
-    onSuccess: (updatedDetail) => {
-      queryClient.setQueryData(['chat-stream-detail', detail.session_id], updatedDetail)
-      void queryClient.invalidateQueries({ queryKey: ['chat-streams'] })
-      toast({
-        title: '查看频率规则已新增',
-        description: '已写入当前聊天流的精确动态频率规则。',
-      })
-    },
-    onError: (error) => {
-      toast({
-        title: '新增查看频率规则失败',
-        description: error instanceof Error ? error.message : '请稍后重试',
-        variant: 'destructive',
-      })
-    },
-  })
-
-  return (
-    <Button
-      type="button"
-      size="sm"
-      variant="outline"
-      disabled={addMutation.isPending}
-      onClick={() => addMutation.mutate()}
     >
-      <Plus className="mr-2 h-3.5 w-3.5" />
-      {addMutation.isPending ? '新增中...' : '新增规则'}
-    </Button>
+      {timeline ? (
+        <>
+          <div className="min-w-0">
+            <TimeRangeTicks />
+            <TimeRangeTrack
+              range={range}
+              segments={segments}
+              disabled={busy || !draggableRange}
+              colorClassName={cn(
+                talkValueColor(value),
+                range && enabled ? 'opacity-85' : 'opacity-35'
+              )}
+              onChange={(next) => update({ time: formatTalkTimeRange(next) })}
+            />
+            <div className="text-muted-foreground relative mt-1 h-4 text-[11px]">
+              {range ? (
+                <>
+                  <span
+                    className="absolute top-0 font-mono tabular-nums"
+                    style={{ left: `${startLabelLeft}%`, transform: startLabelTransform }}
+                  >
+                    {formatTimelineMinute(range.start)}
+                  </span>
+                  <span
+                    className="absolute top-0 font-mono tabular-nums"
+                    style={{ left: `${endLabelLeft}%`, transform: endLabelTransform }}
+                  >
+                    {formatTimelineMinute(range.end)}
+                  </span>
+                </>
+              ) : (
+                <span className="font-mono tabular-nums">{time || '-'}</span>
+              )}
+            </div>
+          </div>
+          <div className="flex min-w-0 items-center gap-2">
+            <Slider
+              value={[value]}
+              disabled={busy}
+              min={0}
+              max={1}
+              step={0.01}
+              onValueChange={(values) => update({ value: values[0] })}
+              variant="value"
+              valueFormat="fixed-2"
+            />
+            <span className="w-12 text-right font-mono text-xs tabular-nums">
+              {value.toFixed(2)}
+            </span>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="space-y-2">
+            <Label className="text-xs">时间段</Label>
+            <Input
+              value={time}
+              placeholder="* 或 HH:MM-HH:MM"
+              onChange={(event) => update({ time: event.target.value })}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label className="text-xs">查看频率</Label>
+            <Input
+              type="number"
+              min={0}
+              max={1}
+              step={0.01}
+              value={value}
+              onChange={(event) =>
+                update({ value: clampTalkFrequencyValue(Number(event.target.value)) })
+              }
+            />
+          </div>
+        </>
+      )}
+      <div className="flex items-center justify-end gap-2">
+        <Switch
+          checked={enabled}
+          onCheckedChange={(enabled) => update({ enabled })}
+          aria-label="启用查看频率规则"
+        />
+        <Button type="button" size="sm" onClick={() => saveMutation.mutate()}>
+          {saveMutation.isPending ? '保存中...' : rule ? '保存' : '保存新增'}
+        </Button>
+        {rule ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="text-destructive hover:text-destructive h-8 w-8"
+            aria-label={`删除时间段 ${rule.time || '默认'} 的查看频率规则`}
+            onClick={() => deleteMutation.mutate(rule.time)}
+          >
+            <Trash2 className="h-4 w-4" />
+          </Button>
+        ) : (
+          <Button type="button" variant="ghost" size="sm" onClick={closeDraft}>
+            取消新增
+          </Button>
+        )}
+      </div>
+    </fieldset>
   )
 }
 
 function TalkFrequencyEditor({ detail }: { detail: ChatStreamDetail }) {
-  const exactRules = useMemo(() => getExactTalkRules(detail), [detail])
+  const exactRules = getExactTalkRules(detail)
   const [mode, setMode] = useState<TalkFrequencyEditMode>('timeline')
+  const [adding, setAdding] = useState(false)
+  const closeDraft = () => setAdding(false)
 
   return (
     <div className="bg-muted/10 space-y-3 rounded-md border p-3">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="text-sm font-medium">当前聊天流规则</div>
         <div className="flex shrink-0 items-center gap-2">
-          <AddTalkFrequencyRuleButton detail={detail} />
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={adding}
+            onClick={() => setAdding(true)}
+          >
+            <Plus className="mr-2 h-3.5 w-3.5" />
+            新增规则
+          </Button>
           <PillNav<TalkFrequencyEditMode>
             variant="segmented"
             size="xs"
@@ -611,27 +454,28 @@ function TalkFrequencyEditor({ detail }: { detail: ChatStreamDetail }) {
         </div>
       </div>
 
-      {mode === 'timeline' ? (
-        <TalkFrequencyTimelineEditor detail={detail} exactRules={exactRules} />
-      ) : (
-        <div className="space-y-3">
-          {exactRules.length === 0 ? (
-            <div className="text-muted-foreground rounded-md border border-dashed px-3 py-2 text-sm">
-              当前聊天流还没有专属查看频率规则。
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {exactRules.map((rule, index) => (
-                <TalkFrequencyRuleEditor
-                  key={`${rule.time}:${index}`}
-                  detail={detail}
-                  rule={rule}
-                />
-              ))}
-            </div>
-          )}
+      {mode === 'timeline' && (
+        <div className="text-muted-foreground hidden grid-cols-[minmax(12rem,1fr)_8rem_8rem] gap-3 px-3 text-[11px] xl:grid">
+          <div>时间轴</div>
+          <div>频率</div>
+          <div className="text-right">操作</div>
         </div>
       )}
+      {!adding && exactRules.length === 0 && (
+        <div className="text-muted-foreground rounded-md border border-dashed px-3 py-2 text-sm">
+          当前聊天流还没有专属查看频率规则。
+        </div>
+      )}
+      {adding && <TalkFrequencyRuleEditor detail={detail} mode={mode} closeDraft={closeDraft} />}
+      {exactRules.map((rule) => (
+        <TalkFrequencyRuleEditor
+          key={rule.time}
+          detail={detail}
+          mode={mode}
+          rule={rule}
+          closeDraft={closeDraft}
+        />
+      ))}
     </div>
   )
 }
@@ -726,7 +570,10 @@ function TalkFrequencySection({ detail }: { detail: ChatStreamDetail }) {
           ))
         )}
       </div>
-      <TalkFrequencyEditor detail={detail} />
+      <TalkFrequencyEditor
+        key={JSON.stringify([detail.session_id, detail.talk_frequency.active_group])}
+        detail={detail}
+      />
     </section>
   )
 }

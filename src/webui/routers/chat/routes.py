@@ -753,18 +753,20 @@ def _write_chat_talk_frequency_rule(chat_session: ChatSession, request: TalkFreq
         reply_timing_config = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
         groups = _read_talk_rule_groups(reply_timing_config, request.active_group)
         rules = get_active_talk_rule_group(groups).rules
-        replace_index: Optional[int] = None
-        fallback_index: Optional[int] = None
+        # 旧时间定位原规则，新时间只能用于检查冲突。
+        target_index: Optional[int] = None
         for index, rule in enumerate(rules):
             if not _is_same_talk_rule_target(rule, chat_session):
                 continue
-            if rule.time.strip() == normalized_time:
-                replace_index = index
-                break
-            if previous_time is not None and rule.time.strip() == previous_time:
-                fallback_index = index
-
-        target_index = replace_index if replace_index is not None else fallback_index
+            rule_time = rule.time.strip()
+            if rule_time == previous_time:
+                if target_index is not None:
+                    raise HTTPException(status_code=409, detail="原时间段存在多条规则，请先在配置页合并")
+                target_index = index
+            elif rule_time == normalized_time:
+                raise HTTPException(status_code=409, detail="该聊天流已存在同一时间段的规则，请选择其他时间段")
+        if previous_time is not None and target_index is None:
+            raise HTTPException(status_code=409, detail="原查看频率规则已变更，请刷新后重试")
         enabled = request.enabled
         if enabled is None:
             enabled = target_index is None or rules[target_index].enabled
@@ -1438,7 +1440,11 @@ def resolve_chat_target(
 def resolve_chat_targets(request: ChatTargetResolveBatchRequest) -> Dict[str, object]:
     """批量按配置目标解析真实聊天流，用于配置页即时校验。"""
 
-    return {"success": True, "results": _resolve_chat_targets(request.targets[:200])}
+    results: List[Dict[str, Any]] = []
+    batch_size = 200
+    for start in range(0, len(request.targets), batch_size):
+        results.extend(_resolve_chat_targets(request.targets[start : start + batch_size]))
+    return {"success": True, "results": results}
 
 
 @router.get("/sessions/{session_id}")

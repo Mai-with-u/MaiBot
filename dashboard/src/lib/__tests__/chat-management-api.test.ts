@@ -107,10 +107,17 @@ describe('resolveChatTargets', () => {
     })
   })
 
-  it('后端未返回 results 字段时回退为空数组', async () => {
-    postMock.mockResolvedValue({ success: true })
-
-    await expect(resolveChatTargets([])).resolves.toEqual([])
+  it('返回项不足时报告错误，不能把未查询的会话标为无效', async () => {
+    const targets = Array.from({ length: 201 }, (_, i) => ({
+      platform: 'qq',
+      item_id: String(i),
+      rule_type: 'group',
+    }))
+    postMock.mockResolvedValue({
+      success: true,
+      results: targets.slice(0, 200).map(() => ({ found: false, session: null })),
+    })
+    await expect(resolveChatTargets(targets)).rejects.toThrow('聊天流解析结果数量')
   })
 
   it('后端返回错误时向上抛出 ApiError', async () => {
@@ -136,8 +143,8 @@ describe('resolveChatTarget', () => {
     })
   })
 
-  it('结果为空时返回 found=false 且 session=null', async () => {
-    postMock.mockResolvedValue({ success: true, results: [] })
+  it('后端明确未找到时返回 found=false 且 session=null', async () => {
+    postMock.mockResolvedValue({ success: true, results: [{ found: false, session: null }] })
 
     await expect(resolveChatTarget('qq', '456', 'private')).resolves.toEqual({
       success: true,
