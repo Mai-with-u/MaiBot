@@ -215,13 +215,19 @@ class MessageUtils:
 
         MessageUtils.fill_reply_frequency_if_available(message)
         prepared_image_paths = MessageUtils.process_message_components_before_store(message.raw_message.components)
+        persisted_voices: List[VoiceComponent] = []
         with _DB_WRITE_THREAD_LOCK:
             with get_db_session() as session:
                 MessageUtils._persist_media_components(
-                    message.raw_message.components, session, prepared_image_paths
+                    message.raw_message.components,
+                    session,
+                    prepared_image_paths,
+                    persisted_voices=persisted_voices,
                 )
                 db_message = message.to_db_instance()
                 session.add(db_message)
+        for voice_component in persisted_voices:
+            voice_component.binary_data = b""
 
     @staticmethod
     async def store_message_to_db_async(message: "SessionMessage") -> None:
@@ -306,10 +312,34 @@ class MessageUtils:
             staged.replace(path)
 
     @staticmethod
+    def store_voice_component(component: VoiceComponent) -> None:
+        """将语音组件原件落盘并写入 BinaryData 索引，提交成功后清空内存字节。"""
+        if not component.binary_data:
+            return
+
+        from src.common.database.database import get_db_session
+
+        from .utils_file import FileUtils
+
+        voice_bytes = component.binary_data
+        MessageUtils._write_voice_file(voice_bytes)
+        with _DB_WRITE_THREAD_LOCK:
+            with get_db_session() as session:
+                digest = FileUtils.store_voice(session, voice_bytes)
+        component.binary_hash = digest
+        component.binary_data = b""
+
+    @staticmethod
+    async def store_voice_component_async(component: VoiceComponent) -> None:
+        """在工作线程中持久化语音组件并释放内存中的原始音频字节。"""
+        await asyncio.to_thread(MessageUtils.store_voice_component, component)
+
+    @staticmethod
     def _persist_media_components(
         components: List[StandardMessageComponents],
         session: Session,
         prepared_image_paths: Optional[Dict[int, Path]] = None,
+        persisted_voices: Optional[List[VoiceComponent]] = None,
     ) -> None:
         """保存消息及转发节点中的图片和语音原件。"""
         from src.common.database.database_model import Images, ImageType
@@ -322,10 +352,15 @@ class MessageUtils:
                 )
             elif isinstance(component, VoiceComponent) and component.binary_data:
                 component.binary_hash = FileUtils.store_voice(session, component.binary_data)
+                if persisted_voices is not None:
+                    persisted_voices.append(component)
             elif isinstance(component, ForwardNodeComponent):
                 for forward_component in component.forward_components:
                     MessageUtils._persist_media_components(
-                        forward_component.content, session, prepared_image_paths
+                        forward_component.content,
+                        session,
+                        prepared_image_paths,
+                        persisted_voices=persisted_voices,
                     )
 
     @staticmethod

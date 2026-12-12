@@ -483,6 +483,9 @@ class SessionMessage(MaiMessage):
     ) -> str:
         """处理语音组件。
 
+        先将语音原件落盘并写入索引，再释放内存中的原始字节，避免后续入库、
+        WebUI 播放或 `VoiceComponent.to_seg()` 丢失音频原件。
+
         Args:
             component: 语音组件。
             enable_voice_transcription: 是否同步执行语音转写。
@@ -490,21 +493,25 @@ class SessionMessage(MaiMessage):
         Returns:
             str: 语音组件对应的文本表示。
         """
+        from src.common.utils.utils_message import MessageUtils
+
+        voice_bytes = component.binary_data
+        if voice_bytes:
+            # 先持久化原件再丢弃内存字节；保存失败时上抛并保留原始字节。
+            await MessageUtils.store_voice_component_async(component)
+
         normalized_content = component.content.strip()
         if normalized_content:  # 先检查是否处理过
             component.content = normalized_content
-            component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
             return normalized_content
         if not enable_voice_transcription:
             component.content = "[语音消息]"
-            component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
             return component.content
         from src.common.utils.utils_voice import get_voice_text
 
-        text = await get_voice_text(component.binary_data)
+        text = await get_voice_text(voice_bytes)
         content = "[语音消息，转录失败]" if text is None else f"[语音: {text}]"
         component.content = content
-        component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
         return content
 
     async def process_reply_component(
