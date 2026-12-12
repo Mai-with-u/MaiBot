@@ -219,25 +219,19 @@ class JargonLearner:
         prompt_template.add_context("chat_str", readable_message)
         prompt = await prompt_manager.render_prompt(prompt_template)
 
-        try:
-            learning_messages = self._build_multi_learning_messages(source_items, prompt)
-            generation_result = await jargon_learn_model.generate_response_with_context(
-                lambda _client: learning_messages,
-                session_id=learning_session_id,
-            )
-            self._log_learning_context_preview(
-                learning_messages,
-                session_id=learning_session_id,
-                source_message_count=len(source_items),
-                source_type="trimmed_history",
-                generation_result=generation_result,
-            )
-            response = generation_result.response
-        except Exception as e:
-            logger.error(f"学习黑话失败: {e}")
-            if learned_contents is not None:
-                raise
-            return False
+        learning_messages = self._build_multi_learning_messages(source_items, prompt)
+        generation_result = await jargon_learn_model.generate_response_with_context(
+            lambda _client: learning_messages,
+            session_id=learning_session_id,
+        )
+        self._log_learning_context_preview(
+            learning_messages,
+            session_id=learning_session_id,
+            source_message_count=len(source_items),
+            source_type="trimmed_history",
+            generation_result=generation_result,
+        )
+        response = generation_result.response
 
         jargon_entries = parse_jargon_response(response)
         cached_jargon_entries = self._check_cached_jargons_in_messages(source_items, jargon_miner)

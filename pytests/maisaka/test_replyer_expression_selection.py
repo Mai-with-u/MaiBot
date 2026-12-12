@@ -10,7 +10,8 @@ from src.chat.replyer.maisaka_expression_selector import (
     expression_vector_index,
 )
 from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator, maisaka_expression_selector
-from src.config.config import global_config
+from src.common.utils.utils_config import ExpressionConfigUtils
+from src.config.config import global_config, model_config
 from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
 
 
@@ -45,9 +46,9 @@ async def test_expression_mode_controls_vector_and_llm_calls(monkeypatch, fine: 
         for index in range(12)
     ]
     monkeypatch.setattr(global_config.expression, "use_vector_expression", fine)
-    monkeypatch.setattr(selector, "_can_use_expressions", lambda session_id: True)
+    monkeypatch.setattr(ExpressionConfigUtils, "get_expression_config_for_chat", lambda _: (True, True))
     monkeypatch.setattr(selector, "_load_all_expression_candidates", lambda session_id: candidates)
-    monkeypatch.setattr(selector, "_has_embedding_model_configured", lambda: True)
+    monkeypatch.setattr(model_config.model_task_config.embedding, "model_list", ["embedding"])
     update_activity = Mock()
     monkeypatch.setattr(selector, "_update_last_active_time", update_activity)
     vector_select = AsyncMock(return_value=candidates[:8])
@@ -58,7 +59,7 @@ async def test_expression_mode_controls_vector_and_llm_calls(monkeypatch, fine: 
 
     runtime = SimpleNamespace(has_hook_handlers=lambda _name: True, invoke_hook=invoke_hook)
     monkeypatch.setattr(selector, "_get_runtime_manager", lambda: runtime)
-    runner = AsyncMock(return_value='{"selected_ids":[1]}')
+    runner = AsyncMock(return_value='{"selected_ids":[1,2,3,4,5,6]}')
 
     result = await selector.select_for_reply(
         session_id="test-session", chat_history=[], reply_message=None,
@@ -68,7 +69,7 @@ async def test_expression_mode_controls_vector_and_llm_calls(monkeypatch, fine: 
     if fine:
         vector_select.assert_awaited_once()
         runner.assert_awaited_once()
-        assert result.selected_expression_ids == [1]
+        assert result.selected_expression_ids == [1, 2, 3, 4, 5]
     else:
         vector_select.assert_not_awaited()
         runner.assert_not_awaited()
@@ -76,6 +77,52 @@ async def test_expression_mode_controls_vector_and_llm_calls(monkeypatch, fine: 
         assert len(set(result.selected_expression_ids)) == len(result.selected_expression_ids)
     assert result.expression_habits
     assert update_activity.call_args.args[0] == result.selected_expression_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stage", ["config", "embedding", "vector", "runner", "malformed", "empty_pool", "empty_selection", "no_runner"]
+)
+async def test_fine_selection_never_injects_unselected_candidates(monkeypatch, stage: str) -> None:
+    selector = MaisakaExpressionSelector()
+    candidates = [{"id": i, "situation": "测试", "style": str(i), "count": 1} for i in range(50)]
+    config = Mock(return_value=(True, True))
+    vector = AsyncMock(return_value=candidates)
+    runner = AsyncMock(return_value="{}" if stage == "malformed" else '{"selected_ids":[]}')
+    update_activity = Mock()
+    monkeypatch.setattr(global_config.expression, "use_vector_expression", True)
+    monkeypatch.setattr(ExpressionConfigUtils, "get_expression_config_for_chat", config)
+    monkeypatch.setattr(
+        model_config.model_task_config.embedding, "model_list", [] if stage == "embedding" else ["embedding"]
+    )
+    monkeypatch.setattr(selector, "_load_all_expression_candidates", lambda _: candidates)
+    monkeypatch.setattr(selector, "_get_runtime_manager", lambda: SimpleNamespace(has_hook_handlers=lambda _: False))
+    monkeypatch.setattr(selector, "_update_last_active_time", update_activity)
+    monkeypatch.setattr(expression_vector_index, "select_candidates", vector)
+    operations = {"config": config, "vector": vector, "runner": runner}
+    if stage in operations:
+        operations[stage].side_effect = TimeoutError(stage)
+    if stage == "empty_pool":
+        vector.return_value = []
+
+    selection = selector.select_for_reply(
+        session_id="test-session",
+        chat_history=[],
+        reply_message=None,
+        reply_reason="测试",
+        sub_agent_runner=None if stage == "no_runner" else runner,
+    )
+    if stage in operations:
+        with pytest.raises(TimeoutError, match=stage):
+            await selection
+    elif stage in {"embedding", "malformed"}:
+        with pytest.raises(ValueError, match="embedding" if stage == "embedding" else "selected_ids"):
+            await selection
+    else:
+        assert await selection == MaisakaExpressionSelectionResult()
+    if stage not in {"runner", "empty_selection", "malformed"}:
+        runner.assert_not_awaited()
+    update_activity.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -93,7 +140,7 @@ async def test_expression_hooks_respect_limit_and_only_clean_new_styles(
     ]
     monkeypatch.setattr("src.chat.replyer.maisaka_expression_selector.get_db_session", lambda **_: session)
     monkeypatch.setattr(selector, "_resolve_expression_group_scope", lambda _: (set(), True))
-    monkeypatch.setattr(selector, "_can_use_expressions", lambda _: True)
+    monkeypatch.setattr(ExpressionConfigUtils, "get_expression_config_for_chat", lambda _: (True, True))
     monkeypatch.setattr(selector, "_sample_legacy_expression_candidates", lambda candidates: candidates)
     monkeypatch.setattr(selector, "_record_selected_activity", AsyncMock())
     monkeypatch.setattr(global_config.expression, "use_vector_expression", False)

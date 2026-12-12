@@ -26,7 +26,7 @@ from src.chat.replyer.expression_vector_index import (
     resolve_project_path,
 )
 from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
-from src.common.database.database_model import Expression
+from src.common.database.database_model import Expression, ModifiedBy
 from src.common.database.jargon_snapshots import read_jargons
 from src.learners import expression_learner, expression_review_store, jargon_learner
 from src.learners.weighted_sampling import weighted_sample
@@ -50,6 +50,57 @@ def test_learning_limits_are_independent_and_release_on_failure() -> None:
         raise RuntimeError("批次失败")
     with expressions.acquire("a", 1) as retry:
         assert retry is None
+
+
+@pytest.mark.asyncio
+async def test_learning_failure_propagates_without_output_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    for module, model in (
+        (expression_learner, expression_learner.express_learn_model),
+        (jargon_learner, jargon_learner.jargon_learn_model),
+    ):
+        monkeypatch.setattr(module, "prompt_manager", Mock(render_prompt=AsyncMock(return_value="学习")))
+        monkeypatch.setattr(model, "generate_response_with_context", AsyncMock(side_effect=TimeoutError("学习超时")))
+    expressions = expression_learner.ExpressionLearner("a")
+    jargons = jargon_learner.JargonLearner("a")
+    monkeypatch.setattr(expressions, "_prepare_learning_messages", lambda messages: messages)
+    monkeypatch.setattr(expressions, "_build_multi_learning_messages", AsyncMock(return_value=[1, 2, 3]))
+    monkeypatch.setattr(jargons, "_build_multi_learning_messages", Mock())
+    with pytest.raises(TimeoutError, match="学习超时"):
+        await expressions._run_learning_batch([Mock()], learning_session_id="a")
+    with pytest.raises(TimeoutError, match="学习超时"):
+        await jargons._run_learning_batch([Mock()], learning_session_id="a", jargon_miner=Mock())
+
+
+def test_batch_reuses_expression_content_and_indexes_each_row_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.tables["expressions"].create(engine)
+    monkeypatch.setattr(expression_learner, "get_db_session", sessionmaker(engine, class_=Session).begin)
+    monkeypatch.setattr(expression_learner.global_config.expression, "use_vector_expression", True)
+    with Session(engine) as session:
+        session.add(Expression(session_id="a", situation="甲", style="风格", content_list='["甲", "乙"]', count=2))
+        session.commit()
+    codec = Mock(wraps=json)
+    monkeypatch.setattr(expression_learner, "json", codec)
+    learner = expression_learner.ExpressionLearner("a")
+    items = learner._commit_learned_expressions(
+        "a",
+        [("乙", "风格", False, None)] * 19
+        + [("甲", "风格", True, ModifiedBy.AI), ("丙", "风格", False, None), ("丙", "风格", False, None)],
+    )
+    codec.loads.assert_called_once()
+    assert codec.dumps.call_count == 2
+    assert len({item.id for item in items}) == len(items) == 2
+    assert {item.situation: (item.count, item.checked, item.modified_by) for item in items} == {
+        "甲": (22, True, "AI"),
+        "丙": (2, False, ""),
+    }
+    with Session(engine) as session:
+        rows = session.exec(select(Expression)).all()
+        assert {row.situation: json.loads(row.content_list) for row in rows} == {
+            "甲": ["甲"] + ["乙"] * 20 + ["甲"],
+            "丙": ["丙", "丙"],
+        }
+    engine.dispose()
 
 
 @pytest.mark.asyncio
