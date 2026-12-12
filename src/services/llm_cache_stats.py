@@ -3,18 +3,21 @@
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from html import escape
 from math import erf, sqrt
 from pathlib import Path
 from queue import Full, Queue
 from threading import Lock, RLock, Thread
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Mapping, Tuple
 
+import asyncio
 import hashlib
 import json
 import time
 import uuid
 
+from src.common.data_models.llm_service_data_models import LLMResponseResult
 from src.common.logger import get_logger
 
 logger = get_logger("llm_cache_stats")
@@ -34,6 +37,9 @@ PROMPT_POOL_KEY_LIMIT = 32
 DYNAMIC_DIFF_PATH_LIMIT = 128
 PROMPT_FINGERPRINT_PREFIX_CHARS = 4096
 CACHE_STATS_QUEUE_MAX = 32
+CACHE_STATS_BINARY_KEYS = frozenset({"base64", "encrypted_content", "image_base64", "thought_signature"})
+CACHE_STATS_LARGE_BASE64_BYTES = 64 * 1024
+_BASE64_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-")
 CACHE_STATS_DIR = Path("logs") / "llm_cache_stats"
 REPORT_FILE_NAME = "report.html"
 SESSION_REPORT_FILE_NAME = "sessions.html"
@@ -191,16 +197,6 @@ _store = _LLMCacheStatsStore()
 _cache_stats_queue: Queue[Dict[str, Any]] = Queue(maxsize=CACHE_STATS_QUEUE_MAX)
 _cache_stats_worker_lock = Lock()
 _cache_stats_worker_started = False
-
-
-def _is_llm_cache_stats_enabled() -> bool:
-    """读取调试配置，默认关闭 LLM prompt cache 统计。"""
-
-    try:
-        from src.config.config import global_config
-        return bool(global_config.debug.enable_llm_cache_stats)
-    except Exception:
-        return False
 
 
 def _normalize_request_type(request_type: str) -> str:
@@ -1331,45 +1327,131 @@ def _write_report(stats_snapshot: List[Dict[str, int | str | float]]) -> None:
         logger.warning(f"写入 LLM prompt cache HTML 报告失败: {exc}")
 
 
-def record_llm_cache_usage(
+def _summarize_wire_binary_for_cache_stats(
+    value: str | bytes,
     *,
-    task_name: str,
-    request_type: str,
-    model_name: str,
-    session_id: str = "",
-    prompt_tokens: int,
-    prompt_cache_hit_tokens: int,
-    prompt_cache_miss_tokens: int,
-    prompt_text: str | None = None,
+    media_type: str = "",
+) -> Dict[str, Any]:
+    """将 wire payload 中的二进制或 Base64 内容压缩为稳定摘要。"""
+
+    raw_bytes = value.encode("utf-8") if isinstance(value, str) else value
+    payload: Dict[str, Any] = {
+        "type": "omitted_binary",
+        "size_bytes": len(raw_bytes),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+    }
+    if isinstance(value, str):
+        payload["encoded_chars"] = len(value)
+    if media_type:
+        payload["media_type"] = media_type
+    return payload
+
+
+def _sanitize_wire_value_for_cache_stats(
+    value: Any,
+    *,
+    key: str = "",
+) -> Any:
+    """保留 wire 请求结构，同时移除不适合进入 prompt cache 统计池的大块数据。"""
+
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, Enum):
+        return _sanitize_wire_value_for_cache_stats(value.value, key=key)
+    if isinstance(value, bytes):
+        return _summarize_wire_binary_for_cache_stats(value)
+    if isinstance(value, str):
+        normalized_value = value.strip()
+        if normalized_value.startswith("data:") and ";base64," in normalized_value:
+            header, encoded_value = normalized_value.split(",", maxsplit=1)
+            media_type = header.removeprefix("data:").split(";", maxsplit=1)[0]
+            return _summarize_wire_binary_for_cache_stats(
+                encoded_value,
+                media_type=media_type,
+            )
+        normalized_key = key.strip().lower().replace("-", "_")
+        if normalized_key in CACHE_STATS_BINARY_KEYS:
+            return _summarize_wire_binary_for_cache_stats(value)
+        if _is_large_base64_text(normalized_value):
+            return _redacted_base64(value)
+        return value
+    if isinstance(value, Mapping):
+        if value.get("type") == "base64" and "data" in value:
+            redacted: Dict[str, Any] = {}
+            for item_key, item_value in value.items():
+                item_name = str(item_key)
+                if item_name == "data" and isinstance(item_value, str):
+                    redacted[item_name] = _redacted_base64(item_value)
+                    continue
+                redacted[item_name] = _sanitize_wire_value_for_cache_stats(item_value, key=item_name)
+            return redacted
+        return {
+            str(item_key): _sanitize_wire_value_for_cache_stats(item_value, key=str(item_key))
+            for item_key, item_value in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_wire_value_for_cache_stats(item, key=key) for item in value]
+
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        return _sanitize_wire_value_for_cache_stats(model_dump(exclude_none=True), key=key)
+    return {
+        "type": "wire_object",
+        "class": f"{value.__class__.__module__}.{value.__class__.__qualname__}",
+    }
+
+
+def _is_large_base64_text(value: str) -> bool:
+    if len(value) * 3 // 4 <= CACHE_STATS_LARGE_BASE64_BYTES:
+        return False
+    return bool(value) and all(character in _BASE64_ALPHABET for character in value)
+
+
+def _redacted_base64(value: str) -> str:
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return f"<redacted_base64:sha256:{digest}>"
+
+
+def _serialize_wire_request(result: LLMResponseResult) -> str:
+    return json.dumps(
+        {
+            "wire_protocol": result.wire_protocol,
+            "request": _sanitize_wire_value_for_cache_stats(result.request_wire_payload),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
+async def record_llm_cache_usage(
+    result: LLMResponseResult, task_name: str, request_type: str, session_id: str
 ) -> None:
-    """Record one LLM prompt cache usage event."""
+    """只统计实际发送的请求，缺少请求载荷时只记录用量。"""
+    from src.config.config import global_config
 
-    if not _is_llm_cache_stats_enabled():
+    if not global_config.debug.enable_llm_cache_stats or task_name not in FOCUSED_TASK_NAMES:
         return
-
-    normalized_task_name = str(task_name or "").strip()
-    if normalized_task_name not in FOCUSED_TASK_NAMES:
-        return
-
     normalized_request_type = _normalize_request_type(request_type)
     if normalized_request_type in EXCLUDED_REQUEST_TYPES:
         return
 
-    normalized_model_name = _normalize_model_name(model_name)
-    normalized_session_id = _normalize_session_id(session_id)
-    normalized_prompt_tokens = max(int(prompt_tokens or 0), 0)
+    prompt_text = None
+    if result.request_wire_payload is not None:
+        prompt_text = await asyncio.to_thread(_serialize_wire_request, result)
+
+    normalized_prompt_tokens = max(result.prompt_tokens, 0)
     hit_tokens, miss_tokens, has_cache_report = _normalize_cache_tokens(
         prompt_tokens=normalized_prompt_tokens,
-        prompt_cache_hit_tokens=prompt_cache_hit_tokens,
-        prompt_cache_miss_tokens=prompt_cache_miss_tokens,
+        prompt_cache_hit_tokens=result.prompt_cache_hit_tokens,
+        prompt_cache_miss_tokens=result.prompt_cache_miss_tokens,
     )
 
     _enqueue_cache_stats_event(
         {
-            "task_name": normalized_task_name,
+            "task_name": task_name,
             "request_type": normalized_request_type,
-            "model_name": normalized_model_name,
-            "session_id": normalized_session_id,
+            "model_name": _normalize_model_name(result.model_name),
+            "session_id": _normalize_session_id(session_id),
             "prompt_tokens": normalized_prompt_tokens,
             "hit_tokens": hit_tokens,
             "miss_tokens": miss_tokens,

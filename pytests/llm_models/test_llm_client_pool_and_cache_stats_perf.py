@@ -1,7 +1,7 @@
 """LLM 客户端连接池关闭、缓存统计短路与图片限额先截断。"""
 
 from io import BytesIO
-from typing import Any, List, cast
+from typing import Any, Dict, List, cast
 
 import asyncio
 import base64
@@ -26,6 +26,7 @@ from src.llm_models.payload_content.context_item import (
     UserMessageItem,
 )
 from src.llm_models.utils_model import LLMOrchestrator
+from src.services import llm_cache_stats
 from src.services.llm_service import LLMServiceClient
 
 
@@ -85,6 +86,7 @@ class _Orchestrator:
     def __init__(self, result: LLMResponseResult) -> None:
         self.result = result
         self.context_factory_calls = 0
+        self.context_factory = None
 
     async def generate_response_async(self, **kwargs: Any) -> LLMResponseResult:
         del kwargs
@@ -92,6 +94,7 @@ class _Orchestrator:
 
     async def generate_response_with_context_async(self, **kwargs: Any) -> LLMResponseResult:
         context_factory = kwargs["context_factory"]
+        self.context_factory = context_factory
         produced = context_factory(object())
         if inspect.isawaitable(produced):
             await produced
@@ -148,36 +151,45 @@ async def _wait_until(predicate: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_disabled_cache_stats_skip_prompt_and_wire_serialization(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(global_config.debug, "enable_llm_cache_stats", False)
-    calls: list[str] = []
+@pytest.mark.parametrize("with_wire", [True, False])
+async def test_stats_use_the_actual_request_and_preserve_factory(
+    monkeypatch: pytest.MonkeyPatch, with_wire: bool
+) -> None:
+    monkeypatch.setattr(global_config.debug, "enable_llm_cache_stats", True)
+    events: List[Dict[str, Any]] = []
+    monkeypatch.setattr(llm_cache_stats, "_enqueue_cache_stats_event", events.append)
+    wire = {"messages": ["实际发送"]} if with_wire else None
+    client, orchestrator = _service_client(
+        LLMResponseResult(model_name="demo", prompt_tokens=7, wire_protocol="test", request_wire_payload=wire)
+    )
 
-    def track_prompt(cls: type[LLMServiceClient], **kwargs: Any) -> str:
-        del cls, kwargs
-        calls.append("prompt")
-        return "{}"
+    def factory(_: object) -> List[ContextItem]:
+        return [ContextItemBuilder().add_text_content("原始上下文").build()]
 
-    def track_wire(cls: type[LLMServiceClient], value: Any, *, key: str = "") -> Any:
-        del cls, key
-        calls.append("wire")
-        return value
+    await client.generate_response("原始提示词")
+    await client.generate_response_with_context(factory, session_id="other")
+    await client.generate_response_for_image("看图", _png((8, 8), "red"), "png")
+    assert orchestrator.context_factory is factory
+    assert orchestrator.context_factory_calls == 1
+    assert [event["session_id"] for event in events] == ["session", "other", "session"]
+    for event in events:
+        assert event["prompt_tokens"] == 7
+        if with_wire:
+            assert json.loads(event["prompt_text"]) == {"wire_protocol": "test", "request": wire}
+        else:
+            assert event["prompt_text"] is None
 
-    monkeypatch.setattr(LLMServiceClient, "_build_cache_stats_prompt_text", classmethod(track_prompt))
-    monkeypatch.setattr(LLMServiceClient, "_sanitize_wire_value_for_cache_stats", classmethod(track_wire))
-    if hasattr(LLMServiceClient, "_serialize_request_wire_payload"):
-        monkeypatch.setattr(
-            LLMServiceClient,
-            "_serialize_request_wire_payload",
-            classmethod(track_wire),
-        )
 
-    real_sha256 = hashlib.sha256
-
-    def track_sha256(data: bytes) -> Any:
-        calls.append("sha256")
-        return real_sha256(data)
-
-    monkeypatch.setattr("src.services.llm_service.hashlib.sha256", track_sha256)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "enabled,task,kind", [(False, "replyer", "chat"), (True, "vlm", "chat"), (True, "planner", "reply.effect_judge")]
+)
+async def test_excluded_cache_stats_skip_serialization(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, task: str, kind: str
+) -> None:
+    monkeypatch.setattr(global_config.debug, "enable_llm_cache_stats", enabled)
+    monkeypatch.setattr(llm_cache_stats, "_serialize_wire_request", lambda _: pytest.fail("不应序列化请求"))
+    monkeypatch.setattr(llm_cache_stats, "_enqueue_cache_stats_event", lambda _: pytest.fail("不应统计此请求"))
 
     result = LLMResponseResult(
         model_name="demo",
@@ -190,6 +202,8 @@ async def test_disabled_cache_stats_skip_prompt_and_wire_serialization(monkeypat
         },
     )
     client, orchestrator = _service_client(result)
+    client.task_name = task
+    client.request_type = kind
 
     await client.generate_response("你好")
 
@@ -201,7 +215,6 @@ async def test_disabled_cache_stats_skip_prompt_and_wire_serialization(monkeypat
     await client.generate_response_for_image("看图", _png((8, 8), "red"), "png")
 
     assert orchestrator.context_factory_calls == 1
-    assert calls == []
 
 
 def test_sanitize_redacts_anthropic_base64_data_field() -> None:
@@ -223,7 +236,7 @@ def test_sanitize_redacts_anthropic_base64_data_field() -> None:
         ]
     }
 
-    sanitized = LLMServiceClient._sanitize_wire_value_for_cache_stats(payload)
+    sanitized = llm_cache_stats._sanitize_wire_value_for_cache_stats(payload)
     source = sanitized["messages"][0]["content"][0]["source"]
     digest = hashlib.sha256(image_data.encode("utf-8")).hexdigest()
 
