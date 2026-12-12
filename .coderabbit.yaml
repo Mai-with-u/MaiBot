@@ -11,6 +11,22 @@ reviews:
   review_status: true
   commit_status: true
   collapse_walkthrough: false
+  suggested_labels: true
+  auto_apply_labels: true
+  labeling_instructions:
+    - label: "enhancement"
+      instructions: "当 PR 新增功能、扩展配置能力、优化性能或改进现有能力时添加（通常对应 feat/perf 类改动）。"
+    - label: "BUG"
+      instructions: "当 PR 修复缺陷、崩溃、竞态条件、数据错误或回归问题时添加（通常对应 fix 类改动）。"
+    - label: "重构请求"
+      instructions: "当 PR 以代码结构重构、模块拆分或清理技术债为主且不改变核心外部行为时添加（通常对应 refactor 类改动）。"
+    - label: "documentation"
+      instructions: "当 PR 新增或更新文档、README、架构说明或使用指南时添加（如 docs/ 或 Markdown 文件改动）。"
+  mutually_exclusive_groups:
+    change_type:
+      - "enhancement"
+      - "BUG"
+      - "重构请求"
   auto_review:
     enabled: true
     drafts: false

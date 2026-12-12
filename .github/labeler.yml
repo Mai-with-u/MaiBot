@@ -1,13 +1,62 @@
-# 按变更目录自动为 PR 贴模块标签（actions/labeler@v5 格式）
+# 按变更目录自动为 PR 贴模块标签（actions/labeler@v7 格式）
 
 area:maisaka:
   - changed-files:
       - any-glob-to-any-file:
           - src/maisaka/**
           - src/chat/**
-          - src/llm_models/**
+          - src/learners/**
+          - src/person_info/**
+          - src/emoji_system/**
+          - src/web_search/**
           - pytests/maisaka/**
+          - pytests/web_search/**
+          - pytests/test_heartflow_and_session_lru.py
+          - pytests/test_jargon_and_expression_perf.py
+          - pytests/test_emoji_and_image_perf.py
+          - pytests/test_person_*.py
+
+area:agent:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/agent/**
+          - src/webui/routers/agent.py
+          - pytests/test_agent_*.py
+          - pytests/agent_test_helpers.py
+
+area:provider:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/llm_models/**
           - pytests/llm_models/**
+          - pytests/test_gemini_*.py
+
+area:platform:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/platform_io/**
+          - pytests/platform_io/**
+
+area:core:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/core/**
+          - src/config/**
+          - src/common/**
+          - src/services/**
+          - src/host/**
+          - src/manager/**
+          - src/cli/**
+          - src/files/**
+          - src/mcp_module/**
+          - src/main.py
+          - src/runtime.py
+          - pytests/core/**
+          - pytests/config_test/**
+          - pytests/common/**
+          - pytests/services/**
+          - pytests/test_host_*.py
+          - pytests/test_startup_*.py
 
 area:webui:
   - changed-files:
@@ -38,6 +87,7 @@ area:pet:
       - any-glob-to-any-file:
           - src/desktop_pet/**
           - pet-clients/**
+          - pytests/test_desktop_pet*.py
 
 area:i18n:
   - changed-files:
@@ -46,11 +96,14 @@ area:i18n:
           - locales/**
           - dashboard/src/i18n/**
           - crowdin.yml
+          - scripts/i18n_*.py
+          - pytests/i18n_test/**
 
 area:ci:
   - changed-files:
       - any-glob-to-any-file:
           - .github/**
+          - .coderabbit.yaml
           - Dockerfile
           - docker-compose.yml
           - pyproject.toml
