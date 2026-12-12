@@ -152,6 +152,20 @@ fn recording_waits_for_release_and_stays_suspended_after_candidate() {
 }
 
 #[test]
+fn recording_review_stays_suspended_until_save_succeeds_or_user_cancels() {
+    let previous = bindings(&[J], &[], &[]);
+    let mut m = Matcher::new(previous.clone()).unwrap();
+    m.begin_recording();
+    assert_eq!(events(&mut m, &[37, -37]), [Event::Candidate(Ok(vec![K]))]);
+    m.rebind(bindings(&[K], &[], &[])).unwrap();
+    assert!(events(&mut m, &[37, -37]).is_empty());
+    m.rebind(previous).unwrap();
+    assert!(events(&mut m, &[36, -36]).is_empty());
+    m.cancel_recording();
+    assert_eq!(events(&mut m, &[36, -36]), [Event::Action(GAME_MODE)]);
+}
+
+#[test]
 fn recording_returns_actual_overlap_not_union_or_sequence() {
     let mut m = Matcher::new(default_bindings()).unwrap();
     m.begin_recording();

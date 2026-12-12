@@ -30,7 +30,10 @@
 
   function render() {
     mode.setAttribute('aria-checked', String(snapshot?.gameMode === true));
-    mode.disabled = reset.disabled = !snapshot || busy || recording !== null;
+    const unavailable = !!snapshot?.shortcutError;
+    document.querySelector('#shortcut-status').textContent = snapshot?.shortcutError || '';
+    mode.disabled = !snapshot || busy || recording !== null;
+    reset.disabled = mode.disabled || unavailable;
     for (const [action, row] of rows) {
       const editing = recording === action;
       const keys = editing ? candidate : snapshot?.bindings[action];
@@ -47,7 +50,7 @@
       for (const button of row.querySelectorAll('button')) {
         const op = button.dataset.op;
         button.hidden = editing !== (op === 'confirm' || op === 'cancel');
-        button.disabled = busy || !snapshot || (recording !== null && !editing)
+        button.disabled = unavailable || busy || !snapshot || (recording !== null && !editing)
           || (op === 'confirm' && !candidate?.length) || (op === 'clear' && !keys?.length);
       }
     }

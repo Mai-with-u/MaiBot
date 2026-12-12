@@ -641,7 +641,10 @@ impl PetWindowController {
                 return Ok(());
             }
         }
+        // The bounds and anchor are already committed. A repeated skin notification
+        // may be identical, so let the normal placement worker retry on failure.
         self.place()
+            .inspect_err(|_| self.dirty.store(true, Ordering::Release))
     }
 
     pub fn region(&self, rects: Vec<HitRect>, scale: f64) -> WindowResult<()> {

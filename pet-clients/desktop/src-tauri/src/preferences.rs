@@ -27,7 +27,7 @@ impl Preferences {
         Ok(prefs)
     }
 
-    fn view(&self) -> Value {
+    fn view(&self, shortcut_error: Option<&String>) -> Value {
         let bindings: serde_json::Map<String, Value> = shortcuts::ACTIONS
             .into_iter()
             .map(|action| {
@@ -41,13 +41,28 @@ impl Preferences {
                 (action.to_string(), Value::Array(keys))
             })
             .collect();
-        json!({"gameMode":self.game_mode,"bindings":bindings})
+        json!({"gameMode":self.game_mode,"bindings":bindings,"shortcutError":shortcut_error})
     }
 }
 
 struct Controls {
     menu: CheckMenuItem<Wry>,
-    shortcuts: ShortcutService,
+    shortcuts: Result<ShortcutService, String>,
+}
+
+fn shortcut_status(
+    result: Result<ShortcutService, String>,
+    directory: &std::path::Path,
+) -> Result<ShortcutService, String> {
+    result.map_err(|cause| {
+        let message = format!("快捷键服务不可用：{cause}");
+        report(&message);
+        // Release builds have no console. Keep only the last initialization error, never keystrokes.
+        match std::fs::write(directory.join("shortcuts.log"), &message) {
+            Ok(()) => message,
+            Err(e) => format!("{message}；写入快捷键日志失败：{e}"),
+        }
+    })
 }
 
 pub(super) static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -91,10 +106,11 @@ pub(super) fn install(app: &tauri::App) -> Result<(MenuItem<Wry>, CheckMenuItem<
                 }
             }
         },
-    )?;
+    );
+    let directory = app.state::<Shared>().lock().unwrap().directory.clone();
     app.manage(Controls {
         menu: menu.clone(),
-        shortcuts: service,
+        shortcuts: shortcut_status(service, &directory),
     });
     Ok((open, menu))
 }
@@ -119,8 +135,10 @@ fn open(app: &AppHandle) -> Result<(), String> {
             let handle = app.clone();
             window.on_window_event(move |event| {
                 if matches!(event, tauri::WindowEvent::Destroyed) {
-                    if let Err(e) = handle.state::<Controls>().shortcuts.cancel_recording() {
-                        report(e);
+                    if let Ok(service) = &handle.state::<Controls>().shortcuts {
+                        if let Err(e) = service.cancel_recording() {
+                            report(e);
+                        }
                     }
                 }
             });
@@ -136,17 +154,21 @@ pub(super) fn game_mode(app: &AppHandle) -> Result<bool, String> {
 }
 
 pub(super) fn set_panel_open(app: &AppHandle, open: bool) -> Result<(), String> {
-    app.state::<Controls>().shortcuts.set_panel_open(open)
+    match &app.state::<Controls>().shortcuts {
+        Ok(service) => service.set_panel_open(open),
+        Err(_) => Ok(()), // No shortcuts to suspend while typing.
+    }
 }
 
 async fn update(app: &AppHandle, method: &str, args: &[Value]) -> Reply {
     let _guard = CHANGES.lock().await;
     let controls = app.state::<Controls>();
+    let shortcuts = || controls.shortcuts.as_ref().map_err(Clone::clone);
     let mut prefs = current(app)?;
     match method {
         "get" => (),
-        "begin_record" => controls.shortcuts.begin_recording()?,
-        "cancel_record" => controls.shortcuts.cancel_recording()?,
+        "begin_record" => shortcuts()?.begin_recording()?,
+        "cancel_record" => shortcuts()?.cancel_recording()?,
         "toggle_mode" | "game_mode" => {
             let enabled = if method == "toggle_mode" {
                 !prefs.game_mode
@@ -180,6 +202,7 @@ async fn update(app: &AppHandle, method: &str, args: &[Value]) -> Reply {
             }
         }
         "bind" | "reset" => {
+            let service = shortcuts()?;
             if method == "reset" {
                 prefs.bindings = shortcuts::default_bindings();
             } else {
@@ -190,14 +213,20 @@ async fn update(app: &AppHandle, method: &str, args: &[Value]) -> Reply {
                 let keys = serde_json::from_value(args.get(1).ok_or("缺少按键")?.clone())
                     .map_err(error)?;
                 prefs.bindings.insert(action.into(), keys);
-                shortcuts::validate_bindings(&prefs.bindings)?;
             }
-            write_settings(app, Some(serde_json::to_value(&prefs).map_err(error)?)).await?;
-            controls.shortcuts.rebind(prefs.bindings.clone())?;
+            let value = serde_json::to_value(&prefs).map_err(error)?;
+            service.rebind(prefs.bindings.clone())?;
+            if let Err(save) = write_settings(app, Some(value)).await {
+                service
+                    .rebind(current(app)?.bindings)
+                    .map_err(|restore| format!("{save}；恢复快捷键失败：{restore}"))?;
+                return Err(save);
+            }
+            service.cancel_recording()?;
         }
         _ => return Err("未知设置操作".into()),
     }
-    let view = prefs.view();
+    let view = prefs.view(controls.shortcuts.as_ref().err());
     if matches!(method, "toggle_mode" | "game_mode" | "bind" | "reset") {
         if let Some(window) = app.get_webview_window("settings") {
             notify(&window, "desktop-preferences", &view)?;
@@ -228,6 +257,7 @@ pub(super) async fn preferences_call(
         }
         let _guard = CHANGES.lock().await;
         let app = window.app_handle();
+        let mut restore_on_failure = None;
         if game_mode(app)? {
             let pet = app
                 .state::<Shared>()
@@ -236,12 +266,19 @@ pub(super) async fn preferences_call(
                 .pet
                 .clone()
                 .ok_or("桌宠已关闭")?;
-            pet.set_game_mode(!active)?;
+            if pet.set_game_mode(!active)? && active {
+                restore_on_failure = Some(pet);
+            }
         }
         if active {
             // Reactivating the top-level HWND alone can leave WebView2 without keyboard input.
-            window.set_focus().map_err(error)?;
-            window.as_ref().set_focus().map_err(error)?;
+            if let Err(focus) = window.set_focus().and_then(|_| window.as_ref().set_focus()) {
+                if let Some(pet) = restore_on_failure {
+                    pet.set_game_mode(true)
+                        .map_err(|restore| format!("{focus}；恢复游戏模式失败：{restore}"))?;
+                }
+                return Err(error(focus));
+            }
         }
         return Ok(Value::Null);
     }
@@ -311,6 +348,23 @@ pub(super) fn dispatch(app: AppHandle, action: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shortcut_initialization_failure_is_visible_and_logged() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let status = shortcut_status(Err("no keyboard target".into()), &dir);
+        let log = dir.join("shortcuts.log");
+        let message = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let prefs = Preferences::read(&json!({"clients":{}})).unwrap();
+        let view = prefs.view(status.as_ref().err());
+        assert!(message.contains("no keyboard target"));
+        assert_eq!(view["shortcutError"], message);
+        assert_eq!(view["gameMode"], false);
+        assert_eq!(view["bindings"]["chat"].as_array().unwrap().len(), 3);
+    }
+
     #[test]
     fn panel_defaults_preserve_custom_and_cleared_bindings() {
         let prefs = Preferences::read(&json!({"desktopPreferences":{"gameMode":true,

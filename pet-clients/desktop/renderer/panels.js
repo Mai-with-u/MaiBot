@@ -2,6 +2,10 @@
 window.installPetPanels = ({stage, reposition, open, unavailable}) => {
   const bridge = window.desktopPetBridge;
   let anchor, temporary = false;
+  const report = action => error => console.error(`桌宠${action}失败：`, error);
+  window.addEventListener('desktop-game-mode', ({detail}) => {
+    if (!detail) temporary = false;
+  });
   function layout() {
     if (!anchor) return;
     const {x, y} = anchor;
@@ -28,7 +32,7 @@ window.installPetPanels = ({stage, reposition, open, unavailable}) => {
     const pet = document.getElementById('pet');
     const left = 130 - pet.offsetLeft;
     const top = pet.offsetHeight + parseFloat(getComputedStyle(pet).bottom);
-    void bridge.skinBounds(left, pet.offsetWidth - left, top);
+    bridge.skinBounds(left, pet.offsetWidth - left, top).catch(report('同步皮肤边界'));
     layout();
   });
   window.addEventListener('resize', layout);
@@ -38,17 +42,22 @@ window.installPetPanels = ({stage, reposition, open, unavailable}) => {
       unavailable();
       return;
     }
-    await bridge.panelInput(true);
+    try {
+      await bridge.panelInput(true);
+    } catch (error) {
+      report('开启面板输入')(error);
+      return;
+    }
     temporary = stage.hasAttribute('data-game-mode');
     stage.inert = false;
     open(mode);
   });
   return mode => {
     const active = mode !== 'idle' && mode !== 'menu';
-    void bridge.panelOpen(active);
+    bridge.panelOpen(active).catch(report('同步面板状态'));
     if (active || !temporary) return;
     temporary = false;
     stage.inert = stage.hasAttribute('data-game-mode');
-    void bridge.panelInput(false);
+    bridge.panelInput(false).catch(report('恢复游戏模式穿透'));
   };
 };

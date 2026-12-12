@@ -128,8 +128,16 @@ impl Matcher {
     pub(crate) fn rebind(&mut self, bindings: Bindings) -> Result<(), String> {
         self.chords = Self::new(bindings)?.chords;
         self.reset_round();
-        self.recording = Recording::Off;
+        // A failed save leaves the settings page reviewing its candidate.
+        // Keep actions suspended until the caller confirms the save or cancels.
+        if self.collecting() {
+            self.recording = Recording::Off;
+        }
         Ok(())
+    }
+
+    pub(crate) fn has_bindings(&self) -> bool {
+        self.chords.iter().any(|chord| !chord.is_empty())
     }
 
     fn reset_round(&mut self) {
@@ -165,9 +173,13 @@ impl Matcher {
         !matches!(self.recording, Recording::Off | Recording::Review)
     }
 
-    pub(crate) fn input_failed(&mut self) -> Option<Event> {
+    pub(crate) fn clear_pressed(&mut self) {
         self.held.clear();
         self.reset_round();
+    }
+
+    pub(crate) fn input_failed(&mut self) -> Option<Event> {
+        self.clear_pressed();
         if !self.collecting() {
             return None;
         }

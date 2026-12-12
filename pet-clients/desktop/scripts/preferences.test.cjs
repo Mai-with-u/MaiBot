@@ -110,6 +110,23 @@ test('orange sprout: a delayed native region covers the next fish-hug frames and
   assert.deepEqual(result, {clipped: 0, marginHits: 0, oldOnly: true});
 });
 
+test('packaged settings: unavailable shortcuts preserve bindings and game mode', async t => {
+  const page = await pageFor(t);
+  await page.goto(url('settings/settings.html'));
+  await page.waitForFunction(() => !!window.resolveRead);
+  await page.evaluate(() => {
+    snapshot.shortcutError = '键盘注册失败';
+    resolveRead(snapshot);
+  });
+  assert.match(await page.locator('#shortcut-status').innerText(), /键盘注册失败/);
+  assert.equal(await page.locator('#reset').isDisabled(), true);
+  assert.equal(await page.locator('#bindings button:enabled').count(), 0);
+  assert.equal(await page.locator('[data-action="gameMode"] kbd').innerText(), 'G');
+  await page.locator('#mode').click();
+  assert.equal(await page.locator('#mode').isChecked(), true);
+  assert.equal(await page.locator('#reset').isDisabled(), true);
+});
+
 test('packaged settings: snapshots, recording, errors, cancel, clear and reset', async t => {
   const page = await pageFor(t);
   await page.goto(url('settings/settings.html'));
@@ -196,6 +213,33 @@ test('panel layout: skin changes report canvas extents relative to the grip, not
     return calls.filter(c => c.method === 'skin_bounds').map(c => c.args);
   });
   assert.deepEqual(bounds, [[110, 110, 264], [95, 125, 180], [75, 75, 131]]);
+});
+
+test('panel shortcuts: a failed input request keeps game mode inert and reports the error', async t => {
+  const page = await panelPage(t, true);
+  await page.evaluate(() => {
+    const {invoke} = window.__TAURI_INTERNALS__;
+    window.__TAURI_INTERNALS__.invoke = async (command, payload) => {
+      if (payload.method === 'panel_input') throw Error('focus failed');
+      return invoke(command, payload);
+    };
+  });
+  const reported = page.waitForEvent('console', msg => msg.type() === 'error' && msg.text().includes('focus failed'));
+  await notify(page, 'desktop-panel', 'chat');
+  assert.match((await reported).text(), /开启面板输入/);
+  assert.equal(await page.locator('#stage').evaluate(el => el.inert), true);
+  assert.equal(await page.locator('#stage').getAttribute('data-mode'), 'idle');
+});
+
+test('panel shortcuts: disabling game mode ends temporary input without restoring pass-through', async t => {
+  const page = await panelPage(t, true);
+  await notify(page, 'desktop-panel', 'chat');
+  await page.locator('#chat-input').waitFor();
+  await notify(page, 'desktop-game-mode', false);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.querySelector('#stage').dataset.mode === 'idle');
+  assert.deepEqual(await page.evaluate(() => calls.filter(c => c.method === 'panel_input').map(c => c.args)), [[true]]);
+  assert.equal(await page.locator('#stage').evaluate(el => el.inert), false);
 });
 
 test('panel shortcuts: focus, drafts, completed todos, exploration and temporary game input', async t => {

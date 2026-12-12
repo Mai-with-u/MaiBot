@@ -31,7 +31,13 @@ async function settingsSmoke(app, request, dir, body) {
     assert.equal((await request({op:'sample'})).exStyle, original.exStyle);
     console.log('Failed settings write preserved game mode and native styles.');
   } finally { await fs.rmdir(blocked); }
+  const clear = settings.locator('[data-op="clear"]');
+  assert.equal(await clear.count(), 6);
+  for (const button of await clear.all()) await button.click();
+  await settings.locator('#bindings kbd').first().waitFor({state:'detached'});
   const row = settings.locator('[data-action="visibility"]');
+  await row.locator('[data-op="edit"]').click();
+  await row.locator('[data-op="cancel"]').click();
   await row.locator('[data-op="edit"]').click();
   await settings.waitForFunction(() => !document.querySelector('[data-action="visibility"] [data-op="cancel"]').disabled);
   await chord(keys, title);
@@ -42,7 +48,7 @@ async function settingsSmoke(app, request, dir, body) {
   await row.locator('[data-op="edit"]').waitFor();
   const saved = JSON.parse(await fs.readFile(path.join(dir,'settings','settings.json'), 'utf8'));
   assert.deepEqual(saved.desktopPreferences.bindings.visibility, [0x24,0x25]);
-  console.log('Settings: Ctrl+Alt+F9 opened; native J+K recording confirmed and saved.');
+  console.log('Settings: Ctrl+Alt+F9 opened; cleared all bindings, cancelled, then recorded and saved J+K.');
   await chord([0xa4,0x73], title); // Alt+F4 closes only the verified settings HWND.
   const start = await request({op:'focusGame'});
   assert.ok(start.focused && start.petVisible);
@@ -181,19 +187,30 @@ async function run() {
           const savedAnchor = async () => Object.values(JSON.parse(await fs.readFile(file, 'utf8')).clients)[0].anchor;
           const previous = await savedAnchor();
           const events = [];
+          let received, timer;
+          const pair = new Promise(resolve => { received = resolve; });
           const capture = raw => {
             const event = JSON.parse(raw);
-            if (['drag_started', 'drag_ended'].includes(event.type)) events.push(event);
+            if (!['drag_started', 'drag_ended'].includes(event.type)) return;
+            events.push(event);
+            if (events.length === 2) received();
           };
-          host.connection.ws.on('message', capture);
+          const socket = host.connection.ws;
+          socket.on('message', capture);
           try {
             const hidden = await request({op:'dragPanel', body:await box('#builtin-pet'), hideKey:visibilityKey});
             assert.equal(hidden.petVisible, false);
             assert.notDeepEqual(await savedAnchor(), previous, 'hide must save the new anchor');
+            await Promise.race([pair, new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`Missing drag events: ${JSON.stringify(events)}`)), 3000);
+            })]);
             assert.deepEqual(events.map(event => event.type), ['drag_started', 'drag_ended']);
             assert.equal(events[0].gesture_id, events[1].gesture_id);
             console.log('Hide while dragging saved the anchor and delivered paired drag events.');
-          } finally { host.connection.ws.off('message', capture); }
+          } finally {
+            clearTimeout(timer);
+            socket.off('message', capture);
+          }
         }
         await request({op:'focusGame'});
       }

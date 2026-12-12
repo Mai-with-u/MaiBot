@@ -45,5 +45,6 @@ kbd { max-width: 100%; overflow-wrap: anywhere; padding: 1px 5px; border: 1px so
 .controls button[data-op=confirm] { color: var(--accent); }
 .error { grid-column: 1 / -1; margin-top: 4px; color: light-dark(#aa2e22, #ffaea4); overflow-wrap: anywhere; font-size: 12px; }
 .error:empty, [hidden] { display: none; }
+.key-note { margin: 4px 0 8px; color: var(--muted); font-size: 12px; }
 @media (max-width: 340px) { main { padding: 12px; } .binding { grid-template-columns: 1fr auto; } .keys { grid-column: 1; } .controls { grid-column: 2; grid-row: 1 / 3; } }
 @media (forced-colors: active) { #mode[aria-checked=true] { background: Highlight; } #mode::after { background: ButtonText; forced-color-adjust: none; } }

@@ -120,13 +120,33 @@ fn foreground_process_keeps_keyboard_input() {
         let count = fired.clone();
         let scan = MapVirtualKeyW(u32::from(VK_F23.0), MAPVK_VK_TO_VSC_EX) as u16;
         let service = ShortcutService::start(
-            Bindings::from([("gameMode".into(), vec![scan])]),
+            Bindings::new(),
             move |_| {
                 count.fetch_add(1, Ordering::Relaxed);
             },
             |_| {},
         )
         .unwrap();
+        assert_eq!(keyboard_registration().unwrap(), original);
+        service.begin_recording().unwrap();
+        assert!(keyboard_registration()
+            .unwrap()
+            .dwFlags
+            .contains(RIDEV_INPUTSINK));
+        service.cancel_recording().unwrap();
+        assert_eq!(keyboard_registration().unwrap(), original);
+        let bindings = Bindings::from([("gameMode".into(), vec![scan])]);
+        service.rebind(bindings.clone()).unwrap();
+        assert!(keyboard_registration()
+            .unwrap()
+            .dwFlags
+            .contains(RIDEV_INPUTSINK));
+        service
+            .rebind(Bindings::from([("gameMode".into(), vec![])]))
+            .unwrap();
+        assert_eq!(keyboard_registration().unwrap(), original);
+        service.begin_recording().unwrap();
+        service.rebind(bindings).unwrap();
         assert_eq!(
             keyboard_registration().unwrap(),
             RAWINPUTDEVICE {

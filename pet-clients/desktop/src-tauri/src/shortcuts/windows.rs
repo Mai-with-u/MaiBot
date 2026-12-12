@@ -36,22 +36,58 @@ pub fn key_label(code: u16) -> String {
     }
 }
 
-type Shared = Arc<Mutex<Result<Matcher, String>>>;
+struct Keyboard {
+    matcher: Matcher,
+    devices: HashSet<(usize, u16)>,
+    original_flags: RAWINPUTDEVICE_FLAGS,
+    hwnd: usize,
+    active: bool,
+}
+
+impl Keyboard {
+    fn set_active(&mut self, active: bool) -> Result<(), String> {
+        if active == self.active {
+            return Ok(());
+        }
+        let mut registration = keyboard_registration()?;
+        let flags = |enabled| {
+            if enabled {
+                self.original_flags | RIDEV_INPUTSINK
+            } else {
+                self.original_flags
+            }
+        };
+        // Never replace a registration subsequently changed by the host.
+        if registration.hwndTarget.0 as usize != self.hwnd
+            || registration.dwFlags | RIDEV_DEVNOTIFY != flags(self.active)
+        {
+            return Err("桌宠键盘注册已被更改".into());
+        }
+        registration.dwFlags = flags(active);
+        unsafe { RegisterRawInputDevices(&[registration], size_of::<RAWINPUTDEVICE>() as u32) }
+            .map_err(|e| format!("更新后台快捷键注册失败：{e}"))?;
+        self.active = active;
+        self.devices.clear();
+        self.matcher.clear_pressed();
+        Ok(())
+    }
+}
+
+type Shared = Arc<Mutex<Result<Keyboard, String>>>;
 
 // This data (including the HWND) never leaves its owner thread. The subclass
 // carries no borrowed Rust pointers across the Win32 boundary.
 struct Listener {
-    matcher: Shared,
-    previous: RAWINPUTDEVICE,
+    state: Shared,
+    hwnd: HWND,
     stop_message: u32,
     action: Box<dyn Fn(&'static str)>,
     candidate: Box<dyn Fn(RecordingCandidate)>,
-    devices: RefCell<HashSet<(usize, u16)>>,
 }
 thread_local! { static LISTENER: RefCell<Option<Rc<Listener>>> = const { RefCell::new(None) }; }
 
 pub struct ShortcutService {
-    matcher: Shared,
+    state: Shared,
     // An opaque destination for SendNotifyMessageW, never dereferenced.
     hwnd: usize,
     stop_message: u32,
@@ -93,7 +129,7 @@ impl ShortcutService {
         on_action: impl Fn(&'static str) + Send + Sync + 'static,
         on_candidate: impl Fn(RecordingCandidate) + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        let matcher = Arc::new(Mutex::new(Ok(Matcher::new(bindings)?)));
+        let matcher = Matcher::new(bindings)?;
         let mut previous = keyboard_registration()?;
         // Tao 0.37 registers keyboards with DEVNOTIFY. Windows can omit this
         // flag on readback; preserve hotplug notifications on start and stop.
@@ -112,23 +148,17 @@ impl ShortcutService {
                 Error::from_thread()
             ));
         }
-        let listener = Rc::new(Listener {
-            matcher: matcher.clone(),
-            previous,
-            stop_message,
-            action: Box::new(on_action),
-            candidate: Box::new(on_candidate),
-            devices: RefCell::default(),
-        });
+        let mut keyboard = Keyboard {
+            matcher,
+            devices: HashSet::new(),
+            original_flags: previous.dwFlags,
+            hwnd: hwnd.0 as usize,
+            active: false,
+        };
         if !unsafe { SetWindowSubclass(hwnd, Some(observe), stop_message as usize, 0) }.as_bool() {
             return Err("Cannot observe the Tao keyboard window".into());
         }
-        if let Err(e) = unsafe {
-            RegisterRawInputDevices(
-                &[listener.registration()],
-                size_of::<RAWINPUTDEVICE>() as u32,
-            )
-        } {
+        if let Err(e) = keyboard.set_active(keyboard.matcher.has_bindings()) {
             unsafe { RemoveWindowSubclass(hwnd, Some(observe), stop_message as usize) }
                 .ok()
                 .map_err(|rollback| {
@@ -136,36 +166,50 @@ impl ShortcutService {
                 })?;
             return Err(format!("Register background keyboard: {e}"));
         }
+        let state = Arc::new(Mutex::new(Ok(keyboard)));
+        let listener = Rc::new(Listener {
+            state: state.clone(),
+            hwnd,
+            stop_message,
+            action: Box::new(on_action),
+            candidate: Box::new(on_candidate),
+        });
         LISTENER.with_borrow_mut(|s| *s = Some(listener));
         Ok(Self {
-            matcher,
+            state,
             hwnd: hwnd.0 as usize,
             stop_message,
         })
     }
 
-    fn update(&self, f: impl FnOnce(&mut Matcher) -> Result<(), String>) -> Result<(), String> {
-        let mut m = self.matcher.lock().expect("shortcut matcher poisoned");
-        f(m.as_mut().map_err(|e| e.clone())?)
+    fn update(&self, f: impl FnOnce(&mut Keyboard) -> Result<(), String>) -> Result<(), String> {
+        let mut state = self.state.lock().expect("shortcut matcher poisoned");
+        f(state.as_mut().map_err(|e| e.clone())?)
     }
     pub fn rebind(&self, bindings: Bindings) -> Result<(), String> {
-        self.update(|m| m.rebind(bindings))
+        self.update(|keyboard| {
+            super::validate_bindings(&bindings)?;
+            keyboard.set_active(bindings.values().any(|keys| !keys.is_empty()))?;
+            keyboard.matcher.rebind(bindings)
+        })
     }
     pub fn set_panel_open(&self, open: bool) -> Result<(), String> {
-        self.update(|m| {
-            m.set_panel_open(open);
+        self.update(|keyboard| {
+            keyboard.matcher.set_panel_open(open);
             Ok(())
         })
     }
     pub fn begin_recording(&self) -> Result<(), String> {
-        self.update(|m| {
-            m.begin_recording();
+        self.update(|keyboard| {
+            keyboard.set_active(true)?;
+            keyboard.matcher.begin_recording();
             Ok(())
         })
     }
     pub fn cancel_recording(&self) -> Result<(), String> {
-        self.update(|m| {
-            m.cancel_recording();
+        self.update(|keyboard| {
+            keyboard.set_active(keyboard.matcher.has_bindings())?;
+            keyboard.matcher.cancel_recording();
             Ok(())
         })
     }
@@ -173,9 +217,15 @@ impl ShortcutService {
 
 impl Drop for ShortcutService {
     fn drop(&mut self) {
-        *self.matcher.lock().expect("shortcut matcher poisoned") =
-            Err("Global shortcuts stopped".into());
-        let token = Arc::as_ptr(&self.matcher) as usize;
+        let mut state = self.state.lock().expect("shortcut matcher poisoned");
+        if let Ok(keyboard) = state.as_mut() {
+            if let Err(error) = keyboard.set_active(false) {
+                eprintln!("Restore Tao keyboard registration: {error}");
+            }
+        }
+        *state = Err("Global shortcuts stopped".into());
+        drop(state);
+        let token = Arc::as_ptr(&self.state) as usize;
         if let Err(e) = unsafe {
             SendNotifyMessageW(
                 HWND(self.hwnd as _),
@@ -193,56 +243,45 @@ impl Drop for ShortcutService {
 }
 
 impl Listener {
-    fn registration(&self) -> RAWINPUTDEVICE {
-        RAWINPUTDEVICE {
-            dwFlags: self.previous.dwFlags | RIDEV_INPUTSINK,
-            ..self.previous
-        }
-    }
-    fn detach(&self, destroying: bool) {
-        let hwnd = self.previous.hwndTarget;
+    fn detach(&self) {
         LISTENER.with_borrow_mut(|s| s.take());
         unsafe {
-            if !destroying {
-                // Don't overwrite a registration subsequently changed by the host.
-                match keyboard_registration() {
-                    Ok(current)
-                        if {
-                            current.dwFlags | RIDEV_DEVNOTIFY == self.registration().dwFlags
-                                && current.hwndTarget == hwnd
-                        } =>
-                    {
-                        if let Err(e) = RegisterRawInputDevices(
-                            &[self.previous],
-                            size_of::<RAWINPUTDEVICE>() as u32,
-                        ) {
-                            eprintln!("Restore Tao keyboard registration: {e}");
-                        }
-                    }
-                    Err(e) => eprintln!("{e}"),
-                    _ => (),
-                }
-            }
-            if !RemoveWindowSubclass(hwnd, Some(observe), self.stop_message as usize).as_bool() {
+            if !RemoveWindowSubclass(self.hwnd, Some(observe), self.stop_message as usize).as_bool()
+            {
                 eprintln!("Cannot remove Tao keyboard observer");
             }
         }
-        *self.matcher.lock().expect("shortcut matcher poisoned") =
+        *self.state.lock().expect("shortcut matcher poisoned") =
             Err("Global shortcut window closed".into());
     }
 
     fn raw_input(&self, lp: LPARAM) -> Option<Event> {
-        let mut state = self.matcher.lock().expect("shortcut matcher poisoned");
-        let m = state.as_mut().ok()?;
+        let mut state = self.state.lock().expect("shortcut matcher poisoned");
+        let keyboard = state.as_mut().ok()?;
+        if !keyboard.active {
+            return None;
+        }
+        let event = Self::process_key(keyboard, lp)?;
+        if matches!(event, Event::Candidate(_)) && !keyboard.matcher.has_bindings() {
+            if let Err(error) = keyboard.set_active(false) {
+                eprintln!("{error}");
+                return Some(Event::Candidate(Err("结束后台按键录制失败，请取消录制")));
+            }
+        }
+        Some(event)
+    }
+
+    fn process_key(keyboard: &mut Keyboard, lp: LPARAM) -> Option<Event> {
+        let m = &mut keyboard.matcher;
+        let devices = &mut keyboard.devices;
         let (device, key, down) = match read_key(lp) {
             Ok(edge) => edge?,
             Err(error) => {
                 eprintln!("{error}");
-                self.devices.borrow_mut().clear();
+                devices.clear();
                 return m.input_failed();
             }
         };
-        let mut devices = self.devices.borrow_mut();
         if down {
             if !devices.insert((device, key)) {
                 return None;
@@ -253,7 +292,9 @@ impl Listener {
         m.input(key, down)
     }
     fn remove_device(&self, device: usize) {
-        let mut devices = self.devices.borrow_mut();
+        let mut state = self.state.lock().expect("shortcut matcher poisoned");
+        let Ok(keyboard) = state.as_mut() else { return };
+        let devices = &mut keyboard.devices;
         let mut lost = Vec::new();
         devices.retain(|&(d, k)| {
             if d == device {
@@ -262,14 +303,7 @@ impl Listener {
             d != device
         });
         lost.retain(|key| !devices.iter().any(|&(_, k)| k == *key));
-        if let Ok(m) = self
-            .matcher
-            .lock()
-            .expect("shortcut matcher poisoned")
-            .as_mut()
-        {
-            m.forget_keys(&lost);
-        }
+        keyboard.matcher.forget_keys(&lost);
     }
     fn deliver(&self, event: Event) {
         match event {
@@ -309,11 +343,11 @@ unsafe extern "system" fn observe(
                 WM_INPUT_DEVICE_CHANGE if wp.0 == GIDC_REMOVAL as usize => {
                     listener.remove_device(lp.0 as usize)
                 }
-                WM_NCDESTROY => listener.detach(true),
+                WM_NCDESTROY => listener.detach(),
                 m if m == listener.stop_message
-                    && wp.0 == Arc::as_ptr(&listener.matcher) as usize =>
+                    && wp.0 == Arc::as_ptr(&listener.state) as usize =>
                 {
-                    listener.detach(false)
+                    listener.detach()
                 }
                 _ => (),
             }
