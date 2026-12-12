@@ -59,7 +59,6 @@ from .base_client import (
     GenerationTrace,
     RequestTraceContext,
     ResponseRequest,
-    UsageRecord,
     UsageTuple,
     client_registry,
 )
@@ -465,7 +464,7 @@ def _parse_completed_response(
 
     usage_record = _extract_usage_record(_get_value(response, "usage"))
     if request.trace_context is not None and usage_record is not None:
-        request.trace_context.record_attempt_usage(usage_record)
+        request.trace_context.reported_usage = usage_record
     status = str(_get_value(response, "status", "") or "")
     if status in {"failed", "incomplete", "cancelled"}:
         details = _get_value(response, "error") or _get_value(response, "incomplete_details") or status
@@ -675,7 +674,7 @@ async def _consume_response_stream(
                 failed_response = _get_value(event, "response")
                 usage_record = _extract_usage_record(_get_value(failed_response, "usage"))
                 if trace_context is not None and usage_record is not None:
-                    trace_context.record_attempt_usage(usage_record)
+                    trace_context.reported_usage = usage_record
                 details = _get_value(failed_response, "error") or _get_value(
                     failed_response,
                     "incomplete_details",
@@ -797,8 +796,6 @@ class OpenAIResponsesClient(OpenaiClient):
                     f"response={response.raw_data.get('response_id', '')} "
                     f"calls={_format_native_tool_log(response.native_tool_calls)}"
                 )
-            if usage_record is not None:
-                response.usage = UsageRecord.from_tuple(model_info, usage_record)
             response.wire_protocol = "responses"
             response.request_wire_payload = {
                 "extra_body": extra_body or None,
@@ -806,7 +803,7 @@ class OpenAIResponsesClient(OpenaiClient):
                 "text": text_config,
                 "tools": tools,
             }
-            return response
+            return self._attach_usage_record(response, model_info, usage_record)
         except (EmptyResponseException, RespParseException) as exc:
             await asyncio.to_thread(self._attach_failure_snapshot, exc, request, snapshot_provider_request)
             raise

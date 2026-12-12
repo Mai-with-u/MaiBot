@@ -93,7 +93,6 @@ from .base_client import (
     RequestTraceContext,
     ResponseRequest,
     SpeechAudio,
-    UsageRecord,
     UsageTuple,
     client_registry,
 )
@@ -1313,7 +1312,7 @@ async def _default_stream_response_handler(
             if event_usage is not None:
                 usage_record = event_usage
                 if trace_context is not None:
-                    trace_context.record_attempt_usage(usage_record)
+                    trace_context.reported_usage = usage_record
 
             if not getattr(event, "choices", None):
                 continue
@@ -1364,7 +1363,7 @@ def _default_normal_response_parser(
     """
     usage_record = _extract_usage_record(getattr(resp, "usage", None))
     if trace_context is not None and usage_record is not None:
-        trace_context.record_attempt_usage(usage_record)
+        trace_context.reported_usage = usage_record
     choices = getattr(resp, "choices", None)
     if not choices:
         raise EmptyResponseException(resp, "响应解析失败，choices 为空或缺失")
@@ -1972,14 +1971,12 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         else:
             usage_record = _extract_usage_record(getattr(raw_response, "usage", None))
             if request.trace_context is not None and usage_record is not None:
-                request.trace_context.record_attempt_usage(usage_record)
+                request.trace_context.reported_usage = usage_record
             if not raw_response.data:
                 wrapped_error = RespParseException(raw_response, "图片嵌入响应缺少 embeddings 数据")
             else:
                 response = APIResponse(embedding=raw_response.data[0].embedding, raw_data=raw_response)
-                if usage_record is not None:
-                    response.usage = UsageRecord.from_tuple(model_info, usage_record)
-                return response
+                return self._attach_usage_record(response, model_info, usage_record)
 
         snapshot_path = await asyncio.to_thread(
             save_failed_request_snapshot,
@@ -2067,9 +2064,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                         model_info.model_identifier,
                     ),
                 )
-                if parsed.usage is not None:
-                    response.usage = UsageRecord.from_tuple(model_info, parsed.usage)
-                return response
+                return self._attach_usage_record(response, model_info, parsed.usage)
 
         snapshot_path = await asyncio.to_thread(
             save_failed_request_snapshot,
@@ -2450,7 +2445,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
 
         usage_record = _extract_usage_record(getattr(raw_response, "usage", None))
         if request.trace_context is not None and usage_record is not None:
-            request.trace_context.record_attempt_usage(usage_record)
+            request.trace_context.reported_usage = usage_record
         if not raw_response.data:
             exc = RespParseException(raw_response, "嵌入响应解析失败，缺少 embeddings 数据。")
             snapshot_path = await asyncio.to_thread(
@@ -2624,7 +2619,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 )
             usage_record = _extract_transcription_usage(raw_response)
             if request.trace_context is not None and usage_record is not None:
-                request.trace_context.record_attempt_usage(usage_record)
+                request.trace_context.reported_usage = usage_record
         except APIConnectionError as exc:
             snapshot_path = await asyncio.to_thread(
                 save_failed_request_snapshot,

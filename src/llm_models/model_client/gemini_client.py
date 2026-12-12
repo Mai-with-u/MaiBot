@@ -438,7 +438,7 @@ def _extract_usage_record(
     # Gemini 不参与 Prompt 缓存用量探测。
     usage = (prompt_tokens, completion_tokens, total_tokens)
     if trace_context is not None:
-        trace_context.record_attempt_usage(usage)
+        trace_context.reported_usage = usage
     return usage
 
 

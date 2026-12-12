@@ -294,7 +294,7 @@ def _parse_response(
     try:
         usage_record = _extract_usage_record(response["usage"])
         if request.trace_context is not None:
-            request.trace_context.record_attempt_usage(usage_record)
+            request.trace_context.reported_usage = usage_record
         for block in response["content"]:
             kind = block["type"]
             meta = ContextItemMeta.create(logical_turn_id=request.logical_turn_id)
@@ -395,7 +395,7 @@ async def _collect_stream(
         if trace_context is not None and kind in {"message_start", "message_delta"}:
             usage = message["usage"]
             if "input_tokens" in usage and "output_tokens" in usage:
-                trace_context.record_attempt_usage(_extract_usage_record(usage))
+                trace_context.reported_usage = _extract_usage_record(usage)
     raise RespParseException(message="Anthropic Messages 响应流在 message_stop 前结束")
 
 

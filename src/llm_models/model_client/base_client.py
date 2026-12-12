@@ -263,7 +263,7 @@ class AttemptUsage:
 
     started_at: float
     time_cost: float
-    usage: UsageRecord | UsageTuple
+    usage: UsageRecord
 
 
 @dataclass(slots=True)
@@ -281,15 +281,18 @@ class RequestTraceContext:
     current_attempt_started_at: float = 0.0
     rate_limit_wait_seconds: float = 0.0
     generation_attempts: List[GenerationAttempt] = field(default_factory=list)
-    pending_usage: Dict[int, AttemptUsage] = field(default_factory=dict)
+    # 解析器只保留当前请求最后一次上报的累计值，流中断或解析失败时仍可计费。
+    reported_usage: UsageTuple | None = None
+    pending_usage: List[AttemptUsage] = field(default_factory=list)
 
-    def record_attempt_usage(self, usage: UsageRecord | UsageTuple, *, wait_seconds: float = 0.0) -> None:
-        """按尝试序号保留最新累计用量，解析失败也保留上一帧已上报的数据。"""
-        self.pending_usage[self.attempt] = AttemptUsage(
-            started_at=self.current_attempt_started_at,
-            time_cost=max(0.0, time.time() - self.current_attempt_started_at - wait_seconds),
-            usage=usage,
-        )
+    def finish_attempt_usage(self, model_info: ModelInfo, usage: UsageRecord | None, wait_seconds: float) -> None:
+        """每次调用只结算一次，成功时直接复用适配器生成的用量记录。"""
+        reported, self.reported_usage = self.reported_usage, None
+        if usage is None and reported is not None:
+            usage = UsageRecord.from_tuple(model_info, reported)
+        if usage is not None:
+            elapsed = max(0.0, time.time() - self.current_attempt_started_at - wait_seconds)
+            self.pending_usage.append(AttemptUsage(self.current_attempt_started_at, elapsed, usage))
 
     def replace_attempt_status(self, attempt_number: int, status: str) -> None:
         """更新指定 Provider 尝试的后续调度状态。"""

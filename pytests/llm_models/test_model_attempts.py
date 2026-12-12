@@ -15,8 +15,14 @@ import pytest
 from src.config.model_configs import APIProvider, ModelInfo, ReasoningParseMode, TaskConfig, ToolArgumentParseMode
 from src.llm_models import utils, utils_model
 from src.llm_models.exceptions import RespNotOkException, RespParseException
-from src.llm_models.model_client import anthropic_client, gemini_client, openai_responses_client
-from src.llm_models.model_client.base_client import APIResponse, RequestTraceContext, ResponseRequest, UsageRecord
+from src.llm_models.model_client import anthropic_client, base_client, gemini_client, openai_responses_client
+from src.llm_models.model_client.base_client import (
+    APIResponse,
+    EmbeddingRequest,
+    RequestTraceContext,
+    ResponseRequest,
+    UsageRecord,
+)
 from src.llm_models.model_client.openai_client import _default_normal_response_parser, _default_stream_response_handler
 from src.llm_models.payload_content.context_item import ContextItemBuilder, build_portable_output_items
 from src.llm_models.payload_content.tool_option import ToolOption
@@ -148,6 +154,38 @@ async def test_usage_of_invalid_text_tool_is_kept_on_retry(model_call: ModelCall
     assert [entry.kwargs["model_usage"].total_tokens for entry in record.call_args_list] == [110, 210]
     assert [entry.kwargs["session_id"] for entry in record.call_args_list] == ["override", "override"]
     assert orchestrator.model_usage["test-model"][0] == 320
+
+
+@pytest.mark.asyncio
+async def test_embedding_usage_excludes_wait_on_each_attempt(
+    model_call: ModelCall, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orchestrator, _, client, record = model_call
+    now = 1000.0
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(utils_model, "time", clock)
+    monkeypatch.setattr(base_client, "time", clock)
+    final_usage = UsageRecord("test-model", "provider", 12, 0, 12)
+
+    async def embed(request: EmbeddingRequest) -> APIResponse:
+        nonlocal now
+        trace = request.trace_context
+        assert trace is not None
+        trace.rate_limit_wait_seconds += 3
+        now += 5
+        if trace.attempt == 1:
+            trace.reported_usage = (10, 0, 10)
+            raise RespParseException(message="缺少向量")
+        trace.reported_usage = (12, 0, 12)
+        return APIResponse(embedding=[1.0], usage=final_usage)
+
+    client.get_embedding.side_effect = embed
+    await orchestrator.get_embedding("问题")
+    rows = [entry.kwargs for entry in record.call_args_list]
+    assert [row["model_usage"].total_tokens for row in rows] == [10, 12]
+    assert rows[1]["model_usage"] is final_usage
+    assert [row["request_started_at"].timestamp() for row in rows] == [1000, 1005]
+    assert [row["time_cost"] for row in rows] == [2, 2]
 
 
 @pytest.mark.asyncio

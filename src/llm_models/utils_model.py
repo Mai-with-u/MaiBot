@@ -45,7 +45,6 @@ from src.llm_models.model_client.base_client import (
     ImageEmbeddingRequest,
     RequestTraceContext,
     ResponseRequest,
-    UsageRecord,
     client_registry,
 )
 from src.llm_models.generation_diagnostics import sanitize_diagnostic_url
@@ -996,19 +995,22 @@ class LLMOrchestrator:
                 async with track_model_task_usage(
                     self.task_name, model_info.name, model_info.model_identifier, api_provider.name,
                 ):
-                    if isinstance(active_request, ResponseRequest):
-                        response = await client.get_response(active_request)
-                    elif isinstance(active_request, EmbeddingRequest):
-                        response = await client.get_embedding(active_request)
-                    elif isinstance(active_request, ImageEmbeddingRequest):
-                        response = await client.get_image_embedding(active_request)
-                    else:
-                        response = await client.get_audio_transcriptions(active_request)
-                    if trace_context is not None and response.usage is not None:
-                        trace_context.record_attempt_usage(
-                            response.usage,
-                            wait_seconds=trace_context.rate_limit_wait_seconds - previous_wait,
-                        )
+                    usage = None
+                    try:
+                        if isinstance(active_request, ResponseRequest):
+                            response = await client.get_response(active_request)
+                        elif isinstance(active_request, EmbeddingRequest):
+                            response = await client.get_embedding(active_request)
+                        elif isinstance(active_request, ImageEmbeddingRequest):
+                            response = await client.get_image_embedding(active_request)
+                        else:
+                            response = await client.get_audio_transcriptions(active_request)
+                        usage = response.usage
+                    finally:
+                        if trace_context is not None:
+                            trace_context.finish_attempt_usage(
+                                model_info, usage, trace_context.rate_limit_wait_seconds - previous_wait,
+                            )
                     if isinstance(active_request, ResponseRequest):
                         await asyncio.to_thread(normalize_text_tool_response, response, active_request)
                 self._record_success_generation_attempt(
@@ -1217,14 +1219,11 @@ class LLMOrchestrator:
         """逐次保存 Provider 上报的用量，包括输出校验失败后重试的请求。"""
         total_tokens = 0
         for attempt in attempts:
-            usage = attempt.usage
-            if isinstance(usage, tuple):
-                usage = UsageRecord.from_tuple(model_info, usage)
-            total_tokens += usage.total_tokens
+            total_tokens += attempt.usage.total_tokens
             llm_usage_recorder.record_usage_to_database(
                 request_started_at=datetime.fromtimestamp(attempt.started_at),
                 model_info=model_info,
-                model_usage=usage,
+                model_usage=attempt.usage,
                 user_id="system",
                 request_type=self.request_type,
                 task_name=self.task_name,
@@ -1277,8 +1276,7 @@ class LLMOrchestrator:
             # 计费写入置于模型超时范围外，数据库等待不能触发模型重发。
             trace_context = request.trace_context
             if trace_context is not None and trace_context.pending_usage:
-                attempts = list(trace_context.pending_usage.values())
-                trace_context.pending_usage.clear()
+                attempts, trace_context.pending_usage = trace_context.pending_usage, []
                 total_tokens = await asyncio.to_thread(
                     self._record_model_usage, request.model_info, trace_context.session_id, attempts,
                 )
