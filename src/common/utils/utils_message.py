@@ -421,27 +421,37 @@ class MessageUtils:
 
         with _DB_WRITE_THREAD_LOCK:
             with get_db_session() as session:
+                # 回送只携带临时 ID，须先确定唯一来源，再在该聊天流内处理平台 ID 和引用。
+                sources = session.exec(select(Messages).filter_by(message_id=normalized_old_message_id).limit(2)).all()
+                if not sources:
+                    return False
+                if len(sources) > 1:
+                    logger.warning(f"回填消息的临时 ID 不唯一: {normalized_old_message_id}")
+                    return False
+                source = sources[0]
+                if not source.session_id:
+                    logger.warning(f"回填消息缺少聊天流 ID: {normalized_old_message_id}")
+                    return False
+
                 existing_target = session.exec(
-                    select(Messages).filter_by(message_id=normalized_new_message_id).limit(1)
+                    select(Messages.id)
+                    .filter_by(session_id=source.session_id, message_id=normalized_new_message_id)
+                    .limit(1)
                 ).first()
                 if existing_target is not None:
                     logger.warning(
-                        "消息 ID 回填时发现真实 ID 已存在，已跳过更新: "
+                        f"消息 ID 回填时发现真实 ID 已存在: session_id={source.session_id} "
                         f"{normalized_old_message_id} -> {normalized_new_message_id}"
                     )
                     return False
 
-                source_messages = session.exec(select(Messages).filter_by(message_id=normalized_old_message_id)).all()
-                if not source_messages:
-                    return False
-
-                for source_message in source_messages:
-                    source_message.message_id = normalized_new_message_id
-                    session.add(source_message)
-
+                source.message_id = normalized_new_message_id
                 session.exec(
                     update(Messages)
-                    .where(col(Messages.reply_to) == normalized_old_message_id)
+                    .where(
+                        col(Messages.session_id) == source.session_id,
+                        col(Messages.reply_to) == normalized_old_message_id,
+                    )
                     .values(reply_to=normalized_new_message_id)
                 )
 

@@ -13,6 +13,7 @@ from copy import deepcopy
 from datetime import datetime
 from inspect import isawaitable
 from typing import Any, Dict, Iterator, List, Optional
+from uuid import uuid4
 
 import asyncio
 import base64
@@ -598,7 +599,8 @@ def _build_outbound_session_message(
         return None
 
     current_time = time.time()
-    message_id = f"send_api_{int(current_time * 1000)}"
+    # 适配器的异步回送可能只有临时 ID，同一毫秒发送的多条消息也要能独立定位。
+    message_id = f"send_api_{uuid4().hex}"
     anchor_message = reply_message.deepcopy() if reply_message is not None else None
 
     group_info: Optional[GroupInfo] = None

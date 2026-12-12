@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import json
 
@@ -44,7 +45,7 @@ def test_person_fact_resolve_target_person_for_private_chat(monkeypatch):
 
     message = SimpleNamespace(session=SimpleNamespace(platform="qq", user_id="123", group_id=""))
 
-    person = service._resolve_target_person(message)
+    person = service._resolve_target_person(message, [])
 
     assert person is not None
     assert person.person_id == "qq:123"
@@ -57,20 +58,21 @@ def test_person_fact_resolve_target_person_for_group_without_reply(monkeypatch):
             self.is_known = person_id in {"qq:user-1", "qq:user-2"}
 
     older_user_message = SimpleNamespace(
+        message_id="old",
+        processed_plain_text="较早的发言",
         platform="qq",
         user_id="user-1",
         message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="user-1")),
     )
     latest_user_message = SimpleNamespace(
+        message_id="new",
+        processed_plain_text="最近的发言",
         platform="qq",
         user_id="user-2",
         message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="user-2")),
     )
 
-    def fake_find_messages(**kwargs):
-        if kwargs.get("session_id") == "session-1":
-            return [older_user_message, latest_user_message]
-        return []
+    fake_find_messages = Mock(return_value=[older_user_message, latest_user_message])
 
     service = memory_flow_module.PersonFactWritebackService.__new__(memory_flow_module.PersonFactWritebackService)
     monkeypatch.setattr(memory_flow_module, "find_messages", fake_find_messages)
@@ -85,15 +87,18 @@ def test_person_fact_resolve_target_person_for_group_without_reply(monkeypatch):
         session=SimpleNamespace(platform="qq", user_id="bot-1", group_id="group-1", session_id="session-1"),
     )
 
-    person = service._resolve_target_person(message)
+    person, evidence = service._load_person_fact_inputs(message)
 
     assert person is not None
     assert person.person_id == "qq:user-2"
+    assert evidence.target_messages == [latest_user_message]
+    fake_find_messages.assert_called_once_with(session_id="session-1", before_time=20.0, limit=6, filter_bot=True)
 
 
 def test_person_fact_collect_user_evidence_keeps_latest_target_messages_without_reply(monkeypatch):
     class FakePerson:
         person_id = "qq:user-1"
+        is_known = True
 
     def make_message(message_id: str, user_id: str, text: str):
         return SimpleNamespace(
@@ -126,10 +131,10 @@ def test_person_fact_collect_user_evidence_keeps_latest_target_messages_without_
         session_id="session-1",
         timestamp=20.0,
         reply_to="",
-        session=SimpleNamespace(session_id="session-1"),
     )
 
-    evidence = service._collect_user_evidence(message, cast(memory_flow_module.Person, FakePerson()))
+    monkeypatch.setattr(memory_flow_module, "Person", lambda person_id: FakePerson())
+    _, evidence = service._load_person_fact_inputs(message)
 
     assert [item.message_id for item in evidence.target_messages] == ["user-1-b", "user-1-c", "user-1-d"]
     assert evidence.context_messages == messages
@@ -138,6 +143,7 @@ def test_person_fact_collect_user_evidence_keeps_latest_target_messages_without_
 def test_person_fact_reply_evidence_keeps_context_for_short_answer(monkeypatch):
     class FakePerson:
         person_id = "qq:user-1"
+        is_known = True
 
     def make_message(
         *,
@@ -194,10 +200,10 @@ def test_person_fact_reply_evidence_keeps_context_for_short_answer(monkeypatch):
         session_id="session-1",
         reply_to="user-answer",
         timestamp=12.0,
-        session=SimpleNamespace(session_id="session-1"),
     )
 
-    evidence = service._collect_user_evidence(reply_message, cast(memory_flow_module.Person, FakePerson()))
+    monkeypatch.setattr(memory_flow_module, "Person", lambda person_id: FakePerson())
+    _, evidence = service._load_person_fact_inputs(reply_message)
     evidence_text = service._format_user_evidence(evidence)
 
     assert evidence.target_messages == [user_answer]
@@ -219,7 +225,7 @@ async def test_person_fact_writeback_skips_bot_only_fact_without_user_evidence(m
         is_known = True
 
     service = memory_flow_module.PersonFactWritebackService.__new__(memory_flow_module.PersonFactWritebackService)
-    monkeypatch.setattr(service, "_resolve_target_person", lambda message: FakePerson())
+    monkeypatch.setattr(service, "_resolve_target_person", lambda message, users: FakePerson())
 
     async def fake_extract_facts(person, reply_text, user_evidence_text):
         del person, reply_text, user_evidence_text
@@ -236,6 +242,7 @@ async def test_person_fact_writeback_skips_bot_only_fact_without_user_evidence(m
     message = SimpleNamespace(
         processed_plain_text="我记得你喜欢辣椒。",
         session_id="session-1",
+        timestamp=20.0,
         reply_to="",
         session=SimpleNamespace(platform="qq", user_id="bot-1", group_id=""),
     )
@@ -264,7 +271,7 @@ async def test_person_fact_writeback_uses_resolved_person_id(monkeypatch):
     )
 
     service = memory_flow_module.PersonFactWritebackService.__new__(memory_flow_module.PersonFactWritebackService)
-    monkeypatch.setattr(service, "_resolve_target_person", lambda message: FakePerson())
+    monkeypatch.setattr(service, "_resolve_target_person", lambda message, users: FakePerson())
 
     async def fake_extract_facts(person, reply_text, user_evidence_text):
         assert person.person_id == "person-target"
@@ -327,7 +334,7 @@ async def test_person_fact_writeback_marks_verified_user_statement_stable(monkey
         is_known = True
 
     service = memory_flow_module.PersonFactWritebackService.__new__(memory_flow_module.PersonFactWritebackService)
-    monkeypatch.setattr(service, "_resolve_target_person", lambda message: FakePerson())
+    monkeypatch.setattr(service, "_resolve_target_person", lambda message, users: FakePerson())
 
     async def fake_extract_facts(person, reply_text, user_evidence_text):
         assert "消息ID: user-1" in user_evidence_text
@@ -788,7 +795,7 @@ async def test_person_fact_handle_message_does_not_cache_malformed_non_empty_out
 
     service = memory_flow_module.PersonFactWritebackService()
     service._extractor = FakeExtractor()
-    monkeypatch.setattr(service, "_resolve_target_person", lambda message: FakePerson())
+    monkeypatch.setattr(service, "_resolve_target_person", lambda message, users: FakePerson())
     monkeypatch.setattr(memory_flow_module, "find_messages", lambda **kwargs: [user_message])
     monkeypatch.setattr(memory_flow_module, "is_bot_self", lambda platform, user_id: False)
     monkeypatch.setattr(memory_flow_module, "get_person_id", lambda platform, user_id: "person-target")
