@@ -54,7 +54,15 @@ from src.llm_models.request_snapshot import (
 )
 
 from .adapter_base import await_task_with_interrupt
-from .base_client import APIResponse, GenerationTrace, ResponseRequest, UsageTuple, client_registry
+from .base_client import (
+    APIResponse,
+    GenerationTrace,
+    RequestTraceContext,
+    ResponseRequest,
+    UsageRecord,
+    UsageTuple,
+    client_registry,
+)
 from .openai_client import (
     OpenaiClient,
     _build_api_status_message,
@@ -455,6 +463,9 @@ def _parse_completed_response(
 ) -> Tuple[APIResponse, UsageTuple | None]:
     """将完整 Responses 响应投影为 MaiBot APIResponse。"""
 
+    usage_record = _extract_usage_record(_get_value(response, "usage"))
+    if request.trace_context is not None and usage_record is not None:
+        request.trace_context.record_attempt_usage(usage_record)
     status = str(_get_value(response, "status", "") or "")
     if status in {"failed", "incomplete", "cancelled"}:
         details = _get_value(response, "error") or _get_value(response, "incomplete_details") or status
@@ -471,11 +482,19 @@ def _parse_completed_response(
     )
     output_items: List[ModelOutputItem] = []
     output_types: List[str] = []
+    truncation_reason = None
+    if status and status != "completed":
+        truncation_reason = f"Responses 工具调用未完整结束，status={status}"
 
     for item in output:
         item_type = str(_get_value(item, "type", "") or "")
         if item_type:
             output_types.append(item_type)
+        item_status = _get_value(item, "status")
+        if item_type in {"message", "function_call"} and item_status and item_status != "completed":
+            truncation_reason = f"Responses {item_type} 未完整结束，status={item_status}"
+        if item_type == "function_call" and truncation_reason:
+            raise RespParseException(response, truncation_reason)
         serialized_item = _serialize_response_item(item)
         replay = ProviderReplayFragment.from_payload(scope, serialized_item)
         meta = ContextItemMeta.create(
@@ -631,13 +650,15 @@ def _parse_completed_response(
             "status": status,
         },
         provider_response=_serialize_response(response),
+        truncation_reason=truncation_reason,
     )
-    return api_response, _extract_usage_record(_get_value(response, "usage"))
+    return api_response, usage_record
 
 
 async def _consume_response_stream(
     stream: AsyncStream[ResponseStreamEvent],
     interrupt_flag: asyncio.Event | None,
+    trace_context: RequestTraceContext | None = None,
 ) -> Response:
     """消费 Responses 类型化事件流并返回最终完整响应。"""
 
@@ -650,8 +671,11 @@ async def _consume_response_stream(
             event_type = str(_get_value(event, "type", "") or "")
             if event_type == "response.completed":
                 completed_response = cast(Response, _get_value(event, "response"))
-            elif event_type in {"response.failed", "response.incomplete"}:
+            elif event_type in {"response.failed", "response.incomplete", "response.cancelled"}:
                 failed_response = _get_value(event, "response")
+                usage_record = _extract_usage_record(_get_value(failed_response, "usage"))
+                if trace_context is not None and usage_record is not None:
+                    trace_context.record_attempt_usage(usage_record)
                 details = _get_value(failed_response, "error") or _get_value(
                     failed_response,
                     "incomplete_details",
@@ -754,6 +778,7 @@ class OpenAIResponsesClient(OpenaiClient):
                 completed_response = await _consume_response_stream(
                     cast(AsyncStream[ResponseStreamEvent], raw_response),
                     request.interrupt_flag,
+                    request.trace_context,
                 )
             else:
                 completed_response = cast(Response, raw_response)
@@ -773,7 +798,7 @@ class OpenAIResponsesClient(OpenaiClient):
                     f"calls={_format_native_tool_log(response.native_tool_calls)}"
                 )
             if usage_record is not None:
-                response.usage = self._build_usage_record(model_info, usage_record)
+                response.usage = UsageRecord.from_tuple(model_info, usage_record)
             response.wire_protocol = "responses"
             response.request_wire_payload = {
                 "extra_body": extra_body or None,

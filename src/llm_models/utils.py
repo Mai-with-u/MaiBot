@@ -158,7 +158,8 @@ def compress_messages(items: list[ContextItem], img_target_size: int = 1 * 1024 
                 part.image_format,
                 target_size=img_target_size,
             )
-            if image_format == part.image_format and image_base64 == part.image_base64:
+            # 重新编码可能让图片变大，只有确实缩小的图片才能用于请求体重试。
+            if len(image_base64) >= len(part.image_base64):
                 compressed_parts.append(part)
                 continue
             compressed_parts.append(ContextImagePart(image_format=image_format, image_base64=image_base64))
@@ -278,8 +279,11 @@ class LLMUsageRecorder:
                 f"提示词: {model_usage.prompt_tokens}, 完成: {model_usage.completion_tokens}, "
                 f"总计: {model_usage.total_tokens}"
             )
-        except Exception as e:
-            logger.error(f"记录token使用情况失败: {str(e)}")
+        except Exception:
+            logger.exception(
+                f"保存模型用量失败，模型={model_info.name}，类型={request_type}，"
+                f"session={session_id}，总 token={model_usage.total_tokens}"
+            )
 
 
 llm_usage_recorder = LLMUsageRecorder()

@@ -51,6 +51,7 @@ from .base_client import (
     AudioTranscriptionRequest,
     EmbeddingRequest,
     ModelListHttpRequest,
+    RequestTraceContext,
     ResponseRequest,
     UsageTuple,
     client_registry,
@@ -59,6 +60,7 @@ from .base_client import (
 logger = get_logger("anthropic_client")
 WireObject = Dict[str, Any]
 IMAGE_FORMATS = ("jpeg", "png", "gif", "webp")
+COMPLETE_STOP_REASONS = {"tool_use", "end_turn", "stop_sequence"}
 NATIVE_PARAMS = (
     "cache_control",
     "metadata",
@@ -268,13 +270,31 @@ def _close_object_schemas(schema: WireObject) -> None:
         _close_object_schemas(schema["items"])
 
 
+def _extract_usage_record(usage: WireObject) -> UsageTuple:
+    """Anthropic 的 input_tokens 不含缓存读取和写入量。"""
+    read = usage.get("cache_read_input_tokens") or 0
+    missed = usage["input_tokens"] + (usage.get("cache_creation_input_tokens") or 0)
+    output = usage["output_tokens"]
+    cache_reported = any(
+        usage.get(key) is not None for key in ("cache_read_input_tokens", "cache_creation_input_tokens")
+    )
+    return read + missed, output, read + missed + output, read, missed, cache_reported
+
+
 def _parse_response(
     response: WireObject,
     request: ResponseRequest,
     scope: ProviderScope,
 ) -> Tuple[APIResponse, UsageTuple]:
     items: List[ModelOutputItem] = []
+    truncation_reason = None
+    stop_reason = response.get("stop_reason")
+    if stop_reason not in COMPLETE_STOP_REASONS:
+        truncation_reason = f"Anthropic 工具调用未完整结束，stop_reason={stop_reason}"
     try:
+        usage_record = _extract_usage_record(response["usage"])
+        if request.trace_context is not None:
+            request.trace_context.record_attempt_usage(usage_record)
         for block in response["content"]:
             kind = block["type"]
             meta = ContextItemMeta.create(logical_turn_id=request.logical_turn_id)
@@ -296,6 +316,8 @@ def _parse_response(
                     )
                 )
             elif kind == "tool_use":
+                if truncation_reason:
+                    raise RespParseException(response, truncation_reason)
                 items.append(
                     FunctionCallItem(
                         meta=meta,
@@ -304,26 +326,14 @@ def _parse_response(
                         ),
                     )
                 )
-        usage = response["usage"]
-        read = usage.get("cache_read_input_tokens") or 0
-        missed = usage["input_tokens"] + (usage.get("cache_creation_input_tokens") or 0)
-        output = usage["output_tokens"]
     except (KeyError, TypeError, ValueError) as error:
         raise RespParseException(message=f"Anthropic Messages 响应格式错误: {error}") from error
 
     if not items:
         raise EmptyResponseException(message=f"Anthropic Messages 响应为空（{response.get('stop_reason')}）")
-    cache_reported = any(
-        usage.get(key) is not None for key in ("cache_read_input_tokens", "cache_creation_input_tokens")
-    )
-    return APIResponse(output_items=tuple(items), provider_response=response), (
-        read + missed,
-        output,
-        read + missed + output,
-        read,
-        missed,
-        cache_reported,
-    )
+    return APIResponse(
+        output_items=tuple(items), provider_response=response, truncation_reason=truncation_reason,
+    ), usage_record
 
 
 async def _stream_events(response: httpx.Response) -> AsyncIterator[WireObject]:
@@ -341,7 +351,9 @@ def _append_buffered_text(block: WireObject, buffers: Dict[str, List[str]]) -> N
         block[field] = block.get(field, "") + "".join(chunks)
 
 
-async def _collect_stream(events: AsyncIterator[WireObject]) -> WireObject:
+async def _collect_stream(
+    events: AsyncIterator[WireObject], trace_context: RequestTraceContext | None = None,
+) -> WireObject:
     message: WireObject = {}
     blocks: Dict[int, WireObject] = {}
     text_buffers: Dict[int, Dict[str, List[str]]] = {}
@@ -364,16 +376,15 @@ async def _collect_stream(events: AsyncIterator[WireObject]) -> WireObject:
             index = event["index"]
             block = blocks[index]
             _append_buffered_text(block, text_buffers.pop(index, {}))
-            if index in tool_inputs:
-                block["input"] = json.loads("".join(tool_inputs.pop(index)))
         elif kind == "message_delta":
             message.update(event["delta"])
             message["usage"].update(event["usage"])
         elif kind == "message_stop":
             for index, buffers in text_buffers.items():
                 _append_buffered_text(blocks[index], buffers)
-            for index, chunks in tool_inputs.items():
-                if "input" not in blocks[index]:
+            # 收完累计用量和结束原因后再解析参数，截断时优先报告服务端的停止原因。
+            if message.get("stop_reason") in COMPLETE_STOP_REASONS:
+                for index, chunks in tool_inputs.items():
                     blocks[index]["input"] = json.loads("".join(chunks))
             message["content"] = [blocks[index] for index in sorted(blocks)]
             return message
@@ -381,6 +392,10 @@ async def _collect_stream(events: AsyncIterator[WireObject]) -> WireObject:
             error = event["error"]
             status = {"overloaded_error": 529, "rate_limit_error": 429, "api_error": 500}.get(error["type"], 400)
             raise RespNotOkException(status, error["message"])
+        if trace_context is not None and kind in {"message_start", "message_delta"}:
+            usage = message["usage"]
+            if "input_tokens" in usage and "output_tokens" in usage:
+                trace_context.record_attempt_usage(_extract_usage_record(usage))
     raise RespParseException(message="Anthropic Messages 响应流在 message_stop 前结束")
 
 
@@ -450,7 +465,7 @@ class AnthropicClient(AdapterClient[AsyncIterator[WireObject], WireObject]):
             events: AsyncIterator[WireObject],
             interrupt_flag: asyncio.Event | None,
         ) -> Tuple[APIResponse, UsageTuple | None]:
-            return parser(await _collect_stream(events))
+            return parser(await _collect_stream(events, request.trace_context))
 
         return handle
 

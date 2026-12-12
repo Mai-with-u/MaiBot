@@ -64,6 +64,20 @@ class UsageRecord:
     部分供应商（如 StepFun）只在命中时返回缓存字段，未命中时为 False；
     统计页据此自动探测模型是否支持 Prompt 缓存，不依赖任何价格配置。"""
 
+    @classmethod
+    def from_tuple(cls, model_info: ModelInfo, usage: "UsageTuple") -> "UsageRecord":
+        """将 Provider 上报的 token 用量与实际请求的模型绑定。"""
+        return cls(
+            model_name=model_info.name,
+            provider_name=model_info.api_provider,
+            prompt_tokens=usage[0],
+            completion_tokens=usage[1],
+            total_tokens=usage[2],
+            prompt_cache_hit_tokens=usage[3] if len(usage) > 3 else 0,
+            prompt_cache_miss_tokens=usage[4] if len(usage) > 4 else 0,
+            prompt_cache_reported=bool(usage[5]) if len(usage) > 5 else False,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class GenerationTrace:
@@ -145,6 +159,9 @@ class APIResponse:
     request_protocol_hash: str | None = None
     """图片嵌入客户端计算的协议指纹；自动适配图片嵌入协议时填充，
     编排器据此透传给上层，其余场景保持 None 并沿用默认指纹算法。"""
+
+    truncation_reason: str | None = None
+    """正文被截断时保留结束原因，禁止将片段恢复成工具调用。"""
 
     @property
     def content(self) -> str | None:
@@ -240,6 +257,15 @@ ResponseParser = Callable[[Any], Tuple["APIResponse", UsageTuple | None]]
 """统一的非流式响应解析函数类型。"""
 
 
+@dataclass(frozen=True, slots=True)
+class AttemptUsage:
+    """一次实际请求的计费用量，保留本次开始时间以匹配分时单价。"""
+
+    started_at: float
+    time_cost: float
+    usage: UsageRecord | UsageTuple
+
+
 @dataclass(slots=True)
 class RequestTraceContext:
     """一次逻辑 LLM 请求在重试和切换模型期间共享的日志上下文。"""
@@ -255,6 +281,15 @@ class RequestTraceContext:
     current_attempt_started_at: float = 0.0
     rate_limit_wait_seconds: float = 0.0
     generation_attempts: List[GenerationAttempt] = field(default_factory=list)
+    pending_usage: Dict[int, AttemptUsage] = field(default_factory=dict)
+
+    def record_attempt_usage(self, usage: UsageRecord | UsageTuple, *, wait_seconds: float = 0.0) -> None:
+        """按尝试序号保留最新累计用量，解析失败也保留上一帧已上报的数据。"""
+        self.pending_usage[self.attempt] = AttemptUsage(
+            started_at=self.current_attempt_started_at,
+            time_cost=max(0.0, time.time() - self.current_attempt_started_at - wait_seconds),
+            usage=usage,
+        )
 
     def replace_attempt_status(self, attempt_number: int, status: str) -> None:
         """更新指定 Provider 尝试的后续调度状态。"""

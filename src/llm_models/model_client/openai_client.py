@@ -93,6 +93,7 @@ from .base_client import (
     RequestTraceContext,
     ResponseRequest,
     SpeechAudio,
+    UsageRecord,
     UsageTuple,
     client_registry,
 )
@@ -642,6 +643,23 @@ def _extract_usage_record(usage: Any) -> UsageTuple | None:
     )
 
 
+def _extract_transcription_usage(raw_response: Any) -> UsageTuple | None:
+    """读取转写接口或 Chat Completions 的 token 用量，按时长计费的响应没有 token 数。"""
+    usage = raw_response.get("usage") if isinstance(raw_response, Mapping) else getattr(raw_response, "usage", None)
+    if usage is None:
+        return None
+    if isinstance(usage, Mapping):
+        if "prompt_tokens" in usage or "completion_tokens" in usage:
+            return _extract_usage_record(usage)
+        if "input_tokens" not in usage or "output_tokens" not in usage:
+            return None
+        inputs, outputs = usage["input_tokens"], usage["output_tokens"]
+        return inputs, outputs, usage.get("total_tokens", inputs + outputs)
+    if usage.type == "duration":
+        return None
+    return usage.input_tokens, usage.output_tokens, usage.total_tokens
+
+
 def _extract_chat_completion_transcription_text(raw_response: Any) -> str | None:
     """从 Chat Completions 音频转写响应中提取文本结果。"""
 
@@ -799,12 +817,8 @@ def _extract_content_block_tool_call(
     response: Any,
     *,
     source: str,
-) -> ToolCall | None:
+) -> ToolCall:
     """从 content block 中提取工具调用。"""
-
-    block_type = str(_get_content_block_value(content_block, "type") or "").strip().lower()
-    if block_type not in {"tool_use", "tool_call", "function_call"}:
-        return None
 
     function_info = _get_content_block_value(content_block, "function")
     if function_info is not None:
@@ -841,6 +855,7 @@ def _extract_content_blocks(
     message_content: Any,
     parse_mode: ToolArgumentParseMode,
     response: Any,
+    truncation_reason: str | None = None,
 ) -> tuple[str | None, str | None, List[ToolCall] | None]:
     """解析同时包含 reasoning/text/tool_use 的 content block 响应。"""
 
@@ -858,14 +873,12 @@ def _extract_content_blocks(
                 reasoning_parts.append(block_text)
             continue
 
-        tool_call = _extract_content_block_tool_call(
-            content_block,
-            parse_mode,
-            response,
-            source=TOOL_CALL_SOURCE_RESPONSE,
-        )
-        if tool_call is not None:
-            tool_calls.append(tool_call)
+        if block_type in {"tool_use", "tool_call", "function_call"}:
+            if truncation_reason:
+                raise RespParseException(response, truncation_reason)
+            tool_calls.append(
+                _extract_content_block_tool_call(content_block, parse_mode, response, source=TOOL_CALL_SOURCE_RESPONSE)
+            )
             continue
 
         if block_type in {"text", "output_text", "message"}:
@@ -880,6 +893,13 @@ def _extract_content_blocks(
     reasoning_content = "".join(reasoning_parts).strip() or None
     content = "".join(content_parts).strip() or None
     return reasoning_content, content, tool_calls or None
+
+
+def _tool_truncation_reason(finish_reason: str | None) -> str | None:
+    """只有明确正常结束的响应可以产生工具调用，缺失结束帧时保留诊断原因。"""
+    if finish_reason in {"stop", "tool_calls", "function_call"}:
+        return None
+    return f"工具调用未完整结束，finish_reason={finish_reason!r}"
 
 
 def _log_length_truncation(
@@ -907,6 +927,7 @@ def _build_portable_api_response(
     logical_turn_id: str,
     raw_data: Any,
     reasoning_replay: ProviderReplayFragment | None = None,
+    truncation_reason: str | None = None,
 ) -> APIResponse:
     """将 Chat Completions 的复合输出冻结为通用 Context Items。"""
 
@@ -935,7 +956,7 @@ def _build_portable_api_response(
                 replay=reasoning_replay,
             )
             output_items = (opaque_reasoning, *output_items)
-    return APIResponse(output_items=output_items, raw_data=raw_data)
+    return APIResponse(output_items=output_items, raw_data=raw_data, truncation_reason=truncation_reason)
 
 
 def _build_reasoning_replay(scope: ProviderScope | None, native_reasoning: str | None) -> ProviderReplayFragment | None:
@@ -1187,7 +1208,10 @@ class _OpenAIStreamAccumulator:
                 reasoning_content = parsed_reasoning_content
             content = parsed_content or ""
         tool_calls: List[ToolCall] = []
+        truncation_reason = _tool_truncation_reason(self.finish_reason)
         if self.tool_call_states:
+            if truncation_reason:
+                raise RespParseException(self.snapshot_interrupted_output(), truncation_reason)
             for index in sorted(self.tool_call_states):
                 state = self.tool_call_states[index]
                 if not state.function_name:
@@ -1216,6 +1240,7 @@ class _OpenAIStreamAccumulator:
             tool_calls=tool_calls or None,
             logical_turn_id=self.logical_turn_id,
             raw_data=raw_data,
+            truncation_reason=truncation_reason,
             reasoning_replay=_build_reasoning_replay(
                 self.reasoning_scope, native_reasoning if self._using_native_reasoning else None
             ),
@@ -1287,6 +1312,8 @@ async def _default_stream_response_handler(
             event_usage = _extract_usage_record(getattr(event, "usage", None))
             if event_usage is not None:
                 usage_record = event_usage
+                if trace_context is not None:
+                    trace_context.record_attempt_usage(usage_record)
 
             if not getattr(event, "choices", None):
                 continue
@@ -1335,6 +1362,9 @@ def _default_normal_response_parser(
     Raises:
         EmptyResponseException: 当 choices 为空，或响应中既无正文、推理内容也无工具调用时抛出。
     """
+    usage_record = _extract_usage_record(getattr(resp, "usage", None))
+    if trace_context is not None and usage_record is not None:
+        trace_context.record_attempt_usage(usage_record)
     choices = getattr(resp, "choices", None)
     if not choices:
         raise EmptyResponseException(resp, "响应解析失败，choices 为空或缺失")
@@ -1342,11 +1372,17 @@ def _default_normal_response_parser(
     message_part = choices[0].message
     native_reasoning = _extract_reasoning_content(message_part, reasoning_key)
     raw_message_content = message_part.content
+    finish_reason = getattr(choices[0], "finish_reason", None)
+    truncation_reason = _tool_truncation_reason(finish_reason)
+    tool_calls = getattr(message_part, "tool_calls", None) or []
+    if truncation_reason and tool_calls:
+        raise RespParseException(resp, truncation_reason)
     message_content = raw_message_content if isinstance(raw_message_content, str) else None
     content_block_reasoning, content_block_content, content_block_tool_calls = _extract_content_blocks(
         raw_message_content,
         tool_argument_parse_mode,
         resp,
+        truncation_reason,
     )
 
     if native_reasoning is not None and reasoning_parse_mode != ReasoningParseMode.NONE:
@@ -1362,7 +1398,6 @@ def _default_normal_response_parser(
         content = content_block_content
 
     parsed_tool_calls: List[ToolCall] = []
-    tool_calls = getattr(message_part, "tool_calls", None) or []
     if tool_calls:
         for tool_call in tool_calls:
             if tool_call.type != "function":
@@ -1382,9 +1417,6 @@ def _default_normal_response_parser(
     elif content_block_tool_calls:
         parsed_tool_calls = content_block_tool_calls
 
-    usage_record = _extract_usage_record(getattr(resp, "usage", None))
-
-    finish_reason = getattr(resp.choices[0], "finish_reason", None)
     _log_length_truncation(finish_reason, getattr(resp, "model", None), max_tokens, trace_context)
     if not content and not reasoning_content and not parsed_tool_calls:
         raise EmptyResponseException(resp)
@@ -1395,6 +1427,7 @@ def _default_normal_response_parser(
             tool_calls=parsed_tool_calls or None,
             logical_turn_id=logical_turn_id,
             raw_data=resp,
+            truncation_reason=truncation_reason,
             reasoning_replay=_build_reasoning_replay(reasoning_scope, native_reasoning),
         ),
         usage_record,
@@ -1937,13 +1970,15 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         except Exception as exc:
             wrapped_error = exc
         else:
+            usage_record = _extract_usage_record(getattr(raw_response, "usage", None))
+            if request.trace_context is not None and usage_record is not None:
+                request.trace_context.record_attempt_usage(usage_record)
             if not raw_response.data:
                 wrapped_error = RespParseException(raw_response, "图片嵌入响应缺少 embeddings 数据")
             else:
                 response = APIResponse(embedding=raw_response.data[0].embedding, raw_data=raw_response)
-                usage_record = _extract_usage_record(getattr(raw_response, "usage", None))
                 if usage_record is not None:
-                    response.usage = self._build_usage_record(model_info, usage_record)
+                    response.usage = UsageRecord.from_tuple(model_info, usage_record)
                 return response
 
         snapshot_path = await asyncio.to_thread(
@@ -2033,7 +2068,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                     ),
                 )
                 if parsed.usage is not None:
-                    response.usage = self._build_usage_record(model_info, parsed.usage)
+                    response.usage = UsageRecord.from_tuple(model_info, parsed.usage)
                 return response
 
         snapshot_path = await asyncio.to_thread(
@@ -2413,7 +2448,9 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             attach_request_snapshot(exc, snapshot_path)
             raise
 
-        response = APIResponse()
+        usage_record = _extract_usage_record(getattr(raw_response, "usage", None))
+        if request.trace_context is not None and usage_record is not None:
+            request.trace_context.record_attempt_usage(usage_record)
         if not raw_response.data:
             exc = RespParseException(raw_response, "嵌入响应解析失败，缺少 embeddings 数据。")
             snapshot_path = await asyncio.to_thread(
@@ -2429,13 +2466,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             )
             attach_request_snapshot(exc, snapshot_path)
             raise exc
-        if raw_response.data:
-            response.embedding = raw_response.data[0].embedding
-        else:
-            raise RespParseException(raw_response, "响应解析失败，缺失嵌入数据。")
-
-        usage_record = _extract_usage_record(getattr(raw_response, "usage", None))
-        return response, usage_record
+        return APIResponse(embedding=raw_response.data[0].embedding), usage_record
 
     async def synthesize_speech(
         self,
@@ -2523,7 +2554,6 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             if asr_spec.send_model:
                 snapshot_kwargs["model"] = model_info.model_identifier
 
-            usage_record: UsageTuple | None = None
             if asr_spec.request_format == "chat_completions_input_audio":
                 prepared_bytes = audio_file[1]
                 audio_format = "mp3" if file_name.lower().endswith(".mp3") else "wav"
@@ -2562,8 +2592,6 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                     options=chat_options,
                 )
                 transcription_text = _extract_chat_completion_transcription_text(raw_response)
-                if isinstance(raw_response, Mapping):
-                    usage_record = _extract_usage_record(raw_response.get("usage"))
             elif asr_spec.use_sdk_transcriptions:
                 raw_response = await self.client.audio.transcriptions.create(
                     model=model_info.model_identifier,
@@ -2594,6 +2622,9 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                     if isinstance(raw_response, str)
                     else raw_response.get("text") if isinstance(raw_response, dict) else None
                 )
+            usage_record = _extract_transcription_usage(raw_response)
+            if request.trace_context is not None and usage_record is not None:
+                request.trace_context.record_attempt_usage(usage_record)
         except APIConnectionError as exc:
             snapshot_path = await asyncio.to_thread(
                 save_failed_request_snapshot,

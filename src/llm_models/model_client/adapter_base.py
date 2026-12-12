@@ -230,28 +230,6 @@ class AdapterClient(BaseClient, ABC, Generic[RawStreamT, RawResponseT]):
             return cast(ProviderResponseParser[RawResponseT], request.async_response_parser)
         return self._build_default_response_parser(request)
 
-    @staticmethod
-    def _build_usage_record(model_info: ModelInfo, usage_record: UsageTuple) -> UsageRecord:
-        """根据统一使用量三元组构建 `UsageRecord`。
-
-        Args:
-            model_info: 模型信息。
-            usage_record: 使用量三元组。
-
-        Returns:
-            UsageRecord: 可直接挂载到 `APIResponse` 的使用记录对象。
-        """
-        return UsageRecord(
-            model_name=model_info.name,
-            provider_name=model_info.api_provider,
-            prompt_tokens=usage_record[0],
-            completion_tokens=usage_record[1],
-            total_tokens=usage_record[2],
-            prompt_cache_hit_tokens=usage_record[3] if len(usage_record) > 3 else 0,
-            prompt_cache_miss_tokens=usage_record[4] if len(usage_record) > 4 else 0,
-            prompt_cache_reported=bool(usage_record[5]) if len(usage_record) > 5 else False,
-        )
-
     def _attach_usage_record(
         self,
         response: APIResponse,
@@ -269,7 +247,7 @@ class AdapterClient(BaseClient, ABC, Generic[RawStreamT, RawResponseT]):
             APIResponse: 附加使用量后的响应对象。
         """
         if usage_record is not None:
-            response.usage = self._build_usage_record(model_info, usage_record)
+            response.usage = UsageRecord.from_tuple(model_info, usage_record)
         return response
 
     @abstractmethod
