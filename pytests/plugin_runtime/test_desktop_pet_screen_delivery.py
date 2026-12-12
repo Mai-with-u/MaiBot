@@ -292,7 +292,7 @@ async def test_planner_consumes_private_observation_without_preview_or_hook_payl
     on_private_screen = Mock()
 
     async def model(context_factory, **kwargs):
-        items = context_factory(None)
+        items = context_factory(SimpleNamespace(supports_reasoning_continuation=False))
         parts = [part for item in items for part in item.parts]
         has_marker = any(isinstance(part, ContextTextPart) and MARKER in part.text for part in parts)
         has_image = any(isinstance(part, ContextImagePart) for part in parts)

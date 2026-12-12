@@ -56,7 +56,7 @@ def replyer(monkeypatch):
     state.model_info = model_info
 
     async def generate_response_with_context(context_factory, options):
-        client = SimpleNamespace(api_provider=SimpleNamespace(client_type="openai"))
+        client = SimpleNamespace(supports_reasoning_continuation=False)
         items = await context_factory(client, state.model_info)
         calls.append({"items": items, "options": options})
         response = responses.pop(0)

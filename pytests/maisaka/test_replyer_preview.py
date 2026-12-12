@@ -14,13 +14,14 @@ from src.config.model_configs import ModelInfo
 from src.desktop_pet.service import desktop_pet_service
 from src.llm_models.model_client.base_client import GenerationAttempt, GenerationTrace
 from src.llm_models.payload_content.context_item import (
+    ContextItem,
     ContextItemBuilder,
     ContextItemMeta,
     ReasoningItem,
     ReasoningRepresentation,
     RoleType,
 )
-from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
+from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispatchResult
 
 
 def test_normal_replyer_persistence_returns_generation_link(monkeypatch):
@@ -86,7 +87,7 @@ def _make_generator_for_attempts(
     monkeypatch,
     *,
     responses: List[LLMResponseResult],
-    client_type: str = "openai",
+    supports_continuation: bool = False,
     hook_handler=None,
 ) -> BaseMaisakaReplyGenerator:
     monkeypatch.setattr(generator_module.global_config.debug, "save_maisaka_reasoning", False)
@@ -106,7 +107,7 @@ def _make_generator_for_attempts(
 
     async def generate_response_with_context(context_factory, options):
         del options
-        client = SimpleNamespace(api_provider=SimpleNamespace(client_type=client_type))
+        client = SimpleNamespace(supports_reasoning_continuation=supports_continuation)
         await context_factory(client, model_info)
         return queue.pop(0)
 
@@ -127,6 +128,58 @@ def _make_generator_for_attempts(
     runtime = SimpleNamespace(has_hook_handlers=lambda _name: True, invoke_hook=invoke_hook)
     monkeypatch.setattr(generator, "_get_runtime_manager", lambda: runtime)
     return generator
+
+
+@pytest.mark.asyncio
+async def test_before_model_request_only_rebuilds_changed_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    generator = _make_generator_for_attempts(monkeypatch, responses=[])
+    original: List[ContextItem] = [ContextItemBuilder().set_role(RoleType.User).add_text_content("原文").build()]
+    serialized = generator_module.serialize_prompt_items(original)
+    result = HookDispatchResult(
+        "maisaka.replyer.before_model_request",
+        kwargs={"items": serialized, "item_schema_version": generator_module.CONTEXT_ITEM_SCHEMA_VERSION},
+    )
+    runtime = SimpleNamespace(has_hook_handlers=lambda _: True, invoke_hook=AsyncMock(return_value=result))
+    monkeypatch.setattr(generator, "_get_runtime_manager", lambda: runtime)
+    restore = Mock(wraps=generator_module.deserialize_prompt_items)
+    monkeypatch.setattr(generator_module, "deserialize_prompt_items", restore)
+
+    async def apply_hook() -> List[ContextItem]:
+        return await generator._invoke_before_model_request_hook(
+            request_messages=original,
+            session_id="session",
+            active_task_name="replyer",
+            active_model_name=None,
+            model_info=None,
+            attempt=1,
+            retry_count=0,
+            reply_message=None,
+            reply_reason="",
+            selected_expression_ids=[],
+            reply_tool_args={},
+            prompt_profile="default",
+        )
+
+    assert await apply_hook() is original
+    result.modified = True
+    result.kwargs["reply_reason"] = "只改原因"
+    assert await apply_hook() is original
+    restore.assert_not_called()
+
+    changed = [ContextItemBuilder().set_role(RoleType.User).add_text_content("改写").build()]
+    result.kwargs["items"] = generator_module.serialize_prompt_items(changed)
+    assert await apply_hook() == changed
+    restore.assert_called_once()
+    result.kwargs["items"] = "无效"
+    with pytest.raises(ValueError, match="必须是列表"):
+        await apply_hook()
+    result.modified = False
+    result.aborted = True
+    with pytest.raises(HookAbortedError):
+        await apply_hook()
+    runtime.invoke_hook.side_effect = RuntimeError("Hook 调用失败")
+    with pytest.raises(RuntimeError, match="Hook 调用失败"):
+        await apply_hook()
 
 
 @pytest.mark.asyncio
@@ -342,7 +395,7 @@ async def test_reasoning_continuation_captures_initial_and_continued_snapshots(m
     generator = _make_generator_for_attempts(
         monkeypatch,
         responses=[reasoning_only, continued],
-        client_type="openai_responses",
+        supports_continuation=True,
     )
     success, result = await generator.generate_reply_with_context(
         reply_reason="推理续写",

@@ -105,7 +105,7 @@ def _make_result(
 def _prepare_service(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    client_type: str,
+    supports_continuation: bool,
     responses: List[LLMResponseResult],
     interrupt_on_first_call: bool = False,
 ) -> tuple[MaisakaChatLoopService, List[Dict[str, Any]], List[str]]:
@@ -133,7 +133,7 @@ def _prepare_service(
 
     recorded_calls: List[Dict[str, Any]] = []
     queue = list(responses)
-    client_stub = SimpleNamespace(api_provider=SimpleNamespace(client_type=client_type))
+    client_stub = SimpleNamespace(supports_reasoning_continuation=supports_continuation)
 
     async def generate_response_with_context(*, context_factory: Any, options: Any) -> LLMResponseResult:
         messages = context_factory(client_stub)
@@ -185,7 +185,7 @@ async def test_planner_reasoning_only_continues_in_place_when_supported(
     )
     service, recorded_calls, warnings = _prepare_service(
         monkeypatch,
-        client_type="openai_responses",
+        supports_continuation=True,
         responses=[first, second],
     )
 
@@ -213,16 +213,16 @@ async def test_planner_reasoning_only_continues_in_place_when_supported(
 
 
 @pytest.mark.parametrize(
-    ("client_type", "trace_status"),
+    ("supports_continuation", "trace_status"),
     [
-        ("openai", "completed"),
-        ("openai_responses", "incomplete"),
+        (False, "completed"),
+        (True, "incomplete"),
     ],
 )
 @pytest.mark.asyncio
 async def test_planner_reasoning_only_retries_with_user_prompt_when_in_place_unavailable(
     monkeypatch: pytest.MonkeyPatch,
-    client_type: str,
+    supports_continuation: bool,
     trace_status: Optional[str],
 ) -> None:
     initial_reasoning = _make_reasoning_item(text="只思考了没有调用工具")
@@ -248,7 +248,7 @@ async def test_planner_reasoning_only_retries_with_user_prompt_when_in_place_una
     )
     service, recorded_calls, warnings = _prepare_service(
         monkeypatch,
-        client_type=client_type,
+        supports_continuation=supports_continuation,
         responses=[first, second],
     )
 
@@ -283,7 +283,7 @@ async def test_planner_reasoning_only_stops_after_single_followup_and_logs_warni
     second = _make_result((_make_reasoning_item("r2", "第二次思考"),), attempt_id="att-2")
     service, recorded_calls, warnings = _prepare_service(
         monkeypatch,
-        client_type="openai_responses",
+        supports_continuation=True,
         responses=[first, second],
     )
 
@@ -311,7 +311,7 @@ async def test_planner_reasoning_only_skips_recovery_when_interrupted(
     first = _make_result((_make_reasoning_item(),), attempt_id="att-1")
     service, recorded_calls, warnings = _prepare_service(
         monkeypatch,
-        client_type="openai_responses",
+        supports_continuation=True,
         responses=[first],
         interrupt_on_first_call=True,
     )
@@ -351,7 +351,7 @@ async def test_planner_reasoning_only_skips_normal_or_non_planner_responses(
     first = _make_result(output_builder(), attempt_id="att-1")
     service, recorded_calls, warnings = _prepare_service(
         monkeypatch,
-        client_type="openai_responses",
+        supports_continuation=True,
         responses=[first],
     )
     monkeypatch.setattr(service, "_resolve_enable_visual_message", Mock(return_value=False))

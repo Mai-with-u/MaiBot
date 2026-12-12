@@ -29,7 +29,7 @@ from src.common.utils.utils_config import ChatConfigUtils
 from src.config.config import global_config
 from src.config.model_configs import ModelInfo
 from src.llm_models.exceptions import LLMRequestError
-from src.llm_models.model_client.base_client import GenerationAttempt, client_supports_reasoning_continuation
+from src.llm_models.model_client.base_client import BaseClient, GenerationAttempt
 from src.llm_models.payload_content.context_item import (
     CONTEXT_ITEM_SCHEMA_VERSION,
     AssistantMessageItem,
@@ -431,44 +431,38 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         if not runtime_manager.has_hook_handlers("maisaka.replyer.before_model_request"):
             return request_messages
 
-        try:
-            hook_result = await runtime_manager.invoke_hook(
-                "maisaka.replyer.before_model_request",
-                items=serialize_prompt_items(request_messages),
-                item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,
-                session_id=session_id,
-                request_type=self.request_type,
-                task_name=active_task_name,
-                requested_model_name=active_model_name or "",
-                selected_model_name=str(getattr(model_info, "name", "") or ""),
-                selected_model_visual=bool(getattr(model_info, "visual", False)),
-                attempt=attempt,
-                retry_count=retry_count,
-                max_retries=REPLYER_MAX_HOOK_RETRIES,
-                reply_message_id=str(reply_message.message_id if reply_message is not None else ""),
-                reply_reason=reply_reason or "",
-                selected_expression_ids=list(selected_expression_ids),
-                reply_tool_args={**reply_tool_args, "_replyer_prompt_profile": prompt_profile or self._resolve_prompt_profile(model_info)},
-            )
-        except Exception as exc:
-            logger.warning(f"Maisaka 回复器 before_model_request Hook 调用失败，将继续使用当前请求消息: {exc}")
-            return request_messages
-
+        serialized_items = serialize_prompt_items(request_messages)
+        hook_result = await runtime_manager.invoke_hook(
+            "maisaka.replyer.before_model_request",
+            items=serialized_items,
+            item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,
+            session_id=session_id,
+            request_type=self.request_type,
+            task_name=active_task_name,
+            requested_model_name=active_model_name or "",
+            selected_model_name=model_info.name if model_info is not None else "",
+            selected_model_visual=model_info.visual if model_info is not None else False,
+            attempt=attempt,
+            retry_count=retry_count,
+            max_retries=REPLYER_MAX_HOOK_RETRIES,
+            reply_message_id=str(reply_message.message_id if reply_message is not None else ""),
+            reply_reason=reply_reason or "",
+            selected_expression_ids=list(selected_expression_ids),
+            reply_tool_args={
+                **reply_tool_args,
+                "_replyer_prompt_profile": prompt_profile or self._resolve_prompt_profile(model_info),
+            },
+        )
         hook_result.raise_if_aborted()
-        raw_items = hook_result.kwargs.get("items")
-        if not isinstance(raw_items, list):
+        raw_items = hook_result.kwargs.get("items", serialized_items)
+        if not hook_result.modified or raw_items == serialized_items:
             return request_messages
-
-        try:
-            return deserialize_prompt_items(
-                raw_items,
-                item_schema_version=hook_result.kwargs.get("item_schema_version"),
-                mode=ContextProtocolMode.REQUEST_CONTEXT,
-                original_items=request_messages,
-            )
-        except Exception as exc:
-            logger.warning(f"Hook maisaka.replyer.before_model_request 返回的 items 无法反序列化，已忽略: {exc}")
-            return request_messages
+        return deserialize_prompt_items(
+            raw_items,
+            item_schema_version=hook_result.kwargs.get("item_schema_version"),
+            mode=ContextProtocolMode.REQUEST_CONTEXT,
+            original_items=request_messages,
+        )
 
     def _resolve_enable_visual_message(self, model_info: Optional[ModelInfo] = None) -> bool:
         """根据本次实际选中的回复模型，自动决定是否发送图片。"""
@@ -689,10 +683,6 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         session_id = self._resolve_session_id(stream_id)
         if not session_id:
             logger.warning("构建 Maisaka 回复上下文失败：缺少会话标识")
-            return MaisakaReplyContext()
-
-        if sub_agent_runner is None and global_config.expression.use_vector_expression:
-            logger.info("表达方式选择跳过：缺少子代理执行器")
             return MaisakaReplyContext()
 
         selection_result = await maisaka_expression_selector.select_for_reply(
@@ -992,7 +982,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
             active_supports_reasoning_continuation = False
 
             async def context_factory(
-                _client: object,
+                client: BaseClient,
                 model_info: Optional[ModelInfo] = None,
                 reply_requirements_for_attempt: str = active_reply_requirements,
                 active_task_name_for_attempt: str = active_task_name,
@@ -1003,7 +993,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
                 nonlocal reply_message
                 nonlocal active_supports_reasoning_continuation, prompt_ms, prompt_preview, request_messages
                 nonlocal reply_context, reply_history, active_prompt_profile, active_profile_spec, active_expression_habits
-                active_supports_reasoning_continuation = client_supports_reasoning_continuation(_client)
+                active_supports_reasoning_continuation = client.supports_reasoning_continuation
                 prompt_started_at = time.perf_counter()
                 active_prompt_profile = self._resolve_prompt_profile(model_info)
                 active_profile_spec = get_reply_prompt_profile(active_prompt_profile)

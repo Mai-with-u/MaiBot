@@ -22,11 +22,7 @@ from src.common.utils.utils_config import ChatConfigUtils
 from src.common.utils.system_utils import is_bot_self
 from src.config.config import global_config
 from src.core.tooling import ToolAvailabilityContext, ToolRegistry
-from src.llm_models.model_client.base_client import (
-    BaseClient,
-    GenerationAttempt,
-    client_supports_reasoning_continuation,
-)
+from src.llm_models.model_client.base_client import BaseClient, GenerationAttempt
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
     CONTEXT_ITEM_SCHEMA_VERSION,
@@ -1407,11 +1403,6 @@ class MaisakaChatLoopService:
             ),
             system_prompt=system_prompt,
         )
-        if enable_visual_message:
-            built_messages = limit_latest_images_in_messages(
-                built_messages,
-                max_image_num=global_config.visual.max_image_num,
-            )
 
         supports_reasoning_continuation = False
 
@@ -1426,7 +1417,7 @@ class MaisakaChatLoopService:
             """
 
             nonlocal supports_reasoning_continuation
-            supports_reasoning_continuation = client_supports_reasoning_continuation(client)
+            supports_reasoning_continuation = client.supports_reasoning_continuation
             return built_messages
 
         availability_context = ToolAvailabilityContext(
@@ -1462,11 +1453,12 @@ class MaisakaChatLoopService:
         }
 
         runtime_manager = self._get_runtime_manager()
+        hook_changed_items = False
         if runtime_manager.has_hook_handlers("maisaka.planner.before_request"):
             serialized_items = serialize_prompt_items(built_messages)
             before_request_result = await runtime_manager.invoke_hook(
                 "maisaka.planner.before_request",
-                items=deepcopy(serialized_items),
+                items=serialized_items,
                 item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,
                 tool_definitions=serialize_tool_definitions(all_tools),
                 selected_history_count=len(selected_history),
@@ -1474,29 +1466,27 @@ class MaisakaChatLoopService:
                 selection_reason=selection_reason,
                 session_id=self._session_id,
             )
-            before_request_kwargs = before_request_result.kwargs
-            raw_items = before_request_kwargs.get("items")
-            if isinstance(raw_items, list) and raw_items != serialized_items:
-                try:
-                    hook_messages = deserialize_prompt_items(
+            if before_request_result.modified:
+                before_request_kwargs = before_request_result.kwargs
+                raw_items = before_request_kwargs.get("items", serialized_items)
+                if raw_items != serialized_items:
+                    built_messages = deserialize_prompt_items(
                         raw_items,
                         item_schema_version=before_request_kwargs.get("item_schema_version"),
                         mode=ContextProtocolMode.REQUEST_CONTEXT,
                         original_items=built_messages,
                     )
                     # 协议校验只检查 call/output 配对，hook 替换后的请求仍需满足锚点约束
-                    self._validate_function_call_context_anchors(hook_messages)
-                    built_messages = hook_messages
-                except Exception as exc:
-                    logger.warning(f"Hook maisaka.planner.before_request 返回的 items 无效，已忽略: {exc}")
-            raw_tool_definitions = before_request_kwargs.get("tool_definitions")
-            if isinstance(raw_tool_definitions, list):
-                all_tools = [item for item in raw_tool_definitions if isinstance(item, dict)]
-                # hook 只能拿到 OpenAI function 结构，按名称还原工具来源
-                tool_provider_types = [
-                    tool_provider_by_name.get(resolve_tool_definition_name(definition), "")
-                    for definition in all_tools
-                ]
+                    self._validate_function_call_context_anchors(built_messages)
+                    hook_changed_items = True
+                raw_tool_definitions = before_request_kwargs.get("tool_definitions")
+                if isinstance(raw_tool_definitions, list):
+                    all_tools = [item for item in raw_tool_definitions if isinstance(item, dict)]
+                    # hook 只能拿到 OpenAI function 结构，按名称还原工具来源
+                    tool_provider_types = [
+                        tool_provider_by_name.get(resolve_tool_definition_name(definition), "")
+                        for definition in all_tools
+                    ]
         if all_tools and self._tool_registry is not None:
             blocked_names = await self._tool_registry.get_blocked_tool_names(availability_context)
             if blocked_names:
@@ -1507,11 +1497,6 @@ class MaisakaChatLoopService:
                 tool_provider_types = [
                     tool_provider_by_name.get(resolve_tool_definition_name(definition), "") for definition in all_tools
                 ]
-        if enable_visual_message:
-            built_messages = limit_latest_images_in_messages(
-                built_messages,
-                max_image_num=global_config.visual.max_image_num,
-            )
         external_planner = (
             request_kind == "planner"
             and global_config.agent.planner_enabled
@@ -1538,10 +1523,10 @@ class MaisakaChatLoopService:
                     private_screen_items = []
             if private_screen_items:
                 built_messages = [*built_messages, *private_screen_items]
-                if enable_visual_message:
-                    built_messages = limit_latest_images_in_messages(
-                        built_messages, max_image_num=global_config.visual.max_image_num,
-                    )
+        if enable_visual_message and (hook_changed_items or private_screen_items):
+            built_messages = limit_latest_images_in_messages(
+                built_messages, max_image_num=global_config.visual.max_image_num,
+            )
         if request_kind == "planner":
             self._active_tool_names = tuple(
                 name for definition in all_tools if (name := resolve_tool_definition_name(definition))
