@@ -19,11 +19,12 @@ from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 
 @pytest.mark.parametrize("draw,accepted", [(0.1, True), (0.9, False)])
 def test_group_wait_uses_view_frequency(monkeypatch, draw, accepted):
-    messages = [SimpleNamespace(message_id="one")]
+    messages = [SimpleNamespace(message_id="one", platform="qq", received_at=None)]
     runtime = SimpleNamespace(
         _get_pending_message_count=lambda: len(messages),
         _get_effective_reply_frequency=lambda: 0.5,
         _has_forced_turn_trigger=lambda: False,
+        _max_context_size=50,
         message_cache=messages,
         _last_processed_index=0,
         log_prefix="test",

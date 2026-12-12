@@ -1,18 +1,21 @@
 """群聊调度：按批查看、思考轮数记账与静默判定。"""
 
+from dataclasses import dataclass, field
+from heapq import heappush, heappushpop
 from math import ceil
-from typing import TYPE_CHECKING, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 import asyncio
 import random
 import time
 
 from src.common.logger import get_logger
 from src.maisaka.turn_trigger.gates import TurnGateResult
-from src.maisaka.turn_trigger.messages import filter_external_messages
+from src.maisaka.turn_trigger.messages import filter_external_messages, online_accounts_for
 from src.maisaka.turn_trigger.scheduler import MAX_INTERNAL_ROUNDS, MessageTurnScheduler
 from src.maisaka.turn_trigger.view_frequency import mean_message_interval, predict_message_interval
 
 if TYPE_CHECKING:
+    from src.chat.message_receive.message import SessionMessage
     from src.maisaka.runtime import MaisakaHeartFlowChatting
 
 logger = get_logger("maisaka_turn_scheduler")
@@ -23,6 +26,29 @@ def group_view_probability(frequency: float) -> float:
     return min(1.0, max(0.0, frequency)) ** 2
 
 
+@dataclass
+class _PendingWindow:
+    """未消费消息只追加，按接收时间保留最新一个窗口，允许媒体乱序入队。"""
+
+    first: Optional["SessionMessage"]
+    limit: int
+    scanned: int = 0
+    accounts: Dict[str, Set[str]] = field(default_factory=dict)
+    message_ids: List[str] = field(default_factory=list)
+    times: List[float] = field(default_factory=list)
+
+    def append(self, messages: List["SessionMessage"], log_prefix: str) -> None:
+        for message in filter_external_messages(messages, log_prefix=log_prefix, online_accounts=self.accounts):
+            self.message_ids.append(message.message_id)
+            if message.received_at is not None:
+                timestamp = message.received_at.timestamp()
+                if len(self.times) < self.limit:
+                    heappush(self.times, timestamp)
+                else:
+                    heappushpop(self.times, timestamp)
+        self.scanned += len(messages)
+
+
 class GroupTurnScheduler(MessageTurnScheduler):
     def __init__(self, runtime: "MaisakaHeartFlowChatting") -> None:
         super().__init__(runtime)
@@ -31,7 +57,8 @@ class GroupTurnScheduler(MessageTurnScheduler):
         self._completed_rounds = 0
         self._round_allowance = 0
         self._round_debt = 0
-        self._last_batch: Optional[Tuple[str, ...]] = None
+        self._pending: Optional[_PendingWindow] = None
+        self._last_batch: Tuple[List[str], int] = ([], 0)
         self._silence_task: Optional[asyncio.Task[None]] = None
         self._silence_triggered = False
         self._silence_handled_at = 0.0
@@ -88,17 +115,42 @@ class GroupTurnScheduler(MessageTurnScheduler):
     def reset_backoff(self) -> None:
         """强制触发保留当前群的轮数欠债。"""
 
+    def _pending_window(self) -> _PendingWindow:
+        runtime = self._runtime
+        cache, start = runtime.message_cache, runtime._last_processed_index
+        first = cache[start] if start < len(cache) else None
+        limit = runtime._max_context_size
+        window = self._pending
+        # 裁掉已消费前缀时 start 会变化，首条未消费消息仍是同一个对象。
+        if window is None or window.first is not first or window.limit != limit or window.scanned > len(cache) - start:
+            window = _PendingWindow(first, limit)
+        new_messages = cache[start + window.scanned :]
+        accounts = online_accounts_for(set(window.accounts) | {message.platform for message in new_messages})
+        if any(accounts[platform] != previous for platform, previous in window.accounts.items()):
+            # 网关上下线会改变整批中哪些消息来自自身账号。
+            window = _PendingWindow(first, limit)
+            new_messages = cache[start:]
+        window.accounts = accounts
+        if new_messages:
+            window.append(new_messages, runtime.log_prefix)
+        self._pending = window
+        return window
+
+    def _take_new_batch(self) -> bool:
+        ids = self._pending_window().message_ids
+        if not ids:
+            return False
+        # 同一窗口只追加，保存抽签时的长度即可。重建时按原始 ID 序列核对。
+        previous, count = self._last_batch
+        self._last_batch = ids, len(ids)
+        return len(ids) != count or (ids is not previous and ids != previous[:count])
+
     def _evaluate_scene(self, pending_count: int, frequency: float) -> TurnGateResult:
         runtime = self._runtime
         if runtime._has_forced_turn_trigger():
             return TurnGateResult(decision="trigger", detail=f"调度=强制查看 外部频率={frequency:.3f}")
-        messages = filter_external_messages(
-            runtime.message_cache[runtime._last_processed_index :], log_prefix=runtime.log_prefix
-        )
-        batch = tuple(message.message_id for message in messages)
-        if not batch or batch == self._last_batch:
+        if not self._take_new_batch():
             return TurnGateResult(decision="wait", detail="本批已判定，等待新批次或静默判定")
-        self._last_batch = batch
         probability, accepted = self._sample_view(frequency)
         # 本批即使未放行也已结束防抖，后续消息重新开批；缓存留作下次查看上下文。
         runtime._fixed_message_debouncer.consume()
@@ -158,7 +210,8 @@ class GroupTurnScheduler(MessageTurnScheduler):
     def _context_interval(self) -> Optional[float]:
         runtime = self._runtime
         # 只读取上下文窗口的接收时间，定时调度不构建包含图片处理的模型请求。
-        received_times = []
+        window = self._pending_window()
+        received_times = list(window.times)
         context_count = 0
         for message in reversed(runtime._chat_history):
             if not message.count_in_context:
@@ -166,16 +219,12 @@ class GroupTurnScheduler(MessageTurnScheduler):
             if message.source == "user" and message.received_at is not None:
                 received_times.append(message.received_at.timestamp())
             context_count += 1
-            if context_count >= runtime._max_context_size:
+            if context_count >= window.limit:
                 break
-        received_times.extend(
-            message.received_at.timestamp()
-            for message in filter_external_messages(
-                runtime.message_cache[runtime._last_processed_index :], log_prefix=runtime.log_prefix
-            )
-            if message.received_at is not None
-        )
-        return mean_message_interval(sorted(received_times)[-runtime._max_context_size :])
+        # 相同时间的消息分别占用窗口，截取后再合并相同时间。
+        if len(received_times) > window.limit:
+            received_times = sorted(received_times)[-window.limit :]
+        return mean_message_interval(received_times)
 
     def _arm_silence_check(self) -> None:
         self.close()
