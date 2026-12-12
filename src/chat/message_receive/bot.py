@@ -3,7 +3,7 @@
 from asyncio import to_thread
 from copy import deepcopy
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import traceback
 
@@ -35,11 +35,7 @@ from src.plugin_runtime.component_query import component_query_service
 from src.plugin_runtime.hook_payloads import deserialize_session_message, serialize_session_message
 from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.hook_schema_utils import build_object_schema
-from src.plugin_runtime.host.hook_dispatcher import (
-    HookAbortedError,
-    HookDispatchResult,
-    query_runtime_hook_handlers,
-)
+from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispatchResult
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.maisaka.context.clear_context import (
     CLEAR_CONTEXT_COMMAND,
@@ -50,6 +46,9 @@ from src.maisaka.context.clear_context import (
 from .chat_manager import chat_manager
 from .image_receive_compressor import process_received_images_in_message
 from .message import SessionMessage, get_command_text
+
+if TYPE_CHECKING:
+    from src.plugin_runtime.integration import PluginRuntimeManager
 
 # 定义日志配置
 
@@ -231,11 +230,11 @@ class ChatBot:
             self._started = True
 
     @staticmethod
-    def _get_runtime_manager() -> Any:
+    def _get_runtime_manager() -> "PluginRuntimeManager":
         """获取插件运行时管理器。
 
         Returns:
-            Any: 插件运行时管理器单例。
+            PluginRuntimeManager: 插件运行时管理器单例。
         """
 
         from src.plugin_runtime.integration import get_plugin_runtime_manager
@@ -277,7 +276,7 @@ class ChatBot:
         """
 
         runtime_manager = self._get_runtime_manager()
-        if not query_runtime_hook_handlers(runtime_manager, hook_name):
+        if not runtime_manager.has_hook_handlers(hook_name):
             return HookDispatchResult(hook_name=hook_name), message
 
         received_at = message.received_at
@@ -294,11 +293,7 @@ class ChatBot:
         )
         mutated_message = message
         raw_message = hook_result.kwargs.get("message")
-        try:
-            modified = bool(hook_result.modified)
-        except AttributeError:
-            modified = False
-        if modified and raw_message is not None:
+        if hook_result.modified and raw_message is not None:
             try:
                 mutated_message = deserialize_session_message(raw_message)
             except Exception as exc:

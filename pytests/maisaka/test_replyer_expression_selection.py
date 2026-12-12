@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -11,6 +11,7 @@ from src.chat.replyer.maisaka_expression_selector import (
 )
 from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator, maisaka_expression_selector
 from src.config.config import global_config
+from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
 
 
 @pytest.mark.asyncio
@@ -52,10 +53,11 @@ async def test_expression_mode_controls_vector_and_llm_calls(monkeypatch, fine: 
     vector_select = AsyncMock(return_value=candidates[:8])
     monkeypatch.setattr(expression_vector_index, "select_candidates", vector_select)
 
-    async def invoke_hook(_name: str, **kwargs: Any) -> SimpleNamespace:
-        return SimpleNamespace(aborted=False, kwargs=kwargs)
+    async def invoke_hook(name: str, **kwargs: Any) -> HookDispatchResult:
+        return HookDispatchResult(name, kwargs)
 
-    monkeypatch.setattr(selector, "_get_runtime_manager", lambda: SimpleNamespace(invoke_hook=invoke_hook))
+    runtime = SimpleNamespace(has_hook_handlers=lambda _name: True, invoke_hook=invoke_hook)
+    monkeypatch.setattr(selector, "_get_runtime_manager", lambda: runtime)
     runner = AsyncMock(return_value='{"selected_ids":[1]}')
 
     result = await selector.select_for_reply(
@@ -74,6 +76,55 @@ async def test_expression_mode_controls_vector_and_llm_calls(monkeypatch, fine: 
         assert len(set(result.selected_expression_ids)) == len(result.selected_expression_ids)
     assert result.expression_habits
     assert update_activity.call_args.args[0] == result.selected_expression_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "max_num, clear_field", [(0, None), (3, None), (3, "selected_expressions"), (3, "selected_expression_ids")]
+)
+async def test_expression_hooks_respect_limit_and_only_clean_new_styles(
+    monkeypatch, max_num: int, clear_field: str | None
+) -> None:
+    selector = MaisakaExpressionSelector()
+    session = MagicMock()
+    styles = ["使用说明", "说明", "对对对", *(f"表达{i}" for i in range(8))]
+    session.__enter__.return_value.exec.return_value.all.return_value = [
+        (i, "原情景", style, 0) for i, style in enumerate(styles, 1)
+    ]
+    monkeypatch.setattr("src.chat.replyer.maisaka_expression_selector.get_db_session", lambda **_: session)
+    monkeypatch.setattr(selector, "_resolve_expression_group_scope", lambda _: (set(), True))
+    monkeypatch.setattr(selector, "_can_use_expressions", lambda _: True)
+    monkeypatch.setattr(selector, "_sample_legacy_expression_candidates", lambda candidates: candidates)
+    monkeypatch.setattr(selector, "_record_selected_activity", AsyncMock())
+    monkeypatch.setattr(global_config.expression, "use_vector_expression", False)
+
+    async def invoke_hook(name: str, **kwargs: Any) -> HookDispatchResult:
+        if name == "expression.select.before_select":
+            first, second, third, *_ = kwargs["candidates"]
+            kwargs["max_num"] = max_num
+            kwargs["candidates"] = [second, dict(first, situation="改情景"), dict(third, style="使用使用技巧")]
+        elif clear_field:
+            kwargs[clear_field] = []
+        else:
+            kwargs["selected_expressions"] = [
+                *kwargs["selected_expressions"],
+                {"situation": "补充", "style": "使用使用指南"},
+                {"situation": "示例", "style": "使用对对对"},
+            ]
+        return HookDispatchResult(name, kwargs, modified=True)
+
+    runtime = SimpleNamespace(has_hook_handlers=lambda _name: True, invoke_hook=invoke_hook)
+    monkeypatch.setattr(selector, "_get_runtime_manager", lambda: runtime)
+    result = await selector.select_for_reply(
+        session_id="test-session", chat_history=[], reply_message=None, reply_reason="测试回复", sub_agent_runner=None
+    )
+
+    if max_num == 0 or clear_field:
+        assert result == MaisakaExpressionSelectionResult()
+    else:
+        assert result.selected_expression_ids == [2, 1, 4]
+        assert [item["count"] for item in result.selected_expressions] == [0, 0, 0, 1]
+        assert [item["style"] for item in result.selected_expressions] == ["说明", "使用说明", "使用技巧", "使用指南"]
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,6 @@
 ﻿from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from sqlalchemy import update
 from sqlmodel import select
@@ -8,7 +8,6 @@ from sqlmodel import select
 import asyncio
 
 from src.chat.message_receive.message import SessionMessage
-from src.chat.replyer.expression_vector_index import expression_vector_index
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Expression, ModifiedBy
 from src.common.llm_json import parse_llm_json
@@ -16,13 +15,14 @@ from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 from src.common.utils.utils_config import ExpressionConfigUtils
 from src.config.config import global_config, model_config
-from src.learners.expression_style_utils import (
-    is_prompt_example_expression_style,
-    normalize_expression_style_for_learning,
-)
+from src.learners.expression_style_utils import PROMPT_EXAMPLE_EXPRESSION_STYLES, normalize_expression_style_for_learning
 from src.learners.weighted_sampling import weighted_sample
 from src.maisaka.context.messages import ContentContextMessage, LLMContextMessage, ModelOutputContextMessage
 from src.plugin_runtime.host.hook_dispatcher import HookAbortedError
+from .expression_vector_index import expression_vector_index
+
+if TYPE_CHECKING:
+    from src.plugin_runtime.integration import PluginRuntimeManager
 
 logger = get_logger("maisaka_expression_selector")
 
@@ -46,7 +46,7 @@ class MaisakaExpressionSelector:
     _VECTOR_CLUSTER_POOL_SIZE = 16
 
     @staticmethod
-    def _get_runtime_manager() -> Any:
+    def _get_runtime_manager() -> "PluginRuntimeManager":
         """获取插件运行时管理器。"""
 
         from src.plugin_runtime.integration import get_plugin_runtime_manager
@@ -95,20 +95,15 @@ class MaisakaExpressionSelector:
 
         all_candidates: List[dict[str, Any]] = []
         for expression_id, situation, style, count in rows:
-            normalized_style = normalize_expression_style_for_learning(str(style or ""))
-            if (
-                expression_id is None
-                or not situation
-                or not normalized_style
-                or is_prompt_example_expression_style(normalized_style)
-            ):
+            style = style.strip()
+            if expression_id is None or not situation or not style or style in PROMPT_EXAMPLE_EXPRESSION_STYLES:
                 continue
             all_candidates.append(
                 {
                     "id": expression_id,
                     "situation": situation,
-                    "style": normalized_style,
-                    "count": count if count is not None else 1,
+                    "style": style,
+                    "count": count,
                 }
             )
         return all_candidates
@@ -342,36 +337,7 @@ class MaisakaExpressionSelector:
         }
 
     @staticmethod
-    def _normalize_candidate_list(raw_candidates: Any, fallback: List[dict[str, Any]]) -> List[dict[str, Any]]:
-        if not isinstance(raw_candidates, list):
-            return fallback
-
-        normalized_candidates: List[dict[str, Any]] = []
-        for raw_candidate in raw_candidates:
-            if not isinstance(raw_candidate, dict):
-                continue
-            candidate_id = raw_candidate.get("id")
-            if not isinstance(candidate_id, int):
-                continue
-            situation = str(raw_candidate.get("situation") or "").strip()
-            style = normalize_expression_style_for_learning(str(raw_candidate.get("style") or "").strip())
-            if not situation or not style or is_prompt_example_expression_style(style):
-                continue
-            normalized_candidates.append(
-                {
-                    "id": candidate_id,
-                    "situation": situation,
-                    "style": style,
-                    "count": raw_candidate.get("count", 1) or 1,
-                }
-            )
-        return normalized_candidates
-
-    @staticmethod
-    def _normalize_selected_ids(raw_selected_ids: Any, candidates: List[dict[str, Any]]) -> List[int]:
-        if not isinstance(raw_selected_ids, list):
-            return []
-
+    def _normalize_selected_ids(raw_selected_ids: List[Any], candidates: List[Dict[str, Any]]) -> List[int]:
         candidate_ids = {
             candidate["id"]
             for candidate in candidates
@@ -387,28 +353,32 @@ class MaisakaExpressionSelector:
         return selected_ids
 
     @staticmethod
-    def _normalize_selected_expressions(raw_selected_expressions: Any) -> List[dict[str, Any]]:
-        if not isinstance(raw_selected_expressions, list):
-            return []
+    def _normalize_hook_expressions(
+        raw_expressions: List[Any], candidates: List[Dict[str, Any]], *, require_id: bool
+    ) -> List[Dict[str, Any]]:
+        """候选条目需有 ID，选择结果允许插件直接提供表达文本。"""
 
-        selected_expressions: List[dict[str, Any]] = []
-        for raw_expression in raw_selected_expressions:
+        original_styles = {candidate["style"] for candidate in candidates}
+        expressions: List[Dict[str, Any]] = []
+        for raw_expression in raw_expressions:
             if not isinstance(raw_expression, dict):
                 continue
+            expression_id = raw_expression.get("id")
+            if require_id and not isinstance(expression_id, int):
+                continue
             situation = str(raw_expression.get("situation") or "").strip()
-            style = normalize_expression_style_for_learning(str(raw_expression.get("style") or "").strip())
-            if not situation or not style or is_prompt_example_expression_style(style):
+            style = normalize_expression_style_for_learning(str(raw_expression.get("style") or ""), original_styles)
+            if not situation or not style or style in PROMPT_EXAMPLE_EXPRESSION_STYLES:
                 continue
             normalized_expression = {
                 "situation": situation,
                 "style": style,
-                "count": raw_expression.get("count", 1) or 1,
+                "count": raw_expression.get("count", 1),
             }
-            expression_id = raw_expression.get("id")
             if isinstance(expression_id, int):
                 normalized_expression["id"] = expression_id
-            selected_expressions.append(normalized_expression)
-        return selected_expressions
+            expressions.append(normalized_expression)
+        return expressions
 
     def _build_selection_result_from_ids(
         self,
@@ -542,13 +512,6 @@ class MaisakaExpressionSelector:
                 .values(last_active_time=now)
             )
 
-    @staticmethod
-    def _should_invoke_hook(runtime_manager: Any, hook_name: str) -> bool:
-        checker = getattr(runtime_manager, "has_hook_handlers", None)
-        if not callable(checker):
-            return True
-        return bool(checker(hook_name))
-
     async def _record_selected_activity(self, selected_ids: List[int]) -> None:
         if not selected_ids:
             return
@@ -589,12 +552,12 @@ class MaisakaExpressionSelector:
         runtime_manager = self._get_runtime_manager()
         before_hook = "expression.select.before_select"
         after_hook = "expression.select.after_selection"
-        invoke_before = self._should_invoke_hook(runtime_manager, before_hook)
-        invoke_after = self._should_invoke_hook(runtime_manager, after_hook)
-        before_kwargs: Dict[str, Any] = {"candidates": candidates, "max_num": len(candidates)}
+        invoke_before = runtime_manager.has_hook_handlers(before_hook)
+        invoke_after = runtime_manager.has_hook_handlers(after_hook)
+        before_kwargs: Dict[str, Any] = {}
         if invoke_before or invoke_after:
             target_message = (reply_message.processed_plain_text or "").strip() if reply_message is not None else ""
-            hook_kwargs = {
+            before_kwargs = {
                 "chat_id": session_id,
                 "session_id": session_id,
                 "chat_info": self._build_chat_info(chat_history),
@@ -607,7 +570,6 @@ class MaisakaExpressionSelector:
                 "think_level": 0,
                 "candidates": candidates,
             }
-            before_kwargs = hook_kwargs
         if invoke_before:
             before_select_result = await runtime_manager.invoke_hook(before_hook, **before_kwargs)
             if before_select_result.aborted:
@@ -615,9 +577,11 @@ class MaisakaExpressionSelector:
                 logger.info(f"表达方式选择跳过：session_id={session_id} {interruption}")
                 return MaisakaExpressionSelectionResult(hook_abort=interruption.to_dict())
             before_kwargs = before_select_result.kwargs
-            if bool(getattr(before_select_result, "modified", False)):
-                candidates = self._normalize_candidate_list(before_kwargs.get("candidates"), candidates)
-                max_num = int(before_kwargs.get("max_num") or len(candidates))
+            if before_select_result.modified:
+                raw_candidates = before_kwargs.get("candidates")
+                if isinstance(raw_candidates, list) and raw_candidates != candidates:
+                    candidates = self._normalize_hook_expressions(raw_candidates, candidates, require_id=True)
+                max_num = int(before_kwargs.get("max_num", len(candidates)))
                 if max_num >= 0:
                     candidates = candidates[:max_num]
         if not candidates:
@@ -633,12 +597,6 @@ class MaisakaExpressionSelector:
         if invoke_after:
             selected_ids = list(selection_result.selected_expression_ids)
             selected_expressions = list(selection_result.selected_expressions)
-            if not selected_expressions and selected_ids:
-                selected_expressions = [
-                    candidate
-                    for candidate in candidates
-                    if candidate.get("id") in selected_ids
-                ]
             after_selection_result = await runtime_manager.invoke_hook(
                 after_hook,
                 **{
@@ -652,20 +610,20 @@ class MaisakaExpressionSelector:
                 interruption = HookAbortedError(after_selection_result)
                 logger.info(f"表达方式选择跳过：session_id={session_id} {interruption}")
                 return MaisakaExpressionSelectionResult(hook_abort=interruption.to_dict())
-            if bool(getattr(after_selection_result, "modified", False)):
+            if after_selection_result.modified:
                 after_kwargs = after_selection_result.kwargs
                 raw_selected_ids = after_kwargs.get("selected_expression_ids")
                 raw_selected_expressions = after_kwargs.get("selected_expressions")
-                hook_selected_expressions = self._normalize_selected_expressions(raw_selected_expressions)
-                if hook_selected_expressions and raw_selected_expressions != selected_expressions:
+                if isinstance(raw_selected_expressions, list) and raw_selected_expressions != selected_expressions:
+                    hook_selected_expressions = self._normalize_hook_expressions(
+                        raw_selected_expressions, candidates, require_id=False
+                    )
                     final_result = self._build_selection_result_from_expressions(hook_selected_expressions)
-                else:
-                    hook_selected_ids = self._normalize_selected_ids(raw_selected_ids, candidates)
-                    if hook_selected_ids or raw_selected_ids == []:
-                        final_result = self._build_selection_result_from_ids(
-                            candidates=candidates,
-                            selected_ids=hook_selected_ids,
-                        )
+                elif isinstance(raw_selected_ids, list) and raw_selected_ids != selected_ids:
+                    final_result = self._build_selection_result_from_ids(
+                        candidates=candidates,
+                        selected_ids=self._normalize_selected_ids(raw_selected_ids, candidates),
+                    )
 
         await self._record_selected_activity(final_result.selected_expression_ids)
         return final_result

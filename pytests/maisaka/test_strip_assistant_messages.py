@@ -34,6 +34,7 @@ from src.maisaka.context.messages import (
 )
 from src.maisaka.focus.group_runtime import FocusChatLoopService
 from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine
+from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
 
 
 def _make_user_history_message(text: str = "今天天气真好") -> SessionBackedMessage:
@@ -111,13 +112,15 @@ def _setup_loop_service(
     monkeypatch.setattr(chat_loop_module.global_config.experimental, "passive_replyer", passive_replyer)
     monkeypatch.setattr(chat_loop_module.global_config.debug, "save_maisaka_reasoning", False)
     monkeypatch.setattr(chat_loop_module.global_config.agent, "planner_enabled", False)
-    monkeypatch.setattr(chat_loop_module, "query_runtime_hook_handlers", lambda _mgr, _name: False)
     monkeypatch.setattr(chat_loop_module, "complete_missing_planner_action", AsyncMock(return_value=None))
     monkeypatch.setattr(service, "_resolve_enable_visual_message", lambda _kind: False)
     monkeypatch.setattr(
         service,
         "_get_runtime_manager",
-        lambda: SimpleNamespace(invoke_hook=AsyncMock(return_value=SimpleNamespace(kwargs={}))),
+        lambda: SimpleNamespace(
+            has_hook_handlers=lambda _name: False,
+            invoke_hook=AsyncMock(side_effect=lambda name, **kwargs: HookDispatchResult(name, kwargs)),
+        ),
     )
 
     seen_requests: List[List[ContextItem]] = []

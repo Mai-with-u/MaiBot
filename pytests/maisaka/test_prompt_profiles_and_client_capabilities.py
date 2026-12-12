@@ -323,7 +323,10 @@ async def test_replyer_regenerates_on_reasoning_only_for_non_continuation_client
     monkeypatch.setattr(
         generator,
         "_get_runtime_manager",
-        lambda: SimpleNamespace(invoke_hook=AsyncMock(side_effect=lambda name, **kw: HookDispatchResult(name, kw))),
+        lambda: SimpleNamespace(
+            has_hook_handlers=lambda _name: True,
+            invoke_hook=AsyncMock(side_effect=lambda name, **kw: HookDispatchResult(name, kw)),
+        ),
     )
 
     assert generator.generation_dependencies(model_info) == ("reply_target",)

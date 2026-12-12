@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Sequence, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, TypedDict, cast
 
 import asyncio
 import time
@@ -61,7 +61,6 @@ from src.plugin_runtime.hook_payloads import (
     serialize_tool_definitions,
 )
 from src.plugin_runtime.hook_schema_utils import build_object_schema
-from src.plugin_runtime.host.hook_dispatcher import query_runtime_hook_handlers
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.plugin_runtime.host.reply_extensions import build_reply_extension_capabilities
 from src.services.llm_service import LLMServiceClient
@@ -100,6 +99,9 @@ from src.maisaka.scenes.factory import get_prompt_profile
 
 from .planner_action_judge import complete_missing_planner_action
 from .tool_arguments import filter_tool_call_items
+
+if TYPE_CHECKING:
+    from src.plugin_runtime.integration import PluginRuntimeManager
 
 REQUEST_TYPE_BY_REQUEST_KIND = {
     "expression_selector": "expression.selector",
@@ -785,11 +787,11 @@ class MaisakaChatLoopService:
         return llm_client
 
     @staticmethod
-    def _get_runtime_manager() -> Any:
+    def _get_runtime_manager() -> "PluginRuntimeManager":
         """获取插件运行时管理器。
 
         Returns:
-            Any: 插件运行时管理器单例。
+            PluginRuntimeManager: 插件运行时管理器单例。
         """
 
         from src.plugin_runtime.integration import get_plugin_runtime_manager
@@ -1460,7 +1462,7 @@ class MaisakaChatLoopService:
         }
 
         runtime_manager = self._get_runtime_manager()
-        if query_runtime_hook_handlers(runtime_manager, "maisaka.planner.before_request"):
+        if runtime_manager.has_hook_handlers("maisaka.planner.before_request"):
             serialized_items = serialize_prompt_items(built_messages)
             before_request_result = await runtime_manager.invoke_hook(
                 "maisaka.planner.before_request",

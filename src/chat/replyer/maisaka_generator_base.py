@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field, replace
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 import asyncio
 import random
@@ -70,6 +70,9 @@ from .gemini_output import GeminiReplyFormatError, normalize_gemini_reply
 from .maisaka_expression_selector import maisaka_expression_selector
 from .prompt_profiles import get_reply_prompt_profile, resolve_reply_prompt_profile
 from .reply_prompt import ChatReplyPromptMixin
+
+if TYPE_CHECKING:
+    from src.plugin_runtime.integration import PluginRuntimeManager
 
 logger = get_logger("replyer")
 
@@ -280,28 +283,6 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         sender_name = user_info.user_cardname or user_info.user_nickname or user_info.user_id
         return f"{sender_name} 的消息 msg_id={to_display_message_id(message_id)} 中的第 {image_index + 1} 张图片"
 
-    def _format_attachment_at_target(
-        self,
-        raw_target: Any,
-        chat_history: List[LLMContextMessage],
-        reply_message: Optional[SessionMessage],
-    ) -> str:
-        if isinstance(raw_target, dict):
-            user_id = str(raw_target.get("user_id") or "").strip()
-            message_id = str(raw_target.get("msg_id") or raw_target.get("message_id") or "").strip()
-        else:
-            user_id = ""
-            message_id = str(raw_target or "").strip()
-
-        target_message = self._find_message_by_id(chat_history, reply_message, message_id)
-        if target_message is not None:
-            user_info = target_message.message_info.user_info
-            target_name = user_info.user_cardname or user_info.user_nickname or user_info.user_id
-            return f"@{target_name}".strip()
-        if user_id:
-            return f"@{user_id}"
-        return f"msg_id={to_display_message_id(message_id)} 的发送者"
-
     def _build_reply_attachment_prompt(
         self,
         *,
@@ -356,29 +337,6 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
             return get_locale().lower()
         except Exception:
             return "zh-cn"
-
-    @staticmethod
-    def _build_text_from_message_sequence(message: SessionBackedMessage) -> str:
-        text_parts: List[str] = []
-        for component in message.raw_message.components:
-            if isinstance(component, TextComponent):
-                text_parts.append(component.text)
-                continue
-            if isinstance(component, AtComponent):
-                rendered_at = BaseMaisakaReplyGenerator._render_target_at_component(component)
-                if rendered_at:
-                    text_parts.append(rendered_at)
-                continue
-            if isinstance(component, ImageComponent) and component.content:
-                text_parts.append(component.content)
-                continue
-            if isinstance(component, EmojiComponent) and component.content:
-                text_parts.append(component.content)
-                continue
-            if isinstance(component, VoiceComponent) and component.content:
-                text_parts.append(component.content)
-
-        return " ".join(part.strip() for part in text_parts if part and part.strip()).strip()
 
     def _extract_keyword_reaction_match_text(
         self,
@@ -470,8 +428,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         """触发 replyer 模型请求前 Hook，允许插件按 Item 改写请求。"""
 
         runtime_manager = self._get_runtime_manager()
-        has_hook_handlers = getattr(runtime_manager, "has_hook_handlers", None)
-        if callable(has_hook_handlers) and not has_hook_handlers("maisaka.replyer.before_model_request"):
+        if not runtime_manager.has_hook_handlers("maisaka.replyer.before_model_request"):
             return request_messages
 
         try:
@@ -715,7 +672,7 @@ class BaseMaisakaReplyGenerator(ChatReplyPromptMixin):
         return continued_result, continuation_items
 
     @staticmethod
-    def _get_runtime_manager() -> Any:
+    def _get_runtime_manager() -> "PluginRuntimeManager":
         from src.plugin_runtime.integration import get_plugin_runtime_manager
 
         return get_plugin_runtime_manager()

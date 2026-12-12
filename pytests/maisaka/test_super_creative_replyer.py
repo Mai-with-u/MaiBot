@@ -81,7 +81,8 @@ def replyer(monkeypatch):
                 kwargs.update(retry=True, retry_reason="换个比喻")
         return HookDispatchResult(hook_name=name, kwargs=kwargs)
 
-    monkeypatch.setattr(generator, "_get_runtime_manager", lambda: SimpleNamespace(invoke_hook=invoke_hook))
+    runtime = SimpleNamespace(has_hook_handlers=lambda _name: True, invoke_hook=invoke_hook)
+    monkeypatch.setattr(generator, "_get_runtime_manager", lambda: runtime)
     return SimpleNamespace(
         generator=generator, calls=calls, responses=responses, after_responses=after_responses, state=state,
     )

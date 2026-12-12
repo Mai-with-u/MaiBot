@@ -124,7 +124,8 @@ def _make_generator_for_attempts(
             hook_handler(name, kwargs)
         return HookDispatchResult(hook_name=name, kwargs=kwargs)
 
-    monkeypatch.setattr(generator, "_get_runtime_manager", lambda: SimpleNamespace(invoke_hook=invoke_hook))
+    runtime = SimpleNamespace(has_hook_handlers=lambda _name: True, invoke_hook=invoke_hook)
+    monkeypatch.setattr(generator, "_get_runtime_manager", lambda: runtime)
     return generator
 
 

@@ -23,6 +23,7 @@ from src.llm_models.payload_content.context_item import (
 from src.llm_models.payload_content.tool_option import ToolOption
 from src.maisaka import chat_loop_service as chat_loop_module
 from src.maisaka.chat_loop_service import MaisakaChatLoopService
+from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
 
 
 def _make_reasoning_item(item_id: str = "reason-1", text: str = "先思考一下当前上下文") -> ReasoningItem:
@@ -110,7 +111,6 @@ def _prepare_service(
 ) -> tuple[MaisakaChatLoopService, List[Dict[str, Any]], List[str]]:
     monkeypatch.setattr(chat_loop_module.global_config.debug, "save_maisaka_reasoning", False)
     monkeypatch.setattr(chat_loop_module.global_config.agent, "planner_enabled", False)
-    monkeypatch.setattr(chat_loop_module, "query_runtime_hook_handlers", lambda _mgr, _name: False)
     monkeypatch.setattr(chat_loop_module, "complete_missing_planner_action", AsyncMock(return_value=None))
 
     warnings: List[str] = []
@@ -125,7 +125,10 @@ def _prepare_service(
     monkeypatch.setattr(
         service,
         "_get_runtime_manager",
-        lambda: SimpleNamespace(invoke_hook=AsyncMock(return_value=SimpleNamespace(kwargs={}))),
+        lambda: SimpleNamespace(
+            has_hook_handlers=lambda _name: False,
+            invoke_hook=AsyncMock(side_effect=lambda name, **kwargs: HookDispatchResult(name, kwargs)),
+        ),
     )
 
     recorded_calls: List[Dict[str, Any]] = []
