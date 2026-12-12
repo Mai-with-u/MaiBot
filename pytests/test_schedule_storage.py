@@ -23,7 +23,7 @@ from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.services.schedules.repository import ScheduleRepository, read_schedule_items, schedule_path
 from src.services.schedules.service import ScheduleService
 from src.services.schedules.store import TodoStore
-from src.webui.routers.desktop_pet import _todo_summary
+from src.webui.routers import desktop_pet
 
 
 @pytest.fixture
@@ -169,8 +169,29 @@ def test_snapshot_and_webui_read_new_files_without_loading_old_storage(tmp_path:
     assert [item["session_id"] for item in snapshot] == ["owner"]
     assert build_todo_context("group-a") == ""
     monkeypatch.setattr("src.webui.routers.desktop_pet.schedules_directory", lambda: tmp_path)
-    assert _todo_summary()["pending"] == 2
+    assert desktop_pet._todo_summary()["pending"] == 2
     assert len(read_schedule_items(tmp_path)) == 2
+
+
+def test_disabled_desktop_pet_skips_todo_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(desktop_pet_service, "status", lambda: {"enabled": False})
+    read = Mock()
+    monkeypatch.setattr(desktop_pet, "_todo_summary", read)
+    response = desktop_pet.status()
+    read.assert_not_called()
+    assert response == {"enabled": False, "todos": None}
+
+
+def test_pet_status_distinguishes_broken_schedules_from_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = {"enabled": True, "ready": True, "bubble": "你好"}
+    monkeypatch.setattr(desktop_pet_service, "status", lambda: state)
+    monkeypatch.setattr(desktop_pet, "schedules_directory", lambda: tmp_path)
+    assert desktop_pet.status() == {**state, "todos": {"pending": 0, "items": []}}
+    add(ScheduleRepository(tmp_path), "owner")
+    (tmp_path / "broken.json").write_text("[", encoding="utf-8")
+    assert desktop_pet.status() == {**state, "todos": None}
 
 
 @pytest.mark.asyncio
