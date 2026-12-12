@@ -10,7 +10,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from typing import Any, Callable, Dict, List, Literal, Optional, Protocol, Set, Tuple, runtime_checkable
+from typing import Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Protocol, Set, Tuple, runtime_checkable
 import json
 import re
 
@@ -125,6 +125,15 @@ class ToolContentItem:
         return f"[{self.content_type} 内容]"
 
 
+class ToolIdentity(NamedTuple):
+    """工具的真实来源，与同名冲突时分配给模型的别名无关。"""
+
+    provider: str
+    original_name: str
+    plugin_id: str
+    server_name: str
+
+
 @dataclass(init=False, slots=True)
 class ToolSpec:
     """统一工具声明。"""
@@ -175,6 +184,15 @@ class ToolSpec:
         self.icons = list(icons or [])
         self.annotation = annotation
         self.metadata = dict(metadata or {})
+
+    @property
+    def identity(self) -> ToolIdentity:
+        return ToolIdentity(
+            self.metadata.get("registry_provider_name", self.provider_name),
+            self.metadata.get("registry_original_name", self.name),
+            str(self.metadata.get("plugin_id", "")),
+            str(self.metadata.get("server_name", "")),
+        )
 
     def build_llm_description(self) -> str:
         """构建供 LLM 使用的描述文本。
@@ -227,6 +245,21 @@ class ToolExecutionContext:
     platform: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
     is_focus: bool = False
+    # Planner 请求期间保存当时可见的目录，包括仅出现在按需工具列表中的声明。
+    planned_tools: Optional[Mapping[str, ToolSpec]] = None
+
+    def matches_planned_tool(self, spec: ToolSpec, call_id: str) -> bool:
+        """直接调用按当前目录解析，模型决策只能使用其请求时的工具来源。"""
+        if self.planned_tools is None:
+            return True
+        planned = self.planned_tools.get(spec.name)
+        if planned is not None and planned.identity == spec.identity:
+            return True
+        logger.warning(
+            "工具来源或可用范围已变化: tool=%s call_id=%s planned=%s current=%s",
+            spec.name, call_id, planned.identity if planned else None, spec.identity,
+        )
+        return False
 
 
 @dataclass(slots=True)
@@ -456,6 +489,7 @@ class ToolRegistry:
         for provider, original in entries:
             name = original.name
             spec = deepcopy(original)
+            spec.metadata["registry_provider_name"] = provider.provider_name
             spec.metadata["registry_original_name"] = name
             if name in routes:
                 source = str(
@@ -550,6 +584,12 @@ class ToolRegistry:
         if route is not None:
             provider, spec = route
             original_name = spec.metadata["registry_original_name"]
+            if context is not None and not context.matches_planned_tool(spec, invocation.call_id):
+                return ToolExecutionResult(
+                    tool_name=invocation.tool_name,
+                    success=False,
+                    error_message=f"工具 {invocation.tool_name} 的来源或可用范围已变化，请重新查询工具。",
+                )
             if (provider.provider_name, original_name) in self._get_blocked_tool_keys(availability_context):
                 return ToolExecutionResult(
                     tool_name=invocation.tool_name,

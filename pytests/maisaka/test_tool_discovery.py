@@ -4,17 +4,18 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
-from typing import List, Optional, cast
-from unittest.mock import AsyncMock
+from typing import List, Optional, Tuple, cast
+from unittest.mock import AsyncMock, Mock
 
 import json
 
 import pytest
 
+from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.chat_manager import BotChatSession
 from src.config.config import global_config
 from src.config.model_configs import ModelInfo
-from src.core.tooling import ToolExecutionResult, ToolInvocation, ToolRegistry, ToolSpec
+from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolRegistry, ToolSpec
 from src.llm_models.model_client.base_client import ResponseRequest
 from src.llm_models.model_client.openai_client import _convert_messages
 from src.llm_models.model_client.openai_responses_client import _convert_context_items
@@ -30,17 +31,20 @@ from src.llm_models.payload_content.context_item import (
     build_provider_endpoint_fingerprint,
 )
 from src.llm_models.payload_content.context_snapshot import deserialize_context_items_snapshot, serialize_context_items_snapshot
-from src.llm_models.payload_content.tool_option import normalize_tool_options
+from src.llm_models.payload_content.tool_option import ToolCall, normalize_tool_options
+from src.maisaka.builtin_tool import subagent
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.tool_search import get_tool_spec, handle_tool
 from src.maisaka.chat_loop_service import MaisakaChatLoopService
 from src.maisaka.context.messages import LLMContextMessage, ModelOutputContextMessage, ToolResultMessage
 from src.maisaka.focus.group_runtime import FocusGroupRuntime
 from src.maisaka.focus.tools import FocusToolRouter
-from src.maisaka.reasoning_engine import MaisakaReasoningEngine, _tool_definition_name
+from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine, _tool_definition_name
 from src.maisaka.runtime import MaisakaHeartFlowChatting
 from src.maisaka.tool_discovery import TOOL_LOADED_INSTRUCTION
 from src.maisaka.tool_result_condenser import should_condense_tool_result
+from src.mcp_module.provider import MCPToolProvider
+from src.mcp_module.service import MCPService
 
 
 def plugin_spec():
@@ -85,6 +89,126 @@ def runtime(spec=None) -> MaisakaHeartFlowChatting:
     return chat
 
 
+def mcp_runtime(blocked=None) -> Tuple[MaisakaHeartFlowChatting, List[ToolSpec], AsyncMock]:
+    chat = runtime()
+    chat.log_prefix = "[test]"
+    chat.expand_message_id_aliases = lambda arguments: arguments
+    chat._update_stage_status = Mock()
+    chat._reset_consecutive_wait_count = Mock()
+    tools = [
+        ToolSpec(
+            name="lookup", title=server, provider_name="mcp", provider_type="mcp",
+            parameters_schema={"type": "object", "properties": {"key": {"type": "string"}}},
+            metadata={"server_name": server},
+        )
+        for server in ("Alpha", "Beta")
+    ]
+    invoke = AsyncMock(return_value=ToolExecutionResult(tool_name="lookup", success=True))
+    service = SimpleNamespace(list_tools=AsyncMock(return_value=tools), call_tool_invocation=invoke)
+    chat._tool_registry = ToolRegistry(blocked_tools=blocked)
+    chat._tool_registry.register_provider(MCPToolProvider(cast(MCPService, service)))
+    return chat, tools, invoke
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("load_all", [False, True])
+async def test_planner_keeps_mcp_source_until_next_request(monkeypatch, load_all):
+    monkeypatch.setattr(global_config.capabilities, "load_all_tools", load_all)
+    chat, tools, invoke = mcp_runtime()
+    engine = MaisakaReasoningEngine(chat)
+    engine._record_tool_execution_effects = AsyncMock()
+    engine._append_tool_execution_result = Mock()
+    engine._emit_planner_progress = AsyncMock()
+    first = CycleRuntimeState()
+    await engine._build_action_tool_definitions(first, selected_history=[])
+    assert first.planned_tools["lookup"].identity.server_name == "Alpha"
+    assert first.planned_tools["mcp_Beta_lookup"].identity.server_name == "Beta"
+
+    tools.pop(0)
+    call = ToolCall(call_id="old", func_name="lookup", args={"key": "alpha"})
+    _, _, _, results = await engine._handle_tool_calls([call], "", CycleDetail(cycle_id=1), first)
+    assert not results[0]["success"] and "来源" in results[0]["error_message"]
+    assert results[0]["tool_title"] == "Alpha"
+    invoke.assert_not_awaited()
+
+    second = CycleRuntimeState()
+    await engine._build_action_tool_definitions(second, selected_history=[])
+    call = ToolCall(call_id="new", func_name="lookup", args={"key": "beta"})
+    _, _, _, results = await engine._handle_tool_calls([call], "", CycleDetail(cycle_id=2), second)
+    assert results[0]["success"]
+    invoke.assert_awaited_once()
+    assert invoke.await_args is not None
+    assert invoke.await_args.args[0].metadata["mcp_server_name"] == "Beta"
+
+
+@pytest.mark.asyncio
+async def test_planner_source_binding_still_checks_current_availability():
+    blocked = set()
+    chat, tools, invoke = mcp_runtime(lambda _: blocked)
+    registry = chat._tool_registry
+    context = ToolExecutionContext(planned_tools={spec.name: spec for spec in await registry.list_tools()})
+    blocked.add(("mcp", "lookup"))
+    result = await registry.invoke(ToolInvocation("lookup"), context)
+    assert not result.success and "禁用" in result.error_message
+    blocked.clear()
+    tools.clear()
+    result = await registry.invoke(ToolInvocation("lookup"), context)
+    assert not result.success and "未找到" in result.error_message
+    tools.append(ToolSpec(name="new_tool", provider_name="mcp", metadata={"server_name": "Beta"}))
+    result = await registry.invoke(ToolInvocation("new_tool"), context)
+    assert not result.success and "来源" in result.error_message
+    invoke.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_focus_rechecks_source_after_schema_validation(monkeypatch):
+    chat, tools, invoke = mcp_runtime()
+    group = SimpleNamespace(members={chat.session_id: chat}, is_member_valid=lambda _: True, scope_id="scope")
+    router = FocusToolRouter(cast(FocusGroupRuntime, group))
+    await router.refresh()
+    get_spec = chat._tool_registry.get_tool_spec
+
+    async def disconnect_after_lookup(name, context):
+        spec = await get_spec(name, context)
+        tools.pop(0)
+        return spec
+
+    monkeypatch.setattr(chat._tool_registry, "get_tool_spec", disconnect_after_lookup)
+    _, result, _, _ = await router.invoke("lookup", {"session_id": chat.session_id}, "call", "")
+    assert not result.success and "来源" in result.error_message
+    invoke.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_subagent_cannot_grant_or_invoke_replacement_tool(monkeypatch):
+    chat, tools, invoke = mcp_runtime()
+    engine = MaisakaReasoningEngine(chat)
+    ctx = _tool_context(chat, engine)
+    specs = await chat._tool_registry.list_tools(engine._build_tool_availability_context())
+    context = ToolExecutionContext(planned_tools={spec.name: spec for spec in specs})
+    tools.pop(0)
+    refused = await subagent.handle_tool(
+        ctx, ToolInvocation("subagent", {"task": "query", "tools": ["lookup"]}), context,
+    )
+    assert not refused.success and "来源" in refused.error_message
+
+    call = ToolCall(call_id="call", func_name="lookup", args={})
+    message = ModelOutputContextMessage(FunctionCallItem(
+        meta=ContextItemMeta.create(logical_turn_id="turn"),
+        tool_call=ContextToolCall(call_id=call.call_id, func_name=call.func_name, args_json=b"{}"),
+    ))
+    chat.run_sub_agent = AsyncMock(side_effect=[
+        SimpleNamespace(content="", tool_calls=[call], raw_messages=[message]),
+        SimpleNamespace(content="结束", tool_calls=[]),
+    ])
+    monitor = AsyncMock()
+    monkeypatch.setattr(subagent, "emit_subagent_round", AsyncMock())
+    monkeypatch.setattr(subagent, "emit_subagent_tool_result", monitor)
+    await subagent._run_sub_agent_rounds(ctx, task_id="sub", task="query", granted_specs=[specs[0]], tool_usage={})
+    assert monitor.await_args is not None and not monitor.await_args.kwargs["success"]
+    invoke.assert_not_awaited()
+
+
 def append_search(chat, result):
     call = FunctionCallItem(meta=ContextItemMeta.create(logical_turn_id="turn"), tool_call=ContextToolCall(call_id="search-1", func_name="tool_search", args_json=b'{"query":"plugin_query"}'))
     message = ToolResultMessage(content=result.get_history_content(), timestamp=datetime.now(), tool_call_id="search-1", logical_turn_id="turn", tool_name="tool_search", success=result.success)
@@ -115,13 +239,13 @@ async def test_search_keeps_top_level_tools_and_directory_stable_across_rounds(m
     chat = runtime()
     engine = MaisakaReasoningEngine(chat)
     engine._turn_passive_replyer = False
-    before, directory = await engine._build_action_tool_definitions()
+    before, directory = await engine._build_action_tool_definitions(CycleRuntimeState())
     assert [_tool_definition_name(tool) for tool in before] == (["tool_search", "plugin_query"] if load_all else ["tool_search"])
     assert ("plugin_query" in directory) is not load_all
     assert chat.is_action_tool_currently_available("plugin_query") is load_all
     result = await handle_tool(_tool_context(chat, engine), ToolInvocation(tool_name="tool_search", arguments={"query": "plugin_query"}))
     append_search(chat, result)
-    after, next_directory = await engine._build_action_tool_definitions()
+    after, next_directory = await engine._build_action_tool_definitions(CycleRuntimeState())
     assert before == after
     assert directory == next_directory
     assert chat.is_action_tool_currently_available("plugin_query")
@@ -132,7 +256,7 @@ async def test_search_keeps_top_level_tools_and_directory_stable_across_rounds(m
     assert "next_action" not in payload
     # 按需加载时，删除加载历史会清除执行状态；全量加载时工具依然可执行。
     chat._chat_history.clear()
-    trimmed, trimmed_directory = await engine._build_action_tool_definitions()
+    trimmed, trimmed_directory = await engine._build_action_tool_definitions(CycleRuntimeState())
     assert trimmed == before
     assert trimmed_directory == directory
     assert chat.is_action_tool_currently_available("plugin_query") is load_all
@@ -251,7 +375,7 @@ async def test_tool_search_inject_top_level_includes_discovered_tools_in_definit
     chat = runtime()
     engine = MaisakaReasoningEngine(chat)
     engine._turn_passive_replyer = False
-    before, _ = await engine._build_action_tool_definitions()
+    before, _ = await engine._build_action_tool_definitions(CycleRuntimeState())
     assert "plugin_query" not in [_tool_definition_name(tool) for tool in before]
 
     result = await handle_tool(
@@ -262,11 +386,11 @@ async def test_tool_search_inject_top_level_includes_discovered_tools_in_definit
     assert payload["instruction"] == "已将工具定义加入下一轮可用工具列表，请直接发起调用。"
     assert "无需等待顶层" not in payload["instruction"]
     append_search(chat, result)
-    after, _ = await engine._build_action_tool_definitions()
+    after, _ = await engine._build_action_tool_definitions(CycleRuntimeState())
     assert "plugin_query" in [_tool_definition_name(tool) for tool in after]
 
     monkeypatch.setattr(global_config.capabilities, "tool_search_inject_top_level", False)
-    hidden, _ = await engine._build_action_tool_definitions()
+    hidden, _ = await engine._build_action_tool_definitions(CycleRuntimeState())
     assert "plugin_query" not in [_tool_definition_name(tool) for tool in hidden]
 
 

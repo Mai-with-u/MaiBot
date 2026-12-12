@@ -205,6 +205,7 @@ class CycleRuntimeState:
     planner_ended_at: Optional[float] = None
     current_stage_started_at: float = 0.0
     action_tool_count: int = 0
+    planned_tools: Dict[str, ToolSpec] = field(default_factory=dict)
     response: Optional[ChatResponse] = None
     reply_target_message: Optional[SessionMessage] = None
     planner_extra_lines: list[str] = field(default_factory=list)
@@ -315,6 +316,7 @@ class MaisakaReasoningEngine:
 
     async def _build_action_tool_definitions(
         self,
+        state: CycleRuntimeState,
         selected_history: Optional[list[LLMContextMessage]] = None,
     ) -> tuple[list[ToolDefinitionInput], str]:
         """构造 Action Loop 阶段可见的工具定义与 deferred tools 提示。"""
@@ -344,6 +346,8 @@ class MaisakaReasoningEngine:
                 continue
             deferred_tool_specs.append(tool_spec)
 
+        # 保留本轮展示的来源。模型思考期间服务可能断开，同名工具的别名会随之变化。
+        state.planned_tools = {spec.name: spec for spec in (*visible_builtin_tool_specs, *deferred_tool_specs)}
         self._runtime.update_deferred_tool_specs(deferred_tool_specs)
         if global_config.capabilities.load_all_tools:
             active_specs = [*visible_builtin_tool_specs, *deferred_tool_specs]
@@ -836,7 +840,7 @@ class MaisakaReasoningEngine:
             self._runtime._update_stage_status("组织上下文", "正在准备：可用工具", round_text=round_text)
             started = time.perf_counter()
             try:
-                return await self._build_action_tool_definitions(selected_history=selected_history)
+                return await self._build_action_tool_definitions(state, selected_history=selected_history)
             finally:
                 context_timings["可用工具"] = time.perf_counter() - started
 
@@ -2481,11 +2485,8 @@ class MaisakaReasoningEngine:
             return False, "", tool_result_summaries, tool_monitor_results
 
         execution_context = self._build_tool_execution_context(latest_thought)
-        availability_context = self._build_tool_availability_context()
-        tool_spec_map = {
-            tool_spec.name: tool_spec
-            for tool_spec in await self._runtime._tool_registry.list_tools(availability_context)
-        }
+        tool_spec_map = state.planned_tools
+        execution_context.planned_tools = tool_spec_map
         total_tool_count = len(tool_calls)
         for tool_index, tool_call in enumerate(tool_calls, start=1):
             self._log_tool_call_source(tool_call, stage=f"Planner {tool_index}/{total_tool_count}")
