@@ -1,8 +1,9 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import text
+from sqlalchemy.sql.dml import UpdateBase
 from sqlmodel import col, select
 
 import hashlib
@@ -126,14 +127,14 @@ def _collect_message_stats(period_start: datetime, period_end: datetime) -> dict
 
     with get_db_session(auto_commit=False) as session:
         rows = session.exec(
-            text(
+            cast(UpdateBase, text(
                 """
                 SELECT platform, user_id, group_id, reply_frequency
                 FROM mai_messages
                 WHERE COALESCE(received_at, timestamp) >= :period_start
                   AND COALESCE(received_at, timestamp) < :period_end
                 """
-            ),
+            )),
             params={
                 "period_start": _to_db_datetime(period_start),
                 "period_end": _to_db_datetime(period_end),
@@ -224,7 +225,7 @@ def _collect_llm_usage(period_start: datetime, period_end: datetime) -> dict[str
 
     with get_db_session(auto_commit=False) as session:
         rows = session.exec(
-            text(
+            cast(UpdateBase, text(
                 """
                 SELECT
                     COALESCE(NULLIF(task_name, ''), request_type, 'unknown') AS task_name,
@@ -238,7 +239,7 @@ def _collect_llm_usage(period_start: datetime, period_end: datetime) -> dict[str
                   AND timestamp < :period_end
                 GROUP BY task_name, model_name
                 """
-            ),
+            )),
             params={
                 "period_start": _to_db_datetime(period_start),
                 "period_end": _to_db_datetime(period_end),

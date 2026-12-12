@@ -85,7 +85,7 @@ class _TransferJob:
 
     def __init__(self, job_id: str, kind: Literal["export", "import"]) -> None:
         self.job_id = job_id
-        self.kind = kind
+        self.kind: Literal["export", "import"] = kind
         self.status: TransferJobStatus = "pending"
         self.progress = 0
         self.message = "等待处理"
@@ -443,7 +443,7 @@ class TransferService:
             job.status = "running"
             job.message = "正在扫描需要导出的文件"
 
-            parts = list(_REQUIRED_EXPORT_PARTS)
+            parts: List[str] = list(_REQUIRED_EXPORT_PARTS)
             if request.include_plugins:
                 parts.append("plugins")
             if request.include_logs:

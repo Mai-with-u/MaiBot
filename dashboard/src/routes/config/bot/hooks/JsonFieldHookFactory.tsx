@@ -18,7 +18,11 @@ function resolveLabel(schema?: ConfigSchema | FieldSchema, fieldPath?: string): 
     return fieldPath?.split('.').at(-1) || 'JSON 配置'
   }
   if ('label' in schema && schema.label) {
-    return resolveLocalizedText(schema.label, undefined, fieldPath?.split('.').at(-1) || 'JSON 配置')
+    return resolveLocalizedText(
+      schema.label,
+      undefined,
+      fieldPath?.split('.').at(-1) || 'JSON 配置'
+    )
   }
   if ('uiLabel' in schema && schema.uiLabel) {
     return schema.uiLabel
@@ -64,16 +68,17 @@ export function createJsonFieldHook(options: JsonFieldHookOptions): FieldHookCom
     }
 
     const label = resolveLabel(schema, fieldPath)
-    const description = resolveDescription(schema)
+    const rawDescription = resolveDescription(schema)
+    const summaryText =
+      (rawDescription && rawDescription !== label ? rawDescription : '') || options.helperText
 
     return (
       <Card className="space-y-3 p-4 sm:p-6">
         <div className="space-y-1">
           <h3 className={fieldTitleClassName(schema, 'text-base font-semibold')}>{label}</h3>
-          {description && (
-            <p className="text-sm text-muted-foreground whitespace-pre-line">{description}</p>
+          {summaryText && (
+            <p className="text-muted-foreground text-xs whitespace-pre-line">{summaryText}</p>
           )}
-          <p className="text-xs text-muted-foreground">{options.helperText}</p>
         </div>
 
         <Textarea
@@ -95,9 +100,9 @@ export function createJsonFieldHook(options: JsonFieldHookOptions): FieldHookCom
         />
 
         {errorMessage ? (
-          <p className="text-sm text-destructive">JSON 解析失败：{errorMessage}</p>
+          <p className="text-destructive text-sm">JSON 解析失败：{errorMessage}</p>
         ) : (
-          <p className="text-sm text-muted-foreground">JSON 有效，修改会立即写回配置草稿。</p>
+          <p className="text-muted-foreground text-sm">JSON 有效，修改会立即写回配置草稿。</p>
         )}
       </Card>
     )

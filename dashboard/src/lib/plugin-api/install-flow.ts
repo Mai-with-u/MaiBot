@@ -75,23 +75,24 @@ export async function updatePlugin(
   release?: { version: string } | null,
   signal?: AbortSignal
 ): Promise<UpdatePluginResult> {
-  const send = (force: boolean, expectedCommit?: string) => backendApi.post<UpdatePluginResult>('/api/webui/plugins/update', {
-    body: {
-      plugin_id: pluginId,
-      repository_url: repositoryUrl,
-      branch: branch,
-      ...(force ? { force: true, expected_commit: expectedCommit } : {}),
-      ...(release === null ? {} : release || (branch === 'main' ? { version: 'latest' } : {})),
-    },
-    errorMessage: '更新插件失败',
-    signal,
-  })
+  const send = (force: boolean, expectedCommit?: string) =>
+    backendApi.post<UpdatePluginResult>('/api/webui/plugins/update', {
+      body: {
+        plugin_id: pluginId,
+        repository_url: repositoryUrl,
+        branch: branch,
+        ...(force ? { force: true, expected_commit: expectedCommit } : {}),
+        ...(release === null ? {} : release || (branch === 'main' ? { version: 'latest' } : {})),
+      },
+      errorMessage: '更新插件失败',
+      signal,
+    })
   let result: UpdatePluginResult
   try {
     result = await send(false)
   } catch (error) {
     const conflict = getUpdateConflict(error)
-    if (!conflict || !await confirmCodeUpdate(conflict, signal)) throw error
+    if (!conflict || !(await confirmCodeUpdate(conflict, signal))) throw error
     result = await send(true, conflict.target_commit)
   }
   if (result.backup_path) {

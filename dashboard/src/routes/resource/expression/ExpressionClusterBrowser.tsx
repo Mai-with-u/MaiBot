@@ -61,26 +61,26 @@ function ClusterMemberRow({
 }) {
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_2.75rem] gap-2 border-b px-3 py-2 last:border-b-0 sm:grid-cols-[4.5rem_minmax(0,1.1fr)_minmax(0,1fr)_5rem_2.75rem] sm:items-center">
-      <div className="hidden font-mono text-xs text-muted-foreground sm:block">#{member.id}</div>
+      <div className="text-muted-foreground hidden font-mono text-xs sm:block">#{member.id}</div>
       <div className="min-w-0">
         <div className="line-clamp-2 text-sm font-medium" title={member.situation}>
           {member.situation}
         </div>
-        <div className="mt-1 text-xs text-muted-foreground sm:hidden">
+        <div className="text-muted-foreground mt-1 text-xs sm:hidden">
           #{member.id} · {member.count} 次
         </div>
       </div>
       <div className="min-w-0 sm:block">
-        <div className="line-clamp-2 text-sm text-muted-foreground" title={member.style}>
+        <div className="text-muted-foreground line-clamp-2 text-sm" title={member.style}>
           {member.style}
         </div>
         {member.chat_name && (
-          <div className="mt-1 truncate text-xs text-muted-foreground" title={member.chat_name}>
+          <div className="text-muted-foreground mt-1 truncate text-xs" title={member.chat_name}>
             {member.chat_name}
           </div>
         )}
       </div>
-      <div className="hidden text-right text-sm tabular-nums text-muted-foreground sm:block">
+      <div className="text-muted-foreground hidden text-right text-sm tabular-nums sm:block">
         {member.count}
       </div>
       <Button
@@ -141,18 +141,21 @@ export function ExpressionClusterBrowser({ onOpenExpression }: ExpressionCluster
       <AccentPanel showRetroStripeDivider={false}>
         <div className="grid gap-3 px-4 py-3 sm:grid-cols-2 lg:grid-cols-4">
           <div>
-            <div className="text-xs text-muted-foreground">表达数量</div>
+            <div className="text-muted-foreground text-xs">表达数量</div>
             <div className="mt-1 text-lg font-semibold tabular-nums">
               {clusterQuery.data?.sample_count ?? 0}
             </div>
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">聚类数量</div>
+            <div className="text-muted-foreground text-xs">聚类数量</div>
             <div className="mt-1 text-lg font-semibold tabular-nums">{clusters?.length ?? 0}</div>
           </div>
           <div className="min-w-0">
-            <div className="text-xs text-muted-foreground">Embedding</div>
-            <div className="mt-1 truncate text-sm font-medium" title={clusterQuery.data?.embedding_model ?? ''}>
+            <div className="text-muted-foreground text-xs">Embedding</div>
+            <div
+              className="mt-1 truncate text-sm font-medium"
+              title={clusterQuery.data?.embedding_model ?? ''}
+            >
               {clusterQuery.data?.embedding_model ?? '-'}
             </div>
           </div>
@@ -178,10 +181,10 @@ export function ExpressionClusterBrowser({ onOpenExpression }: ExpressionCluster
       </AccentPanel>
 
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[18rem_minmax(0,1fr)]">
-        <div className="flex min-h-[18rem] flex-col border bg-background lg:min-h-0">
+        <div className="bg-background flex min-h-[18rem] flex-col border lg:min-h-0">
           <div className="border-b p-3">
             <div className="relative">
-              <Search className="absolute top-2 left-2.5 h-4 w-4 text-muted-foreground" />
+              <Search className="text-muted-foreground absolute top-2 left-2.5 h-4 w-4" />
               <Input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
@@ -195,12 +198,17 @@ export function ExpressionClusterBrowser({ onOpenExpression }: ExpressionCluster
               {clusterQuery.isPending ? (
                 <ClusterSkeleton />
               ) : !indexExists ? (
-                <div className="px-3 py-8 text-center text-sm text-muted-foreground">暂无向量索引</div>
+                <div className="text-muted-foreground px-3 py-8 text-center text-sm">
+                  暂无向量索引
+                </div>
               ) : filteredClusters.length === 0 ? (
-                <div className="px-3 py-8 text-center text-sm text-muted-foreground">没有匹配的聚类</div>
+                <div className="text-muted-foreground px-3 py-8 text-center text-sm">
+                  没有匹配的聚类
+                </div>
               ) : (
                 filteredClusters.map((cluster) => {
-                  const selected = activeCluster && getClusterKey(activeCluster) === getClusterKey(cluster)
+                  const selected =
+                    activeCluster && getClusterKey(activeCluster) === getClusterKey(cluster)
                   const preview = cluster.members
                     .slice(0, 2)
                     .map((member) => member.situation)
@@ -210,21 +218,23 @@ export function ExpressionClusterBrowser({ onOpenExpression }: ExpressionCluster
                       key={getClusterKey(cluster)}
                       type="button"
                       className={cn(
-                        'w-full border px-3 py-2 text-left transition-colors hover:bg-muted/60',
+                        'hover:bg-muted/60 w-full border px-3 py-2 text-left transition-colors',
                         selected ? 'border-primary bg-primary/5' : 'border-transparent'
                       )}
                       onClick={() => setSelectedClusterKey(getClusterKey(cluster))}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-2">
-                          <Hash className="h-4 w-4 shrink-0 text-muted-foreground" />
-                          <span className="truncate text-sm font-semibold">{cluster.cluster_id}</span>
+                          <Hash className="text-muted-foreground h-4 w-4 shrink-0" />
+                          <span className="truncate text-sm font-semibold">
+                            {cluster.cluster_id}
+                          </span>
                         </div>
                         <Badge variant="outline" className="shrink-0 tabular-nums">
                           {cluster.size}
                         </Badge>
                       </div>
-                      <div className="mt-1 truncate text-xs text-muted-foreground" title={preview}>
+                      <div className="text-muted-foreground mt-1 truncate text-xs" title={preview}>
                         {preview || '无预览成员'}
                       </div>
                     </button>
@@ -235,11 +245,11 @@ export function ExpressionClusterBrowser({ onOpenExpression }: ExpressionCluster
           </ScrollArea>
         </div>
 
-        <div className="flex min-h-[24rem] flex-col border bg-background lg:min-h-0">
+        <div className="bg-background flex min-h-[24rem] flex-col border lg:min-h-0">
           <div className="flex flex-col gap-2 border-b px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <Hash className="h-4 w-4 text-muted-foreground" />
+                <Hash className="text-muted-foreground h-4 w-4" />
                 <span className="font-semibold">
                   {activeCluster ? `聚类 ${activeCluster.cluster_id}` : '未选择聚类'}
                 </span>
@@ -250,12 +260,14 @@ export function ExpressionClusterBrowser({ onOpenExpression }: ExpressionCluster
                 )}
               </div>
               {activeCluster && (
-                <div className="mt-1 truncate font-mono text-xs text-muted-foreground">
+                <div className="text-muted-foreground mt-1 truncate font-mono text-xs">
                   {getProfileLabel(activeCluster.embedding_profile_marker)}
                 </div>
               )}
             </div>
-            <div className="text-sm text-muted-foreground tabular-nums">{members.length} 个成员</div>
+            <div className="text-muted-foreground text-sm tabular-nums">
+              {members.length} 个成员
+            </div>
           </div>
           <ScrollArea className="min-h-0 flex-1">
             {memberQuery.isPending ? (
@@ -265,12 +277,12 @@ export function ExpressionClusterBrowser({ onOpenExpression }: ExpressionCluster
                 ))}
               </div>
             ) : !activeCluster ? (
-              <div className="px-4 py-12 text-center text-sm text-muted-foreground">暂无聚类</div>
+              <div className="text-muted-foreground px-4 py-12 text-center text-sm">暂无聚类</div>
             ) : members.length === 0 ? (
-              <div className="px-4 py-12 text-center text-sm text-muted-foreground">暂无成员</div>
+              <div className="text-muted-foreground px-4 py-12 text-center text-sm">暂无成员</div>
             ) : (
               <div>
-                <div className="hidden grid-cols-[4.5rem_minmax(0,1.1fr)_minmax(0,1fr)_5rem_2.75rem] gap-2 border-b bg-muted/40 px-3 py-2 text-xs font-medium text-muted-foreground sm:grid">
+                <div className="bg-muted/40 text-muted-foreground hidden grid-cols-[4.5rem_minmax(0,1.1fr)_minmax(0,1fr)_5rem_2.75rem] gap-2 border-b px-3 py-2 text-xs font-medium sm:grid">
                   <div>ID</div>
                   <div>Situation</div>
                   <div>Style</div>

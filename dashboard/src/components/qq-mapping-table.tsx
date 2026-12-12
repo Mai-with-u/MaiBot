@@ -355,22 +355,28 @@ export function QQMappingTable({ kind }: { kind: 'group' | 'user' }) {
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-2">
-                      {USER_DATA_MIGRATION_ENABLED && kind === 'user' && migration?.status === 'pending' && (
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          disabled={busy}
-                          onClick={() => migrate(row)}
-                        >
-                          迁回此 OpenID
-                        </Button>
-                      )}
-                      {USER_DATA_MIGRATION_ENABLED && kind === 'user' && migration?.status === 'migrated' && (
-                        <span className="text-muted-foreground text-xs">已迁移</span>
-                      )}
-                      {USER_DATA_MIGRATION_ENABLED && kind === 'user' && migration?.status === 'conflict' && (
-                        <span className="text-destructive text-xs">身份冲突</span>
-                      )}
+                      {USER_DATA_MIGRATION_ENABLED &&
+                        kind === 'user' &&
+                        migration?.status === 'pending' && (
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={busy}
+                            onClick={() => migrate(row)}
+                          >
+                            迁回此 OpenID
+                          </Button>
+                        )}
+                      {USER_DATA_MIGRATION_ENABLED &&
+                        kind === 'user' &&
+                        migration?.status === 'migrated' && (
+                          <span className="text-muted-foreground text-xs">已迁移</span>
+                        )}
+                      {USER_DATA_MIGRATION_ENABLED &&
+                        kind === 'user' &&
+                        migration?.status === 'conflict' && (
+                          <span className="text-destructive text-xs">身份冲突</span>
+                        )}
                       <Button
                         variant="ghost"
                         size="icon-xs"

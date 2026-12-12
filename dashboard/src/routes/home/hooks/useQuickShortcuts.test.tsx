@@ -95,10 +95,7 @@ function createPlugin(
   }
 }
 
-function createSchema(
-  pluginId: string,
-  layout: PluginConfigSchema['layout']
-): PluginConfigSchema {
+function createSchema(pluginId: string, layout: PluginConfigSchema['layout']): PluginConfigSchema {
   return {
     plugin_id: pluginId,
     plugin_info: {
@@ -135,22 +132,17 @@ function makeWrapper() {
   )
 }
 
-function renderQuickShortcuts(
-  overrides?: Partial<Parameters<typeof useQuickShortcuts>[0]>
-) {
-  return renderHook(
-    (props: Parameters<typeof useQuickShortcuts>[0]) => useQuickShortcuts(props),
-    {
-      initialProps: {
-        isRestarting: false,
-        handleRestart: vi.fn(),
-        uncheckedCount: 0,
-        onOpenReviewer: vi.fn(),
-        ...overrides,
-      },
-      wrapper: makeWrapper(),
-    }
-  )
+function renderQuickShortcuts(overrides?: Partial<Parameters<typeof useQuickShortcuts>[0]>) {
+  return renderHook((props: Parameters<typeof useQuickShortcuts>[0]) => useQuickShortcuts(props), {
+    initialProps: {
+      isRestarting: false,
+      handleRestart: vi.fn(),
+      uncheckedCount: 0,
+      onOpenReviewer: vi.fn(),
+      ...overrides,
+    },
+    wrapper: makeWrapper(),
+  })
 }
 
 beforeEach(() => {
@@ -478,18 +470,15 @@ describe('useQuickShortcuts', () => {
   it('非 tabs 布局或 schema 拉取失败时页签入口走 fallback', async () => {
     localStorage.setItem(
       STORAGE_KEY,
-      JSON.stringify([
-        'plugin-config:auto:tab:hidden',
-        'plugin-config:broken:tab:settings',
-      ])
+      JSON.stringify(['plugin-config:auto:tab:hidden', 'plugin-config:broken:tab:settings'])
     )
-    getInstalledPluginsMock.mockResolvedValue([
-      createPlugin('auto'),
-      createPlugin('broken'),
-    ])
+    getInstalledPluginsMock.mockResolvedValue([createPlugin('auto'), createPlugin('broken')])
     getPluginConfigSchemaMock.mockImplementation(async (pluginId) => {
       if (pluginId === 'auto') {
-        return createSchema('auto', { type: 'auto', tabs: [{ id: 'hidden', title: 'Hidden', sections: [], order: 0 }] })
+        return createSchema('auto', {
+          type: 'auto',
+          tabs: [{ id: 'hidden', title: 'Hidden', sections: [], order: 0 }],
+        })
       }
       throw new Error('schema 不可用')
     })
@@ -511,7 +500,9 @@ describe('useQuickShortcuts', () => {
       'plugin-config:broken:tab:settings',
     ])
     expect(
-      result.current.selectedQuickShortcuts.find((item) => item.id === 'plugin-config:auto:tab:hidden')
+      result.current.selectedQuickShortcuts.find(
+        (item) => item.id === 'plugin-config:auto:tab:hidden'
+      )
     ).toMatchObject({
       label: 'home.pluginShortcuts.fallbackTabLabel',
       href: '/plugin-config?plugin=auto&tab=hidden',
@@ -536,7 +527,9 @@ describe('useQuickShortcuts', () => {
       result.current.filteredQuickShortcutOptions.some((item) => item.id === 'plugin-config:demo')
     ).toBe(true)
     expect(
-      result.current.selectedQuickShortcuts.find((item) => item.id === 'plugin-config:demo:tab:general')
+      result.current.selectedQuickShortcuts.find(
+        (item) => item.id === 'plugin-config:demo:tab:general'
+      )
     ).toMatchObject({
       label: 'home.pluginShortcuts.fallbackTabLabel',
     })
@@ -592,14 +585,9 @@ describe('useQuickShortcuts', () => {
   })
 
   it('页签标题为空时回退到 tab.id，并编码特殊字符', async () => {
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify(['plugin-config:org%2Fpkg:tab:a%20b'])
-    )
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(['plugin-config:org%2Fpkg:tab:a%20b']))
     getInstalledPluginsMock.mockResolvedValue([createPlugin('org/pkg', { name: 'Org Pkg' })])
-    getPluginConfigSchemaMock.mockResolvedValue(
-      createTabsSchema('org/pkg', [{ id: 'a b' }])
-    )
+    getPluginConfigSchemaMock.mockResolvedValue(createTabsSchema('org/pkg', [{ id: 'a b' }]))
 
     const { result } = renderQuickShortcuts()
 

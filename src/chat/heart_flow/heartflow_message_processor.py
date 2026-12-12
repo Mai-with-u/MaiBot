@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING
 
+import asyncio
 import traceback
 
 from src.chat.heart_flow.heartflow_manager import ChatPausedError, heartflow_manager
@@ -96,13 +97,21 @@ class HeartFCMessageReceiver:
                 group_id = group_info.group_id
                 group_nick_name = userinfo.user_cardname
 
-            _ = Person.register_person(
+            if not Person.has_unchanged_registration(
                 platform=message.platform,
                 user_id=user_id,
                 nickname=nickname,
                 group_id=group_id,
                 group_nick_name=group_nick_name,
-            )
+            ):
+                await asyncio.to_thread(
+                    Person.register_person,
+                    message.platform,
+                    user_id,
+                    nickname,
+                    group_id,
+                    group_nick_name,
+                )
 
         except Exception as e:
             logger.error(f"消息处理失败: {e}")

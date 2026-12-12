@@ -360,21 +360,26 @@ export function normalizeGenerationAttempt(
     generationTrace?: GenerationTraceSnapshot
     providerResponse?: ProviderResponsePayload
     requestKind?: string
+    attemptCount?: number
   }
 ): GenerationAttemptSnapshot | null {
   if (!isRecord(value)) return null
   const legacyError = isRecord(value.error) ? value.error : undefined
+  const hasOwnRequestItems = Array.isArray(value.request_items)
+  const hasOwnOutputItems = Array.isArray(value.output_items)
+  const contentMissing =
+    (fallback.attemptCount ?? 1) >= 2 && !hasOwnRequestItems && !hasOwnOutputItems
   const trace =
     normalizeGenerationTrace(value.trace ?? value.generation_trace) ?? fallback.generationTrace
-  const requestItems = Array.isArray(value.request_items)
-    ? value.request_items
+  const requestItems = hasOwnRequestItems
+    ? (value.request_items as unknown[])
         .map((item, itemIndex) =>
           normalizeContextItemSnapshot(item, itemIndex, `attempt-${index + 1}-request`)
         )
         .filter((item): item is ContextItemSnapshot => item !== null)
     : fallback.requestItems
-  const outputItems = Array.isArray(value.output_items)
-    ? value.output_items
+  const outputItems = hasOwnOutputItems
+    ? (value.output_items as unknown[])
         .map((item, itemIndex) =>
           normalizeContextItemSnapshot(item, itemIndex, `attempt-${index + 1}-output`)
         )
@@ -418,6 +423,7 @@ export function normalizeGenerationAttempt(
     wire_response:
       value.wire_response ?? fallback.providerResponse ?? legacyError?.response_body ?? null,
     output_items: outputItems,
+    ...(contentMissing ? { content_missing: true } : {}),
     trace: trace ?? null,
     error: legacyError
       ? {
@@ -523,6 +529,7 @@ export function normalizeStructuredPromptPayload(value: unknown): StructuredProm
         requestKind: isRecord(value.request)
           ? String(value.request.kind || value.request_type || '')
           : '',
+        attemptCount: rawGenerationAttempts.length,
       })
     )
     .filter((attempt): attempt is GenerationAttemptSnapshot => attempt !== null)

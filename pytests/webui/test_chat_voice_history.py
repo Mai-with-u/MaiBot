@@ -1,6 +1,9 @@
 from base64 import b64encode
 from datetime import datetime
 from pathlib import Path
+from typing import Any, cast
+
+from sqlalchemy import Table
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import Session, create_engine, select
 
@@ -17,10 +20,17 @@ from src.maisaka.monitor.voice_media import restore_legacy_voice_media
 from src.webui.routers.chat.serializers import serialize_message_sequence
 
 
+def _table(model: type[Any]) -> Table:
+    table = cast(Any, model).__table__
+    if not isinstance(table, Table):
+        raise TypeError(f"{model.__name__} 没有 SQLAlchemy Table")
+    return table
+
+
 def test_voice_history_restores_original_audio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine = create_engine("sqlite://")
-    BinaryData.__table__.create(engine)
-    Messages.__table__.create(engine)
+    _table(BinaryData).create(engine)
+    _table(Messages).create(engine)
     monkeypatch.setattr(database, "initialize_database", lambda: None)
     monkeypatch.setattr(database, "SessionLocal", sessionmaker(engine, class_=Session, autoflush=False))
     monkeypatch.setenv("MAIBOT_INSTANCE_DIR", str(tmp_path))

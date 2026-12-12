@@ -1,17 +1,25 @@
 """旧保留策略的内存转换；已有公共策略优先，不独立落盘。"""
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict
+
+from tomlkit import TOMLDocument
 
 import copy
 
 from src.config.shared_settings import RETENTION_DEFAULTS, RETENTION_PATHS, strip_retention, validate_retention
 
 
+def _unwrap(document: dict) -> Dict[str, Any]:
+    if not isinstance(document, TOMLDocument):
+        raise TypeError("配置文档必须是 TOML 文档")
+    return document.unwrap()
+
+
 def plan_retention(doc: dict, documents: Dict[Path, dict]) -> None:
     policy = copy.deepcopy(RETENTION_DEFAULTS)
     sources = []
     for local in documents.values():
-        before = local.unwrap()
+        before = _unwrap(local)
         candidate = copy.deepcopy(RETENTION_DEFAULTS)
         for section, (parent, key) in RETENTION_PATHS.items():
             candidate[section].update(before.get(parent, {}).get(key, {}))

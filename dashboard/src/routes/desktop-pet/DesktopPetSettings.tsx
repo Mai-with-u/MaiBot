@@ -17,7 +17,9 @@ import type { ConfigSchemaResponse } from '@/types/config-schema'
 
 const settingsQueryKey = ['desktop-pet', 'settings'] as const
 const settingsFieldHooks = new FieldHookRegistry()
-settingsFieldHooks.register('desktop_pet.skin_id', (props) => <DesktopPetSkinField {...props} autoSave />)
+settingsFieldHooks.register('desktop_pet.skin_id', (props) => (
+  <DesktopPetSkinField {...props} autoSave />
+))
 settingsFieldHooks.register('desktop_pet.show_current_task', DesktopPetCurrentTaskField)
 settingsFieldHooks.register('desktop_pet.message_sound', DesktopPetSoundField, 'wrapper')
 
@@ -48,8 +50,9 @@ export function DesktopPetSettings({ onSaved }: { onSaved: () => void }) {
     mutationFn: (patch: Record<string, unknown>) =>
       updateBotConfigSection('desktop_pet', patch, t('observation.pet.settingsSaveFailed')),
     onSuccess: (_result, patch) => {
-      queryClient.setQueryData<typeof settings>(settingsQueryKey, (current) =>
-        current && { ...current, values: { ...current.values, ...patch } }
+      queryClient.setQueryData<typeof settings>(
+        settingsQueryKey,
+        (current) => current && { ...current, values: { ...current.values, ...patch } }
       )
       const remaining = { ...changesRef.current }
       for (const [field, value] of Object.entries(patch)) {
@@ -64,36 +67,52 @@ export function DesktopPetSettings({ onSaved }: { onSaved: () => void }) {
   })
   const { mutateAsync } = save
   const schema = settings?.schema
-  const saveSection = useCallback(async (_sectionName: string, data: unknown) => {
-    const patch = data as Record<string, unknown>
-    for (const field of schema?.fields ?? []) {
-      const value = patch[field.name]
-      if (typeof value !== 'number') continue
-      const label = resolveFieldLabel(field)
-      if (!Number.isFinite(value) || (field.type === 'integer' && !Number.isInteger(value))) {
-        throw new Error(t('observation.pet.settingsInvalidNumber', { label }))
+  const saveSection = useCallback(
+    async (_sectionName: string, data: unknown) => {
+      const patch = data as Record<string, unknown>
+      for (const field of schema?.fields ?? []) {
+        const value = patch[field.name]
+        if (typeof value !== 'number') continue
+        const label = resolveFieldLabel(field)
+        if (!Number.isFinite(value) || (field.type === 'integer' && !Number.isInteger(value))) {
+          throw new Error(t('observation.pet.settingsInvalidNumber', { label }))
+        }
+        if (field.minValue !== undefined && value < field.minValue) {
+          throw new Error(t('observation.pet.settingsMinValue', { label, min: field.minValue }))
+        }
+        if (field.maxValue !== undefined && value > field.maxValue) {
+          throw new Error(t('observation.pet.settingsMaxValue', { label, max: field.maxValue }))
+        }
       }
-      if (field.minValue !== undefined && value < field.minValue) {
-        throw new Error(t('observation.pet.settingsMinValue', { label, min: field.minValue }))
-      }
-      if (field.maxValue !== undefined && value > field.maxValue) {
-        throw new Error(t('observation.pet.settingsMaxValue', { label, max: field.maxValue }))
-      }
-    }
-    await mutateAsync(patch)
-  }, [mutateAsync, schema, t])
+      await mutateAsync(patch)
+    },
+    [mutateAsync, schema, t]
+  )
   const { triggerAutoSave, saveNow } = useAutoSave(
-    settingsQuery.isPending, setAutoSaving, setHasUnsavedChanges,
+    settingsQuery.isPending,
+    setAutoSaving,
+    setHasUnsavedChanges,
     { saveSection, onSaveError: setSaveError }
   )
 
   return (
-    <BoardModule id="desktop-pet-settings" code="SETTINGS" title={t('observation.pet.settings')} span={12}>
+    <BoardModule
+      id="desktop-pet-settings"
+      code="SETTINGS"
+      title={t('observation.pet.settings')}
+      span={12}
+    >
       <BoardScreen className="space-y-3 p-3">
         {settingsQuery.isError && (
           <div role="alert" className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-destructive text-sm">{settingsQuery.error.message}</p>
-            <Button type="button" size="sm" variant="outline" onClick={() => void settingsQuery.refetch()} disabled={settingsQuery.isFetching}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void settingsQuery.refetch()}
+              disabled={settingsQuery.isFetching}
+            >
               {t('common.retry')}
             </Button>
           </div>
@@ -107,7 +126,8 @@ export function DesktopPetSettings({ onSaved }: { onSaved: () => void }) {
                 basePath="desktop_pet"
                 hooks={settingsFieldHooks}
                 onChange={(field, value) => {
-                  const currentValue = field in changesRef.current ? changesRef.current[field] : settings.values[field]
+                  const currentValue =
+                    field in changesRef.current ? changesRef.current[field] : settings.values[field]
                   if (Object.is(currentValue, value)) return
                   const next = { ...changesRef.current, [field]: value }
                   changesRef.current = next
@@ -118,10 +138,22 @@ export function DesktopPetSettings({ onSaved }: { onSaved: () => void }) {
                 }}
               />
             </fieldset>
-            {saveError && <Alert variant="destructive"><AlertDescription>{saveError.message}</AlertDescription></Alert>}
+            {saveError && (
+              <Alert variant="destructive">
+                <AlertDescription>{saveError.message}</AlertDescription>
+              </Alert>
+            )}
             <div className="flex items-center justify-end gap-3">
               <span role="status" className="text-muted-foreground text-xs">
-                {t(autoSaving ? 'observation.pet.settingsSaving' : saveError ? 'observation.pet.settingsSaveFailed' : hasUnsavedChanges ? 'observation.pet.settingsAutoSaveHint' : 'observation.pet.settingsSaved')}
+                {t(
+                  autoSaving
+                    ? 'observation.pet.settingsSaving'
+                    : saveError
+                      ? 'observation.pet.settingsSaveFailed'
+                      : hasUnsavedChanges
+                        ? 'observation.pet.settingsAutoSaveHint'
+                        : 'observation.pet.settingsSaved'
+                )}
               </span>
               {saveError && (
                 <Button
@@ -137,7 +169,11 @@ export function DesktopPetSettings({ onSaved }: { onSaved: () => void }) {
             </div>
           </form>
         )}
-        {settingsQuery.isPending && <p role="status" className="text-muted-foreground text-sm">{t('common.loading')}</p>}
+        {settingsQuery.isPending && (
+          <p role="status" className="text-muted-foreground text-sm">
+            {t('common.loading')}
+          </p>
+        )}
       </BoardScreen>
     </BoardModule>
   )

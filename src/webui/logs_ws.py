@@ -3,7 +3,9 @@
 from pathlib import Path
 from typing import Dict, List, Set
 
+import asyncio
 import json
+import os
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -57,6 +59,45 @@ def _format_log_entry(raw_entry: Dict, log_id: str) -> Dict:
     return formatted_log
 
 
+_LOG_TAIL_CHUNK_BYTES = 64 * 1024
+
+
+def _read_tail_lines(path: Path, limit: int) -> List[str]:
+    """从文件末尾按 64KiB 分块反向读取，返回旧到新的最后若干非空行。"""
+
+    if limit <= 0:
+        return []
+
+    collected: List[str] = []
+    with open(path, "rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        position = handle.tell()
+        pending = b""
+        while position > 0 and len(collected) < limit:
+            read_size = min(_LOG_TAIL_CHUNK_BYTES, position)
+            position -= read_size
+            handle.seek(position)
+            chunk = handle.read(read_size)
+            data = chunk + pending
+            parts = data.split(b"\n")
+            if position > 0:
+                pending = parts[0]
+                complete_parts = parts[1:]
+            else:
+                pending = b""
+                complete_parts = parts
+            for part in reversed(complete_parts):
+                if not part.strip():
+                    continue
+                collected.append(part.decode("utf-8", errors="replace"))
+                if len(collected) >= limit:
+                    break
+        if pending.strip() and len(collected) < limit:
+            collected.append(pending.decode("utf-8", errors="replace"))
+    collected.reverse()
+    return collected
+
+
 def load_recent_logs(limit: int = 100) -> List[Dict]:
     """从日志文件中加载最近的日志
 
@@ -78,30 +119,28 @@ def load_recent_logs(limit: int = 100) -> List[Dict]:
     # 用于生成唯一 ID 的计数器
     log_counter = 0
 
-    # 从最新的文件开始读取
+    # 从最新的文件开始，只从末尾分块读取所需行数
     for log_file in log_files:
         if len(logs) >= limit:
             break
 
         try:
-            with open(log_file, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-                # 从文件末尾开始读取
-                for line in reversed(lines):
-                    if len(logs) >= limit:
-                        break
-                    try:
-                        log_entry = json.loads(line.strip())
-                        # 转换为前端期望的格式
-                        # 使用时间戳 + 计数器生成唯一 ID
-                        timestamp_id = (
-                            log_entry.get("timestamp", "0").replace("-", "").replace(" ", "").replace(":", "")
-                        )
-                        formatted_log = _format_log_entry(log_entry, f"{timestamp_id}_{log_counter}")
-                        logs.append(formatted_log)
-                        log_counter += 1
-                    except (json.JSONDecodeError, KeyError):
-                        continue
+            lines = _read_tail_lines(log_file, limit - len(logs))
+            for line in reversed(lines):
+                if len(logs) >= limit:
+                    break
+                try:
+                    log_entry = json.loads(line.strip())
+                    # 转换为前端期望的格式
+                    # 使用时间戳 + 计数器生成唯一 ID
+                    timestamp_id = (
+                        log_entry.get("timestamp", "0").replace("-", "").replace(" ", "").replace(":", "")
+                    )
+                    formatted_log = _format_log_entry(log_entry, f"{timestamp_id}_{log_counter}")
+                    logs.append(formatted_log)
+                    log_counter += 1
+                except (json.JSONDecodeError, KeyError):
+                    continue
         except Exception as e:
             logger.error(f"读取日志文件失败 {log_file}: {e}")
             continue
@@ -124,7 +163,7 @@ async def websocket_logs(websocket: WebSocket):
 
     # 连接建立后，立即发送历史日志
     try:
-        recent_logs = load_recent_logs(limit=100)
+        recent_logs = await asyncio.to_thread(load_recent_logs, 100)
         logger.info(f"发送 {len(recent_logs)} 条历史日志到客户端")
 
         for log_entry in recent_logs:

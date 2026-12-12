@@ -16,9 +16,15 @@ const onOpenChangeMock = vi.fn()
 
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => navigateMock,
-  Link: ({ to, search, children }: { to: string; search?: Record<string, string>; children: ReactNode }) => (
-    <a href={search ? `${to}?${new URLSearchParams(search)}` : to}>{children}</a>
-  ),
+  Link: ({
+    to,
+    search,
+    children,
+  }: {
+    to: string
+    search?: Record<string, string>
+    children: ReactNode
+  }) => <a href={search ? `${to}?${new URLSearchParams(search)}` : to}>{children}</a>,
 }))
 
 // t 必须是稳定引用，不能在每次 render 时新建函数
@@ -109,7 +115,9 @@ const modelConfigSchema: ConfigSchema = {
 const RECENT_SEARCH_ROUTES_KEY = 'maibot-search-recent-routes'
 
 function resultButtons() {
-  return screen.getAllByRole('button').filter((button) => button.getAttribute('title')?.includes(' · '))
+  return screen
+    .getAllByRole('button')
+    .filter((button) => button.getAttribute('title')?.includes(' · '))
 }
 
 /** 等配置索引异步写入完成，避免测试结束后的 act 警告 */
@@ -125,9 +133,12 @@ async function flushConfigIndex() {
 
 /** 先消耗语言切换 rAF 对索引的清空，再等到配置项真正写入 */
 async function settleSearchDialog() {
-  await waitFor(() => {
-    expect(getBotConfigSchemaMock).toHaveBeenCalled()
-  }, { timeout: 5000 })
+  await waitFor(
+    () => {
+      expect(getBotConfigSchemaMock).toHaveBeenCalled()
+    },
+    { timeout: 5000 }
+  )
   await act(async () => {
     await new Promise<void>((resolve) => {
       requestAnimationFrame(() => resolve())
@@ -208,7 +219,9 @@ describe('SearchDialog', () => {
       help_session_id: 'help-1',
       allow_plugin_config_write: true,
     })
-    expect(screen.getByRole('checkbox', { name: 'search.allowPluginConfigWrite' })).not.toBeChecked()
+    expect(
+      screen.getByRole('checkbox', { name: 'search.allowPluginConfigWrite' })
+    ).not.toBeChecked()
     fireEvent.keyDown(input, { key: 'Enter' })
     await waitFor(() => expect(onHelpSettled).toHaveBeenCalledTimes(3))
     expect(searchWithAIStreamMock.mock.calls[2][0]).not.toHaveProperty('allow_plugin_config_write')
@@ -217,9 +230,15 @@ describe('SearchDialog', () => {
   it('配置已经保存时，即使后续答案生成失败仍展示实际改动', async () => {
     searchWithAIStreamMock.mockImplementation(async (_request, onProgress) => {
       onProgress({
-        type: 'progress', stage: 'tool', tool: 'update_plugin_config', status: 'completed',
+        type: 'progress',
+        stage: 'tool',
+        tool: 'update_plugin_config',
+        status: 'completed',
         config_update: {
-          id: 'change-1', plugin_id: 'test.voice', name: 'Voice', message: '配置已保存',
+          id: 'change-1',
+          plugin_id: 'test.voice',
+          name: 'Voice',
+          message: '配置已保存',
           changes: [{ path: ['general', 'frequency'], before: 5, after: 8 }],
         },
       })
@@ -236,14 +255,16 @@ describe('SearchDialog', () => {
   it('独立答疑区只保留最新计划，并合并重复加载的技能', async () => {
     searchWithAIStreamMock.mockImplementation(async (_request, onProgress) => {
       onProgress({
-        type: 'progress', stage: 'plan',
+        type: 'progress',
+        stage: 'plan',
         plan: [{ title: '核对旧计划', status: 'pending' }],
       })
       onProgress({ type: 'progress', stage: 'skill', skill: 'plugin', status: 'started' })
       onProgress({ type: 'progress', stage: 'skill', skill: 'setup', status: 'completed' })
       onProgress({ type: 'progress', stage: 'skill', skill: 'setup', status: 'completed' })
       onProgress({
-        type: 'progress', stage: 'plan',
+        type: 'progress',
+        stage: 'plan',
         plan: [{ title: '检查插件说明', status: 'completed' }],
       })
       return {
@@ -420,7 +441,9 @@ describe('SearchDialog', () => {
     await flushConfigIndex()
     const recent = resultButtons().find((button) => button.textContent?.includes('search.recent'))
     expect(recent).toHaveTextContent('麦麦设置')
-    expect(resultButtons().filter((button) => button.textContent?.includes('search.recent'))).toHaveLength(1)
+    expect(
+      resultButtons().filter((button) => button.textContent?.includes('search.recent'))
+    ).toHaveLength(1)
   })
 
   it('最近访问不是合法 JSON 时按空列表处理', async () => {
@@ -618,7 +641,9 @@ describe('SearchDialog', () => {
       },
       { timeout: 5000 }
     )
-    expect(await screen.findByText('search.aiNoResults', undefined, { timeout: 5000 })).toBeInTheDocument()
+    expect(
+      await screen.findByText('search.aiNoResults', undefined, { timeout: 5000 })
+    ).toBeInTheDocument()
   })
 
   it('空查询或索引加载中时不发起 AI 搜索，并显示索引加载提示', async () => {

@@ -397,7 +397,9 @@ const dataTransferRoute = createRoute({
     fromMapping?: boolean
   } => ({
     tab:
-      search.tab === 'files' || search.tab === 'chat-migration' || (USER_DATA_MIGRATION_ENABLED && search.tab === 'user-migration')
+      search.tab === 'files' ||
+      search.tab === 'chat-migration' ||
+      (USER_DATA_MIGRATION_ENABLED && search.tab === 'user-migration')
         ? search.tab
         : undefined,
     source: migrationUserId(search.source),

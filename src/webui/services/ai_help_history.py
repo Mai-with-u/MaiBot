@@ -3,7 +3,7 @@
 from typing import List, Tuple, cast
 
 from pydantic import BaseModel, Field
-from sqlmodel import delete, select
+from sqlmodel import col, delete, select
 
 import time
 
@@ -38,7 +38,7 @@ class HelpSessionDetail(BaseModel):
 def list_help_sessions() -> List[WebUIHelpSession]:
     with get_db_session() as db:
         sessions = db.exec(
-            select(WebUIHelpSession).order_by(WebUIHelpSession.updated_at.desc(), WebUIHelpSession.id).limit(50)
+            select(WebUIHelpSession).order_by(col(WebUIHelpSession.updated_at).desc(), col(WebUIHelpSession.id)).limit(50)
         )
         return list(sessions)
 
@@ -48,7 +48,11 @@ def get_help_session(session_id: str) -> HelpSessionDetail | None:
         session = db.get(WebUIHelpSession, session_id)
         if session is None:
             return None
-        turns = db.exec(select(WebUIHelpTurn).where(WebUIHelpTurn.session_id == session_id).order_by(WebUIHelpTurn.id))
+        turns = db.exec(
+            select(WebUIHelpTurn)
+            .where(col(WebUIHelpTurn.session_id) == session_id)
+            .order_by(col(WebUIHelpTurn.id))
+        )
         return HelpSessionDetail(
             id=session.id,
             title=session.title,
@@ -72,7 +76,7 @@ def delete_help_session(session_id: str) -> bool:
         session = db.get(WebUIHelpSession, session_id)
         if session is None:
             return False
-        db.exec(delete(WebUIHelpTurn).where(WebUIHelpTurn.session_id == session_id))
+        db.exec(delete(WebUIHelpTurn).where(col(WebUIHelpTurn.session_id) == session_id))
         db.delete(session)
         return True
 
@@ -92,11 +96,11 @@ def begin_help_turn(session_id: str, question: str, *, new_session: bool) -> Tup
             previous = db.exec(
                 select(WebUIHelpTurn.question, WebUIHelpTurn.reply_json)
                 .where(
-                    WebUIHelpTurn.session_id == session_id,
-                    WebUIHelpTurn.reply_json.is_not(None),
-                    WebUIHelpTurn.error == "",
+                    col(WebUIHelpTurn.session_id) == session_id,
+                    col(WebUIHelpTurn.reply_json).is_not(None),
+                    col(WebUIHelpTurn.error) == "",
                 )
-                .order_by(WebUIHelpTurn.id.desc())
+                .order_by(col(WebUIHelpTurn.id).desc())
                 .limit(8)
             )
             history = [

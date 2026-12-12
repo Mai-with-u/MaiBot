@@ -11,7 +11,11 @@ import {
 } from '@/routes/config/providerTemplates'
 import type { ProviderTemplate } from '@/routes/config/providerTemplates'
 import { setThinkingEnabled } from '@/routes/config/model/thinkingFormats'
-import { getDeepSeekReasoningEffort, setDeepSeekReasoningEffort, setDeepSeekThinkingEnabled } from '@/routes/config/model/deepSeekExtraParams'
+import {
+  getDeepSeekReasoningEffort,
+  setDeepSeekReasoningEffort,
+  setDeepSeekThinkingEnabled,
+} from '@/routes/config/model/deepSeekExtraParams'
 import type { ModelListItem, ModelTestResult } from '@/lib/config-api'
 import type { ModelPricePeriod } from '@/routes/config/model/types'
 
@@ -106,14 +110,18 @@ function buildThinkingExtraParams(
   delete extraParams.thinking
   delete extraParams.enable_thinking
   delete extraParams.reasoning_effort
-  if (template?.id === 'deepseek' && (clientType === 'openai' || clientType === 'openai_responses')) {
+  if (
+    template?.id === 'deepseek' &&
+    (clientType === 'openai' || clientType === 'openai_responses')
+  ) {
     const params = setDeepSeekThinkingEnabled(extraParams, clientType, thinkingEnabled)
     return thinkingEnabled ? setDeepSeekReasoningEffort(params, clientType, effort) : params
   }
   const format = resolveThinkingFormatForModel(template, modelIdentifier)
   if (!format) return extraParams
   // 不可关闭思考的模型遵循模板的启用值，不使用向导中隐藏的开关状态。
-  const canDisable = format.kind === 'enable_thinking' ||
+  const canDisable =
+    format.kind === 'enable_thinking' ||
     (format.kind === 'thinking_type' && format.canDisable === true)
   return setThinkingEnabled(extraParams, format, canDisable ? thinkingEnabled : true)
 }
@@ -129,13 +137,12 @@ export async function loadSetupStatus(): Promise<SetupStatus> {
 type ReplyTimingSetupConfig = Pick<BasicSetupConfig, 'inevitable_at_reply'>
 
 export async function loadBasicSetupConfig(): Promise<BasicSetupConfig> {
-  const { config } = await backendApi.get<{ config: {
-    chat: { reply_timing: ReplyTimingSetupConfig }
-    desktop_pet: { enabled: boolean }
-  } }>(
-    '/api/webui/config/bot',
-    { errorMessage: i18n.t('setupPage.errors.loadBot') }
-  )
+  const { config } = await backendApi.get<{
+    config: {
+      chat: { reply_timing: ReplyTimingSetupConfig }
+      desktop_pet: { enabled: boolean }
+    }
+  }>('/api/webui/config/bot', { errorMessage: i18n.t('setupPage.errors.loadBot') })
   const { inevitable_at_reply } = config.chat.reply_timing
   return { inevitable_at_reply, desktop_pet_enabled: config.desktop_pet.enabled }
 }
@@ -148,7 +155,11 @@ export async function saveBasicSetupConfig(config: ReplyTimingSetupConfig) {
 }
 
 export async function saveDesktopPetEnabled(enabled: boolean) {
-  return updateBotConfigSection('desktop_pet', { enabled }, i18n.t('setupPage.toast.saveFailedTitle'))
+  return updateBotConfigSection(
+    'desktop_pet',
+    { enabled },
+    i18n.t('setupPage.toast.saveFailedTitle')
+  )
 }
 
 // 读取Bot基础配置
@@ -204,16 +215,19 @@ export async function loadApiProviderSetupConfig(): Promise<ApiProviderSetupConf
 // 使用尚未保存的提供商配置获取模型，避免输入 Key 时写入配置文件。
 export async function fetchSetupModels(config: ApiProviderSetupConfig): Promise<ModelListItem[]> {
   const template = resolveModelFetcherTemplate(config.base_url)
-  const response = await backendApi.get<{ models: ModelListItem[] }>('/api/webui/models/list-by-url', {
-    query: {
-      base_url: config.base_url.trim(),
-      api_key: config.api_key.trim(),
-      client_type: template?.client_type ?? 'openai',
-      parser: template?.modelFetcher?.parser ?? 'openai',
-      endpoint: template?.modelFetcher?.endpoint ?? '/models',
-    },
-    errorMessage: i18n.t('setupPage.errors.fetchModels'),
-  })
+  const response = await backendApi.get<{ models: ModelListItem[] }>(
+    '/api/webui/models/list-by-url',
+    {
+      query: {
+        base_url: config.base_url.trim(),
+        api_key: config.api_key.trim(),
+        client_type: template?.client_type ?? 'openai',
+        parser: template?.modelFetcher?.parser ?? 'openai',
+        endpoint: template?.modelFetcher?.endpoint ?? '/models',
+      },
+      errorMessage: i18n.t('setupPage.errors.fetchModels'),
+    }
+  )
   if (response.models.length === 0) throw new Error(i18n.t('setupPage.errors.emptyModelList'))
   return response.models
 }
@@ -232,12 +246,18 @@ export async function loadModelSetupConfig(): Promise<ModelSetupConfig> {
     planner_model_name: plannerName,
     planner_model_identifier: plannerModel?.model_identifier || plannerName,
     planner_visual: Boolean(plannerModel?.visual),
-    planner_reasoning_effort: getDeepSeekReasoningEffort(plannerModel?.extra_params ?? {}, 'openai'),
+    planner_reasoning_effort: getDeepSeekReasoningEffort(
+      plannerModel?.extra_params ?? {},
+      'openai'
+    ),
     planner_thinking: readThinkingEnabled(plannerModel, plannerName),
     replyer_model_name: replyerName,
     replyer_model_identifier: replyerModel?.model_identifier || replyerName,
     replyer_visual: Boolean(replyerModel?.visual),
-    replyer_reasoning_effort: getDeepSeekReasoningEffort(replyerModel?.extra_params ?? {}, 'openai'),
+    replyer_reasoning_effort: getDeepSeekReasoningEffort(
+      replyerModel?.extra_params ?? {},
+      'openai'
+    ),
     replyer_thinking: readThinkingEnabled(replyerModel, replyerName),
   }
 }
@@ -277,7 +297,14 @@ function createBasicModel(
     price_out: 0,
     force_stream_mode: false,
     ...existing,
-    extra_params: buildThinkingExtraParams(existing?.extra_params, thinking, modelIdentifier, template, clientType, effort),
+    extra_params: buildThinkingExtraParams(
+      existing?.extra_params,
+      thinking,
+      modelIdentifier,
+      template,
+      clientType,
+      effort
+    ),
     visual,
     model_identifier: modelIdentifier,
     model_type: 'llm',
@@ -333,11 +360,15 @@ export async function saveApiProviderSetupConfig(config: ApiProviderSetupConfig)
 
 // 向导写入 model_config.toml 时使用的模型名称。
 // 同一模型用于两个角色时分别保存，避免思考开关和强度互相覆盖。
-export function resolveSetupModelNames(config: ModelSetupConfig): { planner: string; replyer: string } {
+export function resolveSetupModelNames(config: ModelSetupConfig): {
+  planner: string
+  replyer: string
+} {
   const plannerIdentifier = config.planner_model_identifier.trim()
   const replyerIdentifier = config.replyer_model_identifier.trim()
   return {
-    planner: plannerIdentifier === replyerIdentifier ? `${plannerIdentifier}-planner` : plannerIdentifier,
+    planner:
+      plannerIdentifier === replyerIdentifier ? `${plannerIdentifier}-planner` : plannerIdentifier,
     replyer: replyerIdentifier,
   }
 }
@@ -348,7 +379,11 @@ export async function testSetupModel(modelName: string): Promise<ModelTestResult
 }
 
 // 保存基础模型配置
-export async function saveModelSetupConfig(config: ModelSetupConfig, providerName: string, testRole?: SetupModelRole) {
+export async function saveModelSetupConfig(
+  config: ModelSetupConfig,
+  providerName: string,
+  testRole?: SetupModelRole
+) {
   const modelConfig = await loadModelConfig()
   const trimmedProviderName = providerName.trim()
   const provider = modelConfig.api_providers?.find((item) => item.name === trimmedProviderName)
@@ -369,34 +404,39 @@ export async function saveModelSetupConfig(config: ModelSetupConfig, providerNam
   let models = modelConfig.models || []
   for (const role of testRole ? [testRole] : (['planner', 'replyer'] as const)) {
     const name = names[role]
-    models = upsertModel(models, createBasicModel(
-      name,
-      config[`${role}_model_identifier`].trim(),
-      trimmedProviderName,
-      config[`${role}_visual`],
-      config[`${role}_thinking`],
-      template,
-      clientType,
-      models.find((model) => model.name === name),
-      config[`${role}_reasoning_effort`]
-    ))
+    models = upsertModel(
+      models,
+      createBasicModel(
+        name,
+        config[`${role}_model_identifier`].trim(),
+        trimmedProviderName,
+        config[`${role}_visual`],
+        config[`${role}_thinking`],
+        template,
+        clientType,
+        models.find((model) => model.name === name),
+        config[`${role}_reasoning_effort`]
+      )
+    )
   }
 
-  const updatedTaskConfig = testRole ? modelConfig.model_task_config : {
-    ...modelTaskConfig,
-    planner: {
-      ...(modelTaskConfig.planner || {}),
-      model_list: [names.planner],
-    },
-    replyer: {
-      ...(modelTaskConfig.replyer || {}),
-      model_list: [names.replyer],
-    },
-    utils: {
-      ...(modelTaskConfig.utils || {}),
-      model_list: [names.planner],
-    },
-  }
+  const updatedTaskConfig = testRole
+    ? modelConfig.model_task_config
+    : {
+        ...modelTaskConfig,
+        planner: {
+          ...(modelTaskConfig.planner || {}),
+          model_list: [names.planner],
+        },
+        replyer: {
+          ...(modelTaskConfig.replyer || {}),
+          model_list: [names.replyer],
+        },
+        utils: {
+          ...(modelTaskConfig.utils || {}),
+          model_list: [names.planner],
+        },
+      }
 
   // vlm/voice/embedding 等其他任务配置保持原样。
   const updatedConfig = {

@@ -61,7 +61,9 @@ export function HostUpdateSection() {
         try {
           setStatus(await getHostUpdate())
         } catch (reason) {
-          setError((current) => current || (reason instanceof Error ? reason.message : String(reason)))
+          setError(
+            (current) => current || (reason instanceof Error ? reason.message : String(reason))
+          )
         }
       }
       setBusy(false)
@@ -95,8 +97,12 @@ export function HostUpdateSection() {
           <div role="status" className="space-y-1 text-sm">
             <p className="text-muted-foreground">
               {t('hostOperations.lastUpdateTime', {
-                started: new Date(status.last_result.started_at * 1000).toLocaleString(i18n.language),
-                finished: new Date(status.last_result.finished_at * 1000).toLocaleString(i18n.language),
+                started: new Date(status.last_result.started_at * 1000).toLocaleString(
+                  i18n.language
+                ),
+                finished: new Date(status.last_result.finished_at * 1000).toLocaleString(
+                  i18n.language
+                ),
               })}
             </p>
             <p>

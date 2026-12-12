@@ -1,55 +1,127 @@
 name: Issue template guard
 
 # 关闭空白入口只会隐藏模板选择页的链接，CLI、API 和直接链接仍能创建无模板 issue。
-# 使用模板自动添加的标签检查提交方式；这些标签必须提前存在于仓库中。
-# issues 事件使用默认分支的 workflow，合并到 main 后才会生效。
+# 使用受信任基线脚本校验模板标签与必填字段实质内容；合并到 main 后对全仓生效。
 on:
   issues:
-    types: [opened]
+    types: [opened, edited]
+
+concurrency:
+  group: issue-guard-${{ github.event.issue.number }}
+  cancel-in-progress: true
 
 permissions:
+  contents: read
   issues: write
 
 jobs:
   guard:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/github-script@v7
+      - name: Checkout trusted issue guard script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/issue_guard.cjs
+          sparse-checkout-cone-mode: false
+
+      - name: Evaluate issue template and triage labels
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
+            const { COMMENT_MARKER, evaluateIssue } = require('./.github/scripts/issue_guard.cjs');
             const issue = context.payload.issue;
-
-            // 按 GitHub 的作者关联豁免仓库所有者、所属组织成员和仓库协作者。
-            const privileged = ['OWNER', 'MEMBER', 'COLLABORATOR'];
-            if (privileged.includes(issue.author_association)) {
-              core.info(`author_association=${issue.author_association} — allowed`);
-              return;
-            }
-
-            const templateLabels = ['BUG', '新功能建议'];
-            if (issue.labels.some((label) => templateLabels.includes(label.name))) {
-              core.info('template label present — allowed');
-              return;
-            }
-
             const { owner, repo } = context.repo;
-            const chooser = `https://github.com/${owner}/${repo}/issues/new/choose`;
-            const body = [
-              '感谢你的反馈。',
-              '',
-              '本仓库的 issue 需要通过 **Bug Report** 或 **Feature Request** 模板提交，以便我们准确、高效地处理。',
-              '直接创建的空白 / 自定义 issue 会被自动关闭，请通过模板重新提交。',
-              '',
-              `重新创建：${chooser}`,
-              '',
-              '本 issue 将自动关闭，感谢理解。',
-            ].join('\n');
+            const existingLabels = (issue.labels || []).map((label) => label.name);
 
-            await github.rest.issues.createComment({
-              owner, repo, issue_number: issue.number, body,
+            const result = evaluateIssue({
+              authorAssociation: issue.author_association,
+              labels: existingLabels,
+              body: issue.body || '',
+              owner,
+              repo,
             });
-            await github.rest.issues.update({
-              owner, repo, issue_number: issue.number,
-              state: 'closed', state_reason: 'not_planned',
+
+            if (result.addLabels.length > 0) {
+              const missingLabels = result.addLabels.filter((name) => !existingLabels.includes(name));
+              if (missingLabels.length > 0) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  labels: missingLabels,
+                });
+              }
+            }
+
+            for (const labelName of result.removeLabels) {
+              if (!existingLabels.includes(labelName)) {
+                continue;
+              }
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  name: labelName,
+                });
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: issue.number,
+              per_page: 100,
             });
-            core.info(`closed #${issue.number} (author_association=${issue.author_association}, no template label)`);
+            const existingComment = comments.find(
+              (comment) =>
+                comment.user?.type === 'Bot' &&
+                typeof comment.body === 'string' &&
+                comment.body.includes(COMMENT_MARKER),
+            );
+
+            if (result.shouldComment) {
+              if (existingComment) {
+                if (existingComment.body !== result.commentBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existingComment.id,
+                    body: result.commentBody,
+                  });
+                }
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  body: result.commentBody,
+                });
+              }
+            } else if (existingComment && result.resolvedCommentBody && existingComment.body !== result.resolvedCommentBody) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                issue_number: issue.number,
+                comment_id: existingComment.id,
+                body: result.resolvedCommentBody,
+              });
+            }
+
+            if (result.action === 'close' && issue.state === 'open') {
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: issue.number,
+                state: 'closed',
+                state_reason: result.closeReason || 'not_planned',
+              });
+              core.info(`closed #${issue.number} (author_association=${issue.author_association}, no template label)`);
+            } else {
+              core.info(`issue #${issue.number} evaluated -> action=${result.action}`);
+            }

@@ -24,7 +24,7 @@ afterEach(() => {
 /** makeFeedback 里 setter 实际是 vi.fn()，但对外类型是 React Dispatch */
 function pageUpdater(
   setter: UseMemoryFeedbackResult['setFeedbackPage'],
-  callIndex: number,
+  callIndex: number
 ): (current: number) => number {
   return (setter as unknown as Mock).mock.calls[callIndex][0] as (current: number) => number
 }
@@ -45,7 +45,7 @@ const OLD_TRIPLET = { subject: 'Alice', predicate: '认识', object: 'Bob' }
 const NEW_TRIPLET = { subject: 'Alice', predicate: '是', object: '同事' }
 
 function makeCorrection(
-  overrides: Partial<MemoryFeedbackCorrectionDetailTaskPayload> = {},
+  overrides: Partial<MemoryFeedbackCorrectionDetailTaskPayload> = {}
 ): MemoryFeedbackCorrectionDetailTaskPayload {
   return {
     task_id: 11,
@@ -79,7 +79,7 @@ function makeCorrection(
 }
 
 function makeLog(
-  overrides: Partial<MemoryFeedbackActionLogPayload> = {},
+  overrides: Partial<MemoryFeedbackActionLogPayload> = {}
 ): MemoryFeedbackActionLogPayload {
   return {
     id: 1,
@@ -149,7 +149,7 @@ function renderFeedback(overrides: Partial<UseMemoryFeedbackResult> = {}) {
   const view = render(
     <Tabs defaultValue="feedback">
       <FeedbackTab feedback={feedback} />
-    </Tabs>,
+    </Tabs>
   )
   return { ...view, feedback }
 }
@@ -162,7 +162,7 @@ describe('FeedbackTab', () => {
     expect(screen.getByText('当前没有可查看的纠错详情')).toBeInTheDocument()
     expect(screen.getByText('当前命中 0 条记录，已加载最近 0 条')).toBeInTheDocument()
     expect(
-      screen.getByText(`第 1 / 1 页，每页显示 ${FEEDBACK_CORRECTION_PAGE_SIZE} 条`),
+      screen.getByText(`第 1 / 1 页，每页显示 ${FEEDBACK_CORRECTION_PAGE_SIZE} 条`)
     ).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '上一页' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '下一页' })).toBeDisabled()
@@ -224,7 +224,11 @@ describe('FeedbackTab', () => {
     const { feedback } = renderFeedback({
       feedbackCorrections: [applied, skipped, forgotten],
       filteredFeedbackCorrections: [applied, skipped, forgotten],
-      pagedFeedbackCorrections: [applied, skipped, forgotten] as MemoryFeedbackCorrectionSummaryPayload[],
+      pagedFeedbackCorrections: [
+        applied,
+        skipped,
+        forgotten,
+      ] as MemoryFeedbackCorrectionSummaryPayload[],
       ...selectedFields(applied),
     })
 
@@ -233,7 +237,7 @@ describe('FeedbackTab', () => {
     expect(screen.getAllByText('未回退').length).toBeGreaterThan(0)
     expect(screen.getAllByText('纠正').length).toBeGreaterThan(0)
     expect(
-      screen.getAllByText('将“Alice -> 认识 -> Bob”纠正为“Alice -> 是 -> 同事”').length,
+      screen.getAllByText('将“Alice -> 认识 -> Bob”纠正为“Alice -> 是 -> 同事”').length
     ).toBeGreaterThan(0)
     expect(screen.getAllByText('Alice -> 认识 -> Bob').length).toBeGreaterThan(0)
     expect(screen.getAllByText('Alice -> 是 -> 同事').length).toBeGreaterThan(0)
@@ -244,7 +248,9 @@ describe('FeedbackTab', () => {
     expect(screen.getByText(/无查询文本/)).toBeInTheDocument()
     expect(screen.getByText('补充了新的纠错结论：“Alice -> 是 -> 同事”')).toBeInTheDocument()
     expect(screen.getByText('撤销了旧记忆关系：“Alice -> 认识 -> Bob”')).toBeInTheDocument()
-    expect(screen.getAllByText('纠错后').some((node) => node.parentElement?.textContent?.includes('无'))).toBe(true)
+    expect(
+      screen.getAllByText('纠错后').some((node) => node.parentElement?.textContent?.includes('无'))
+    ).toBe(true)
     expect(screen.getAllByText('纠错前').length).toBeGreaterThan(1)
     expect(screen.getAllByText('未知').length).toBeGreaterThan(0)
     expect(screen.getAllByText('暂无影响摘要').length).toBeGreaterThan(0)
@@ -304,7 +310,7 @@ describe('FeedbackTab', () => {
             openFeedbackRollbackDialog: feedback.openFeedbackRollbackDialog,
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByRole('button', { name: '回退本次纠错' })).toBeDisabled()
 
@@ -319,7 +325,7 @@ describe('FeedbackTab', () => {
             openFeedbackRollbackDialog: feedback.openFeedbackRollbackDialog,
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByRole('button', { name: '回退本次纠错' })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: '回退本次纠错' }))
@@ -386,7 +392,7 @@ describe('FeedbackTab', () => {
 
     await user.click(screen.getByText('动作时间线'))
     expect(
-      screen.getByText(`第 2 / 3 页，每页 ${FEEDBACK_ACTION_LOG_PAGE_SIZE} 项`),
+      screen.getByText(`第 2 / 3 页，每页 ${FEEDBACK_ACTION_LOG_PAGE_SIZE} 项`)
     ).toBeInTheDocument()
     expect(screen.getByText('撤销旧关系')).toBeInTheDocument()
     expect(screen.getAllByText('rel-old').length).toBeGreaterThan(0)
@@ -425,7 +431,7 @@ describe('FeedbackTab', () => {
             feedbackActionLogSearch: 'no-match',
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     await user.click(screen.getByText('动作时间线'))
     expect(screen.getByText('当前筛选条件下没有动作日志')).toBeInTheDocument()
@@ -440,7 +446,7 @@ describe('FeedbackTab', () => {
             pagedFeedbackActionLogs: [],
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     await user.click(screen.getByText('动作时间线'))
     expect(screen.getByText('当前任务没有动作日志')).toBeInTheDocument()
@@ -459,7 +465,7 @@ describe('FeedbackTab', () => {
     })
 
     expect(
-      screen.getByText(`第 2 / 3 页，每页显示 ${FEEDBACK_CORRECTION_PAGE_SIZE} 条`),
+      screen.getByText(`第 2 / 3 页，每页显示 ${FEEDBACK_CORRECTION_PAGE_SIZE} 条`)
     ).toBeInTheDocument()
 
     const prevButtons = screen.getAllByRole('button', { name: '上一页' })

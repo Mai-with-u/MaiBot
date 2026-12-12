@@ -4,13 +4,121 @@ updates:
   - package-ecosystem: docker
     directory: /
     target-branch: dev
+    cooldown:
+      default-days: 7
     schedule:
       interval: monthly
+    commit-message:
+      prefix: "build"
+      include: "scope"
     ignore:
-      # Keep Python on 3.13 while allowing patch and digest updates.
+      # Keep Python on 3.13 and Bun on 1.2.x (aligned with CI) while allowing patch and digest updates.
       - dependency-name: python
         versions: [">=3.14"]
+      - dependency-name: oven/bun
+        versions: [">=1.3"]
     groups:
       docker-base-images:
+        patterns:
+          - "*"
+
+  # Keep GitHub Actions workflows up to date.
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/setup-dashboard
+    target-branch: dev
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "ci"
+      include: "scope"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  # Python runtime dependencies (excluding internal MaiBot packages published by this org).
+  - package-ecosystem: pip
+    directory: /
+    target-branch: dev
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    ignore:
+      - dependency-name: maibot-dashboard
+      - dependency-name: maibot-plugin-sdk
+      - dependency-name: maim-message
+    groups:
+      python-dependencies:
+        patterns:
+          - "*"
+
+  # Dashboard frontend dependencies (Bun).
+  - package-ecosystem: bun
+    directory: /dashboard
+    target-branch: dev
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    groups:
+      dashboard-dependencies:
+        patterns:
+          - "*"
+
+  # Desktop pet client (Node/Tauri CLI + Rust Cargo).
+  - package-ecosystem: npm
+    directory: /pet-clients/desktop
+    target-branch: dev
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    groups:
+      pet-desktop-npm:
+        patterns:
+          - "*"
+
+  - package-ecosystem: cargo
+    directory: /pet-clients/desktop/src-tauri
+    target-branch: dev
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    groups:
+      pet-desktop-cargo:
+        patterns:
+          - "*"
+
+  # Android pet client (Gradle).
+  - package-ecosystem: gradle
+    directory: /pet-clients/android
+    target-branch: dev
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    groups:
+      pet-android-gradle:
         patterns:
           - "*"

@@ -1,17 +1,16 @@
 """按显式 Bot ID 经进程间通道转发业务 HTTP / WebSocket；浏览器只登录宿主。"""
 
-from typing import Any, AsyncIterator, Dict, Mapping, Protocol, Set
+from typing import Any, AsyncIterator, Dict, Mapping, Protocol, Set, Tuple
 from urllib.parse import quote, urljoin, urlsplit
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, WSMsgType
+from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, NamedPipeConnector, UnixConnector, WSMsgType
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from yarl import URL
 
 import asyncio
+import os
 import re
-
-from src.common.ipc import http_connector
 
 from .supervisor import BotSupervisor
 
@@ -83,12 +82,24 @@ def _response_headers(headers: Mapping[str, str], bot_id: str) -> Dict[str, str]
     return result
 
 
+_POOL_LIMIT = 64
+
+
+def _ipc_connector(endpoint: str) -> UnixConnector | NamedPipeConnector:
+    """进程间通道没有 DNS；按通道类型建连接池，上限与 TCP 池的 limit 对齐。"""
+    if os.name == "nt":
+        return NamedPipeConnector(endpoint, limit=_POOL_LIMIT)
+    return UnixConnector(endpoint, limit=_POOL_LIMIT)
+
+
 class BotProxy:
-    """每次转发使用独立的客户端：通道地址随 Bot 的每次运行变化，不跨运行复用连接。"""
+    """按 (bot_id, endpoint) 复用 ClientSession；地址变化、停止 Bot 或宿主关闭时回收。"""
 
     def __init__(self, supervisor: BotSupervisor, sessions: SessionValidator | None) -> None:
         self.supervisor = supervisor
         self.sessions = sessions
+        self._clients: Dict[Tuple[str, str], ClientSession] = {}
+        self._clients_lock = asyncio.Lock()
 
     def is_authenticated(self, connection: Request | WebSocket) -> bool:
         sessions = self.sessions
@@ -98,17 +109,48 @@ class BotProxy:
         if not self.is_authenticated(connection):
             raise HTTPException(401, "请先登录 WebUI")
 
-    def _client(self, bot_id: str) -> ClientSession:
+    async def _client(self, bot_id: str) -> ClientSession:
         if _BOT_ID.fullmatch(bot_id) is None:
             raise HTTPException(422, "Bot ID 无效")
         try:
             endpoint = self.supervisor.proxy_endpoint(bot_id)
         except RuntimeError as exc:
             raise HTTPException(503, str(exc)) from exc
-        return ClientSession(
-            connector=http_connector(endpoint), timeout=ClientTimeout(total=None, sock_connect=5, sock_read=None),
-            auto_decompress=False, cookie_jar=DummyCookieJar(),
-        )
+        key = (bot_id, endpoint)
+        async with self._clients_lock:
+            current = self._clients.get(key)
+            if current is not None and not current.closed:
+                return current
+            stale_keys = [item for item in self._clients if item[0] == bot_id]
+            stale_sessions = [self._clients.pop(item) for item in stale_keys]
+            current = ClientSession(
+                connector=_ipc_connector(endpoint),
+                timeout=ClientTimeout(total=None, sock_connect=5, sock_read=None),
+                auto_decompress=False, cookie_jar=DummyCookieJar(),
+            )
+            self._clients[key] = current
+        for session in stale_sessions:
+            if not session.closed:
+                await session.close()
+        return current
+
+    async def close_bot(self, bot_id: str) -> None:
+        """停掉或重启 Bot 后关闭该 Bot 的全部通道会话。"""
+        async with self._clients_lock:
+            keys = [key for key in self._clients if key[0] == bot_id]
+            sessions = [self._clients.pop(key) for key in keys]
+        for session in sessions:
+            if not session.closed:
+                await session.close()
+
+    async def close(self) -> None:
+        """关闭全部复用的代理会话。"""
+        async with self._clients_lock:
+            sessions = list(self._clients.values())
+            self._clients.clear()
+        for session in sessions:
+            if not session.closed:
+                await session.close()
 
     async def http(self, request: Request, bot_id: str, path: str) -> StreamingResponse:
         self._require_session(request)
@@ -123,7 +165,7 @@ class BotProxy:
         return await self._forward_http(request, bot_id, f"api/files/transfers/{token}")
 
     async def _forward_http(self, request: Request, bot_id: str, path: str) -> StreamingResponse:
-        client = self._client(bot_id)
+        client = await self._client(bot_id)
         target = _upstream_url(path, request.scope["query_string"].decode("ascii"))
         # 保留上传流，避免导入压缩包或文件时把整个请求读入内存。
         body = request.stream() if request.method not in {"GET", "HEAD"} or request.headers.get("content-length") else None
@@ -133,11 +175,7 @@ class BotProxy:
             )
             response_headers = _response_headers(upstream.headers, bot_id)
         except (ClientError, TimeoutError) as exc:
-            await client.close()
             raise HTTPException(502, "无法连接此 Bot，请检查启动状态和日志") from exc
-        except BaseException:
-            await client.close()
-            raise
 
         async def response_body() -> AsyncIterator[bytes]:
             try:
@@ -145,7 +183,6 @@ class BotProxy:
                     yield chunk
             finally:
                 upstream.close()
-                await client.close()
 
         return StreamingResponse(response_body(), status_code=upstream.status, headers=response_headers)
 
@@ -154,26 +191,23 @@ class BotProxy:
             self._require_session(websocket)
             if not _allowed_path(path):
                 raise HTTPException(404, "此路径不属于 Bot WebSocket 接口")
-            client = self._client(bot_id)
+            client = await self._client(bot_id)
         except HTTPException as exc:
             # 接受后用应用错误码关闭，前端可区分未登录和 Bot 停止，避免无意义的重试。
             await websocket.accept()
             await websocket.close(code=4001 if exc.status_code == 401 else 4400 + exc.status_code % 100, reason=str(exc.detail))
             return
         try:
-            try:
-                upstream = await client.ws_connect(
-                    _upstream_url(path, websocket.scope["query_string"].decode("ascii")),
-                    headers=_request_headers(websocket.headers), autoping=True, max_msg_size=0,
-                )
-            except (ClientError, TimeoutError):
-                await websocket.accept()
-                await websocket.close(code=1013, reason="Bot WebSocket 尚未就绪")
-                return
+            upstream = await client.ws_connect(
+                _upstream_url(path, websocket.scope["query_string"].decode("ascii")),
+                headers=_request_headers(websocket.headers), autoping=True, max_msg_size=0,
+            )
+        except (ClientError, TimeoutError):
             await websocket.accept()
-            await self._relay(websocket, upstream)
-        finally:
-            await client.close()
+            await websocket.close(code=1013, reason="Bot WebSocket 尚未就绪")
+            return
+        await websocket.accept()
+        await self._relay(websocket, upstream)
 
     async def _relay(self, websocket: WebSocket, upstream: Any) -> None:
         revoked = False

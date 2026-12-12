@@ -43,17 +43,21 @@ function RelationList({
   onDeleteRelation?: (relation: MemoryGraphRelationDetailPayload) => void
 }) {
   if (items.length <= 0) {
-    return <p className="text-sm text-muted-foreground">暂无可展示的关系语义。</p>
+    return <p className="text-muted-foreground text-sm">暂无可展示的关系语义。</p>
   }
   return (
     <div className="space-y-2">
       {items.map((relation) => (
-        <div key={relation.hash} className="rounded-lg border bg-muted/40 p-3">
+        <div key={relation.hash} className="bg-muted/40 rounded-lg border p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="outline">{relation.predicate || '未命名谓词'}</Badge>
-              <span className="text-xs text-muted-foreground">证据段落 {relation.paragraph_count}</span>
-              <span className="text-xs text-muted-foreground">置信度 {relation.confidence.toFixed(3)}</span>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                证据段落 {relation.paragraph_count}
+              </span>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                置信度 {relation.confidence.toFixed(3)}
+              </span>
             </div>
             {onDeleteRelation ? (
               <Button size="sm" variant="outline" onClick={() => onDeleteRelation(relation)}>
@@ -63,7 +67,9 @@ function RelationList({
             ) : null}
           </div>
           <p className="mt-2 text-sm font-medium">{relation.text}</p>
-          <code className="mt-2 block break-all text-xs text-muted-foreground">{relation.hash}</code>
+          <code className="text-muted-foreground mt-2 block text-xs break-all">
+            {relation.hash}
+          </code>
         </div>
       ))}
     </div>
@@ -78,18 +84,24 @@ function ParagraphList({
   onDeleteParagraph?: (paragraph: MemoryGraphParagraphDetailPayload) => void
 }) {
   if (items.length <= 0) {
-    return <p className="text-sm text-muted-foreground">暂无可展示的来源段落。</p>
+    return <p className="text-muted-foreground text-sm">暂无可展示的来源段落。</p>
   }
   return (
     <div className="space-y-3">
       {items.map((paragraph) => (
-        <div key={paragraph.hash} className="rounded-lg border bg-muted/40 p-3">
+        <div key={paragraph.hash} className="bg-muted/40 rounded-lg border p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="secondary">{paragraph.source || '未命名来源'}</Badge>
-              <span className="text-xs text-muted-foreground">实体 {paragraph.entity_count}</span>
-              <span className="text-xs text-muted-foreground">关系 {paragraph.relation_count}</span>
-              <span className="text-xs text-muted-foreground">更新时间 {formatTimestamp(paragraph.updated_at)}</span>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                实体 {paragraph.entity_count}
+              </span>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                关系 {paragraph.relation_count}
+              </span>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                更新时间 {formatTimestamp(paragraph.updated_at)}
+              </span>
             </div>
             {onDeleteParagraph ? (
               <Button size="sm" variant="outline" onClick={() => onDeleteParagraph(paragraph)}>
@@ -98,7 +110,9 @@ function ParagraphList({
               </Button>
             ) : null}
           </div>
-          <p className="mt-2 whitespace-pre-wrap text-sm break-words">{paragraph.preview || paragraph.content}</p>
+          <p className="mt-2 text-sm break-words whitespace-pre-wrap">
+            {paragraph.preview || paragraph.content}
+          </p>
           {paragraph.entities.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1">
               {paragraph.entities.slice(0, 8).map((entity) => (
@@ -145,34 +159,40 @@ export function NodeDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-4xl max-h-[85vh] grid grid-rows-[auto_1fr_auto] overflow-hidden">
+      <DialogContent className="grid max-h-[85vh] max-w-4xl grid-rows-[auto_1fr_auto] overflow-hidden">
         <DialogHeader>
           <DialogTitle>实体详情</DialogTitle>
         </DialogHeader>
         <DialogBody className="h-full overflow-y-auto">
           {node ? (
             <div className="space-y-6 pb-2">
-              <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border bg-muted/30 p-4">
+              <div className="bg-muted/30 flex flex-wrap items-start justify-between gap-3 rounded-lg border p-4">
                 <div>
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                     <Badge>{node.type === 'entity' ? '实体' : node.type}</Badge>
                     {'active_evidence_count' in (nodeDetail?.node ?? {}) && (
-                      <Badge variant="secondary">有效证据 {nodeDetail?.node.active_evidence_count ?? 0}</Badge>
+                      <span className="text-muted-foreground text-xs tabular-nums">
+                        有效证据 {nodeDetail?.node.active_evidence_count ?? 0}
+                      </span>
                     )}
                     {'appearance_count' in (nodeDetail?.node ?? {}) && (
-                      <Badge variant="outline">累计出现 {nodeDetail?.node.appearance_count ?? 0}</Badge>
+                      <span className="text-muted-foreground text-xs tabular-nums">
+                        累计出现 {nodeDetail?.node.appearance_count ?? 0}
+                      </span>
                     )}
                   </div>
                   <h3 className="mt-2 text-lg font-semibold">{node.content}</h3>
-                  <code className="mt-2 block break-all text-xs text-muted-foreground">{node.id}</code>
+                  <code className="text-muted-foreground mt-2 block text-xs break-all">
+                    {node.id}
+                  </code>
                 </div>
                 <div className="flex flex-col items-end gap-3">
                   <Button variant="outline" onClick={onOpenEvidence} disabled={!onOpenEvidence}>
                     切到证据视图
                   </Button>
                   {onDeleteEntity ? (
-                    <div className="flex flex-col items-end gap-2 rounded-lg border bg-background p-3">
-                      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <div className="bg-background flex flex-col items-end gap-2 rounded-md border p-3">
+                      <div className="text-muted-foreground flex items-center gap-2 text-xs">
                         <Checkbox
                           checked={includeParagraphs}
                           onCheckedChange={(checked) => setIncludeParagraphs(Boolean(checked))}
@@ -180,7 +200,10 @@ export function NodeDetailDialog({
                         />
                         <span>删除该实体相关证据段落</span>
                       </div>
-                      <Button variant="outline" onClick={() => onDeleteEntity({ includeParagraphs })}>
+                      <Button
+                        variant="outline"
+                        onClick={() => onDeleteEntity({ includeParagraphs })}
+                      >
                         <Trash2 className="mr-2 h-4 w-4" />
                         删除实体
                       </Button>
@@ -196,23 +219,33 @@ export function NodeDetailDialog({
                   <section className="space-y-3">
                     <div className="flex items-center justify-between">
                       <h4 className="text-sm font-semibold">相关关系</h4>
-                      <span className="text-xs text-muted-foreground">{nodeDetail?.relations.length ?? 0} 条</span>
+                      <span className="text-muted-foreground text-xs">
+                        {nodeDetail?.relations.length ?? 0} 条
+                      </span>
                     </div>
-                    <RelationList items={nodeDetail?.relations ?? []} onDeleteRelation={onDeleteRelation} />
+                    <RelationList
+                      items={nodeDetail?.relations ?? []}
+                      onDeleteRelation={onDeleteRelation}
+                    />
                   </section>
 
                   <section className="space-y-3">
                     <div className="flex items-center justify-between">
                       <h4 className="text-sm font-semibold">支持段落</h4>
-                      <span className="text-xs text-muted-foreground">{nodeDetail?.paragraphs.length ?? 0} 个</span>
+                      <span className="text-muted-foreground text-xs">
+                        {nodeDetail?.paragraphs.length ?? 0} 个
+                      </span>
                     </div>
-                    <ParagraphList items={nodeDetail?.paragraphs ?? []} onDeleteParagraph={onDeleteParagraph} />
+                    <ParagraphList
+                      items={nodeDetail?.paragraphs ?? []}
+                      onDeleteParagraph={onDeleteParagraph}
+                    />
                   </section>
                 </>
               )}
             </div>
           ) : (
-            <p className="text-sm text-muted-foreground">尚未选中实体。</p>
+            <p className="text-muted-foreground text-sm">尚未选中实体。</p>
           )}
         </DialogBody>
       </DialogContent>
@@ -252,28 +285,41 @@ export function EdgeDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-4xl max-h-[85vh] overflow-hidden grid grid-rows-[auto_1fr_auto]">
+      <DialogContent className="grid max-h-[85vh] max-w-4xl grid-rows-[auto_1fr_auto] overflow-hidden">
         <DialogHeader>
           <DialogTitle>关系详情</DialogTitle>
         </DialogHeader>
         <DialogBody className="overflow-y-auto">
           {selectedEdgeData || edgeDetail ? (
             <div className="space-y-6 pb-2">
-              <div className="rounded-xl border bg-muted/30 p-4">
+              <div className="bg-muted/30 rounded-lg border p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                       {(edgeDetail?.edge.predicates ?? []).map((predicate) => (
-                        <Badge key={predicate} variant="outline">{predicate}</Badge>
+                        <Badge key={predicate} variant="outline">
+                          {predicate}
+                        </Badge>
                       ))}
-                      <Badge variant="secondary">关系 {edgeDetail?.edge.relation_count ?? selectedEdgeData?.edge.relationCount ?? 0}</Badge>
-                      <Badge variant="secondary">证据 {edgeDetail?.edge.evidence_count ?? selectedEdgeData?.edge.evidenceCount ?? 0}</Badge>
+                      <span className="text-muted-foreground text-xs tabular-nums">
+                        关系{' '}
+                        {edgeDetail?.edge.relation_count ??
+                          selectedEdgeData?.edge.relationCount ??
+                          0}
+                      </span>
+                      <span className="text-muted-foreground text-xs tabular-nums">
+                        证据{' '}
+                        {edgeDetail?.edge.evidence_count ??
+                          selectedEdgeData?.edge.evidenceCount ??
+                          0}
+                      </span>
                     </div>
                     <p className="mt-3 text-base font-semibold break-words">
                       {sourceLabel} → {targetLabel}
                     </p>
-                    <p className="mt-2 text-sm text-muted-foreground">
-                      聚合权重 {(edgeDetail?.edge.weight ?? selectedEdgeData?.edge.weight ?? 0).toFixed(4)}
+                    <p className="text-muted-foreground mt-2 text-sm tabular-nums">
+                      聚合权重{' '}
+                      {(edgeDetail?.edge.weight ?? selectedEdgeData?.edge.weight ?? 0).toFixed(4)}
                     </p>
                   </div>
                   <div className="flex flex-col items-end gap-3">
@@ -281,8 +327,8 @@ export function EdgeDetailDialog({
                       切到证据视图
                     </Button>
                     {onDeleteEdgeGroup ? (
-                      <div className="flex flex-col items-end gap-2 rounded-lg border bg-background p-3">
-                        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <div className="bg-background flex flex-col items-end gap-2 rounded-md border p-3">
+                        <div className="text-muted-foreground flex items-center gap-2 text-xs">
                           <Checkbox
                             checked={includeParagraphs}
                             onCheckedChange={(checked) => setIncludeParagraphs(Boolean(checked))}
@@ -290,7 +336,10 @@ export function EdgeDetailDialog({
                           />
                           <span>同时删除支撑段落</span>
                         </div>
-                        <Button variant="outline" onClick={() => onDeleteEdgeGroup({ includeParagraphs })}>
+                        <Button
+                          variant="outline"
+                          onClick={() => onDeleteEdgeGroup({ includeParagraphs })}
+                        >
                           <Trash2 className="mr-2 h-4 w-4" />
                           删除此关系组
                         </Button>
@@ -307,23 +356,33 @@ export function EdgeDetailDialog({
                   <section className="space-y-3">
                     <div className="flex items-center justify-between">
                       <h4 className="text-sm font-semibold">关系语义</h4>
-                      <span className="text-xs text-muted-foreground">{edgeDetail?.relations.length ?? 0} 条</span>
+                      <span className="text-muted-foreground text-xs">
+                        {edgeDetail?.relations.length ?? 0} 条
+                      </span>
                     </div>
-                    <RelationList items={edgeDetail?.relations ?? []} onDeleteRelation={onDeleteRelation} />
+                    <RelationList
+                      items={edgeDetail?.relations ?? []}
+                      onDeleteRelation={onDeleteRelation}
+                    />
                   </section>
 
                   <section className="space-y-3">
                     <div className="flex items-center justify-between">
                       <h4 className="text-sm font-semibold">支持段落</h4>
-                      <span className="text-xs text-muted-foreground">{edgeDetail?.paragraphs.length ?? 0} 个</span>
+                      <span className="text-muted-foreground text-xs">
+                        {edgeDetail?.paragraphs.length ?? 0} 个
+                      </span>
                     </div>
-                    <ParagraphList items={edgeDetail?.paragraphs ?? []} onDeleteParagraph={onDeleteParagraph} />
+                    <ParagraphList
+                      items={edgeDetail?.paragraphs ?? []}
+                      onDeleteParagraph={onDeleteParagraph}
+                    />
                   </section>
                 </>
               )}
             </div>
           ) : (
-            <p className="text-sm text-muted-foreground">尚未选中关系。</p>
+            <p className="text-muted-foreground text-sm">尚未选中关系。</p>
           )}
         </DialogBody>
       </DialogContent>
@@ -336,7 +395,10 @@ interface RelationDetailDialogProps {
   onOpenChange: (open: boolean) => void
   relation: MemoryGraphRelationDetailPayload | null
   metadata?: MemoryEvidenceRelationNodeMetadata | null
-  onDeleteRelation?: (relation: MemoryGraphRelationDetailPayload, includeParagraphs: boolean) => void
+  onDeleteRelation?: (
+    relation: MemoryGraphRelationDetailPayload,
+    includeParagraphs: boolean
+  ) => void
 }
 
 export function RelationDetailDialog({
@@ -357,24 +419,32 @@ export function RelationDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl max-h-[80vh] grid grid-rows-[auto_1fr_auto] overflow-hidden">
+      <DialogContent className="grid max-h-[80vh] max-w-2xl grid-rows-[auto_1fr_auto] overflow-hidden">
         <DialogHeader>
           <DialogTitle>关系明细</DialogTitle>
         </DialogHeader>
         <DialogBody className="space-y-4 overflow-y-auto">
-          <div className="rounded-xl border bg-muted/30 p-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="outline">{relation.predicate || metadata?.predicate || '未命名谓词'}</Badge>
-              <Badge variant="secondary">证据段落 {relation.paragraph_count}</Badge>
-              <Badge variant="secondary">置信度 {relation.confidence.toFixed(3)}</Badge>
+          <div className="bg-muted/30 rounded-lg border p-4">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <Badge variant="outline">
+                {relation.predicate || metadata?.predicate || '未命名谓词'}
+              </Badge>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                证据段落 {relation.paragraph_count}
+              </span>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                置信度 {relation.confidence.toFixed(3)}
+              </span>
             </div>
             <p className="mt-3 text-base font-semibold break-words">{relation.text}</p>
-            <code className="mt-3 block break-all text-xs text-muted-foreground">{relation.hash}</code>
+            <code className="text-muted-foreground mt-3 block text-xs break-all">
+              {relation.hash}
+            </code>
           </div>
 
           {onDeleteRelation ? (
-            <div className="rounded-lg border bg-background p-3">
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <div className="bg-background rounded-md border p-3">
+              <div className="text-muted-foreground flex items-center gap-2 text-xs">
                 <Checkbox
                   checked={includeParagraphs}
                   onCheckedChange={(checked) => setIncludeParagraphs(Boolean(checked))}
@@ -382,7 +452,11 @@ export function RelationDetailDialog({
                 />
                 <span>同时删除支撑该关系的段落</span>
               </div>
-              <Button className="mt-3" variant="outline" onClick={() => onDeleteRelation(relation, includeParagraphs)}>
+              <Button
+                className="mt-3"
+                variant="outline"
+                onClick={() => onDeleteRelation(relation, includeParagraphs)}
+              >
                 <Trash2 className="mr-2 h-4 w-4" />
                 删除这条关系
               </Button>
@@ -415,26 +489,38 @@ export function ParagraphDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl max-h-[80vh] grid grid-rows-[auto_1fr_auto] overflow-hidden">
+      <DialogContent className="grid max-h-[80vh] max-w-2xl grid-rows-[auto_1fr_auto] overflow-hidden">
         <DialogHeader>
           <DialogTitle>段落明细</DialogTitle>
         </DialogHeader>
         <DialogBody className="space-y-4 overflow-y-auto">
-          <div className="rounded-xl border bg-muted/30 p-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="secondary">{paragraph.source || metadata?.source || '未命名来源'}</Badge>
-              <Badge variant="outline">实体 {paragraph.entity_count}</Badge>
-              <Badge variant="outline">关系 {paragraph.relation_count}</Badge>
-              <Badge variant="outline">更新时间 {formatTimestamp(paragraph.updated_at ?? metadata?.updated_at)}</Badge>
+          <div className="bg-muted/30 rounded-lg border p-4">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <Badge variant="secondary">
+                {paragraph.source || metadata?.source || '未命名来源'}
+              </Badge>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                实体 {paragraph.entity_count}
+              </span>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                关系 {paragraph.relation_count}
+              </span>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                更新时间 {formatTimestamp(paragraph.updated_at ?? metadata?.updated_at)}
+              </span>
             </div>
-            <p className="mt-3 whitespace-pre-wrap text-sm break-words">{paragraph.content}</p>
-            <code className="mt-3 block break-all text-xs text-muted-foreground">{paragraph.hash}</code>
+            <p className="mt-3 text-sm break-words whitespace-pre-wrap">{paragraph.content}</p>
+            <code className="text-muted-foreground mt-3 block text-xs break-all">
+              {paragraph.hash}
+            </code>
           </div>
 
           {paragraph.entities.length > 0 ? (
             <div className="flex flex-wrap gap-2">
               {paragraph.entities.map((entity) => (
-                <Badge key={`${paragraph.hash}-${entity}`} variant="outline">{entity}</Badge>
+                <Badge key={`${paragraph.hash}-${entity}`} variant="outline">
+                  {entity}
+                </Badge>
               ))}
             </div>
           ) : null}

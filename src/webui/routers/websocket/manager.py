@@ -15,6 +15,79 @@ from src.maisaka.monitor.planner_delta import PlannerDeltaEncoder
 logger = get_logger("webui.websocket")
 
 
+_SEND_QUEUE_MAXSIZE = 1024
+_DROPPABLE_FRAME_DOMAINS = {"logs", "maisaka_monitor", "plugin_progress"}
+_NON_DROPPABLE_EVENTS = {
+    "snapshot",
+    "planner.reset",
+    "planner.finalized",
+    "sessions.snapshot",
+    "stage.snapshot",
+    "subagent.history",
+}
+_PLUGIN_PROGRESS_TERMINAL_STAGES = {
+    "completed",
+    "success",
+    "failed",
+    "error",
+    "cancelled",
+    "done",
+    "idle",
+}
+
+
+class _BoundedSendQueue(asyncio.Queue[Optional[Dict[str, Any]]]):
+    """带保序可丢弃帧淘汰的出站队列，不打乱非可丢弃帧的因果顺序。"""
+
+    def drop_oldest_droppable(self) -> bool:
+        buf = self._queue  # type: ignore[attr-defined]
+        if not buf:
+            return False
+        if _is_droppable_frame(buf[0]):
+            self.get_nowait()
+            self.task_done()
+            return True
+        for idx, item in enumerate(buf):
+            if _is_droppable_frame(item):
+                del buf[idx]
+                self.task_done()
+                return True
+        return False
+
+
+def _create_send_queue() -> "asyncio.Queue[Optional[Dict[str, Any]]]":
+    """每条连接的出站队列有硬上限，慢客户端不能无限堆积帧。"""
+
+    return _BoundedSendQueue(maxsize=_SEND_QUEUE_MAXSIZE)
+
+
+def _is_droppable_frame(message: Optional[Dict[str, Any]]) -> bool:
+    """只丢弃实时日志和过程态监控帧；响应、心跳、初始快照、重放页、重置与终态帧必须保留。"""
+
+    if not isinstance(message, dict):
+        return False
+    if message.get("op") in {"response", "pong"}:
+        return False
+    domain = message.get("domain")
+    if domain not in _DROPPABLE_FRAME_DOMAINS:
+        return False
+    if message.get("event") in _NON_DROPPABLE_EVENTS:
+        return False
+    data = message.get("data")
+    if isinstance(data, dict):
+        if data.get("replayed") is True:
+            return False
+        if domain == "plugin_progress":
+            progress = data.get("progress")
+            if isinstance(progress, dict) and (
+                progress.get("stage") in _PLUGIN_PROGRESS_TERMINAL_STAGES
+                or progress.get("error") is not None
+                or progress.get("progress") == 100
+            ):
+                return False
+    return True
+
+
 @dataclass
 class WebSocketConnection:
     """统一 WebSocket 连接上下文。"""
@@ -23,7 +96,7 @@ class WebSocketConnection:
     websocket: WebSocket
     subscriptions: Set[str] = field(default_factory=set)
     chat_sessions: Dict[str, str] = field(default_factory=dict)
-    send_queue: "asyncio.Queue[Optional[Dict[str, Any]]]" = field(default_factory=asyncio.Queue)
+    send_queue: "asyncio.Queue[Optional[Dict[str, Any]]]" = field(default_factory=_create_send_queue)
     sender_task: Optional["asyncio.Task[None]"] = None
     planner_delta_encoder: PlannerDeltaEncoder = field(default_factory=PlannerDeltaEncoder)
 
@@ -34,6 +107,7 @@ class UnifiedWebSocketManager:
     def __init__(self) -> None:
         """初始化统一 WebSocket 连接管理器。"""
         self.connections: Dict[str, WebSocketConnection] = {}
+        self._cleanup_tasks: Dict[str, "asyncio.Task[None]"] = {}
 
     def _build_subscription_key(self, domain: str, topic: str) -> str:
         """构建订阅索引键。
@@ -137,10 +211,11 @@ class UnifiedWebSocketManager:
         except Exception as exc:
             logger.debug(f"关闭统一 WebSocket 底层连接时出现异常: connection={connection_id}, error={exc}")
 
-        await connection.send_queue.put(None)
-        if connection.sender_task is not None:
+        sender_task = connection.sender_task
+        if sender_task is not None and not sender_task.done():
+            self._offer_nowait(connection, None)
             try:
-                await connection.sender_task
+                await sender_task
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
@@ -239,6 +314,58 @@ class UnifiedWebSocketManager:
             return False
         return self._build_subscription_key(domain, topic) in connection.subscriptions
 
+    def _schedule_cleanup(self, connection_id: str) -> None:
+        """发送任务已死或客户端严重积压时，回到连接所在循环清理。"""
+
+        if connection_id not in self.connections:
+            return
+        existing = self._cleanup_tasks.get(connection_id)
+        if existing is not None and not existing.done():
+            return
+        loop = asyncio.get_running_loop()
+        self._cleanup_tasks[connection_id] = loop.create_task(self.disconnect(connection_id))
+
+    def _offer_nowait(self, connection: WebSocketConnection, message: Optional[Dict[str, Any]]) -> None:
+        """非阻塞入队。队列满时丢掉最旧的日志/监控帧；重要帧塞不进去就断开慢客户端。"""
+
+        sender_task = connection.sender_task
+        if message is not None and (sender_task is None or sender_task.done()):
+            self._schedule_cleanup(connection.connection_id)
+            return
+
+        queue = connection.send_queue
+        while True:
+            try:
+                queue.put_nowait(message)
+                return
+            except asyncio.QueueFull:
+                if message is None:
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    continue
+                if isinstance(queue, _BoundedSendQueue):
+                    if queue.drop_oldest_droppable():
+                        continue
+                    if _is_droppable_frame(message):
+                        return
+                    self._schedule_cleanup(connection.connection_id)
+                    return
+                try:
+                    oldest = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    self._schedule_cleanup(connection.connection_id)
+                    return
+                if _is_droppable_frame(oldest):
+                    continue
+                try:
+                    queue.put_nowait(oldest)
+                except asyncio.QueueFull:
+                    pass
+                self._schedule_cleanup(connection.connection_id)
+                return
+
     async def enqueue(self, connection_id: str, message: Dict[str, Any]) -> None:
         """向指定连接的发送队列压入消息。
 
@@ -251,29 +378,25 @@ class UnifiedWebSocketManager:
             return
 
         sender_task = connection.sender_task
-        target_loop = sender_task.get_loop() if sender_task is not None else None
-        if target_loop is None or target_loop.is_closed() or not target_loop.is_running():
+        if sender_task is None or sender_task.done():
+            await self.disconnect(connection_id)
+            return
+
+        target_loop = sender_task.get_loop()
+        if target_loop.is_closed() or not target_loop.is_running():
+            await self.disconnect(connection_id)
             return
 
         current_loop = asyncio.get_running_loop()
         if target_loop is current_loop:
-            await connection.send_queue.put(message)
+            self._offer_nowait(connection, message)
             return
 
-        # WebUI 运行在独立线程事件循环中，跨 loop 投递必须回到连接所属 loop 执行。
+        # 跨线程只投递非阻塞入队函数，不为每一帧创建 coroutine。
         try:
-            future = asyncio.run_coroutine_threadsafe(connection.send_queue.put(message), target_loop)
+            target_loop.call_soon_threadsafe(self._offer_nowait, connection, message)
         except RuntimeError as exc:
             logger.debug(f"统一 WebSocket 跨线程投递失败: connection={connection_id}, error={exc}")
-            return
-
-        try:
-            await asyncio.wrap_future(future)
-        except asyncio.CancelledError:
-            future.cancel()
-            raise
-        except Exception as exc:
-            logger.debug(f"统一 WebSocket 等待跨线程投递时出现异常: connection={connection_id}, error={exc}")
 
     async def send_response(
         self,

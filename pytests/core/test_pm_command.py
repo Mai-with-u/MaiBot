@@ -1,9 +1,11 @@
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 
 from src.chat.message_receive import bot
+from src.chat.message_receive.message import SessionMessage
 from src.core.commands import plugin_management, pm_aliases
 
 
@@ -34,12 +36,12 @@ async def test_pm_matches_instance_alias_and_obeys_command_switch(tmp_path, monk
 @pytest.mark.asyncio
 async def test_pm_dispatch_checks_permission_without_registered_plugin(monkeypatch):
     handler = object.__new__(bot.ChatBot)
-    message = SimpleNamespace(
+    message = cast(SessionMessage, SimpleNamespace(
         processed_plain_text="/pm help",
         platform="qq",
         session_id="test-session",
         message_info=SimpleNamespace(additional_config={}, user_info=SimpleNamespace(user_id="123")),
-    )
+    ))
     config = SimpleNamespace(
         plugin=SimpleNamespace(
             disabled_commands=[],

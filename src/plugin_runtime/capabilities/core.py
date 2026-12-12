@@ -926,7 +926,10 @@ class RuntimeCoreCapabilityMixin:
         del capability
         from src.plugin_runtime.component_query import component_query_service
 
-        plugin_name = str(args.get("plugin_name", plugin_id))
+        raw_plugin_name = args.get("plugin_name")
+        plugin_name = str(raw_plugin_name).strip() if raw_plugin_name is not None else ""
+        if not plugin_name:
+            plugin_name = plugin_id
         key = str(args.get("key", ""))
         default = args.get("default")
 
@@ -955,7 +958,10 @@ class RuntimeCoreCapabilityMixin:
         del capability
         from src.plugin_runtime.component_query import component_query_service
 
-        plugin_name = str(args.get("plugin_name", plugin_id))
+        raw_plugin_name = args.get("plugin_name")
+        plugin_name = str(raw_plugin_name).strip() if raw_plugin_name is not None else ""
+        if not plugin_name:
+            plugin_name = plugin_id
         try:
             config = component_query_service.get_plugin_config(plugin_name)
             if config is None:

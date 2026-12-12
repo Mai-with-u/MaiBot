@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { AnimationContext } from '@/lib/animation-context'
 
@@ -30,10 +30,13 @@ export function AnimationProvider({
     localStorage.setItem(storageKey, String(enableAnimations))
   }, [enableAnimations, storageKey])
 
-  const value = {
-    enableAnimations,
-    setEnableAnimations,
-  }
+  const value = useMemo(
+    () => ({
+      enableAnimations,
+      setEnableAnimations,
+    }),
+    [enableAnimations, setEnableAnimations]
+  )
 
   return <AnimationContext value={value}>{children}</AnimationContext>
 }

@@ -1,5 +1,7 @@
-import json
 from types import SimpleNamespace
+from typing import cast
+
+import json
 
 import pytest
 
@@ -127,7 +129,7 @@ def test_person_fact_collect_user_evidence_keeps_latest_target_messages_without_
         session=SimpleNamespace(session_id="session-1"),
     )
 
-    evidence = service._collect_user_evidence(message, FakePerson())
+    evidence = service._collect_user_evidence(message, cast(memory_flow_module.Person, FakePerson()))
 
     assert [item.message_id for item in evidence.target_messages] == ["user-1-b", "user-1-c", "user-1-d"]
     assert evidence.context_messages == messages
@@ -195,7 +197,7 @@ def test_person_fact_reply_evidence_keeps_context_for_short_answer(monkeypatch):
         session=SimpleNamespace(session_id="session-1"),
     )
 
-    evidence = service._collect_user_evidence(reply_message, FakePerson())
+    evidence = service._collect_user_evidence(reply_message, cast(memory_flow_module.Person, FakePerson()))
     evidence_text = service._format_user_evidence(evidence)
 
     assert evidence.target_messages == [user_answer]
@@ -217,7 +219,7 @@ async def test_person_fact_writeback_skips_bot_only_fact_without_user_evidence(m
         is_known = True
 
     service = memory_flow_module.PersonFactWritebackService.__new__(memory_flow_module.PersonFactWritebackService)
-    service._resolve_target_person = lambda message: FakePerson()
+    monkeypatch.setattr(service, "_resolve_target_person", lambda message: FakePerson())
 
     async def fake_extract_facts(person, reply_text, user_evidence_text):
         del person, reply_text, user_evidence_text
@@ -262,7 +264,7 @@ async def test_person_fact_writeback_uses_resolved_person_id(monkeypatch):
     )
 
     service = memory_flow_module.PersonFactWritebackService.__new__(memory_flow_module.PersonFactWritebackService)
-    service._resolve_target_person = lambda message: FakePerson()
+    monkeypatch.setattr(service, "_resolve_target_person", lambda message: FakePerson())
 
     async def fake_extract_facts(person, reply_text, user_evidence_text):
         assert person.person_id == "person-target"
@@ -325,7 +327,7 @@ async def test_person_fact_writeback_marks_verified_user_statement_stable(monkey
         is_known = True
 
     service = memory_flow_module.PersonFactWritebackService.__new__(memory_flow_module.PersonFactWritebackService)
-    service._resolve_target_person = lambda message: FakePerson()
+    monkeypatch.setattr(service, "_resolve_target_person", lambda message: FakePerson())
 
     async def fake_extract_facts(person, reply_text, user_evidence_text):
         assert "消息ID: user-1" in user_evidence_text
@@ -396,6 +398,7 @@ async def test_chat_summary_writeback_service_triggers_when_threshold_reached(mo
 
     assert len(events) == 1
     _, payload = events[0]
+    assert isinstance(payload, dict)
     assert payload["external_id"] == "chat_auto_summary:session-1:5"
     assert payload["chat_id"] == "session-1"
     assert payload["text"] == ""
@@ -485,6 +488,7 @@ async def test_chat_summary_writeback_service_restores_previous_trigger_count(mo
 
     assert len(events) == 1
     _, payload = events[0]
+    assert isinstance(payload, dict)
     assert payload["external_id"] == "chat_auto_summary:session-1:8"
     assert service._states["session-1"].last_trigger_message_count == 8
 
@@ -666,8 +670,8 @@ async def test_memory_automation_service_auto_starts_and_delegates(monkeypatch):
             events.append(("shutdown", "summary"))
 
     service = memory_flow_module.MemoryAutomationService()
-    service.fact_writeback = FakeFactWriteback()
-    service.chat_summary_writeback = FakeChatSummaryWriteback()
+    service.fact_writeback = cast(memory_flow_module.PersonFactWritebackService, FakeFactWriteback())
+    service.chat_summary_writeback = cast(memory_flow_module.ChatSummaryWritebackService, FakeChatSummaryWriteback())
 
     await service.on_message_sent(SimpleNamespace(session_id="session-1"))
     await service.shutdown()
@@ -715,8 +719,8 @@ async def test_memory_automation_service_on_incoming_message_auto_starts_only(mo
             events.append(("shutdown", "summary"))
 
     service = memory_flow_module.MemoryAutomationService()
-    service.fact_writeback = FakeFactWriteback()
-    service.chat_summary_writeback = FakeChatSummaryWriteback()
+    service.fact_writeback = cast(memory_flow_module.PersonFactWritebackService, FakeFactWriteback())
+    service.chat_summary_writeback = cast(memory_flow_module.ChatSummaryWritebackService, FakeChatSummaryWriteback())
 
     await service.on_incoming_message(SimpleNamespace(session_id="session-1"))
     await service.shutdown()
@@ -738,3 +742,66 @@ def test_chat_summary_writeback_metadata_decodes_json_bytes_only():
 
     assert metadata == {"trigger_message_count": 7}
     assert invalid == {}
+
+
+def test_person_fact_parse_fact_items_allows_empty_list_and_surfaces_invalid_diagnostics():
+    assert memory_flow_module.PersonFactWritebackService._parse_fact_items("[]", model_name="m-test") == []
+
+    with pytest.raises(ValueError, match=r"model=m-test"):
+        memory_flow_module.PersonFactWritebackService._parse_fact_items("", model_name="m-test")
+
+    with pytest.raises(ValueError) as non_array_err:
+        memory_flow_module.PersonFactWritebackService._parse_fact_items('{"fact": "不是数组"}', model_name="m-test")
+    assert "model=m-test" in str(non_array_err.value)
+    assert "不是数组" in str(non_array_err.value)
+
+    with pytest.raises(ValueError) as filtered_empty_err:
+        memory_flow_module.PersonFactWritebackService._parse_fact_items(
+            '[{"wrong_key": "缺少fact字段"}, {"fact": "短"}]',
+            model_name="m-test",
+        )
+    assert "model=m-test" in str(filtered_empty_err.value)
+    assert "raw_count=2" in str(filtered_empty_err.value)
+    assert "缺少fact字段" in str(filtered_empty_err.value)
+
+
+@pytest.mark.asyncio
+async def test_person_fact_handle_message_does_not_cache_malformed_non_empty_output(monkeypatch):
+    class FakePerson:
+        person_id = "person-target"
+        person_name = "测试用户"
+        nickname = "测试用户"
+        is_known = True
+
+    class FakeExtractor:
+        async def generate_response(self, prompt: str):
+            del prompt
+            return SimpleNamespace(response='[{"unknown": "ignored"}]', model_name="no-think-flash")
+
+    user_message = SimpleNamespace(
+        message_id="user-1",
+        platform="qq",
+        user_id="10001",
+        processed_plain_text="我喜欢打羽毛球。",
+        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="10001")),
+    )
+
+    service = memory_flow_module.PersonFactWritebackService()
+    service._extractor = FakeExtractor()
+    monkeypatch.setattr(service, "_resolve_target_person", lambda message: FakePerson())
+    monkeypatch.setattr(memory_flow_module, "find_messages", lambda **kwargs: [user_message])
+    monkeypatch.setattr(memory_flow_module, "is_bot_self", lambda platform, user_id: False)
+    monkeypatch.setattr(memory_flow_module, "get_person_id", lambda platform, user_id: "person-target")
+
+    message = SimpleNamespace(
+        processed_plain_text="我记住你喜欢打羽毛球啦，周末可以一起去球馆。",
+        session_id="session-1",
+        reply_to="",
+        timestamp=20.0,
+        session=SimpleNamespace(platform="qq", user_id="bot-1", group_id="", session_id="session-1"),
+    )
+
+    with pytest.raises(ValueError, match=r"model=no-think-flash"):
+        await service._handle_message(message)
+
+    assert len(service._extraction_cache) == 0

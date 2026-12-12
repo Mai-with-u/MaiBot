@@ -3,7 +3,6 @@ import inspect
 import types
 
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Any, ClassVar, Dict, List, Literal, Set, Tuple, Union, cast, get_args, get_origin
@@ -13,6 +12,9 @@ __all__ = ["ConfigBase", "Field", "AttributeData"]
 from src.common.logger import get_logger
 
 logger = get_logger("ConfigBase")
+
+# 只按类保留提取后的字段说明，源码和 AST 用完即丢。
+_FIELD_DOCS_CACHE: Dict[Tuple[type, bool], Dict[str, str]] = {}
 
 
 @dataclass
@@ -38,22 +40,27 @@ class AttrDocBase:
         :param cls: 配置类
         :return: 字段说明字典，键为字段名，值为说明字符串
         """
-        # 获取类的源代码文本
-        class_source = self._get_class_source()
-        # 解析源代码，找到对应的类定义节点
-        class_node = self._find_class_node(class_source)
-        # 从类定义节点中提取字段文档
-        return self._extract_field_docs(class_node, allow_extra_methods)
+        return type(self)._cached_field_docs(type(self), allow_extra_methods)
 
     @classmethod
     def get_class_field_docs(cls) -> dict[str, str]:
-        class_source = cls._get_class_source()
-        class_node = cls._find_class_node(class_source)
-        return AttrDocBase._extract_field_docs(
-            cast(AttrDocBase, cast(Any, cls)),
+        return cls._cached_field_docs(cls, False)
+
+    @classmethod
+    def _cached_field_docs(cls, owner: type, allow_extra_methods: bool) -> dict[str, str]:
+        cache_key = (owner, allow_extra_methods)
+        cached = _FIELD_DOCS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        class_source = owner._get_class_source()
+        class_node = owner._find_class_node(class_source)
+        docs = AttrDocBase._extract_field_docs(
+            cast(AttrDocBase, cast(Any, owner)),
             class_node,
-            allow_extra_methods=False,
+            allow_extra_methods,
         )
+        _FIELD_DOCS_CACHE[cache_key] = docs
+        return docs
 
     @classmethod
     def _get_class_source(cls) -> str:
@@ -64,7 +71,6 @@ class AttrDocBase:
         return Path(class_file).read_text(encoding="utf-8")
 
     @staticmethod
-    @lru_cache(maxsize=None)
     def _parse_class_source(class_source: str) -> ast.Module:
         return ast.parse(class_source)
 

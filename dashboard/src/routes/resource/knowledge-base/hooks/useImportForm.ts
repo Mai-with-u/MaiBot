@@ -49,9 +49,10 @@ function importTaskRequiresContentCategory(taskKind: MemoryImportTaskKind): bool
   )
 }
 
-function getImportContentCategoryPayload(
-  category: ImportContentCategory,
-): { strategy_override: string; chat_log: boolean } {
+function getImportContentCategoryPayload(category: ImportContentCategory): {
+  strategy_override: string
+  chat_log: boolean
+} {
   switch (category) {
     case 'narrative':
       return { strategy_override: 'narrative', chat_log: false }
@@ -169,7 +170,8 @@ export function useImportForm({ active, onCreated }: UseImportFormOptions): UseI
   const [importCommonNarrativeOverlap, setImportCommonNarrativeOverlap] = useState('400')
   const [importCommonFactualTargetSize, setImportCommonFactualTargetSize] = useState('1200')
   const [importCommonLlmEnabled, setImportCommonLlmEnabled] = useState(true)
-  const [importContentCategory, setImportContentCategory] = useState<ImportContentCategory>('narrative')
+  const [importContentCategory, setImportContentCategory] =
+    useState<ImportContentCategory>('narrative')
   const [importCommonDedupePolicy, setImportCommonDedupePolicy] = useState('content_hash')
   const [importCommonChatId, setImportCommonChatId] = useState('')
   const [importCommonChatReferenceTime, setImportCommonChatReferenceTime] = useState('')
@@ -461,13 +463,7 @@ export function useImportForm({ active, onCreated }: UseImportFormOptions): UseI
     } finally {
       setCreatingImport(false)
     }
-  }, [
-    buildCommonImportPayload,
-    onCreated,
-    openieIncludeAllJson,
-    openieRelativePath,
-    toast,
-  ])
+  }, [buildCommonImportPayload, onCreated, openieIncludeAllJson, openieRelativePath, toast])
 
   const submitConvertImport = useCallback(async () => {
     try {
@@ -568,7 +564,7 @@ export function useImportForm({ active, onCreated }: UseImportFormOptions): UseI
         return `解析失败：${error instanceof Error ? error.message : '路径解析失败'}`
       }
     },
-    [],
+    []
   )
 
   // importErrorText 由各 submit 在写失败时写入；保留引用以便后续扩展（当前由 toast 主要呈现）

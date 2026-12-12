@@ -40,7 +40,11 @@ import {
   MEMORY_SOURCE_KIND_FILTER_KINDS,
   MEMORY_SOURCE_KIND_FILTER_OTHER,
 } from '../constants'
-import { getDeleteOperationStatusGroup, getMemorySourceKindLabel, type DeleteOperationItem } from '../utils'
+import {
+  getDeleteOperationStatusGroup,
+  getMemorySourceKindLabel,
+  type DeleteOperationItem,
+} from '../utils'
 
 /** 有独立筛选标签页的来源类别；其余类别与无法识别的来源统一归入「其他」 */
 const NAMED_SOURCE_KINDS = new Set<string>(MEMORY_SOURCE_KIND_FILTER_KINDS)
@@ -173,7 +177,9 @@ export function useMemoryDelete({
   }, [sourcesQuery])
 
   // 默认落在第一个有独立标签页的类别，页面不再提供「全部」入口
-  const [sourceKindFilter, setSourceKindFilter] = useState<string>(MEMORY_SOURCE_KIND_FILTER_KINDS[0])
+  const [sourceKindFilter, setSourceKindFilter] = useState<string>(
+    MEMORY_SOURCE_KIND_FILTER_KINDS[0]
+  )
   const [sourceSearch, setSourceSearch] = useState(initialSourceSearch)
   const [operationSearch, setOperationSearch] = useState(initialOperationSearch)
   const [operationModeFilter, setOperationModeFilter] = useState('all')
@@ -252,7 +258,10 @@ export function useMemoryDelete({
       }
       // 「已执行」筛选项要覆盖后端的 applied 分组（executed / completed / pending_cleanup）
       const statusGroup = operationStatusFilter === 'executed' ? 'applied' : operationStatusFilter
-      if (operationStatusFilter !== 'all' && getDeleteOperationStatusGroup(status) !== statusGroup) {
+      if (
+        operationStatusFilter !== 'all' &&
+        getDeleteOperationStatusGroup(status) !== statusGroup
+      ) {
         return false
       }
       if (!keyword) {

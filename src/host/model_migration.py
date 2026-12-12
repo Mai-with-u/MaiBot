@@ -3,6 +3,8 @@
 from pathlib import Path
 from typing import Any, Dict, List
 
+from tomlkit import TOMLDocument
+
 import copy
 import hashlib
 import tomlkit
@@ -19,6 +21,12 @@ from .registry import BotRecord
 
 
 logger = get_logger("host.model_migration")
+
+
+def _unwrap(document: dict) -> Dict[str, Any]:
+    if not isinstance(document, TOMLDocument):
+        raise TypeError("配置文档必须是 TOML 文档")
+    return document.unwrap()
 
 
 def _config_values(value: Any) -> Any:
@@ -93,7 +101,7 @@ def _plan_model_document(catalog: dict, local: dict, bot: BotRecord, namespace: 
     hook_version = MODEL_CONFIG_UPGRADE_HOOKS[-1].target_version
     if local.get("models"):
         upgraded = apply_config_upgrade_hooks(
-            local.unwrap(), "model_config.toml", old_version, hook_version,
+            _unwrap(local), "model_config.toml", old_version, hook_version,
         ).data
         local["models"] = upgraded["models"]
     if tuple(map(int, old_version.split("."))) < tuple(map(int, hook_version.split("."))):
@@ -105,8 +113,9 @@ def _plan_model_document(catalog: dict, local: dict, bot: BotRecord, namespace: 
             cleaned = schema.from_dict(AttributeData(), copy.deepcopy(dict(original)))
             entry = _config_values(cleaned)
             entry["name"] = cleaned.name
-            if section == "models":
-                entry["api_provider"] = renames["api_providers"].get(cleaned.api_provider, cleaned.api_provider)
+            if isinstance(cleaned, ModelInfo):
+                provider = cleaned.api_provider
+                entry["api_provider"] = renames["api_providers"].get(provider, provider)
             name = entry["name"]
             if name in known and schema.model_validate(known[name]) != schema.model_validate(entry):
                 # 副本可能与当前配置同名却有不同定义；先复用已经迁入的同一配置。

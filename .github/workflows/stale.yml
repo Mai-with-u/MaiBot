@@ -1,0 +1,70 @@
+name: Stale Issues & PRs
+
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: stale-cleanup
+  cancel-in-progress: false
+
+jobs:
+  stale-needs-info:
+    permissions:
+      issues: write
+      pull-requests: read
+    name: Close unanswered needs-info issues
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          days-before-issue-stale: 7
+          days-before-issue-close: 7
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          only-issue-labels: '需要更多信息'
+          exempt-issue-labels: '紧急,approved,在下个版本修复'
+          stale-issue-label: 'stale'
+          remove-stale-when-updated: true
+          close-issue-reason: 'not_planned'
+          stale-issue-message: |
+            该 Issue 已标记为 `需要更多信息` 超过 7 天且尚未收到补充。
+            如问题仍然存在，请在 7 天内补充必要信息，否则将自动关闭。
+          close-issue-message: |
+            由于长期未收到所需补充信息，本 Issue 已自动关闭。如后续准备好完整复现信息，欢迎重新提交。
+          operations-per-run: 40
+
+  stale-general:
+    permissions:
+      issues: write
+      pull-requests: write
+    name: Mark and close long-inactive issues & PRs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          days-before-issue-stale: 45
+          days-before-issue-close: 14
+          days-before-pr-stale: 30
+          days-before-pr-close: 14
+          exempt-issue-labels: '紧急,approved,在下个版本修复,需要更多信息'
+          exempt-pr-labels: '紧急,dependencies,approved'
+          exempt-draft-pr: false
+          stale-issue-label: 'stale'
+          stale-pr-label: 'stale'
+          remove-stale-when-updated: true
+          close-issue-reason: 'not_planned'
+          stale-issue-message: |
+            该 Issue 已超过 45 天没有任何活动，暂标记为 `stale`。
+            如果该问题在最新版本中仍然存在，请留言说明复现版本，否则将在 14 天后自动关闭。
+          close-issue-message: |
+            该 Issue 长期无活动已自动关闭。如问题仍在最新版本复现，欢迎附带最新日志重新打开。
+          stale-pr-message: |
+            该 PR 已超过 30 天没有任何更新，暂标记为 `stale`。
+            如果仍计划合入，请同步最新 `dev` 并解决冲突或留言确认，否则将在 14 天后自动关闭。
+          close-pr-message: |
+            该 PR 长期无更新已自动关闭。如需继续推进，欢迎同步最新 `dev` 后重新打开。
+          operations-per-run: 50

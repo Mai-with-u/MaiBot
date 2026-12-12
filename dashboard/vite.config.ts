@@ -7,12 +7,7 @@ import { dashboardVersionDefine } from './app-version'
 
 // vitest 运行期间会在源码目录旁留下瞬时临时文件（原子写的 `.tmp-*`、`.tmpdir/` 目录），
 // Windows 上这些文件常处于占用状态，Vite 监听它们会抛 EBUSY。
-const VITEST_TEMP_WATCH_IGNORED = [
-  '**/.tmp-*',
-  '**/.*.tmpdir',
-  '**/.*.tmpdir/**',
-  '**/*.tmp',
-]
+const VITEST_TEMP_WATCH_IGNORED = ['**/.tmp-*', '**/.*.tmpdir', '**/.*.tmpdir/**', '**/*.tmp']
 
 // chokidar 对 EBUSY 等错误会 emit 'error'，而 Vite dev server 未监听该事件，
 // 单个文件监听失败（Node 的 'error' 无监听即抛出）会直接打挂 dev 服务。
@@ -42,12 +37,12 @@ export default defineConfig({
     allowedHosts: ['sengokucolad.tail1e46b9.ts.net'],
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8001',  // WebUI 后端服务器
+        target: 'http://127.0.0.1:8001', // WebUI 后端服务器
         changeOrigin: false, // 保留公网转发入口的 Host，供宿主校验浏览器同源。
         ws: true,
         // 确保 Cookie 正确转发
-        cookieDomainRewrite: '',  // 移除域名限制
-        cookiePathRewrite: '/',   // 确保路径一致
+        cookieDomainRewrite: '', // 移除域名限制
+        cookiePathRewrite: '/', // 确保路径一致
       },
     },
   },

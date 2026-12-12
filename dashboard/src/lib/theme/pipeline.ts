@@ -207,7 +207,8 @@ export function applyThemePipeline(config: UserThemeConfig, isDark: boolean): vo
   const tokens = buildTokens(config, isDark)
   const dashboardStyle = config.dashboardStyle ?? DEFAULT_DASHBOARD_STYLE
   // 仅原版风格开放自定义 CSS；未来复古与千禧的外观由各自的样式表完整接管。
-  const customCSS = dashboardStyle === 'modern' ? config.styleCustomCSS?.[dashboardStyle] : undefined
+  const customCSS =
+    dashboardStyle === 'modern' ? config.styleCustomCSS?.[dashboardStyle] : undefined
   const backgroundConfig = config.styleBackgroundConfig?.[dashboardStyle]
 
   injectTokensAsCSS(tokens, root)

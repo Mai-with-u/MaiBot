@@ -1,9 +1,10 @@
 """Individual 建档、数据库升级和原子合并行为。"""
 
 from contextlib import contextmanager
+from typing import Literal, Optional
 
 from fastapi import HTTPException
-from sqlalchemy import event, text
+from sqlalchemy import Table, event, inspect as sa_inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, create_engine, select
 
@@ -51,7 +52,9 @@ def engine():
         connection.execute("PRAGMA foreign_keys=ON")
 
     for model in (Individual, IndividualMergeEvent, PersonInfo):
-        model.__table__.create(database)
+        table = sa_inspect(model).local_table
+        assert isinstance(table, Table)
+        table.create(database)
     yield database
     database.dispose()
 
@@ -76,7 +79,9 @@ def test_default_individual_and_model_roundtrip(engine):
         people = add_people(session)
         assert len({person.individual_id for person in people}) == 3
         for person in people:
-            assert session.get(Individual, person.individual_id).display_name == person.user_nickname
+            individual = session.get(Individual, person.individual_id)
+            assert individual is not None
+            assert individual.display_name == person.user_nickname
             assert MaiPersonInfo.from_db_instance(person).to_db_instance().individual_id == person.individual_id
         people[0].user_nickname = "新昵称"
         original = people[0].individual_id
@@ -105,7 +110,9 @@ def test_merge_keeps_accounts_facts_and_includes_existing_members(engine):
             ("telegram", "1"),
             ("qq", "2"),
         ]
-        events = session.exec(select(IndividualMergeEvent).order_by(IndividualMergeEvent.id)).all()
+        events = session.exec(
+            select(IndividualMergeEvent).order_by(sa_inspect(IndividualMergeEvent).columns["id"])
+        ).all()
         assert len(events) == 2
         assert json.loads(events[0].members_json) == {"p0": ids[0], "p1": ids[1]}
 
@@ -226,11 +233,25 @@ def test_directory_pages_complete_groups_and_can_list_all_accounts(engine, monke
         )
         session.commit()
 
-    def directory(**overrides):
-        params = dict(
-            page=1, page_size=1, view="individuals", search="", platform=None, is_known=None, linked_only=False
+    def directory(
+        *,
+        page: int = 1,
+        page_size: int = 1,
+        view: Literal["individuals", "persons"] = "individuals",
+        search: str = "",
+        platform: Optional[str] = None,
+        is_known: Optional[bool] = None,
+        linked_only: bool = False,
+    ):
+        return router.get_individual_directory(
+            page=page,
+            page_size=page_size,
+            view=view,
+            search=search,
+            platform=platform,
+            is_known=is_known,
+            linked_only=linked_only,
         )
-        return router.get_individual_directory(**(params | overrides))
 
     # 按账号搜索并筛选平台后，仍返回另一平台的关联账号，而不是截断成员关系。
     filtered = directory(search="用户1", platform="telegram")
@@ -262,16 +283,25 @@ def test_profile_conflicts_require_resolution_and_keep_all_sources(engine):
         ids = [first.individual_id, second.individual_id]
         preview = preview_individual_merge(session, target_individual_id=ids[0], individual_ids=ids)
         assert set(preview.conflicts) == {"display_name", "is_known"}
-        args = dict(
+        profile = IndividualProfile(display_name="统一称呼", is_known=True)
+        with pytest.raises(ValueError, match="全部资料冲突"):
+            commit_merge(
+                session,
+                target_individual_id=ids[0],
+                expected_members=preview.members,
+                expected_revision=preview.revision,
+                profile=profile,
+                resolved_conflicts=["display_name"],
+            )
+        assert session.exec(select(IndividualMergeEvent)).all() == []
+        target = commit_merge(
+            session,
             target_individual_id=ids[0],
             expected_members=preview.members,
             expected_revision=preview.revision,
-            profile=IndividualProfile(display_name="统一称呼", is_known=True),
+            profile=profile,
+            resolved_conflicts=preview.conflicts,
         )
-        with pytest.raises(ValueError, match="全部资料冲突"):
-            commit_merge(session, **args, resolved_conflicts=["display_name"])
-        assert session.exec(select(IndividualMergeEvent)).all() == []
-        target = commit_merge(session, **args, resolved_conflicts=preview.conflicts)
         session.commit()
         session.expire_all()
         members = get_individual_members(session, target.individual_id)
@@ -280,7 +310,7 @@ def test_profile_conflicts_require_resolution_and_keep_all_sources(engine):
         assert [person.user_nickname for person in members] == ["用户0", "用户1"]
         assert {origin["person_id"] for origin in json.loads(target.profile_sources_json)} == {"p0", "p1"}
         event = session.exec(select(IndividualMergeEvent)).one()
-        assert json.loads(event.profiles_json)["after"] == args["profile"].model_dump()
+        assert json.loads(event.profiles_json)["after"] == profile.model_dump()
         assert len(json.loads(event.profiles_json)["before"]) == 2
 
 
@@ -322,7 +352,9 @@ def test_edit_via_account_changes_shared_profile_and_keeps_account_origin(engine
             expected_members={person.person_id: person.individual_id for person in people},
         )
         session.commit()
-        old = profile_of(session.get(Individual, target))
+        individual = session.get(Individual, target)
+        assert individual is not None
+        old = profile_of(individual)
     request = router.PersonUpdateRequest(
         expected_individual_id=target,
         expected_profile=old,
@@ -331,8 +363,10 @@ def test_edit_via_account_changes_shared_profile_and_keeps_account_origin(engine
         nickname="账号昵称",
     )
     response = router.update_person("p1", request)
-    assert response.data.person_name == "新人物名"
-    assert response.data.nickname == "账号昵称"
+    updated = response.data
+    assert updated is not None
+    assert updated.person_name == "新人物名"
+    assert updated.nickname == "账号昵称"
     assert router.get_person_detail("p0").data.person_name == "新人物名"
     assert router.get_person_detail("p0").data.nickname == "用户0"
     with Session(engine) as session:
@@ -385,7 +419,8 @@ def test_group_registration_reports_success_only_after_persistence(engine, monke
     from src.person_info import identity, person_info as runtime
 
     @contextmanager
-    def isolated_session():
+    def isolated_session(auto_commit: bool = True):
+        del auto_commit
         with Session(engine) as session, session.begin():
             yield session
 
@@ -408,11 +443,14 @@ def test_group_registration_reports_success_only_after_persistence(engine, monke
     with engine.begin() as connection:
         connection.exec_driver_sql("DROP TRIGGER reject_account")
     person = runtime.Person.register_person("qq", "123", "昵称", "group", "群名片")
+    assert person is not None
     assert any("成功注册新用户" in message for message in messages)
     with Session(engine) as session:
         account = session.exec(select(PersonInfo)).one()
         assert account.individual.individual_id == person.individual_id
-        assert json.loads(account.group_cardname) == [{"group_id": "group", "group_cardname": "群名片"}]
+        group_cards = account.group_cardname
+        assert group_cards is not None
+        assert json.loads(group_cards) == [{"group_id": "group", "group_cardname": "群名片"}]
 
 
 def test_runtime_reads_shared_profile_without_overwriting_it_on_account_sync(engine, monkeypatch):
@@ -441,14 +479,19 @@ def test_runtime_reads_shared_profile_without_overwriting_it_on_account_sync(eng
     assert person.person_name == "用户0"
     with Session(engine) as session:
         individual = session.get(Individual, target)
+        assert individual is not None
         individual.display_name = "管理员刚修改的名称"
         session.add(individual)
         session.commit()
     person.add_group_nick_name("group1", "账号群名片")
     with Session(engine) as session:
-        assert session.get(Individual, target).display_name == "管理员刚修改的名称"
+        saved = session.get(Individual, target)
+        assert saved is not None
+        assert saved.display_name == "管理员刚修改的名称"
         account = session.exec(select(PersonInfo).where(PersonInfo.person_id == "p1")).one()
-        assert json.loads(account.group_cardname)[0]["group_cardname"] == "账号群名片"
+        group_cards = account.group_cardname
+        assert group_cards is not None
+        assert json.loads(group_cards)[0]["group_cardname"] == "账号群名片"
         assert account.person_name is None
     person.load_from_database()
     assert person.person_name == "管理员刚修改的名称"
@@ -468,15 +511,20 @@ def test_person_list_filters_numeric_ids_before_pagination(engine, monkeypatch):
             yield session
 
     monkeypatch.setattr(routes, "get_db_session", database_session)
-    params = dict(page=1, page_size=1, search="匹配", is_known=None, platform="qq", user_id=None)
-    filtered = routes.get_person_list(**params, exclude_numeric_user_ids=True)
+    filtered = routes.get_person_list(
+        page=1, page_size=1, search="匹配", is_known=None, platform="qq", user_id=None, exclude_numeric_user_ids=True,
+    )
     assert filtered.total == 2
     assert len(filtered.data) == 1
     assert filtered.data[0].user_id in {"ABCD1234", "1234ABCD"}
-    unfiltered = routes.get_person_list(**params, exclude_numeric_user_ids=False)
+    unfiltered = routes.get_person_list(
+        page=1, page_size=1, search="匹配", is_known=None, platform="qq", user_id=None, exclude_numeric_user_ids=False,
+    )
     assert unfiltered.total == 4
-    params["user_id"] = "12345"
-    assert routes.get_person_list(**params, exclude_numeric_user_ids=True).total == 0
+    assert routes.get_person_list(
+        page=1, page_size=1, search="匹配", is_known=None, platform="qq", user_id="12345",
+        exclude_numeric_user_ids=True,
+    ).total == 0
 
 
 def test_v55_drops_retired_columns_and_preserves_identity(engine):
@@ -513,3 +561,60 @@ def test_v55_drops_retired_columns_and_preserves_identity(engine):
         assert sources[0]["person_id"] == "p0"
     with Session(engine) as session:
         assert len(get_individual_members(session, owner)) == 1
+
+
+def test_update_person_invalidates_registration_cache_for_all_merged_accounts(engine, monkeypatch):
+    from src.person_info import person_info as person_runtime
+    from src.webui.routers import person as router
+
+    @contextmanager
+    def isolated_session():
+        with Session(engine) as session:
+            yield session
+            session.commit()
+
+    monkeypatch.setattr(router, "get_db_session", isolated_session)
+    person_runtime.invalidate_known_person_cache()
+    try:
+        with Session(engine) as session:
+            people = add_people(session)
+            target = people[0].individual_id
+            merge_individuals(
+                session,
+                target_individual_id=target,
+                expected_members={person.person_id: person.individual_id for person in people[:2]},
+            )
+            session.commit()
+            individual = session.get(Individual, target)
+            assert individual is not None
+            old_profile = profile_of(individual)
+            unrelated_individual_id = people[2].individual_id
+
+        for pid, ind_id in (("p0", target), ("p1", target), ("p2", unrelated_individual_id)):
+            person_runtime._store_known_person(
+                pid,
+                person_runtime._KnownPersonSnapshot(
+                    nickname=f"nick-{pid}",
+                    person_name="人物0",
+                    individual_id=ind_id,
+                    know_times=1,
+                    know_since=1.0,
+                    last_know=1.0,
+                    cards={},
+                ),
+            )
+
+        request = router.PersonUpdateRequest(
+            expected_individual_id=target,
+            expected_profile=old_profile,
+            person_name="合并新名称",
+            is_known=False,
+        )
+        router.update_person("p1", request)
+
+        with person_runtime._known_person_cache_lock:
+            assert "p0" not in person_runtime._KNOWN_PERSON_CACHE
+            assert "p1" not in person_runtime._KNOWN_PERSON_CACHE
+            assert "p2" in person_runtime._KNOWN_PERSON_CACHE
+    finally:
+        person_runtime.invalidate_known_person_cache()

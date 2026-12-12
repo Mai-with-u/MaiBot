@@ -1,7 +1,7 @@
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import asyncio
 import json
@@ -324,7 +324,7 @@ class ExpressionLearner:
         from src.maisaka.context.messages import SessionBackedMessage
 
         source_messages: List["SessionMessage"] = []
-        seen_message_ids: set[str] = set()
+        seen_message_ids: set[Optional[str]] = set()
 
         for context_message in context_messages:
             if not isinstance(context_message, SessionBackedMessage):
@@ -482,6 +482,7 @@ class ExpressionLearner:
 
         written_expressions: List[MaiExpression] = []
         aborted_upserts: List[str] = []
+        pending_writes: List[Tuple[str, str, bool, Optional[ModifiedBy]]] = []
         for situation, style in learnt_expressions:
             before_upsert_result = await self._get_runtime_manager().invoke_hook(
                 "expression.learn.before_upsert",
@@ -510,17 +511,18 @@ class ExpressionLearner:
             ):
                 continue
 
-            expression = await self._upsert_expression_to_db(
-                situation,
-                style,
-                session_id=learning_session_id,
-                checked=False,
-                modified_by=ModifiedBy.AI if expression_self_reflect else None,
+            pending_writes.append((situation, style, False, ModifiedBy.AI if expression_self_reflect else None))
+
+        if pending_writes:
+            written_expressions = await asyncio.to_thread(
+                self._commit_learned_expressions,
+                learning_session_id,
+                pending_writes,
             )
-            if expression is not None:
-                written_expressions.append(expression)
-                if learned_contents is not None:
-                    learned_contents.append(f"{situation} → {style}")
+            if learned_contents is not None:
+                learned_contents.extend(
+                    f"{situation} → {style}" for situation, style, _checked, _modified_by in pending_writes
+                )
 
         if written_expressions:
             await self._sync_expression_vector_index_batch(written_expressions)
@@ -593,7 +595,7 @@ class ExpressionLearner:
     ) -> List[ContextItem]:
         """从已准备的纯文字副本构造学习请求，不触发识图或其他消息处理。"""
 
-        learning_messages = [
+        learning_messages: List[ContextItem] = [
             ContextItemBuilder()
             .set_role(RoleType.System)
             .add_text_content(
@@ -745,44 +747,105 @@ class ExpressionLearner:
         return filtered_expressions
 
     # ====== DB 操作相关 ======
-    async def _upsert_expression_to_db(
+    def _commit_learned_expressions(
         self,
-        situation: str,
-        style: str,
-        *,
         session_id: str,
-        checked: bool = False,
-        modified_by: Optional[ModifiedBy] = None,
-    ) -> Optional[MaiExpression]:
-        """将表达方式写入数据库，存在时更新，不存在时新增。
+        pending_writes: Sequence[Tuple[str, str, bool, Optional[ModifiedBy]]],
+    ) -> List[MaiExpression]:
+        """在一次事务里按 session_id + style 批量合并表达，并只提交一次。
 
         Args:
-            situation: 表达方式对应的使用情景。
-            style: 表达方式风格。
             session_id: 表达方式归属的真实会话 ID。
-            checked: 是否已经完成人工审核。
-            modified_by: 最后修改者标记。
+            pending_writes: ``(situation, style, checked, modified_by)`` 列表。
         """
-        expr, _ = self._find_similar_expression(situation, style, session_id=session_id) or (None, 0)
-        if expr:
-            # 只有完全一致的表达才会合并，保留原有使用情景。
-            expression = await self._update_existing_expression(
-                expr,
-                situation,
-                checked=checked,
-                modified_by=modified_by,
-            )
-        else:
-            # 没有找到匹配的记录，创建新记录
-            expression = self._create_expression(
-                situation,
-                style,
-                session_id=session_id,
-                checked=checked,
-                modified_by=modified_by,
-            )
+        if not pending_writes:
+            return []
 
-        return expression
+        styles: List[str] = []
+        for _situation, style, _checked, _modified_by in pending_writes:
+            if style not in styles:
+                styles.append(style)
+            prefixed_style = f"使用{style}"
+            if prefixed_style not in styles:
+                styles.append(prefixed_style)
+
+        with get_db_session() as db:
+            existing_rows: List[Expression] = []
+            for start in range(0, len(styles), 200):
+                style_chunk = styles[start : start + 200]
+                existing_rows.extend(
+                    db.exec(
+                        select(Expression).where(
+                            Expression.session_id == session_id,
+                            Expression.style.in_(style_chunk),  # type: ignore[attr-defined]
+                        )
+                    ).all()
+                )
+            rows_by_style: Dict[str, List[Expression]] = {}
+            for row in existing_rows:
+                normalized_style = normalize_expression_style_for_learning(row.style)
+                rows_by_style.setdefault(normalized_style, []).append(row)
+
+            written_rows: List[Expression] = []
+            for situation, style, checked, modified_by in pending_writes:
+                normalized_situation = situation.strip()
+                matched = next(
+                    (
+                        row
+                        for row in rows_by_style.get(style, [])
+                        if self._expression_record_matches(row, normalized_situation, style)
+                    ),
+                    None,
+                )
+                now = datetime.now()
+                if matched is not None:
+                    # 只有完全一致的表达才会合并，保留原有使用情景。
+                    content = json.loads(matched.content_list) if matched.content_list else []
+                    if not isinstance(content, list) or any(not isinstance(item, str) for item in content):
+                        raise ValueError(f"表达方式内容必须是字符串列表: id={matched.id}")
+                    content.append(normalized_situation)
+                    matched.content_list = json.dumps(content)
+                    matched.count = int(matched.count or 0) + 1
+                    matched.checked = checked
+                    matched.modified_by = modified_by
+                    matched.last_active_time = now
+                    matched.situation = normalized_situation
+                    db.add(matched)
+                    written_rows.append(matched)
+                    continue
+
+                created = Expression(
+                    situation=normalized_situation,
+                    style=style,
+                    content_list=json.dumps([normalized_situation]),
+                    count=1,
+                    session_id=session_id,
+                    last_active_time=now,
+                    checked=checked,
+                    modified_by=modified_by,
+                )
+                db.add(created)
+                rows_by_style.setdefault(style, []).append(created)
+                written_rows.append(created)
+
+            db.flush()
+            return [MaiExpression.from_db_instance(row) for row in written_rows]
+
+    @staticmethod
+    def _expression_record_matches(record: Expression, situation: str, style: str) -> bool:
+        """判断库中记录是否与待写入的情景和风格完全一致。"""
+
+        if normalize_expression_style_for_learning(record.style) != style:
+            return False
+        content = json.loads(record.content_list) if record.content_list else []
+        if not isinstance(content, list):
+            raise ValueError(f"表达方式 content_list 必须是 JSON 数组: id={record.id}")
+        for candidate_situation in [record.situation, *content]:
+            if not isinstance(candidate_situation, str):
+                raise ValueError(f"表达方式内容必须是字符串: id={record.id}")
+            if candidate_situation.strip() == situation:
+                return True
+        return False
 
     @staticmethod
     def _should_sync_expression_vector_index() -> bool:
@@ -822,79 +885,6 @@ class ExpressionLearner:
             logger.exception(
                 f"表达向量索引同步失败，已保留数据库学习结果: count={len(index_items)}"
             )
-
-    def _create_expression(
-        self,
-        situation: str,
-        style: str,
-        *,
-        session_id: str,
-        checked: bool = False,
-        modified_by: Optional[ModifiedBy] = None,
-    ) -> Optional[MaiExpression]:
-        """创建新的表达方式记录。
-
-        Args:
-            situation: 表达方式对应的使用情景。
-            style: 表达方式风格。
-            session_id: 表达方式归属的真实会话 ID。
-            checked: 是否已经完成人工审核。
-            modified_by: 最后修改者标记。
-        """
-        content_list = [situation]
-        try:
-            with get_db_session() as db:
-                new_expr = Expression(
-                    situation=situation,
-                    style=style,
-                    content_list=json.dumps(content_list),
-                    count=1,
-                    session_id=session_id,
-                    last_active_time=datetime.now(),
-                    checked=checked,
-                    modified_by=modified_by,
-                )
-                db.add(new_expr)
-                db.flush()
-                db.refresh(new_expr)
-                return MaiExpression.from_db_instance(new_expr)
-        except Exception as e:
-            logger.error(f"创建表达方式失败: {e}")
-        return None
-
-    async def _update_existing_expression(
-        self,
-        expr: "MaiExpression",
-        situation: str,
-        *,
-        checked: bool = False,
-        modified_by: Optional[ModifiedBy] = None,
-    ) -> Optional[MaiExpression]:
-        expr.content.append(situation)
-        expr.count += 1
-        expr.checked = checked
-        expr.modified_by = modified_by
-        expr.last_active_time = datetime.now()
-
-        try:
-            with get_db_session() as session:
-                if expr.item_id is None:
-                    raise ValueError("表达方式对象缺少 item_id，无法更新数据库记录")
-                statement = select(Expression).filter_by(id=expr.item_id).limit(1)
-                if db_expr := session.exec(statement).first():
-                    db_expr.content_list = json.dumps(expr.content)
-                    db_expr.count = expr.count
-                    db_expr.checked = expr.checked
-                    db_expr.modified_by = expr.modified_by
-                    db_expr.last_active_time = expr.last_active_time
-                    db_expr.situation = expr.situation  # 更新 situation
-                    session.add(db_expr)
-                    return expr
-                else:
-                    logger.warning(f"表达方式 ID {expr.item_id} 在数据库中未找到，无法更新")
-        except Exception as e:
-            logger.error(f"更新表达方式失败: {e}")
-        return None
 
     async def _check_expression_before_upsert(
         self,
@@ -938,47 +928,3 @@ class ExpressionLearner:
             f"表达检查{status} 场景={situation!r} 表达={style!r} 原因={reason or '无'}"
         )
         return suitable
-
-    def _find_similar_expression(
-        self,
-        situation: str,
-        style: str,
-        *,
-        session_id: str,
-    ) -> Optional[Tuple[MaiExpression, float]]:
-        """在数据库中查找完全一致的表达方式。
-
-        Args:
-            situation: 当前待匹配的情景描述。
-            style: 当前待匹配的表达风格。
-            session_id: 表达方式归属的真实会话 ID。
-
-        Returns:
-            Optional[Tuple[MaiExpression, float]]: 若找到完全一致的表达方式，则返回
-            ``(表达方式对象, 1.0)``；否则返回 ``None``。
-        """
-        normalized_situation = situation.strip()
-        normalized_style = normalize_expression_style_for_learning(style)
-        if not normalized_situation or not normalized_style:
-            return None
-
-        try:
-            with get_db_session(auto_commit=False) as session:
-                statement = select(Expression).filter_by(session_id=session_id)
-                expressions = session.exec(statement).all()
-
-                for db_expression in expressions:
-                    expression = MaiExpression.from_db_instance(db_expression)
-                    expression_style = normalize_expression_style_for_learning(expression.style)
-                    if expression_style != normalized_style:
-                        continue
-
-                    candidate_situations = [expression.situation, *expression.content]
-                    for candidate_situation in candidate_situations:
-                        if candidate_situation.strip() == normalized_situation:
-                            logger.debug(f"找到完全一致表达方式 [ID: {expression.item_id}]")
-                            return expression, 1.0
-
-        except Exception as e:
-            logger.error(f"查找相似表达方式失败: {e}")
-        return None

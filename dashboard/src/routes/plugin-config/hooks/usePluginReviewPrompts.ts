@@ -26,8 +26,10 @@ function getReviewPromptUsageSeconds(storageKey: string): number {
   for (let index = 0; index < storageKey.length; index += 1) {
     hash = Math.imul(hash ^ storageKey.charCodeAt(index), 16777619)
   }
-  return REVIEW_PROMPT_MIN_USAGE_SECONDS
-    + ((hash >>> 0) / 0x100000000) * REVIEW_PROMPT_USAGE_SPREAD_SECONDS
+  return (
+    REVIEW_PROMPT_MIN_USAGE_SECONDS +
+    ((hash >>> 0) / 0x100000000) * REVIEW_PROMPT_USAGE_SPREAD_SECONDS
+  )
 }
 
 export function usePluginReviewPrompts(
@@ -38,63 +40,80 @@ export function usePluginReviewPrompts(
   const labels = useRef(new Map<string, string>())
 
   useEffect(() => {
-    const eligiblePlugins = plugins.filter((plugin) => (
-      !plugin.builtin && plugin.load_status === 'success' && plugin.enabled !== false && !plugin.disabled
-    ))
+    const eligiblePlugins = plugins.filter(
+      (plugin) =>
+        !plugin.builtin &&
+        plugin.load_status === 'success' &&
+        plugin.enabled !== false &&
+        !plugin.disabled
+    )
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
 
-    void getApiBaseUrl().then((backendUrl) => {
-      if (cancelled) return
+    void getApiBaseUrl()
+      .then((backendUrl) => {
+        if (cancelled) return
 
-      const refresh = (usageSeconds: Record<string, number>) => {
-        const next: Record<string, PluginReviewPrompt> = {}
-        for (const plugin of eligiblePlugins) {
-          // 本地只记录已评价状态；旧版保存的首次看到时间不再参与使用时长判断。
-          const storageKey = `maibot-plugin-review-prompt:${JSON.stringify([
-            backendUrl, plugin.manifest.id || plugin.id, plugin.path,
-          ])}`
-          if (localStorage.getItem(storageKey) === 'reviewed') continue
+        const refresh = (usageSeconds: Record<string, number>) => {
+          const next: Record<string, PluginReviewPrompt> = {}
+          for (const plugin of eligiblePlugins) {
+            // 本地只记录已评价状态；旧版保存的首次看到时间不再参与使用时长判断。
+            const storageKey = `maibot-plugin-review-prompt:${JSON.stringify([
+              backendUrl,
+              plugin.manifest.id || plugin.id,
+              plugin.path,
+            ])}`
+            if (localStorage.getItem(storageKey) === 'reviewed') continue
 
-          const marketPlugin = marketPluginsById[plugin.manifest.id || plugin.id] || marketPluginsById[plugin.id]
-          const usage = usageSeconds[plugin.manifest.id || plugin.id]
-          if (!marketPlugin || usage === undefined || usage < getReviewPromptUsageSeconds(storageKey)) continue
+            const marketPlugin =
+              marketPluginsById[plugin.manifest.id || plugin.id] || marketPluginsById[plugin.id]
+            const usage = usageSeconds[plugin.manifest.id || plugin.id]
+            if (
+              !marketPlugin ||
+              usage === undefined ||
+              usage < getReviewPromptUsageSeconds(storageKey)
+            )
+              continue
 
-          // 每个插件在本次页面访问中固定文案，运行状态刷新时不重新随机。
-          let label = labels.current.get(storageKey)
-          if (!label) {
-            label = REVIEW_PROMPT_LABELS[Math.floor(Math.random() * REVIEW_PROMPT_LABELS.length)]
-            labels.current.set(storageKey, label)
+            // 每个插件在本次页面访问中固定文案，运行状态刷新时不重新随机。
+            let label = labels.current.get(storageKey)
+            if (!label) {
+              label = REVIEW_PROMPT_LABELS[Math.floor(Math.random() * REVIEW_PROMPT_LABELS.length)]
+              labels.current.set(storageKey, label)
+            }
+            next[plugin.id] = {
+              label,
+              marketPluginId: marketPlugin.manifest.id || marketPlugin.id,
+              storageKey,
+            }
           }
-          next[plugin.id] = {
-            label,
-            marketPluginId: marketPlugin.manifest.id || marketPlugin.id,
-            storageKey,
+          setPrompts(next)
+        }
+
+        refresh(
+          Object.fromEntries(
+            eligiblePlugins
+              .filter((plugin) => plugin.usage_seconds !== undefined)
+              .map((plugin) => [plugin.manifest.id || plugin.id, plugin.usage_seconds!])
+          )
+        )
+
+        // 页面停留期间只轮询轻量时长快照，不在浏览器自行补算运行时间。
+        const poll = async () => {
+          try {
+            const usage = await getPluginUsageSeconds()
+            if (!cancelled) refresh(usage)
+          } catch (error) {
+            console.error('刷新插件运行时长失败:', error)
+          } finally {
+            if (!cancelled) timer = setTimeout(() => void poll(), 60_000)
           }
         }
-        setPrompts(next)
-      }
-
-      refresh(Object.fromEntries(eligiblePlugins
-        .filter((plugin) => plugin.usage_seconds !== undefined)
-        .map((plugin) => [plugin.manifest.id || plugin.id, plugin.usage_seconds!])
-      ))
-
-      // 页面停留期间只轮询轻量时长快照，不在浏览器自行补算运行时间。
-      const poll = async () => {
-        try {
-          const usage = await getPluginUsageSeconds()
-          if (!cancelled) refresh(usage)
-        } catch (error) {
-          console.error('刷新插件运行时长失败:', error)
-        } finally {
-          if (!cancelled) timer = setTimeout(() => void poll(), 60_000)
+        if (eligiblePlugins.length > 0) {
+          timer = setTimeout(() => void poll(), 60_000)
         }
-      }
-      if (eligiblePlugins.length > 0) {
-        timer = setTimeout(() => void poll(), 60_000)
-      }
-    }).catch((error) => console.error('加载插件评价提醒失败:', error))
+      })
+      .catch((error) => console.error('加载插件评价提醒失败:', error))
 
     return () => {
       cancelled = true
@@ -104,9 +123,11 @@ export function usePluginReviewPrompts(
 
   const markReviewed = (storageKey: string) => {
     localStorage.setItem(storageKey, 'reviewed')
-    setPrompts((current) => Object.fromEntries(
-      Object.entries(current).filter(([, prompt]) => prompt.storageKey !== storageKey)
-    ))
+    setPrompts((current) =>
+      Object.fromEntries(
+        Object.entries(current).filter(([, prompt]) => prompt.storageKey !== storageKey)
+      )
+    )
   }
 
   return { reviewPrompts: prompts, markReviewed }

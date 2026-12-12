@@ -85,12 +85,31 @@ it('取消删除不发送修改请求', async () => {
 
 it('暂缓发布用户迁移，不展示入口也不查询迁移进度', async () => {
   vi.mocked(invokeQQWebUI).mockImplementation(async (_kind, name) => {
-    if (name === 'mappings') return { user: [{ openid: 'OPENID', id: '123456789', source: 'manual', nickname: '用户', cardname: '', group_id: '', status: '已绑定', conflict: false }] }
-    if (name === 'mapping_migrations') return { candidates: [{ source: '123456789', target: 'OPENID', status: 'pending' }] }
+    if (name === 'mappings')
+      return {
+        user: [
+          {
+            openid: 'OPENID',
+            id: '123456789',
+            source: 'manual',
+            nickname: '用户',
+            cardname: '',
+            group_id: '',
+            status: '已绑定',
+            conflict: false,
+          },
+        ],
+      }
+    if (name === 'mapping_migrations')
+      return { candidates: [{ source: '123456789', target: 'OPENID', status: 'pending' }] }
     return {}
   })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><QQMappingTable kind="user" /></QueryClientProvider>)
+  render(
+    <QueryClientProvider client={client}>
+      <QQMappingTable kind="user" />
+    </QueryClientProvider>
+  )
   await screen.findByText('OPENID')
   expect(screen.queryByRole('button', { name: '迁回此 OpenID' })).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: '完成迁移并关闭映射' })).not.toBeInTheDocument()

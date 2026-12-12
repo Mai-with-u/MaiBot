@@ -25,7 +25,13 @@ export function Board({
   return (
     <div data-board-frame="true" className={cn('min-h-0', className)}>
       <div data-board="true">
-        {sections ? children : <BoardGrid rows={rows} grow>{children}</BoardGrid>}
+        {sections ? (
+          children
+        ) : (
+          <BoardGrid rows={rows} grow>
+            {children}
+          </BoardGrid>
+        )}
       </div>
     </div>
   )
@@ -136,7 +142,11 @@ export function BoardScreen({
   flush?: boolean
 }) {
   return (
-    <div data-board-screen="true" data-flush={flush ? 'true' : 'false'} className={cn('min-h-0 flex-1', className)}>
+    <div
+      data-board-screen="true"
+      data-flush={flush ? 'true' : 'false'}
+      className={cn('min-h-0 flex-1', className)}
+    >
       {children}
     </div>
   )

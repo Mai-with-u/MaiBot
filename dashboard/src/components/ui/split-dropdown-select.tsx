@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { ChevronDown } from 'lucide-react'
+import { ChevronsUpDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from './button'
 import { controlSizeClassNames, type ControlSize } from './control-size'
@@ -64,22 +64,43 @@ export function SplitDropdownSelect({
       <DropdownMenuTrigger
         data-dashboard-select-trigger="true"
         className={cn(
-          'border-input ring-offset-background focus:ring-ring flex w-full min-w-0 cursor-pointer items-center justify-between rounded-md border bg-transparent px-3 py-2 text-sm whitespace-nowrap shadow-sm focus:ring-1 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50',
+          'group border-input ring-offset-background focus:ring-ring flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-md border bg-transparent text-sm whitespace-nowrap shadow-sm focus:ring-1 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50',
+          controlSize === 'xs' || controlSize === 'sm' ? 'px-2.5 py-1' : 'py-2 pr-2.5 pl-3',
           controlSizeClassNames[controlSize],
-          className,
+          className
         )}
         aria-label={label}
         disabled={disabled}
       >
-        {icon && <span className="mr-2 shrink-0 text-muted-foreground [&_svg]:size-4">{icon}</span>}
+        {icon && <span className="text-muted-foreground shrink-0 [&_svg]:size-4">{icon}</span>}
         <span className="min-w-0 flex-1 truncate">{selectedOption?.label ?? placeholder}</span>
-        <ChevronDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
+        <ChevronsUpDown
+          strokeWidth={1.75}
+          className="text-muted-foreground/70 group-hover:text-foreground/80 size-3.5 shrink-0 transition-colors"
+        />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className={cn('flex w-[420px] max-w-[calc(100vw-2rem)] p-0', contentClassName)}>
-        <DropdownMenuGroup aria-label={`${label}操作`} className="flex shrink-0 flex-col gap-2 border-r p-2">
+      <DropdownMenuContent
+        align="end"
+        className={cn('flex w-[420px] max-w-[calc(100vw-2rem)] p-0', contentClassName)}
+      >
+        <DropdownMenuGroup
+          aria-label={`${label}操作`}
+          className="flex shrink-0 flex-col gap-2 border-r p-2"
+        >
           {actions.map((action) => (
-            <DropdownMenuItem key={action.id} asChild disabled={action.disabled} onSelect={action.onSelect}>
-              <Button type="button" variant="outline" size="sm" disabled={action.disabled} aria-label={action.ariaLabel ?? action.label}>
+            <DropdownMenuItem
+              key={action.id}
+              asChild
+              disabled={action.disabled}
+              onSelect={action.onSelect}
+            >
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={action.disabled}
+                aria-label={action.ariaLabel ?? action.label}
+              >
                 {action.icon}
                 {action.label}
               </Button>
@@ -93,10 +114,16 @@ export function SplitDropdownSelect({
           className="max-h-[min(320px,var(--radix-dropdown-menu-content-available-height))] min-w-0 flex-1 overflow-y-auto p-1"
         >
           {options.map((option) => (
-            <DropdownMenuRadioItem key={option.value} value={option.value} disabled={option.disabled}>
+            <DropdownMenuRadioItem
+              key={option.value}
+              value={option.value}
+              disabled={option.disabled}
+            >
               <span className="min-w-0">
                 <span className="block break-words">{option.label}</span>
-                {option.description && <span className="block text-xs text-muted-foreground">{option.description}</span>}
+                {option.description && (
+                  <span className="text-muted-foreground block text-xs">{option.description}</span>
+                )}
               </span>
             </DropdownMenuRadioItem>
           ))}

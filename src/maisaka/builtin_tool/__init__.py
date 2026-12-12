@@ -3,7 +3,7 @@
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Set
 
 from src.config.config import global_config, model_config
 from src.config.image_memory import is_image_memory_enabled
@@ -199,14 +199,23 @@ def get_all_builtin_tool_specs(context: Optional[ToolAvailabilityContext] = None
     return [entry.build_spec(context) for entry in _get_builtin_tool_entries(context=context)]
 
 
+def get_blocked_builtin_tools(context: Optional[ToolAvailabilityContext]) -> Set[str]:
+    """获取插件在当前会话禁用的 MaiSaka 内置工具名称。"""
+    from src.plugin_runtime.integration import get_plugin_runtime_manager
+
+    return get_plugin_runtime_manager().get_blocked_builtin_tools(context)
+
+
 def get_builtin_tools(
     context: Optional[ToolAvailabilityContext] = None, *, passive_replyer: bool = False,
 ) -> List[ToolDefinitionInput]:
     """获取默认暴露给模型层的内置工具定义。"""
 
+    blocked_tools = get_blocked_builtin_tools(context)
     tool_specs = [
         entry.build_spec(context)
         for entry in _get_builtin_tool_entries(stage="action", visibility="visible", context=context)
+        if entry.name not in blocked_tools
     ]
     return [
         tool_spec.to_llm_definition() for tool_spec in tool_specs

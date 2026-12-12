@@ -2,9 +2,10 @@
 
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Protocol, Tuple, cast
 from PIL import Image
 import base64
+import hashlib
 import json
 import re
 import shutil
@@ -12,10 +13,17 @@ import tempfile
 import zipfile
 
 MAX_BYTES = 32 * 1024 * 1024
+SkinAssets = Dict[str, Tuple[str, bytes]]
 BUNDLED_SKIN_ROOT = Path(__file__).with_name("presets")
 STATES = ("idle", "thinking", "talking", "dragging")
 EVENTS = ("click", "happy", "error", "greeting")
 MOTIONS = {"none", "bob", "sway", "hop", "shake", "pulse"}
+
+
+class _AnimatedImage(Protocol):
+    is_animated: bool
+
+
 BUILTIN = {
     "schema_version": 1, "id": "builtin", "name": "麦麦（内置）", "version": "1",
     "canvas": {"width": 150, "height": 107, "anchor": [75, 107], "bubble_anchor": [75, 0], "hitbox": [0, 0, 150, 107]},
@@ -40,7 +48,7 @@ def _integer(value: Any, low: int, high: int) -> int:
     return value
 
 
-def load_skin(path: Path, *, assets: bool = True) -> Dict[str, Any]:
+def load_skin(path: Path, *, assets: bool = True, asset_blobs: SkinAssets | None = None) -> Dict[str, Any]:
     if path.stat().st_size > 256 * 1024:
         raise ValueError("skin.json 不能超过 256 KiB")
     data = json.loads(path.read_text("utf-8"))
@@ -95,12 +103,16 @@ def load_skin(path: Path, *, assets: bool = True) -> Dict[str, Any]:
         with Image.open(BytesIO(raw)) as image:
             if image.width * image.height > 16_000_000 or image.format not in {"PNG", "WEBP"}:
                 raise ValueError("图片格式或尺寸不支持")
-            if image.is_animated:
+            if cast(_AnimatedImage, image).is_animated:
                 raise ValueError("请使用静态图片帧或精灵图，不支持动图文件")
             dimensions[filename] = image.size
             mime = Image.MIME[image.format]
             image.verify()
-        if assets:
+        if asset_blobs is not None:
+            digest = hashlib.sha256(raw).hexdigest()
+            asset_blobs[digest] = (mime, raw)
+            resources[filename] = digest
+        elif assets:
             resources[filename] = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
         return dimensions[filename]
 
@@ -152,7 +164,7 @@ def load_skin(path: Path, *, assets: bool = True) -> Dict[str, Any]:
             "animations": normalized, "states": states, "events": events, "resources": resources}
 
 
-def find_skin(root: Path, skin_id: str, *, assets: bool = True) -> Dict[str, Any]:
+def find_skin(root: Path, skin_id: str, *, assets: bool = True, asset_blobs: SkinAssets | None = None) -> Dict[str, Any]:
     if skin_id == "builtin":
         return json.loads(json.dumps(BUILTIN))
     matches = []
@@ -166,19 +178,27 @@ def find_skin(root: Path, skin_id: str, *, assets: bool = True) -> Dict[str, Any
                 continue
     if len(matches) != 1:
         raise ValueError(f"皮肤 {skin_id} 不存在或 ID 重复")
-    return load_skin(matches[0], assets=assets)
+    return load_skin(matches[0], assets=assets, asset_blobs=asset_blobs)
 
 
 def list_skins(root: Path) -> Dict[str, Any]:
-    skins = [find_skin(root, "builtin", assets=False)]
+    skins = [json.loads(json.dumps(BUILTIN))]
     errors = []
+    loaded: List[Tuple[str, Dict[str, Any]]] = []
+    seen: Dict[str, int] = {}
     for path in skin_directories(root):
         try:
             skin = load_skin(path, assets=False)
-            find_skin(root, skin["id"], assets=False)
-            skins.append(skin)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             errors.append({"package": str(path.parent.name), "error": str(exc)})
+            continue
+        seen[skin["id"]] = seen.get(skin["id"], 0) + 1
+        loaded.append((str(path.parent.name), skin))
+    for package, skin in loaded:
+        if seen[skin["id"]] != 1:
+            errors.append({"package": package, "error": f"皮肤 {skin['id']} 不存在或 ID 重复"})
+            continue
+        skins.append(skin)
     return {"skins": skins, "errors": errors}
 
 

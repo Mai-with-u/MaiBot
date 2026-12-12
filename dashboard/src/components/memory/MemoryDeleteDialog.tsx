@@ -16,6 +16,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { StatefulButton } from '@/components/ui/stateful-button'
 import type {
   MemoryDeleteExecutePayload,
   MemoryDeletePreviewItemPayload,
@@ -48,20 +49,26 @@ function formatCountLabel(label: string, value: number): string {
 
 function PreviewItemList({ items }: { items: MemoryDeletePreviewItemPayload[] }) {
   if (items.length <= 0) {
-    return <p className="text-sm text-muted-foreground">当前预览没有可展示的明细项。</p>
+    return <p className="text-muted-foreground p-3 text-sm">当前预览没有可展示的明细项。</p>
   }
 
   return (
-    <div className="space-y-2">
+    <div className="divide-border/60 divide-y">
       {items.slice(0, 16).map((item) => (
-        <div key={`${item.item_type}:${item.item_hash}:${item.item_key ?? ''}`} className="rounded-lg border bg-muted/30 p-3">
+        <div key={`${item.item_type}:${item.item_hash}:${item.item_key ?? ''}`} className="p-3">
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline">{item.item_type}</Badge>
             {item.source ? <Badge variant="secondary">{item.source}</Badge> : null}
           </div>
-          <div className="mt-2 text-sm font-medium break-words">{item.label || item.item_key || item.item_hash}</div>
-          {item.preview ? <div className="mt-1 text-xs text-muted-foreground break-words">{item.preview}</div> : null}
-          <code className="mt-2 block break-all text-[11px] text-muted-foreground">{item.item_hash || item.item_key}</code>
+          <div className="mt-2 text-sm font-medium break-words">
+            {item.label || item.item_key || item.item_hash}
+          </div>
+          {item.preview ? (
+            <div className="text-muted-foreground mt-1 text-xs break-words">{item.preview}</div>
+          ) : null}
+          <code className="text-muted-foreground mt-2 block text-xs break-all">
+            {item.item_hash || item.item_key}
+          </code>
         </div>
       ))}
     </div>
@@ -105,6 +112,10 @@ export function MemoryDeleteDialog({
   const previewResetKey = `${open}:${preview?.mode ?? ''}:${preview?.item_count ?? ''}`
   const [seenPreviewResetKey, setSeenPreviewResetKey] = useState(previewResetKey)
   const [seenItemSearch, setSeenItemSearch] = useState(itemSearch)
+  const restoreSessionKey = `${open}:${result?.operation_id ?? ''}`
+  const [seenRestoreSessionKey, setSeenRestoreSessionKey] = useState(restoreSessionKey)
+  const [wasRestoring, setWasRestoring] = useState(restoring)
+  const [restored, setRestored] = useState(false)
   const counts = preview?.counts ?? result?.counts ?? {}
   const previewSources = Array.isArray(preview?.sources) ? preview.sources : []
   const previewItems = Array.isArray(preview?.items) ? preview.items : EMPTY_PREVIEW_ITEMS
@@ -114,19 +125,15 @@ export function MemoryDeleteDialog({
       return previewItems
     }
     return previewItems.filter((item) =>
-      [
-        item.item_type,
-        item.item_hash,
-        item.item_key,
-        item.label,
-        item.preview,
-        item.source,
-      ]
+      [item.item_type, item.item_hash, item.item_key, item.label, item.preview, item.source]
         .map((value) => String(value ?? '').toLowerCase())
-        .some((value) => value.includes(keyword)),
+        .some((value) => value.includes(keyword))
     )
   }, [itemSearch, previewItems])
-  const itemPageCount = Math.max(1, Math.ceil(filteredPreviewItems.length / DELETE_PREVIEW_PAGE_SIZE))
+  const itemPageCount = Math.max(
+    1,
+    Math.ceil(filteredPreviewItems.length / DELETE_PREVIEW_PAGE_SIZE)
+  )
   const pagedPreviewItems = useMemo(() => {
     const start = (itemPage - 1) * DELETE_PREVIEW_PAGE_SIZE
     return filteredPreviewItems.slice(start, start + DELETE_PREVIEW_PAGE_SIZE)
@@ -151,9 +158,25 @@ export function MemoryDeleteDialog({
     setItemPage(itemPageCount)
   }
 
+  if (seenRestoreSessionKey !== restoreSessionKey) {
+    setSeenRestoreSessionKey(restoreSessionKey)
+    setWasRestoring(restoring)
+    setRestored(false)
+  } else if (wasRestoring !== restoring) {
+    setWasRestoring(restoring)
+    if (wasRestoring && !restoring && !error) {
+      setRestored(true)
+    } else if (restoring) {
+      setRestored(false)
+    }
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-3xl max-h-[85vh] grid grid-rows-[auto_1fr_auto]" confirmOnEnter>
+      <DialogContent
+        className="grid max-h-[85vh] max-w-3xl grid-rows-[auto_1fr_auto]"
+        confirmOnEnter
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <AlertTriangle className="h-5 w-5 text-amber-500" />
@@ -164,7 +187,9 @@ export function MemoryDeleteDialog({
 
         <DialogBody className="space-y-4 overflow-y-auto">
           {loadingPreview ? (
-            <div className="rounded-lg border bg-muted/30 p-4 text-sm text-muted-foreground">正在生成删除预览...</div>
+            <div className="bg-muted/30 text-muted-foreground rounded-lg border p-4 text-sm">
+              正在生成删除预览...
+            </div>
           ) : null}
 
           {error ? (
@@ -175,10 +200,12 @@ export function MemoryDeleteDialog({
 
           {preview ? (
             <>
-              <div className="rounded-xl border bg-muted/30 p-4">
+              <div className="bg-muted/30 rounded-lg border p-4">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge>{formatMode(preview.mode)}</Badge>
-                  <Badge variant="secondary">{formatCountLabel('预览项', Number(preview.item_count ?? previewItems.length))}</Badge>
+                  <Badge variant="secondary">
+                    {formatCountLabel('预览项', Number(preview.item_count ?? previewItems.length))}
+                  </Badge>
                   {countBadges.map((item) => (
                     <Badge key={item.key} variant="outline">
                       {formatCountLabel(item.label, item.value)}
@@ -186,14 +213,16 @@ export function MemoryDeleteDialog({
                   ))}
                 </div>
                 {previewSources.length > 0 ? (
-                  <div className="mt-3 text-sm text-muted-foreground break-words">
+                  <div className="text-muted-foreground mt-3 text-sm break-words">
                     关联来源：{previewSources.join('、')}
                   </div>
                 ) : null}
                 {preview.matched_source_count ? (
-                  <div className="mt-2 text-xs text-muted-foreground">
+                  <div className="text-muted-foreground mt-2 text-xs">
                     命中来源 {preview.matched_source_count}
-                    {preview.requested_source_count ? ` / 请求来源 ${preview.requested_source_count}` : ''}
+                    {preview.requested_source_count
+                      ? ` / 请求来源 ${preview.requested_source_count}`
+                      : ''}
                   </div>
                 ) : null}
               </div>
@@ -202,13 +231,13 @@ export function MemoryDeleteDialog({
                 <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
                   <div>
                     <div className="text-sm font-semibold">本次将删除的对象摘要</div>
-                    <div className="text-xs text-muted-foreground">
+                    <div className="text-muted-foreground text-xs">
                       命中 {filteredPreviewItems.length} / {previewItems.length} 项
                     </div>
                   </div>
                   <div className="flex flex-col gap-2 md:min-w-[300px]">
                     <div className="relative">
-                      <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                      <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2" />
                       <Input
                         value={itemSearch}
                         onChange={(event) => setItemSearch(event.target.value)}
@@ -216,16 +245,16 @@ export function MemoryDeleteDialog({
                         className="pl-8"
                       />
                     </div>
-                    <div className="flex items-center justify-between text-xs text-muted-foreground">
-                      <span>第 {itemPage} / {itemPageCount} 页</span>
+                    <div className="text-muted-foreground flex items-center justify-between text-xs">
+                      <span>
+                        第 {itemPage} / {itemPageCount} 页
+                      </span>
                       <span>每页 {DELETE_PREVIEW_PAGE_SIZE} 项</span>
                     </div>
                   </div>
                 </div>
-                <ScrollArea className="h-[320px] rounded-lg border bg-background/60">
-                  <div className="p-3">
-                    <PreviewItemList items={pagedPreviewItems} />
-                  </div>
+                <ScrollArea className="h-[320px] rounded-md border">
+                  <PreviewItemList items={pagedPreviewItems} />
                 </ScrollArea>
                 <div className="flex items-center justify-between gap-2">
                   <Button
@@ -236,7 +265,7 @@ export function MemoryDeleteDialog({
                   >
                     上一页
                   </Button>
-                  <div className="text-xs text-muted-foreground">
+                  <div className="text-muted-foreground text-xs">
                     支持按对象类型、hash、item_key、source 和预览内容检索
                   </div>
                   <Button
@@ -255,9 +284,12 @@ export function MemoryDeleteDialog({
           {result?.success ? (
             <Alert>
               <AlertDescription className="space-y-1">
-                <div>删除执行成功，操作 ID：<code>{result.operation_id}</code></div>
                 <div>
-                  实际删除：实体 {result.deleted_entity_count}，关系 {result.deleted_relation_count}，段落 {result.deleted_paragraph_count}，来源 {result.deleted_source_count}
+                  删除执行成功，操作 ID：<code>{result.operation_id}</code>
+                </div>
+                <div>
+                  实际删除：实体 {result.deleted_entity_count}，关系 {result.deleted_relation_count}
+                  ，段落 {result.deleted_paragraph_count}，来源 {result.deleted_source_count}
                 </div>
               </AlertDescription>
             </Alert>
@@ -282,10 +314,16 @@ export function MemoryDeleteDialog({
             关闭
           </Button>
           {result?.success && onRestore ? (
-            <Button variant="outline" onClick={onRestore} disabled={restoring}>
-              <RotateCcw className="mr-2 h-4 w-4" />
-              {restoring ? '恢复中...' : '恢复本次删除'}
-            </Button>
+            <StatefulButton
+              variant="outline"
+              status={restoring ? 'loading' : restored ? 'success' : 'idle'}
+              idleLabel="恢复本次删除"
+              loadingLabel="恢复中..."
+              successLabel="已恢复"
+              idleIcon={<RotateCcw className="h-4 w-4" />}
+              onClick={onRestore}
+              disabled={restoring}
+            />
           ) : null}
           {!result?.success ? (
             <Button

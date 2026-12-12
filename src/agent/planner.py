@@ -1,6 +1,5 @@
 """实验性 ACP Planner：外部决策，原聊天运行时执行工具。"""
 
-from collections import Counter
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -18,13 +17,17 @@ from src.common.data_models.llm_service_data_models import LLMResponseResult
 from src.common.prompt_i18n import load_prompt
 from src.common.paths import get_instance_root
 from src.core.tooling import (
-    ToolAvailabilityContext, ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec,
+    ToolAvailabilityContext,
+    ToolExecutionContext,
+    ToolExecutionResult,
+    ToolInvocation,
+    ToolSpec,
 )
-from src.llm_models.payload_content.context_item import ContextItem, SystemMessageItem
+from src.llm_models.payload_content.context_item import ContextItem
 from src.llm_models.payload_content.tool_option import ToolCall, ToolDefinitionInput
 from src.plugin_runtime.hook_payloads import serialize_prompt_items, serialize_tool_definitions
 
-from .acp import ACPConnection, desktop_manifest, session_cwd
+from .acp import ACPConnection, ACPRequestError, desktop_manifest, resolve_resume_method, session_cwd
 from .config import AgentConfig
 from .mcp_server import ToolMCPServer
 from .planner_state import PlannerState, content_keys, select_delta
@@ -53,7 +56,8 @@ class PlannerDecisions:
         for definition in serialize_tool_definitions(definitions):
             function = definition["function"]
             self.specs[function["name"]] = ToolSpec(
-                name=function["name"], description=function.get("description", ""),
+                name=function["name"],
+                description=function.get("description", ""),
                 parameters_schema=function["parameters"],
             )
         self.calls: List[ToolCall] = []
@@ -63,7 +67,9 @@ class PlannerDecisions:
         return list(self.specs.values())
 
     async def invoke(
-        self, invocation: ToolInvocation, context: Optional[ToolExecutionContext] = None,
+        self,
+        invocation: ToolInvocation,
+        context: Optional[ToolExecutionContext] = None,
     ) -> ToolExecutionResult:
         if not self.active:
             raise RuntimeError("Planner 回合已结束，不能提交工具决策")
@@ -72,7 +78,8 @@ class PlannerDecisions:
         call = ToolCall(call_id=uuid.uuid4().hex, func_name=invocation.tool_name, args=invocation.arguments)
         self.calls.append(call)
         return ToolExecutionResult(
-            tool_name=invocation.tool_name, success=True,
+            tool_name=invocation.tool_name,
+            success=True,
             content=f"Request {call.call_id} accepted, NOT executed. End this turn and wait for the actual result.",
         )
 
@@ -89,8 +96,9 @@ def build_prompt(items: Sequence[ContextItem], policy: str, images_supported: bo
             if part["type"] == "image":
                 if not images_supported:
                     raise ValueError("外接 Planner 未声明图片输入能力")
-                images.append({"type": "image", "data": part.pop("image_base64"),
-                               "mimeType": "image/" + part.pop("image_format")})
+                images.append(
+                    {"type": "image", "data": part.pop("image_base64"), "mimeType": "image/" + part.pop("image_format")}
+                )
                 part["text"] = "Image attached after this context item."
         prompt.append({"type": "text", "text": json.dumps(item, ensure_ascii=False)})
         prompt.extend(images)
@@ -98,8 +106,12 @@ def build_prompt(items: Sequence[ContextItem], policy: str, images_supported: bo
 
 
 async def generate_planner_response(
-    config: AgentConfig, session_id: str, items: Sequence[ContextItem], tools: Sequence[ToolDefinitionInput],
-    *, history_item_ids: Sequence[str] = (),
+    config: AgentConfig,
+    session_id: str,
+    items: Sequence[ContextItem],
+    tools: Sequence[ToolDefinitionInput],
+    *,
+    history_item_ids: Sequence[str] = (),
 ) -> LLMResponseResult:
     """同一聊天串行恢复持久会话，连接释放不删除外部会话。"""
     state = PlannerState(session_id)
@@ -113,8 +125,12 @@ async def generate_planner_response(
 
 
 async def _generate_planner_response(
-    config: AgentConfig, session_id: str, items: Sequence[ContextItem], tools: Sequence[ToolDefinitionInput],
-    state: PlannerState, history_item_ids: Sequence[str],
+    config: AgentConfig,
+    session_id: str,
+    items: Sequence[ContextItem],
+    tools: Sequence[ToolDefinitionInput],
+    state: PlannerState,
+    history_item_ids: Sequence[str],
 ) -> LLMResponseResult:
     """增量输入与身份原子保存；失败和打断不提交工具决策。"""
     config = config.model_copy(deep=True)
@@ -122,8 +138,12 @@ async def _generate_planner_response(
     text: List[str] = []
     thoughts: List[str] = []
     external_session: Optional[str] = None
+    replaying = False
 
     async def update(params: Dict[str, Any]) -> None:
+        meta = params.get("_meta")
+        if replaying or (isinstance(meta, dict) and meta.get("isReplay") is True):
+            return
         if params["sessionId"] != external_session:
             return
         event = params["update"]
@@ -138,10 +158,11 @@ async def _generate_planner_response(
     remote_cwd = session_cwd(config, cwd)
     await asyncio.to_thread(cwd.mkdir, parents=True, exist_ok=True)
     policy = await asyncio.to_thread(
-        load_prompt, "agent_planner",
+        load_prompt,
+        "agent_planner",
     )
     manifest = desktop_manifest(config)
-    identity = {"connection": config.connection, "cwd": str(cwd)}
+    identity: Dict[str, Any] = {"connection": config.connection, "cwd": str(cwd)}
     if config.acp_remote_cwd:
         identity["remote_cwd"] = remote_cwd
     if config.connection == "dsh_desktop":
@@ -152,27 +173,54 @@ async def _generate_planner_response(
         identity["env_hash"] = hashlib.sha256(json.dumps(config.acp_env, sort_keys=True).encode()).hexdigest()
     if state.data.get("identity", identity) != identity:
         raise ValueError("外接 Planner 连接归属已改变，请恢复原连接配置，或清空聊天后建立新会话")
-    delta, seen = await asyncio.to_thread(
-        select_delta, items, state.data["seen"], state.data.get("system", []), history_item_ids,
+    delta, seen, system_keys, transient = await asyncio.to_thread(
+        select_delta,
+        items,
+        state.data["seen"],
+        state.data.get("system", []),
+        history_item_ids,
         state.data.get("transient"),
     )
-    system_keys = await asyncio.to_thread(content_keys, [item for item in items if isinstance(item, SystemMessageItem)])
-    stable_ids = set(history_item_ids)
-    transient = dict(Counter(await asyncio.to_thread(
-        content_keys, [item for item in items if item.meta.item_id not in stable_ids],
-    )))
     policy_key = hashlib.sha256(policy.encode()).hexdigest()
     async with AsyncExitStack() as cleanup:
         cleanup.push_async_callback(mcp.close)
         cleanup.push_async_callback(connection.close, 1)
         mount = await mcp.start()
         capabilities = await connection.initialize(config, cwd, "maibot-planner", mcp_port=mcp.port)
-        if "resume" not in capabilities.get("sessionCapabilities", {}):
-            raise ValueError("外接 Planner 需要 session/resume 能力以恢复持久会话")
-        session_id = state.data.get("session_id")
-        session = await connection.open_session(remote_cwd, mount, session_id, config.acp_timeout)
-        external_session = session_id if session_id else session["sessionId"]
-        if not session_id:
+        resume_method = resolve_resume_method(capabilities)
+        if resume_method is None:
+            raise ValueError("外接 Planner 需要 session/resume 或 session/load 能力以恢复持久会话")
+        stored_session_id = state.data.get("session_id")
+        if stored_session_id is not None and not isinstance(stored_session_id, str):
+            raise ValueError("外接 Planner 会话 ID 类型不合法")
+
+        async def _open_with_load(target_sid: str) -> Dict[str, Any]:
+            nonlocal replaying
+            replaying = True
+            try:
+                return await connection.open_session(
+                    remote_cwd, mount, target_sid, config.acp_timeout, resume_method="load"
+                )
+            finally:
+                replaying = False
+
+        if stored_session_id and resume_method == "load":
+            session = await _open_with_load(stored_session_id)
+        elif stored_session_id and resume_method == "resume":
+            try:
+                session = await connection.open_session(remote_cwd, mount, stored_session_id, config.acp_timeout)
+            except ACPRequestError as exc:
+                if exc.error.get("code") == -32601 and capabilities.get("loadSession") is True:
+                    session = await _open_with_load(stored_session_id)
+                else:
+                    raise
+        else:
+            session = await connection.open_session(remote_cwd, mount, stored_session_id, config.acp_timeout)
+        resolved_session = stored_session_id if stored_session_id else session["sessionId"]
+        if not isinstance(resolved_session, str) or not resolved_session:
+            raise ValueError("外接 Planner 未返回会话 ID")
+        external_session = resolved_session
+        if not stored_session_id:
             state.data.update(session_id=external_session, identity=identity)
             await state.save()
 
@@ -183,38 +231,53 @@ async def _generate_planner_response(
         cleanup.push_async_callback(close_session)
         await connection.select_model(config, session, external_session)
         prompt = await asyncio.to_thread(
-            build_prompt, delta, policy if policy_key != state.data["policy"] else "",
+            build_prompt,
+            delta,
+            policy if policy_key != state.data["policy"] else "",
             capabilities.get("promptCapabilities", {}).get("image", False),
         )
         if state.data["pending"] is not None:
             notice = await asyncio.to_thread(
-                load_prompt, "agent_planner_resume",
+                load_prompt,
+                "agent_planner_resume",
             )
             prompt.insert(0, {"type": "text", "text": notice})
         if not prompt:
             notice = await asyncio.to_thread(
-                load_prompt, "agent_planner_continue",
+                load_prompt,
+                "agent_planner_continue",
             )
             prompt.append({"type": "text", "text": notice})
         # 先记录在途状态；崩溃后仅恢复上下文，不采用上次尚未交付的工具决策。
         state.data["pending"] = True
         await state.save()
         decisions.active = True
-        task = asyncio.create_task(connection.request("session/prompt", {
-            "sessionId": external_session, "prompt": prompt,
-        }), name="planner.acp.prompt")
+        task = asyncio.create_task(
+            connection.request(
+                "session/prompt",
+                {
+                    "sessionId": external_session,
+                    "prompt": prompt,
+                },
+            ),
+            name="planner.acp.prompt",
+        )
         try:
             result = await asyncio.shield(task)
             decisions.active = False
             if result["stopReason"] != "end_turn":
                 raise RuntimeError(f"外接 Planner 未正常完成：{result['stopReason']}")
             response = LLMResponseResult.from_portable_output(
-                response="".join(text), reasoning="".join(thoughts), tool_calls=decisions.calls,
+                response="".join(text),
+                reasoning="".join(thoughts),
+                tool_calls=decisions.calls,
                 model_name="acp:" + (config.acp_model or config.connection),
             )
             # 外部会话已经拥有本轮输出，后续聊天历史回流时不重复追加。
             for key in await asyncio.to_thread(
-                content_keys, response.output_items, [item.meta.item_id for item in response.output_items],
+                content_keys,
+                response.output_items,
+                [item.meta.item_id for item in response.output_items],
             ):
                 seen[key] = seen.get(key, 0) + 1
             state.data.update(seen=seen, policy=policy_key, system=system_keys, transient=transient, pending=None)

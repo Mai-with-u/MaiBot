@@ -185,7 +185,14 @@ describe('deletePerson', () => {
 
 describe('getPersonStats', () => {
   it('从 stats/summary 端点读取并解包 data 字段', async () => {
-    const stats = { total: 10, individuals: 8, linked_individuals: 2, known: 6, unknown: 4, platforms: { qq: 10 } }
+    const stats = {
+      total: 10,
+      individuals: 8,
+      linked_individuals: 2,
+      known: 6,
+      unknown: 4,
+      platforms: { qq: 10 },
+    }
     getMock.mockResolvedValue({ success: true, data: stats })
 
     await expect(getPersonStats()).resolves.toBe(stats)

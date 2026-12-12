@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import MethodType, SimpleNamespace
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, cast
 import asyncio
 
 import numpy as np
 import pytest
 
+from src.A_memorix.core.embedding.api_adapter import EmbeddingAPIAdapter
 from src.A_memorix.core.retrieval.dual_path import (
     DualPathRetriever,
     DualPathRetrieverConfig,
@@ -18,7 +19,9 @@ from src.A_memorix.core.retrieval.dual_path import (
 )
 from src.A_memorix.core.retrieval.sparse_bm25 import SparseBM25Config
 from src.A_memorix.core.storage.graph_store import GraphStore
+from src.A_memorix.core.storage.metadata_store import MetadataStore
 from src.A_memorix.core.storage.vector_store import HAS_FAISS, VectorStore
+from src.A_memorix.core.utils.episode_segmentation_service import EpisodeSegmentationService
 from src.A_memorix.core.utils.episode_service import EpisodeService
 from src.A_memorix.core.utils.search_execution_service import (
     SearchExecutionRequest,
@@ -176,7 +179,7 @@ async def test_dual_path_retriever_propagates_request_ppr_switch() -> None:
     retriever = DualPathRetriever(
         vector_store=None,
         graph_store=GraphStore(),
-        metadata_store=None,
+        metadata_store=cast(MetadataStore, None),
         embedding_manager=None,
     )
     observed: List[bool] = []
@@ -253,7 +256,7 @@ class _OverlappingEpisodeSegmentationStub:
 async def test_episode_preserves_overlap_without_synthesizing_omitted_paragraphs() -> None:
     service = EpisodeService(
         metadata_store=_EpisodeMetadataStub(),
-        segmentation_service=_OverlappingEpisodeSegmentationStub(),
+        segmentation_service=cast(EpisodeSegmentationService, _OverlappingEpisodeSegmentationStub()),
     )
     group = {
         "source": "test",
@@ -338,12 +341,12 @@ async def test_dual_pool_expands_candidates_before_source_filter() -> None:
     ranked_ids = [f"p{index:03d}" for index in range(1, 501)]
     paragraph_store = _RankedVectorStore(ranked_ids)
     retriever = DualPathRetriever(
-        vector_store=paragraph_store,
-        paragraph_vector_store=paragraph_store,
-        graph_vector_store=_EmptyVectorStore(),
+        vector_store=cast(VectorStore, paragraph_store),
+        paragraph_vector_store=cast(VectorStore, paragraph_store),
+        graph_vector_store=cast(VectorStore, _EmptyVectorStore()),
         graph_store=GraphStore(),
-        metadata_store=_ScopedMetadataStore(relevant_rank, len(ranked_ids)),
-        embedding_manager=_EmbeddingStub(),
+        metadata_store=cast(MetadataStore, _ScopedMetadataStore(relevant_rank, len(ranked_ids))),
+        embedding_manager=cast(EmbeddingAPIAdapter, _EmbeddingStub()),
         config=DualPathRetrieverConfig(
             enable_ppr=False,
             sparse=SparseBM25Config(enabled=False),
@@ -383,7 +386,7 @@ def test_local_ppr_preserves_relative_edge_weights() -> None:
     retriever = DualPathRetriever(
         vector_store=None,
         graph_store=graph,
-        metadata_store=None,
+        metadata_store=cast(MetadataStore, None),
         embedding_manager=None,
         config=DualPathRetrieverConfig(
             ppr_local_enabled=True,

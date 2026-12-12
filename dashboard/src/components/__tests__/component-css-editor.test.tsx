@@ -122,8 +122,6 @@ describe('ComponentCSSEditor', () => {
     )
 
     expect(screen.getByText('检测到不安全的 CSS 规则：')).toBeInTheDocument()
-    expect(
-      screen.getByText('Line 1: 移除 @import 语句（禁止加载外部资源）')
-    ).toBeInTheDocument()
+    expect(screen.getByText('Line 1: 移除 @import 语句（禁止加载外部资源）')).toBeInTheDocument()
   })
 })

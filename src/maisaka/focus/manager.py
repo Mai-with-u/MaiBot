@@ -91,7 +91,7 @@ class FocusModeManager:
                 return "group:" + sha256(canonical.encode()).hexdigest()[:24]
         return None
 
-    async def attach(self, runtime: MaisakaHeartFlowChatting) -> None:
+    async def attach(self, runtime: MaisakaHeartFlowChatting) -> "FocusGroupRuntime":
         from .group_runtime import FocusGroupRuntime
 
         self.bind_loop()
@@ -103,6 +103,7 @@ class FocusModeManager:
             if scope is None:
                 raise ValueError(f"聊天流未匹配 Focus 共享组：{runtime.session_id}")
             group = self.groups.get(scope)
+            restored_session_ids: set[str] = set()
             if group is None:
                 group = FocusGroupRuntime(scope)
                 group._hydrating = True
@@ -128,6 +129,7 @@ class FocusModeManager:
             finally:
                 group._hydrating = False
             group._ensure_worker()
+        return group
 
     async def detach(self, runtime: MaisakaHeartFlowChatting, *, clear_context: bool = False) -> None:
         if runtime._focus_group is None:
@@ -190,11 +192,11 @@ class FocusModeManager:
                 await asyncio.gather(runtime._internal_loop_task, return_exceptions=True)
                 runtime._internal_loop_task = None
             runtime._end_logical_turn()
-            await self.attach(runtime)
+            focus_group = await self.attach(runtime)
             pending.extend(runtime.message_cache[runtime._last_processed_index :])
             for message in {message.message_id: message for message in pending}.values():
                 history = await runtime._reasoning_engine._build_history_message(message)
-                await runtime._focus_group.register_message(runtime, message, history)
+                await focus_group.register_message(runtime, message, history)
             runtime._collect_pending_messages()
             runtime._clear_forced_turn_state()
         elif not enabled:

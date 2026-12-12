@@ -28,11 +28,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from sklearn.decomposition import PCA
-from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
-from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA  # type: ignore[reportMissingImports]
+from sklearn.ensemble import HistGradientBoostingClassifier  # type: ignore[reportMissingImports]
+from sklearn.linear_model import LogisticRegression  # type: ignore[reportMissingImports]
+from sklearn.metrics import roc_auc_score  # type: ignore[reportMissingImports]
+from sklearn.preprocessing import StandardScaler  # type: ignore[reportMissingImports]
 
 import numpy as np
 

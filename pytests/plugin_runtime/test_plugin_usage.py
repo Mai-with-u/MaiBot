@@ -1,6 +1,7 @@
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from typing import Optional, cast
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
@@ -12,7 +13,8 @@ from src.common import atomic_file
 from src.plugin_runtime import integration as integration_module
 from src.plugin_runtime import usage_tracker as usage_tracker_module
 from src.plugin_runtime.host.rpc_server import RPCServer
-from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
+from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor, PluginSupervisor
+from src.plugin_runtime.transport.base import Connection
 from src.plugin_runtime.integration import PluginRuntimeManager
 from src.plugin_runtime.protocol.envelope import (
     Envelope,
@@ -147,8 +149,10 @@ async def test_failed_atomic_replace_preserves_previous_record(tmp_path: Path, m
 async def test_supervisor_waits_for_activation_and_excludes_failed_or_unavailable_plugins() -> None:
     supervisor = PluginRunnerSupervisor(plugin_dirs=[])
     supervisor._running = True
-    supervisor._runner_process = SimpleNamespace(returncode=None)
-    supervisor._rpc_server._connection = SimpleNamespace(is_closed=False)
+    runner_process = SimpleNamespace(returncode=None)
+    connection = SimpleNamespace(is_closed=False)
+    supervisor._runner_process = cast(Optional[asyncio.subprocess.Process], runner_process)
+    supervisor._rpc_server._connection = cast(Optional[Connection], connection)
     registration = RegisterPluginPayload(plugin_id="demo")
     await supervisor._handle_register_plugin(request("plugin.register_components", registration.model_dump()))
     assert supervisor.get_usage_active_plugin_ids() == set()
@@ -166,12 +170,12 @@ async def test_supervisor_waits_for_activation_and_excludes_failed_or_unavailabl
     supervisor._registered_plugins["demo"].config_error = "invalid config"
     assert supervisor.get_usage_active_plugin_ids() == set()
     supervisor._registered_plugins["demo"].config_error = ""
-    supervisor._runner_process.returncode = 1
+    runner_process.returncode = 1
     assert supervisor.get_usage_active_plugin_ids() == set()
-    supervisor._runner_process.returncode = None
-    supervisor._rpc_server._connection.is_closed = True
+    runner_process.returncode = None
+    connection.is_closed = True
     assert supervisor.get_usage_active_plugin_ids() == set()
-    supervisor._rpc_server._connection.is_closed = False
+    connection.is_closed = False
     supervisor._handle_usage_connection_lost()
     assert supervisor.get_usage_active_plugin_ids() == set()
 
@@ -183,7 +187,7 @@ async def test_rpc_disconnect_notifies_when_active_connection_is_removed(monkeyp
     connection = SimpleNamespace(close=AsyncMock())
     monkeypatch.setattr(server, "_handle_handshake", AsyncMock(return_value=True))
     monkeypatch.setattr(server, "_recv_loop", AsyncMock())
-    await server._handle_connection(connection)
+    await server._handle_connection(cast(Connection, connection))
     assert server._connection is None
     callback.assert_called_once_with()
 
@@ -193,7 +197,9 @@ async def test_manager_tracks_without_webui_and_flushes_before_restart(tmp_path:
     clock = Clock()
     active = set()
     manager = PluginRuntimeManager()
-    manager._third_party_supervisor = SimpleNamespace(get_usage_active_plugin_ids=lambda: active)
+    manager._third_party_supervisor = cast(
+        Optional[PluginSupervisor], SimpleNamespace(get_usage_active_plugin_ids=lambda: active),
+    )
     monkeypatch.setattr(integration_module, "get_instance_root", lambda: tmp_path)
     monkeypatch.setattr(integration_module, "PluginUsageTracker", lambda path: PluginUsageTracker(path, clock))
     await manager._start_plugin_usage_tracking()
@@ -211,6 +217,7 @@ async def test_manager_tracks_without_webui_and_flushes_before_restart(tmp_path:
         clock.now += 5
     finally:
         await manager._stop_plugin_usage_tracking()
+    assert task is not None
     assert task.done()
     assert manager._plugin_usage_task is None
     clock.now += 30
@@ -229,7 +236,9 @@ async def test_manager_tracks_without_webui_and_flushes_before_restart(tmp_path:
 async def test_manager_resumes_tracking_after_corrupt_record(tmp_path: Path, monkeypatch) -> None:
     clock = Clock()
     manager = PluginRuntimeManager()
-    manager._third_party_supervisor = SimpleNamespace(get_usage_active_plugin_ids=lambda: {"demo"})
+    manager._third_party_supervisor = cast(
+        Optional[PluginSupervisor], SimpleNamespace(get_usage_active_plugin_ids=lambda: {"demo"}),
+    )
     monkeypatch.setattr(integration_module, "get_instance_root", lambda: tmp_path)
     monkeypatch.setattr(integration_module, "PluginUsageTracker", lambda path: PluginUsageTracker(path, clock))
     path = tmp_path / "data/plugin_runtime/plugin_usage.json"

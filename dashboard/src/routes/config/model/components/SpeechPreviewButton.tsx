@@ -47,7 +47,8 @@ export function SpeechPreviewButton({ model, voice, provider, draftKey }: Props)
     setError('')
     try {
       if (!source.current) {
-        const connection = draftKey === undefined ? { api_provider: provider } : { draft_api_key: draftKey }
+        const connection =
+          draftKey === undefined ? { api_provider: provider } : { draft_api_key: draftKey }
         const blob = await previewSpeech(model, voice, connection, controller.signal)
         if (controller.signal.aborted) return
         source.current = URL.createObjectURL(blob)
@@ -59,8 +60,13 @@ export function SpeechPreviewButton({ model, voice, provider, draftKey }: Props)
     } catch (cause) {
       if (controller.signal.aborted) return
       setStatus('idle')
-      setError(cause instanceof Error && cause.name === 'NotAllowedError'
-        ? '音频已就绪，请再点一次试听。' : cause instanceof Error ? cause.message : '语音试听失败')
+      setError(
+        cause instanceof Error && cause.name === 'NotAllowedError'
+          ? '音频已就绪，请再点一次试听。'
+          : cause instanceof Error
+            ? cause.message
+            : '语音试听失败'
+      )
     } finally {
       if (request.current === controller) request.current = null
     }
@@ -69,13 +75,26 @@ export function SpeechPreviewButton({ model, voice, provider, draftKey }: Props)
   const Icon = status === 'loading' ? Loader2 : status === 'playing' ? Square : Volume2
   return (
     <div className="shrink-0">
-      <Button type="button" variant="outline" size="sm" onClick={() => void play()}
-        disabled={!model || !(draftKey === undefined ? provider : draftKey.trim()) || status === 'loading'}>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        onClick={() => void play()}
+        disabled={
+          !model || !(draftKey === undefined ? provider : draftKey.trim()) || status === 'loading'
+        }
+      >
         <Icon className={status === 'loading' ? 'animate-spin' : ''} />
         {status === 'loading' ? '生成中' : status === 'playing' ? '停止' : '试听'}
       </Button>
-      <audio ref={audio} onEnded={() => setStatus('idle')} />
-      {error && <p role="alert" className="mt-1 max-w-52 text-xs text-destructive">{error}</p>}
+      <audio ref={audio} onEnded={() => setStatus('idle')}>
+        <track kind="captions" />
+      </audio>
+      {error && (
+        <p role="alert" className="text-destructive mt-1 max-w-52 text-xs">
+          {error}
+        </p>
+      )}
     </div>
   )
 }

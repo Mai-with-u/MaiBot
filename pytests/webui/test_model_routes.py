@@ -10,17 +10,25 @@ import struct
 import sys
 import zlib
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, Dict, List, TypeVar
 
 import pytest
 
 
 def load_model_routes(monkeypatch: pytest.MonkeyPatch):
     """在导入路由前 stub 配置与认证依赖模块，避免测试时触发真实初始化。"""
+    from src.config.model_configs import TaskConfig
 
     class DummyConfigManager:
         def get_model_config(self):
-            return SimpleNamespace(api_providers=[])
+            return SimpleNamespace(
+                api_providers=[],
+                model_task_config=SimpleNamespace(
+                    vlm=TaskConfig(),
+                    planner=TaskConfig(),
+                    utils=TaskConfig(),
+                ),
+            )
 
         def register_reload_callback(self, callback: Any) -> None:
             return None
@@ -28,6 +36,7 @@ def load_model_routes(monkeypatch: pytest.MonkeyPatch):
     config_module = ModuleType("src.config.config")
     config_module.__dict__["CONFIG_DIR"] = "."
     config_module.__dict__["config_manager"] = DummyConfigManager()
+    config_module.__dict__["global_config"] = SimpleNamespace()
     monkeypatch.setitem(sys.modules, "src.config.config", config_module)
 
     sys.modules.pop("src.webui.routers.model", None)
@@ -123,9 +132,12 @@ class FakeResponse:
         self.status_code = status_code
 
 
+_ResponseT = TypeVar("_ResponseT")
+
+
 def build_async_client_factory(
-    responses: list[FakeResponse],
-    calls: list[dict[str, Any]],
+    responses: List[_ResponseT],
+    calls: List[Dict[str, Any]],
 ):
     """构造一个可记录请求参数的 AsyncClient 替身。"""
 
@@ -147,7 +159,7 @@ def build_async_client_factory(
             url: str,
             headers: dict[str, Any] | None = None,
             params: dict[str, Any] | None = None,
-        ) -> FakeResponse:
+        ) -> _ResponseT:
             calls.append(
                 {
                     "url": url,
@@ -518,3 +530,110 @@ def test_model_test_image_base64_is_valid_png(monkeypatch: pytest.MonkeyPatch) -
     assert chunk_types[0] == b"IHDR"
     assert b"IDAT" in chunk_types
     assert chunk_types[-1] == b"IEND"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parser_arg", [None, "gemini"])
+async def test_get_provider_models_delegates_gemini_polymorphically(
+    monkeypatch: pytest.MonkeyPatch,
+    parser_arg: str | None,
+) -> None:
+    """Gemini 提供商省略 parser 或显式指定 parser='gemini' 时均走 GeminiClient 多态构造与解析。"""
+    model_routes = load_model_routes(monkeypatch)
+    calls: list[dict[str, Any]] = []
+    payload = {
+        "models": [
+            {"name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash"},
+            {"name": "models/gemini-3-pro", "displayName": "Gemini 3 Pro"},
+        ]
+    }
+    response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+    monkeypatch.setattr(model_routes.httpx, "AsyncClient", build_async_client_factory([response], calls))
+    monkeypatch.setattr(
+        model_routes,
+        "_get_provider_config",
+        lambda name: {
+            "name": name,
+            "base_url": "https://generativelanguage.googleapis.com/v1beta",
+            "api_key": "gem-key",
+            "client_type": "gemini",
+        },
+    )
+
+    result = await model_routes.get_provider_models(
+        provider_name="Gemini",
+        parser=parser_arg,
+        endpoint="/models",
+    )
+
+    assert len(calls) == 1
+    assert str(calls[0]["url"]) == "https://generativelanguage.googleapis.com/v1beta/models"
+    assert calls[0]["params"] == {"key": "gem-key"}
+    assert calls[0]["headers"] == {}
+    assert result["models"] == [
+        {"id": "gemini-2.5-flash", "name": "Gemini 2.5 Flash", "owned_by": "google"},
+        {"id": "gemini-3-pro", "name": "Gemini 3 Pro", "owned_by": "google"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "expected_url"),
+    [
+        ("https://api.deepseek.com/anthropic", "https://api.deepseek.com/models"),
+        ("https://api.deepseek.com/anthropic/v1", "https://api.deepseek.com/models"),
+        ("https://api.anthropic.com", "https://api.anthropic.com/v1/models"),
+    ],
+)
+async def test_get_provider_models_delegates_anthropic_polymorphically(
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    expected_url: str,
+) -> None:
+    """Anthropic（含 DeepSeek Messages）模型列表应通过 AnthropicClient 构造请求并解析。"""
+    model_routes = load_model_routes(monkeypatch)
+    calls: list[dict[str, Any]] = []
+    payload = {"data": [{"id": "claude-sonnet-4", "display_name": "Claude Sonnet 4", "owned_by": "anthropic"}]}
+    response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+    monkeypatch.setattr(model_routes.httpx, "AsyncClient", build_async_client_factory([response], calls))
+    monkeypatch.setattr(
+        model_routes,
+        "_get_provider_config",
+        lambda name: {
+            "name": name,
+            "base_url": base_url,
+            "api_key": "ant-key",
+            "client_type": "anthropic",
+        },
+    )
+
+    result = await model_routes.get_provider_models(provider_name="Anthropic")
+
+    assert len(calls) == 1
+    assert str(calls[0]["url"]) == expected_url
+    assert calls[0]["headers"]["x-api-key"] == "ant-key"
+    assert calls[0]["headers"]["anthropic-version"] == "2023-06-01"
+    assert result["models"] == [{"id": "claude-sonnet-4", "name": "Claude Sonnet 4", "owned_by": "anthropic"}]
+
+
+@pytest.mark.asyncio
+async def test_get_models_by_url_rejects_unknown_client_type_or_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """未知 client_type 或未知 parser 均应返回 HTTP 400。"""
+    model_routes = load_model_routes(monkeypatch)
+
+    with pytest.raises(model_routes.HTTPException) as bad_client_exc:
+        await model_routes.get_models_by_url(
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            client_type="unknown_client",
+        )
+    assert bad_client_exc.value.status_code == 400
+
+    with pytest.raises(model_routes.HTTPException) as bad_parser_exc:
+        await model_routes.get_models_by_url(
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            client_type="openai",
+            parser="unknown_parser",
+        )
+    assert bad_parser_exc.value.status_code == 400

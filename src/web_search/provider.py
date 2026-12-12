@@ -16,6 +16,7 @@ from src.core.tooling import (
 from src.maisaka.tool_result_store import ToolResultStore, tool_result_store
 
 from .adapters.plugin import find_web_plugin
+from .adapters.registry import is_plugin_adapter, resolve_web_adapter_spec
 from .config import WebRuntimeConfig, WebSearchConfigError
 from .models import PageResult, WebSearchError
 from .service import WebSearchService
@@ -47,16 +48,17 @@ class WebSearchToolProvider:
 
         def available(name: str, operation: str) -> bool:
             service = config.services.get(name)
-            if service and service.adapter.startswith("plugin:"):
+            if service and is_plugin_adapter(service.adapter):
                 plugin = find_web_plugin(service.adapter)
                 return bool(plugin and operation in plugin.formats.web)
             return bool(name)
 
         if available(config.search, "web_search"):
             service = config.services.get(config.search)
-            adapter = service.adapter if service is not None else ""
-            limit = {"deepseek": 128, "firecrawl": 500}.get(adapter, 1000)
-            max_results = 10 if adapter == "anysearch" else 20
+            spec = resolve_web_adapter_spec(service.adapter) if service is not None else None
+            limit = spec.max_query_chars if spec is not None else 1000
+            max_results = spec.max_results if spec is not None else 20
+            search_options = dict(spec.search_options_schema) if spec is not None else {}
             specs.append(
                 ToolSpec(
                     name="web_search",
@@ -72,6 +74,7 @@ class WebSearchToolProvider:
                         "properties": {
                             "query": {"type": "string", "minLength": 1, "maxLength": limit},
                             "max_results": {"type": "integer", "minimum": 1, "maximum": max_results, "default": 5},
+                            **search_options,
                         },
                         "required": ["query"],
                         "additionalProperties": False,
@@ -79,6 +82,9 @@ class WebSearchToolProvider:
                 )
             )
         if available(config.fetch, "web_fetch"):
+            service = config.services.get(config.fetch)
+            fetch_spec = resolve_web_adapter_spec(service.adapter) if service is not None else None
+            fetch_options = dict(fetch_spec.fetch_options_schema) if fetch_spec is not None else {}
             specs.append(
                 ToolSpec(
                     name="web_fetch",
@@ -91,7 +97,10 @@ class WebSearchToolProvider:
                     annotation=annotation,
                     parameters_schema={
                         "type": "object",
-                        "properties": {"url": {"type": "string", "maxLength": 8192}},
+                        "properties": {
+                            "url": {"type": "string", "maxLength": 8192},
+                            **fetch_options,
+                        },
                         "required": ["url"],
                         "additionalProperties": False,
                     },
@@ -120,6 +129,11 @@ class WebSearchToolProvider:
                 result.content if isinstance(result, PageResult) else json.dumps(payload, ensure_ascii=False, indent=2)
             )
             if len(raw) > MAX_STORED_CHARS:
+                source_service = config.services.get(source)
+                if isinstance(result, PageResult) and source_service is not None:
+                    source_spec = resolve_web_adapter_spec(source_service.adapter)
+                    if source_spec.oversized_fetch_hint:
+                        raise WebSearchError(source_spec.oversized_fetch_hint)
                 raise WebSearchError("联网结果超过 500000 字符的存储限制，请缩小查询范围")
             result_id = self.store.save(session_id, invocation.tool_name, raw)
             preview = raw[: config.preview_chars]
@@ -160,4 +174,7 @@ class WebSearchToolProvider:
             return ToolExecutionResult(tool_name=invocation.tool_name, success=False, error_message=str(exc))
 
     async def close(self) -> None:
-        """HTTP 客户端按调用释放；MCP 连接由进程级共享服务持有。"""
+        """关闭按事件循环复用的 HTTP 客户端；MCP 连接由进程级共享服务持有。"""
+        from .adapters.http import aclose_shared_clients
+
+        await aclose_shared_clients()

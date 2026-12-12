@@ -31,9 +31,11 @@ def test_outbound_group_preserves_target_without_name(
     )
     if context_name is not None:
         inbound = SessionMessage(message_id="incoming", timestamp=datetime.now(), platform="qq")
+        group_id = session.group_id
+        assert group_id is not None
         inbound.message_info = MessageInfo(
             user_info=UserInfo(user_id="member", user_nickname="成员"),
-            group_info=GroupInfo(group_id=session.group_id, group_name=context_name),
+            group_info=GroupInfo(group_id=group_id, group_name=context_name),
         )
         session.set_context(inbound)
     monkeypatch.setitem(send_service._chat_manager.sessions, session.session_id, session)

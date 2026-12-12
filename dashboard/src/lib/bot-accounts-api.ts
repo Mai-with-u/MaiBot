@@ -37,16 +37,15 @@ export async function getDiscoveredBotAccounts(): Promise<BotPlatformAccount[]> 
 
 export async function setDiscoveredBotAccountDisabled(
   accountId: number,
-  disabled: boolean,
+  disabled: boolean
 ): Promise<BotPlatformAccount> {
   const action = disabled ? 'disable' : 'restore'
   const response = await backendApi.post<BotPlatformAccountMutationResponse>(
     `${API_BASE}/${accountId}/${action}`,
-    { errorMessage: disabled ? '禁用适配器账号失败' : '恢复适配器账号失败' },
+    { errorMessage: disabled ? '禁用适配器账号失败' : '恢复适配器账号失败' }
   )
   return response.data
 }
-
 
 export async function deleteDiscoveredBotAccount(accountId: number): Promise<void> {
   await backendApi.delete(`${API_BASE}/${accountId}`, {

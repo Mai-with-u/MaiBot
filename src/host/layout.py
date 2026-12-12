@@ -42,6 +42,10 @@ class Workspace:
     def host_directory(self) -> Path:
         return self.root / "host"
 
+    def archive_pending(self, bot_id: str) -> bool:
+        """仍在登记表中的 Bot 出现归档记录时，只能继续完成归档。"""
+        return (self.host_directory / "archives" / bot_id / "record.json").is_file()
+
 
 def moved_target(directory: Path) -> str:
     """adopt --mode move 之后的旧目录不能再被当作空目录初始化成新 Bot。"""
@@ -66,11 +70,14 @@ def open_workspace(root: Path) -> Workspace:
                 _create_fresh(root, registry)
         from .bot_operations import recover_archives
 
-        recover_archives(Workspace(root=root, registry=registry, config=load_host_config(root)))
+        workspace = Workspace(root=root, registry=registry, config=load_host_config(root))
+        recover_archives(workspace)
         from .transfer_storage import recover_import
 
         webui_migration_error = ""
-        for bot in registry.list_bots():
+        # 已开始归档的目录可能只剩部分文件，保留登记供重试，启动迁移只处理其余实例。
+        bots = [bot for bot in registry.list_bots() if not workspace.archive_pending(bot.bot_id)]
+        for bot in bots:
             recover_import(bot, root / "host")
             credentials = root / "host" / "webui.json" if bot.directory == root else None
             try:
@@ -82,7 +89,7 @@ def open_workspace(root: Path) -> Workspace:
                     webui_migration_error = f"旧版 WebUI 凭据未能迁移，请检查宿主日志：{legacy}"
         from .workspace_migration import migrate_workspace_config
 
-        migrate_workspace_config(root, registry.list_bots())
+        migrate_workspace_config(root, bots)
         return Workspace(
             root=root, registry=registry, config=load_host_config(root), webui_migration_error=webui_migration_error,
         )

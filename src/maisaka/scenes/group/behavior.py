@@ -77,7 +77,10 @@ class GroupChatScene(ChatScene):
         return reason
 
     def history_target(self, session: "BotChatSession") -> Dict[str, str]:
-        return {"platform": session.platform, "group_id": session.group_id}
+        group_id = session.group_id
+        if not group_id:
+            raise ValueError("群聊会话缺少 group_id")
+        return {"platform": session.platform, "group_id": group_id}
 
     def allows_focus(self, session_id: str) -> bool:
         return True
@@ -90,11 +93,14 @@ class GroupChatScene(ChatScene):
     ) -> float:
         from .quoting import quote_probability
 
+        target_distance = context.target_distance
+        if target_distance is None:
+            raise ValueError("引用目标距离缺失")
         return quote_probability(
             text_length=len(text.strip()),
             previous_sender_self=context.previous_sender_id == bot_user_id,
             previous_seconds=context.previous_seconds,
-            target_distance=context.target_distance,
+            target_distance=target_distance,
             frequency=frequency,
         )
 

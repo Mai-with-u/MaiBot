@@ -26,9 +26,7 @@ describe('cleanProviderData', () => {
   })
 
   it('已有数值不被覆盖，包括 0 这样的合法边界值', () => {
-    const cleaned = cleanProviderData(
-      makeProvider({ max_retry: 0, timeout: 5, retry_interval: 1 })
-    )
+    const cleaned = cleanProviderData(makeProvider({ max_retry: 0, timeout: 5, retry_interval: 1 }))
     // 使用 ?? 而不是 ||，0 应保留而不是被替换为默认值
     expect(cleaned.max_retry).toBe(0)
     expect(cleaned.timeout).toBe(5)

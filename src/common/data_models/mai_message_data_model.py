@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 from maim_message import (
     BaseMessageInfo as MaimBaseMessageInfo,
@@ -189,9 +189,10 @@ class MaiMessage(BaseDatabaseDataModel[Messages]):
         obj.message_info = MessageInfo(user_info=user_info, group_info=group_info, additional_config=add_cfg)
         if route_key is None:
             # 暂时兼容 maim_message 的旧归属格式；下个版本移除旧字段读取。
+            from src.chat.message_receive.message import SessionMessage
             from src.platform_io.route_key_factory import RouteKeyFactory
 
-            route_key = RouteKeyFactory.from_session_message(obj)
+            route_key = RouteKeyFactory.from_session_message(cast(SessionMessage, obj))
         obj.account_id = route_key.account_id
         obj.scope = route_key.scope
         return obj

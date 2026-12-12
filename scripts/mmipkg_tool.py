@@ -16,7 +16,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 try:
     import msgpack
@@ -53,8 +53,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 # 延迟导入数据库模块（在添加路径之后）
 # ruff: noqa: E402
-from src.common.database.database import db
-from src.common.database.database_model import Emoji
+from src.common.database.database import db  # type: ignore[reportAttributeAccessIssue]
+from src.common.database.database_model import Emoji  # type: ignore[reportAttributeAccessIssue]
 
 # 常量定义
 MAGIC = b"MMIP"
@@ -137,7 +137,7 @@ def reencode_image(file_path: str, output_format: str = "webp", quality: int = 8
 
             # 编码图片
             output = io.BytesIO()
-            save_kwargs = {"format": output_format.upper()}
+            save_kwargs: Dict[str, Any] = {"format": output_format.upper()}
 
             if output_format.lower() in {"jpeg", "jpg"}:
                 save_kwargs["quality"] = quality
@@ -297,7 +297,10 @@ class MMIPKGPacker:
                         manifest[key] = value
 
             # 序列化 manifest
-            manifest_bytes = msgpack.packb(manifest, use_bin_type=True)
+            packed_manifest = msgpack.packb(manifest, use_bin_type=True)
+            if not isinstance(packed_manifest, bytes):
+                raise MMIPKGError("manifest 序列化失败")
+            manifest_bytes = packed_manifest
             manifest_len = len(manifest_bytes)
 
             # 计算 payload 大小
@@ -345,6 +348,8 @@ class MMIPKGPacker:
 
                 # 写入 payload（可能压缩）
                 if self.use_compression:
+                    if zstd is None:
+                        raise MMIPKGError("zstandard 未安装，无法压缩")
                     console.print(f"[cyan]使用 Zstd 压缩 (level={self.zstd_level})...[/cyan]")
                     compressor = zstd.ZstdCompressor(level=self.zstd_level)
 

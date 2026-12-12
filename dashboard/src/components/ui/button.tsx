@@ -9,11 +9,14 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: 'dashboard-button--default bg-primary text-primary-foreground shadow hover:bg-primary/90',
-        destructive: 'dashboard-button--destructive bg-destructive text-destructive-foreground shadow-sm hover:bg-destructive/90',
+        default:
+          'dashboard-button--default bg-primary text-primary-foreground shadow hover:bg-primary/90',
+        destructive:
+          'dashboard-button--destructive bg-destructive text-destructive-foreground shadow-sm hover:bg-destructive/90',
         outline:
           'dashboard-button--outline border border-input bg-background shadow-sm hover:bg-accent hover:text-accent-foreground',
-        secondary: 'dashboard-button--secondary bg-secondary text-secondary-foreground shadow-sm hover:bg-secondary/80',
+        secondary:
+          'dashboard-button--secondary bg-secondary text-secondary-foreground shadow-sm hover:bg-secondary/80',
         ghost: 'dashboard-button--ghost hover:bg-accent hover:text-accent-foreground',
         link: 'dashboard-button--link text-primary underline-offset-4 hover:underline',
       },

@@ -92,7 +92,7 @@
   fill: none;
   stroke: currentColor;
   stroke-width: 2.2;
-  transition: transform 220ms ease-out;
+  transition: transform var(--motion-duration-fast) var(--motion-ease);
 }
 
 [data-fold-trigger][aria-expanded='true'] [data-fold-chevron] {
@@ -103,7 +103,9 @@
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transition: grid-template-rows 260ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 200ms ease-out;
+  transition:
+    grid-template-rows var(--motion-collapse-duration) var(--motion-collapse-ease),
+    opacity var(--motion-duration-fast) var(--motion-ease);
 }
 
 [data-fold-body][data-open='true'] {
@@ -188,6 +190,17 @@
 
 :root[data-dashboard-style='future-retro'] [data-form-row] + [data-form-row] {
   border-top-color: var(--retro-line);
+}
+
+/* ---------- 现代桌面：分栏与分组刻线收细至 1px ---------- */
+@media (min-width: 1024px) {
+  :root[data-dashboard-style='modern'] [data-form-column] + [data-form-column] {
+    border-left-width: 1px;
+  }
+
+  :root[data-dashboard-style='modern'] [data-form-section-heading] {
+    border-bottom-width: 1px;
+  }
 }
 
 /* 表单弹窗的正文：内容放得下时不出现滚动条；放不下时滚动条和内容之间留出一段距离。 */

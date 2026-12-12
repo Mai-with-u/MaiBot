@@ -259,7 +259,10 @@ def train_clusters(
         max_points_per_centroid=max(256, vectors.shape[0]),
     )
     kmeans.train(vectors)
-    centers = normalize_rows(kmeans.centroids)
+    centroids = kmeans.centroids
+    if centroids is None:
+        raise RuntimeError("聚类没有产生中心")
+    centers = normalize_rows(centroids)
     _, raw_labels = kmeans.index.search(vectors, 1)
     return centers, raw_labels[:, 0].astype(np.int32), time.perf_counter() - started_at
 

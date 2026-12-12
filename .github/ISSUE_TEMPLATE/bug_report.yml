@@ -1,63 +1,119 @@
 name: Bug Report
-description: 提交 Bug
+description: 提交已复现的程序 Bug（使用咨询与部署求助请前往 Discussions）
 labels: ["BUG"]
 body:
-- type: checkboxes
-  attributes:
-    label: "检查项"
-    description: "请检查下列项目，并勾选确认。"
-    options:
-    - label: "我确认此问题在所有分支的最新版本中依旧存在"
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先搜索已有 Issues 与 [官方文档](https://docs.maibot.chat)。
+        - 使用疑问、配置求助、部署问题请前往 [GitHub Discussions](https://github.com/Mai-with-u/MaiBot/discussions)。
+        - **安全漏洞请勿公开提交 Issue**，请通过 [Security Advisories](https://github.com/Mai-with-u/MaiBot/security/advisories/new) 私密上报。
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: "提交前自查"
+      description: "请逐项确认并勾选。"
+      options:
+        - label: "我已搜索现有 Issues，确认无人提交过相同或相似问题"
+          required: true
+        - label: "我确认已在最新版本（main 最新正式版或 dev 最新提交）上真实复现，而非仅凭源码猜测或 AI 自动扫描生成"
+          required: true
+
+  - type: dropdown
+    id: branch
+    attributes:
+      label: "使用的分支"
+      description: "请选择当前运行的代码分支或发行渠道"
+      options:
+        - main（正式版）
+        - dev（开发版）
+    validations:
       required: true
-    - label: "我确认在 Issues 列表中并无其他人已经提出过与此问题相同或相似的问题"
+
+  - type: input
+    id: version
+    attributes:
+      label: "具体版本号"
+      description: "请输入具体版本号或 git commit 短哈希（可运行 maibot --version 或查看启动日志）"
+      placeholder: "例如：1.4.9 或 dev@82cf3de9c"
+    validations:
       required: true
-    - label: "我使用了 Docker"
-- type: dropdown
-  attributes:
-    label: "使用的分支"
-    description: "请选择您正在使用的版本分支"
-    options:
-      - main
-      - dev
-  validations:
-    required: true
-- type: input
-  attributes:
-    label: "具体版本号"
-    description: "请输入您使用的具体版本号"
-    placeholder: "例如：0.5.11、0.5.8、0.6.0"
-  validations:
-    required: true
-- type: textarea
-  attributes:
-    label: 遇到的问题
-  validations:
-    required: true
-- type: textarea
-  attributes:
-    label: 报错信息
-  validations:
-    required: true
-- type: textarea
-  attributes:
-    label: 如何重现此问题？
-    placeholder: "若不知道请略过此问题"
-- type: textarea
-  attributes:
-    label: 可能造成问题的原因
-    placeholder: "若不知道请略过此问题"
-- type: textarea
-  attributes:
-    label: 系统环境 
-    placeholder: "例如：Windows 11 专业版 64位 24H2 / Debian Bookworm"
-  validations:
-    required: true
-- type: textarea
-  attributes:
-    label: Python 版本 
-    placeholder: "例如：Python 3.11"
-  validations:
-    required: true
-- type: textarea
-  attributes:
-    label: 补充信息
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: "安装 / 部署方式"
+      options:
+        - 一键包 / MaiBotOneKey 启动器
+        - PyPI（uv tool / pip）
+        - 源码运行（git clone + uv）
+        - Docker / Docker Compose
+        - 其他
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: "涉及模块"
+      options:
+        - 主程序 / MaiSaka 聊天链路
+        - WebUI / Dashboard
+        - 记忆系统（A_Memorix）
+        - 插件运行时 / 适配器
+        - 桌宠客户端（Windows / Android）
+        - 安装 / 启动 / 配置迁移
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: "遇到的问题"
+      description: "请清晰描述实际现象与预期行为之间的差异。"
+      placeholder: "例如：在群聊收到图片消息时，麦麦连续重复调用 reply 工具并触发熔断……"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: "报错信息 / 脱敏日志"
+      description: "请粘贴完整报错堆栈或相关日志片段（请先移除 API Key、Token 等敏感信息）。"
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: "如何重现此问题？"
+      description: "请按步骤说明复现条件，便于开发者定位。"
+      placeholder: "1. 打开 WebUI ……\n2. 点击 ……\n3. 观察到报错 ……"
+    validations:
+      required: true
+
+  - type: input
+    id: os_env
+    attributes:
+      label: "系统环境"
+      placeholder: "例如：Windows 11 24H2 / Ubuntu 24.04 / macOS 15"
+    validations:
+      required: true
+
+  - type: input
+    id: python_version
+    attributes:
+      label: "Python 版本"
+      description: "MaiBot 要求 Python >= 3.12（Docker 部署可填写镜像标签）"
+      placeholder: "例如：Python 3.13.2 或 Docker latest"
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: "补充信息"
+      description: "可选：相关配置片段（脱敏后）、截图、或可能的原因分析。"

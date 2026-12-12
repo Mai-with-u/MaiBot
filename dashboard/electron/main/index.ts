@@ -154,9 +154,6 @@ function createWindow() {
  * App event: when app is ready
  */
 app.whenReady().then(() => {
-  // 确保 Chromium a11y tree 始终激活（供屏幕阅读器使用）
-  app.setAccessibilitySupportEnabled(true)
-
   registerAppProtocol()
 
   // Set Content Security Policy
@@ -166,12 +163,12 @@ app.whenReady().then(() => {
         ...details.responseHeaders,
         'Content-Security-Policy': [
           "default-src 'self' app:; " +
-          "script-src 'self' 'unsafe-inline' app:; " +
-          "style-src 'self' 'unsafe-inline' app:; " +
-          "img-src 'self' app: data: blob:; " +
-          "font-src 'self' app: data:; " +
-          "connect-src 'self' app: ws: wss: http: https:; " +
-          "worker-src 'self' blob:;"
+            "script-src 'self' 'unsafe-inline' app:; " +
+            "style-src 'self' 'unsafe-inline' app:; " +
+            "img-src 'self' app: data: blob:; " +
+            "font-src 'self' app: data:; " +
+            "connect-src 'self' app: ws: wss: http: https:; " +
+            "worker-src 'self' blob:;",
         ],
       },
     })

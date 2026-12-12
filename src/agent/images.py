@@ -15,7 +15,9 @@ if TYPE_CHECKING:
 
 
 async def resolve_images(
-    service: "AgentService", caller: str, references: Sequence[str],
+    service: "AgentService",
+    caller: str,
+    references: Sequence[str],
 ) -> Tuple[List[ImageComponent], List[Dict[str, str]]]:
     if isinstance(references, str) or not all(isinstance(ref, str) and ref for ref in references):
         raise ValueError("images 必须是非空图片引用组成的列表")
@@ -32,7 +34,10 @@ async def resolve_images(
     def save(data: bytes) -> Tuple[ImageComponent, Dict[str, str]]:
         # 校验真实图片格式，原始字节保真保存；阻塞解码和文件操作在线程池进行。
         with Image.open(BytesIO(data)) as decoded:
-            suffix = decoded.format.lower()
+            image_format = decoded.format
+            if not isinstance(image_format, str) or not image_format:
+                raise ValueError("无法识别图片格式")
+            suffix = image_format.lower()
             decoded.verify()
         image = ImageComponent(binary_hash="", binary_data=data)
         folder = workspace / "relay_images"
@@ -52,7 +57,9 @@ async def resolve_images(
                 attachments.append(attachment)
             continue
         elif caller == service.agent_id and re.fullmatch(r"[a-f0-9]{64}", reference):
-            matches = await asyncio.to_thread(lambda reference=reference: list((workspace / "relay_images").glob(reference + ".*")))
+            matches = await asyncio.to_thread(
+                lambda reference=reference: list((workspace / "relay_images").glob(reference + ".*"))
+            )
             if len(matches) != 1:
                 raise ValueError(f"没有唯一的工作区图片：{reference}")
             data = await asyncio.to_thread(matches[0].read_bytes)

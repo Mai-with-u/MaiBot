@@ -11,8 +11,11 @@ export interface FeatureFlags {
 
 export function isDesktopPetEnabled(config: Record<string, unknown> | null): boolean {
   const desktopPet = config?.desktop_pet
-  return desktopPet !== null && typeof desktopPet === 'object'
-    && (desktopPet as Record<string, unknown>).enabled === true
+  return (
+    desktopPet !== null &&
+    typeof desktopPet === 'object' &&
+    (desktopPet as Record<string, unknown>).enabled === true
+  )
 }
 
 function resolveFeatureFlags(config: Record<string, unknown> | null): FeatureFlags {
@@ -20,10 +23,14 @@ function resolveFeatureFlags(config: Record<string, unknown> | null): FeatureFla
   const capabilities = config?.capabilities
 
   return {
-    agent: agent !== null && typeof agent === 'object'
-      && (agent as Record<string, unknown>).enabled === true,
-    files: capabilities !== null && typeof capabilities === 'object'
-      && (capabilities as Record<string, unknown>).files === true,
+    agent:
+      agent !== null &&
+      typeof agent === 'object' &&
+      (agent as Record<string, unknown>).enabled === true,
+    files:
+      capabilities !== null &&
+      typeof capabilities === 'object' &&
+      (capabilities as Record<string, unknown>).files === true,
     desktopPet: isDesktopPetEnabled(config),
   }
 }
@@ -45,15 +52,17 @@ function publish(next: FeatureFlagState) {
 
 function refresh() {
   const requestRevision = ++revision
-  getBotConfigCached().then(config => {
-    if (listeners.size > 0 && requestRevision === revision) {
-      publish({ flags: resolveFeatureFlags(config), error: '' })
-    }
-  }).catch((reason: unknown) => {
-    if (listeners.size > 0 && requestRevision === revision) {
-      publish({ flags: null, error: String(reason) })
-    }
-  })
+  getBotConfigCached()
+    .then((config) => {
+      if (listeners.size > 0 && requestRevision === revision) {
+        publish({ flags: resolveFeatureFlags(config), error: '' })
+      }
+    })
+    .catch((reason: unknown) => {
+      if (listeners.size > 0 && requestRevision === revision) {
+        publish({ flags: null, error: String(reason) })
+      }
+    })
 }
 
 function subscribe(listener: () => void) {
@@ -81,5 +90,9 @@ const subscribeDisabled = () => () => {}
 
 export function useFeatureFlags() {
   const available = useBotAvailable()
-  return useSyncExternalStore(available ? subscribe : subscribeDisabled, available ? getSnapshot : getServerSnapshot, getServerSnapshot)
+  return useSyncExternalStore(
+    available ? subscribe : subscribeDisabled,
+    available ? getSnapshot : getServerSnapshot,
+    getServerSnapshot
+  )
 }

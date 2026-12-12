@@ -30,106 +30,106 @@ def compress_messages(items: list[ContextItem], img_target_size: int = 1 * 1024 
     :return: 压缩后的消息列表
     """
 
-    def reformat_static_image(image_data: bytes) -> bytes:
+    def is_animated_image(image: Image.Image) -> bool:
+        """安全判断 Pillow 图像是否为动图（JPEG/BMP 等子类不定义 is_animated 属性）。"""
+        return bool(getattr(image, "is_animated", False))
+
+    def reformat_static_image(image_data: bytes) -> tuple[bytes, str | None]:
         """
         将静态图片转换为JPEG格式
         :param image_data: 图片数据
-        :return: 转换后的图片数据
+        :return: 转换后的图片数据，以及成功转成 JPEG 时的格式名
         """
         try:
-            image = Image.open(io.BytesIO(image_data))
+            with Image.open(io.BytesIO(image_data)) as image:
+                # 仅在非动图时进行格式转换
+                if (
+                    not is_animated_image(image)
+                    and image.format
+                    and (image.format.upper() in ["JPEG", "JPG", "PNG", "WEBP", "BMP"])
+                ):
+                    reformated_image_data = io.BytesIO()
+                    img_to_save = image
+                    if img_to_save.mode in ("RGBA", "LA", "P"):
+                        img_to_save = img_to_save.convert("RGB")
+                    img_to_save.save(reformated_image_data, format="JPEG", quality=95, optimize=True)
+                    return reformated_image_data.getvalue(), "jpeg"
 
-            # 仅在非动图时进行格式转换
-            if (
-                not getattr(image, "is_animated", False)
-                and image.format
-                and (image.format.upper() in ["JPEG", "JPG", "PNG", "WEBP"])
-            ):
-                reformated_image_data = io.BytesIO()
-                img_to_save = image
-                if img_to_save.mode in ("RGBA", "LA", "P"):
-                    img_to_save = img_to_save.convert("RGB")
-                img_to_save.save(reformated_image_data, format="JPEG", quality=95, optimize=True)
-                image_data = reformated_image_data.getvalue()
-
-            return image_data
+            return image_data, None
         except Exception as e:
             logger.error(f"图片转换格式失败: {str(e)}")
-            return image_data
+            return image_data, None
 
-    def rescale_image(image_data: bytes, scale: float) -> tuple[bytes, tuple[int, int] | None, tuple[int, int] | None]:
+    def rescale_image(
+        image_data: bytes,
+        scale: float,
+    ) -> tuple[bytes, tuple[int, int] | None, tuple[int, int] | None, str | None]:
         """
         缩放图片
         :param image_data: 图片数据
         :param scale: 缩放比例
-        :return: 缩放后的图片数据
+        :return: 缩放后的图片数据、原始尺寸、新尺寸和输出格式
         """
         try:
-            image = Image.open(io.BytesIO(image_data))
+            with Image.open(io.BytesIO(image_data)) as image:
+                # 原始尺寸
+                original_size = (image.width, image.height)
 
-            # 原始尺寸
-            original_size = (image.width, image.height)
+                # 计算新的尺寸，防止为0
+                new_w = max(1, int(original_size[0] * scale))
+                new_h = max(1, int(original_size[1] * scale))
+                new_size = (new_w, new_h)
 
-            # 计算新的尺寸，防止为0
-            new_w = max(1, int(original_size[0] * scale))
-            new_h = max(1, int(original_size[1] * scale))
-            new_size = (new_w, new_h)
+                output_buffer = io.BytesIO()
 
-            output_buffer = io.BytesIO()
-
-            if getattr(image, "is_animated", False):
-                # 动态图片，处理所有帧
-                frames = []
-                new_size = (max(1, new_size[0] // 2), max(1, new_size[1] // 2))  # 动图，缩放尺寸再打折
-                for frame_idx in range(getattr(image, "n_frames", 1)):
-                    image.seek(frame_idx)
-                    new_frame = image.copy()
-                    new_frame = new_frame.resize(new_size, Image.Resampling.LANCZOS)
-                    frames.append(new_frame)
-
-                # 保存到缓冲区
-                frames[0].save(
-                    output_buffer,
-                    format="GIF",
-                    save_all=True,
-                    append_images=frames[1:],
-                    optimize=True,
-                    duration=image.info.get("duration", 100),
-                    loop=image.info.get("loop", 0),
-                )
-            else:
-                # 静态图片，直接缩放保存
-                resized_image = image.resize(new_size, Image.Resampling.LANCZOS)
-                if resized_image.mode in ("RGBA", "LA", "P"):
-                    resized_image = resized_image.convert("RGB")
+                if is_animated_image(image):
+                    # GIF 只取首帧静态图，避免逐帧缩放占住调用线程。
+                    image.seek(0)
+                    resized_image = image.copy().convert("RGB")
+                    resized_image = resized_image.resize(new_size, Image.Resampling.LANCZOS)
+                else:
+                    # 静态图片，直接缩放保存
+                    resized_image = image.resize(new_size, Image.Resampling.LANCZOS)
+                    if resized_image.mode in ("RGBA", "LA", "P"):
+                        resized_image = resized_image.convert("RGB")
                 resized_image.save(output_buffer, format="JPEG", quality=95, optimize=True)
 
-            return output_buffer.getvalue(), original_size, new_size
+            return output_buffer.getvalue(), original_size, new_size, "jpeg"
 
         except Exception as e:
             logger.error(f"图片缩放失败: {str(e)}")
             import traceback
 
             logger.error(traceback.format_exc())
-            return image_data, None, None
+            return image_data, None, None, None
 
-    def compress_base64_image(base64_data: str, target_size: int = 1 * 1024 * 1024) -> str:
+    def compress_base64_image(
+        base64_data: str,
+        image_format: str,
+        target_size: int = 1 * 1024 * 1024,
+    ) -> tuple[str, str]:
+        if len(base64_data) <= target_size:
+            return image_format, base64_data
+
         original_b64_data_size = len(base64_data)  # 计算原始数据大小
 
         image_data = base64.b64decode(base64_data)
 
         # 先尝试转换格式为JPEG
-        image_data = reformat_static_image(image_data)
+        image_data, reformatted_format = reformat_static_image(image_data)
         base64_data = base64.b64encode(image_data).decode("utf-8")
+        active_format = reformatted_format or image_format
         if len(base64_data) <= target_size:
             # 如果转换后小于目标大小，直接返回
             logger.info(f"成功将图片转为JPEG格式，编码后大小: {len(base64_data) / 1024:.1f}KB")
-            return base64_data
+            return active_format, base64_data
 
         # 如果转换后仍然大于目标大小，进行尺寸压缩
         scale = target_size / len(base64_data)
-        image_data, original_size, new_size = rescale_image(image_data, scale)
+        image_data, original_size, new_size, scaled_format = rescale_image(image_data, scale)
         base64_data = base64.b64encode(image_data).decode("utf-8")
+        if scaled_format:
+            active_format = scaled_format
 
         if original_size and new_size:
             logger.info(
@@ -137,7 +137,7 @@ def compress_messages(items: list[ContextItem], img_target_size: int = 1 * 1024 
                 f"压缩前大小: {original_b64_data_size / 1024:.1f}KB, 压缩后大小: {len(base64_data) / 1024:.1f}KB"
             )
 
-        return base64_data
+        return active_format, base64_data
 
     def rebuild_item_with_compressed_images(item: ContextItem) -> ContextItem:
         """重建含图片的消息 Item，并只清除被修改 Item 自身的 replay fragment。"""
@@ -147,18 +147,27 @@ def compress_messages(items: list[ContextItem], img_target_size: int = 1 * 1024 
         if not any(isinstance(part, ContextImagePart) for part in item.parts):
             return item
 
-        compressed_parts = tuple(
-            ContextImagePart(
-                image_format=part.image_format,
-                image_base64=compress_base64_image(part.image_base64, target_size=img_target_size),
+        compressed_parts = []
+        changed = False
+        for part in item.parts:
+            if not isinstance(part, ContextImagePart):
+                compressed_parts.append(part)
+                continue
+            image_format, image_base64 = compress_base64_image(
+                part.image_base64,
+                part.image_format,
+                target_size=img_target_size,
             )
-            if isinstance(part, ContextImagePart)
-            else part
-            for part in item.parts
-        )
+            if image_format == part.image_format and image_base64 == part.image_base64:
+                compressed_parts.append(part)
+                continue
+            compressed_parts.append(ContextImagePart(image_format=image_format, image_base64=image_base64))
+            changed = True
+        if not changed:
+            return item
         if isinstance(item, AssistantMessageItem):
-            return replace(item, parts=compressed_parts, replay=None)
-        return replace(item, parts=compressed_parts)
+            return replace(item, parts=tuple(compressed_parts), replay=None)
+        return replace(item, parts=tuple(compressed_parts))
 
     return [rebuild_item_with_compressed_images(item) for item in items]
 

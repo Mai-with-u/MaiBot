@@ -51,7 +51,8 @@ vi.mock('./GraphVisualization', () => ({
             key={`${edge.source}->${edge.target}`}
             type="button"
             onClick={(event) =>
-              onEdgeClick(event as never, { source: edge.source, target: edge.target })}
+              onEdgeClick(event as never, { source: edge.source, target: edge.target })
+            }
           >
             {`click-edge-${edge.source}-${edge.target}`}
           </button>
@@ -92,19 +93,24 @@ vi.mock('@/components/memory/MemoryDeleteDialog', () => ({
     onExecute?: () => void
     onRestore?: () => void
     onOpenChange?: (open: boolean) => void
-  }) => (
+  }) =>
     open ? (
       <div data-testid="memory-delete-dialog">
         <div>{title}</div>
         <div>{`preview:${preview?.mode ?? 'none'}:${preview?.item_count ?? 0}`}</div>
         <div>{`result:${result?.operation_id ?? 'none'}`}</div>
         {error ? <div>{`delete-error:${error}`}</div> : null}
-        <button type="button" onClick={onExecute}>确认删除</button>
-        <button type="button" onClick={onRestore}>恢复本次删除</button>
-        <button type="button" onClick={() => onOpenChange?.(false)}>关闭删除对话框</button>
+        <button type="button" onClick={onExecute}>
+          确认删除
+        </button>
+        <button type="button" onClick={onRestore}>
+          恢复本次删除
+        </button>
+        <button type="button" onClick={() => onOpenChange?.(false)}>
+          关闭删除对话框
+        </button>
       </div>
-    ) : null
-  ),
+    ) : null,
 }))
 
 vi.mock('@/lib/memory-api', () => ({
@@ -237,8 +243,20 @@ function makeEvidenceGraph() {
       },
     ],
     edges: [
-      { source: 'paragraph:p-1', target: 'entity:alpha', kind: 'mentions', label: '提及', weight: 1 },
-      { source: 'paragraph:p-1', target: 'relation:rel-1', kind: 'supports', label: '支撑', weight: 1 },
+      {
+        source: 'paragraph:p-1',
+        target: 'entity:alpha',
+        kind: 'mentions',
+        label: '提及',
+        weight: 1,
+      },
+      {
+        source: 'paragraph:p-1',
+        target: 'relation:rel-1',
+        kind: 'supports',
+        label: '支撑',
+        weight: 1,
+      },
     ],
     focus_entities: ['alpha'],
   }
@@ -331,7 +349,9 @@ function mockDefaultApis() {
   })
   vi.mocked(memoryApi.getMemoryGraphNodeDetail).mockResolvedValue(makeNodeDetail() as never)
   vi.mocked(memoryApi.getMemoryGraphEdgeDetail).mockResolvedValue(makeEdgeDetail() as never)
-  vi.mocked(memoryApi.getMemoryGraphParagraphDetail).mockResolvedValue(makeParagraphDetail() as never)
+  vi.mocked(memoryApi.getMemoryGraphParagraphDetail).mockResolvedValue(
+    makeParagraphDetail() as never
+  )
   vi.mocked(memoryApi.previewMemoryDelete).mockResolvedValue(makeDeletePreview() as never)
   vi.mocked(memoryApi.executeMemoryDelete).mockResolvedValue(makeDeleteResult() as never)
   vi.mocked(memoryApi.restoreMemoryDelete).mockResolvedValue({ success: true } as never)
@@ -387,9 +407,7 @@ describe('KnowledgeGraphPage 加载与空态', () => {
     expect(screen.getByText(/总节点 2/)).toBeInTheDocument()
     expect(screen.getByText(/总关系 1/)).toBeInTheDocument()
     expect(screen.getByTestId('graph-visualization')).toHaveTextContent('nodes:2,edges:1')
-    expect(toastMock).not.toHaveBeenCalledWith(
-      expect.objectContaining({ title: '图谱已更新' }),
-    )
+    expect(toastMock).not.toHaveBeenCalledWith(expect.objectContaining({ title: '图谱已更新' }))
   })
 
   it('节点或边字段缺失时回退为空数组并展示空图谱', async () => {
@@ -439,12 +457,14 @@ describe('KnowledgeGraphPage 加载与空态', () => {
     await renderLoadedPage()
     await screen.findByTestId('graph-visualization')
 
-    vi.mocked(memoryApi.getMemoryGraph).mockResolvedValueOnce(makeGraphPayload({
-      nodes: [{ id: 'gamma' }],
-      edges: [],
-      total_nodes: 3,
-      total_edges: 1,
-    }) as never)
+    vi.mocked(memoryApi.getMemoryGraph).mockResolvedValueOnce(
+      makeGraphPayload({
+        nodes: [{ id: 'gamma' }],
+        edges: [],
+        total_nodes: 3,
+        total_edges: 1,
+      }) as never
+    )
 
     await user.click(screen.getByRole('button', { name: '刷新图谱' }))
 
@@ -471,12 +491,14 @@ describe('KnowledgeGraphPage 加载与空态', () => {
 
   it('空图谱可前往控制台；自定义 onOpenConsole 时不再导航', async () => {
     const user = userEvent.setup()
-    vi.mocked(memoryApi.getMemoryGraph).mockResolvedValue(makeGraphPayload({
-      nodes: [],
-      edges: [],
-      total_nodes: 0,
-      total_edges: 0,
-    }) as never)
+    vi.mocked(memoryApi.getMemoryGraph).mockResolvedValue(
+      makeGraphPayload({
+        nodes: [],
+        edges: [],
+        total_nodes: 0,
+        total_edges: 0,
+      }) as never
+    )
 
     const onOpenConsole = vi.fn()
     await renderLoadedPage({ onOpenConsole })
@@ -520,9 +542,11 @@ describe('KnowledgeGraphPage 证据空态', () => {
 
   it('已有节点详情但证据图为空时显示刷新证据视图', async () => {
     const user = userEvent.setup()
-    vi.mocked(memoryApi.getMemoryGraphNodeDetail).mockResolvedValue(makeNodeDetail({
-      evidence_graph: { nodes: [], edges: [], focus_entities: [] },
-    }) as never)
+    vi.mocked(memoryApi.getMemoryGraphNodeDetail).mockResolvedValue(
+      makeNodeDetail({
+        evidence_graph: { nodes: [], edges: [], focus_entities: [] },
+      }) as never
+    )
 
     await renderLoadedPage()
     await openNodeDialog(user)
@@ -582,11 +606,13 @@ describe('KnowledgeGraphPage 搜索', () => {
     await renderLoadedPage()
 
     const input = await screen.findByPlaceholderText('搜索实体、关系、hash（后端全库）')
+    const graphLoads = vi.mocked(memoryApi.getMemoryGraph).mock.calls.length
     await user.type(input, 'missing{Enter}')
 
     await waitFor(() => {
       expect(memoryApi.getMemoryGraphSearch).toHaveBeenCalledWith('missing', 50)
     })
+    expect(vi.mocked(memoryApi.getMemoryGraph).mock.calls.length).toBe(graphLoads)
     expect(await screen.findByText('未命中实体或关系。')).toBeInTheDocument()
     expect(toastMock).toHaveBeenCalledWith({
       title: '全库检索完成',
@@ -615,7 +641,7 @@ describe('KnowledgeGraphPage 搜索', () => {
     expect(await screen.findByText('仅当前已加载范围')).toBeInTheDocument()
     expect(screen.getByTestId('graph-visualization')).toHaveTextContent('nodes:2,edges:1')
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '后端检索失败，已回退本地筛选' }),
+      expect.objectContaining({ title: '后端检索失败，已回退本地筛选' })
     )
 
     await user.clear(input)
@@ -634,13 +660,15 @@ describe('KnowledgeGraphPage 搜索', () => {
     await user.click(screen.getByRole('button', { name: '搜索' }))
     await screen.findByText('仅当前已加载范围')
 
-    vi.mocked(memoryApi.getMemoryGraph).mockResolvedValueOnce(makeGraphPayload({
-      nodes: [
-        { id: 'alpha', name: 'Alpha' },
-        { id: 'omega', name: 'Omega' },
-      ],
-      edges: [],
-    }) as never)
+    vi.mocked(memoryApi.getMemoryGraph).mockResolvedValueOnce(
+      makeGraphPayload({
+        nodes: [
+          { id: 'alpha', name: 'Alpha' },
+          { id: 'omega', name: 'Omega' },
+        ],
+        edges: [],
+      }) as never
+    )
     await user.click(screen.getByRole('button', { name: '刷新图谱' }))
 
     await waitFor(() => {
@@ -836,9 +864,11 @@ describe('KnowledgeGraphPage 详情对话框', () => {
 
   it('实体缺少 hash 时不能删除', async () => {
     const user = userEvent.setup()
-    vi.mocked(memoryApi.getMemoryGraphNodeDetail).mockResolvedValue(makeNodeDetail({
-      node: { id: 'alpha', type: 'entity', content: 'Alpha' },
-    }) as never)
+    vi.mocked(memoryApi.getMemoryGraphNodeDetail).mockResolvedValue(
+      makeNodeDetail({
+        node: { id: 'alpha', type: 'entity', content: 'Alpha' },
+      }) as never
+    )
 
     await renderLoadedPage()
     await openNodeDialog(user)
@@ -854,18 +884,20 @@ describe('KnowledgeGraphPage 详情对话框', () => {
 
   it('关系组缺少 hash 时不能删除', async () => {
     const user = userEvent.setup()
-    vi.mocked(memoryApi.getMemoryGraphEdgeDetail).mockResolvedValue(makeEdgeDetail({
-      edge: {
-        source: 'alpha',
-        target: 'beta',
-        weight: 1,
-        predicates: ['关联'],
-        relation_count: 1,
-        evidence_count: 1,
-        relation_hashes: [],
-        label: '关联',
-      },
-    }) as never)
+    vi.mocked(memoryApi.getMemoryGraphEdgeDetail).mockResolvedValue(
+      makeEdgeDetail({
+        edge: {
+          source: 'alpha',
+          target: 'beta',
+          weight: 1,
+          predicates: ['关联'],
+          relation_count: 1,
+          evidence_count: 1,
+          relation_hashes: [],
+          label: '关联',
+        },
+      }) as never
+    )
 
     await renderLoadedPage()
     await openEdgeDialog(user)
@@ -895,7 +927,7 @@ describe('KnowledgeGraphPage 详情对话框', () => {
           entity_hashes: ['entity-1'],
           paragraph_hashes: ['p-1'],
         },
-      }),
+      })
     )
 
     clickDeleteDialogButton('关闭删除对话框')
@@ -913,14 +945,16 @@ describe('KnowledgeGraphPage 详情对话框', () => {
     await user.click(screen.getByLabelText('同时删除支撑段落'))
     await user.click(screen.getByRole('button', { name: '删除此关系组' }))
 
-    expect(await screen.findByTestId('memory-delete-dialog')).toHaveTextContent('delete-error:preview down')
+    expect(await screen.findByTestId('memory-delete-dialog')).toHaveTextContent(
+      'delete-error:preview down'
+    )
     expect(memoryApi.previewMemoryDelete).toHaveBeenCalledWith(
       expect.objectContaining({
         selector: {
           relation_hashes: ['rel-1'],
           paragraph_hashes: ['p-1'],
         },
-      }),
+      })
     )
   })
 })
@@ -1037,9 +1071,11 @@ describe('KnowledgeGraphPage 删除执行与恢复', () => {
 
   it('没有 operation_id 时恢复是空操作', async () => {
     const user = userEvent.setup()
-    vi.mocked(memoryApi.executeMemoryDelete).mockResolvedValue(makeDeleteResult({
-      operation_id: '',
-    }) as never)
+    vi.mocked(memoryApi.executeMemoryDelete).mockResolvedValue(
+      makeDeleteResult({
+        operation_id: '',
+      }) as never
+    )
 
     await renderLoadedPage()
     await openNodeDialog(user)
@@ -1082,11 +1118,13 @@ describe('KnowledgeGraphPage 删除执行与恢复', () => {
     const user = userEvent.setup()
     vi.mocked(memoryApi.executeMemoryDelete)
       .mockRejectedValueOnce('delete boom')
-      .mockResolvedValueOnce(makeDeleteResult({
-        success: false,
-        error: 'still referenced',
-        operation_id: 'del-fail',
-      }) as never)
+      .mockResolvedValueOnce(
+        makeDeleteResult({
+          success: false,
+          error: 'still referenced',
+          operation_id: 'del-fail',
+        }) as never
+      )
 
     await renderLoadedPage()
     await openNodeDialog(user)
@@ -1135,7 +1173,7 @@ describe('KnowledgeGraphPage 删除执行与恢复', () => {
           relation_hashes: ['rel-meta'],
           paragraph_hashes: ['p-x'],
         },
-      }),
+      })
     )
 
     await screen.findByTestId('memory-delete-dialog')
@@ -1143,7 +1181,10 @@ describe('KnowledgeGraphPage 删除执行与恢复', () => {
     await waitFor(() => {
       expect(memoryApi.executeMemoryDelete).toHaveBeenCalled()
     })
-    expect(screen.getByRole('tab', { name: '证据视图', hidden: true })).toHaveAttribute('data-state', 'active')
+    expect(screen.getByRole('tab', { name: '证据视图', hidden: true })).toHaveAttribute(
+      'data-state',
+      'active'
+    )
   })
 })
 
@@ -1182,7 +1223,10 @@ describe('KnowledgeGraphPage 段落定位', () => {
     clickDeleteDialogButton('确认删除')
 
     await waitFor(() => {
-      expect(screen.getByRole('tab', { name: '实体关系图' })).toHaveAttribute('data-state', 'active')
+      expect(screen.getByRole('tab', { name: '实体关系图' })).toHaveAttribute(
+        'data-state',
+        'active'
+      )
     })
     expect(toastMock).toHaveBeenCalledWith({
       title: '已刷新图谱',

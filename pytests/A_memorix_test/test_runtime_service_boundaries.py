@@ -1,6 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 import asyncio
 import threading
@@ -41,7 +41,7 @@ def test_v5_status_skips_relation_removed_after_hash_resolution(monkeypatch: pyt
             _relation_lifecycle_policy=lambda: RelationLifecyclePolicy(),
         ),
     )
-    service = MemoryV5AdminService(kernel)
+    service = MemoryV5AdminService(cast(SDKMemoryKernel, kernel))
     monkeypatch.setattr(service, "_resolve_relation_hashes", lambda target: ["removed-relation"])
     monkeypatch.setattr(service, "_resolve_deleted_relation_hashes", lambda target: [])
 
@@ -315,7 +315,7 @@ async def test_kernel_service_compat_methods_remain_instance_patchable(
 @pytest.mark.asyncio
 async def test_search_memory_uses_kernel_patched_chat_scope_execution(monkeypatch: pytest.MonkeyPatch) -> None:
     kernel = SDKMemoryKernel(plugin_root=Path.cwd(), config={})
-    kernel.retriever = object()
+    monkeypatch.setattr(kernel, "retriever", object())
     kernel.episode_retriever = object()  # type: ignore[assignment]
     kernel.aggregate_query_service = object()  # type: ignore[assignment]
     captured: dict[str, Any] = {}
@@ -413,7 +413,7 @@ def test_runtime_config_service_builds_runtime_bundle_from_kernel_state(
     kernel.graph_vector_store = object()  # type: ignore[assignment]
     kernel.graph_store = object()  # type: ignore[assignment]
     kernel.metadata_store = object()  # type: ignore[assignment]
-    kernel.embedding_manager = object()
+    monkeypatch.setattr(kernel, "embedding_manager", object())
     kernel.sparse_index = object()  # type: ignore[assignment]
     kernel.relation_write_service = object()  # type: ignore[assignment]
 
@@ -1122,7 +1122,7 @@ def test_runtime_dependency_refresh_relation_write_uses_kernel_patched_boundarie
     kernel.metadata_store = object()  # type: ignore[assignment]
     kernel.graph_store = object()  # type: ignore[assignment]
     kernel.vector_store = object()  # type: ignore[assignment]
-    kernel.embedding_manager = object()
+    monkeypatch.setattr(kernel, "embedding_manager", object())
     graph_vector_store = object()
     captured: dict[str, Any] = {}
     calls: list[str] = []
@@ -1205,9 +1205,9 @@ def test_runtime_dependency_refresh_dependents_uses_kernel_patched_factories(
     kernel.vector_store = object()  # type: ignore[assignment]
     kernel.paragraph_vector_store = object()  # type: ignore[assignment]
     kernel.graph_vector_store = object()  # type: ignore[assignment]
-    kernel.embedding_manager = object()
+    monkeypatch.setattr(kernel, "embedding_manager", object())
     kernel.sparse_index = object()  # type: ignore[assignment]
-    kernel.retriever = object()
+    monkeypatch.setattr(kernel, "retriever", object())
     runtime_config = {"runtime": "patched"}
     events: list[tuple[str, dict[str, Any]]] = []
 
@@ -1242,7 +1242,9 @@ def test_runtime_dependency_refresh_dependents_uses_kernel_patched_factories(
     assert events[5][1]["plugin_config"] is runtime_config
     assert events[6][1]["facade"] is kernel._runtime_facade
     assert events[7][1]["facade"] is kernel._runtime_facade
-    assert events[7][1]["import_write_blocked_provider"] == kernel.import_task_manager.is_write_blocked
+    import_task_manager = kernel.import_task_manager
+    assert import_task_manager is not None
+    assert events[7][1]["import_write_blocked_provider"] == import_task_manager.is_write_blocked
 
 
 @pytest.mark.asyncio
@@ -1250,6 +1252,8 @@ async def test_ingest_service_uses_kernel_patched_write_boundaries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class FakeMetadataStore:
+        paragraph: Dict[str, Any]
+
         def get_db_path(self) -> Path:
             return Path(f"ingest-boundary-{id(self)}.db")
 
@@ -1291,7 +1295,7 @@ async def test_ingest_service_uses_kernel_patched_write_boundaries(
     kernel.metadata_store = FakeMetadataStore()  # type: ignore[assignment]
     kernel.vector_store = FakeVectorStore()  # type: ignore[assignment]
     kernel.graph_store = object()  # type: ignore[assignment]
-    kernel.embedding_manager = FakeEmbeddingManager()
+    monkeypatch.setattr(kernel, "embedding_manager", FakeEmbeddingManager())
     kernel.relation_write_service = object()  # type: ignore[assignment]
     original_write = kernel._write_paragraph_vector_or_enqueue
     original_entity = kernel._ensure_entity_vector
@@ -1339,8 +1343,10 @@ async def test_ingest_service_uses_kernel_patched_write_boundaries(
         {"hash": f"entity:{hex_entity_name}:paragraph-1", "name": hex_entity_name},
         {"hash": "entity:Alice 显示名:paragraph-1", "name": "Alice 显示名"},
     ]
-    assert kernel.metadata_store.paragraph["metadata"]["person_ids"] == ["person-internal-id"]
-    assert kernel.metadata_store.paragraph["metadata"]["participants"] == ["Alice 显示名"]
+    metadata_store = kernel.metadata_store
+    assert isinstance(metadata_store, FakeMetadataStore)
+    assert metadata_store.paragraph["metadata"]["person_ids"] == ["person-internal-id"]
+    assert metadata_store.paragraph["metadata"]["participants"] == ["Alice 显示名"]
 
 
 @pytest.mark.asyncio
@@ -1450,7 +1456,9 @@ async def test_v5_admin_uses_kernel_patched_relation_action_boundary(
     assert result["detail"] == "kernel-patched"
     assert resolve_calls == ["Alice"]
     assert action_calls == [{"action": "weaken", "hashes": ["relation-1"], "strength": 2.0}]
-    assert kernel.metadata_store.operations == [
+    metadata_store = kernel.metadata_store
+    assert isinstance(metadata_store, FakeMetadataStore)
+    assert metadata_store.operations == [
         {
             "action": "weaken",
             "target": "Alice",
@@ -1757,7 +1765,9 @@ async def test_rebuild_episodes_for_sources_enqueues_and_uses_source_worker(
     assert result["items"] == [{"source": "source-ok", "episode_count": 2}]
     assert result["failures"] == [{"source": "source-fail", "error": "rebuild failed"}]
     assert result["sources"] == ["source-ok", "source-fail"]
-    assert kernel.metadata_store.enqueued == [
+    metadata_store = kernel.metadata_store
+    assert isinstance(metadata_store, FakeMetadataStore)
+    assert metadata_store.enqueued == [
         {"source": "source-ok", "reason": "episode_admin_rebuild", "debounce_seconds": 0.0},
         {"source": "source-fail", "reason": "episode_admin_rebuild", "debounce_seconds": 0.0},
     ]

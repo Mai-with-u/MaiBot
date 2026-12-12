@@ -1,12 +1,15 @@
 from types import SimpleNamespace
+from typing import Optional, cast
 from unittest.mock import AsyncMock
 
 import asyncio
 import json
 
 import pytest
+from watchfiles import Change
 
 from src.config.file_watcher import FileChange
+from src.plugin_runtime.host.supervisor import PluginSupervisor
 from src.plugin_runtime.integration import PluginRuntimeManager
 from src.plugin_runtime.host.status_badges import RuntimeStatusBadges
 from src.plugin_runtime.plugin_catalog import PluginCatalogEntry
@@ -86,8 +89,8 @@ async def test_snapshot_only_marks_plugins_in_their_loading_supervisor(tmp_path,
     core = SimpleNamespace(group_name="builtin", is_loading=True, startup_load_status="loading", startup_load_reason="")
     extension.runtime_status_badges = RuntimeStatusBadges(lambda: None)
     core.runtime_status_badges = RuntimeStatusBadges(lambda: None)
-    manager._builtin_supervisor = core
-    manager._third_party_supervisor = extension
+    manager._builtin_supervisor = cast(Optional[PluginSupervisor], core)
+    manager._third_party_supervisor = cast(Optional[PluginSupervisor], extension)
     manager._plugin_catalog._entries = {
         tmp_path / name: PluginCatalogEntry(f"demo.{name}", tmp_path / name, {"plugin_type": name}, False, True, "", None)
         for name in ("extension", "adapter")
@@ -150,10 +153,12 @@ async def test_file_callback_returns_before_slow_plugin_work(tmp_path, monkeypat
 
     monkeypatch.setattr(manager, "apply_plugin_config", apply)
     await asyncio.wait_for(manager._handle_plugin_config_changes(
-        "demo", [FileChange(change_type=2, path=tmp_path / "config.toml")],
+        "demo", [FileChange(change_type=Change.modified, path=tmp_path / "config.toml")],
     ), timeout=0.01)
     assert not completed.is_set()
-    await manager._plugin_change_task
+    change_task = manager._plugin_change_task
+    assert change_task is not None
+    await change_task
     assert completed.is_set()
 
 

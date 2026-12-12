@@ -1,13 +1,15 @@
 """数据库服务模块。"""
 
-import json
-import time
-import traceback
 from datetime import date, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Optional, cast
 
-from sqlalchemy import delete, func
+import asyncio
+import json
+import time
+import traceback
+
+from sqlalchemy import delete, func, update
 from sqlmodel import SQLModel, select
 
 from src.common.database.database import get_db_session
@@ -71,7 +73,7 @@ def _apply_order_by(statement: Any, model_class: type[SQLModel], order_by: Optio
     return statement.order_by(*clauses)
 
 
-async def db_save(
+def _db_save_sync(
     model_class: type[SQLModel],
     data: dict[str, Any],
     key_field: Optional[str] = None,
@@ -101,7 +103,16 @@ async def db_save(
         return None
 
 
-async def db_get(
+async def db_save(
+    model_class: type[SQLModel],
+    data: dict[str, Any],
+    key_field: Optional[str] = None,
+    key_value: Optional[Any] = None,
+) -> Optional[dict[str, Any]]:
+    return await asyncio.to_thread(_db_save_sync, model_class, data, key_field, key_value)
+
+
+def _db_get_sync(
     model_class: type[SQLModel],
     filters: Optional[dict[str, Any]] = None,
     limit: Optional[int] = None,
@@ -127,26 +138,39 @@ async def db_get(
         return None if single_result else []
 
 
-async def db_update(model_class: type[SQLModel], data: dict[str, Any], filters: Optional[dict[str, Any]] = None) -> int:
+async def db_get(
+    model_class: type[SQLModel],
+    filters: Optional[dict[str, Any]] = None,
+    limit: Optional[int] = None,
+    order_by: Optional[str | list[str]] = None,
+    single_result: bool = False,
+) -> Optional[dict[str, Any]] | list[dict[str, Any]]:
+    return await asyncio.to_thread(_db_get_sync, model_class, filters, limit, order_by, single_result)
+
+
+def _db_update_sync(model_class: type[SQLModel], data: dict[str, Any], filters: Optional[dict[str, Any]] = None) -> int:
     try:
         with get_db_session() as session:
-            statement = select(model_class)
+            for field_name in data:
+                _get_model_field(model_class, field_name)
+            statement = update(model_class)
             if conditions := _build_filters(model_class, filters):
                 statement = statement.where(*conditions)
-            records = session.exec(cast(Any, statement)).all()
-            for record in records:
-                for field_name, value in data.items():
-                    _get_model_field(model_class, field_name)
-                    setattr(record, field_name, value)
-                session.add(record)
-            return len(records)
+            if not data:
+                return 0
+            result = session.exec(statement.values(**data))
+            return int(result.rowcount or 0)
     except Exception as e:
         logger.error(f"[DatabaseService] 更新数据库记录出错: {e}")
         traceback.print_exc()
         return 0
 
 
-async def db_delete(model_class: type[SQLModel], filters: Optional[dict[str, Any]] = None) -> int:
+async def db_update(model_class: type[SQLModel], data: dict[str, Any], filters: Optional[dict[str, Any]] = None) -> int:
+    return await asyncio.to_thread(_db_update_sync, model_class, data, filters)
+
+
+def _db_delete_sync(model_class: type[SQLModel], filters: Optional[dict[str, Any]] = None) -> int:
     try:
         with get_db_session() as session:
             statement = delete(model_class)
@@ -160,7 +184,11 @@ async def db_delete(model_class: type[SQLModel], filters: Optional[dict[str, Any
         return 0
 
 
-async def db_count(model_class: type[SQLModel], filters: Optional[dict[str, Any]] = None) -> int:
+async def db_delete(model_class: type[SQLModel], filters: Optional[dict[str, Any]] = None) -> int:
+    return await asyncio.to_thread(_db_delete_sync, model_class, filters)
+
+
+def _db_count_sync(model_class: type[SQLModel], filters: Optional[dict[str, Any]] = None) -> int:
     try:
         with get_db_session(auto_commit=False) as session:
             statement = select(func.count()).select_from(model_class)
@@ -172,6 +200,10 @@ async def db_count(model_class: type[SQLModel], filters: Optional[dict[str, Any]
         logger.error(f"[DatabaseService] 统计数据库记录出错: {e}")
         traceback.print_exc()
         return 0
+
+
+async def db_count(model_class: type[SQLModel], filters: Optional[dict[str, Any]] = None) -> int:
+    return await asyncio.to_thread(_db_count_sync, model_class, filters)
 
 
 async def store_tool_info(

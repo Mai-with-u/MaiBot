@@ -1,6 +1,6 @@
-"use client"
+'use client'
 
-import { useState } from "react"
+import { useState } from 'react'
 import {
   Dialog,
   DialogContent,
@@ -8,9 +8,9 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-} from "@/components/ui/dialog"
-import { Button } from "@/components/ui/button"
-import { KeyValueEditor } from "@/components/ui/key-value-editor"
+} from '@/components/ui/dialog'
+import { Button } from '@/components/ui/button'
+import { KeyValueEditor } from '@/components/ui/key-value-editor'
 
 interface ExtraParamsDialogProps {
   open: boolean
@@ -63,15 +63,13 @@ export function ExtraParamsDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-w-3xl h-[70vh] flex flex-col">
+      <DialogContent className="flex h-[70vh] max-w-3xl flex-col">
         <DialogHeader>
           <DialogTitle>编辑额外参数</DialogTitle>
-          <DialogDescription>
-            配置模型调用时的额外参数，支持嵌套对象和数组
-          </DialogDescription>
+          <DialogDescription>配置模型调用时的额外参数，支持嵌套对象和数组</DialogDescription>
         </DialogHeader>
 
-        <div className="flex-1 overflow-hidden min-h-0">
+        <div className="min-h-0 flex-1 overflow-hidden">
           <KeyValueEditor
             value={editingValue}
             onChange={setEditingValue}
@@ -81,7 +79,7 @@ export function ExtraParamsDialog({
         </div>
 
         {validationError && (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="text-destructive text-sm">
             {validationError}
           </p>
         )}
@@ -90,7 +88,9 @@ export function ExtraParamsDialog({
           <Button variant="outline" onClick={handleCancel}>
             取消
           </Button>
-          <Button onClick={handleSave} disabled={Boolean(validationError)}>保存</Button>
+          <Button onClick={handleSave} disabled={Boolean(validationError)}>
+            保存
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

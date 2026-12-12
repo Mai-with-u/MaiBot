@@ -26,7 +26,7 @@ interface SurveyResultsProps {
 export function SurveyResults({
   config,
   showUserSubmissions = true,
-  className
+  className,
 }: SurveyResultsProps) {
   const [stats, setStats] = useState<SurveyStats | null>(null)
   const [userSubmissions, setUserSubmissions] = useState<StoredSubmission[]>([])
@@ -64,9 +64,9 @@ export function SurveyResults({
 
   if (isLoading) {
     return (
-      <Card className={cn("w-full max-w-3xl mx-auto", className)}>
-        <CardContent className="py-12 flex items-center justify-center">
-          <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+      <Card className={cn('mx-auto w-full max-w-3xl', className)}>
+        <CardContent className="flex items-center justify-center py-12">
+          <Loader2 className="text-muted-foreground h-6 w-6 animate-spin" />
         </CardContent>
       </Card>
     )
@@ -74,59 +74,50 @@ export function SurveyResults({
 
   if (error) {
     return (
-      <Card className={cn("w-full max-w-3xl mx-auto", className)}>
-        <CardContent className="py-12 text-center text-muted-foreground">
-          {error}
-        </CardContent>
+      <Card className={cn('mx-auto w-full max-w-3xl', className)}>
+        <CardContent className="text-muted-foreground py-12 text-center">{error}</CardContent>
       </Card>
     )
   }
 
   return (
-    <Card className={cn("w-full max-w-3xl mx-auto", className)}>
+    <Card className={cn('mx-auto w-full max-w-3xl', className)}>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <BarChart3 className="h-5 w-5" />
           {config.title} - 统计结果
         </CardTitle>
-        {config.description && (
-          <CardDescription>{config.description}</CardDescription>
-        )}
+        {config.description && <CardDescription>{config.description}</CardDescription>}
       </CardHeader>
 
       <CardContent>
         {/* 概览统计 */}
-        <div className="grid grid-cols-3 gap-4 mb-6">
-          <div className="p-4 rounded-lg bg-muted/50 text-center">
-            <div className="flex items-center justify-center gap-2 text-muted-foreground mb-1">
+        <div className="mb-6 grid grid-cols-3 gap-4">
+          <div className="bg-muted/50 rounded-lg p-4 text-center">
+            <div className="text-muted-foreground mb-1 flex items-center justify-center gap-2">
               <FileText className="h-4 w-4" />
               <span className="text-sm">总提交数</span>
             </div>
-            <div className="text-2xl font-bold">
-              {stats?.totalSubmissions || 0}
-            </div>
+            <div className="text-2xl font-bold">{stats?.totalSubmissions || 0}</div>
           </div>
-          
-          <div className="p-4 rounded-lg bg-muted/50 text-center">
-            <div className="flex items-center justify-center gap-2 text-muted-foreground mb-1">
+
+          <div className="bg-muted/50 rounded-lg p-4 text-center">
+            <div className="text-muted-foreground mb-1 flex items-center justify-center gap-2">
               <Users className="h-4 w-4" />
               <span className="text-sm">独立用户</span>
             </div>
-            <div className="text-2xl font-bold">
-              {stats?.uniqueUsers || 0}
-            </div>
+            <div className="text-2xl font-bold">{stats?.uniqueUsers || 0}</div>
           </div>
-          
-          <div className="p-4 rounded-lg bg-muted/50 text-center">
-            <div className="flex items-center justify-center gap-2 text-muted-foreground mb-1">
+
+          <div className="bg-muted/50 rounded-lg p-4 text-center">
+            <div className="text-muted-foreground mb-1 flex items-center justify-center gap-2">
               <Clock className="h-4 w-4" />
               <span className="text-sm">最后提交</span>
             </div>
             <div className="text-sm font-medium">
               {stats?.lastSubmissionAt
                 ? new Date(stats.lastSubmissionAt).toLocaleDateString()
-                : '-'
-              }
+                : '-'}
             </div>
           </div>
         </div>
@@ -134,9 +125,7 @@ export function SurveyResults({
         <Tabs defaultValue="stats" className="w-full">
           <TabsList className="grid w-full grid-cols-2">
             <TabsTrigger value="stats">问题统计</TabsTrigger>
-            {showUserSubmissions && (
-              <TabsTrigger value="submissions">我的提交</TabsTrigger>
-            )}
+            {showUserSubmissions && <TabsTrigger value="submissions">我的提交</TabsTrigger>}
           </TabsList>
 
           <TabsContent value="stats" className="mt-4">
@@ -144,29 +133,26 @@ export function SurveyResults({
               <div className="space-y-6 pr-4">
                 {config.questions.map((question, index) => {
                   const qStats = stats?.questionStats[question.id]
-                  
+
                   return (
-                    <div key={question.id} className="p-4 rounded-lg border">
-                      <div className="text-xs text-muted-foreground mb-1">
-                        问题 {index + 1}
-                      </div>
-                      <div className="font-medium mb-3">{question.title}</div>
-                      
+                    <div key={question.id} className="rounded-lg border p-4">
+                      <div className="text-muted-foreground mb-1 text-xs">问题 {index + 1}</div>
+                      <div className="mb-3 font-medium">{question.title}</div>
+
                       {qStats ? (
                         <div className="space-y-2">
-                          <div className="text-sm text-muted-foreground">
+                          <div className="text-muted-foreground text-sm">
                             回答人数：{qStats.answered}
                           </div>
-                          
+
                           {/* 选择题统计 */}
                           {qStats.optionCounts && question.options && (
                             <div className="space-y-2">
-                              {question.options.map(option => {
+                              {question.options.map((option) => {
                                 const count = qStats.optionCounts?.[option.value] || 0
-                                const percentage = qStats.answered > 0
-                                  ? (count / qStats.answered) * 100
-                                  : 0
-                                
+                                const percentage =
+                                  qStats.answered > 0 ? (count / qStats.answered) * 100 : 0
+
                                 return (
                                   <div key={option.id} className="space-y-1">
                                     <div className="flex justify-between text-sm">
@@ -181,28 +167,24 @@ export function SurveyResults({
                               })}
                             </div>
                           )}
-                          
+
                           {/* 评分/量表统计 */}
                           {qStats.average !== undefined && (
                             <div className="flex items-center gap-2">
                               <Star className="h-4 w-4 text-yellow-400" />
-                              <span className="text-sm">
-                                平均分：{qStats.average.toFixed(2)}
-                              </span>
+                              <span className="text-sm">平均分：{qStats.average.toFixed(2)}</span>
                             </div>
                           )}
-                          
+
                           {/* 文本答案样本 */}
                           {qStats.sampleAnswers && qStats.sampleAnswers.length > 0 && (
                             <div className="space-y-2">
-                              <div className="text-sm text-muted-foreground">
-                                部分回答：
-                              </div>
+                              <div className="text-muted-foreground text-sm">部分回答：</div>
                               <div className="space-y-1">
                                 {qStats.sampleAnswers.map((answer, i) => (
                                   <div
                                     key={i}
-                                    className="text-sm p-2 bg-muted/50 rounded text-muted-foreground"
+                                    className="bg-muted/50 text-muted-foreground rounded p-2 text-sm"
                                   >
                                     "{answer}"
                                   </div>
@@ -212,9 +194,7 @@ export function SurveyResults({
                           )}
                         </div>
                       ) : (
-                        <div className="text-sm text-muted-foreground">
-                          暂无数据
-                        </div>
+                        <div className="text-muted-foreground text-sm">暂无数据</div>
                       )}
                     </div>
                   )
@@ -227,52 +207,46 @@ export function SurveyResults({
             <TabsContent value="submissions" className="mt-4">
               <ScrollArea className="max-h-[60vh]">
                 {userSubmissions.length === 0 ? (
-                  <div className="py-8 text-center text-muted-foreground">
+                  <div className="text-muted-foreground py-8 text-center">
                     你还没有提交过这份问卷
                   </div>
                 ) : (
                   <div className="space-y-4 pr-4">
                     {userSubmissions.map((submission) => (
-                      <div key={submission.id} className="p-4 rounded-lg border">
-                        <div className="flex items-center justify-between mb-3">
+                      <div key={submission.id} className="rounded-lg border p-4">
+                        <div className="mb-3 flex items-center justify-between">
                           <Badge variant="outline">
                             {new Date(submission.submittedAt).toLocaleString()}
                           </Badge>
-                          <span className="text-xs text-muted-foreground">
-                            ID: {submission.id}
-                          </span>
+                          <span className="text-muted-foreground text-xs">ID: {submission.id}</span>
                         </div>
-                        
+
                         <div className="space-y-2">
                           {submission.answers.map((answer) => {
                             const question = config.questions.find(
-                              q => q.id === answer.questionId
+                              (q) => q.id === answer.questionId
                             )
-                            
+
                             if (!question) return null
-                            
+
                             // 格式化答案显示
                             let displayValue: string
                             if (Array.isArray(answer.value)) {
-                              const labels = answer.value.map(v => {
-                                const opt = question.options?.find(o => o.value === v)
+                              const labels = answer.value.map((v) => {
+                                const opt = question.options?.find((o) => o.value === v)
                                 return opt?.label || v
                               })
                               displayValue = labels.join('、')
                             } else if (typeof answer.value === 'number') {
                               displayValue = answer.value.toString()
                             } else {
-                              const opt = question.options?.find(
-                                o => o.value === answer.value
-                              )
+                              const opt = question.options?.find((o) => o.value === answer.value)
                               displayValue = opt?.label || answer.value
                             }
-                            
+
                             return (
                               <div key={answer.questionId} className="text-sm">
-                                <span className="text-muted-foreground">
-                                  {question.title}：
-                                </span>
+                                <span className="text-muted-foreground">{question.title}：</span>
                                 <span>{displayValue}</span>
                               </div>
                             )

@@ -6,11 +6,16 @@ import { useTranslation } from 'react-i18next'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Board, BoardRule } from '@/components/ui/board'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Skeleton } from '@/components/ui/skeleton'
 import '@/styles/statistics.css'
 
 import { ActivitySection } from './sections/ActivitySection'
-import { DetailSection, type DetailDimension, type DetailFilterRequest } from './sections/DetailSection'
+import {
+  DetailSection,
+  type DetailDimension,
+  type DetailFilterRequest,
+} from './sections/DetailSection'
 import { DistributionSection } from './sections/DistributionSection'
 import { OverviewSection } from './sections/OverviewSection'
 import { ReliabilitySection } from './sections/ReliabilitySection'
@@ -43,12 +48,23 @@ interface StatisticsPageProps {
   toolbarVisible?: boolean
 }
 
-export function StatisticsPage({ embedded = false, toolbarContainerId, toolbarVisible = true }: StatisticsPageProps = {}) {
+export function StatisticsPage({
+  embedded = false,
+  toolbarContainerId,
+  toolbarVisible = true,
+}: StatisticsPageProps = {}) {
   const { t, i18n } = useTranslation()
   const [toolbarRoot, setToolbarRoot] = useState<HTMLElement | null>(null)
 
   useEffect(() => {
-    setToolbarRoot(embedded && toolbarContainerId ? document.getElementById(toolbarContainerId) : null)
+    let active = true
+    const root = embedded && toolbarContainerId ? document.getElementById(toolbarContainerId) : null
+    queueMicrotask(() => {
+      if (active) setToolbarRoot(root)
+    })
+    return () => {
+      active = false
+    }
   }, [embedded, toolbarContainerId])
   const locale = i18n.resolvedLanguage || i18n.language
   const { data, error, loading, refresh } = useDetailedStatistics()
@@ -71,7 +87,13 @@ export function StatisticsPage({ embedded = false, toolbarContainerId, toolbarVi
     </span>
   )
   const refreshButton = (
-    <Button type="button" variant="outline" size="sm" onClick={() => void refresh()} disabled={loading}>
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      onClick={() => void refresh()}
+      disabled={loading}
+    >
       <RefreshCw className={loading ? 'animate-spin' : undefined} />
       {t('statisticsPage.actions.refresh')}
     </Button>
@@ -119,32 +141,42 @@ export function StatisticsPage({ embedded = false, toolbarContainerId, toolbarVi
         ) : data && period ? (
           <Board sections>
             <BoardRule code="PERIOD">
-              <span data-board-label="true">{t('statisticsPage.sections.period')}</span>
-              <span data-board-label="true" className="max-md:hidden">
+              <span data-board-label="true" className="shrink-0 whitespace-nowrap">
+                {t('statisticsPage.sections.period')}
+              </span>
+              <span data-board-label="true" className="shrink-0 whitespace-nowrap max-xl:hidden">
                 {t('statisticsPage.periodRange', {
                   start: formatDateTime(period.start_time, locale),
                   end: formatDateTime(period.end_time, locale),
                 })}
               </span>
-              <OptionSwitch
-                label={t('statisticsPage.sections.period')}
-                value={period.key}
-                onChange={setPeriodKey}
-                options={periods.map((item) => ({
-                  value: item.key,
-                  label: PERIOD_CODES[item.key] ?? item.key,
-                  ariaLabel: t(`statisticsPage.periods.${item.key}`),
-                }))}
-              />
-              <label className="flex items-center gap-1.5 text-xs">
-                <input
-                  type="checkbox"
-                  checked={compare}
-                  disabled={!period.previous_summary}
-                  onChange={(event) => setCompare(event.target.checked)}
+              <div className="flex max-w-full min-w-0 items-center gap-2 max-sm:flex-wrap">
+                <OptionSwitch
+                  label={t('statisticsPage.sections.period')}
+                  value={period.key}
+                  onChange={setPeriodKey}
+                  className="max-w-full min-w-0"
+                  options={periods.map((item) => ({
+                    value: item.key,
+                    label: PERIOD_CODES[item.key] ?? item.key,
+                    ariaLabel: t(`statisticsPage.periods.${item.key}`),
+                  }))}
                 />
-                {t('statisticsPage.actions.compare')}
-              </label>
+                <label
+                  htmlFor="stats-compare-previous"
+                  data-stats-toggle-pill="true"
+                  className="border-border/70 bg-muted/45 text-foreground hover:bg-muted/75 inline-flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-colors has-[:disabled]:pointer-events-none has-[:disabled]:opacity-50"
+                >
+                  <Checkbox
+                    id="stats-compare-previous"
+                    size="sm"
+                    checked={compare}
+                    disabled={!period.previous_summary}
+                    onCheckedChange={(checked) => setCompare(checked === true)}
+                  />
+                  <span>{t('statisticsPage.actions.compare')}</span>
+                </label>
+              </div>
             </BoardRule>
             <OverviewSection
               period={period}

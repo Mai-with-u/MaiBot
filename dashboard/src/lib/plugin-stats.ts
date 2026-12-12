@@ -34,7 +34,9 @@ export interface PluginStatsData {
 export type PluginStatsStatus = 'loading' | 'ready' | 'error'
 
 /** 批量读取官方统计；信息源和下载源不参与这个请求。 */
-export async function getPluginStatsSummary(forceRefresh = false): Promise<Record<string, PluginStatsData>> {
+export async function getPluginStatsSummary(
+  forceRefresh = false
+): Promise<Record<string, PluginStatsData>> {
   const result = await backendApi.get<{ stats: Record<string, PluginStatsData> }>(
     `${MARKET_API_BASE_URL}/stats/summary`,
     { query: { force_refresh: forceRefresh }, errorMessage: '加载插件统计失败' }

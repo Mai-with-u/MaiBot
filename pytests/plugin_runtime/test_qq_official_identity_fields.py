@@ -1,13 +1,21 @@
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, cast
 from unittest.mock import AsyncMock, Mock
+
+from maibot_sdk.context import PluginContext
 
 import pytest
 
 from src.plugins.built_in.qq_official_adapter.codec import decode_message
 from src.plugins.built_in.qq_official_adapter.plugin import QQOfficialAdapterPlugin
 from src.plugins.built_in.qq_official_adapter.settings import AdapterSettings
+
+
+def _settings(adapter: QQOfficialAdapterPlugin) -> AdapterSettings:
+    config = adapter.config
+    assert isinstance(config, AdapterSettings)
+    return config
 
 
 def payload(group: bool = True) -> Dict[str, Any]:
@@ -65,7 +73,8 @@ def test_missing_and_explicitly_empty_identity_fields_are_distinct() -> None:
     assert info["additional_config"]["qq_official_author_union_openid"] == "union-user"
     assert "qq_official_union_group_openid" not in info["additional_config"]
 
-    data["author"].update(member_nickname="", bot=False)
+    author = cast(Dict[str, Any], data["author"])
+    author.update(member_nickname="", bot=False)
     message, _, _ = decode_message("GROUP_MESSAGE_CREATE", data, "bot")
     info = message["message_info"]
     assert info["user_info"]["user_cardname"] is None
@@ -96,7 +105,7 @@ def test_mentions_use_group_card_and_preserve_platform_fields() -> None:
 async def test_message_avatar_is_available_under_openid_and_mapped_id(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter = QQOfficialAdapterPlugin()
     adapter._plugin_config_instance = AdapterSettings()
-    adapter.config.qq_official.app_id = "app-1"
+    _settings(adapter).qq_official.app_id = "app-1"
     message, _, _ = decode_message(
         "GROUP_MESSAGE_CREATE", payload(), "bot", id_map={"user": {"user-openid": "456"}},
     )
@@ -106,9 +115,9 @@ async def test_message_avatar_is_available_under_openid_and_mapped_id(monkeypatc
         result = await adapter.api_get_avatar("qq", target)
         assert result["url"] == "https://thirdqq.qlogo.cn/avatar"
         assert result["expires_in"] == 86400
-    adapter.config.qq_official.app_id = "app-2"
+    _settings(adapter).qq_official.app_id = "app-2"
     assert (await adapter.api_get_avatar("qq", "user-openid"))["url"] != "https://thirdqq.qlogo.cn/avatar"
-    adapter.config.qq_official.app_id = "app-1"
+    _settings(adapter).qq_official.app_id = "app-1"
     monkeypatch.setattr("src.plugins.built_in.qq_official_adapter.plugin.time.time", lambda: 86501.0)
     assert (await adapter.api_get_avatar("qq", "user-openid"))["url"] != "https://thirdqq.qlogo.cn/avatar"
 
@@ -118,8 +127,8 @@ async def test_message_avatar_is_available_under_openid_and_mapped_id(monkeypatc
 async def test_official_names_take_priority_over_silent_profiles(official_fields: str, tmp_path: Path) -> None:
     adapter = QQOfficialAdapterPlugin()
     adapter._plugin_config_instance = AdapterSettings()
-    adapter.config.qq_official.silent_user_sync = True
-    adapter.config.qq_official.unified_account_id = "999"
+    _settings(adapter).qq_official.silent_user_sync = True
+    _settings(adapter).qq_official.unified_account_id = "999"
     adapter._id_map = {"group": {"group-openid": "123"}, "user": {"user-openid": "456"}}
     adapter._identity_sync = Mock(profiles={}, candidates={})
     adapter._identity_sync.get_profile.return_value = SimpleNamespace(
@@ -128,8 +137,10 @@ async def test_official_names_take_priority_over_silent_profiles(official_fields
     adapter._build_attachments = AsyncMock(return_value=([], [], False, False))
     adapter._get_group_name = AsyncMock(return_value="群名")
     gateway = SimpleNamespace(route_message=AsyncMock(return_value=True))
-    adapter._set_context(SimpleNamespace(logger=Mock(), gateway=gateway, paths=SimpleNamespace(data_dir=tmp_path)))
-    adapter.config.qq_official.app_id = "app"
+    adapter._set_context(cast(PluginContext, SimpleNamespace(
+        logger=Mock(), gateway=gateway, paths=SimpleNamespace(data_dir=tmp_path),
+    )))
+    _settings(adapter).qq_official.app_id = "app"
     adapter._ready = True
     adapter._inbound_ready.set()
     data = payload()

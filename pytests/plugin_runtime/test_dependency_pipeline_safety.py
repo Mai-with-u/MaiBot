@@ -219,7 +219,7 @@ async def test_transitive_dependency_preserves_installed_package(
         pytest.skip("离线解析集成测试需要 uv")
 
     environment = tmp_path / "env"
-    venv.EnvBuilder(with_pip=False).create(environment)
+    venv.EnvBuilder(with_pip=False, symlinks=(sys.platform != "win32")).create(environment)
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     host_wheel = _wheel(tmp_path, "safety_host_lib", "13.0.0")
     _wheel(tmp_path, "safety_host_lib", "12.0.0")

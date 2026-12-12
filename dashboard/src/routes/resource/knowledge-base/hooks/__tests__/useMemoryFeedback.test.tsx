@@ -40,7 +40,7 @@ function deferred<T>() {
 }
 
 function makeSummary(
-  overrides: Partial<MemoryFeedbackCorrectionSummaryPayload> = {},
+  overrides: Partial<MemoryFeedbackCorrectionSummaryPayload> = {}
 ): MemoryFeedbackCorrectionSummaryPayload {
   return {
     task_id: 1,
@@ -58,7 +58,7 @@ function makeSummary(
 }
 
 function makeDetail(
-  overrides: Partial<MemoryFeedbackCorrectionDetailTaskPayload> = {},
+  overrides: Partial<MemoryFeedbackCorrectionDetailTaskPayload> = {}
 ): MemoryFeedbackCorrectionDetailTaskPayload {
   return {
     ...makeSummary(),
@@ -87,7 +87,7 @@ function renderFeedback(options: Partial<UseMemoryFeedbackOptions> = {}) {
 
 async function waitForSelectedTask(
   result: { current: { selectedFeedbackCorrection: { task_id: number } | null } },
-  taskId: number,
+  taskId: number
 ) {
   await waitFor(() => expect(result.current.selectedFeedbackCorrection?.task_id).toBe(taskId))
 }
@@ -148,7 +148,7 @@ describe('useMemoryFeedback', () => {
     vi.mocked(memoryApi.getMemoryFeedbackCorrections).mockRejectedValue('bad')
     const fallbackView = renderFeedback()
     await waitFor(() =>
-      expect(fallbackView.result.current.feedbackErrorText).toBe('加载纠错历史失败'),
+      expect(fallbackView.result.current.feedbackErrorText).toBe('加载纠错历史失败')
     )
   })
 
@@ -203,7 +203,7 @@ describe('useMemoryFeedback', () => {
         task_id: index + 1,
         query_text: index === FEEDBACK_CORRECTION_PAGE_SIZE ? '唯一关键词杭州' : `条目 ${index}`,
         task_status: index === 0 ? 'applied' : 'skipped',
-      }),
+      })
     )
     vi.mocked(memoryApi.getMemoryFeedbackCorrections).mockResolvedValue({
       success: true,
@@ -250,7 +250,7 @@ describe('useMemoryFeedback', () => {
     })
     const missing = renderFeedback()
     await waitFor(() =>
-      expect(missing.result.current.selectedFeedbackTaskError).toBe('未能加载纠错任务详情'),
+      expect(missing.result.current.selectedFeedbackTaskError).toBe('未能加载纠错任务详情')
     )
     missing.unmount()
 
@@ -260,7 +260,7 @@ describe('useMemoryFeedback', () => {
     })
     const failedPayload = renderFeedback()
     await waitFor(() =>
-      expect(failedPayload.result.current.selectedFeedbackTaskError).toBe('任务不存在'),
+      expect(failedPayload.result.current.selectedFeedbackTaskError).toBe('任务不存在')
     )
     failedPayload.unmount()
 
@@ -272,7 +272,7 @@ describe('useMemoryFeedback', () => {
     vi.mocked(memoryApi.getMemoryFeedbackCorrection).mockRejectedValue('bad')
     const fallback = renderFeedback()
     await waitFor(() =>
-      expect(fallback.result.current.selectedFeedbackTaskError).toBe('未能加载纠错任务详情'),
+      expect(fallback.result.current.selectedFeedbackTaskError).toBe('未能加载纠错任务详情')
     )
   })
 
@@ -309,7 +309,9 @@ describe('useMemoryFeedback', () => {
       })
     })
 
-    await waitFor(() => expect(result.current.selectedFeedbackResolved?.query_text).toBe('第二详情'))
+    await waitFor(() =>
+      expect(result.current.selectedFeedbackResolved?.query_text).toBe('第二详情')
+    )
     expect(result.current.selectedFeedbackTaskError).toBe('')
   })
 
@@ -342,7 +344,9 @@ describe('useMemoryFeedback', () => {
       })
     })
 
-    await waitFor(() => expect(result.current.selectedFeedbackResolved?.query_text).toBe('第二详情'))
+    await waitFor(() =>
+      expect(result.current.selectedFeedbackResolved?.query_text).toBe('第二详情')
+    )
     expect(result.current.selectedFeedbackTaskError).toBe('')
   })
 
@@ -362,9 +366,7 @@ describe('useMemoryFeedback', () => {
       task: makeDetail({ action_logs: logs }),
     })
     const { result } = renderFeedback()
-    await waitFor(() =>
-      expect(result.current.selectedFeedbackActionLogs).toHaveLength(logs.length),
-    )
+    await waitFor(() => expect(result.current.selectedFeedbackActionLogs).toHaveLength(logs.length))
     expect(result.current.feedbackActionLogPageCount).toBe(2)
 
     act(() => result.current.setFeedbackActionLogPage(2))
@@ -379,7 +381,9 @@ describe('useMemoryFeedback', () => {
     vi.mocked(memoryApi.getMemoryFeedbackCorrection).mockResolvedValue({
       success: true,
       task: makeDetail({
-        action_logs: { not: 'array' } as unknown as MemoryFeedbackCorrectionDetailTaskPayload['action_logs'],
+        action_logs: {
+          not: 'array',
+        } as unknown as MemoryFeedbackCorrectionDetailTaskPayload['action_logs'],
       }),
     })
     const { result } = renderFeedback()
@@ -444,7 +448,7 @@ describe('useMemoryFeedback', () => {
       expect.objectContaining({
         title: '纠错回退成功',
         description: '任务 1 的回退结果已写入日志',
-      }),
+      })
     )
   })
 
@@ -466,9 +470,7 @@ describe('useMemoryFeedback', () => {
       await result.current.executeFeedbackRollback()
     })
 
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '该纠错已回退' }),
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '该纠错已回退' }))
     expect(result.current.feedbackRollbackDialogOpen).toBe(false)
     expect(result.current.selectedFeedbackResolved?.query_snapshot).toBeUndefined()
   })
@@ -490,7 +492,7 @@ describe('useMemoryFeedback', () => {
         title: '纠错回退失败',
         description: '不允许回退',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -505,7 +507,7 @@ describe('useMemoryFeedback', () => {
         title: '纠错回退失败',
         description: '回退失败',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -518,7 +520,7 @@ describe('useMemoryFeedback', () => {
         title: '纠错回退失败',
         description: '网络中断',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -531,7 +533,7 @@ describe('useMemoryFeedback', () => {
         title: '纠错回退失败',
         description: '未知错误',
         variant: 'destructive',
-      }),
+      })
     )
     expect(result.current.feedbackRollingBack).toBe(false)
   })

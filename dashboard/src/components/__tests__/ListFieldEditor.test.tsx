@@ -33,13 +33,7 @@ vi.mock('@dnd-kit/sortable', async (importOriginal) => {
 
   return {
     ...actual,
-    SortableContext: ({
-      children,
-      items,
-    }: {
-      children: ReactNode
-      items: string[]
-    }) => {
+    SortableContext: ({ children, items }: { children: ReactNode; items: string[] }) => {
       dndState.sortableItems = [...items]
       return <div>{children}</div>
     },
@@ -185,13 +179,7 @@ describe('ListFieldEditor', () => {
     const ControlledListFieldEditor = () => {
       const [items, setItems] = useState<unknown[]>([1, 2])
 
-      return (
-        <ListFieldEditor
-          value={items}
-          onChange={setItems}
-          itemType="number"
-        />
-      )
+      return <ListFieldEditor value={items} onChange={setItems} itemType="number" />
     }
 
     render(<ControlledListFieldEditor />)
@@ -208,7 +196,9 @@ describe('ListFieldEditor', () => {
       })
     })
 
-    expect(screen.getAllByRole('spinbutton').map((input) => (input as HTMLInputElement).value)).toEqual(['2', '10'])
+    expect(
+      screen.getAllByRole('spinbutton').map((input) => (input as HTMLInputElement).value)
+    ).toEqual(['2', '10'])
   })
 
   it('空数组显示占位提示，添加字符串项后可编辑并删除', () => {
@@ -273,9 +263,7 @@ describe('ListFieldEditor', () => {
   it('达到 maxItems 时禁用添加按钮并显示计数，点击不会追加', () => {
     const handleChange = vi.fn()
 
-    render(
-      <ListFieldEditor value={['a', 'b']} onChange={handleChange} maxItems={2} />
-    )
+    render(<ListFieldEditor value={['a', 'b']} onChange={handleChange} maxItems={2} />)
 
     const addButton = screen.getByRole('button', { name: /添加项目/ })
     expect(addButton).toBeDisabled()
@@ -289,9 +277,7 @@ describe('ListFieldEditor', () => {
   it('达到 minItems 时禁用删除，点击删除按钮不会减少项', () => {
     const handleChange = vi.fn()
 
-    render(
-      <ListFieldEditor value={['keep']} onChange={handleChange} minItems={1} />
-    )
+    render(<ListFieldEditor value={['keep']} onChange={handleChange} minItems={1} />)
 
     expect(screen.getByText('至少 1 项')).toBeInTheDocument()
     const removeButton = getRemoveButtons()[0]
@@ -302,9 +288,7 @@ describe('ListFieldEditor', () => {
   })
 
   it('同时配置最小和最大项数时展示区间提示', () => {
-    render(
-      <ListFieldEditor value={['a']} onChange={vi.fn()} minItems={1} maxItems={4} />
-    )
+    render(<ListFieldEditor value={['a']} onChange={vi.fn()} minItems={1} maxItems={4} />)
 
     expect(screen.getByText('允许 1 - 4 项')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /添加项目/ })).toHaveTextContent('(1/4)')
@@ -326,9 +310,7 @@ describe('ListFieldEditor', () => {
   })
 
   it('逗号分隔字符串会被拆成列表，非数组且非有效字符串则显示空状态', () => {
-    const { rerender } = render(
-      <ListFieldEditor value="foo, bar, baz" onChange={vi.fn()} />
-    )
+    const { rerender } = render(<ListFieldEditor value="foo, bar, baz" onChange={vi.fn()} />)
 
     expect(screen.getByDisplayValue('foo')).toBeInTheDocument()
     expect(screen.getByDisplayValue('bar')).toBeInTheDocument()
@@ -352,9 +334,7 @@ describe('ListFieldEditor', () => {
     fireEvent.click(screen.getByRole('button', { name: /添加项目/ }))
     expect(handleChange).toHaveBeenCalledWith(['legacy', ''])
 
-    rerender(
-      <ListFieldEditor value={['legacy', '']} onChange={handleChange} itemType="object" />
-    )
+    rerender(<ListFieldEditor value={['legacy', '']} onChange={handleChange} itemType="object" />)
     fireEvent.change(screen.getAllByRole('textbox')[1], { target: { value: 'new' } })
     expect(handleChange).toHaveBeenLastCalledWith(['legacy', 'new'])
   })
@@ -391,9 +371,7 @@ describe('ListFieldEditor', () => {
   })
 
   it('disabled 时禁用添加、删除和输入', () => {
-    render(
-      <ListFieldEditor value={['locked']} onChange={vi.fn()} disabled minItems={0} />
-    )
+    render(<ListFieldEditor value={['locked']} onChange={vi.fn()} disabled minItems={0} />)
 
     expect(screen.getByRole('button', { name: /添加项目/ })).toBeDisabled()
     expect(getRemoveButtons()[0]).toBeDisabled()

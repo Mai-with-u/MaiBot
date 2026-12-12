@@ -16,6 +16,7 @@ from src.common.logger import get_logger
 from src.common.runtime_context import runtime_context
 from src.config.config import global_config
 from src.llm_models.payload_content.context_item import AssistantMessageItem, ContextItemMeta, ContextTextPart
+from src.maisaka.context.messages import LLMContextMessage
 
 from .display_utils import build_tool_call_summary_lines, format_token_count
 from .prompt_cli_renderer import PromptCLIVisualizer
@@ -31,6 +32,18 @@ class ToolPromptAccessPanel:
 
 class MaisakaRuntimeDisplayMixin:
     """Rich terminal rendering and runtime log helpers."""
+
+    session_id: str
+    log_prefix: str
+    _max_internal_rounds: int
+    _chat_history: List[LLMContextMessage]
+
+    def _get_effective_reply_frequency(self) -> float:
+        raise NotImplementedError
+
+    @staticmethod
+    def _format_reply_frequency_for_display(frequency: float) -> str:
+        raise NotImplementedError
 
     def _render_context_usage_panel(
         self,

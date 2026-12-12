@@ -24,7 +24,11 @@ try:
     from src.chat.message_receive.chat_manager import BotChatSession
     from src.chat.message_receive.message import SessionMessage
     from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
-    from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
+    from src.common.data_models.message_component_data_model import (
+        MessageSequence,
+        StandardMessageComponents,
+        TextComponent,
+    )
     from src.common.database import database as database_module
     from src.common.database.migrations import create_database_migration_bootstrapper
     from src.common.message_repository import count_messages
@@ -35,23 +39,7 @@ try:
     from src.services import send_service
 except SystemExit as exc:
     IMPORT_ERROR = f"config initialization exited during import: {exc}"
-    kernel_module = None  # type: ignore[assignment]
-    SDKMemoryKernel = None  # type: ignore[assignment]
-    summary_importer_module = None  # type: ignore[assignment]
-    BotChatSession = None  # type: ignore[assignment]
-    SessionMessage = None  # type: ignore[assignment]
-    MessageInfo = None  # type: ignore[assignment]
-    UserInfo = None  # type: ignore[assignment]
-    MessageSequence = None  # type: ignore[assignment]
-    TextComponent = None  # type: ignore[assignment]
-    database_module = None  # type: ignore[assignment]
-    create_database_migration_bootstrapper = None  # type: ignore[assignment]
-    count_messages = None  # type: ignore[assignment]
-    TaskConfig = None  # type: ignore[assignment]
-    DriverKind = None  # type: ignore[assignment]
-    memory_flow_service_module = None  # type: ignore[assignment]
-    memory_service_module = None  # type: ignore[assignment]
-    send_service = None  # type: ignore[assignment]
+    pytest.skip(IMPORT_ERROR, allow_module_level=True)
 
 
 pytestmark = pytest.mark.skipif(IMPORT_ERROR is not None, reason=IMPORT_ERROR or "")
@@ -105,6 +93,9 @@ class _FakePlatformIOManager:
     def build_route_key_from_message(self, message: Any) -> Any:
         del message
         return SimpleNamespace(platform="qq", account_id="bot-qq")
+
+    def resolve_outbound_route_key(self, message: Any) -> Any:
+        return self.build_route_key_from_message(message)
 
     async def send_message(self, message: Any, route_key: Any, metadata: Dict[str, Any]) -> Any:
         del message, metadata
@@ -177,7 +168,8 @@ def _build_incoming_message(
         ),
         additional_config={},
     )
-    message.raw_message = MessageSequence(components=[TextComponent(text=text)])
+    components: List[StandardMessageComponents] = [TextComponent(text=text)]
+    message.raw_message = MessageSequence(components=components)
     message.session_id = session_id
     message.reply_to = None
     message.is_mentioned = False
@@ -346,6 +338,10 @@ async def test_text_to_stream_triggers_real_chat_summary_writeback(
     monkeypatch.setattr(integration_config, "person_fact_writeback_enabled", False, raising=False)
 
     await kernel.initialize()
+    metadata_store = kernel.metadata_store
+    summary_importer = kernel.summary_importer
+    if metadata_store is None or summary_importer is None:
+        raise AssertionError("聊天摘要写回运行时未初始化")
 
     try:
         incoming_message = _build_incoming_message(
@@ -369,7 +365,7 @@ async def test_text_to_stream_triggers_real_chat_summary_writeback(
         assert count_messages(session_id="test-session") == 2
 
         paragraphs = await _wait_until(
-            lambda: kernel.metadata_store.get_paragraphs_by_source("chat_summary:test-session"),
+            lambda: metadata_store.get_paragraphs_by_source("chat_summary:test-session"),
             description="等待聊天摘要写回到 A_memorix",
         )
 
@@ -384,14 +380,17 @@ async def test_text_to_stream_triggers_real_chat_summary_writeback(
         assert stored_summary["content"] == "测试用户最近买了一条绿色围巾。"
         assert stored_summary["metadata"]["person_ids"] == [target_person_id]
         assert stored_summary["metadata"]["identity_bindings"]["测试用户"]["user_id"] == "target-user"
-        assert kernel.metadata_store.get_person_identity(target_person_id)["canonical_name"] == "测试用户"
+        identity = metadata_store.get_person_identity(target_person_id)
+        if identity is None:
+            raise AssertionError("person identity 不存在")
+        assert identity["canonical_name"] == "测试用户"
         assert any(int((item.get("metadata") or {}).get("trigger_message_count", 0) or 0) == 2 for item in paragraphs)
         await _wait_until(
             lambda: service.chat_summary_writeback._states["test-session"].last_trigger_message_count == 2,
             description="等待摘要任务完成并更新服务游标",
         )
         await _wait_until(
-            lambda: kernel.metadata_store.get_summary_checkpoint_count("test-session") == 2,
+            lambda: metadata_store.get_summary_checkpoint_count("test-session") == 2,
             description="等待非空摘要窗口完成记录",
         )
 
@@ -418,11 +417,12 @@ async def test_text_to_stream_triggers_real_chat_summary_writeback(
         second_results = await asyncio.gather(summarize_second(), summarize_second())
         assert all(result.success for result in second_results)
         assert len(captured_prompts) == 2
-        assert (
-            kernel.metadata_store.get_external_memory_ref("second-window")["paragraph_hash"] == stored_summary["hash"]
-        )
-        assert kernel.metadata_store.get_summary_checkpoint_count("second-session") == 1
-        assert "绿色围巾" in kernel.summary_importer._build_previous_summary_context("second-session", limit=2)
+        external_ref = metadata_store.get_external_memory_ref("second-window")
+        if external_ref is None:
+            raise AssertionError("external memory ref 不存在")
+        assert external_ref["paragraph_hash"] == stored_summary["hash"]
+        assert metadata_store.get_summary_checkpoint_count("second-session") == 1
+        assert "绿色围巾" in summary_importer._build_previous_summary_context("second-session", limit=2)
         fresh_service = memory_flow_service_module.ChatSummaryWritebackService()
         assert (
             await fresh_service._load_last_trigger_message_count(session_id="test-session", total_message_count=2) == 2

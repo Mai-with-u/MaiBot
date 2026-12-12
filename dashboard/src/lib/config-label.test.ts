@@ -2,13 +2,11 @@ import { describe, expect, it } from 'vitest'
 
 import type { FieldSchema } from '@/types/config-schema'
 
-import {
-  getAllLocalizedText,
-  resolveFieldLabel,
-  resolveLocalizedText,
-} from './config-label'
+import { getAllLocalizedText, resolveFieldLabel, resolveLocalizedText } from './config-label'
 
-function makeField(overrides: Partial<FieldSchema> & Pick<FieldSchema, 'name' | 'label'>): FieldSchema {
+function makeField(
+  overrides: Partial<FieldSchema> & Pick<FieldSchema, 'name' | 'label'>
+): FieldSchema {
   return {
     type: 'string',
     description: '',
@@ -31,6 +29,11 @@ describe('resolveLocalizedText', () => {
   it.each([
     ['zh', { zh_CN: '中文简体' }, '中文简体'],
     ['zh-CN', { zh: '中文' }, '中文'],
+    ['zh-TW', { zh_TW: '繁體中文', zh_CN: '简体中文' }, '繁體中文'],
+    ['zh-TW', { 'zh-Hant': '正體中文', zh: '简体中文' }, '正體中文'],
+    ['zh-TW', { en: 'English', zh_CN: '简体中文兜底' }, '简体中文兜底'],
+    ['zh-HK', { zh_TW: '繁體中文', zh_CN: '简体中文' }, '繁體中文'],
+    ['zh-Hant', { zh_Hant: '繁體標籤', zh: '简体标签' }, '繁體標籤'],
     ['en', { en_US: 'English US' }, 'English US'],
     ['en-US', { 'en-US': 'English hyphen' }, 'English hyphen'],
     ['ja', { ja_JP: '日本語' }, '日本語'],
@@ -43,11 +46,7 @@ describe('resolveLocalizedText', () => {
 
   it('未指定语言时按中文候选查找，而不是直接取对象第一个值', () => {
     expect(
-      resolveLocalizedText(
-        { en: 'English first', zh_CN: '中文配置' },
-        undefined,
-        'fallback'
-      )
+      resolveLocalizedText({ en: 'English first', zh_CN: '中文配置' }, undefined, 'fallback')
     ).toBe('中文配置')
   })
 

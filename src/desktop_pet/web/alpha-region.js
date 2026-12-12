@@ -1,24 +1,54 @@
-/* 将 RGBA 像素中非透明的横向游程合并为互不重叠的矩形。 */
+/* 将 RGBA 像素中非透明的横向游程合并为互不重叠的矩形。step>1 时按块粗化。 */
 (() => {
-  window.petAlphaRegion = function(data, width, height) {
+  function mergeRuns(opaque, columns, rows, cell, width, height) {
     const rects = [];
     let previous = new Map();
-    for (let y = 0; y < height; y++) {
+    for (let row = 0; row < rows; row++) {
       const current = new Map();
-      let x = 0;
-      while (x < width) {
-        while (x < width && data[(y * width + x) * 4 + 3] === 0) x++;
-        const left = x;
-        while (x < width && data[(y * width + x) * 4 + 3] !== 0) x++;
-        if (x === left) continue;
-        const key = `${left}:${x}`;
+      let col = 0;
+      const rowOffset = row * columns;
+      while (col < columns) {
+        while (col < columns && !opaque[rowOffset + col]) col++;
+        const left = col;
+        while (col < columns && opaque[rowOffset + col]) col++;
+        if (col === left) continue;
+        const x0 = left * cell;
+        const x1 = Math.min(width, col * cell);
+        const key = `${x0}:${x1}`;
         let rect = previous.get(key);
-        if (rect) rect[3]++;
-        else { rect = [left, y, x - left, 1, 0]; rects.push(rect); }
+        if (rect) rect[3] += cell;
+        else {
+          rect = [x0, row * cell, x1 - x0, cell, 0];
+          rects.push(rect);
+        }
         current.set(key, rect);
       }
       previous = current;
     }
+    for (const rect of rects) {
+      if (rect[1] + rect[3] > height) rect[3] = height - rect[1];
+      if (rect[0] + rect[2] > width) rect[2] = width - rect[0];
+    }
     return rects;
+  }
+
+  window.petAlphaRegion = function(data, width, height, step = 1) {
+    const cell = Math.max(1, step | 0);
+    if (cell === 1) {
+      const opaque = new Uint8Array(width * height);
+      for (let index = 0; index < width * height; index++) opaque[index] = data[index * 4 + 3] === 0 ? 0 : 1;
+      return mergeRuns(opaque, width, height, 1, width, height);
+    }
+    const columns = Math.ceil(width / cell);
+    const rows = Math.ceil(height / cell);
+    const opaque = new Uint8Array(columns * rows);
+    for (let y = 0; y < height; y++) {
+      const row = Math.floor(y / cell);
+      const rowStart = y * width;
+      for (let x = 0; x < width; x++) {
+        if (data[(rowStart + x) * 4 + 3] !== 0) opaque[row * columns + Math.floor(x / cell)] = 1;
+      }
+    }
+    return mergeRuns(opaque, columns, rows, cell, width, height);
   };
 })();

@@ -147,11 +147,7 @@ export function UserEmojiManager({ disabled, userId, onSendEmoji }: UserEmojiMan
           <SmilePlus className="h-4 w-4" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent
-        align="start"
-        side="top"
-        className="w-[min(20rem,calc(100vw-1rem))] p-3"
-      >
+      <PopoverContent align="start" side="top" className="w-[min(20rem,calc(100vw-1rem))] p-3">
         <div className="mb-2 flex items-center justify-between gap-2">
           <div>
             <p className="text-sm font-medium">{t('chat.emojiManager.title')}</p>
@@ -227,7 +223,7 @@ export function UserEmojiManager({ disabled, userId, onSendEmoji }: UserEmojiMan
                     </button>
                     <button
                       type="button"
-                      className="bg-destructive text-destructive-foreground absolute top-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full opacity-80 shadow transition sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100"
+                      className="bg-destructive text-destructive-foreground absolute top-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full opacity-80 shadow transition focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
                       disabled={Boolean(sendingId || deletingId)}
                       aria-label={t('chat.emojiManager.delete')}
                       onClick={() => void handleDelete(item.id)}

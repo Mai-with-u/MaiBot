@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
@@ -622,6 +623,32 @@ def _group_talk_value_rules(data: Dict[str, Any]) -> List[str]:
     return ["chat.reply_timing.talk_rule_groups"]
 
 
+def _is_positive_infinity_timeout(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return math.isinf(value) and value > 0
+    if isinstance(value, str):
+        try:
+            parsed = float(value.strip())
+        except ValueError:
+            return False
+        return math.isinf(parsed) and parsed > 0
+    return False
+
+
+def _migrate_nonfinite_agent_acp_timeout(data: Dict[str, Any]) -> List[str]:
+    """将旧配置中允许的 agent.acp_timeout 正无穷（含裸 inf 与引号字符串）迁移为有限默认值，保留新配置的有限值校验。"""
+    agent_table = data.get("agent")
+    if not isinstance(agent_table, dict):
+        return []
+    raw_timeout = agent_table.get("acp_timeout")
+    if _is_positive_infinity_timeout(raw_timeout):
+        agent_table["acp_timeout"] = 60.0
+        return ["agent.acp_timeout"]
+    return []
+
+
 BOT_CONFIG_UPGRADE_HOOKS: tuple[ConfigUpgradeHook, ...] = (
     ConfigUpgradeHook(
         target_version="8.10.11",
@@ -693,6 +720,11 @@ BOT_CONFIG_UPGRADE_HOOKS: tuple[ConfigUpgradeHook, ...] = (
         config_names=("bot_config.toml",),
         migrate=_remove_talk_value_rules_switch,
     ),
+    ConfigUpgradeHook(
+        target_version="8.16.46",
+        config_names=("bot_config.toml",),
+        migrate=_migrate_nonfinite_agent_acp_timeout,
+    ),
 )
 
 
@@ -710,7 +742,9 @@ def _label_legacy_model_types(data: Dict[str, Any]) -> List[str]:
         identifiers = (name.lower(), model["model_identifier"].lower())
         is_embedding = name in text_models or name in image_models or any("embed" in value for value in identifiers)
         if is_embedding:
-            is_image = name in image_models or any("vision" in value or "vl-embedding" in value for value in identifiers)
+            is_image = name in image_models or any(
+                "vision" in value or "vl-embedding" in value for value in identifiers
+            )
             model["model_type"] = "image_embedding" if is_image else "embedding"
         else:
             model["model_type"] = "llm"

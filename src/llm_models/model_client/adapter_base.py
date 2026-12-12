@@ -173,6 +173,8 @@ class AdapterClient(BaseClient, ABC, Generic[RawStreamT, RawResponseT]):
                 wait_seconds += delay
                 if request.trace_context is not None:
                     request.trace_context.rate_limit_wait_seconds += delay
+        else:
+            raise RuntimeError("嵌入请求未执行")
         response.rate_limit_wait_seconds = (
             request.trace_context.rate_limit_wait_seconds if request.trace_context is not None else wait_seconds
         )

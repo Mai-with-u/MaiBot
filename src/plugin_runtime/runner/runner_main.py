@@ -107,6 +107,21 @@ _PLUGIN_ALLOWED_RAW_HOST_METHODS = frozenset(
 
 _PROJECT_ROOT = get_instance_root()
 _RUNNER_DEBUG_FILE_PATH = _PROJECT_ROOT / "logs" / "plugin_runtime_debug" / "runner_rpc_debug.jsonl"
+_RUNNER_RPC_DEBUG_ENV = "MAIBOT_RUNNER_RPC_DEBUG"
+_RUNNER_RPC_DEBUG_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _runner_rpc_debug_enabled() -> bool:
+    return os.getenv(_RUNNER_RPC_DEBUG_ENV, "").strip() == "1"
+
+
+def _rotate_debug_file(path: Path) -> None:
+    if not path.exists() or path.stat().st_size < _RUNNER_RPC_DEBUG_MAX_BYTES:
+        return
+    rotated = path.with_name(path.name + ".1")
+    if rotated.exists():
+        rotated.unlink()
+    path.replace(rotated)
 
 # 只并发异步初始化，不并发修改 sys.path / sys.modules 的插件导入。
 _PLUGIN_STARTUP_CONCURRENCY = 4
@@ -560,9 +575,9 @@ class PluginRunner:
         logger.debug("Runner 已退出")
 
     async def _wait_for_shutdown(self) -> None:
-        """维持 Runner 生命周期，直到宿主关停或进程任务取消。"""
+        """维持 Runner 生命周期，直到宿主关停、连接断开或进程任务取消。"""
         with contextlib.suppress(asyncio.CancelledError):
-            while not self._shutting_down:
+            while not self._shutting_down and self._rpc_client.is_connected:
                 await asyncio.sleep(1.0)
 
     async def _initialize_plugins(
@@ -766,6 +781,8 @@ class PluginRunner:
     def _write_debug_event_sync(self, event: str, payload: Dict[str, Any]) -> None:
         """把 Runner 诊断事件追加到独立 JSONL 文件。"""
 
+        if not _runner_rpc_debug_enabled():
+            return
         record = {
             "event": event,
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
@@ -778,6 +795,7 @@ class PluginRunner:
         try:
             debug_file = self._debug_file_path()
             debug_file.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_debug_file(debug_file)
             with open(debug_file, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
         except Exception as exc:
@@ -786,11 +804,15 @@ class PluginRunner:
     async def _write_debug_event(self, event: str, payload: Dict[str, Any]) -> None:
         """异步追加 Runner 诊断事件，避免诊断文件 IO 阻塞事件循环。"""
 
+        if not _runner_rpc_debug_enabled():
+            return
         await asyncio.to_thread(self._write_debug_event_sync, event, payload)
 
     def _schedule_debug_event(self, event: str, payload: Dict[str, Any]) -> None:
         """调度一次诊断事件写入。"""
 
+        if not _runner_rpc_debug_enabled():
+            return
         try:
             loop = asyncio.get_running_loop()
             loop.create_task(self._write_debug_event(event, payload))
@@ -1686,6 +1708,21 @@ class PluginRunner:
             return {}
         return schema if isinstance(schema, dict) else {}
 
+    def _release_desktop_pet_button_locks(
+        self, plugin_id: str, keep: Optional[Set[str]] = None, *, force: bool = False,
+    ) -> None:
+        """卸载插件或按钮声明消失时丢掉对应锁，避免任意 button_id 堆积。"""
+        stale = [
+            key for key in self._desktop_pet_button_locks
+            if key[0] == plugin_id and (keep is None or key[1] not in keep)
+        ]
+        for key in stale:
+            lock = self._desktop_pet_button_locks.get(key)
+            if lock is None:
+                continue
+            if force or not lock.locked():
+                self._desktop_pet_button_locks.pop(key, None)
+
     async def _unregister_plugin(self, plugin_id: str, reason: str) -> None:
         """通知 Host 注销指定插件。
 
@@ -1693,6 +1730,7 @@ class PluginRunner:
             plugin_id: 目标插件 ID。
             reason: 注销原因。
         """
+        self._release_desktop_pet_button_locks(plugin_id, force=True)
         payload = UnregisterPluginPayload(plugin_id=plugin_id, reason=reason)
         try:
             await self._rpc_client.send_request(
@@ -2698,6 +2736,13 @@ class PluginRunner:
         if button_id is not None and (not isinstance(button_id, str) or not button_id):
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, "按钮 ID 无效")
         provider = cast(DesktopPetButtonProvider, meta.instance)
+        try:
+            declared_ids = {button.id for button in read_button_declarations(provider)}
+        except Exception as exc:
+            return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, f"{type(exc).__name__}: {exc}")
+        self._release_desktop_pet_button_locks(envelope.plugin_id, declared_ids)
+        if button_id is not None and button_id not in declared_ids:
+            return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, "未声明的桌宠按钮")
         lock = self._desktop_pet_button_locks.setdefault((envelope.plugin_id, button_id), asyncio.Lock()) if button_id else None
         if lock is not None and lock.locked():
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, "按钮操作进行中")

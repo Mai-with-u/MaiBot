@@ -8,7 +8,6 @@ import re
 import time
 
 import httpx
-import jieba
 
 from src.common.logger import get_logger
 from src.common.http_client import get_shared_ssl_context_async
@@ -60,11 +59,13 @@ def _split_query_terms(query: str) -> List[str]:
         if not _CJK_PATTERN.search(token):
             terms.append(token)
             continue
+        from jieba import cut_for_search
+
         # 只保留两个字以上的中文词；原始整段也保留，以便命中完全一致的短语
         terms.append(token)
         terms.extend(
             word
-            for word in jieba.lcut_for_search(token)
+            for word in cut_for_search(token)
             if len(word) >= 2 and _CJK_PATTERN.search(word) and word not in _QUERY_STOP_WORDS
         )
     return [term for term in dict.fromkeys(terms) if term not in _QUERY_STOP_WORDS]

@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List, cast
 from unittest.mock import AsyncMock
 
 from sqlmodel import Session, SQLModel, create_engine
@@ -13,9 +13,12 @@ import sqlite3
 import msgpack
 import pytest
 
+from src.chat.message_receive.chat_manager import BotChatSession
+from src.chat.message_receive.message import SessionMessage
 from src.common.database.database_model import ChatSession, Messages, PersonInfo
 from src.common.process_lease import ProcessLease, instance_lock_path
 from src.common.utils.utils_session import SessionUtils
+from src.host.maintenance import HostMaintenance
 from src.person_info.identity import (
     normalize_message_identity, person_id_for, resolve_person_id,
     resolve_private_transport_user, resolve_user_id,
@@ -29,7 +32,7 @@ def session_id(user: str, account: str = "bot") -> str:
 
 
 @pytest.fixture
-def instance(tmp_path: Path) -> Path:
+def instance(tmp_path: Path) -> Iterator[Path]:
     (tmp_path / "data").mkdir()
     engine = create_engine(f"sqlite:///{tmp_path / 'data' / 'MaiBot.db'}")
     SQLModel.metadata.create_all(engine)
@@ -44,15 +47,17 @@ def instance(tmp_path: Path) -> Path:
         db.add(ChatSession(session_id=session_id("old", "bot2"), platform="qq", account_id="bot2", user_id="old"))
         for user, platform, stream in (("old", "qq", session_id("old")), ("new", "qq", session_id("new")),
                                        ("someone", "qq", "group-session"), ("old", "other", "other-session")):
+            raw_content = msgpack.packb([
+                {"type": "text", "data": "old 是原始正文"},
+                {"type": "at", "data": {"target_user_id": "old"}},
+                {"type": "reply", "data": "original-message", "target_message_sender_id": "old"},
+                {"type": "forward", "data": [{"user_id": "old", "content": [{"type": "text", "data": "old"}]}]},
+            ], use_bin_type=True)
+            assert isinstance(raw_content, bytes)
             db.add(Messages(
                 message_id=f"{platform}-{user}", timestamp=datetime(2026, 11, 16), platform=platform,
                 account_id="bot", user_id=user, user_nickname=user, session_id=stream,
-                raw_content=msgpack.packb([
-                    {"type": "text", "data": "old 是原始正文"},
-                    {"type": "at", "data": {"target_user_id": "old"}},
-                    {"type": "reply", "data": "original-message", "target_message_sender_id": "old"},
-                    {"type": "forward", "data": [{"user_id": "old", "content": [{"type": "text", "data": "old"}]}]},
-                ], use_bin_type=True),
+                raw_content=raw_content,
                 additional_config=json.dumps({"qq_official_user_openid": "old", "user_id": user}),
             ))
         db.commit()
@@ -204,21 +209,24 @@ async def test_runtime_normalizes_references_without_losing_media(instance: Path
         platform="qq", message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="old"), additional_config={}),
         raw_message=SimpleNamespace(components=[at, reply, ForwardNodeComponent([node]), media]),
     )
-    normalize_message_identity(message)
+    session_message = cast(SessionMessage, message)
+    normalize_message_identity(session_message)
     assert message.message_info.user_info.user_id == "new"
 
+    forwarded = node.content[0]
+    assert isinstance(forwarded, AtComponent)
     assert at.target_user_id == reply.target_message_sender_id == node.user_id == "new"
-    assert node.content[0].target_user_id == "new"
+    assert forwarded.target_user_id == "new"
     assert message.raw_message.components[-1] is media
     assert media.binary_data == b"unchanged"
     stream = SimpleNamespace(platform="qq", user_id="new", account_id="bot", scope=None, group_id=None, context=None)
-    assert _inherit_platform_io_route_metadata(stream)["platform_io_target_user_id"] == "new"
+    assert _inherit_platform_io_route_metadata(cast(BotChatSession, stream))["platform_io_target_user_id"] == "new"
     message.account_id = "bot"
     message.scope = None
     message.message_info.group_info = None
     message.message_info.user_info.user_id = "old"
     receiver = SimpleNamespace(_receive_message=AsyncMock())
-    await ChatBot._receive_with_migration_gate(receiver, message)
+    await ChatBot._receive_with_migration_gate(cast(ChatBot, receiver), session_message)
     receiver._receive_message.assert_awaited_once_with(message)
     assert message.message_info.user_info.user_id == "new"
 
@@ -243,7 +251,7 @@ async def test_host_manual_preview_cancel_execute_and_duplicate(instance: Path) 
     async def authenticated() -> None:
         pass
 
-    register_person_migration(app, maintenance, authenticated)
+    register_person_migration(app, cast(HostMaintenance, maintenance), authenticated)
     url = "/api/host/bots/bot/proxy/api/webui/person-migrations/user-injection"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         initial = await client.get(url)
@@ -326,7 +334,8 @@ async def test_online_execute_rechecks_affected_data(instance: Path, change: str
         _runtime=AsyncMock(return_value=SimpleNamespace(lock=asyncio.Lock())),
     )
     app = FastAPI()
-    register_person_migration(app, SimpleNamespace(supervisor=supervisor, busy=False, _lock=asyncio.Lock()), lambda: None)
+    maintenance = cast(HostMaintenance, SimpleNamespace(supervisor=supervisor, busy=False, _lock=asyncio.Lock()))
+    register_person_migration(app, maintenance, lambda: None)
     url = "/api/host/bots/bot/proxy/api/webui/person-migrations/user-injection"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(url + "/preview", json={"source": "old", "target": "new"})

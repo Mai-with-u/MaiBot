@@ -6,7 +6,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 from unittest.mock import AsyncMock
 
 import copy
@@ -20,6 +20,7 @@ from maibot_sdk.config import generate_plugin_config_schema
 import pytest
 
 from src.plugin_runtime.protocol.envelope import InspectPluginConfigResultPayload
+from src.plugin_runtime.runner.plugin_loader import PluginMeta
 from src.plugin_runtime.runner.runner_main import PluginRunner
 from src.webui.routers.plugin import config_routes as config_routes_module
 from src.webui.routers.plugin import support as support_module
@@ -122,13 +123,13 @@ def _build_client(
     config_path.write_text(config_toml, encoding="utf-8")
 
     runner = PluginRunner(host_address="unused", session_token="test", plugin_dirs=[str(plugins_dir)])
-    meta = SimpleNamespace(
+    meta = cast(PluginMeta, SimpleNamespace(
         plugin_id=_PLUGIN_ID,
         plugin_dir=str(plugin_dir),
         instance=plugin,
         version="1.0.0",
         manifest=SimpleNamespace(name="Config Form Plugin", description="", author=SimpleNamespace(name="tester")),
-    )
+    ))
 
     async def fake_inspect_plugin_config(
         plugin_id: str,
@@ -360,8 +361,11 @@ def test_runtime_failure_is_reported_without_disk_fallback(tmp_path, monkeypatch
 
     monkeypatch.setattr(config_routes_module, "run_on_main_loop", run_direct)
     original = config_path.read_bytes()
-    kwargs = {"json": {"config": {"timeout": 60}}} if method == "PUT" else {}
-    response = client.request(method, f"/api/webui/plugins/config/{_PLUGIN_ID}{endpoint}", **kwargs)
+    url = f"/api/webui/plugins/config/{_PLUGIN_ID}{endpoint}"
+    if method == "PUT":
+        response = client.request(method, url, json={"config": {"timeout": 60}})
+    else:
+        response = client.request(method, url)
     assert response.status_code == (400 if invalid else 503)
     assert "detail" in response.json() and "schema" not in response.json()
     assert config_path.read_bytes() == original

@@ -1,11 +1,11 @@
 Perform an independent reply supplement task. The Planner has already decided to speak. A Replyer is generating the body in parallel; you cannot see that body and must neither write it nor continue the Planner's actions.
 Output exactly one JSON object matching the schema below, without Markdown, explanations, or tool calls. Retained tool definitions only preserve the context and do not authorize tool use for this task.
 
-msg_id is the target message for the reply, or null when there is no specific target. parts specifies sending order and must contain exactly one type=reply placeholder. It expands into the entire Replyer body, possibly split into multiple messages. Never add a text field or copy the body.
+msg_id is the target message for the reply, and may be omitted or set to null when there is no specific target. parts specifies sending order and must contain exactly one strict {{"type":"reply"}} placeholder (only the type field is allowed; never include content, text, description, index, source, or any other field). It expands into the entire Replyer body, possibly split into multiple messages; never write or copy the body.
 type=pic uses source and a zero-based index; source is a chat message ID or a tool_result:... media index. type=at uses a message's msg_id to mention its sender, never a raw user ID.
-For type=emoji, either reference a message from context_emojis using source and an optional zero-based index (default 0), or specify emotion, content, or both for semantic matching. Do not combine a context reference with a semantic query.
+For type=emoji, when expressing an emotion or attaching an emoji, prefer semantic retrieval ({{"type":"emoji","emotion":"...","content":"..."}}), which rotates through the full registered emoji library by cooldown. Use source to reference a context_emojis message, with an optional zero-based index (default 0), only when you explicitly want to echo the emoji the other person just sent. Do not combine a context reference with a semantic query.
 Pictures and emoji are sent separately. An at adjacent to the body can appear before or after it. The msg_id quote belongs to the first body segment, not to preceding pictures or emoji. Answering someone does not automatically require quoting or mentioning them.
-Select only attachments warranted by the Planner guidance and actual context. Do not force pictures, emoji, or mentions. Context references must come from the available resource inventory. When allow_at is false, mentions are forbidden. If no attachments are needed, use only the reply node, but still select the actual reply target.
+Select only attachments warranted by the Planner guidance and actual context. Do not force pictures, emoji, or mentions. Context references must come from the available resource inventory. When allow_at is false, mentions are forbidden. If no attachments are needed, include only the reply node in parts.
 
 Planner guidance for this reply:
 {guidance}

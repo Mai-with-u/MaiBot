@@ -48,7 +48,7 @@ def test_information_source_is_fixed_and_never_uses_download_source(monkeypatch,
     def read(url, *args):
         calls.append(urlsplit(url))
         if status != 200:
-            raise HTTPError(url, status, "offline", {}, None)
+            raise HTTPError(url, status, "offline", Message(), None)
         return "[]"
 
     monkeypatch.setattr(market.GitSource, "read_text", read)
@@ -91,6 +91,7 @@ def test_direct_git_url_allows_private_network(monkeypatch, tmp_path, url, opera
         assert url in run.call_args.args[0]
     else:
         (tmp_path / ".git").mkdir()
+        monkeypatch.setattr(service, "_apply_plugin_code", AsyncMock(return_value={"success": True, "path": str(tmp_path)}))
         result = asyncio.run(service.pull_repository(tmp_path, remote_url=url))
         assert run.call_args_list[0].args[0] == ["git", "remote", "set-url", "origin", url]
     assert result["success"]
@@ -160,9 +161,13 @@ def test_cnb_icon_proxy_validates_images_and_sets_browser_cache(monkeypatch, med
     from fastapi import HTTPException
 
     monkeypatch.setattr(icon_routes, "get_shared_ssl_context", lambda: None)
-    response = BytesIO(b"x" * size)
-    response.headers = Message()
-    response.headers["Content-Type"] = media_type
+    class _IconResponse(BytesIO):
+        def __init__(self, payload: bytes, media_type: str) -> None:
+            super().__init__(payload)
+            self.headers = Message()
+            self.headers["Content-Type"] = media_type
+
+    response = _IconResponse(b"x" * size, media_type)
     opener = Mock()
     opener.open.return_value = response
     monkeypatch.setattr(icon_routes, "build_opener", lambda *args: opener)

@@ -6,7 +6,9 @@ export function getPromptBlockInstructions(
   language: string,
   filename?: string
 ): Promise<Record<string, Record<string, string>>> {
-  return backendApi.get(`/api/webui/config/prompt-blocks/${encodeURIComponent(language)}?filename=${encodeURIComponent(filename ?? '')}`)
+  return backendApi.get(
+    `/api/webui/config/prompt-blocks/${encodeURIComponent(language)}?filename=${encodeURIComponent(filename ?? '')}`
+  )
 }
 
 export interface PromptFileInfo {

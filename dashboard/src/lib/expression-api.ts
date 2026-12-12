@@ -114,6 +114,7 @@ export async function getExpressionList(params: {
   include_legacy?: boolean
   review_filter?: 'all' | 'user_checked' | 'unchecked'
   sort_by?: 'time' | 'time_asc' | 'created' | 'created_asc'
+  signal?: AbortSignal
 }): Promise<ExpressionListResponse> {
   const data = await backendApi.get<ExpressionListResponse>(`${API_BASE}/list`, {
     query: {
@@ -126,6 +127,7 @@ export async function getExpressionList(params: {
       sort_by: params.sort_by,
       chat_ids: params.chat_ids,
     },
+    signal: params.signal,
     errorMessage: '获取表达方式列表失败',
   })
   return requireSuccess(data, '获取表达方式列表失败')

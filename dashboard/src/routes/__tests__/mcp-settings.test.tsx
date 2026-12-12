@@ -156,7 +156,9 @@ describe('MCPSettingsPage 特征化', () => {
     await waitFor(() => expect(configApi.getBotConfig).toHaveBeenCalled())
     expect(configApi.getBotConfigSchema).toHaveBeenCalled()
     expect(await screen.findByRole('button', { name: '已应用' })).toBeDisabled()
-    expect(screen.getByText('尚未配置 MCP 服务。添加一个服务后，MaiSaka 可以调用它暴露的工具。')).toBeInTheDocument()
+    expect(
+      screen.getByText('尚未配置 MCP 服务。添加一个服务后，MaiSaka 可以调用它暴露的工具。')
+    ).toBeInTheDocument()
   })
 
   it('编辑字段后脏跟踪翻转，保存按钮变为「保存并应用」', async () => {

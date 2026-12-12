@@ -68,7 +68,7 @@ class APIProvider(ConfigBase):
             "x-widget": "select",
         },
     )
-    """客户端类型。内置支持 openai、openai_responses 和 gemini，也可由插件扩展。"""
+    """客户端类型。内置支持 openai、openai_responses、gemini 和 anthropic，也可由插件扩展。"""
 
     auth_type: str = Field(
         default=OpenAICompatibleAuthType.BEARER.value,
@@ -191,8 +191,11 @@ class APIProvider(ConfigBase):
 def provider_configuration_errors(provider: APIProvider) -> List[str]:
     """收集调用所需的供应商配置问题，供启动诊断、WebUI 和请求入口共用。"""
     errors: List[str] = []
-    if not provider.base_url.strip() and provider.client_type != "gemini":
-        errors.append(t("config.api_base_url_empty"))
+    if not provider.base_url.strip():
+        from src.llm_models.model_client.base_client import client_type_requires_base_url
+
+        if client_type_requires_base_url(provider.client_type):
+            errors.append(t("config.api_base_url_empty"))
     if not provider.name.strip():
         errors.append(t("config.api_provider_name_empty"))
     if not provider.client_type.strip():

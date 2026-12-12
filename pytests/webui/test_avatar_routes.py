@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock
 import time
 
 from fastapi import HTTPException
+from starlette.responses import FileResponse
 import pytest
 
 from src.webui.routers import avatar
@@ -65,6 +66,7 @@ async def test_remote_avatar_route_uses_shared_service(tmp_path: Path, monkeypat
     )
     monkeypatch.setattr(avatar.avatar_service, "get_avatar", get_avatar)
     response = await avatar.get_webui_avatar("custom", "person", None, "account", "connection", False, None)
+    assert isinstance(response, FileResponse)
     assert response.path == cache_path
     assert "public" not in response.headers["cache-control"]
     assert int(response.headers["cache-control"].split("=")[1]) <= 60
@@ -99,6 +101,8 @@ async def test_local_avatar_remains_persistent(tmp_path: Path, monkeypatch: pyte
     assert unchanged.status_code == 304
     assert unchanged.headers["etag"] == etag
     changed = await avatar.get_webui_avatar("internal", "webui_example", None, "", "", False, '"stale"')
+    assert isinstance(changed, FileResponse)
+    assert isinstance(response, FileResponse)
     assert changed.path == cache_path
     assert response.path == cache_path
     assert response.headers["cache-control"] == "private, no-cache"

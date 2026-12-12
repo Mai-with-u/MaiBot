@@ -6,9 +6,8 @@ from collections import defaultdict
 from functools import cache
 from pypinyin import Style, pinyin
 from threading import Lock
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
-import itertools
 import jieba
 import logging
 import math
@@ -44,6 +43,8 @@ class ChineseTypoGenerator:
         with _data_lock:
             self.pinyin_dict = self._create_pinyin_dict()
             self.char_frequency = self._load_or_create_char_frequency()
+            # 反向拼音索引只建一次；同音词查询不能再扫笛卡尔积。
+            self._homophone_index()
 
     @staticmethod
     @cache
@@ -235,57 +236,54 @@ class ChineseTypoGenerator:
         """
         return list(jieba.cut(sentence))
 
-    def _get_word_homophones(self, word):
+    @staticmethod
+    @cache
+    def _homophone_index() -> Dict[Tuple[str, ...], List[Tuple[str, int]]]:
+        """按整词拼音元组索引词典，词频降序，进程内只构建一次。"""
+        grouped: Dict[Tuple[str, ...], List[Tuple[str, int]]] = defaultdict(list)
+        for word, freq in ChineseTypoGenerator._load_word_frequencies().items():
+            if freq <= 0 or len(word) <= 1:
+                continue
+            if any(not ChineseTypoGenerator._is_chinese_char(char) for char in word):
+                continue
+            syllables = tuple(ChineseTypoGenerator._get_word_pinyin(word))
+            if len(syllables) != len(word) or any(not syllable for syllable in syllables):
+                continue
+            grouped[syllables].append((word, int(freq)))
+        index: Dict[Tuple[str, ...], List[Tuple[str, int]]] = {}
+        for syllables, items in grouped.items():
+            items.sort(key=lambda item: item[1], reverse=True)
+            index[syllables] = items
+        return index
+
+    def _get_word_homophones(self, word: str) -> List[str]:
         """
         获取整个词的同音词，只返回高频的有意义词语
         """
-        if len(word) == 1:
+        if len(word) <= 1:
             return []
 
-        # 获取词的拼音
-        word_pinyin = self._get_word_pinyin(word)
-
-        # 遍历所有可能的同音字组合
-        candidates = []
-        for py in word_pinyin:
-            chars = self.pinyin_dict.get(py, [])
-            if not chars:
-                return []
-            candidates.append(chars)
-
-        # 生成所有可能的组合
-        all_combinations = itertools.product(*candidates)
-
-        # 获取jieba词典和词频信息
-        with _data_lock:
-            valid_words = self._load_word_frequencies()  # 使用共享字典存储词语及其频率
-
+        syllables = tuple(self._get_word_pinyin(word))
+        if len(syllables) != len(word):
+            return []
         # 获取原词的词频作为参考
-        original_word_freq = valid_words.get(word, 0)
+        original_word_freq = self._load_word_frequencies().get(word, 0)
         min_word_freq = original_word_freq * 0.1  # 设置最小词频为原词频的10%
 
-        # 过滤和计算频率
         homophones = []
-        for combo in all_combinations:
-            new_word = "".join(combo)
-            if new_word == word:
+        for new_word, new_word_freq in self._homophone_index().get(syllables, []):
+            if new_word == word or new_word_freq <= 0 or new_word_freq < min_word_freq:
                 continue
-            new_word_freq = valid_words.get(new_word, 0)
-            # 排除无效词频，避免将非真实词条作为候选词
-            if new_word_freq <= 0:
-                continue
-            # 只保留词频达到阈值的词
-            if new_word_freq >= min_word_freq:
-                # 计算词的平均字频（考虑字频和词频）
-                char_avg_freq = sum(self.char_frequency.get(c, 0) for c in new_word) / len(new_word)
-                # 综合评分：结合词频和字频
-                combined_score = new_word_freq * 0.7 + char_avg_freq * 0.3
-                if combined_score >= self.min_freq:
-                    homophones.append((new_word, combined_score))
+            # 计算词的平均字频（考虑字频和词频）
+            char_avg_freq = sum(self.char_frequency.get(char, 0) for char in new_word) / len(new_word)
+            # 综合评分：结合词频和字频
+            combined_score = new_word_freq * 0.7 + char_avg_freq * 0.3
+            if combined_score >= self.min_freq:
+                homophones.append((new_word, combined_score))
 
         # 按综合分数排序并限制返回数量
-        sorted_homophones = sorted(homophones, key=lambda x: x[1], reverse=True)
-        return [word for word, _ in sorted_homophones[:5]]  # 限制返回前5个结果
+        sorted_homophones = sorted(homophones, key=lambda item: item[1], reverse=True)
+        return [item for item, _score in sorted_homophones[:5]]  # 限制返回前5个结果
 
     def create_typo_sentence(self, sentence):
         """

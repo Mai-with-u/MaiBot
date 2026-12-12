@@ -1,6 +1,7 @@
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence, TypeVar, cast
+from tomlkit.exceptions import ParseError
+from typing import Any, Callable, Mapping, Protocol, Sequence, TypeVar, cast
 
 import asyncio
 import copy
@@ -75,7 +76,7 @@ BOT_CONFIG_PATH: Path = (CONFIG_DIR / "bot_config.toml").resolve().absolute()
 MODEL_CONFIG_PATH: Path = (CONFIG_DIR / "model_config.toml").resolve().absolute()
 LEGACY_ENV_PATH: Path = (PROJECT_ROOT / ".env").resolve().absolute()
 MMC_VERSION: str = read_project_version(PROJECT_ROOT)
-CONFIG_VERSION: str = "8.16.39"
+CONFIG_VERSION: str = "8.16.47"
 MODEL_CONFIG_VERSION: str = "1.17.30"
 
 logger = get_logger("config")
@@ -352,7 +353,9 @@ class ConfigManager:
         changed_scopes: list[str] = []
         for change in changes:
             file_name = change.path.name
-            if (file_name == "bot_config.toml" or change.path == shared_settings_path()) and "bot" not in changed_scopes:
+            if (
+                file_name == "bot_config.toml" or change.path == shared_settings_path()
+            ) and "bot" not in changed_scopes:
                 changed_scopes.append("bot")
             if file_name in {"model_config.toml", CATALOG_FILENAME} and "model" not in changed_scopes:
                 changed_scopes.append("model")
@@ -466,9 +469,7 @@ class ConfigManager:
         """记录已成功加载到运行时的配置文件内容指纹。"""
 
         for scope in scopes:
-            self._config_file_fingerprints[scope] = self._get_config_file_fingerprint(
-                self._get_config_file_path(scope)
-            )
+            self._config_file_fingerprints[scope] = self._get_config_file_fingerprint(self._get_config_file_path(scope))
 
     def _config_files_match_loaded_fingerprints(self, scopes: Sequence[str]) -> bool:
         """判断指定配置文件是否与当前运行时已加载内容一致。"""
@@ -591,7 +592,14 @@ class ConfigManager:
             if "bot" in normalized_scopes:
                 from src.common.logger import apply_log_retention
 
-                await asyncio.to_thread(apply_log_retention, {"log_file_max_bytes": global_config_new.log.log_file_max_bytes, "max_log_files": global_config_new.log.max_log_files, "log_cleanup_days": global_config_new.log.log_cleanup_days})
+                await asyncio.to_thread(
+                    apply_log_retention,
+                    {
+                        "log_file_max_bytes": global_config_new.log.log_file_max_bytes,
+                        "max_log_files": global_config_new.log.max_log_files,
+                        "log_cleanup_days": global_config_new.log.log_cleanup_days,
+                    },
+                )
             self.model_config = model_config_new
             self._update_config_file_fingerprints(normalized_scopes)
             self.reload_revision += 1
@@ -739,7 +747,7 @@ def load_config_from_file(
     with open(config_path, "r", encoding="utf-8") as f:
         try:
             config_data = tomlkit.load(f)
-        except (UnicodeError, tomlkit.exceptions.ParseError) as exc:
+        except (UnicodeError, ParseError) as exc:
             raise ValueError(f"配置文件无法解析：{config_path}") from exc
     inner_table = config_data.get("inner")
     if not isinstance(inner_table, Mapping):
@@ -780,7 +788,9 @@ def load_config_from_file(
     try:
         updated: bool = False
         try:
-            effective_data = merge_catalog(config_data) if config_class is ModelConfig else merge_shared_settings(config_data)
+            effective_data = (
+                merge_catalog(config_data) if config_class is ModelConfig else merge_shared_settings(config_data)
+            )
             target_config = config_class.from_dict(attribute_data, effective_data)
         except TypeError as e:
             # 可拔插的旧配置修复（仅针对 bot_config.toml 的已知结构变更）
@@ -819,11 +829,14 @@ def load_config_from_file(
             output_config = target_config
             if config_class is ModelConfig:
                 # 升级只写本 Bot 的条目；共享密钥与模型不能被物化进实例文件。
-                output_config = target_config.model_copy(deep=True)
+                output_model_config = cast(ModelConfig, target_config.model_copy(deep=True))
                 local_models = {item["name"] for item in original_data.get("models", [])}
                 local_providers = {item["name"] for item in original_data.get("api_providers", [])}
-                output_config.models = [item for item in output_config.models if item.name in local_models]
-                output_config.api_providers = [item for item in output_config.api_providers if item.name in local_providers]
+                output_model_config.models = [item for item in output_model_config.models if item.name in local_models]
+                output_model_config.api_providers = [
+                    item for item in output_model_config.api_providers if item.name in local_providers
+                ]
+                output_config = output_model_config
             write_config_to_file(output_config, config_path, new_ver, override_repr)
             if env_migration_applied:
                 remove_legacy_env_file(LEGACY_ENV_PATH)
@@ -857,7 +870,11 @@ def write_config_to_file(
 
     # 递归解析配置项为表格
     for config_item_name, config_item in type(config).model_fields.items():
-        if isinstance(config, ModelConfig) and shared_models_path() is not None and config_item_name in {"models", "api_providers"}:
+        if (
+            isinstance(config, ModelConfig)
+            and shared_models_path() is not None
+            and config_item_name in {"models", "api_providers"}
+        ):
             continue
         if not config_item.repr and not override_repr:
             continue
@@ -905,6 +922,10 @@ def write_config_to_file(
     write_private(config_path, content)
 
 
+class _IndexedConfig(Protocol):
+    def __getitem__(self, key: str) -> Any: ...
+
+
 class _ConfigProxy:
     """稳定配置代理，确保热重载后旧导入也能读取最新配置。"""
 
@@ -915,7 +936,7 @@ class _ConfigProxy:
         return getattr(self._getter(), name)
 
     def __getitem__(self, key: str) -> Any:
-        return self._getter()[key]
+        return cast(_IndexedConfig, self._getter())[key]
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "_getter":

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-
+from typing import Set
 import argparse
 import re
 import subprocess
@@ -10,25 +10,28 @@ import tempfile
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ANSI_ESCAPE_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-UNFORMATTED_FILE_PATTERN = re.compile(r"^Would reformat:\s+(.+)$", re.MULTILINE)
+DIFF_HEADER = re.compile(r"^--- ([^\n]+)\n\+\+\+ \1\n@@ ", re.MULTILINE)
 
 
-def _find_unformatted_files(project_root: Path) -> set[str]:
+def _find_unformatted_files(project_root: Path) -> Set[str]:
     result = subprocess.run(
-        ["ruff", "format", "--check"],
+        ["ruff", "format", "--diff"],
         cwd=project_root,
         check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
     )
-    output = ANSI_ESCAPE_PATTERN.sub("", f"{result.stdout}\n{result.stderr}")
     if result.returncode not in {0, 1}:
-        raise RuntimeError(f"Ruff format 执行失败：\n{output.strip()}")
+        raise RuntimeError(f"Ruff format 执行失败：\n{result.stderr.strip()}")
 
-    unformatted_files = {Path(match).as_posix() for match in UNFORMATTED_FILE_PATTERN.findall(output)}
+    # Unified diff headers identify files across Ruff versions. Notebooks emit one header per cell.
+    diff = ANSI_ESCAPE_PATTERN.sub("", result.stdout)
+    unformatted_files = {
+        Path(re.sub(r"(?<=\.ipynb):cell \d+$", "", header)).as_posix() for header in DIFF_HEADER.findall(diff)
+    }
     if result.returncode == 1 and not unformatted_files:
-        raise RuntimeError(f"无法解析 Ruff format 结果：\n{output.strip()}")
+        raise RuntimeError(f"无法解析 Ruff format 差异的文件头：\n{diff[:1000]}\n{result.stderr.strip()}")
     return unformatted_files
 
 

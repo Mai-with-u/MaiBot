@@ -125,7 +125,9 @@ function readPluginListStorageCache(compatibleOnly: boolean): PluginListStorageC
   }
 
   try {
-    const rawCache = localStorage.getItem(compatibleOnly ? `${PLUGIN_LIST_STORAGE_KEY}-compatible` : PLUGIN_LIST_STORAGE_KEY)
+    const rawCache = localStorage.getItem(
+      compatibleOnly ? `${PLUGIN_LIST_STORAGE_KEY}-compatible` : PLUGIN_LIST_STORAGE_KEY
+    )
     if (!rawCache) {
       return null
     }
@@ -174,19 +176,26 @@ export function getCachedPluginList(compatibleOnly = false): PluginInfo[] | null
     return null
   }
 
-  pluginListCaches.set(compatibleOnly, { timestamp: storedCache.timestamp, result: storedCache.data })
+  pluginListCaches.set(compatibleOnly, {
+    timestamp: storedCache.timestamp,
+    result: storedCache.data,
+  })
   return storedCache.data
 }
 
 /**
  * 从远程获取插件列表(通过后端代理避免 CORS)
  */
-async function fetchPluginListUncached(compatibleOnly: boolean, forceRefresh: boolean): Promise<PluginInfo[]> {
+async function fetchPluginListUncached(
+  compatibleOnly: boolean,
+  forceRefresh: boolean
+): Promise<PluginInfo[]> {
   const market = await backendApi.get<{
     source: 'cnb' | 'github'
     plugins: PluginApiResponse[]
   }>('/api/webui/plugins/marketplace', {
-    query: { compatible_only: compatibleOnly, force_refresh: forceRefresh }, errorMessage: '获取插件市场数据失败',
+    query: { compatible_only: compatibleOnly, force_refresh: forceRefresh },
+    errorMessage: '获取插件市场数据失败',
   })
   // 选源、清单与发布版本合并均由公共市场服务完成；这里只转换展示模型。
   return market.plugins.map((item, index) => ({
@@ -226,7 +235,10 @@ export async function fetchPluginList(
   if (!options.forceRefresh && !pluginListCache) {
     const storedCache = readPluginListStorageCache(compatibleOnly)
     if (storedCache && Date.now() - storedCache.timestamp < PLUGIN_LIST_CACHE_TTL) {
-      pluginListCaches.set(compatibleOnly, { timestamp: storedCache.timestamp, result: storedCache.data })
+      pluginListCaches.set(compatibleOnly, {
+        timestamp: storedCache.timestamp,
+        result: storedCache.data,
+      })
       return storedCache.data
     }
   }
@@ -235,7 +247,10 @@ export async function fetchPluginList(
   if (!pluginListRequest || options.forceRefresh) {
     const generation = cacheGeneration
     // 仅在成功（fetchPluginListUncached 未抛错）时写入内存/本地缓存
-    const request: Promise<PluginInfo[]> = fetchPluginListUncached(compatibleOnly, Boolean(options.forceRefresh))
+    const request: Promise<PluginInfo[]> = fetchPluginListUncached(
+      compatibleOnly,
+      Boolean(options.forceRefresh)
+    )
       .then((result) => {
         if (generation === cacheGeneration && pluginListRequests.get(compatibleOnly) === request) {
           pluginListCaches.set(compatibleOnly, { timestamp: Date.now(), result })
@@ -244,7 +259,8 @@ export async function fetchPluginList(
         return result
       })
       .finally(() => {
-        if (pluginListRequests.get(compatibleOnly) === request) pluginListRequests.delete(compatibleOnly)
+        if (pluginListRequests.get(compatibleOnly) === request)
+          pluginListRequests.delete(compatibleOnly)
       })
     pluginListRequest = request
     pluginListRequests.set(compatibleOnly, request)
@@ -275,13 +291,17 @@ export async function fetchPluginDetail(plugin: PluginInfo): Promise<PluginInfo>
 
 /** 读取插件文档；本地路径、仓库、分支及信息源均由公共市场服务解析。 */
 export async function fetchPluginDocument(
-  pluginId: string, kind: 'readme' | 'changelog',
+  pluginId: string,
+  kind: 'readme' | 'changelog',
   options: { preferLocal?: boolean; branch?: string; signal?: AbortSignal } = {}
 ): Promise<string> {
   const result = await backendApi.get<{ content: string }>(
     `/api/webui/plugins/marketplace/${encodeURIComponent(pluginId)}/${kind}`,
-    { query: { prefer_local: options.preferLocal ?? true, branch: options.branch ?? 'main' },
-      signal: options.signal, errorMessage: '获取插件文档失败' }
+    {
+      query: { prefer_local: options.preferLocal ?? true, branch: options.branch ?? 'main' },
+      signal: options.signal,
+      errorMessage: '获取插件文档失败',
+    }
   )
   return result.content
 }
@@ -404,10 +424,12 @@ export function isPluginCompatibilityMode(
   if (!pluginMaxVersion || !isPluginCompatible(pluginMinVersion, pluginMaxVersion, maimaiVersion)) {
     return false
   }
-  return compareVersionTuple(
-    [maimaiVersion.version_major, maimaiVersion.version_minor, maimaiVersion.version_patch],
-    parseVersionTuple(pluginMaxVersion)
-  ) > 0
+  return (
+    compareVersionTuple(
+      [maimaiVersion.version_major, maimaiVersion.version_minor, maimaiVersion.version_patch],
+      parseVersionTuple(pluginMaxVersion)
+    ) > 0
+  )
 }
 
 /**

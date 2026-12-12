@@ -1,1 +1,11 @@
 blank_issues_enabled: false
+contact_links:
+  - name: 💬 使用咨询与部署求助（Discussions）
+    url: https://github.com/Mai-with-u/MaiBot/discussions
+    about: 提问、部署排查、配置交流、玩法分享与插件讨论请前往 Discussions。
+  - name: 📖 官方文档与部署教程
+    url: https://docs.maibot.chat
+    about: 查阅最新安装指南、配置说明、插件开发文档与常见问题解答。
+  - name: 🔒 安全漏洞私密报告（Security Advisory）
+    url: https://github.com/Mai-with-u/MaiBot/security/advisories/new
+    about: 发现安全漏洞请通过私密通道上报，切勿在公开 Issue 中披露。

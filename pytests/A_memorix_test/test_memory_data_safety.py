@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Any, Callable, Dict, Sequence
+from typing import Any, Callable, Dict, Generator, Sequence, cast
 
 import asyncio
 import sqlite3
@@ -192,8 +192,33 @@ class _DeleteGraphStore:
         self.save_count += 1
 
 
+def _delete_service(kernel: _DeleteKernel) -> MemoryDeleteAdminService:
+    return MemoryDeleteAdminService(cast(SDKMemoryKernel, kernel))
+
+
+def _require_paragraph(metadata_store: MetadataStore, paragraph_hash: str) -> Dict[str, Any]:
+    paragraph = metadata_store.get_paragraph(paragraph_hash)
+    if paragraph is None:
+        raise AssertionError(f"paragraph 不存在: {paragraph_hash}")
+    return paragraph
+
+
+def _require_operation(metadata_store: MetadataStore, operation_id: str) -> Dict[str, Any]:
+    operation = metadata_store.get_delete_operation(operation_id)
+    if operation is None:
+        raise AssertionError(f"delete operation 不存在: {operation_id}")
+    return operation
+
+
+def _require_relation(metadata_store: MetadataStore, relation_hash: str) -> Dict[str, Any]:
+    relation = metadata_store.get_relation(relation_hash)
+    if relation is None:
+        raise AssertionError(f"relation 不存在: {relation_hash}")
+    return relation
+
+
 @pytest.fixture
-def metadata_store(tmp_path: Path) -> MetadataStore:
+def metadata_store(tmp_path: Path) -> Generator[MetadataStore, None, None]:
     store = MetadataStore(tmp_path)
     store.connect()
     try:
@@ -253,7 +278,7 @@ def test_paragraph_gc_requires_explicit_expiration(metadata_store: MetadataStore
     )
 
     assert metadata_store.get_expired_paragraph_hashes(now=10_000.0) == []
-    assert metadata_store.get_paragraph(ordinary_hash)["is_deleted"] == 0
+    assert _require_paragraph(metadata_store, ordinary_hash)["is_deleted"] == 0
 
     metadata_store.set_paragraph_expiration(
         [ordinary_hash],
@@ -372,7 +397,7 @@ async def test_cleanup_expected_state_blocks_stale_delete_side_effect(
     )
     kernel = _DeleteKernel(metadata_store)
     kernel.vector_store.active_hashes.add("p")
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
 
     result = await service.process_pending_storage_cleanup_jobs(operation_id=operation_id)
 
@@ -390,7 +415,7 @@ async def test_restore_refuses_to_cancel_running_delete_job(
 ) -> None:
     paragraph_hash = metadata_store.add_paragraph("运行中删除任务不能被恢复取消", source="running")
     kernel = _DeleteKernel(metadata_store)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
     operation = _prepare_pending_paragraph_delete(metadata_store, service, paragraph_hash)
     operation_id = str(operation["operation_id"])
     claimed = metadata_store.claim_storage_cleanup_jobs(
@@ -406,7 +431,7 @@ async def test_restore_refuses_to_cancel_running_delete_job(
     refreshed = metadata_store.get_delete_operation(operation_id)
     assert refreshed is not None
     assert refreshed["status"] == "pending_cleanup"
-    assert metadata_store.get_paragraph(paragraph_hash)["is_deleted"] == 1
+    assert _require_paragraph(metadata_store, paragraph_hash)["is_deleted"] == 1
     assert {job["status"] for job in metadata_store.list_storage_cleanup_jobs(operation_id=operation_id)} == {
         "pending",
         "running",
@@ -420,7 +445,7 @@ async def test_direct_relation_restore_refuses_running_old_delete_job(
 ) -> None:
     relation_hash = metadata_store.add_relation("运行关系", "关联", "运行目标")
     kernel = _DeleteKernel(metadata_store)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
     item = service._snapshot_relation_item(relation_hash)
     assert item is not None
     operation = metadata_store.create_delete_operation(
@@ -451,7 +476,7 @@ async def test_direct_relation_restore_refuses_running_old_delete_job(
 
     assert metadata_store.get_relation(relation_hash) is None
     assert metadata_store.get_deleted_relation(relation_hash) is not None
-    assert metadata_store.get_delete_operation(operation_id)["status"] == "pending_cleanup"
+    assert _require_operation(metadata_store, operation_id)["status"] == "pending_cleanup"
     assert len(metadata_store.list_delete_operations(limit=10)) == 1
 
 
@@ -462,7 +487,7 @@ async def test_restore_cancellation_and_rows_roll_back_together(
 ) -> None:
     paragraph_hash = metadata_store.add_paragraph("恢复事务必须整体回滚", source="rollback")
     kernel = _DeleteKernel(metadata_store)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
     operation = _prepare_pending_paragraph_delete(metadata_store, service, paragraph_hash)
     operation_id = str(operation["operation_id"])
 
@@ -476,7 +501,7 @@ async def test_restore_cancellation_and_rows_roll_back_together(
     refreshed = metadata_store.get_delete_operation(operation_id)
     assert refreshed is not None
     assert refreshed["status"] == "pending_cleanup"
-    assert metadata_store.get_paragraph(paragraph_hash)["is_deleted"] == 1
+    assert _require_paragraph(metadata_store, paragraph_hash)["is_deleted"] == 1
     jobs = metadata_store.list_storage_cleanup_jobs(operation_id=operation_id)
     assert {job["status"] for job in jobs} == {"pending"}
     assert {job["action"] for job in jobs} == {"vector_delete", "graph_rebuild"}
@@ -489,7 +514,7 @@ async def test_delete_worker_and_restore_commit_in_serial_order(
     paragraph_hash = metadata_store.add_paragraph("删除恢复外部提交顺序", source="serialized")
     kernel = _DeleteKernel(metadata_store)
     kernel.vector_store.active_hashes.add(paragraph_hash)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
     stale_operation = _prepare_pending_paragraph_delete(metadata_store, service, paragraph_hash)
     operation_id = str(stale_operation["operation_id"])
 
@@ -515,7 +540,7 @@ async def test_delete_worker_and_restore_commit_in_serial_order(
     refreshed = metadata_store.get_delete_operation(operation_id)
     assert refreshed is not None
     assert refreshed["status"] == "restored"
-    assert metadata_store.get_paragraph(paragraph_hash)["is_deleted"] == 0
+    assert _require_paragraph(metadata_store, paragraph_hash)["is_deleted"] == 0
     assert paragraph_hash in kernel.vector_store.active_hashes
     assert kernel.vector_store.save_history == [
         frozenset({paragraph_hash}),
@@ -563,7 +588,7 @@ async def test_cleanup_outbox_persists_one_vector_pool_once_per_claimed_batch(
         ],
     )
     kernel = _DeleteKernel(metadata_store)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
 
     result = await service.process_pending_storage_cleanup_jobs(operation_id=operation_id)
 
@@ -589,7 +614,7 @@ async def test_delete_revalidation_failure_rolls_back_vector_checkpoint(
     paragraph_hash = metadata_store.add_paragraph("重验失败后仍可检索", source="revalidate")
     kernel = _DeleteKernel(metadata_store)
     kernel.vector_store.active_hashes.add(paragraph_hash)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
     operation = _prepare_pending_paragraph_delete(
         metadata_store,
         service,
@@ -659,7 +684,7 @@ async def test_vector_upsert_losing_authority_after_await_never_mutates_store(
         ],
     )
     kernel = _DeleteKernel(metadata_store)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
 
     async def lose_authority_before_write(
         item: Dict[str, Any],
@@ -694,7 +719,7 @@ async def test_cleanup_outbox_retries_external_failure_after_metadata_commit(
     paragraph_hash = metadata_store.add_paragraph("故障注入删除测试", source="failure-retry")
     kernel = _DeleteKernel(metadata_store)
     kernel.fail_vector_deletes_remaining = 1
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
 
     first = await service._execute_delete_action(
         mode="paragraph",
@@ -708,7 +733,7 @@ async def test_cleanup_outbox_retries_external_failure_after_metadata_commit(
 
     assert first["success"] is True
     assert first["cleanup"]["failed"] == 1
-    assert metadata_store.get_paragraph(paragraph_hash)["is_deleted"] == 1
+    assert _require_paragraph(metadata_store, paragraph_hash)["is_deleted"] == 1
     assert operation_after_failure is not None
     assert operation_after_failure["status"] == "pending_cleanup"
     assert {job["status"] for job in jobs_after_failure} == {"completed", "failed"}
@@ -742,7 +767,7 @@ async def test_direct_relation_restore_removes_only_restored_hash_from_failed_de
     kernel = _DeleteKernel(metadata_store)
     kernel.vector_store.active_hashes.update({first_hash, second_hash})
     kernel.fail_vector_deletes_remaining = 1
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
 
     deleted = await service._execute_delete_action(
         mode="relation",
@@ -765,7 +790,7 @@ async def test_direct_relation_restore_removes_only_restored_hash_from_failed_de
     failed_job = next(job for job in old_jobs if job["action"] == "vector_delete")
     assert failed_job["status"] == "failed"
     assert failed_job["payload"] == {"relation_hashes": [second_hash]}
-    assert metadata_store.get_delete_operation(delete_operation_id)["status"] == "pending_cleanup"
+    assert _require_operation(metadata_store, delete_operation_id)["status"] == "pending_cleanup"
 
     connection = metadata_store.get_connection()
     connection.execute(
@@ -796,7 +821,7 @@ async def test_reactivated_paragraph_blocks_stale_failed_vector_delete(
     kernel = _DeleteKernel(metadata_store)
     kernel.vector_store.active_hashes.add(paragraph_hash)
     kernel.fail_vector_deletes_remaining = 1
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
 
     deleted = await service._execute_delete_action(
         mode="paragraph",
@@ -827,7 +852,7 @@ async def test_reactivated_paragraph_blocks_stale_failed_vector_delete(
     assert retried["deleted_vectors"] == 0
     assert len(kernel.vector_delete_calls) == 1
     assert paragraph_hash in kernel.vector_store.active_hashes
-    assert metadata_store.get_delete_operation(operation_id)["status"] == "completed"
+    assert _require_operation(metadata_store, operation_id)["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -859,7 +884,7 @@ async def test_terminal_job_atomically_settles_operation_and_global_reconcile_re
         job_id=int(claimed[0]["job_id"]),
         worker_token="atomic-worker",
     )
-    assert metadata_store.get_delete_operation(operation_id)["status"] == "completed"
+    assert _require_operation(metadata_store, operation_id)["status"] == "completed"
 
     gap_operation = metadata_store.create_delete_operation(
         mode="paragraph",
@@ -891,13 +916,13 @@ async def test_terminal_job_atomically_settles_operation_and_global_reconcile_re
     )
     connection.commit()
     kernel = _DeleteKernel(metadata_store)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
 
     reconciled = await service.process_pending_storage_cleanup_jobs()
 
     assert reconciled["claimed"] == 0
     assert gap_operation_id in reconciled["operations"]
-    assert metadata_store.get_delete_operation(gap_operation_id)["status"] == "completed"
+    assert _require_operation(metadata_store, gap_operation_id)["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -911,7 +936,7 @@ async def test_relation_restore_skips_vector_job_when_default_vectorization_is_d
     relation_hash = metadata_store.add_relation("无向量实体", "关联", "无向量目标")
     kernel = _DeleteKernel(metadata_store)
     kernel.relation_vectors_enabled = False
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
     deleted = await service._execute_delete_action(
         mode="relation",
         selector={"hashes": [relation_hash]},
@@ -924,7 +949,7 @@ async def test_relation_restore_skips_vector_job_when_default_vectorization_is_d
 
     assert restored["success"] is True
     assert restored["status"] == "restored"
-    assert metadata_store.get_relation(relation_hash)["vector_state"] == "none"
+    assert _require_relation(metadata_store, relation_hash)["vector_state"] == "none"
     assert kernel.vector_restore_calls == []
     restore_jobs = metadata_store.list_storage_cleanup_jobs(
         operation_id=str(restored["operation_id"])
@@ -944,7 +969,7 @@ async def test_relation_restore_skips_vector_job_when_default_vectorization_is_d
     operation_restored = await service._restore_delete_operation(operation)
 
     assert operation_restored["success"] is True
-    assert metadata_store.get_relation(operation_relation_hash)["vector_state"] == "none"
+    assert _require_relation(metadata_store, operation_relation_hash)["vector_state"] == "none"
     operation_jobs = metadata_store.list_storage_cleanup_jobs(
         operation_id=str(operation["operation_id"])
     )
@@ -985,7 +1010,7 @@ async def test_pending_relation_vector_restore_converges_to_none_after_disable(
     )
     kernel = _DeleteKernel(metadata_store)
     kernel.relation_vectors_enabled = False
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
 
     result = await service.process_pending_storage_cleanup_jobs(
         operation_id=operation_id,
@@ -993,8 +1018,8 @@ async def test_pending_relation_vector_restore_converges_to_none_after_disable(
 
     assert result["completed"] == 1
     assert result["failed"] == 0
-    assert metadata_store.get_relation(relation_hash)["vector_state"] == "none"
-    assert metadata_store.get_delete_operation(operation_id)["status"] == "restored"
+    assert _require_relation(metadata_store, relation_hash)["vector_state"] == "none"
+    assert _require_operation(metadata_store, operation_id)["status"] == "restored"
     assert kernel.vector_restore_calls == []
 
 
@@ -1006,7 +1031,7 @@ async def test_partial_direct_restore_keeps_original_batch_operation_restorable(
     second_hash = metadata_store.add_relation("批量实体乙", "关系二", "批量目标")
     kernel = _DeleteKernel(metadata_store)
     kernel.vector_store.active_hashes.update({first_hash, second_hash})
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
     deleted = await service._execute_delete_action(
         mode="relation",
         selector={"hashes": [first_hash, second_hash]},
@@ -1014,7 +1039,7 @@ async def test_partial_direct_restore_keeps_original_batch_operation_restorable(
         reason="partial_direct_restore",
     )
     original_operation_id = str(deleted["operation_id"])
-    assert metadata_store.get_delete_operation(original_operation_id)["status"] == "completed"
+    assert _require_operation(metadata_store, original_operation_id)["status"] == "completed"
 
     direct_restore = await service.restore_deleted_relations([first_hash])
 
@@ -1030,7 +1055,7 @@ async def test_partial_direct_restore_keeps_original_batch_operation_restorable(
     assert operation_restore["success"] is True
     assert metadata_store.get_relation(first_hash) is not None
     assert metadata_store.get_relation(second_hash) is not None
-    assert metadata_store.get_delete_operation(original_operation_id)["status"] == "restored"
+    assert _require_operation(metadata_store, original_operation_id)["status"] == "restored"
 
 
 @pytest.mark.asyncio
@@ -1079,7 +1104,7 @@ async def test_vector_delete_batch_is_saved_before_vector_upsert_await(
     )
     kernel = _DeleteKernel(metadata_store)
     kernel.vector_store.active_hashes.add("deleted-before-await")
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
 
     async def assert_delete_is_saved_before_await(
         item: Dict[str, Any],
@@ -1112,7 +1137,7 @@ async def test_delete_purge_restore_round_trip_uses_snapshot_and_outbox(
         source_type="test",
     )
     kernel = _DeleteKernel(metadata_store)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
 
     deleted = await service._execute_delete_action(
         mode="paragraph",
@@ -1122,7 +1147,7 @@ async def test_delete_purge_restore_round_trip_uses_snapshot_and_outbox(
     )
     assert deleted["success"] is True
     operation_id = str(deleted["operation_id"])
-    assert metadata_store.get_paragraph(paragraph_hash)["is_deleted"] == 1
+    assert _require_paragraph(metadata_store, paragraph_hash)["is_deleted"] == 1
     assert metadata_store.get_external_memory_ref("external:round-trip") is None
     assert metadata_store.summarize_storage_cleanup_jobs(operation_id)["unfinished"] == 0
 
@@ -1211,7 +1236,7 @@ async def test_lifecycle_delete_precondition_rejects_reinforced_candidate(
         }
     }
     kernel = _DeleteKernel(metadata_store)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
     result = await service._execute_delete_action(
         mode="relation",
         selector={
@@ -1244,7 +1269,7 @@ async def test_entity_delete_marks_linked_episode_source_dirty(
     }[source]
 
     kernel = _DeleteKernel(metadata_store)
-    service = MemoryDeleteAdminService(kernel)
+    service = _delete_service(kernel)
     result = await service._execute_delete_action(
         mode="entity",
         selector={"hashes": [entity_hash]},

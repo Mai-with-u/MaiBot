@@ -48,14 +48,22 @@ describe('配置页运行时控件', () => {
   it('离开页面后，迟到的按钮结果不会重建二维码缓存', async () => {
     vi.mocked(getConfigWidgets).mockResolvedValue(snapshot())
     let complete!: (value: ConfigWidgetSnapshot) => void
-    vi.mocked(invokeConfigWidget).mockReturnValue(new Promise((resolve) => { complete = resolve }))
+    vi.mocked(invokeConfigWidget).mockReturnValue(
+      new Promise((resolve) => {
+        complete = resolve
+      })
+    )
     const { client, unmount } = mount()
     await screen.findByAltText('扫码登录')
     fireEvent.click(screen.getByRole('button', { name: '刷新二维码' }))
     await waitFor(() => expect(invokeConfigWidget).toHaveBeenCalledOnce())
     unmount()
-    await act(async () => { complete(snapshot()) })
-    await waitFor(() => expect(client.getQueryData(['plugin-config-widgets', 'adapter.test'])).toBeUndefined())
+    await act(async () => {
+      complete(snapshot())
+    })
+    await waitFor(() =>
+      expect(client.getQueryData(['plugin-config-widgets', 'adapter.test'])).toBeUndefined()
+    )
   })
 
   it('显示二维码，按钮只调用运行时接口并更新状态', async () => {

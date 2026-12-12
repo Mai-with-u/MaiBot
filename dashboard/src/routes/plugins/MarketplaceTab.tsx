@@ -204,7 +204,10 @@ function getGrowthBoost(stats: PluginStatsData | undefined): number {
     if (rank == null || !Number.isInteger(rank) || rank < 1 || rank > GROWTH_BOOST_RANK_LIMIT) {
       return boost
     }
-    return Math.max(boost, ((GROWTH_BOOST_RANK_LIMIT + 1 - rank) / GROWTH_BOOST_RANK_LIMIT) * weight)
+    return Math.max(
+      boost,
+      ((GROWTH_BOOST_RANK_LIMIT + 1 - rank) / GROWTH_BOOST_RANK_LIMIT) * weight
+    )
   }, 0)
 }
 
@@ -234,7 +237,8 @@ function selectSurprisePlugins(
     Math.max(SURPRISE_PLUGIN_COUNT, Math.ceil(plugins.length * 0.3))
   )
 
-  return plugins.filter((plugin) => !isNapcatAdapter(plugin))
+  return plugins
+    .filter((plugin) => !isNapcatAdapter(plugin))
     .sort((left, right) => {
       const freshnessDiff = getPluginFreshness(right) - getPluginFreshness(left)
       if (freshnessDiff !== 0) {
@@ -301,7 +305,7 @@ export const MarketplaceTab = memo(function MarketplaceTab({
         const likeScore = Math.log10(likes + 1)
         const ratingScore = rating * Math.log10(ratingCount + 2)
 
-        const score = (
+        const score =
           normalizeScore(downloadScore, scoreBasis.maxDownloadScore, 4) +
           normalizeScore(likeScore, scoreBasis.maxLikeScore, 3) +
           normalizeScore(ratingScore, scoreBasis.maxRatingScore, 2) +
@@ -309,9 +313,10 @@ export const MarketplaceTab = memo(function MarketplaceTab({
           getUpdateBoost(plugin, now) +
           getGrowthBoost(stats) +
           getFreshnessBoost(plugin, scoreBasis.maxMarketplaceOrder, now)
-        )
         const icon = plugin.manifest.display?.icon
-        const hasIcon = Boolean(icon?.value?.trim()) && (icon?.type !== 'local' || Boolean(plugin.assets?.icon_64?.trim()))
+        const hasIcon =
+          Boolean(icon?.value?.trim()) &&
+          (icon?.type !== 'local' || Boolean(plugin.assets?.icon_64?.trim()))
         return (isNapcatAdapter(plugin) ? score * 0.05 : score) + (hasIcon ? ICON_BOOST_WEIGHT : 0)
       }
       if (sortBy === 'latest') {
@@ -342,22 +347,33 @@ export const MarketplaceTab = memo(function MarketplaceTab({
         const stats = getPluginStats(plugin)
         const downloadScore = Math.log10((stats?.downloads ?? plugin.downloads ?? 0) + 1)
         const likeScore = Math.log10((stats?.likes ?? 0) + 1)
-        const ratingScore = (stats?.rating ?? plugin.rating ?? 0) * Math.log10((stats?.rating_count ?? 0) + 2)
+        const ratingScore =
+          (stats?.rating ?? plugin.rating ?? 0) * Math.log10((stats?.rating_count ?? 0) + 2)
         scoreBasis.maxDownloadScore = Math.max(scoreBasis.maxDownloadScore, downloadScore)
         scoreBasis.maxLikeScore = Math.max(scoreBasis.maxLikeScore, likeScore)
         scoreBasis.maxRatingScore = Math.max(scoreBasis.maxRatingScore, ratingScore)
-        scoreBasis.maxMarketplaceOrder = Math.max(scoreBasis.maxMarketplaceOrder, plugin.marketplace_order ?? 0)
+        scoreBasis.maxMarketplaceOrder = Math.max(
+          scoreBasis.maxMarketplaceOrder,
+          plugin.marketplace_order ?? 0
+        )
       }
     }
     // 每个插件只计算一次分数和时间，排序比较时不重复解析版本日期。
-    const sortedPlugins = plugins.map((plugin) => ({
-      plugin,
-      score: getSortValue(plugin, scoreBasis, renderTime),
-      freshness: getPluginFreshness(plugin),
-    })).sort((left, right) =>
-      right.score - left.score || right.freshness - left.freshness
-      || (left.plugin.manifest.name || left.plugin.id).localeCompare(right.plugin.manifest.name || right.plugin.id)
-    ).map(({ plugin }) => plugin)
+    const sortedPlugins = plugins
+      .map((plugin) => ({
+        plugin,
+        score: getSortValue(plugin, scoreBasis, renderTime),
+        freshness: getPluginFreshness(plugin),
+      }))
+      .sort(
+        (left, right) =>
+          right.score - left.score ||
+          right.freshness - left.freshness ||
+          (left.plugin.manifest.name || left.plugin.id).localeCompare(
+            right.plugin.manifest.name || right.plugin.id
+          )
+      )
+      .map(({ plugin }) => plugin)
 
     const surprisePlugins = selectSurprisePlugins(sortedPlugins, sortBy, surpriseSeed)
     const surprisePluginIds = new Set(surprisePlugins.map(getPluginIdentity))
@@ -399,7 +415,10 @@ export const MarketplaceTab = memo(function MarketplaceTab({
     <div
       data-plugin-market-grid="true"
       className="grid gap-x-6 gap-y-8"
-      style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, max(300px, (100% - 72px) / 4)), 1fr))' }}
+      style={{
+        gridTemplateColumns:
+          'repeat(auto-fill, minmax(min(100%, max(300px, (100% - 72px) / 4)), 1fr))',
+      }}
     >
       {displayPlugins.map((plugin) => (
         <div

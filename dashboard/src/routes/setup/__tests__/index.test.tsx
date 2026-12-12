@@ -21,6 +21,8 @@ const mocks = vi.hoisted(() => {
     navigate: vi.fn(),
     toast: vi.fn(),
     changeLanguage: vi.fn(),
+    resolvedLanguage: 'zh',
+    language: 'zh',
     loadSetupStatus: vi.fn(),
     loadBotBasicConfig: vi.fn(),
     loadBasicSetupConfig: vi.fn(),
@@ -38,15 +40,24 @@ const mocks = vi.hoisted(() => {
     updateAccessToken: vi.fn(),
     fetchSetupModels: vi.fn(),
     testSetupModel: vi.fn(),
+    getInstalledPlugins: vi.fn(),
+    getPluginConfig: vi.fn(),
+    togglePlugin: vi.fn(),
   }
 })
+
+vi.mock('@/lib/plugin-api', () => ({
+  getInstalledPlugins: mocks.getInstalledPlugins,
+  getPluginConfig: mocks.getPluginConfig,
+  togglePlugin: mocks.togglePlugin,
+}))
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: mocks.t,
     i18n: {
-      resolvedLanguage: 'zh',
-      language: 'zh',
+      resolvedLanguage: mocks.resolvedLanguage,
+      language: mocks.language,
       changeLanguage: mocks.changeLanguage,
     },
   }),
@@ -179,6 +190,9 @@ async function clickNextAndWaitStep(current: number, total = 3) {
 
 beforeEach(() => {
   sessionStorage.clear()
+  mocks.resolvedLanguage = 'zh'
+  mocks.language = 'zh'
+  mocks.changeLanguage.mockReset()
   mocks.loadSetupStatus.mockResolvedValue({ ...defaultStatus })
   mocks.loadBotBasicConfig.mockResolvedValue({ ...defaultBotBasic })
   mocks.loadBasicSetupConfig.mockResolvedValue({
@@ -202,6 +216,10 @@ beforeEach(() => {
   mocks.fetchSetupModels.mockReset()
   mocks.fetchSetupModels.mockResolvedValue([{ id: 'deepseek-v4' }])
   mocks.testSetupModel.mockReset()
+  mocks.getInstalledPlugins.mockReset()
+  mocks.getInstalledPlugins.mockResolvedValue([])
+  mocks.getPluginConfig.mockReset()
+  mocks.togglePlugin.mockReset()
 })
 
 afterEach(() => {
@@ -436,23 +454,35 @@ describe('SetupPage 自定义 Token 步骤', () => {
     expect(screen.getByRole('button', { name: 'setupPage.actions.saveToken' })).toBeInTheDocument()
   })
 
-  it('Token 不满足真实校验规则时提示失败规则且不提交', async () => {
+  it('Token 不满足真实校验规则时禁用保存按钮；仅靠空白凑够长度时提交提示失败规则且不提交', async () => {
     render(<SetupPage />)
     await waitLoadingDone()
 
+    const saveButton = screen.getByRole('button', { name: 'setupPage.actions.saveToken' })
     fireEvent.change(screen.getByLabelText('setupPage.forms.customToken.label'), {
       target: { value: 'short' },
     })
     fireEvent.change(screen.getByLabelText('setupPage.forms.customToken.confirmation'), {
       target: { value: 'short' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.saveToken' }))
+    expect(saveButton).toBeDisabled()
+    expect(mocks.updateAccessToken).not.toHaveBeenCalled()
+
+    // 含前导空格时原串为 10 位使按钮可点，去除空白后不足 10 位会被提交校验拦截
+    fireEvent.change(screen.getByLabelText('setupPage.forms.customToken.label'), {
+      target: { value: ' Abcdefgh!' },
+    })
+    fireEvent.change(screen.getByLabelText('setupPage.forms.customToken.confirmation'), {
+      target: { value: ' Abcdefgh!' },
+    })
+    expect(saveButton).toBeEnabled()
+    fireEvent.click(saveButton)
 
     await waitFor(() => {
       expect(mocks.toast).toHaveBeenCalledWith({
         title: 'setupPage.toast.validationFailedTitle',
         description: `setupPage.validation.customTokenInvalid:${JSON.stringify({
-          failedRules: '长度至少 10 位, 包含大写字母, 包含特殊符号',
+          failedRules: '长度至少 10 位',
         })}`,
         variant: 'destructive',
       })
@@ -485,7 +515,9 @@ describe('SetupPage 自定义 Token 步骤', () => {
       title: 'setupPage.toast.customTokenSuccessTitle',
       description: 'setupPage.toast.customTokenSuccessDescription',
     })
-    expect(await screen.findByRole('button', { name: 'setupPage.actions.next' })).toBeInTheDocument()
+    expect(
+      await screen.findByRole('button', { name: 'setupPage.actions.next' })
+    ).toBeInTheDocument()
     expect(mocks.navigate).not.toHaveBeenCalled()
   })
 
@@ -519,16 +551,30 @@ describe('SetupPage 语言切换', () => {
     render(<SetupPage />)
     await waitLoadingDone()
 
+    fireEvent.click(screen.getByRole('button', { name: '繁體中文' }))
+    expect(mocks.changeLanguage).toHaveBeenCalledWith('zh-TW')
+
     fireEvent.click(screen.getByRole('button', { name: 'English' }))
     expect(mocks.changeLanguage).toHaveBeenCalledWith('en')
 
     fireEvent.click(screen.getByRole('button', { name: '한국어' }))
     expect(mocks.changeLanguage).toHaveBeenCalledWith('ko')
   })
+
+  it('当前语言为 zh-TW 时展示繁體中文且不会被截断为简体中文', async () => {
+    mocks.resolvedLanguage = 'zh-TW'
+    mocks.language = 'zh-TW'
+
+    render(<SetupPage />)
+    await waitLoadingDone()
+
+    const triggerButton = screen.getByRole('button', { name: '繁體中文' })
+    expect(triggerButton).toHaveTextContent('繁體中文')
+    expect(triggerButton).not.toHaveTextContent('简体中文')
+  })
 })
 
 describe('SetupPage 错误态与空态', () => {
-
   it('配置未返回前显示加载态，不渲染表单', () => {
     mocks.loadSetupStatus.mockImplementation(() => new Promise(() => {}))
     render(<SetupPage />)
@@ -603,9 +649,14 @@ describe('SetupPage 错误态与空态', () => {
     render(<SetupPage />)
     await waitLoadingDone()
     await advanceTo('personality', 'defineModel', 'replyer', 'planner')
-    fireEvent.change(screen.getByRole('textbox', { name: /setupPage\.forms\.modelSetup\.planner\.identifier\.label/ }), {
-      target: { value: '   ' },
-    })
+    fireEvent.change(
+      screen.getByRole('textbox', {
+        name: /setupPage\.forms\.modelSetup\.planner\.identifier\.label/,
+      }),
+      {
+        target: { value: '   ' },
+      }
+    )
 
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.next' }))
 
@@ -623,9 +674,18 @@ describe('SetupPage 错误态与空态', () => {
     mocks.completeSetup.mockRejectedValue(new Error('写入失败'))
     render(<SetupPage />)
     await waitLoadingDone()
-    await advanceTo('personality', 'defineModel', 'replyer', 'planner', 'groupReplies', 'desktopPet', 'dashboardAppearance')
+    await advanceTo(
+      'personality',
+      'defineModel',
+      'replyer',
+      'planner',
+      'groupReplies',
+      'desktopPet',
+      'dashboardAppearance',
+      'chatPlatform'
+    )
 
-    fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.complete' }))
+    fireEvent.click(screen.getByRole('button', { name: 'setupPage.platform.startChat' }))
 
     await waitFor(() => {
       expect(mocks.toast).toHaveBeenCalledWith({
@@ -662,8 +722,6 @@ describe('SetupPage 错误态与空态', () => {
   })
 })
 
-
-
 async function advanceTo(...steps: string[]) {
   for (const step of steps) {
     const template = screen.queryByRole('button', { name: 'setupPage.steps.personality.template' })
@@ -690,7 +748,8 @@ it('刷新后恢复模型草稿，重新输入 API Key 后接续原步骤', asyn
   const apiKey = () => screen.getByLabelText('setupPage.forms.apiProvider.apiKey.label')
   fireEvent.change(apiKey(), { target: { value: 'draft-secret' } })
   await advanceTo('replyer', 'planner')
-  const modelInput = () => screen.getByPlaceholderText('setupPage.forms.modelSetup.identifierPlaceholder')
+  const modelInput = () =>
+    screen.getByPlaceholderText('setupPage.forms.modelSetup.identifierPlaceholder')
   fireEvent.change(modelInput(), { target: { value: 'my-planner' } })
   unmount()
 
@@ -713,12 +772,14 @@ it('先选择人设路径，返回切换时保留各自的草稿', async () => {
       name: `setupPage.steps.personality.${mode === 'manual' ? 'editTitle' : 'templateTitle'}`,
     })
   }
-  const field = () => screen.getByRole('textbox', { name: 'setupPage.forms.personality.personality.label' })
+  const field = () =>
+    screen.getByRole('textbox', { name: 'setupPage.forms.personality.personality.label' })
   const back = async (title: string) => {
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.previous' }))
     await screen.findByRole('heading', { name: `setupPage.steps.personality.${title}` })
   }
-  const preset = () => screen.queryByRole('combobox', { name: 'setupPage.forms.personality.presets.label' })
+  const preset = () =>
+    screen.queryByRole('combobox', { name: 'setupPage.forms.personality.presets.label' })
   const editTemplate = async () => {
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.next' }))
     await screen.findByRole('heading', { name: 'setupPage.steps.personality.editTitle' })
@@ -735,7 +796,9 @@ it('先选择人设路径，返回切换时保留各自的草稿', async () => {
   await choose('template')
   expect(screen.getByText('setupPage.defaults.personality.personality')).toBeInTheDocument()
   expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
-  expect(screen.queryByRole('button', { name: /setupPage\.forms\.personality\.expand/ })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: /setupPage\.forms\.personality\.expand/ })
+  ).not.toBeInTheDocument()
   expect(preset()).toBeInTheDocument()
   await editTemplate()
   fireEvent.change(field(), { target: { value: '模板草稿' } })
@@ -749,7 +812,9 @@ it('先选择人设路径，返回切换时保留各自的草稿', async () => {
   await editTemplate()
   expect(field()).toHaveValue('模板草稿')
   await advanceTo('defineModel')
-  expect(mocks.savePersonalityConfig).toHaveBeenCalledWith(expect.objectContaining({ personality: '模板草稿' }))
+  expect(mocks.savePersonalityConfig).toHaveBeenCalledWith(
+    expect.objectContaining({ personality: '模板草稿' })
+  )
 })
 
 it('展开当前阶段，保存基础设置后进入带试聊引导的聊天页', async () => {
@@ -757,18 +822,31 @@ it('展开当前阶段，保存基础设置后进入带试聊引导的聊天页'
   await waitLoadingDone()
   expect(screen.getByRole('list', { name: 'setupPage.steps.botProfile.title' })).toBeInTheDocument()
   await advanceTo('personality', 'defineModel')
-  expect(screen.queryByRole('list', { name: 'setupPage.steps.botProfile.title' })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('list', { name: 'setupPage.steps.botProfile.title' })
+  ).not.toBeInTheDocument()
   expect(screen.getByRole('list', { name: 'setupPage.steps.modelSetup.title' })).toBeInTheDocument()
   await advanceTo('replyer', 'planner', 'groupReplies')
-  expect(screen.queryByRole('list', { name: 'setupPage.steps.modelSetup.title' })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('list', { name: 'setupPage.steps.modelSetup.title' })
+  ).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('switch', { name: 'setupPage.steps.groupReplies.label' }))
   await advanceTo('desktopPet')
   fireEvent.click(screen.getByRole('switch', { name: 'setupPage.steps.desktopPet.label' }))
-  expect(screen.queryByRole('button', { name: /settings\.appearance\.dashboardStyles/ })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: /settings\.appearance\.dashboardStyles/ })
+  ).not.toBeInTheDocument()
   await advanceTo('dashboardAppearance')
-  expect(screen.queryByRole('switch', { name: 'setupPage.steps.desktopPet.label' })).not.toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: /settings\.appearance\.dashboardStyles\.future-retro\.label/ }))
-  fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.complete' }))
+  expect(
+    screen.queryByRole('switch', { name: 'setupPage.steps.desktopPet.label' })
+  ).not.toBeInTheDocument()
+  fireEvent.click(
+    screen.getByRole('button', {
+      name: /settings\.appearance\.dashboardStyles\.future-retro\.label/,
+    })
+  )
+  await advanceTo('chatPlatform')
+  fireEvent.click(screen.getByRole('button', { name: 'setupPage.platform.startChat' }))
   await waitFor(() => {
     expect(mocks.navigate).toHaveBeenCalledWith({ to: '/chat', search: { setupTrial: true } })
   })
@@ -786,7 +864,9 @@ describe('SetupPage 模型列表拉取', () => {
     await waitLoadingDone()
     await advanceTo('personality', 'defineModel')
 
-    expect(screen.queryByPlaceholderText('setupPage.forms.modelSetup.identifierPlaceholder')).not.toBeInTheDocument()
+    expect(
+      screen.queryByPlaceholderText('setupPage.forms.modelSetup.identifierPlaceholder')
+    ).not.toBeInTheDocument()
     await advanceTo('replyer')
     await vi.advanceTimersByTimeAsync(600 + 1000 + 2000)
     await waitFor(() => expect(mocks.fetchSetupModels).toHaveBeenCalledTimes(3))
@@ -827,7 +907,11 @@ describe('SetupPage 连通性测试', () => {
 
     expect(await screen.findByText('401 invalid key')).toBeInTheDocument()
     expect(mocks.saveApiProviderSetupConfig).toHaveBeenCalledWith(customProvider)
-    expect(mocks.saveModelSetupConfig).toHaveBeenCalledWith(defaultModelSetup, 'MyProvider', 'replyer')
+    expect(mocks.saveModelSetupConfig).toHaveBeenCalledWith(
+      defaultModelSetup,
+      'MyProvider',
+      'replyer'
+    )
     expect(mocks.testSetupModel).toHaveBeenCalledExactlyOnceWith('glm-5')
     expect(screen.getByText('setupPage.connectionTest.canContinue')).toBeInTheDocument()
     // 测试失败只作参考，仍可继续。
@@ -836,7 +920,11 @@ describe('SetupPage 连通性测试', () => {
     expect(screen.queryByText('401 invalid key')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.connectionTest.button' }))
     expect(await screen.findByText('setupPage.connectionTest.roles.planner')).toBeInTheDocument()
-    expect(mocks.saveModelSetupConfig).toHaveBeenLastCalledWith(defaultModelSetup, 'MyProvider', 'planner')
+    expect(mocks.saveModelSetupConfig).toHaveBeenLastCalledWith(
+      defaultModelSetup,
+      'MyProvider',
+      'planner'
+    )
     expect(mocks.testSetupModel).toHaveBeenNthCalledWith(2, 'deepseek-v4')
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.previous' }))
     expect(screen.getByText('401 invalid key')).toBeInTheDocument()

@@ -61,7 +61,7 @@ beforeEach(() => {
 /** 构造一条可编辑的事实记录 */
 function makeFact(
   metadata: Record<string, unknown> = {},
-  overrides: Partial<MemoryRecordPayload> = {},
+  overrides: Partial<MemoryRecordPayload> = {}
 ): MemoryRecordPayload {
   return {
     type: 'fact',
@@ -99,7 +99,7 @@ function renderDialog(props: Partial<Parameters<typeof MemoryFactEditorDialog>[0
       saving={false}
       onSubmit={onSubmit}
       {...props}
-    />,
+    />
   )
   return { onOpenChange, onSubmit }
 }
@@ -151,7 +151,7 @@ function FactEditorHost({ record }: { record: MemoryRecordPayload | null }) {
 /** 填写创建所需的三个必填字段 */
 async function fillRequired(
   user: ReturnType<typeof userEvent.setup>,
-  values: { scopeId?: string; factKey?: string; valueText?: string } = {},
+  values: { scopeId?: string; factKey?: string; valueText?: string } = {}
 ) {
   await user.type(screen.getByLabelText('归属 ID'), values.scopeId ?? 'person-1')
   await user.type(screen.getByLabelText('事实键'), values.factKey ?? 'favorite_drink')
@@ -162,7 +162,7 @@ async function fillRequired(
 async function chooseSelect(
   user: ReturnType<typeof userEvent.setup>,
   label: string,
-  option: string,
+  option: string
 ) {
   await user.click(screen.getByLabelText(label))
   await user.click(await screen.findByRole('option', { name: option }))
@@ -179,7 +179,7 @@ describe('MemoryFactEditorDialog 打开与回填', () => {
     renderDialog()
     expect(screen.getByText('新增结构化事实')).toBeInTheDocument()
     expect(
-      screen.getByText('内容变化会生成新版本并保留旧事实的状态记录，分类变化会直接更新当前 claim。'),
+      screen.getByText('内容变化会生成新版本并保留旧事实的状态记录，分类变化会直接更新当前 claim。')
     ).toBeInTheDocument()
     expect(screen.getByLabelText('归属类型')).toBeEnabled()
     expect(screen.getByLabelText('归属 ID')).toBeEnabled()
@@ -275,7 +275,7 @@ describe('MemoryFactEditorDialog 打开与回填', () => {
             stability: 'volatile',
             authority: 'system',
           },
-        },
+        }
       ),
     })
     expect(screen.getByLabelText('归属类型')).toHaveTextContent('人物')
@@ -419,7 +419,7 @@ describe('MemoryFactEditorDialog 提交', () => {
         profile_section: 'interaction_preferences',
         reason: 'knowledge_base_fact_update',
         updated_by: 'knowledge_base',
-      }),
+      })
     )
   })
 
@@ -435,7 +435,7 @@ describe('MemoryFactEditorDialog 提交', () => {
           scope_id: 'person-1',
           fact_key: 'favorite_drink',
           value_text: '咖啡',
-        }),
+        })
       )
     })
     expect(toastMock).toHaveBeenCalledWith({
@@ -492,7 +492,7 @@ describe('MemoryFactEditorDialog 提交', () => {
     await waitFor(() => {
       expect(updateFactMock).toHaveBeenCalledWith(
         'fact-1',
-        expect.objectContaining({ value_text: '绿茶', profile_section: 'interaction_preferences' }),
+        expect.objectContaining({ value_text: '绿茶', profile_section: 'interaction_preferences' })
       )
     })
     expect(toastMock).toHaveBeenCalledWith({
@@ -524,7 +524,7 @@ describe('MemoryFactEditorDialog 提交', () => {
     createFactMock.mockReturnValue(
       new Promise((resolve) => {
         resolveCreate = resolve
-      }),
+      })
     )
     render(<FactEditorHost record={null} />)
     await fillRequired(user)
@@ -532,7 +532,9 @@ describe('MemoryFactEditorDialog 提交', () => {
 
     expect(screen.getByRole('button', { name: '取消' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '保存事实' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '保存事实' }).querySelector('.animate-spin')).not.toBeNull()
+    expect(
+      screen.getByRole('button', { name: '保存事实' }).querySelector('.animate-spin')
+    ).not.toBeNull()
 
     resolveCreate({ success: true, claim: { claim_id: 'fact-new' }, refresh_queued: false })
     await waitFor(() => {

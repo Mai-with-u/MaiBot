@@ -228,16 +228,22 @@ class GitMirrorService:
                 current = await _run_git_process(["git", "symbolic-ref", "--short", "HEAD"], cwd=repository_path)
                 if current.returncode:
                     return {"success": False, "error": "当前处于 detached HEAD，请明确选择更新分支", "status_code": 409}
-                branch = current.stdout.strip()
+                resolved_branch = current.stdout.strip()
+            else:
+                resolved_branch = branch
+            if not isinstance(resolved_branch, str):
+                return {"success": False, "error": "无效的更新分支", "status_code": 400}
             # 不允许以选项或 refspec 注入 Git 参数。
-            checked = await _run_git_process(["git", "check-ref-format", f"refs/heads/{branch}"], cwd=repository_path)
-            if checked.returncode or branch.startswith("-"):
+            checked = await _run_git_process(
+                ["git", "check-ref-format", f"refs/heads/{resolved_branch}"], cwd=repository_path
+            )
+            if checked.returncode or resolved_branch.startswith("-"):
                 return {"success": False, "error": "无效的更新分支", "status_code": 400}
             from src.plugin_market.sources import download_source
 
             source = await asyncio.to_thread(download_source)
             url = source.clone_url(owner, repo)
-            cmd = ["git", "fetch", "--no-tags", url, f"refs/heads/{branch}"]
+            cmd = ["git", "fetch", "--no-tags", url, f"refs/heads/{resolved_branch}"]
             executed.append(" ".join(cmd))
             fetched = await _run_git_process(cmd, cwd=repository_path)
             if fetched.returncode:

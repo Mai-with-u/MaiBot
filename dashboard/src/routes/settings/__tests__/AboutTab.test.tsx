@@ -64,7 +64,7 @@ describe('AboutTab', () => {
     render(<AboutTab />)
 
     expect(
-      screen.getByRole('heading', { name: `settings.about.aboutApp ${APP_NAME}` }),
+      screen.getByRole('heading', { name: `settings.about.aboutApp ${APP_NAME}` })
     ).toBeInTheDocument()
     expect(screen.getByText(`settings.about.version ${APP_VERSION}`)).toBeInTheDocument()
     expect(screen.getByText('settings.about.appDesc')).toBeInTheDocument()
@@ -83,8 +83,12 @@ describe('AboutTab', () => {
     expect(screen.getByRole('heading', { name: 'settings.about.openSource' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'settings.about.author' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'settings.about.techStack' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'settings.about.openSourceThanks' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'settings.about.openSourceLicense' })).toBeInTheDocument()
+    expect(
+      screen.getByRole('heading', { name: 'settings.about.openSourceThanks' })
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('heading', { name: 'settings.about.openSourceLicense' })
+    ).toBeInTheDocument()
     expect(screen.getByText('settings.about.licenseDesc')).toBeInTheDocument()
     expect(screen.getByText('settings.about.licenseDeps')).toBeInTheDocument()
     expect(screen.getByText('MaiBot WebUI')).toBeInTheDocument()

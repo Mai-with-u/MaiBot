@@ -7,6 +7,7 @@ import wave
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from src.common.data_models.message_component_data_model import (
     AtComponent, EmojiComponent, MessageSequence, TextComponent, VoiceComponent,
@@ -37,9 +38,13 @@ async def test_reply_attachment_uses_assigned_voice_once(
                       extra_params={"voice_id": voice_id})
     config = ModelConfig(models=[model], api_providers=[provider])
     monkeypatch.setattr(config_manager, "model_config", config)
-    assert "attach_voice" not in get_tool_spec().parameters_schema["properties"]
+    schema = get_tool_spec().parameters_schema
+    assert schema is not None
+    assert "attach_voice" not in schema["properties"]
     config.model_task_config.tts.model_list = [model.name]
-    assert mode in get_tool_spec().parameters_schema["properties"]["attach_voice"]["enum"]
+    schema = get_tool_spec().parameters_schema
+    assert schema is not None
+    assert mode in schema["properties"]["attach_voice"]["enum"]
 
     text = "你好。下次见。"
     output = io.BytesIO()
@@ -82,7 +87,10 @@ async def test_reply_attachment_uses_assigned_voice_once(
         assert result[:-1] == items
         voice = result[-1].sequence.components[0]
     assert isinstance(voice, VoiceComponent) and voice.content == text
-    assert base64.b64decode((await voice.to_seg()).data) == audio
+    segment = await voice.to_seg()
+    audio_data = segment.data
+    assert isinstance(audio_data, str)
+    assert base64.b64decode(audio_data) == audio
 
 
 @pytest.mark.asyncio
@@ -117,9 +125,12 @@ async def test_preview_uses_form_connection_without_assignment(monkeypatch: pyte
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(receive))
     monkeypatch.setattr("src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient", lambda **kw: client)
-    source = {"draft_api_key": "draft-key"} if draft else {"api_provider": "套餐"}
-    response = await model_router.preview_speech(model_router.SpeechPreviewRequest(
-        model_identifier="stepaudio-2.5-tts", voice_id="wenrounvsheng", **source,
-    ))
+    preview = model_router.SpeechPreviewRequest(
+        model_identifier="stepaudio-2.5-tts",
+        voice_id="wenrounvsheng",
+        draft_api_key=SecretStr("draft-key") if draft else None,
+        api_provider=None if draft else "套餐",
+    )
+    response = await model_router.preview_speech(preview)
     assert response.body == output.getvalue() and response.media_type == "audio/wav"
     assert client.is_closed

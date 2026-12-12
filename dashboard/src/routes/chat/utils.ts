@@ -1,7 +1,10 @@
+import { getHostRuntime } from '@/host/state'
+
 import { VIRTUAL_TABS_STORAGE_KEY } from './types'
 import type { ChatMessage, ChatTab, SavedVirtualTab } from './types'
 
 const USER_AVATAR_VERSION_STORAGE_KEY = 'maibot_webui_user_avatar_version'
+const CHAT_CLEARED_AT_STORAGE_PREFIX = 'maibot_webui_chat_cleared_at'
 
 // Bot 内部统一聊天中主人的固定用户 ID，与主程序 INTERNAL_CHAT_USER_ID 一致；所有网页聊天室共用这一身份
 export const INTERNAL_CHAT_USER_ID = 'owner'
@@ -9,10 +12,14 @@ export const INTERNAL_CHAT_USER_ID = 'owner'
 export function isChatRuntimeEventCurrent(
   messages: ChatMessage[],
   timestamp: number,
-  replayed = false,
+  replayed = false
 ): boolean {
-  return !replayed && !messages.some((message) =>
-    (message.type === 'user' || message.type === 'bot') && message.timestamp > timestamp
+  return (
+    !replayed &&
+    !messages.some(
+      (message) =>
+        (message.type === 'user' || message.type === 'bot') && message.timestamp > timestamp
+    )
   )
 }
 
@@ -55,6 +62,54 @@ export function saveVirtualTabs(tabs: SavedVirtualTab[]): void {
   } catch (e) {
     console.error('[Chat] 保存虚拟标签页失败:', e)
   }
+}
+
+function chatClearedAtStorageKey(): string {
+  return `${CHAT_CLEARED_AT_STORAGE_PREFIX}:${getHostRuntime().selected_bot_id ?? 'standalone'}`
+}
+
+function readChatClearedAtMap(): Record<string, number> {
+  const raw = localStorage.getItem(chatClearedAtStorageKey())
+  if (!raw) return {}
+  const parsed: unknown = JSON.parse(raw)
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('聊天清空时间戳存储格式无效')
+  }
+  const map: Record<string, number> = {}
+  for (const [tabId, value] of Object.entries(parsed)) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      map[tabId] = value
+    }
+  }
+  return map
+}
+
+export function getChatClearedAt(tabId: string): number | null {
+  return readChatClearedAtMap()[tabId] ?? null
+}
+
+export function setChatClearedAt(tabId: string, timestampSeconds: number): void {
+  const map = readChatClearedAtMap()
+  map[tabId] = timestampSeconds
+  localStorage.setItem(chatClearedAtStorageKey(), JSON.stringify(map))
+}
+
+export function clearChatClearedAt(tabId: string): void {
+  const map = readChatClearedAtMap()
+  delete map[tabId]
+  if (Object.keys(map).length === 0) {
+    localStorage.removeItem(chatClearedAtStorageKey())
+    return
+  }
+  localStorage.setItem(chatClearedAtStorageKey(), JSON.stringify(map))
+}
+
+export function filterMessagesAfterClear<T extends { timestamp: number }>(
+  messages: T[],
+  clearedAt: number | null
+): T[] {
+  if (clearedAt == null) return messages
+  return messages.filter((message) => message.timestamp > clearedAt)
 }
 
 // 本地聊天会话对用户来说就是和 bot 对话，不展示内部 WebUI 占位名。

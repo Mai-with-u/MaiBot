@@ -18,7 +18,13 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { TabsContent } from '@/components/ui/tabs'
 
 import type { UseMemoryTuningResult } from '../hooks/useMemoryTuning'
@@ -94,14 +100,18 @@ const PARAMETER_ORDER = [
 ]
 
 const RESULT_METRICS = [
-  { key: 'precision_at_1', labelKey: 'memory.tuning.result.metrics.precisionAt1', format: 'percent' },
+  {
+    key: 'precision_at_1',
+    labelKey: 'memory.tuning.result.metrics.precisionAt1',
+    format: 'percent',
+  },
   { key: 'recall_at_k', labelKey: 'memory.tuning.result.metrics.recallAtK', format: 'percent' },
   { key: 'empty_rate', labelKey: 'memory.tuning.result.metrics.emptyRate', format: 'percent' },
   { key: 'avg_elapsed_ms', labelKey: 'memory.tuning.result.metrics.avgElapsedMs', format: 'ms' },
 ] as const
 
 const PARAMETER_KEYS = Object.fromEntries(
-  PARAMETER_ORDER.map((path) => [path, path.replaceAll('.', '_')]),
+  PARAMETER_ORDER.map((path) => [path, path.replaceAll('.', '_')])
 ) as Record<string, string>
 
 const VALUE_LABEL_KEYS: Record<string, Record<string, string>> = {
@@ -123,13 +133,14 @@ const VALUE_LABEL_KEYS: Record<string, Record<string, string>> = {
 
 const TUNING_REASON_KEYS: Record<string, string> = {
   holdout_empty: 'memory.tuning.result.reasons.holdoutEmpty',
-  holdout_online_like_validation_failed: 'memory.tuning.result.reasons.holdoutOnlineLikeValidationFailed',
+  holdout_online_like_validation_failed:
+    'memory.tuning.result.reasons.holdoutOnlineLikeValidationFailed',
 }
 
 function formatSnapshotValue(
   value: unknown,
   t: (key: string, options?: Record<string, unknown>) => string,
-  path?: string,
+  path?: string
 ): string {
   if (value === null) {
     return 'null'
@@ -154,7 +165,9 @@ function formatSnapshotValue(
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
 }
 
 function numberFrom(value: unknown): number | undefined {
@@ -177,7 +190,7 @@ function formatResultValue(value: number | undefined, format: 'number' | 'percen
 
 function formatTuningReason(
   reason: string,
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: (key: string, options?: Record<string, unknown>) => string
 ): string {
   const normalized = reason.trim()
   if (!normalized) {
@@ -210,7 +223,9 @@ function isTuningTaskRecommended(task: Record<string, unknown>): boolean {
   return validation.recommended === true || task.recommended === true
 }
 
-function getTuningEvaluationSummary(task: Record<string, unknown> | undefined): TuningEvaluationSummary | null {
+function getTuningEvaluationSummary(
+  task: Record<string, unknown> | undefined
+): TuningEvaluationSummary | null {
   if (!task) {
     return null
   }
@@ -227,16 +242,17 @@ function getTuningEvaluationSummary(task: Record<string, unknown> | undefined): 
   const baselineScore = numberFrom(baselineEval.score)
   const bestScore = numberFrom(bestEval.score) ?? numberFrom(task.best_score)
   const directScoreDelta = numberFrom(deltas.score)
-  const scoreDelta = directScoreDelta ?? (
-    baselineScore !== undefined && bestScore !== undefined ? bestScore - baselineScore : undefined
-  )
+  const scoreDelta =
+    directScoreDelta ??
+    (baselineScore !== undefined && bestScore !== undefined ? bestScore - baselineScore : undefined)
   const holdoutCaseCount = numberFrom(validation.holdout_case_count)
   const recommended = isTuningTaskRecommended(task)
-  const hasEvaluation = baselineScore !== undefined
-    || bestScore !== undefined
-    || Object.keys(baselineMetrics).length > 0
-    || Object.keys(bestMetrics).length > 0
-    || Object.keys(deltas).length > 0
+  const hasEvaluation =
+    baselineScore !== undefined ||
+    bestScore !== undefined ||
+    Object.keys(baselineMetrics).length > 0 ||
+    Object.keys(bestMetrics).length > 0 ||
+    Object.keys(deltas).length > 0
 
   return {
     baselineScore,
@@ -268,16 +284,14 @@ function collectSnapshotEntries(value: unknown, prefix = ''): SnapshotEntry[] {
 
 function buildReadableSnapshotEntries(
   entries: SnapshotEntry[],
-  t: (key: string, options?: Record<string, unknown>) => string,
-): { readableEntries: ReadableSnapshotEntry[], technicalCount: number } {
+  t: (key: string, options?: Record<string, unknown>) => string
+): { readableEntries: ReadableSnapshotEntry[]; technicalCount: number } {
   const entryMap = new Map(entries.map((entry) => [entry.path, entry.rawValue]))
-  const readableEntries = PARAMETER_ORDER
-    .filter((path) => entryMap.has(path))
-    .map((path) => ({
-      path,
-      label: t(`memory.tuning.parameters.${PARAMETER_KEYS[path]}`),
-      value: formatSnapshotValue(entryMap.get(path), t, path),
-    }))
+  const readableEntries = PARAMETER_ORDER.filter((path) => entryMap.has(path)).map((path) => ({
+    path,
+    label: t(`memory.tuning.parameters.${PARAMETER_KEYS[path]}`),
+    value: formatSnapshotValue(entryMap.get(path), t, path),
+  }))
   const technicalCount = entries.filter((entry) => !PARAMETER_KEYS[entry.path]).length
 
   return { readableEntries, technicalCount }
@@ -286,8 +300,8 @@ function buildReadableSnapshotEntries(
 function buildSnapshotDiff(
   runtimeEntries: SnapshotEntry[],
   persistableEntries: SnapshotEntry[],
-  t: (key: string, options?: Record<string, unknown>) => string,
-): { readableDiffs: SnapshotDiffEntry[], technicalDiffCount: number } {
+  t: (key: string, options?: Record<string, unknown>) => string
+): { readableDiffs: SnapshotDiffEntry[]; technicalDiffCount: number } {
   const runtimeMap = new Map(runtimeEntries.map((entry) => [entry.path, entry.rawValue]))
   const persistableMap = new Map(persistableEntries.map((entry) => [entry.path, entry.rawValue]))
   const allPaths = Array.from(new Set([...runtimeMap.keys(), ...persistableMap.keys()])).sort()
@@ -318,32 +332,37 @@ function SnapshotSummarySection({
   emptyText,
 }: {
   title: string
-  description: string
+  description?: string
   entries: ReadableSnapshotEntry[]
   technicalCount: number
   technicalNote: string
   emptyText: string
 }) {
   return (
-    <section className="space-y-3 rounded-md border bg-muted/15 p-4">
+    <section className="space-y-2.5">
       <div>
         <div className="text-sm font-medium">{title}</div>
-        <div className="text-xs text-muted-foreground">{description}</div>
+        {description ? <div className="text-muted-foreground text-xs">{description}</div> : null}
       </div>
       {entries.length > 0 ? (
         <div className="grid gap-2 md:grid-cols-2">
           {entries.map((entry) => (
-            <div key={entry.path} className="min-w-0 rounded-md border bg-background px-3 py-2">
-              <div className="text-xs leading-5 text-muted-foreground">{entry.label}</div>
-              <div className="break-all text-sm leading-6">{entry.value}</div>
+            <div
+              key={entry.path}
+              className="border-border/60 bg-muted/15 min-w-0 rounded-sm border px-3 py-2"
+            >
+              <div className="text-muted-foreground text-xs leading-5">{entry.label}</div>
+              <div className="text-sm leading-6 break-all">{entry.value}</div>
             </div>
           ))}
         </div>
       ) : (
-        <div className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">{emptyText}</div>
+        <div className="text-muted-foreground rounded-sm border border-dashed p-3 text-sm">
+          {emptyText}
+        </div>
       )}
       {technicalCount > 0 ? (
-        <div className="rounded-md border border-dashed bg-background/60 p-3 text-xs text-muted-foreground">
+        <div className="bg-muted/20 text-muted-foreground rounded-sm border border-dashed p-3 text-xs">
           {technicalNote}
         </div>
       ) : null}
@@ -351,17 +370,11 @@ function SnapshotSummarySection({
   )
 }
 
-function SnapshotResultCard({
-  title,
-  description,
-}: {
-  title: string
-  description: string
-}) {
+function SnapshotResultCard({ title, description }: { title: string; description: string }) {
   return (
-    <div className="min-w-0 rounded-md border bg-muted/15 p-4">
+    <div className="bg-muted/15 min-w-0 rounded-md border p-4">
       <div className="text-sm font-medium">{title}</div>
-      <div className="mt-2 text-sm leading-6 text-muted-foreground">{description}</div>
+      <div className="text-muted-foreground mt-2 text-sm leading-6">{description}</div>
     </div>
   )
 }
@@ -380,9 +393,9 @@ function TuningResultMetricRow({
   format: 'percent' | 'ms'
 }) {
   return (
-    <div className="grid gap-2 rounded-md border bg-background px-3 py-2 sm:grid-cols-[minmax(0,1fr)_auto]">
+    <div className="bg-background grid gap-2 rounded-md border px-3 py-2 sm:grid-cols-[minmax(0,1fr)_auto]">
       <div className="text-sm font-medium">{label}</div>
-      <div className="text-sm leading-6 text-muted-foreground sm:text-right">
+      <div className="text-muted-foreground text-sm leading-6 sm:text-right">
         {formatResultValue(baseline, format)}
         <span className="mx-1.5">→</span>
         {formatResultValue(best, format)}
@@ -403,7 +416,7 @@ function TuningResultOverview({
 }) {
   if (!task) {
     return (
-      <section className="rounded-md border border-dashed p-4 text-sm text-muted-foreground">
+      <section className="text-muted-foreground rounded-md border border-dashed p-4 text-sm">
         {t('memory.tuning.result.noTask')}
       </section>
     )
@@ -432,11 +445,15 @@ function TuningResultOverview({
           />
           <SnapshotResultCard
             title={t('memory.tuning.result.roundsTitle')}
-            description={roundsDone !== undefined && roundsTotal !== undefined ? `${roundsDone}/${roundsTotal}` : '-'}
+            description={
+              roundsDone !== undefined && roundsTotal !== undefined
+                ? `${roundsDone}/${roundsTotal}`
+                : '-'
+            }
           />
         </div>
         {reasonText ? (
-          <div className="rounded-md border border-dashed bg-background/60 p-3 text-xs text-muted-foreground">
+          <div className="bg-background/60 text-muted-foreground rounded-md border border-dashed p-3 text-xs">
             {t('memory.tuning.result.errorReason', { reason: reasonText })}
           </div>
         ) : null}
@@ -444,45 +461,57 @@ function TuningResultOverview({
     )
   }
 
-  const scoreText = evaluation.baselineScore !== undefined || evaluation.bestScore !== undefined
-    ? `${formatResultValue(evaluation.baselineScore, 'number')} → ${formatResultValue(evaluation.bestScore, 'number')}${evaluation.scoreDelta !== undefined ? ` · Δ ${formatResultDelta(evaluation.scoreDelta, 'number')}` : ''}`
-    : '-'
-  const validationText = evaluation.holdoutCaseCount !== undefined
-    ? t('memory.tuning.result.holdoutWithCount', {
-      count: evaluation.holdoutCaseCount,
-      result: evaluation.recommended ? t('memory.tuning.result.validationPassed') : t('memory.tuning.result.validationFailed'),
-    })
-    : evaluation.recommended ? t('memory.tuning.result.validationPassed') : t('memory.tuning.result.validationFailed')
+  const scoreText =
+    evaluation.baselineScore !== undefined || evaluation.bestScore !== undefined
+      ? `${formatResultValue(evaluation.baselineScore, 'number')} → ${formatResultValue(evaluation.bestScore, 'number')}${evaluation.scoreDelta !== undefined ? ` · Δ ${formatResultDelta(evaluation.scoreDelta, 'number')}` : ''}`
+      : '-'
+  const validationText =
+    evaluation.holdoutCaseCount !== undefined
+      ? t('memory.tuning.result.holdoutWithCount', {
+          count: evaluation.holdoutCaseCount,
+          result: evaluation.recommended
+            ? t('memory.tuning.result.validationPassed')
+            : t('memory.tuning.result.validationFailed'),
+        })
+      : evaluation.recommended
+        ? t('memory.tuning.result.validationPassed')
+        : t('memory.tuning.result.validationFailed')
   const metricRows = RESULT_METRICS.map((metric) => {
     const baseline = numberFrom(evaluation.baselineMetrics[metric.key])
     const best = numberFrom(evaluation.bestMetrics[metric.key])
-    const delta = numberFrom(evaluation.deltas[metric.key]) ?? (
-      baseline !== undefined && best !== undefined ? best - baseline : undefined
-    )
+    const delta =
+      numberFrom(evaluation.deltas[metric.key]) ??
+      (baseline !== undefined && best !== undefined ? best - baseline : undefined)
     return { ...metric, baseline, best, delta }
-  }).filter((metric) => metric.baseline !== undefined || metric.best !== undefined || metric.delta !== undefined)
+  }).filter(
+    (metric) =>
+      metric.baseline !== undefined || metric.best !== undefined || metric.delta !== undefined
+  )
 
   return (
     <section className="space-y-4">
       <div className="grid gap-3 md:grid-cols-3">
         <SnapshotResultCard
           title={t('memory.tuning.result.recommendationTitle')}
-          description={evaluation.recommended ? t('memory.tuning.result.recommended') : t('memory.tuning.result.notRecommended')}
+          description={
+            evaluation.recommended
+              ? t('memory.tuning.result.recommended')
+              : t('memory.tuning.result.notRecommended')
+          }
         />
-        <SnapshotResultCard
-          title={t('memory.tuning.result.scoreTitle')}
-          description={scoreText}
-        />
+        <SnapshotResultCard title={t('memory.tuning.result.scoreTitle')} description={scoreText} />
         <SnapshotResultCard
           title={t('memory.tuning.result.validationTitle')}
           description={validationText}
         />
       </div>
       {metricRows.length > 0 ? (
-        <div className="space-y-2 rounded-md border bg-muted/15 p-4">
+        <div className="bg-muted/15 space-y-2 rounded-md border p-4">
           <div>
             <div className="text-sm font-medium">{t('memory.tuning.result.metricsTitle')}</div>
-            <div className="text-xs text-muted-foreground">{t('memory.tuning.result.metricsDescription')}</div>
+            <div className="text-muted-foreground text-xs">
+              {t('memory.tuning.result.metricsDescription')}
+            </div>
           </div>
           <div className="grid gap-2 xl:grid-cols-2">
             {metricRows.map((metric) => (
@@ -499,7 +528,7 @@ function TuningResultOverview({
         </div>
       ) : null}
       {!evaluation.recommended && evaluation.reason ? (
-        <div className="rounded-md border border-dashed bg-background/60 p-3 text-xs text-muted-foreground">
+        <div className="bg-background/60 text-muted-foreground rounded-md border border-dashed p-3 text-xs">
           {t('memory.tuning.result.reason', { reason: formatTuningReason(evaluation.reason, t) })}
         </div>
       ) : null}
@@ -534,13 +563,13 @@ function TuningTaskListCard({
               return (
                 <div
                   key={taskId || `tuning-task-${index}`}
-                  className="space-y-3 rounded-md border bg-muted/20 p-3 transition-colors hover:bg-muted/30"
+                  className="bg-muted/20 hover:bg-muted/30 space-y-3 rounded-md border p-3 transition-colors"
                   role="listitem"
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 space-y-1">
-                      <div className="break-all font-mono text-xs leading-5">{taskId || '-'}</div>
-                      <div className="text-xs text-muted-foreground">
+                      <div className="font-mono text-xs leading-5 break-all">{taskId || '-'}</div>
+                      <div className="text-muted-foreground text-xs">
                         {formatImportTime(Number(task.updated_at ?? task.created_at ?? 0))}
                       </div>
                     </div>
@@ -548,7 +577,9 @@ function TuningTaskListCard({
                   </div>
                   <div className="flex items-center justify-between gap-3">
                     <Badge variant={recommended ? 'secondary' : 'outline'}>
-                      {recommended ? t('memory.tuning.tasks.recommended') : t('memory.tuning.tasks.notRecommended')}
+                      {recommended
+                        ? t('memory.tuning.tasks.recommended')
+                        : t('memory.tuning.tasks.notRecommended')}
                     </Badge>
                     <Button
                       size="sm"
@@ -564,7 +595,7 @@ function TuningTaskListCard({
             })}
           </div>
         ) : (
-          <div className="rounded-md border border-dashed p-4 text-center text-sm text-muted-foreground">
+          <div className="text-muted-foreground rounded-md border border-dashed p-4 text-center text-sm">
             {t('memory.tuning.tasks.empty')}
           </div>
         )}
@@ -594,30 +625,34 @@ export function TuningTab({ tuning }: TuningTabProps) {
     applyBestTask,
   } = tuning
   const [snapshotViewMode, setSnapshotViewMode] = useState<SnapshotViewMode>('summary')
-  const runtimeEntries = useMemo(() => collectSnapshotEntries(tuningProfile.runtime), [tuningProfile.runtime])
-  const persistableEntries = useMemo(() => collectSnapshotEntries(tuningProfile.persistable), [tuningProfile.persistable])
-  const { readableEntries: readableRuntimeEntries, technicalCount: runtimeTechnicalCount } = useMemo(
-    () => buildReadableSnapshotEntries(runtimeEntries, t),
-    [runtimeEntries, t],
+  const runtimeEntries = useMemo(
+    () => collectSnapshotEntries(tuningProfile.runtime),
+    [tuningProfile.runtime]
   )
-  const { readableEntries: readablePersistableEntries, technicalCount: persistableTechnicalCount } = useMemo(
-    () => buildReadableSnapshotEntries(persistableEntries, t),
-    [persistableEntries, t],
+  const persistableEntries = useMemo(
+    () => collectSnapshotEntries(tuningProfile.persistable),
+    [tuningProfile.persistable]
   )
+  const { readableEntries: readableRuntimeEntries, technicalCount: runtimeTechnicalCount } =
+    useMemo(() => buildReadableSnapshotEntries(runtimeEntries, t), [runtimeEntries, t])
+  const { readableEntries: readablePersistableEntries, technicalCount: persistableTechnicalCount } =
+    useMemo(() => buildReadableSnapshotEntries(persistableEntries, t), [persistableEntries, t])
   const { readableDiffs, technicalDiffCount } = useMemo(
     () => buildSnapshotDiff(runtimeEntries, persistableEntries, t),
-    [persistableEntries, runtimeEntries, t],
+    [persistableEntries, runtimeEntries, t]
   )
   const resultTask = useMemo(
     () => tuningTasks.find((task) => String(task.status ?? '') === 'completed') ?? tuningTasks[0],
-    [tuningTasks],
+    [tuningTasks]
   )
-  const runtimeResultText = runtimeEntries.length > 0
-    ? t('memory.tuning.snapshot.runtimeResultApplied')
-    : t('memory.tuning.snapshot.runtimeResultEmpty')
-  const persistableResultText = persistableEntries.length > 0
-    ? t('memory.tuning.snapshot.persistableResultReady')
-    : t('memory.tuning.snapshot.persistableResultEmpty')
+  const runtimeResultText =
+    runtimeEntries.length > 0
+      ? t('memory.tuning.snapshot.runtimeResultApplied')
+      : t('memory.tuning.snapshot.runtimeResultEmpty')
+  const persistableResultText =
+    persistableEntries.length > 0
+      ? t('memory.tuning.snapshot.persistableResultReady')
+      : t('memory.tuning.snapshot.persistableResultEmpty')
   const hasConfigDiff = readableDiffs.length + technicalDiffCount > 0
   const diffResultText = hasConfigDiff
     ? t('memory.tuning.snapshot.diffResultChanged')
@@ -639,7 +674,11 @@ export function TuningTab({ tuning }: TuningTabProps) {
               <CardDescription>{t('memory.tuning.task.description')}</CardDescription>
             </CardHeader>
             <CardContent className="flex items-center gap-2">
-              <Button className="min-w-0 flex-1" onClick={() => void submitTuningTask()} disabled={creatingTuning}>
+              <Button
+                className="min-w-0 flex-1"
+                onClick={() => void submitTuningTask()}
+                disabled={creatingTuning}
+              >
                 <Sparkles className="mr-2 h-4 w-4" />
                 {t('memory.tuning.actions.createTask')}
               </Button>
@@ -659,31 +698,53 @@ export function TuningTab({ tuning }: TuningTabProps) {
                 <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
                   <DialogHeader>
                     <DialogTitle>{t('memory.tuning.form.parameters')}</DialogTitle>
-                    <DialogDescription>{t('memory.tuning.form.parametersDescription')}</DialogDescription>
+                    <DialogDescription>
+                      {t('memory.tuning.form.parametersDescription')}
+                    </DialogDescription>
                   </DialogHeader>
                   <div className="space-y-5">
                     <section className="space-y-3">
                       <div className="text-sm font-medium">{t('memory.tuning.form.strategy')}</div>
                       <div className="grid gap-3 sm:grid-cols-2">
                         <div className="space-y-2">
-                          <Label htmlFor="tuning-objective">{t('memory.tuning.form.objective')}</Label>
+                          <Label htmlFor="tuning-objective">
+                            {t('memory.tuning.form.objective')}
+                          </Label>
                           <Select value={tuningObjective} onValueChange={setTuningObjective}>
-                            <SelectTrigger id="tuning-objective"><SelectValue /></SelectTrigger>
+                            <SelectTrigger id="tuning-objective">
+                              <SelectValue />
+                            </SelectTrigger>
                             <SelectContent>
-                              <SelectItem value="precision_priority">{t('memory.tuning.objectives.precision')}</SelectItem>
-                              <SelectItem value="balanced">{t('memory.tuning.objectives.balanced')}</SelectItem>
-                              <SelectItem value="recall_priority">{t('memory.tuning.objectives.recall')}</SelectItem>
+                              <SelectItem value="precision_priority">
+                                {t('memory.tuning.objectives.precision')}
+                              </SelectItem>
+                              <SelectItem value="balanced">
+                                {t('memory.tuning.objectives.balanced')}
+                              </SelectItem>
+                              <SelectItem value="recall_priority">
+                                {t('memory.tuning.objectives.recall')}
+                              </SelectItem>
                             </SelectContent>
                           </Select>
                         </div>
                         <div className="space-y-2">
-                          <Label htmlFor="tuning-intensity">{t('memory.tuning.form.intensity')}</Label>
+                          <Label htmlFor="tuning-intensity">
+                            {t('memory.tuning.form.intensity')}
+                          </Label>
                           <Select value={tuningIntensity} onValueChange={setTuningIntensity}>
-                            <SelectTrigger id="tuning-intensity"><SelectValue /></SelectTrigger>
+                            <SelectTrigger id="tuning-intensity">
+                              <SelectValue />
+                            </SelectTrigger>
                             <SelectContent>
-                              <SelectItem value="quick">{t('memory.tuning.intensity.quick')}</SelectItem>
-                              <SelectItem value="standard">{t('memory.tuning.intensity.standard')}</SelectItem>
-                              <SelectItem value="deep">{t('memory.tuning.intensity.deep')}</SelectItem>
+                              <SelectItem value="quick">
+                                {t('memory.tuning.intensity.quick')}
+                              </SelectItem>
+                              <SelectItem value="standard">
+                                {t('memory.tuning.intensity.standard')}
+                              </SelectItem>
+                              <SelectItem value="deep">
+                                {t('memory.tuning.intensity.deep')}
+                              </SelectItem>
                             </SelectContent>
                           </Select>
                         </div>
@@ -693,7 +754,9 @@ export function TuningTab({ tuning }: TuningTabProps) {
                       <div className="text-sm font-medium">{t('memory.tuning.form.evalScope')}</div>
                       <div className="grid gap-3 sm:grid-cols-2">
                         <div className="space-y-2">
-                          <Label htmlFor="tuning-sample-size">{t('memory.tuning.form.sampleSize')}</Label>
+                          <Label htmlFor="tuning-sample-size">
+                            {t('memory.tuning.form.sampleSize')}
+                          </Label>
                           <Input
                             id="tuning-sample-size"
                             type="number"
@@ -702,7 +765,9 @@ export function TuningTab({ tuning }: TuningTabProps) {
                           />
                         </div>
                         <div className="space-y-2">
-                          <Label htmlFor="tuning-top-k-eval">{t('memory.tuning.form.topKEval')}</Label>
+                          <Label htmlFor="tuning-top-k-eval">
+                            {t('memory.tuning.form.topKEval')}
+                          </Label>
                           <Input
                             id="tuning-top-k-eval"
                             type="number"
@@ -718,7 +783,9 @@ export function TuningTab({ tuning }: TuningTabProps) {
                         checked={persistBestProfile}
                         onCheckedChange={(checked) => setPersistBestProfile(checked === true)}
                       />
-                      <Label htmlFor="persist-best-profile">{t('memory.tuning.form.persist')}</Label>
+                      <Label htmlFor="persist-best-profile">
+                        {t('memory.tuning.form.persist')}
+                      </Label>
                     </div>
                   </div>
                 </DialogContent>
@@ -733,11 +800,19 @@ export function TuningTab({ tuning }: TuningTabProps) {
               <div>
                 <CardTitle>{t('memory.tuning.snapshot.title')}</CardTitle>
                 <CardDescription>
-                  {isSummaryView ? t('memory.tuning.snapshot.summaryDescription') : t('memory.tuning.snapshot.tomlDescription')}
+                  {isSummaryView
+                    ? t('memory.tuning.snapshot.summaryDescription')
+                    : t('memory.tuning.snapshot.tomlDescription')}
                 </CardDescription>
               </div>
               {!isSummaryView ? (
-                <Button type="button" variant="outline" size="sm" className="w-full sm:w-auto" onClick={toggleSnapshotView}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="w-full sm:w-auto"
+                  onClick={toggleSnapshotView}
+                >
                   <SnapshotToggleIcon className="h-4 w-4" />
                   {t('memory.tuning.actions.showSummary')}
                 </Button>
@@ -748,13 +823,13 @@ export function TuningTab({ tuning }: TuningTabProps) {
                 <>
                   <TuningResultOverview task={resultTask} t={t} />
 
-                  <details className="group overflow-hidden rounded-md border bg-background">
-                    <summary className="flex cursor-pointer list-none flex-col gap-1 px-4 py-3 text-sm font-medium outline-none transition-colors hover:bg-muted/30 focus-visible:ring-2 focus-visible:ring-ring sm:flex-row sm:items-center [&::-webkit-details-marker]:hidden">
+                  <details className="group bg-background overflow-hidden rounded-md border">
+                    <summary className="hover:bg-muted/30 focus-visible:ring-ring flex cursor-pointer list-none flex-col gap-1 px-4 py-3 text-sm font-medium transition-colors outline-none focus-visible:ring-2 sm:flex-row sm:items-center [&::-webkit-details-marker]:hidden">
                       <span className="flex min-w-0 items-center gap-2">
                         <ChevronRight className="h-4 w-4 shrink-0 transition-transform group-open:rotate-90" />
                         <span>{t('memory.tuning.snapshot.detailsTitle')}</span>
                       </span>
-                      <span className="text-xs font-normal text-muted-foreground sm:ml-auto">
+                      <span className="text-muted-foreground text-xs font-normal sm:ml-auto">
                         {t('memory.tuning.snapshot.detailsHint')}
                       </span>
                     </summary>
@@ -774,59 +849,82 @@ export function TuningTab({ tuning }: TuningTabProps) {
                         />
                       </section>
                       <div className="flex items-center justify-between gap-3 border-t px-4 py-3">
-                        <div className="text-sm font-medium">{t('memory.tuning.snapshot.parameterDetailsTitle')}</div>
-                        <Button type="button" variant="ghost" size="sm" onClick={toggleSnapshotView}>
+                        <div className="text-sm font-medium">
+                          {t('memory.tuning.snapshot.parameterDetailsTitle')}
+                        </div>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={toggleSnapshotView}
+                        >
                           <FileText className="h-4 w-4" />
                           {t('memory.tuning.actions.showToml')}
                         </Button>
                       </div>
                       <div className="max-h-[30vh] overflow-y-auto overscroll-contain border-t px-4 py-4 pr-3">
-                        <div className="space-y-4">
+                        <div className="space-y-5">
                           <SnapshotSummarySection
                             title={t('memory.tuning.snapshot.runtimeTitle')}
-                            description={t('memory.tuning.snapshot.runtimeDescription')}
                             entries={readableRuntimeEntries}
                             technicalCount={runtimeTechnicalCount}
-                            technicalNote={t('memory.tuning.snapshot.technicalCount', { count: runtimeTechnicalCount })}
+                            technicalNote={t('memory.tuning.snapshot.technicalCount', {
+                              count: runtimeTechnicalCount,
+                            })}
                             emptyText={t('memory.tuning.snapshot.empty')}
                           />
                           <SnapshotSummarySection
                             title={t('memory.tuning.snapshot.persistableTitle')}
-                            description={t('memory.tuning.snapshot.persistableDescription')}
                             entries={readablePersistableEntries}
                             technicalCount={persistableTechnicalCount}
-                            technicalNote={t('memory.tuning.snapshot.technicalCount', { count: persistableTechnicalCount })}
+                            technicalNote={t('memory.tuning.snapshot.technicalCount', {
+                              count: persistableTechnicalCount,
+                            })}
                             emptyText={t('memory.tuning.snapshot.empty')}
                           />
-                          <section className="space-y-3 rounded-md border bg-background p-4">
-                            <div>
-                              <div className="text-sm font-medium">{t('memory.tuning.snapshot.diffTitle')}</div>
-                              <div className="text-xs text-muted-foreground">{t('memory.tuning.snapshot.diffDescription')}</div>
+                          <section className="space-y-2.5">
+                            <div className="text-sm font-medium">
+                              {t('memory.tuning.snapshot.diffTitle')}
                             </div>
                             {readableDiffs.length > 0 ? (
                               <div className="space-y-2">
                                 {readableDiffs.map((entry) => (
-                                  <div key={entry.path} className="grid gap-2 rounded-md border bg-background p-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-                                    <div className="text-xs leading-5 text-muted-foreground lg:col-span-2">{entry.label}</div>
-                                    <div className="min-w-0">
-                                      <div className="text-[11px] text-muted-foreground">{t('memory.tuning.snapshot.runtimeShort')}</div>
-                                      <div className="break-all text-sm leading-6">{entry.runtime}</div>
+                                  <div
+                                    key={entry.path}
+                                    className="border-border/60 bg-muted/15 grid gap-2 rounded-sm border p-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]"
+                                  >
+                                    <div className="text-muted-foreground text-xs leading-5 lg:col-span-2">
+                                      {entry.label}
                                     </div>
                                     <div className="min-w-0">
-                                      <div className="text-[11px] text-muted-foreground">{t('memory.tuning.snapshot.persistableShort')}</div>
-                                      <div className="break-all text-sm leading-6">{entry.persistable}</div>
+                                      <div className="text-muted-foreground text-xs">
+                                        {t('memory.tuning.snapshot.runtimeShort')}
+                                      </div>
+                                      <div className="text-sm leading-6 break-all">
+                                        {entry.runtime}
+                                      </div>
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="text-muted-foreground text-xs">
+                                        {t('memory.tuning.snapshot.persistableShort')}
+                                      </div>
+                                      <div className="text-sm leading-6 break-all">
+                                        {entry.persistable}
+                                      </div>
                                     </div>
                                   </div>
                                 ))}
                               </div>
                             ) : (
-                              <div className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
+                              <div className="text-muted-foreground rounded-sm border border-dashed p-3 text-sm">
                                 {t('memory.tuning.snapshot.noDiff')}
                               </div>
                             )}
                             {technicalDiffCount > 0 ? (
-                              <div className="rounded-md border border-dashed bg-background/60 p-3 text-xs text-muted-foreground">
-                                {t('memory.tuning.snapshot.technicalDiffCount', { count: technicalDiffCount })}
+                              <div className="bg-muted/20 text-muted-foreground rounded-sm border border-dashed p-3 text-xs">
+                                {t('memory.tuning.snapshot.technicalDiffCount', {
+                                  count: technicalDiffCount,
+                                })}
                               </div>
                             ) : null}
                           </section>
@@ -836,12 +934,7 @@ export function TuningTab({ tuning }: TuningTabProps) {
                   </details>
                 </>
               ) : (
-                <CodeEditor
-                  value={tuningProfileToml}
-                  language="toml"
-                  readOnly
-                  height="640px"
-                />
+                <CodeEditor value={tuningProfileToml} language="toml" readOnly height="640px" />
               )}
             </CardContent>
           </Card>

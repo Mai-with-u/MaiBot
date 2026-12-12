@@ -1,6 +1,6 @@
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, cast
 
 import asyncio
 import json
@@ -11,6 +11,7 @@ import zipfile
 import numpy as np
 import pytest
 
+from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.runtime.services.bundle_admin_service import MemoryBundleAdminService
 from src.A_memorix.core.storage import MetadataStore
 
@@ -49,7 +50,7 @@ class _BundleKernel:
         self.data_dir = data_dir
         self.metadata_store = MetadataStore(data_dir)
         self.metadata_store.connect()
-        self.import_task_manager = None
+        self.import_task_manager: Optional["_HistoryOnlyImportManager"] = None
         self.relation_vectors_enabled = False
         self._storage_cleanup_lock = asyncio.Lock()
         self._graph_admin_service = _GraphAdmin()
@@ -109,6 +110,10 @@ class _HistoryOnlyImportManager:
         return None
 
 
+def _bundle_admin(kernel: _BundleKernel) -> MemoryBundleAdminService:
+    return MemoryBundleAdminService(cast(SDKMemoryKernel, kernel))
+
+
 def _copy_bundle_for_install(source_path: str, target_root: Path) -> Path:
     staging = target_root / "imports" / "staging"
     staging.mkdir(parents=True, exist_ok=True)
@@ -137,7 +142,7 @@ async def test_knowledge_bundle_exports_lpmm_semantics_and_installs_without_extr
             source_paragraph=paragraph_hash,
         )
 
-        source_service = MemoryBundleAdminService(source_kernel)
+        source_service = _bundle_admin(source_kernel)
         exported = await source_service.memory_bundle_admin(
             action="export",
             content_level="knowledge",
@@ -152,7 +157,7 @@ async def test_knowledge_bundle_exports_lpmm_semantics_and_installs_without_extr
         assert loaded["knowledge"]["docs"][0]["extracted_triples"] == [["小麦", "属于", "谷物"]]
 
         staged_path = _copy_bundle_for_install(exported["path"], target_kernel.data_dir)
-        installed = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        installed = await _bundle_admin(target_kernel).memory_bundle_admin(
             action="import",
             path=str(staged_path),
             scope_type="global",
@@ -177,7 +182,7 @@ async def test_knowledge_bundle_exports_lpmm_semantics_and_installs_without_extr
         target_kernel.graph_vectors.ids.update(f"entity:{entity_hash}" for entity_hash in entity_hashes)
         target_kernel.graph_vectors.ids.update(f"relation:{relation_hash}" for relation_hash in relation_hashes)
 
-        uninstalled = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        uninstalled = await _bundle_admin(target_kernel).memory_bundle_admin(
             action="uninstall",
             installation_id=installed["installation_id"],
         )
@@ -221,7 +226,7 @@ async def test_single_pool_bundle_exports_graph_vectors_with_typed_archive_ids(t
         )
         source_kernel.paragraph_vectors.ids.update([paragraph_hash, *entity_hashes, relation_hash])
 
-        exported = await MemoryBundleAdminService(source_kernel).memory_bundle_admin(
+        exported = await _bundle_admin(source_kernel).memory_bundle_admin(
             action="export",
             content_level="knowledge",
             include_vectors=True,
@@ -242,7 +247,7 @@ async def test_single_pool_bundle_exports_graph_vectors_with_typed_archive_ids(t
         target_kernel.graph_vectors = target_kernel.paragraph_vectors
         target_kernel.relation_vectors_enabled = True
         target_kernel.current_embedding_fingerprint = {"hash": "test-embedding", "dimension": 2}
-        installed = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        installed = await _bundle_admin(target_kernel).memory_bundle_admin(
             action="import",
             path=str(_copy_bundle_for_install(exported["path"], target_kernel.data_dir)),
             scope_type="global",
@@ -258,7 +263,7 @@ async def test_single_pool_bundle_exports_graph_vectors_with_typed_archive_ids(t
             relation_hash,
         }
 
-        uninstalled = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        uninstalled = await _bundle_admin(target_kernel).memory_bundle_admin(
             action="uninstall",
             installation_id=installed["installation_id"],
         )
@@ -296,7 +301,7 @@ async def test_bundle_does_not_import_relation_vectors_when_target_disables_them
             ]
         )
 
-        exported = await MemoryBundleAdminService(source_kernel).memory_bundle_admin(
+        exported = await _bundle_admin(source_kernel).memory_bundle_admin(
             action="export",
             content_level="knowledge",
             include_vectors=True,
@@ -304,7 +309,7 @@ async def test_bundle_does_not_import_relation_vectors_when_target_disables_them
         )
         target_kernel.relation_vectors_enabled = False
         target_kernel.current_embedding_fingerprint = {"hash": "test-embedding", "dimension": 2}
-        installed = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        installed = await _bundle_admin(target_kernel).memory_bundle_admin(
             action="import",
             path=str(_copy_bundle_for_install(exported["path"], target_kernel.data_dir)),
             scope_type="global",
@@ -344,7 +349,7 @@ async def test_import_task_selector_reads_persisted_source_set_report(tmp_path: 
             encoding="utf-8",
         )
 
-        exported = await MemoryBundleAdminService(kernel).memory_bundle_admin(
+        exported = await _bundle_admin(kernel).memory_bundle_admin(
             action="export",
             content_level="knowledge",
             include_vectors=False,
@@ -412,7 +417,7 @@ async def test_full_bundle_restores_closed_episode_and_profile_with_chat_remap(t
                 ),
             )
 
-        source_service = MemoryBundleAdminService(source_kernel)
+        source_service = _bundle_admin(source_kernel)
         knowledge_exported = await source_service.memory_bundle_admin(
             action="export",
             content_level="knowledge",
@@ -436,7 +441,7 @@ async def test_full_bundle_restores_closed_episode_and_profile_with_chat_remap(t
         assert exported["manifest"]["counts"]["person_profile_snapshots"] == 1
 
         staged_path = _copy_bundle_for_install(exported["path"], target_kernel.data_dir)
-        installed = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        installed = await _bundle_admin(target_kernel).memory_bundle_admin(
             action="import",
             path=str(staged_path),
             scope_type="chat",
@@ -465,7 +470,7 @@ async def test_full_bundle_restores_closed_episode_and_profile_with_chat_remap(t
             target_kernel.metadata_store.query("SELECT profile_text FROM person_profile_snapshots")[0]["profile_text"]
             == "小明喜欢逛书店"
         )
-        uninstalled = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        uninstalled = await _bundle_admin(target_kernel).memory_bundle_admin(
             action="uninstall",
             installation_id=installed["installation_id"],
         )
@@ -510,7 +515,7 @@ async def test_full_bundle_recovers_legacy_chat_scope_from_summary_source(tmp_pa
             value_text="也保留",
         )
 
-        source_service = MemoryBundleAdminService(source_kernel)
+        source_service = _bundle_admin(source_kernel)
         exported = await source_service.memory_bundle_admin(
             action="export",
             content_level="full",
@@ -523,7 +528,7 @@ async def test_full_bundle_recovers_legacy_chat_scope_from_summary_source(tmp_pa
             "legacy.without_evidence",
         }
 
-        installed = await MemoryBundleAdminService(target_kernel).memory_bundle_admin(
+        installed = await _bundle_admin(target_kernel).memory_bundle_admin(
             action="import",
             path=str(_copy_bundle_for_install(exported["path"], target_kernel.data_dir)),
             scope_type="chat",
@@ -554,7 +559,7 @@ async def test_uninstall_transfers_shared_resource_ownership_between_packages(tm
             metadata={"scope_type": "global"},
             knowledge_type="factual",
         )
-        source_service = MemoryBundleAdminService(source_kernel)
+        source_service = _bundle_admin(source_kernel)
         exported_a = await source_service.memory_bundle_admin(
             action="export",
             content_level="knowledge",
@@ -569,7 +574,7 @@ async def test_uninstall_transfers_shared_resource_ownership_between_packages(tm
             selector={"type": "source", "value": "manual:shared"},
             package={"id": "example.shared-b", "version": "1.0.0", "name": "共享知识B"},
         )
-        target_service = MemoryBundleAdminService(target_kernel)
+        target_service = _bundle_admin(target_kernel)
         installed_a = await target_service.memory_bundle_admin(
             action="import",
             path=str(_copy_bundle_for_install(exported_a["path"], target_kernel.data_dir)),
@@ -608,7 +613,7 @@ def test_bundle_rejects_incomplete_checksum_coverage(tmp_path: Path) -> None:
             "校验和必须覆盖每个记忆包成员。",
             source="manual:checksum",
         )
-        service = MemoryBundleAdminService(kernel)
+        service = _bundle_admin(kernel)
         exported = asyncio.run(
             service.memory_bundle_admin(
                 action="export",
@@ -643,13 +648,13 @@ async def test_registration_failure_rolls_back_authoritative_metadata(tmp_path: 
             "安装登记和内容必须共享提交边界。",
             source="manual:registration",
         )
-        exported = await MemoryBundleAdminService(source_kernel).memory_bundle_admin(
+        exported = await _bundle_admin(source_kernel).memory_bundle_admin(
             action="export",
             content_level="knowledge",
             include_vectors=False,
             selector={"type": "source", "value": "manual:registration"},
         )
-        service = MemoryBundleAdminService(target_kernel)
+        service = _bundle_admin(target_kernel)
 
         def fail_registration(*args: Any, **kwargs: Any) -> None:
             _ = args, kwargs
@@ -679,13 +684,13 @@ async def test_projection_failure_cleans_registered_installation(tmp_path: Path)
             "派生投影失败时必须清理已登记的安装。",
             source="manual:projection",
         )
-        exported = await MemoryBundleAdminService(source_kernel).memory_bundle_admin(
+        exported = await _bundle_admin(source_kernel).memory_bundle_admin(
             action="export",
             content_level="knowledge",
             include_vectors=False,
             selector={"type": "source", "value": "manual:projection"},
         )
-        service = MemoryBundleAdminService(target_kernel)
+        service = _bundle_admin(target_kernel)
 
         async def fail_vector_projection(**kwargs: Any) -> dict[str, int]:
             _ = kwargs
@@ -719,7 +724,7 @@ async def test_interrupted_installation_is_cleaned_before_retry(tmp_path: Path) 
             "中断后的安装可以通过同包重试恢复。",
             source="manual:interrupted",
         )
-        exported = await MemoryBundleAdminService(source_kernel).memory_bundle_admin(
+        exported = await _bundle_admin(source_kernel).memory_bundle_admin(
             action="export",
             content_level="knowledge",
             include_vectors=False,
@@ -727,7 +732,7 @@ async def test_interrupted_installation_is_cleaned_before_retry(tmp_path: Path) 
             package={"id": "example.interrupted", "version": "1.0.0", "name": "中断恢复"},
         )
         staged_path = _copy_bundle_for_install(exported["path"], target_kernel.data_dir)
-        service = MemoryBundleAdminService(target_kernel)
+        service = _bundle_admin(target_kernel)
         original_rebuild = target_kernel._graph_admin_service._rebuild_graph_from_metadata
 
         def interrupt_projection() -> dict[str, int]:

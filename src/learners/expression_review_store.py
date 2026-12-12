@@ -11,6 +11,8 @@ from src.manager.local_store_manager import local_storage
 logger = get_logger("expressor")
 
 REVIEW_LOG_PATH = Path("logs/expression_review/review_logs.json")
+REVIEW_LOG_JSONL_PATH = Path("logs/expression_review/review_logs.jsonl")
+REVIEW_LOG_MAX_ENTRIES = 5000
 AI_REVIEW_EVENT = "ai_review"
 MANUAL_RESCUE_EVENT = "manual_rescue"
 
@@ -52,11 +54,24 @@ def _now_iso() -> str:
 
 
 def _append_log_entry(entry: Dict[str, Any]) -> None:
-    entries = read_review_log_entries()
-    entries.append(entry)
-    REVIEW_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with REVIEW_LOG_PATH.open("w", encoding="utf-8") as log_file:
-        json.dump(entries, log_file, ensure_ascii=False, indent=2)
+    REVIEW_LOG_JSONL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with REVIEW_LOG_JSONL_PATH.open("a", encoding="utf-8") as log_file:
+        log_file.write(line)
+    _trim_jsonl_review_log()
+
+
+def _trim_jsonl_review_log() -> None:
+    """超过上限时只重写 JSONL 尾部，不回写旧的 review_logs.json。"""
+
+    if REVIEW_LOG_MAX_ENTRIES <= 0 or not REVIEW_LOG_JSONL_PATH.exists():
+        return
+    with REVIEW_LOG_JSONL_PATH.open("r", encoding="utf-8") as log_file:
+        lines = [line for line in log_file if line.strip()]
+    if len(lines) <= REVIEW_LOG_MAX_ENTRIES:
+        return
+    with REVIEW_LOG_JSONL_PATH.open("w", encoding="utf-8") as log_file:
+        log_file.writelines(lines[-REVIEW_LOG_MAX_ENTRIES:])
 
 
 def append_ai_review_log(
@@ -90,7 +105,7 @@ def append_ai_review_log(
     _append_log_entry(entry)
     logger.debug(
         "表达方式优化记录已写入 "
-        f"{REVIEW_LOG_PATH.as_posix()}: passed={entry['passed']} "
+        f"{REVIEW_LOG_JSONL_PATH.as_posix()}: passed={entry['passed']} "
         f"session_id={entry['session_id']} reason={entry['reason']}"
     )
     return entry
@@ -114,8 +129,8 @@ def append_manual_rescue_log(
     return entry
 
 
-def read_review_log_entries() -> List[Dict[str, Any]]:
-    """读取全部表达方式审核日志；文件损坏时删除重建，继续本次学习。"""
+def _read_legacy_review_entries() -> List[Dict[str, Any]]:
+    """读取旧版整文件 JSON；损坏时删除重建，不阻断当前学习。"""
 
     if not REVIEW_LOG_PATH.exists():
         return []
@@ -133,6 +148,39 @@ def read_review_log_entries() -> List[Dict[str, Any]]:
         return []
 
     return [entry for entry in parsed if isinstance(entry, dict)]
+
+
+def _read_jsonl_review_entries() -> List[Dict[str, Any]]:
+    """流式读取追加日志；损坏时删除 JSONL，保留仍可读的旧 JSON。"""
+
+    if not REVIEW_LOG_JSONL_PATH.exists():
+        return []
+
+    entries: List[Dict[str, Any]] = []
+    try:
+        with REVIEW_LOG_JSONL_PATH.open("r", encoding="utf-8") as log_file:
+            for line_number, line in enumerate(log_file, start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"表达方式审核日志第 {line_number} 行不是 JSON") from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"表达方式审核日志第 {line_number} 行应为 JSON 对象")
+                entries.append(parsed)
+    except ValueError as exc:
+        REVIEW_LOG_JSONL_PATH.unlink(missing_ok=True)
+        logger.warning(f"表达方式审核日志损坏，已删除 {REVIEW_LOG_JSONL_PATH.as_posix()}: {exc}")
+        return []
+    return entries
+
+
+def read_review_log_entries() -> List[Dict[str, Any]]:
+    """读取全部表达方式审核日志，兼容旧 review_logs.json 与追加 JSONL。"""
+
+    return [*_read_legacy_review_entries(), *_read_jsonl_review_entries()]
 
 
 def _parse_created_at(value: Any) -> datetime:

@@ -6,13 +6,14 @@
  * - 内部自持两个查询：config（必需，驱动草稿）与 schema（可选，仅供渲染字段，失败不阻塞草稿）。
  * - 以 config 查询的 `dataUpdatedAt` 作版本标记，在**渲染期**重置草稿（React 官方推荐的
  *   派生 state 写法），规避在 effect 内 setState 触发的级联渲染——这是本模块的核心 leverage。
- * - 脏跟踪用 `JSON.stringify(draft) !== seededSnapshot`，与既有页面（mcp/plugin）一致。
+ * - 脏跟踪优先用草稿与初始快照的引用同一性（未编辑及 reset 后 O(1) 零序列化），仅当草稿引用
+ *   变更后通过 useMemo 按需对比序列化快照，避免无关重渲染时反复全量 JSON.stringify。
  *
  * 保存、自动保存、源码(raw)模式、级联删除等留在各页面（页面自行 useMutation），不进本 hook；
  * 把它们塞进来会让本模块退化为「开关汤」浅壳。config/model 的多草稿 + 按草稿快照超出本脊梁，
  * 仍由 useModelConfig 承载，不纳入。
  */
-import { useCallback, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 
 import { useQuery, type QueryKey } from '@tanstack/react-query'
 
@@ -46,6 +47,10 @@ export interface UseConfigFormResult<TDraft, TSchema> {
   error: unknown
 }
 
+function cloneSnapshotDraft<TDraft>(snapshot: string): TDraft {
+  return JSON.parse(snapshot) as TDraft
+}
+
 export function useConfigForm<TDraft, TConfig = unknown, TSchema = unknown>(
   options: UseConfigFormOptions<TDraft, TConfig, TSchema>
 ): UseConfigFormResult<TDraft, TSchema> {
@@ -62,10 +67,10 @@ export function useConfigForm<TDraft, TConfig = unknown, TSchema = unknown>(
   })
 
   const [draft, setDraftState] = useState<TDraft>()
+  const [cleanDraftRef, setCleanDraftRef] = useState<TDraft>()
   const [seededVersion, setSeededVersion] = useState<string | null>(null)
-  // seed 快照（序列化）放在 state（而非 ref），用于脏跟踪与 reset 还原；
-  // 渲染期 setState 是 React 派生 state 的合法写法，不触发 react-hooks/refs 告警。
-  const [seededSnapshot, setSeededSnapshot] = useState<string>('')
+  const [seededSnapshot, setSeededSnapshot] = useState<string | null>(null)
+  const [reloadSeq, setReloadSeq] = useState(0)
 
   // 仅在 config 就绪、且（未请求 schema 或 schema 查询已结算）后才 seed：
   // 用「已结算」（成功或失败）而非「有数据」，使 schema 失败不阻塞草稿；
@@ -73,7 +78,7 @@ export function useConfigForm<TDraft, TConfig = unknown, TSchema = unknown>(
   const schemaReady = !loadSchema || !schemaQuery.isPending
   const dataVersion =
     configQuery.data !== undefined && schemaReady
-      ? `${configQuery.dataUpdatedAt}:${schemaQuery.dataUpdatedAt}`
+      ? `${configQuery.dataUpdatedAt}:${schemaQuery.dataUpdatedAt}:${reloadSeq}`
       : null
 
   // 渲染期派生草稿：版本标记跳变（首次到达 / reload 刷新）时重新 seed
@@ -81,7 +86,8 @@ export function useConfigForm<TDraft, TConfig = unknown, TSchema = unknown>(
     const seeded = seed(configQuery.data as TConfig, schemaQuery.data)
     setSeededVersion(dataVersion)
     setDraftState(seeded)
-    setSeededSnapshot(JSON.stringify(seeded))
+    setCleanDraftRef(seeded)
+    setSeededSnapshot(JSON.stringify(seeded) ?? null)
   }
 
   const setDraft = useCallback((next: TDraft | ((prev: TDraft) => TDraft)) => {
@@ -91,16 +97,33 @@ export function useConfigForm<TDraft, TConfig = unknown, TSchema = unknown>(
   }, [])
 
   const reset = useCallback(() => {
-    if (seededSnapshot) {
-      setDraftState(JSON.parse(seededSnapshot) as TDraft)
+    if (typeof seededSnapshot === 'string') {
+      const restored = cloneSnapshotDraft<TDraft>(seededSnapshot)
+      setCleanDraftRef(restored)
+      setDraftState(restored)
     }
   }, [seededSnapshot])
 
+  const refetchConfig = configQuery.refetch
+  const configUpdatedAt = configQuery.dataUpdatedAt
   const reload = useCallback(() => {
-    void configQuery.refetch()
-  }, [configQuery])
+    const prevUpdatedAt = configUpdatedAt
+    void refetchConfig().then((res) => {
+      if (res.status === 'success' && res.dataUpdatedAt === prevUpdatedAt) {
+        setReloadSeq((n) => n + 1)
+      }
+    })
+  }, [configUpdatedAt, refetchConfig])
 
-  const isDirty = draft !== undefined && JSON.stringify(draft) !== seededSnapshot
+  const isDirty = useMemo(() => {
+    if (draft === undefined || typeof seededSnapshot !== 'string') {
+      return false
+    }
+    if (Object.is(draft, cleanDraftRef)) {
+      return false
+    }
+    return JSON.stringify(draft) !== seededSnapshot
+  }, [cleanDraftRef, draft, seededSnapshot])
 
   return {
     draft,

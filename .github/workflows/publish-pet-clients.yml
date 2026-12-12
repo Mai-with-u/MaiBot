@@ -1,13 +1,40 @@
 name: Build Pet Clients (Manual)
 
 on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      release_tag:
+        description: '可选目标正式 Release tag（留空则自动解析最新正式 Release）'
+        type: string
+        default: ''
+      verify_android_only:
+        description: 'Build and verify the Android APK without attaching it to a release'
+        type: boolean
+        default: false
+    secrets:
+      MAIBOT_ANDROID_KEYSTORE_BASE64:
+        required: false
+      MAIBOT_ANDROID_STORE_PASSWORD:
+        required: false
+      MAIBOT_ANDROID_KEY_ALIAS:
+        required: false
+      MAIBOT_ANDROID_KEY_PASSWORD:
+        required: false
   workflow_dispatch:
+    inputs:
+      verify_android_only:
+        description: 'Build and verify the Android APK without attaching it to a release'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   resolve:
+    if: github.repository == 'Mai-with-u/MaiBot' && contains(fromJSON('["release","push","workflow_dispatch","workflow_call"]'), github.event_name) && (github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -17,7 +44,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       commit: ${{ steps.release.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -25,6 +52,7 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name || '' }}
         run: python .github/scripts/pet_client_release.py resolve
 
   build:
@@ -36,41 +64,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows, android]
+        platform: ${{ fromJSON(inputs.verify_android_only && '["android"]' || '["windows", "android"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           path: automation
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
           path: source
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.platform == 'windows'
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: source/pet-clients/desktop/package-lock.json
+          package-manager-cache: false
       - name: Install Rust stable
         if: matrix.platform == 'windows'
         run: |
           rustup toolchain install stable --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup default stable
-      - uses: actions/cache@v4
-        if: matrix.platform == 'windows'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            source/pet-clients/desktop/src-tauri/target
-          key: pet-windows-${{ runner.os }}-${{ hashFiles('source/pet-clients/desktop/src-tauri/Cargo.lock') }}
       - name: Build Windows installer
         if: matrix.platform == 'windows'
         working-directory: source/pet-clients/desktop
@@ -92,20 +111,15 @@ jobs:
           $keyPath = Join-Path $env:RUNNER_TEMP 'maibot-android-release.jks'
           [IO.File]::WriteAllBytes($keyPath, [Convert]::FromBase64String($env:KEYSTORE_BASE64))
           "MAIBOT_ANDROID_KEYSTORE=$keyPath" >> $env:GITHUB_ENV
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: matrix.platform == 'android'
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
-          cache-dependency-path: |
-            source/pet-clients/android/**/*.gradle
-            source/pet-clients/android/gradle/wrapper/gradle-wrapper.properties
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         if: matrix.platform == 'android'
-      - name: Install Android SDK packages
-        if: matrix.platform == 'android'
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
       - name: Build and check signed Android APK
         if: matrix.platform == 'android'
         working-directory: source/pet-clients/android
@@ -116,13 +130,13 @@ jobs:
         run: |
           ./gradlew.bat :app:assembleRelease :app:lintRelease --console=plain
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:ANDROID_HOME/build-tools/35.0.0/apksigner.bat" verify --verbose app/build/outputs/apk/release/app-release.apk
+          & "$env:ANDROID_HOME/build-tools/35.0.0/apksigner.bat" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Collect installer and checksum
         env:
           PET_PLATFORM: ${{ matrix.platform }}
         run: python automation/.github/scripts/pet_client_release.py collect --source source --output packages
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pet-client-${{ matrix.platform }}
           path: packages/*
@@ -137,24 +151,41 @@ jobs:
   attach:
     name: Attach successful builds to the existing release
     needs: [resolve, build]
-    if: always() && needs.resolve.outputs.ready == 'true' && !cancelled()
+    if: ${{ always() && !inputs.verify_android_only && needs.resolve.outputs.ready == 'true' && !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
+      attestations: write
+      id-token: write
     concurrency:
       group: pet-assets-${{ needs.resolve.outputs.tag }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pet-client-*
           path: packages
           merge-multiple: true
+      - name: Check installer digests before attesting
+        working-directory: packages
+        run: sha256sum --check --strict -- *.sha256
+      - name: Record the signed clients' release source
+        env:
+          SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: python .github/scripts/build_provenance.py publish-pet-clients.yml
+      - name: Attest collected Windows installers and signed APKs
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            packages/*.exe
+            packages/*.apk
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: ${{ runner.temp }}/provenance.json
       - name: Verify and attach packages without replacing existing assets
         env:
           GH_TOKEN: ${{ github.token }}

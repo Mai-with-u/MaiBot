@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from json import dumps, loads
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from rich.console import Console
 from rich.progress import (
@@ -19,6 +19,7 @@ from rich.progress import (
 )
 from rich.text import Text
 from sqlalchemy import text
+from sqlalchemy.sql.dml import UpdateBase
 
 import asyncio
 
@@ -309,7 +310,10 @@ def run_image_path_maintenance_batch() -> ImagePathMaintenanceBatchResult:
 
             normalized_path = _normalize_stored_image_path(normalized_raw_path)
             if normalized_path is None:
-                session.exec(text("DELETE FROM images WHERE id = :record_id"), params={"record_id": record_id})
+                session.exec(
+                    cast(UpdateBase, text("DELETE FROM images WHERE id = :record_id")),
+                    params={"record_id": record_id},
+                )
                 discarded_records += 1
                 continue
 
@@ -318,7 +322,7 @@ def run_image_path_maintenance_batch() -> ImagePathMaintenanceBatchResult:
                 continue
 
             session.exec(
-                text("UPDATE images SET full_path = :full_path WHERE id = :record_id"),
+                cast(UpdateBase, text("UPDATE images SET full_path = :full_path WHERE id = :record_id")),
                 params={"full_path": normalized_path, "record_id": record_id},
             )
             converted_records += 1

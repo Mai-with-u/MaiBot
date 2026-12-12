@@ -1,12 +1,5 @@
 import { useNavigate } from '@tanstack/react-router'
-import {
-  ArrowRight,
-  CheckCircle2,
-  Globe,
-  Monitor,
-  Moon,
-  Sun,
-} from 'lucide-react'
+import { ArrowRight, CheckCircle2, Globe, Monitor, Moon, Sun } from 'lucide-react'
 import { useContext, useEffect, useEffectEvent, useLayoutEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { HostSetup } from '@/host/HostSetup'
@@ -36,6 +29,11 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { cn } from '@/lib/utils'
+import {
+  LANGUAGE_CODES,
+  LANGUAGE_NAMES,
+  resolveLanguageCode,
+} from '@/components/layout/language-options'
 import { findTemplateByBaseUrl } from '@/routes/config/providerTemplates'
 import { APP_NAME } from '@/lib/version'
 import { useToast } from '@/hooks/use-toast'
@@ -86,13 +84,6 @@ import { PERSONALITY_MODES, readSetupDraft, writeSetupDraft } from './draft'
 import type { PersonalityMode } from './draft'
 
 const MODEL_FETCH_MAX_ATTEMPTS = 3
-const LANGUAGE_CODES = ['zh', 'en', 'ja', 'ko'] as const
-const LANGUAGE_NAMES: Record<(typeof LANGUAGE_CODES)[number], string> = {
-  zh: '中文',
-  en: 'English',
-  ja: '日本語',
-  ko: '한국어',
-}
 
 export function SetupPage() {
   const { host, selected_bot_id } = useHostRuntime()
@@ -123,7 +114,7 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
   const { toast } = useToast()
   const { theme, setTheme, themeConfig, updateThemeConfig } = useTheme()
   const setDashboardStylePreview = useContext(DashboardStylePreviewContext)
-  const currentLang = i18nInstance.resolvedLanguage || i18nInstance.language || 'zh'
+  const currentLang = resolveLanguageCode(i18nInstance.resolvedLanguage || i18nInstance.language)
   const createDefaultPersonalityConfig = (): PersonalityConfig => ({
     personality: t('setupPage.defaults.personality.personality'),
     behavior_style: t('setupPage.defaults.personality.behaviorStyle'),
@@ -166,22 +157,32 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
     createDefaultPersonalityConfig()
   )
   const [personalityMode, setPersonalityMode] = useState<PersonalityMode | null>(null)
-  const [personalityDrafts, setPersonalityDrafts] = useState<Partial<Record<PersonalityMode, PersonalityConfig>>>({})
+  const [personalityDrafts, setPersonalityDrafts] = useState<
+    Partial<Record<PersonalityMode, PersonalityConfig>>
+  >({})
   const [personalityTemplate, setPersonalityTemplate] = useState<PersonalityConfig>()
   const [personalityPresetId, setPersonalityPresetId] = useState('default')
-  const personalityDraft = personalityMode === 'template'
-    ? personalityDrafts.template ?? personalityTemplate
-    : personalityDrafts.manual
+  const personalityDraft =
+    personalityMode === 'template'
+      ? (personalityDrafts.template ?? personalityTemplate)
+      : personalityDrafts.manual
 
   const choosePersonalityMode = (mode: PersonalityMode) => {
     if (mode === 'template') {
       const { personality: traits, behavior_style, reply_style } = createDefaultPersonalityConfig()
-      setPersonalityTemplate((template) => template ?? { ...personality, personality: traits, behavior_style, reply_style })
+      setPersonalityTemplate(
+        (template) =>
+          template ?? { ...personality, personality: traits, behavior_style, reply_style }
+      )
     } else {
-      setPersonalityDrafts((drafts) => drafts.manual ? drafts : {
-        ...drafts,
-        manual: { ...personality, personality: '', behavior_style: '', reply_style: '' },
-      })
+      setPersonalityDrafts((drafts) =>
+        drafts.manual
+          ? drafts
+          : {
+              ...drafts,
+              manual: { ...personality, personality: '', behavior_style: '', reply_style: '' },
+            }
+      )
     }
     setTransitionDirection(1)
     setPersonalityMode(mode)
@@ -211,7 +212,8 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
   const models = { id: 'models', label: t('setupPage.steps.modelSetup.title') }
   const basics = { id: 'basics', label: t('setupPage.steps.basicSettings.title') }
   const step = (id: string, key: string, group?: SetupStep['group']): SetupStep => ({
-    id, group,
+    id,
+    group,
     title: t(`setupPage.steps.${key}.title`),
     description: t(`setupPage.steps.${key}.description`),
   })
@@ -227,18 +229,26 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
       title: t('setupPage.steps.personality.title'),
       description: t('setupPage.steps.personality.choose'),
     },
-    ...(personalityMode === 'template' ? [{
-      id: 'personality-template',
-      group: profile,
-      title: t('setupPage.steps.personality.templateTitle'),
-      description: '',
-    }] : []),
-    ...(personalityMode ? [{
-      id: 'personality-edit',
-      group: profile,
-      title: t('setupPage.steps.personality.editTitle'),
-      description: '',
-    }] : []),
+    ...(personalityMode === 'template'
+      ? [
+          {
+            id: 'personality-template',
+            group: profile,
+            title: t('setupPage.steps.personality.templateTitle'),
+            description: '',
+          },
+        ]
+      : []),
+    ...(personalityMode
+      ? [
+          {
+            id: 'personality-edit',
+            group: profile,
+            title: t('setupPage.steps.personality.editTitle'),
+            description: '',
+          },
+        ]
+      : []),
     {
       ...step('define-model', 'defineModel', models),
       label: t('setupPage.steps.defineModel.label'),
@@ -251,7 +261,12 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
     step('chat-platform', 'chatPlatform'),
   ]
 
-  const currentStep = requiresCustomToken ? 0 : Math.max(0, steps.findIndex((item) => item.id === activeStep))
+  const currentStep = requiresCustomToken
+    ? 0
+    : Math.max(
+        0,
+        steps.findIndex((item) => item.id === activeStep)
+      )
   const currentStepId = steps[currentStep].id
   useLayoutEffect(() => {
     if (currentStepId !== 'dashboard-appearance' || dashboardStyleDraft === null) return
@@ -261,7 +276,9 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
 
   const configuringModels = steps[currentStep]?.group?.id === models.id
   const [availableModels, setAvailableModels] = useState<ModelListItem[]>([])
-  const [modelFetchStatus, setModelFetchStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle')
+  const [modelFetchStatus, setModelFetchStatus] = useState<
+    'idle' | 'loading' | 'success' | 'error'
+  >('idle')
   const [modelFetchError, setModelFetchError] = useState('')
 
   useEffect(() => {
@@ -291,7 +308,9 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
         setModelFetchStatus('success')
       } catch (error) {
         if (cancelled) return
-        setModelFetchError(error instanceof Error ? error.message : t('setupPage.errors.fetchModels'))
+        setModelFetchError(
+          error instanceof Error ? error.message : t('setupPage.errors.fetchModels')
+        )
         setModelFetchStatus('error')
         // 失败后按 1s、2s 退避重试，最多请求 MODEL_FETCH_MAX_ATTEMPTS 次；
         // Key 或地址错误时不再持续请求服务商，修改输入后会重新开始。
@@ -309,18 +328,28 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
   }, [configuringModels, apiProviderSetup.base_url, apiProviderSetup.api_key, t])
 
   // 分别保留两种角色的测试结果，输入改动后不显示旧结果。
-  const [connectionTests, setConnectionTests] = useState<Partial<Record<SetupModelRole, {
-    key: string
-    provider: ApiProviderSetupConfig
-    state: ConnectionTestState
-  }>>>({})
-  const testingConnection = Object.values(connectionTests).some((entry) => entry.state.status === 'testing')
-  const connectionTestKey = (role: SetupModelRole) => JSON.stringify([
-    modelSetup[`${role}_model_identifier`],
-    modelSetup[`${role}_visual`],
-    modelSetup[`${role}_thinking`],
-    modelSetup[`${role}_reasoning_effort`],
-  ])
+  const [connectionTests, setConnectionTests] = useState<
+    Partial<
+      Record<
+        SetupModelRole,
+        {
+          key: string
+          provider: ApiProviderSetupConfig
+          state: ConnectionTestState
+        }
+      >
+    >
+  >({})
+  const testingConnection = Object.values(connectionTests).some(
+    (entry) => entry.state.status === 'testing'
+  )
+  const connectionTestKey = (role: SetupModelRole) =>
+    JSON.stringify([
+      modelSetup[`${role}_model_identifier`],
+      modelSetup[`${role}_visual`],
+      modelSetup[`${role}_thinking`],
+      modelSetup[`${role}_reasoning_effort`],
+    ])
   const connectionTestState = (role: SetupModelRole): ConnectionTestState => {
     const entry = connectionTests[role]
     return entry?.provider === apiProviderSetup && entry.key === connectionTestKey(role)
@@ -331,12 +360,19 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
   const handleTestConnection = async (role: SetupModelRole) => {
     const error = validateApiProviderSetup(apiProviderSetup) ?? validateRoleModel(role)
     if (error) {
-      toast({ title: t('setupPage.toast.validationFailedTitle'), description: error, variant: 'destructive' })
+      toast({
+        title: t('setupPage.toast.validationFailedTitle'),
+        description: error,
+        variant: 'destructive',
+      })
       return
     }
     const key = connectionTestKey(role)
     const updateTest = (state: ConnectionTestState) => {
-      setConnectionTests((tests) => ({ ...tests, [role]: { key, provider: apiProviderSetup, state } }))
+      setConnectionTests((tests) => ({
+        ...tests,
+        [role]: { key, provider: apiProviderSetup, state },
+      }))
     }
     updateTest({ status: 'testing' })
     let name: string
@@ -355,17 +391,22 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
       const result = await testSetupModel(name)
       updateTest({
         status: 'done',
-        results: [{ role, success: result.success, latencyMs: result.latency_ms, error: result.error }],
+        results: [
+          { role, success: result.success, latencyMs: result.latency_ms, error: result.error },
+        ],
       })
     } catch (testError) {
       updateTest({
         status: 'done',
-        results: [{
-          role,
-          success: false,
-          latencyMs: null,
-          error: testError instanceof Error ? testError.message : t('setupPage.toast.unknownError'),
-        }],
+        results: [
+          {
+            role,
+            success: false,
+            latencyMs: null,
+            error:
+              testError instanceof Error ? testError.message : t('setupPage.toast.unknownError'),
+          },
+        ],
       })
     }
   }
@@ -373,7 +414,8 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
   const showLoadError = useEffectEvent((error: unknown) => {
     toast({
       title: t('setupPage.toast.loadFailedTitle'),
-      description: error instanceof Error ? error.message : t('setupPage.toast.loadFailedDescription'),
+      description:
+        error instanceof Error ? error.message : t('setupPage.toast.loadFailedDescription'),
       variant: 'destructive',
     })
   })
@@ -403,7 +445,8 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
         setModelSetup(draft?.modelSetup ?? applyDeepSeekDefaults(model, apiProvider.base_url))
         setBasicSettings({
           ...basic,
-          inevitable_at_reply: draft?.basicSettings?.inevitable_at_reply ?? basic.inevitable_at_reply,
+          inevitable_at_reply:
+            draft?.basicSettings?.inevitable_at_reply ?? basic.inevitable_at_reply,
         })
         if (draft) {
           const { stepId, needsApiKey } = draft
@@ -411,7 +454,11 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
             setActiveStep('define-model')
             setResumeModelStep(stepId)
           } else {
-            setActiveStep(stepId === 'private-replies' || stepId === 'desktop-and-appearance' ? 'desktop-pet' : stepId)
+            setActiveStep(
+              stepId === 'private-replies' || stepId === 'desktop-and-appearance'
+                ? 'desktop-pet'
+                : stepId
+            )
           }
           setNeedsApiKey(needsApiKey)
           setPersonalityMode(draft.personalityMode)
@@ -445,7 +492,10 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
       personalityDrafts,
       personalityTemplate,
       personalityPresetId,
-      provider: { provider_name: apiProviderSetup.provider_name, base_url: apiProviderSetup.base_url },
+      provider: {
+        provider_name: apiProviderSetup.provider_name,
+        base_url: apiProviderSetup.base_url,
+      },
       needsApiKey: needsApiKey || Boolean(apiProviderSetup.api_key.trim()),
       modelSetup,
       basicSettings,
@@ -454,9 +504,22 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
       chatPlatformId,
     })
   }, [
-    activeStep, apiProviderSetup, basicSettings, botBasic, chatPlatformId, dashboardStyleDraft, desktopPetDraft,
-    draftKey, draftReady, modelSetup, needsApiKey, personalityDrafts, personalityMode,
-    personalityPresetId, personalityTemplate, resumeModelStep,
+    activeStep,
+    apiProviderSetup,
+    basicSettings,
+    botBasic,
+    chatPlatformId,
+    dashboardStyleDraft,
+    desktopPetDraft,
+    draftKey,
+    draftReady,
+    modelSetup,
+    needsApiKey,
+    personalityDrafts,
+    personalityMode,
+    personalityPresetId,
+    personalityTemplate,
+    resumeModelStep,
   ])
 
   // 保存当前步骤配置
@@ -586,9 +649,11 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
 
   function validateRoleModel(role: SetupModelRole): string | null {
     if (modelSetup[`${role}_model_identifier`].trim()) return null
-    return t(role === 'planner'
-      ? 'setupPage.validation.enterPlannerModelIdentifier'
-      : 'setupPage.validation.enterReplyerModelIdentifier')
+    return t(
+      role === 'planner'
+        ? 'setupPage.validation.enterPlannerModelIdentifier'
+        : 'setupPage.validation.enterReplyerModelIdentifier'
+    )
   }
 
   function validateModelSetup(config: ModelSetupConfig): string | null {
@@ -616,8 +681,8 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
     if (currentStepId === 'replyer' && !modelSetup.replyer_model_identifier.trim()) {
       error = t('setupPage.validation.enterReplyerModelIdentifier')
     }
-    if (currentStepId === 'planner') error = validateModelSetup(modelSetup)
-      ?? validateApiProviderSetup(apiProviderSetup)
+    if (currentStepId === 'planner')
+      error = validateModelSetup(modelSetup) ?? validateApiProviderSetup(apiProviderSetup)
     if (error) {
       toast({
         title: t('setupPage.toast.validationFailedTitle'),
@@ -668,7 +733,12 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
         }
         if (!plugin.enabled) {
           const result = await togglePlugin(chatPlatformId)
-          if (!result.success || !result.enabled || result.runtime_status === 'failed' || result.runtime_status === 'config_error') {
+          if (
+            !result.success ||
+            !result.enabled ||
+            result.runtime_status === 'failed' ||
+            result.runtime_status === 'config_error'
+          ) {
             throw new Error(result.note || result.message || '适配器启用失败')
           }
         }
@@ -684,9 +754,14 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
 
       toast({
         title: t('setupPage.toast.completeSuccessTitle'),
-        description: t(chatPlatformId ? 'setupPage.platform.completeDescription' : 'setupPage.toast.completeSuccessDescription', {
-          appName: APP_NAME,
-        }),
+        description: t(
+          chatPlatformId
+            ? 'setupPage.platform.completeDescription'
+            : 'setupPage.toast.completeSuccessDescription',
+          {
+            appName: APP_NAME,
+          }
+        ),
       })
 
       // 所选适配器已启用，进入配置页继续扫码授权或填写连接信息。
@@ -738,11 +813,16 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
       case 'personality-template':
         return personalityTemplate && <PersonalityForm config={personalityTemplate} />
       case 'personality-edit':
-        return personalityMode && personalityDraft && (
-          <PersonalityForm
-            config={personalityDraft}
-            onChange={(config) => setPersonalityDrafts((drafts) => ({ ...drafts, [personalityMode]: config }))}
-          />
+        return (
+          personalityMode &&
+          personalityDraft && (
+            <PersonalityForm
+              config={personalityDraft}
+              onChange={(config) =>
+                setPersonalityDrafts((drafts) => ({ ...drafts, [personalityMode]: config }))
+              }
+            />
+          )
         )
       case 'personality':
         return (
@@ -752,7 +832,7 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
                 key={mode}
                 type="button"
                 variant="outline"
-                className="h-auto min-h-16 justify-start whitespace-normal px-4 py-3 text-left"
+                className="h-auto min-h-16 justify-start px-4 py-3 text-left whitespace-normal"
                 onClick={() => choosePersonalityMode(mode)}
               >
                 {t(`setupPage.steps.personality.${mode}`)}
@@ -770,19 +850,26 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
                 if (next.base_url !== apiProviderSetup.base_url) {
                   setNeedsApiKey(false)
                   setResumeModelStep(null)
-                  setModelSetup((previous) => applyDeepSeekDefaults({
-                    ...previous,
-                    planner_model_identifier: '',
-                    planner_model_name: '',
-                    replyer_model_identifier: '',
-                    replyer_model_name: '',
-                  }, next.base_url))
+                  setModelSetup((previous) =>
+                    applyDeepSeekDefaults(
+                      {
+                        ...previous,
+                        planner_model_identifier: '',
+                        planner_model_name: '',
+                        replyer_model_identifier: '',
+                        replyer_model_name: '',
+                      },
+                      next.base_url
+                    )
+                  )
                 }
                 setApiProviderSetup(next)
               }}
             />
             {needsApiKey && !apiProviderSetup.api_key.trim() && (
-              <p className="text-muted-foreground text-sm">{t('setupPage.validation.enterApiKey')}</p>
+              <p className="text-muted-foreground text-sm">
+                {t('setupPage.validation.enterApiKey')}
+              </p>
             )}
           </div>
         )
@@ -816,7 +903,9 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
             <Switch
               id="inevitable_at_reply"
               checked={basicSettings.inevitable_at_reply}
-              onCheckedChange={(checked) => setBasicSettings({ ...basicSettings, inevitable_at_reply: checked })}
+              onCheckedChange={(checked) =>
+                setBasicSettings({ ...basicSettings, inevitable_at_reply: checked })
+              }
               disabled={isSaving || isCompleting}
             />
           </div>
@@ -828,7 +917,10 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
           <div className="border-border flex items-center justify-between gap-4 border p-4">
             <div className="space-y-1">
               <Label htmlFor="setup-desktop-pet">{t('setupPage.steps.desktopPet.label')}</Label>
-              <p id="setup-desktop-pet-hint" className="text-muted-foreground whitespace-pre-line text-sm">
+              <p
+                id="setup-desktop-pet-hint"
+                className="text-muted-foreground text-sm whitespace-pre-line"
+              >
                 {t('setupPage.steps.desktopPet.hint')}
               </p>
             </div>
@@ -843,7 +935,11 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
         )
       case 'dashboard-appearance':
         return (
-          <fieldset className="space-y-6" aria-label={t('setupPage.steps.dashboardAppearance.title')} disabled={isSaving || isCompleting}>
+          <fieldset
+            className="space-y-6"
+            aria-label={t('setupPage.steps.dashboardAppearance.title')}
+            disabled={isSaving || isCompleting}
+          >
             <DashboardStylePicker
               value={dashboardStyleDraft ?? themeConfig.dashboardStyle}
               onChange={setDashboardStyleDraft}
@@ -859,16 +955,46 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
                   if (value === 'light' || value === 'dark' || value === 'system') setTheme(value)
                 }}
                 options={[
-                  { value: 'light', label: <span className="inline-flex items-center gap-2"><Sun />{t('settings.appearance.light')}</span> },
-                  { value: 'dark', label: <span className="inline-flex items-center gap-2"><Moon />{t('settings.appearance.dark')}</span> },
-                  { value: 'system', label: <span className="inline-flex items-center gap-2"><Monitor />{t('settings.appearance.system')}</span> },
+                  {
+                    value: 'light',
+                    label: (
+                      <span className="inline-flex items-center gap-2">
+                        <Sun />
+                        {t('settings.appearance.light')}
+                      </span>
+                    ),
+                  },
+                  {
+                    value: 'dark',
+                    label: (
+                      <span className="inline-flex items-center gap-2">
+                        <Moon />
+                        {t('settings.appearance.dark')}
+                      </span>
+                    ),
+                  },
+                  {
+                    value: 'system',
+                    label: (
+                      <span className="inline-flex items-center gap-2">
+                        <Monitor />
+                        {t('settings.appearance.system')}
+                      </span>
+                    ),
+                  },
                 ]}
               />
             </div>
           </fieldset>
         )
       case 'chat-platform':
-        return <PlatformSetupForm value={chatPlatformId} onChange={setChatPlatformId} disabled={isSaving || isCompleting} />
+        return (
+          <PlatformSetupForm
+            value={chatPlatformId}
+            onChange={setChatPlatformId}
+            disabled={isSaving || isCompleting}
+          />
+        )
       default:
         return null
     }
@@ -884,7 +1010,9 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={isSaving || isCompleting || testingConnection || currentStepId === 'custom-token'}
+                disabled={
+                  isSaving || isCompleting || testingConnection || currentStepId === 'custom-token'
+                }
               >
                 {t('setupPage.actions.skip')}
               </Button>
@@ -909,10 +1037,7 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="sm" className="gap-2">
               <Globe className="h-4 w-4" />
-              <span className="hidden text-xs sm:inline">
-                {LANGUAGE_NAMES[currentLang.split('-')[0] as (typeof LANGUAGE_CODES)[number]] ??
-                  currentLang}
-              </span>
+              <span className="hidden text-xs sm:inline">{LANGUAGE_NAMES[currentLang]}</span>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
@@ -922,10 +1047,10 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
                 onClick={() => i18nInstance.changeLanguage(code)}
                 className={cn(
                   'cursor-pointer',
-                  currentLang.split('-')[0] === code && 'text-primary font-semibold'
+                  currentLang === code && 'text-primary font-semibold'
                 )}
               >
-                {currentLang.split('-')[0] === code && <span className="mr-2">✓</span>}
+                {currentLang === code && <span className="mr-2">✓</span>}
                 {LANGUAGE_NAMES[code]}
               </DropdownMenuItem>
             ))}
@@ -946,24 +1071,32 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
         <SetupWizardLayout
           steps={steps}
           currentStep={currentStep}
-          hideTitle={currentStepId === 'personality-template' || currentStepId === 'personality-edit'}
+          hideTitle={
+            currentStepId === 'personality-template' || currentStepId === 'personality-edit'
+          }
           animateContentHeight={currentStepId === 'define-model'}
           transitionDirection={transitionDirection}
-          headerActions={currentStepId === 'personality-template' && personalityTemplate ? (
-            <PersonalityPresetSelect
-              config={personalityTemplate}
-              presetId={personalityPresetId}
-              onChange={(config, presetId) => {
-                setPersonalityPresetId(presetId)
-                setPersonalityTemplate(config)
-                setPersonalityDrafts((drafts) => ({ ...drafts, template: config }))
-              }}
-            />
-          ) : undefined}
+          headerActions={
+            currentStepId === 'personality-template' && personalityTemplate ? (
+              <PersonalityPresetSelect
+                config={personalityTemplate}
+                presetId={personalityPresetId}
+                onChange={(config, presetId) => {
+                  setPersonalityPresetId(presetId)
+                  setPersonalityTemplate(config)
+                  setPersonalityDrafts((drafts) => ({ ...drafts, template: config }))
+                }}
+              />
+            ) : undefined
+          }
           actions={
             <div className="ml-auto flex items-center gap-3">
               {currentStep > 0 && (
-                <Button variant="outline" onClick={handlePrevious} disabled={isSaving || isCompleting || testingConnection}>
+                <Button
+                  variant="outline"
+                  onClick={handlePrevious}
+                  disabled={isSaving || isCompleting || testingConnection}
+                >
                   {t('setupPage.actions.previous')}
                 </Button>
               )}
@@ -976,42 +1109,51 @@ function SetupPageContent({ draftKey }: { draftKey: string }) {
                   {isCompleting || isSaving ? (
                     <>
                       <div className="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
-                      {isSaving
-                        ? t('setupPage.actions.saving')
-                        : t('setupPage.actions.completing')}
+                      {isSaving ? t('setupPage.actions.saving') : t('setupPage.actions.completing')}
                     </>
                   ) : (
                     <>
-                      {t(chatPlatformId ? 'setupPage.platform.connect' : 'setupPage.platform.startChat')}
+                      {t(
+                        chatPlatformId
+                          ? 'setupPage.platform.connect'
+                          : 'setupPage.platform.startChat'
+                      )}
                       <CheckCircle2 className="ml-2 h-4 w-4" strokeWidth={2} fill="none" />
                     </>
                   )}
                 </Button>
-              ) : currentStepId !== 'personality' && (
-                <Button
-                  onClick={handleNext}
-                  variant={currentStepId === 'custom-token' && !validateToken(customToken).isValid ? 'outline' : 'default'}
-                  size="lg"
-                  disabled={
-                    isSaving || testingConnection ||
-                    (currentStepId === 'custom-token' && !validateToken(customToken).isValid)
-                  }
-                  className="min-w-44"
-                >
-                  {isSaving ? (
-                    <>
-                      <div className="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
-                      {t('setupPage.actions.saving')}
-                    </>
-                  ) : (
-                    <>
-                      {currentStepId === 'custom-token'
-                        ? t('setupPage.actions.saveToken')
-                        : t('setupPage.actions.next')}
-                      <ArrowRight className="ml-2 h-4 w-4" strokeWidth={2} fill="none" />
-                    </>
-                  )}
-                </Button>
+              ) : (
+                currentStepId !== 'personality' && (
+                  <Button
+                    onClick={handleNext}
+                    variant={
+                      currentStepId === 'custom-token' && !validateToken(customToken).isValid
+                        ? 'outline'
+                        : 'default'
+                    }
+                    size="lg"
+                    disabled={
+                      isSaving ||
+                      testingConnection ||
+                      (currentStepId === 'custom-token' && !validateToken(customToken).isValid)
+                    }
+                    className="min-w-44"
+                  >
+                    {isSaving ? (
+                      <>
+                        <div className="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                        {t('setupPage.actions.saving')}
+                      </>
+                    ) : (
+                      <>
+                        {currentStepId === 'custom-token'
+                          ? t('setupPage.actions.saveToken')
+                          : t('setupPage.actions.next')}
+                        <ArrowRight className="ml-2 h-4 w-4" strokeWidth={2} fill="none" />
+                      </>
+                    )}
+                  </Button>
+                )
               )}
             </div>
           }

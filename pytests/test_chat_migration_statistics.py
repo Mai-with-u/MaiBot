@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, inspect as sa_inspect, select
 from sqlmodel import Session, SQLModel
 
 from src.common.database.chat_migration_models import copies
@@ -44,5 +44,6 @@ def test_copied_messages_do_not_inflate_instance_statistics(tmp_path, monkeypatc
     statistics.refresh_statistics_aggregates()
     statistics.refresh_statistics_aggregates()
     with Session(engine) as session:
-        assert session.execute(select(StatisticsMessageHourly.message_count)).scalar_one() == 1
+        message_count = sa_inspect(StatisticsMessageHourly).columns["message_count"]
+        assert session.execute(select(message_count)).scalar_one() == 1
     assert statistics.fetch_message_count_by_chat_since(datetime(2026, 1, 1))[0]["message_count"] == 1

@@ -2,12 +2,13 @@
 
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, cast
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Form, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image
-from sqlalchemy import event, func
+from pydantic import ValidationError
+from sqlalchemy import case, event, func
 from sqlmodel import Session, col, select
 
 import asyncio
@@ -16,10 +17,11 @@ import io
 import os
 import re
 
+from src.common.data_models.image_data_model import MaiEmoji
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Images, ImageType
 from src.common.utils.image_path import StoredImagePathError, resolve_stored_image_path, serialize_stored_image_path
-from src.config.config import global_config
+from src.config.config import config_manager, global_config
 
 from .schemas import (
     BatchDeleteRequest,
@@ -53,6 +55,10 @@ from .support import (
     get_thumbnail_executor,
     logger,
 )
+
+
+if TYPE_CHECKING:
+    from src.emoji_system.semantic_match import EmojiTags
 
 
 def _index_emoji_after_commit(session: Session, emoji: Images) -> None:
@@ -98,6 +104,8 @@ def _apply_emoji_status_filter(statement: Any, status: Optional[str]) -> Any:
         return statement
 
     description_text = func.trim(func.coalesce(col(Images.description), ""))
+    if status == "locked":
+        return statement.where(col(Images.is_locked).is_(True))
     if status == "discarded":
         return statement.where(col(Images.is_banned).is_(True))
     if status == "adopted":
@@ -188,12 +196,72 @@ def _resolve_existing_emoji_file_path(full_path: str) -> Optional[Path]:
     return file_path if file_path.exists() else None
 
 
-def _remove_emoji_from_memory(emoji_hash: str) -> None:
-    """从运行中的表情包管理器里移除指定表情。"""
+def _try_build_mai_emoji(record: Images) -> Optional[MaiEmoji]:
+    """将有效且文件存在的已注册表情记录转换为运行时对象。"""
+    if not record.is_registered or record.is_banned or record.no_file_flag:
+        return None
+    if _resolve_existing_emoji_file_path(record.full_path) is None:
+        return None
+    try:
+        return MaiEmoji.from_db_instance(record)
+    except Exception as exc:
+        logger.warning(f"构建运行时表情对象失败，跳过内存即时同步: hash={record.image_hash}, error={exc}")
+        return None
+
+
+def _run_emoji_catalog_mutation_sync(mutation: Callable[[], None]) -> None:
+    """从同步线程池安全投递或执行主循环上的表情目录变更。"""
+    from src.common.runtime_loop import get_main_loop
+
+    loop = get_main_loop()
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if loop is None or loop.is_closed() or not loop.is_running() or loop is running_loop:
+        mutation()
+        return
+
+    async def _apply() -> None:
+        mutation()
+
+    asyncio.run_coroutine_threadsafe(_apply(), loop).result(timeout=5.0)
+
+
+async def _run_emoji_catalog_mutation_async(mutation: Callable[[], None]) -> None:
+    """从异步路由切回主循环执行表情目录变更。"""
+    from src.common.runtime_loop import run_on_main_loop
+
+    async def _apply() -> None:
+        mutation()
+
+    await run_on_main_loop(_apply())
+
+
+def _remove_emojis_from_memory(emoji_hashes: Iterable[str]) -> None:
+    """从运行中的表情包管理器移除一组表情并同步哈希索引。"""
     from src.emoji_system.emoji_manager import emoji_manager
 
-    emoji_manager.emojis = [emoji for emoji in emoji_manager.emojis if emoji.file_hash != emoji_hash]
-    emoji_manager._emoji_num = len(emoji_manager.emojis)
+    targets = [str(item).strip() for item in emoji_hashes if str(item).strip()]
+    if not targets:
+        return
+    _run_emoji_catalog_mutation_sync(lambda: emoji_manager.remove_emojis_by_hash(targets))
+
+
+def _remove_emoji_from_memory(emoji_hash: str) -> None:
+    """从运行中的表情包管理器里移除指定表情。"""
+    _remove_emojis_from_memory([emoji_hash])
+
+
+def _publish_emojis_to_memory(emojis: Sequence[MaiEmoji]) -> None:
+    """从同步路由向运行中的表情包管理器批量发布新注册表情。"""
+    from src.emoji_system.emoji_manager import emoji_manager
+
+    valid = [item for item in emojis if item is not None]
+    if not valid:
+        return
+    _run_emoji_catalog_mutation_sync(lambda: emoji_manager.publish_registered_emojis(valid))
 
 def _delete_emoji_thumbnail_cache(emoji_hash: str) -> bool:
     """删除表情包缩略图缓存，返回是否实际删除了缓存文件。"""
@@ -230,6 +298,41 @@ async def _review_emoji_record_for_registration(
     return await emoji_manager.review_emoji_for_registration(target_emoji)
 
 
+def _filter_emoji_query(
+    statement: Any, search: Optional[str], status: Optional[str], image_format: Optional[str],
+    is_registered: Optional[bool] = None, is_banned: Optional[bool] = None,
+) -> Any:
+    if search:
+        from src.emoji_system.semantic_match import find_emoji_hashes_by_tag
+
+        statement = statement.where(
+            col(Images.description).contains(search, autoescape=True)
+            | col(Images.image_hash).contains(search, autoescape=True)
+            | col(Images.image_hash).in_(find_emoji_hashes_by_tag(search))
+        )
+
+    statement = _apply_emoji_status_filter(statement, status)
+    statement = _apply_emoji_format_filter(statement, image_format)
+
+    if status is None:
+        if is_registered is not None:
+            statement = statement.where(col(Images.is_registered) == is_registered)
+
+        if is_banned is not None:
+            statement = statement.where(col(Images.is_banned) == is_banned)
+    return statement
+
+
+@router.get("/selection-ids")
+def get_emoji_selection_ids(
+    search: Optional[str] = None, status: Optional[str] = None, format: Optional[str] = None,
+) -> List[int]:
+    """返回当前筛选命中的全部 ID，供跨页选择。"""
+    statement = select(Images.id).where(col(Images.image_type) == ImageType.EMOJI)
+    with get_db_session() as session:
+        return list(session.exec(_filter_emoji_query(statement, search, status, format)).all())
+
+
 @router.get("/list", response_model=EmojiListResponse)
 def get_emoji_list(
     page: int = Query(1, ge=1, description="页码"),
@@ -247,7 +350,7 @@ def get_emoji_list(
     Args:
         page: 页码，从 1 开始。
         page_size: 每页数量，范围为 1-100。
-        search: 搜索关键词，用于匹配描述或哈希。
+        search: 搜索关键词，用于匹配标签、描述或哈希。
         is_registered: 是否已注册筛选条件。
         is_banned: 是否被禁用筛选条件。
         sort_by: 排序字段。
@@ -259,21 +362,8 @@ def get_emoji_list(
     try:
         statement = select(Images).where(col(Images.image_type) == ImageType.EMOJI)
 
-        if search:
-            statement = statement.where(
-                (col(Images.description).contains(search)) | (col(Images.image_hash).contains(search))
-            )
-
-        statement = _apply_emoji_status_filter(statement, status)
-        statement = _apply_emoji_format_filter(statement, format)
-
-        if status is None:
-            if is_registered is not None:
-                statement = statement.where(col(Images.is_registered) == is_registered)
-
-            if is_banned is not None:
-                statement = statement.where(col(Images.is_banned) == is_banned)
-
+        statement = _filter_emoji_query(statement, search, status, format, is_registered, is_banned)
+        count_statement = select(func.count()).select_from(statement.subquery())
         sort_field_map = {
             "usage_count": col(Images.query_count),
             "query_count": col(Images.query_count),
@@ -282,7 +372,7 @@ def get_emoji_list(
             "last_used_time": col(Images.last_used_time),
         }
         sort_field = sort_field_map.get(sort_by or "register_time", col(Images.register_time))
-        statement = statement.order_by(sort_field.asc() if sort_order == "asc" else sort_field.desc())
+        statement = statement.order_by(sort_field.asc() if sort_order == "asc" else sort_field.desc(), col(Images.id))
 
         offset = (page - 1) * page_size
         statement = statement.offset(offset).limit(page_size)
@@ -290,18 +380,6 @@ def get_emoji_list(
         with get_db_session() as session:
             emojis = session.exec(statement).all()
 
-            count_statement = select(func.count()).select_from(Images).where(col(Images.image_type) == ImageType.EMOJI)
-            if search:
-                count_statement = count_statement.where(
-                    (col(Images.description).contains(search)) | (col(Images.image_hash).contains(search))
-                )
-            count_statement = _apply_emoji_status_filter(count_statement, status)
-            count_statement = _apply_emoji_format_filter(count_statement, format)
-            if status is None:
-                if is_registered is not None:
-                    count_statement = count_statement.where(col(Images.is_registered) == is_registered)
-                if is_banned is not None:
-                    count_statement = count_statement.where(col(Images.is_banned) == is_banned)
             total = session.exec(count_statement).one()
             data = [emoji_to_response(emoji) for emoji in emojis]
 
@@ -350,6 +428,84 @@ def get_emoji_detail(emoji_id: int) -> EmojiDetailResponse:
         raise HTTPException(status_code=500, detail=f"获取表情包详情失败: {str(e)}") from e
 
 
+def _load_detached_emoji(emoji_id: int) -> Optional[Images]:
+    """读出表情后立即脱离会话，后续审核不能占着 SQLite 连接。"""
+
+    with get_db_session(auto_commit=False) as session:
+        statement = select(Images).where(
+            col(Images.id) == emoji_id,
+            col(Images.image_type) == ImageType.EMOJI,
+        )
+        emoji = session.exec(statement).first()
+        if emoji is not None:
+            session.expunge(emoji)
+        return emoji
+
+
+def _prepare_emoji_update(emoji_id: int, request: EmojiUpdateRequest) -> Tuple[Optional[Images], Dict[str, Any]]:
+    emoji = _load_detached_emoji(emoji_id)
+    if emoji is None:
+        raise HTTPException(status_code=404, detail=f"未找到 ID 为 {emoji_id} 的表情包")
+    update_data = request.model_dump(exclude_unset=True)
+    if not update_data:
+        raise HTTPException(status_code=400, detail="未提供任何需要更新的字段")
+    if "emotion" in update_data:
+        update_data["description"] = _normalize_emoji_description(
+            description=update_data.get("description", ""),
+            emotion=update_data.get("emotion", ""),
+        )
+        update_data.pop("emotion", None)
+    needs_review = "is_registered" in update_data and update_data["is_registered"] and not emoji.is_registered
+    return (emoji if needs_review else None), update_data
+
+
+def _commit_emoji_update(
+    emoji_id: int, update_data: Dict[str, Any],
+) -> Tuple[EmojiUpdateResponse, Optional[MaiEmoji], Optional[str]]:
+    with get_db_session() as session:
+        statement = select(Images).where(
+            col(Images.id) == emoji_id,
+            col(Images.image_type) == ImageType.EMOJI,
+        )
+        emoji = session.exec(statement).first()
+        if emoji is None:
+            raise HTTPException(status_code=404, detail=f"未找到 ID 为 {emoji_id} 的表情包")
+
+        if "description" in update_data:
+            emoji.description = update_data["description"]
+        if "is_registered" in update_data:
+            emoji.is_registered = update_data["is_registered"]
+        if "is_locked" in update_data:
+            emoji.is_locked = update_data["is_locked"]
+        if "is_banned" in update_data:
+            emoji.is_banned = update_data["is_banned"]
+        if "register_time" in update_data:
+            emoji.register_time = update_data["register_time"]
+
+        session.add(emoji)
+        if {"description", "is_registered", "is_banned"} & update_data.keys():
+            _index_emoji_after_commit(session, emoji)
+
+        removed_hash: Optional[str] = None
+        published_emoji: Optional[MaiEmoji] = None
+        if emoji.is_banned or not emoji.is_registered:
+            if update_data.get("is_banned") or update_data.get("is_registered") is False:
+                removed_hash = emoji.image_hash
+        elif {"description", "is_registered", "is_banned"} & update_data.keys():
+            published_emoji = _try_build_mai_emoji(emoji)
+
+        logger.info(f"表情包已更新: ID={emoji_id}, 字段: {list(update_data.keys())}")
+        return (
+            EmojiUpdateResponse(
+                success=True,
+                message=f"成功更新 {len(update_data)} 个字段",
+                data=emoji_to_response(emoji),
+            ),
+            published_emoji,
+            removed_hash,
+        )
+
+
 @router.patch("/{emoji_id}", response_model=EmojiUpdateResponse)
 async def update_emoji(
     emoji_id: int,
@@ -364,64 +520,20 @@ async def update_emoji(
     Returns:
         EmojiUpdateResponse: 更新结果和更新后的表情包数据。
     """
+    from src.emoji_system.emoji_manager import emoji_manager
+
     try:
-        with get_db_session() as session:
-            statement = select(Images).where(
-                col(Images.id) == emoji_id,
-                col(Images.image_type) == ImageType.EMOJI,
-            )
-            emoji = session.exec(statement).first()
-
-            if not emoji:
-                raise HTTPException(status_code=404, detail=f"未找到 ID 为 {emoji_id} 的表情包")
-
-            update_data = request.model_dump(exclude_unset=True)
-            if not update_data:
-                raise HTTPException(status_code=400, detail="未提供任何需要更新的字段")
-
-            if "is_registered" in update_data and update_data["is_registered"] and not emoji.is_registered:
-                if not await _review_emoji_record_for_registration(emoji):
-                    raise HTTPException(status_code=400, detail="表情包未通过内容审核，无法注册")
-                update_data["register_time"] = datetime.now()
-
-            if "emotion" in update_data:
-                normalized_description = _normalize_emoji_description(
-                    description=update_data.get("description", ""),
-                    emotion=update_data.get("emotion", ""),
-                )
-                update_data["description"] = normalized_description
-                update_data.pop("emotion", None)
-
-            if "description" in update_data:
-                emoji.description = update_data["description"]
-            if "is_registered" in update_data:
-                emoji.is_registered = update_data["is_registered"]
-            if "is_banned" in update_data:
-                emoji.is_banned = update_data["is_banned"]
-            if "register_time" in update_data:
-                emoji.register_time = update_data["register_time"]
-
-            session.add(emoji)
-
-            if {"description", "is_registered", "is_banned"} & update_data.keys():
-                _index_emoji_after_commit(session, emoji)
-
-            # 若通过更新接口封禁表情包，同步从内存列表移除
-            if update_data.get("is_banned") or update_data.get("is_registered") is False:
-                from src.emoji_system.emoji_manager import emoji_manager
-
-                emoji_manager.emojis = [
-                    e for e in emoji_manager.emojis if e.file_hash != emoji.image_hash
-                ]
-                emoji_manager._emoji_num = len(emoji_manager.emojis)
-
-            logger.info(f"表情包已更新: ID={emoji_id}, 字段: {list(update_data.keys())}")
-
-            return EmojiUpdateResponse(
-                success=True,
-                message=f"成功更新 {len(update_data)} 个字段",
-                data=emoji_to_response(emoji),
-            )
+        review_emoji, update_data = await asyncio.to_thread(_prepare_emoji_update, emoji_id, request)
+        if review_emoji is not None:
+            if not await _review_emoji_record_for_registration(review_emoji):
+                raise HTTPException(status_code=400, detail="表情包未通过内容审核，无法注册")
+            update_data["register_time"] = datetime.now()
+        response, published_emoji, removed_hash = await asyncio.to_thread(_commit_emoji_update, emoji_id, update_data)
+        if removed_hash:
+            await _run_emoji_catalog_mutation_async(lambda: emoji_manager.remove_emojis_by_hash([removed_hash]))
+        elif published_emoji is not None:
+            await _run_emoji_catalog_mutation_async(lambda: emoji_manager.publish_registered_emoji(published_emoji))
+        return response
     except HTTPException:
         raise
     except Exception as e:
@@ -456,11 +568,11 @@ def delete_emoji(emoji_id: int) -> EmojiDeleteResponse:
             if not _delete_emoji_file(full_path):
                 raise HTTPException(status_code=500, detail="删除表情包文件失败")
             _delete_emoji_thumbnail_cache(emoji_hash)
-            if was_registered:
-                _remove_emoji_from_memory(emoji_hash)
             session.delete(emoji)
-            logger.info(f"表情包已删除: ID={emoji_id}, hash={emoji_hash}")
-            return EmojiDeleteResponse(success=True, message=f"成功删除表情包: {emoji_hash}")
+        if was_registered and emoji_hash:
+            _remove_emoji_from_memory(emoji_hash)
+        logger.info(f"表情包已删除: ID={emoji_id}, hash={emoji_hash}")
+        return EmojiDeleteResponse(success=True, message=f"成功删除表情包: {emoji_hash}")
     except HTTPException:
         raise
     except Exception as e:
@@ -476,59 +588,27 @@ def get_emoji_stats() -> Dict[str, Any]:
         Dict[str, Any]: 表情包总数、近七天收录数量、收集开关、格式分布和高频使用统计。
     """
     try:
-        with get_db_session() as session:
-            total_statement = select(func.count()).select_from(Images).where(col(Images.image_type) == ImageType.EMOJI)
-            registered_statement = (
-                select(func.count())
-                .select_from(Images)
-                .where(
-                    col(Images.image_type) == ImageType.EMOJI,
-                    col(Images.is_registered),
-                )
-            )
-            banned_statement = (
-                select(func.count())
-                .select_from(Images)
-                .where(
-                    col(Images.image_type) == ImageType.EMOJI,
-                    col(Images.is_banned),
-                )
-            )
-            description_text = func.trim(func.coalesce(col(Images.description), ""))
-            known_statement = (
-                select(func.count())
-                .select_from(Images)
-                .where(
-                    col(Images.image_type) == ImageType.EMOJI,
-                    col(Images.is_registered).is_(False),
-                    col(Images.is_banned).is_(False),
-                    description_text != "",
-                )
-            )
-            unknown_statement = (
-                select(func.count())
-                .select_from(Images)
-                .where(
-                    col(Images.image_type) == ImageType.EMOJI,
-                    col(Images.is_registered).is_(False),
-                    col(Images.is_banned).is_(False),
-                    description_text == "",
-                )
-            )
+        seven_days_ago = datetime.now() - timedelta(days=7)
+        description_text = func.trim(func.coalesce(col(Images.description), ""))
+        unregistered_unbanned = col(Images.is_registered).is_(False) & col(Images.is_banned).is_(False)
 
-            total = session.exec(total_statement).one()
-            recent_count = session.exec(
-                select(func.count())
-                .select_from(Images)
-                .where(
-                    col(Images.image_type) == ImageType.EMOJI,
-                    col(Images.record_time) >= datetime.now() - timedelta(days=7),
+        with get_db_session() as session:
+            counts_row = session.exec(
+                cast(Any, select)(
+                    func.count(),
+                    func.coalesce(func.sum(case((col(Images.is_locked).is_(True), 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((col(Images.record_time) >= seven_days_ago, 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((col(Images.is_registered).is_(True), 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((col(Images.is_banned).is_(True), 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((unregistered_unbanned & (description_text != ""), 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((unregistered_unbanned & (description_text == ""), 1), else_=0)), 0),
                 )
+                .select_from(Images)
+                .where(col(Images.image_type) == ImageType.EMOJI)
             ).one()
-            registered = session.exec(registered_statement).one()
-            banned = session.exec(banned_statement).one()
-            known = session.exec(known_statement).one()
-            unknown = session.exec(unknown_statement).one()
+            total, locked, recent_count, registered, banned, known, unknown = (
+                int(value or 0) for value in counts_row
+            )
 
             formats: Dict[str, int] = {}
             format_statement = select(Images.full_path).where(col(Images.image_type) == ImageType.EMOJI)
@@ -559,12 +639,15 @@ def get_emoji_stats() -> Dict[str, Any]:
                 "total": total,
                 "recent_count": recent_count,
                 "collecting_enabled": global_config.emoji.steal_emoji,
+                "max_reg_num": global_config.emoji.max_reg_num,
+                "do_replace": global_config.emoji.do_replace,
                 "registered": registered,
                 "banned": banned,
                 "unregistered": total - registered,
                 "known": known,
                 "unknown": unknown,
                 "adopted": registered,
+                "locked": locked,
                 "discarded": banned,
                 "formats": formats,
                 "top_used": top_used_list,
@@ -587,34 +670,47 @@ async def register_emoji(emoji_id: int) -> EmojiUpdateResponse:
     Returns:
         EmojiUpdateResponse: 注册结果和更新后的表情包数据。
     """
+    from src.emoji_system.emoji_manager import emoji_manager
+
     try:
-        with get_db_session() as session:
-            statement = select(Images).where(
-                col(Images.id) == emoji_id,
-                col(Images.image_type) == ImageType.EMOJI,
-            )
-            emoji = session.exec(statement).first()
-
-            if not emoji:
-                raise HTTPException(status_code=404, detail=f"未找到 ID 为 {emoji_id} 的表情包")
-            if emoji.is_registered:
-                return EmojiUpdateResponse(success=True, message="表情包已注册", data=emoji_to_response(emoji))
-            if not await _review_emoji_record_for_registration(emoji):
-                raise HTTPException(status_code=400, detail="表情包未通过内容审核，无法注册")
-
-            emoji.is_registered = True
-            emoji.is_banned = False
-            emoji.register_time = datetime.now()
-            session.add(emoji)
-            _index_emoji_after_commit(session, emoji)
-
-            logger.info(f"表情包已注册: ID={emoji_id}")
-            return EmojiUpdateResponse(success=True, message="表情包注册成功", data=emoji_to_response(emoji))
+        emoji = await asyncio.to_thread(_load_detached_emoji, emoji_id)
+        if emoji is None:
+            raise HTTPException(status_code=404, detail=f"未找到 ID 为 {emoji_id} 的表情包")
+        if emoji.is_registered:
+            return EmojiUpdateResponse(success=True, message="表情包已注册", data=emoji_to_response(emoji))
+        if not await _review_emoji_record_for_registration(emoji):
+            raise HTTPException(status_code=400, detail="表情包未通过内容审核，无法注册")
+        response, published_emoji = await asyncio.to_thread(_commit_emoji_registration, emoji_id)
+        if published_emoji is not None:
+            await _run_emoji_catalog_mutation_async(lambda: emoji_manager.publish_registered_emoji(published_emoji))
+        return response
     except HTTPException:
         raise
     except Exception as e:
         logger.exception(f"注册表情包失败: {e}")
         raise HTTPException(status_code=500, detail=f"注册表情包失败: {str(e)}") from e
+
+
+def _commit_emoji_registration(emoji_id: int) -> Tuple[EmojiUpdateResponse, Optional[MaiEmoji]]:
+    with get_db_session() as session:
+        statement = select(Images).where(
+            col(Images.id) == emoji_id,
+            col(Images.image_type) == ImageType.EMOJI,
+        )
+        emoji = session.exec(statement).first()
+        if emoji is None:
+            raise HTTPException(status_code=404, detail=f"未找到 ID 为 {emoji_id} 的表情包")
+        emoji.is_registered = True
+        emoji.is_banned = False
+        emoji.register_time = datetime.now()
+        session.add(emoji)
+        _index_emoji_after_commit(session, emoji)
+        published_emoji = _try_build_mai_emoji(emoji)
+        logger.info(f"表情包已注册: ID={emoji_id}")
+        return (
+            EmojiUpdateResponse(success=True, message="表情包注册成功", data=emoji_to_response(emoji)),
+            published_emoji,
+        )
 
 
 @router.post("/{emoji_id}/ban", response_model=EmojiUpdateResponse)
@@ -638,20 +734,17 @@ def ban_emoji(emoji_id: int) -> EmojiUpdateResponse:
             if not emoji:
                 raise HTTPException(status_code=404, detail=f"未找到 ID 为 {emoji_id} 的表情包")
 
+            emoji_hash = emoji.image_hash
             emoji.is_banned = True
             emoji.is_registered = False
             session.add(emoji)
+            response_data = emoji_to_response(emoji)
 
-            # 同步从内存列表移除，确保插件等消费者不会继续选中已封禁表情包
-            from src.emoji_system.emoji_manager import emoji_manager
+        if emoji_hash:
+            _remove_emoji_from_memory(emoji_hash)
 
-            emoji_manager.emojis = [
-                e for e in emoji_manager.emojis if e.file_hash != emoji.image_hash
-            ]
-            emoji_manager._emoji_num = len(emoji_manager.emojis)
-
-            logger.info(f"表情包已禁用: ID={emoji_id}")
-            return EmojiUpdateResponse(success=True, message="表情包禁用成功", data=emoji_to_response(emoji))
+        logger.info(f"表情包已禁用: ID={emoji_id}")
+        return EmojiUpdateResponse(success=True, message="表情包禁用成功", data=response_data)
     except HTTPException:
         raise
     except Exception as e:
@@ -756,35 +849,39 @@ def batch_delete_emojis(
         deleted_count = 0
         failed_count = 0
         failed_ids: List[int] = []
+        removed_hashes: Set[str] = set()
 
-        for emoji_id in request.emoji_ids:
-            try:
-                with get_db_session() as session:
-                    statement = select(Images).where(
-                        col(Images.id) == emoji_id,
-                        col(Images.image_type) == ImageType.EMOJI,
-                    )
-                    if emoji := session.exec(statement).first():
-                        emoji_hash = emoji.image_hash
-                        full_path = emoji.full_path
-                        was_registered = emoji.is_registered
-                        if not _delete_emoji_file(full_path):
-                            failed_count += 1
-                            failed_ids.append(emoji_id)
-                            continue
-                        _delete_emoji_thumbnail_cache(emoji_hash)
-                        if was_registered:
-                            _remove_emoji_from_memory(emoji_hash)
-                        session.delete(emoji)
-                        deleted_count += 1
-                        logger.info(f"批量删除表情包: {emoji_id}")
-                    else:
+        with get_db_session() as session:
+            statement = select(Images).where(
+                col(Images.id).in_(request.emoji_ids),
+                col(Images.image_type) == ImageType.EMOJI,
+            )
+            emojis_by_id = {emoji.id: emoji for emoji in session.exec(statement).all()}
+            for emoji_id in request.emoji_ids:
+                emoji = emojis_by_id.get(emoji_id)
+                if emoji is None:
+                    failed_count += 1
+                    failed_ids.append(emoji_id)
+                    continue
+                try:
+                    if not _delete_emoji_file(emoji.full_path):
                         failed_count += 1
                         failed_ids.append(emoji_id)
-            except Exception as e:
-                logger.error(f"删除表情包 {emoji_id} 失败: {e}")
-                failed_count += 1
-                failed_ids.append(emoji_id)
+                        continue
+                    _delete_emoji_thumbnail_cache(emoji.image_hash)
+                except Exception as exc:
+                    logger.error(f"删除表情包 {emoji_id} 失败: {exc}")
+                    failed_count += 1
+                    failed_ids.append(emoji_id)
+                    continue
+                if emoji.is_registered and emoji.image_hash:
+                    removed_hashes.add(emoji.image_hash)
+                session.delete(emoji)
+                deleted_count += 1
+                logger.info(f"批量删除表情包: {emoji_id}")
+
+        if removed_hashes:
+            _remove_emojis_from_memory(removed_hashes)
 
         message = f"成功删除 {deleted_count} 个表情包"
         if failed_count > 0:
@@ -804,115 +901,170 @@ def batch_delete_emojis(
         raise HTTPException(status_code=500, detail=f"批量删除失败: {str(e)}") from e
 
 
+_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+_BATCH_UPLOAD_MAX_FILES = 50
+_BATCH_UPLOAD_MAX_TOTAL_BYTES = 50 * 1024 * 1024
+
+
+def _read_upload_image(file: EmojiFile) -> Tuple[bytes, str]:
+    data = file.file.read(_MAX_UPLOAD_BYTES + 1)
+    if len(data) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "单张表情不能超过 10 MB")
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image_format = image.format
+            image.verify()
+    except (OSError, ValueError, SyntaxError) as exc:
+        raise HTTPException(400, "无法读取图片，请检查文件是否完整") from exc
+    if image_format not in {"JPEG", "PNG", "GIF", "WEBP"}:
+        raise HTTPException(400, "请选择 JPG、PNG、GIF 或 WebP 图片")
+    return data, image_format.lower()
+
+
+@router.get("/recognize/models")
+def get_recognition_models() -> List[str]:
+    """优先列出视觉任务中的模型，再列出其他支持视觉输入的 LLM。"""
+    config = config_manager.get_model_config()
+    configured = config.model_task_config.vlm.model_list
+    eligible = [m.name for m in config.models if m.model_type == "llm" and (m.visual or m.name in configured)]
+    return list(dict.fromkeys([name for name in configured if name in eligible] + eligible))
+
+
+@router.post("/recognize")
+async def recognize_upload(
+    file: EmojiFile, model_name: Annotated[Optional[str], Form()] = None,
+) -> Dict[str, List[str]]:
+    """生成可编辑的标签草稿，确认上传时才保存。"""
+    from src.common.llm_json import validate_llm_json
+    from src.common.runtime_loop import run_on_main_loop
+    from src.emoji_system.emoji_manager import emoji_manager
+    from src.emoji_system.semantic_match import RecognizedEmojiTags
+
+    if model_name is not None and model_name not in get_recognition_models():
+        raise HTTPException(422, "选定的视觉模型已不可用，请重新选择")
+    data, image_format = await asyncio.to_thread(_read_upload_image, file)
+    try:
+        raw = await run_on_main_loop(
+            emoji_manager.analyze_emoji_bytes(data, image_format, "emoji_grouped_tags", model_name=model_name)
+        )
+        return validate_llm_json(raw, RecognizedEmojiTags).model_dump()
+    except ValidationError as exc:
+        logger.exception("视觉模型返回的表情标签格式错误")
+        raise HTTPException(502, "视觉模型返回的标签格式有误，可以重试或手动填写") from exc
+    except Exception as exc:
+        logger.exception("上传前识别表情失败")
+        raise HTTPException(502, "视觉模型识别失败，请检查 VLM 配置和后端日志") from exc
+
+
+def _find_upload_duplicate(session: Session, emoji_hash: str, overwrite: bool) -> Optional[Images]:
+    # 在读取哈希前取得 SQLite 写锁，使并发上传依次完成检查和保存。
+    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    existing = session.exec(select(Images).where(
+        col(Images.image_hash) == emoji_hash,
+        col(Images.image_type) == ImageType.EMOJI,
+    )).first()
+    if existing is not None and not overwrite:
+        raise HTTPException(409, "表情库中已有相同图片，请确认是否覆盖")
+    return existing
+
+
+def _upload_hash_exists(emoji_hash: str) -> bool:
+    with get_db_session() as session:
+        return session.exec(select(Images.id).where(
+            col(Images.image_hash) == emoji_hash, col(Images.image_type) == ImageType.EMOJI,
+        )).first() is not None
+
+
+def _commit_upload(
+    file_content: bytes, img_format: str, emoji_hash: str, final_description: str,
+    tags: "Optional[EmojiTags]", overwrite: bool,
+) -> Tuple[EmojiUploadResponse, MaiEmoji]:
+    from src.emoji_system.semantic_match import save_emoji_tags
+
+    current_time = datetime.now()
+
+    with get_db_session() as session:
+        emoji = _find_upload_duplicate(session, emoji_hash, overwrite)
+        if emoji is None:
+            emoji = Images(
+                image_type=ImageType.EMOJI,
+                full_path=_save_uploaded_emoji_file(file_content, emoji_hash, img_format),
+                image_hash=emoji_hash,
+                description=final_description,
+                record_time=current_time,
+            )
+            message = "表情包上传成功并已注册"
+        else:
+            if emoji.no_file_flag or _resolve_existing_emoji_file_path(emoji.full_path) is None:
+                emoji.full_path = _save_uploaded_emoji_file(file_content, emoji_hash, img_format)
+                emoji.no_file_flag = False
+            emoji.description = final_description
+            message = "表情包已存在，已更新标签并注册"
+
+        emoji.is_locked = True
+        emoji.is_registered = True
+        emoji.is_banned = False
+        emoji.register_time = current_time
+        session.add(emoji)
+        session.flush()
+        if tags is not None:
+            event.listen(session, "after_commit", lambda _: save_emoji_tags(emoji_hash, tags), once=True)
+        else:
+            _index_emoji_after_commit(session, emoji)
+        return EmojiUploadResponse(success=True, message=message, data=emoji_to_response(emoji)), MaiEmoji.from_db_instance(emoji)
+
+
 @router.post("/upload", response_model=EmojiUploadResponse)
 async def upload_emoji(
     file: EmojiFile,
     description: DescriptionForm = "",
     emotion: EmotionForm = "",
     is_registered: IsRegisteredForm = True,
+    tags_json: Annotated[Optional[str], Form()] = None,
+    overwrite: Annotated[bool, Form()] = False,
 ) -> EmojiUploadResponse:
-    """上传并注册表情包。
+    """索引完成后提交表情，并在返回前更新主循环的可发送列表。"""
+    from src.common.runtime_loop import run_on_main_loop
+    from src.emoji_system.emoji_manager import emoji_manager
+    from src.emoji_system.semantic_match import EmojiTags, index_upload_tags
 
-    Args:
-        file: 上传的表情包文件。
-        description: 表情包描述。
-        emotion: 情绪标签。
-        is_registered: 是否上传后直接注册。
-
-    Returns:
-        EmojiUploadResponse: 上传结果和新表情包数据。
-    """
-    try:
-        if not file.content_type:
-            raise HTTPException(status_code=400, detail="无法识别文件类型")
-
-        allowed_types = ["image/jpeg", "image/png", "image/gif", "image/webp"]
-        if file.content_type not in allowed_types:
-            raise HTTPException(
-                status_code=400,
-                detail=f"不支持的文件类型: {file.content_type}，支持: {', '.join(allowed_types)}",
-            )
-
-        file_content = await file.read()
-        if not file_content:
-            raise HTTPException(status_code=400, detail="文件内容为空")
-
+    file_content, img_format = await asyncio.to_thread(_read_upload_image, file)
+    emoji_hash = await asyncio.to_thread(lambda: hashlib.sha256(file_content).hexdigest())
+    final_description = _normalize_emoji_description(description=description, emotion=emotion)
+    tags = None
+    if tags_json is not None:
         try:
-            with Image.open(io.BytesIO(file_content)) as img:
-                img.verify()
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"无效的图片文件: {str(e)}") from e
+            tags = EmojiTags.model_validate_json(tags_json)
+        except ValidationError as exc:
+            raise HTTPException(422, "情绪标签和内容标签须为字符串数组") from exc
+        if not (tags.emotion_tags or tags.content_tags):
+            raise HTTPException(422, "请填写情绪或内容标签")
+        final_description = ",".join(tags.emotion_tags or tags.content_tags)
+        if not overwrite and await asyncio.to_thread(_upload_hash_exists, emoji_hash):
+            raise HTTPException(409, "表情库中已有相同图片，请确认是否覆盖")
 
-        with Image.open(io.BytesIO(file_content)) as img:
-            img_format = img.format.lower() if img.format else "png"
+    async def index_and_register() -> EmojiUploadResponse:
+        if tags is not None:
+            try:
+                await index_upload_tags(tags)
+            except Exception as exc:
+                logger.exception(f"上传表情标签索引失败: hash={emoji_hash}")
+                raise HTTPException(502, f"标签索引计算失败：{exc}") from exc
+        response, emoji = await asyncio.to_thread(
+            _commit_upload, file_content, img_format, emoji_hash, final_description, tags, overwrite,
+        )
+        emoji_manager.publish_registered_emoji(emoji)
+        return response
 
-        emoji_hash = hashlib.sha256(file_content).hexdigest()
-        final_description = _normalize_emoji_description(description=description, emotion=emotion)
-        current_time = datetime.now()
-
-        with get_db_session() as session:
-            existing_statement = select(Images).where(
-                col(Images.image_hash) == emoji_hash,
-                col(Images.image_type) == ImageType.EMOJI,
-            )
-            if existing_emoji := session.exec(existing_statement).first():
-                if _resolve_existing_emoji_file_path(existing_emoji.full_path) is None or existing_emoji.no_file_flag:
-                    existing_emoji.full_path = _save_uploaded_emoji_file(file_content, emoji_hash, img_format)
-                    existing_emoji.no_file_flag = False
-                existing_emoji.description = final_description
-                existing_emoji.is_registered = True
-                existing_emoji.is_banned = False
-                existing_emoji.register_time = current_time
-                session.add(existing_emoji)
-                _index_emoji_after_commit(session, existing_emoji)
-                session.flush()
-                return EmojiUploadResponse(
-                    success=True,
-                    message="表情包已存在，已标记为据为己用",
-                    data=emoji_to_response(existing_emoji),
-                )
-
-        full_path = _save_uploaded_emoji_file(file_content, emoji_hash, img_format)
-
-        with get_db_session() as session:
-            emoji = Images(
-                image_type=ImageType.EMOJI,
-                full_path=full_path,
-                image_hash=emoji_hash,
-                description=final_description,
-                query_count=0,
-                is_registered=True,
-                is_banned=False,
-                record_time=current_time,
-                register_time=current_time,
-                last_used_time=None,
-            )
-            session.add(emoji)
-            _index_emoji_after_commit(session, emoji)
-            session.flush()
-
-            logger.info(
-                f"表情包已上传: ID={emoji.id}, hash={emoji_hash}, registered={emoji.is_registered}"
-            )
-            message = "表情包上传成功"
-            message += "并已注册"
-            return EmojiUploadResponse(
-                success=True,
-                message=message,
-                data=emoji_to_response(emoji),
-            )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"上传表情包失败: {e}")
-        raise HTTPException(status_code=500, detail=f"上传失败: {str(e)}") from e
+    return await run_on_main_loop(index_and_register())
 
 
 @router.post("/batch/upload")
-async def batch_upload_emoji(
+def batch_upload_emoji(
     files: EmojiFiles,
     emotion: EmotionForm = "",
     is_registered: IsRegisteredForm = True,
+    overwrite: Annotated[bool, Form()] = False,
 ) -> Dict[str, Any]:
     """批量上传表情包。
 
@@ -933,8 +1085,13 @@ async def batch_upload_emoji(
             "details": [],
         }
 
+        if len(files) > _BATCH_UPLOAD_MAX_FILES:
+            raise HTTPException(status_code=413, detail=f"单批最多上传 {_BATCH_UPLOAD_MAX_FILES} 个表情")
+
         allowed_types = ["image/jpeg", "image/png", "image/gif", "image/webp"]
         os.makedirs(EMOJI_DIR, exist_ok=True)
+        total_bytes = 0
+        published_emojis: List[MaiEmoji] = []
 
         for file in files:
             try:
@@ -949,7 +1106,11 @@ async def batch_upload_emoji(
                     )
                     continue
 
-                file_content = await file.read()
+                remaining = _BATCH_UPLOAD_MAX_TOTAL_BYTES - total_bytes
+                file_content = file.file.read(remaining + 1)
+                if len(file_content) > remaining:
+                    raise HTTPException(status_code=413, detail="单批表情总大小超出限制")
+                total_bytes += len(file_content)
                 if not file_content:
                     results["failed"] += 1
                     results["details"].append({"filename": file.filename, "success": False, "error": "文件内容为空"})
@@ -969,54 +1130,66 @@ async def batch_upload_emoji(
                 current_time = datetime.now()
                 final_description = _normalize_emoji_description(emotion=emotion)
 
+                committed_runtime_emoji: Optional[MaiEmoji] = None
                 with get_db_session() as session:
-                    existing_statement = select(Images).where(
-                        col(Images.image_hash) == emoji_hash,
-                        col(Images.image_type) == ImageType.EMOJI,
-                    )
-                    if existing_emoji := session.exec(existing_statement).first():
+                    existing_emoji = _find_upload_duplicate(session, emoji_hash, overwrite)
+                    if existing_emoji is not None:
                         if _resolve_existing_emoji_file_path(existing_emoji.full_path) is None or existing_emoji.no_file_flag:
                             existing_emoji.full_path = _save_uploaded_emoji_file(file_content, emoji_hash, img_format)
                             existing_emoji.no_file_flag = False
                         existing_emoji.description = final_description
+                        existing_emoji.is_locked = True
                         existing_emoji.is_registered = True
                         existing_emoji.is_banned = False
                         existing_emoji.register_time = current_time
                         session.add(existing_emoji)
                         _index_emoji_after_commit(session, existing_emoji)
                         session.flush()
+                        committed_runtime_emoji = _try_build_mai_emoji(existing_emoji)
                         results["uploaded"] += 1
                         results["details"].append(
                             {"filename": file.filename, "success": True, "id": existing_emoji.id, "existed": True}
                         )
-                        continue
+                    else:
+                        full_path = _save_uploaded_emoji_file(file_content, emoji_hash, img_format)
+                        emoji = Images(
+                            image_type=ImageType.EMOJI,
+                            full_path=full_path,
+                            image_hash=emoji_hash,
+                            description=final_description,
+                            query_count=0,
+                            is_locked=True,
+                            is_registered=True,
+                            is_banned=False,
+                            record_time=current_time,
+                            register_time=current_time,
+                            last_used_time=None,
+                        )
+                        session.add(emoji)
+                        _index_emoji_after_commit(session, emoji)
+                        session.flush()
+                        committed_runtime_emoji = _try_build_mai_emoji(emoji)
 
-                full_path = _save_uploaded_emoji_file(file_content, emoji_hash, img_format)
-
-                with get_db_session() as session:
-                    emoji = Images(
-                        image_type=ImageType.EMOJI,
-                        full_path=full_path,
-                        image_hash=emoji_hash,
-                        description=final_description,
-                        query_count=0,
-                        is_registered=True,
-                        is_banned=False,
-                        record_time=current_time,
-                        register_time=current_time,
-                        last_used_time=None,
-                    )
-                    session.add(emoji)
-                    _index_emoji_after_commit(session, emoji)
-                    session.flush()
-
-                    results["uploaded"] += 1
-                    detail = {"filename": file.filename, "success": True, "id": emoji.id}
-                    results["details"].append(detail)
+                        results["uploaded"] += 1
+                        detail = {"filename": file.filename, "success": True, "id": emoji.id}
+                        results["details"].append(detail)
+                if committed_runtime_emoji is not None:
+                    published_emojis.append(committed_runtime_emoji)
+            except HTTPException as exc:
+                if exc.status_code == 413:
+                    if published_emojis:
+                        _publish_emojis_to_memory(published_emojis)
+                    raise
+                results["failed"] += 1
+                results["details"].append(
+                    {"filename": file.filename, "success": False, "status": exc.status_code, "error": exc.detail}
+                )
             except Exception as e:
                 results["failed"] += 1
                 results["details"].append({"filename": file.filename, "success": False, "error": str(e)})
 
+        if published_emojis:
+            _publish_emojis_to_memory(published_emojis)
         results["message"] = f"成功上传 {results['uploaded']} 个，失败 {results['failed']} 个"
         return results
     except HTTPException:
@@ -1081,6 +1254,26 @@ def cleanup_thumbnail_cache() -> ThumbnailCleanupResponse:
         raise HTTPException(status_code=500, detail=f"清理失败: {str(e)}") from e
 
 
+def _load_thumbnail_preheat_candidates(limit: int) -> List[Dict[str, str]]:
+    """先取出待预热表情再关闭数据库，缩略图生成不再占着连接。"""
+
+    ensure_thumbnail_cache_dir()
+    with get_db_session() as session:
+        statement = (
+            select(Images)
+            .where(
+                col(Images.image_type) == ImageType.EMOJI,
+                col(Images.is_banned).is_(False),
+            )
+            .order_by(col(Images.query_count).desc())
+            .limit(limit * 2)
+        )
+        return [
+            {"image_hash": emoji.image_hash, "full_path": emoji.full_path}
+            for emoji in session.exec(statement).all()
+        ]
+
+
 @router.post("/thumbnail-cache/preheat", response_model=ThumbnailPreheatResponse)
 async def preheat_thumbnail_cache(
     limit: int = Query(100, ge=1, le=1000, description="最多预热数量"),
@@ -1094,25 +1287,7 @@ async def preheat_thumbnail_cache(
         ThumbnailPreheatResponse: 预热生成、跳过和失败数量统计。
     """
     try:
-        ensure_thumbnail_cache_dir()
-
-        with get_db_session() as session:
-            statement = (
-                select(Images)
-                .where(
-                    col(Images.image_type) == ImageType.EMOJI,
-                    col(Images.is_banned).is_(False),
-                )
-                .order_by(col(Images.query_count).desc())
-                .limit(limit * 2)
-            )
-            emojis = [
-                {
-                    "image_hash": emoji.image_hash,
-                    "full_path": emoji.full_path,
-                }
-                for emoji in session.exec(statement).all()
-            ]
+        emojis = await asyncio.to_thread(_load_thumbnail_preheat_candidates, limit)
 
         generated = 0
         skipped = 0
@@ -1135,10 +1310,7 @@ async def preheat_thumbnail_cache(
                 continue
 
             try:
-                loop = asyncio.get_event_loop()
-                await loop.run_in_executor(
-                    get_thumbnail_executor(), generate_thumbnail, str(resolved_full_path), image_hash
-                )
+                await asyncio.to_thread(generate_thumbnail, str(resolved_full_path), image_hash)
                 generated += 1
             except Exception as e:
                 logger.warning(f"预热缩略图失败 {image_hash}: {e}")

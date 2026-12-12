@@ -22,8 +22,9 @@ export interface ProviderTemplate {
   base_url: string
   // 额外匹配的 base_url 正则（可选，用于含账号/地域变量的官方地址；对规范化后的 URL 整体匹配）
   baseUrlPattern?: RegExp
-  client_type: 'openai' | 'openai_responses' | 'gemini'
-  allowed_client_types?: Array<'openai' | 'openai_responses' | 'gemini'>
+  client_type: 'openai' | 'openai_responses' | 'gemini' | 'anthropic'
+  allowed_client_types?: ProviderTemplate['client_type'][]
+  baseUrlsByClientType?: Partial<Record<string, string>>
   display_name: string
   description?: string
   defaultApiKey?: string
@@ -45,19 +46,21 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
     base_url: 'https://api.deepseek.com',
     baseUrlPattern: /^https:\/\/api\.deepseek\.com\/v1$/,
     client_type: 'openai',
-    allowed_client_types: ['openai', 'openai_responses'],
+    allowed_client_types: ['openai', 'openai_responses', 'anthropic'],
+    baseUrlsByClientType: { anthropic: 'https://api.deepseek.com/anthropic' },
     display_name: 'DeepSeek',
     modelFetcher: { endpoint: '/models', parser: 'openai' },
     // 思考开关由 model.tsx 中 DeepSeek 专用段处理（含 Responses 客户端的 reasoning.effort 与联网搜索）
   },
   {
     id: 'mai_replier',
-    defaultApiKey: "sk-6k9dX9uIRySYQcwZPig8xMgmjLZcU8JWzOyxQMzVnNrXETJ0",
+    defaultApiKey: 'sk-6k9dX9uIRySYQcwZPig8xMgmjLZcU8JWzOyxQMzVnNrXETJ0',
     name: '麦麦特调回复',
     base_url: 'https://openzako.ai/v1',
     client_type: 'openai',
     display_name: '麦麦特调回复',
-    description: '我们正在做的一个尝试~训练一个开源的适合拟人发言的模型，可以来试试~\n只能用在回复模型哦',
+    description:
+      '我们正在做的一个尝试~训练一个开源的适合拟人发言的模型，可以来试试~\n只能用在回复模型哦',
     modelFetcher: { endpoint: '/models', parser: 'openai' },
     providerDefaults: { max_retry: 3, timeout: 300, retry_interval: 12 },
     models: [
@@ -117,7 +120,8 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
       onValue: 'enabled',
       canDisable: true,
       // k3 系列不收 thinking 参数，只收 reasoning_effort；k2.7-code 传 disabled 会报错
-      disableNote: 'k2.7-code 仅支持开启思考；k3 系列不使用 thinking 参数，仅支持 reasoning_effort 调档',
+      disableNote:
+        'k2.7-code 仅支持开启思考；k3 系列不使用 thinking 参数，仅支持 reasoning_effort 调档',
     },
   },
   {
@@ -229,6 +233,14 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
       budgetParam: 'thinking_budget',
     },
   },
+  {
+    id: 'xiaomi_mimo',
+    name: 'Xiaomi MiMo',
+    base_url: 'https://api.xiaomimimo.com/v1',
+    client_type: 'openai',
+    display_name: '小米 MiMo (Xiaomi MiMo)',
+    modelFetcher: { endpoint: '/models', parser: 'openai' },
+  },
 
   // 国际提供商
   {
@@ -268,9 +280,9 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
     id: 'anthropic',
     name: 'Anthropic',
     base_url: 'https://api.anthropic.com/v1',
-    client_type: 'openai',
+    client_type: 'anthropic',
+    allowed_client_types: ['anthropic', 'openai'],
     display_name: 'Anthropic (Claude)',
-    // Anthropic 使用不同的 API 格式，暂不支持自动获取
   },
   {
     id: 'gemini',
@@ -339,18 +351,26 @@ export function normalizeUrl(url: string): string {
  * @param baseUrl 提供商的 base_url
  * @returns 匹配的模板，如果未找到则返回 null
  */
-export function findTemplateByBaseUrl(baseUrl: string): ProviderTemplate | null {
+export function findTemplateByBaseUrl(
+  baseUrl: string,
+  clientType?: string
+): ProviderTemplate | null {
   if (!baseUrl) return null
 
   const normalizedUrl = normalizeUrl(baseUrl)
 
   return (
-    PROVIDER_TEMPLATES.find(
-      (template) =>
-        template.id !== 'custom' &&
-        (normalizeUrl(template.base_url) === normalizedUrl ||
-          (template.baseUrlPattern?.test(normalizedUrl) ?? false))
-    ) || null
+    PROVIDER_TEMPLATES.find((template) => {
+      if (template.id === 'custom') return false
+      const protocolUrl = clientType ? template.baseUrlsByClientType?.[clientType] : undefined
+      if (protocolUrl && (normalizedUrl === protocolUrl || normalizedUrl === `${protocolUrl}/v1`)) {
+        return true
+      }
+      return (
+        normalizeUrl(template.base_url) === normalizedUrl ||
+        (template.baseUrlPattern?.test(normalizedUrl) ?? false)
+      )
+    }) || null
   )
 }
 
@@ -397,7 +417,7 @@ export function resolveModelFetcherTemplate(
   baseUrl: string,
   clientType = 'openai'
 ): ProviderTemplate | null {
-  const matchedTemplate = findTemplateByBaseUrl(baseUrl)
+  const matchedTemplate = findTemplateByBaseUrl(baseUrl, clientType)
   if (matchedTemplate) {
     return matchedTemplate.modelFetcher
       ? matchedTemplate
@@ -407,6 +427,16 @@ export function resolveModelFetcherTemplate(
 
   const isGemini = clientType === 'gemini'
   const isOpenAIResponses = clientType === 'openai_responses'
+  if (clientType === 'anthropic') {
+    return {
+      id: 'custom-anthropic',
+      name: '',
+      base_url: baseUrl,
+      client_type: 'anthropic',
+      display_name: '自定义 Anthropic 端点',
+      modelFetcher: defaultModelFetcher(clientType),
+    }
+  }
   return {
     id: isGemini
       ? 'custom-gemini'

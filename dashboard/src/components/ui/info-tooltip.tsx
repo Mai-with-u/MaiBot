@@ -17,7 +17,9 @@ export function InfoTooltip({ content, label }: { content: ReactNode; label: str
             <Info aria-hidden="true" className="size-4" />
           </button>
         </TooltipTrigger>
-        <TooltipContent className="max-w-xs text-sm leading-relaxed shadow-none">{content}</TooltipContent>
+        <TooltipContent className="max-w-xs text-sm leading-relaxed shadow-none">
+          {content}
+        </TooltipContent>
       </Tooltip>
     </TooltipProvider>
   )

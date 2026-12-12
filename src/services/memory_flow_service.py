@@ -27,11 +27,39 @@ from src.services.memory_service import memory_service
 from src.A_memorix.core.image.component_paths import build_chat_external_ref, iter_message_image_components
 from src.A_memorix.core.storage.person_verification import expected_statement
 from src.A_memorix.host_service import a_memorix_host_service
+from src.A_memorix.runtime_registry import get_runtime_kernel
 
 from .image_writeback_journal import ImageWritebackJournal
 from .person_fact_reverification import reclassify_historical_person_facts
 
 logger = get_logger("memory_flow_service")
+
+_CHAT_SUMMARY_STATE_LIMIT = 512
+
+
+def _format_raw_response_preview(raw: str, max_chars: int = 200) -> str:
+    """将模型原始输出折叠为单行并截断，便于诊断 JSON 提取失败。"""
+
+    collapsed = " ".join(str(raw or "").split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return f"{collapsed[:max_chars]}..."
+
+
+def _read_person_fact_reclassify_state(state_path: Path) -> Dict[str, Any]:
+    if not state_path.exists():
+        return {}
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        raise ValueError("历史人物事实分类进度文件格式错误")
+    return state
+
+
+def _write_person_fact_reclassify_state(state_path: Path, progress: Dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = state_path.with_suffix(".json.tmp")
+    temporary_path.write_text(json.dumps(progress, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary_path, state_path)
 
 
 @dataclass
@@ -89,28 +117,20 @@ class PersonFactWritebackService:
         await asyncio.sleep(5)
         while not self._stopping:
             try:
-                if not global_config.a_memorix.integration.person_fact_writeback_enabled:
+                if not global_config.a_memorix.integration.person_fact_writeback_enabled or get_runtime_kernel() is None:
                     await asyncio.sleep(30)
                     continue
-                if not (a_memorix_host_service.get_runtime_data_dir() / "metadata" / "metadata.db").exists():
-                    await asyncio.sleep(30)
-                    continue
-                state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-                if not isinstance(state, dict):
-                    raise ValueError("历史人物事实分类进度文件格式错误")
+                state = await asyncio.to_thread(_read_person_fact_reclassify_state, state_path)
                 cursor = str(state.get("cursor", "") or "")
                 result = await reclassify_historical_person_facts(cursor=cursor, limit=50)
                 next_cursor = str(result["next_cursor"]) if result["has_more"] else ""
-                state_path.parent.mkdir(parents=True, exist_ok=True)
-                temporary_path = state_path.with_suffix(".json.tmp")
                 progress = {
                     "cursor": next_cursor,
                     "processed_total": int(state.get("processed_total", 0)) + int(result["processed"]),
                     "promoted_total": int(state.get("promoted_total", 0)) + int(result["promoted"]),
                     "updated_at": time.time(),
                 }
-                temporary_path.write_text(json.dumps(progress, ensure_ascii=False), encoding="utf-8")
-                os.replace(temporary_path, state_path)
+                await asyncio.to_thread(_write_person_fact_reclassify_state, state_path, progress)
                 if int(result["promoted"]):
                     logger.info(f"历史人物事实分类完成一批：晋升 {result['promoted']} 条")
                 if result["has_more"]:
@@ -153,11 +173,9 @@ class PersonFactWritebackService:
         if self._looks_ephemeral(reply_text):
             return
 
-        target_person = await asyncio.to_thread(self._resolve_target_person, message)
+        target_person, evidence = await asyncio.to_thread(self._load_person_fact_inputs, message)
         if target_person is None or not target_person.is_known:
             return
-
-        evidence = await asyncio.to_thread(self._collect_user_evidence, message, target_person)
         if not evidence.target_messages:
             return
         user_evidence_text = self._format_user_evidence(evidence)
@@ -214,6 +232,31 @@ class PersonFactWritebackService:
                 fact_claim={"authority": "direct_user", "stability": "stable", "profile_section": "stable_facts"},
             )
 
+    def _load_person_fact_inputs(self, message: Any) -> tuple[Optional[Person], PersonFactEvidence]:
+        self._message_query_cache = {}
+        try:
+            target_person = self._resolve_target_person(message)
+            if target_person is None or not target_person.is_known:
+                return None, PersonFactEvidence(target_messages=[], context_messages=[])
+            return target_person, self._collect_user_evidence(message, target_person)
+        finally:
+            self._message_query_cache = None
+
+    def _query_messages(self, **kwargs: Any) -> List[Any]:
+        cache = self.__dict__.get("_message_query_cache")
+        if not isinstance(cache, dict):
+            return find_messages(**kwargs)
+        key = tuple(sorted(kwargs.items()))
+        if key not in cache:
+            try:
+                cache[key] = find_messages(**kwargs)
+            except Exception as exc:
+                cache[key] = exc
+        cached = cache[key]
+        if isinstance(cached, Exception):
+            raise cached
+        return cached
+
     def _resolve_target_person(self, message: Any) -> Optional[Person]:
         session = getattr(message, "session", None)
         session_platform = str(getattr(session, "platform", "") or getattr(message, "platform", "") or "").strip()
@@ -232,14 +275,14 @@ class PersonFactWritebackService:
             return None
         reply_to = str(getattr(message, "reply_to", "") or "").strip()
         if reply_to:
-            replies = find_messages(session_id=session_id, platform=session_platform, message_id=reply_to, limit=2)
+            replies = self._query_messages(session_id=session_id, platform=session_platform, message_id=reply_to, limit=2)
             if len(replies) != 1:
                 return None
             return self._person_from_user_message(replies[0], fallback_platform=session_platform)
 
         timestamp = self._extract_message_timestamp(message)
         try:
-            candidates = find_messages(
+            candidates = self._query_messages(
                 session_id=session_id,
                 before_time=timestamp,
                 limit=6,
@@ -280,7 +323,7 @@ class PersonFactWritebackService:
         reply_to = str(getattr(message, "reply_to", "") or "").strip()
         if reply_to:
             try:
-                replies = find_messages(session_id=session_id, platform=person.platform, message_id=reply_to, limit=2)
+                replies = self._query_messages(session_id=session_id, platform=person.platform, message_id=reply_to, limit=2)
                 if len(replies) != 1:
                     return PersonFactEvidence(target_messages=[], context_messages=[])
             except Exception as exc:
@@ -293,7 +336,7 @@ class PersonFactWritebackService:
             return PersonFactEvidence(target_messages=target_messages[:3], context_messages=context_messages)
 
         try:
-            candidates = find_messages(
+            candidates = self._query_messages(
                 session_id=session_id,
                 before_time=timestamp,
                 limit=6,
@@ -311,7 +354,7 @@ class PersonFactWritebackService:
     def _collect_context_messages(self, *, session_id: str, trigger_message: Any, limit: int = 8) -> List[Any]:
         timestamp = self._extract_message_timestamp(trigger_message)
         try:
-            return find_messages(
+            return self._query_messages(
                 session_id=session_id,
                 before_time=timestamp,
                 limit=max(1, int(limit)),
@@ -323,10 +366,14 @@ class PersonFactWritebackService:
 
     @staticmethod
     def _extract_message_timestamp(message: Any) -> float | None:
-        raw_timestamp = getattr(message, "timestamp", None)
-        if hasattr(raw_timestamp, "timestamp") and callable(raw_timestamp.timestamp):
+        raw_timestamp: Any = getattr(message, "timestamp", None)
+        if isinstance(raw_timestamp, datetime):
+            return raw_timestamp.timestamp()
+        timestamp_method: Any = raw_timestamp.timestamp if hasattr(raw_timestamp, "timestamp") else None
+        if callable(timestamp_method):
             try:
-                return float(raw_timestamp.timestamp())
+                called: Any = timestamp_method()
+                return float(called)
             except Exception:
                 return None
         if isinstance(raw_timestamp, (int, float)):
@@ -445,21 +492,26 @@ class PersonFactWritebackService:
             response_result = await self._extractor.generate_response(prompt)
         except Exception as exc:
             raise RuntimeError("人物事实提取模型调用失败") from exc
-        return self._parse_fact_items(response_result.response)
+        model_name = response_result.model_name.strip()
+        return self._parse_fact_items(response_result.response, model_name=model_name)
 
     @staticmethod
-    def _parse_fact_items(raw: str) -> List[Any]:
+    def _parse_fact_items(raw: str, *, model_name: str = "") -> List[Any]:
         """解析提取结果，同时兼容字符串数组格式。"""
 
+        model_tag = f"model={model_name}, " if model_name else ""
         text = str(raw or "").strip()
         if not text:
-            raise ValueError("人物事实提取响应为空")
+            raise ValueError(f"人物事实提取响应为空 ({model_tag}preview='')")
+        preview = _format_raw_response_preview(text)
         try:
             payload = parse_llm_json(text, repair=True)
         except Exception as exc:
-            raise ValueError("人物事实提取响应不是有效 JSON") from exc
+            raise ValueError(f"人物事实提取响应不是有效 JSON ({model_tag}preview={preview!r})") from exc
         if not isinstance(payload, list):
-            raise ValueError("人物事实提取响应必须为数组")
+            raise ValueError(f"人物事实提取响应必须为数组 ({model_tag}preview={preview!r})")
+        if not payload:
+            return []
         items: List[Any] = []
         seen = set()
         for raw_item in payload:
@@ -468,6 +520,10 @@ class PersonFactWritebackService:
                 continue
             seen.add(fact)
             items.append(raw_item if isinstance(raw_item, dict) else fact)
+        if not items:
+            raise ValueError(
+                f"人物事实提取数组无有效条目 ({model_tag}raw_count={len(payload)}, preview={preview!r})"
+            )
         return items[:5]
 
     @staticmethod
@@ -527,7 +583,7 @@ class ChatSummaryWritebackService:
         self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=256)
         self._worker_task: Optional[asyncio.Task] = None
         self._stopping = False
-        self._states: dict[str, ChatSummaryWritebackState] = {}
+        self._states: OrderedDict[str, ChatSummaryWritebackState] = OrderedDict()
 
     async def start(self) -> None:
         if self._worker_task is not None and not self._worker_task.done():
@@ -578,7 +634,9 @@ class ChatSummaryWritebackService:
             return
 
         message_time = self._extract_message_timestamp(message)
-        total_message_count = self._count_messages_until_trigger(session_id=session_id, message_time=message_time)
+        total_message_count = await asyncio.to_thread(
+            self._count_messages_until_trigger, session_id=session_id, message_time=message_time
+        )
         if total_message_count <= 0:
             return
 
@@ -594,6 +652,9 @@ class ChatSummaryWritebackService:
                 last_trigger_time=time.time() if restored_count > 0 else 0.0,
             )
             self._states[session_id] = state
+        self._states.move_to_end(session_id)
+        while len(self._states) > _CHAT_SUMMARY_STATE_LIMIT:
+            self._states.popitem(last=False)
         pending_message_count = max(0, total_message_count - state.last_trigger_message_count)
         if pending_message_count < threshold:
             return
@@ -641,13 +702,9 @@ class ChatSummaryWritebackService:
     async def _load_last_trigger_message_count(self, *, session_id: str, total_message_count: int) -> int:
         """从已落库的聊天摘要恢复触发游标，避免服务重启后重复摘要。"""
         try:
-            runtime_manager = getattr(memory_service_module, "a_memorix_host_service", None)
-            ensure_kernel = getattr(runtime_manager, "_ensure_kernel", None)
-            if not callable(ensure_kernel):
-                return 0
-
-            kernel = await ensure_kernel()
-            metadata_store = getattr(kernel, "metadata_store", None)
+            runtime_manager = memory_service_module.a_memorix_host_service
+            kernel = await runtime_manager._ensure_kernel()
+            metadata_store = kernel.metadata_store
             if metadata_store is None:
                 return 0
 
@@ -661,10 +718,16 @@ class ChatSummaryWritebackService:
                 return min(total_message_count, checkpoint_count)
 
             # 正文去重会复用较早的段落，created_at 不能代表最后完成的窗口。
+            # 图片描述补偿段落没有正常摘要游标，不能拿来推进或兜底触发计数。
+            non_comp_paragraphs = [
+                paragraph
+                for paragraph in paragraphs
+                if self._paragraph_metadata(paragraph).get("writeback_source") != "image_description_compensation"
+            ]
             trigger_message_count = max(
                 (
                     self._coerce_positive_int(metadata.get("trigger_message_count"))
-                    for paragraph in paragraphs
+                    for paragraph in non_comp_paragraphs
                     if (metadata := self._paragraph_metadata(paragraph)).get("chat_id", session_id) == session_id
                 ),
                 default=0,
@@ -674,7 +737,9 @@ class ChatSummaryWritebackService:
 
             # 兼容旧摘要数据：没有触发计数时，只能退化为对齐当前计数，
             # 至少避免重启后立刻重复写入一条相近摘要。
-            return total_message_count
+            if non_comp_paragraphs:
+                return total_message_count
+            return checkpoint_count
         except Exception as exc:
             logger.debug(f"恢复聊天摘要写回游标失败: session_id={session_id} error={exc}")
             return 0
@@ -732,12 +797,14 @@ class ChatSummaryWritebackService:
 
     @staticmethod
     def _extract_message_timestamp(message: Any) -> float | None:
-        raw_timestamp = getattr(message, "timestamp", None)
+        raw_timestamp: Any = getattr(message, "timestamp", None)
         if isinstance(raw_timestamp, datetime):
             return raw_timestamp.timestamp()
-        if hasattr(raw_timestamp, "timestamp") and callable(raw_timestamp.timestamp):
+        timestamp_method: Any = raw_timestamp.timestamp if hasattr(raw_timestamp, "timestamp") else None
+        if callable(timestamp_method):
             try:
-                return float(raw_timestamp.timestamp())
+                called: Any = timestamp_method()
+                return float(called)
             except Exception:
                 return None
         if isinstance(raw_timestamp, (int, float)):
@@ -902,49 +969,92 @@ class ImageMemoryWritebackService:
         if not claimed.get("success"):
             return
         lease_token = str(claimed.get("lease_token") or "")
-        # 同一消息的多张图片共享聊天窗口，合并本批已领取任务后只补偿一次摘要。
-        # 消息或时间不同的任务保持独立，避免跨窗口遗漏事实。
-        grouped: Dict[Tuple[str, str, float, str], List[Dict[str, Any]]] = {}
+        # 同一会话本批只补偿一次摘要。正常摘要尚未覆盖到的图片直接完成，避免提前重跑全量摘要。
+        grouped_by_chat: Dict[str, List[Dict[str, Any]]] = {}
         for item in claimed.get("items") or []:
-            key = (
-                str(item["chat_id"]), str(item["message_id"]), float(item["occurred_at"]),
-                str(item["summary_external_id"]),
-            )
-            grouped.setdefault(key, []).append(item)
-        for (chat_id, message_id, occurred_at, external_id), items in grouped.items():
-            try:
-                result = await memory_service.ingest_summary(
-                    external_id=external_id,
-                    chat_id=chat_id,
-                    text="",
-                    participants=[],
-                    time_end=occurred_at + 0.001,
-                    metadata={
-                        "generate_from_chat": True,
-                        "context_length": int(
-                            global_config.a_memorix.integration.chat_summary_writeback_context_length
-                        ),
-                        "writeback_source": "image_description_compensation",
-                        "trigger": "image_description_ready",
-                        "image_message_id": message_id,
-                        "summary_review_count": 2,
-                    },
-                    respect_filter=True,
-                )
-                success = result.success
-                error = "" if success else result.detail
-            except Exception as exc:
-                success = False
-                error = str(exc)
+            grouped_by_chat.setdefault(str(item["chat_id"]), []).append(item)
+        for chat_id, items in grouped_by_chat.items():
+            summarized_count = await self._summarized_message_count(chat_id)
+            late_items: List[Dict[str, Any]] = []
+            not_yet_summarized: List[Dict[str, Any]] = []
             for item in items:
+                occurred_at = float(item["occurred_at"])
+                message_count = await asyncio.to_thread(
+                    count_messages,
+                    session_id=chat_id,
+                    end_time=occurred_at,
+                )
+                if message_count <= summarized_count:
+                    late_items.append(item)
+                else:
+                    not_yet_summarized.append(item)
+            for item in not_yet_summarized:
                 await memory_service.image_memory(
                     action="complete_description_compensation",
                     occurrence_id=str(item["occurrence_id"]),
                     description_hash=str(item["description_hash"]),
                     lease_token=lease_token,
-                    success=success,
-                    error=error,
+                    success=True,
+                    error="",
                 )
+            if not late_items:
+                continue
+            # 已进入重试的旧批次必须沿用原 summary_external_id，避免吞并新到达的图片描述。
+            batches: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+            for item in late_items:
+                batch_key = (
+                    ("retry", str(item["summary_external_id"]))
+                    if int(item.get("attempt_count") or 0) > 0
+                    else ("fresh", "")
+                )
+                batches.setdefault(batch_key, []).append(item)
+            for batch_items in batches.values():
+                anchor = max(batch_items, key=lambda item: float(item["occurred_at"]))
+                try:
+                    result = await memory_service.ingest_summary(
+                        external_id=str(anchor["summary_external_id"]),
+                        chat_id=chat_id,
+                        text="",
+                        participants=[],
+                        time_end=float(anchor["occurred_at"]) + 0.001,
+                        metadata={
+                            "generate_from_chat": True,
+                            "context_length": int(
+                                global_config.a_memorix.integration.chat_summary_writeback_context_length
+                            ),
+                            "writeback_source": "image_description_compensation",
+                            "trigger": "image_description_ready",
+                            "image_message_id": str(anchor["message_id"]),
+                            "summary_review_count": 1,
+                        },
+                        respect_filter=True,
+                    )
+                    success = result.success
+                    error = "" if success else result.detail
+                except Exception as exc:
+                    success = False
+                    error = str(exc)
+                for item in batch_items:
+                    await memory_service.image_memory(
+                        action="complete_description_compensation",
+                        occurrence_id=str(item["occurrence_id"]),
+                        description_hash=str(item["description_hash"]),
+                        lease_token=lease_token,
+                        success=success,
+                        error=error,
+                    )
+
+    async def _summarized_message_count(self, chat_id: str) -> int:
+        """返回该会话已被正常摘要覆盖的消息计数。"""
+        state = memory_automation_service.chat_summary_writeback._states.get(chat_id)
+        in_memory_count = 0 if state is None else state.last_trigger_message_count
+        runtime_manager = memory_service_module.a_memorix_host_service
+        kernel = await runtime_manager._ensure_kernel()
+        metadata_store = kernel.metadata_store
+        if metadata_store is None:
+            raise RuntimeError("记忆元数据存储尚未就绪")
+        checkpoint_count = await asyncio.to_thread(metadata_store.get_summary_checkpoint_count, chat_id)
+        return max(in_memory_count, checkpoint_count)
 
     @staticmethod
     def _explicit_user_text(components: List[Any]) -> str:

@@ -14,7 +14,7 @@ import {
   Trash2,
   Wrench,
 } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import {
   AlertDialog,
@@ -67,10 +67,13 @@ import {
   getLocalCacheImages,
   getLocalCacheLogDirectories,
   getLocalCacheStats,
+  previewLocalCacheDatabaseCleanup,
   vacuumLocalCacheDatabase,
   type CacheDirectoryStats,
   type DatabaseCleanupMode,
+  type DatabaseCleanupPreviewResult,
   type DatabaseStorageStats,
+  type LocalCacheCleanupResult,
   type LocalCacheDataEntry,
   type LocalCacheDataEntriesResponse,
   type LocalCacheImageItem,
@@ -84,14 +87,30 @@ import {
 
 const DATABASE_KEEP_DAY_OPTIONS = [7, 30, 90, 180, 365]
 
+function formatDatabaseCleanupToastDescription(result: LocalCacheCleanupResult): string {
+  const perTable = result.removed_by_table
+  if (!perTable || Object.keys(perTable).length === 0) {
+    return formatLocalCacheCleanupDescription(result)
+  }
+  const entries = Object.entries(perTable)
+  const removedRows = entries.reduce((total, [, count]) => total + count, 0)
+  if (removedRows === 0) {
+    return '本次清理删除 0 条数据。'
+  }
+  const detail = entries.map(([table, count]) => `${table} ${count} 条`).join('，')
+  const base = formatLocalCacheCleanupDescription(result)
+  const withoutPeriod = base.endsWith('。') ? base.slice(0, -1) : base
+  return `${withoutPeriod}（${detail}）。`
+}
+
 function CacheIcon({ cacheKey }: { cacheKey: string }) {
   if (cacheKey === 'images') {
-    return <Image className="h-4 w-4 text-primary" />
+    return <Image className="text-primary h-4 w-4" />
   }
   if (cacheKey === 'emoji') {
-    return <Sparkles className="h-4 w-4 text-primary" />
+    return <Sparkles className="text-primary h-4 w-4" />
   }
-  return <HardDrive className="h-4 w-4 text-primary" />
+  return <HardDrive className="text-primary h-4 w-4" />
 }
 
 function getImageTarget(cacheKey: string): LocalCacheImageTarget | null {
@@ -123,44 +142,56 @@ function LogDirectoryListPanel({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h4 className="text-sm font-semibold">日志文件夹</h4>
-          <p className="mt-1 text-xs text-muted-foreground">
+          <p className="text-muted-foreground mt-1 text-xs">
             共 {list?.total ?? 0} 个可清理位置，子目录统计包含其下级目录文件。
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={onRefresh} disabled={isLoading} className="gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={onRefresh}
+          disabled={isLoading}
+          className="gap-2"
+        >
           <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
           刷新列表
         </Button>
       </div>
 
-      <div className="mt-4 space-y-3">
-        {isLoading && !list ? (
-          Array.from({ length: 3 }).map((_, index) => (
-            <div key={index} className="rounded-md border p-3">
+      {isLoading && !list ? (
+        <div className="divide-border/60 border-border/60 mt-4 divide-y border-t">
+          {Array.from({ length: 3 }).map((_, index) => (
+            <div key={index} className="py-3">
               <Skeleton className="h-4 w-1/3" />
               <Skeleton className="mt-2 h-3 w-2/3" />
               <Skeleton className="mt-2 h-3 w-1/2" />
             </div>
-          ))
-        ) : items.length === 0 ? (
-          <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
-            暂无日志文件夹
-          </div>
-        ) : (
-          items.map((item) => {
+          ))}
+        </div>
+      ) : items.length === 0 ? (
+        <div className="text-muted-foreground mt-4 rounded-md border border-dashed p-8 text-center text-sm">
+          暂无日志文件夹
+        </div>
+      ) : (
+        <div className="divide-border/60 border-border/60 mt-4 divide-y border-t">
+          {items.map((item) => {
             const deleting = deletingPath === item.relative_path
             const displayName = item.root_files_only ? item.name : item.relative_path
             return (
               <div
                 key={item.root_files_only ? '__root_files__' : item.relative_path}
-                className="flex flex-col gap-3 rounded-md border p-3 sm:flex-row sm:items-center"
+                data-log-directory-row="true"
+                className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center"
               >
-                <div className="flex min-w-0 flex-1 items-start gap-3" style={{ paddingLeft: `${Math.min(item.depth, 5) * 12}px` }}>
-                  <div className="mt-0.5 shrink-0 rounded-md bg-muted p-2">
+                <div
+                  className="flex min-w-0 flex-1 items-start gap-3"
+                  style={{ paddingLeft: `${Math.min(item.depth, 5) * 12}px` }}
+                >
+                  <div className="bg-muted/70 mt-0.5 shrink-0 rounded-md p-2">
                     {item.root_files_only ? (
-                      <HardDrive className="h-4 w-4 text-primary" />
+                      <HardDrive className="text-primary h-4 w-4" />
                     ) : (
-                      <Folder className="h-4 w-4 text-primary" />
+                      <Folder className="text-primary h-4 w-4" />
                     )}
                   </div>
                   <div className="min-w-0 space-y-1">
@@ -169,8 +200,8 @@ function LogDirectoryListPanel({
                       {item.root_files_only && <Badge variant="secondary">根目录</Badge>}
                       {item.file_count === 0 && <Badge variant="outline">空</Badge>}
                     </div>
-                    <p className="break-all text-xs text-muted-foreground">{item.full_path}</p>
-                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                    <p className="text-muted-foreground text-xs break-all">{item.full_path}</p>
+                    <div className="text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 text-xs">
                       <span>{item.file_count} 个文件</span>
                       <span>{formatLocalCacheBytes(item.total_size)}</span>
                       <span>{formatLocalCacheModifiedTime(item.modified_time)}</span>
@@ -183,10 +214,14 @@ function LogDirectoryListPanel({
                     <Button
                       variant="ghost"
                       size="sm"
-                      className="self-end gap-2 text-destructive hover:text-destructive sm:self-center"
+                      className="text-destructive hover:text-destructive gap-2 self-end sm:self-center"
                       disabled={cleanupDisabled || deleting || item.file_count === 0}
                     >
-                      {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                      {deleting ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-4 w-4" />
+                      )}
                       清理
                     </Button>
                   </AlertDialogTrigger>
@@ -208,9 +243,9 @@ function LogDirectoryListPanel({
                 </AlertDialog>
               </div>
             )
-          })
-        )}
-      </div>
+          })}
+        </div>
+      )}
     </Card>
   )
 }
@@ -242,70 +277,96 @@ function DataDirectoryPanel({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
           <h4 className="text-sm font-semibold">data 文件管理</h4>
-          <p className="mt-1 break-all text-xs text-muted-foreground">
-            {currentLabel}，共 {list?.total ?? 0} 个条目 / {list?.file_count ?? 0} 个文件，占用 {formatLocalCacheBytes(list?.total_size ?? 0)}
+          <p className="text-muted-foreground mt-1 text-xs break-all">
+            {currentLabel}，共 {list?.total ?? 0} 个条目 / {list?.file_count ?? 0} 个文件，占用{' '}
+            {formatLocalCacheBytes(list?.total_size ?? 0)}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={onBack} disabled={isLoading || !list || list.relative_path === ''}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onBack}
+            disabled={isLoading || !list || list.relative_path === ''}
+          >
             <ChevronLeft className="h-4 w-4" />
             上级
           </Button>
-          <Button variant="outline" size="sm" onClick={onRefresh} disabled={isLoading} className="gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onRefresh}
+            disabled={isLoading}
+            className="gap-2"
+          >
             <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
             刷新
           </Button>
         </div>
       </div>
 
-      <div className="mt-4 space-y-3">
-        {isLoading && !list ? (
-          Array.from({ length: 4 }).map((_, index) => (
-            <div key={index} className="rounded-md border p-3">
+      {isLoading && !list ? (
+        <div className="divide-border/60 border-border/60 mt-4 divide-y border-t">
+          {Array.from({ length: 4 }).map((_, index) => (
+            <div key={index} className="py-3">
               <Skeleton className="h-4 w-1/3" />
               <Skeleton className="mt-2 h-3 w-2/3" />
               <Skeleton className="mt-2 h-3 w-1/2" />
             </div>
-          ))
-        ) : items.length === 0 ? (
-          <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
-            当前 data 目录为空
-          </div>
-        ) : (
-          items.map((item) => {
+          ))}
+        </div>
+      ) : items.length === 0 ? (
+        <div className="text-muted-foreground mt-4 rounded-md border border-dashed p-8 text-center text-sm">
+          当前 data 目录为空
+        </div>
+      ) : (
+        <div className="divide-border/60 border-border/60 mt-4 divide-y border-t">
+          {items.map((item) => {
             const deleting = deletingPath === item.relative_path
             const isDirectory = item.kind === 'directory'
             return (
-              <div key={item.relative_path} className="flex flex-col gap-3 rounded-md border p-3 sm:flex-row sm:items-center">
+              <div
+                key={item.relative_path}
+                className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center"
+              >
                 <div className="flex min-w-0 flex-1 items-start gap-3">
-                  <div className="mt-0.5 shrink-0 rounded-md bg-muted p-2">
+                  <div className="bg-muted/70 mt-0.5 shrink-0 rounded-md p-2">
                     {isDirectory ? (
-                      <Folder className="h-4 w-4 text-primary" />
+                      <Folder className="text-primary h-4 w-4" />
                     ) : (
-                      <File className="h-4 w-4 text-primary" />
+                      <File className="text-primary h-4 w-4" />
                     )}
                   </div>
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="max-w-full truncate text-sm font-medium">{item.name}</span>
-                      <Badge variant={isDirectory ? 'secondary' : 'outline'}>{isDirectory ? '文件夹' : '文件'}</Badge>
+                      <Badge variant={isDirectory ? 'secondary' : 'outline'}>
+                        {isDirectory ? '文件夹' : '文件'}
+                      </Badge>
                       {item.protected && <Badge variant="outline">受保护</Badge>}
                     </div>
-                    <p className="break-all text-xs text-muted-foreground">{item.relative_path || 'data'}</p>
-                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                    <p className="text-muted-foreground text-xs break-all">
+                      {item.relative_path || 'data'}
+                    </p>
+                    <div className="text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 text-xs">
                       <span>{item.file_count} 个文件</span>
                       <span>{formatLocalCacheBytes(item.total_size)}</span>
                       <span>{formatLocalCacheModifiedTime(item.modified_time)}</span>
                     </div>
                     {item.protection_reason && (
-                      <p className="text-xs text-muted-foreground">{item.protection_reason}</p>
+                      <p className="text-muted-foreground text-xs">{item.protection_reason}</p>
                     )}
                   </div>
                 </div>
 
                 <div className="flex shrink-0 flex-wrap justify-end gap-2">
                   {isDirectory && (
-                    <Button variant="outline" size="sm" onClick={() => onOpen(item.relative_path)} disabled={isLoading}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => onOpen(item.relative_path)}
+                      disabled={isLoading}
+                    >
                       <FolderOpen className="h-4 w-4" />
                       打开
                     </Button>
@@ -315,10 +376,14 @@ function DataDirectoryPanel({
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="gap-2 text-destructive hover:text-destructive"
+                        className="text-destructive hover:text-destructive gap-2"
                         disabled={cleanupDisabled || deleting || item.protected}
                       >
-                        {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                        {deleting ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-4 w-4" />
+                        )}
                         删除
                       </Button>
                     </AlertDialogTrigger>
@@ -326,22 +391,24 @@ function DataDirectoryPanel({
                       <AlertDialogHeader>
                         <AlertDialogTitle>确认删除 {item.name}？</AlertDialogTitle>
                         <AlertDialogDescription className="break-words">
-                          将删除 <span className="break-all font-mono">{item.relative_path}</span>
+                          将删除 <span className="font-mono break-all">{item.relative_path}</span>
                           {isDirectory ? ' 及其包含的所有文件。' : '。'}操作不可撤销。
                         </AlertDialogDescription>
                       </AlertDialogHeader>
                       <AlertDialogFooter>
                         <AlertDialogCancel>取消</AlertDialogCancel>
-                        <AlertDialogAction variant="destructive" onClick={() => onDelete(item)}>确认删除</AlertDialogAction>
+                        <AlertDialogAction variant="destructive" onClick={() => onDelete(item)}>
+                          确认删除
+                        </AlertDialogAction>
                       </AlertDialogFooter>
                     </AlertDialogContent>
                   </AlertDialog>
                 </div>
               </div>
             )
-          })
-        )}
-      </div>
+          })}
+        </div>
+      )}
     </Card>
   )
 }
@@ -386,6 +453,45 @@ function DatabaseManagementPanel({
     (total, tableName) => total + (tables.find((table) => table.name === tableName)?.rows ?? 0),
     0
   )
+  const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false)
+  const [cleanupPreview, setCleanupPreview] = useState<{
+    key: string
+    result: DatabaseCleanupPreviewResult
+  } | null>(null)
+  const previewRequestIdRef = useRef(0)
+  const previewKey =
+    !cleanupDialogOpen || selectedTables.length === 0
+      ? ''
+      : `${cleanupMode}|${keepDays}|${selectedTables.join('\0')}`
+  const visiblePreview = cleanupPreview?.key === previewKey ? cleanupPreview.result : null
+
+  useEffect(() => {
+    if (!previewKey) {
+      previewRequestIdRef.current += 1
+      return
+    }
+
+    const requestId = previewRequestIdRef.current + 1
+    previewRequestIdRef.current = requestId
+    const key = previewKey
+    void previewLocalCacheDatabaseCleanup(selectedTables, {
+      database_mode: cleanupMode,
+      older_than_days: cleanupMode === 'older_than_days' ? keepDays : undefined,
+    }).then(
+      (result) => {
+        if (previewRequestIdRef.current !== requestId) {
+          return
+        }
+        setCleanupPreview({ key, result })
+      },
+      () => {
+        if (previewRequestIdRef.current !== requestId) {
+          return
+        }
+        setCleanupPreview(null)
+      }
+    )
+  }, [cleanupDialogOpen, cleanupMode, keepDays, previewKey, selectedTables])
 
   return (
     <Card className="p-4 sm:p-6">
@@ -395,19 +501,32 @@ function DatabaseManagementPanel({
             <Database className="h-5 w-5" />
             数据库管理
           </h3>
-          <p className="mt-1 text-xs text-muted-foreground sm:text-sm">
+          <p className="text-muted-foreground mt-1 text-xs sm:text-sm">
             按表查看占用，清理可维护记录，并在需要释放磁盘空间时执行 VACUUM。
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" onClick={onRefresh} disabled={isLoading || cleanupDisabled} className="gap-2">
+          <Button
+            variant="outline"
+            onClick={onRefresh}
+            disabled={isLoading || cleanupDisabled}
+            className="gap-2"
+          >
             <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
             刷新数据库
           </Button>
           <AlertDialog>
             <AlertDialogTrigger asChild>
-              <Button variant="outline" className="gap-2" disabled={cleanupDisabled || isVacuuming || !databaseStats}>
-                {isVacuuming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wrench className="h-4 w-4" />}
+              <Button
+                variant="outline"
+                className="gap-2"
+                disabled={cleanupDisabled || isVacuuming || !databaseStats}
+              >
+                {isVacuuming ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Wrench className="h-4 w-4" />
+                )}
                 VACUUM
               </Button>
             </AlertDialogTrigger>
@@ -415,7 +534,8 @@ function DatabaseManagementPanel({
               <AlertDialogHeader>
                 <AlertDialogTitle>确认执行数据库 VACUUM？</AlertDialogTitle>
                 <AlertDialogDescription>
-                  VACUUM 会重建 SQLite 数据库以释放空闲页，数据库较大时可能需要等待一段时间，并需要额外临时磁盘空间。
+                  VACUUM 会重建 SQLite
+                  数据库以释放空闲页，数据库较大时可能需要等待一段时间，并需要额外临时磁盘空间。
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
@@ -424,9 +544,13 @@ function DatabaseManagementPanel({
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>
-          <AlertDialog>
+          <AlertDialog open={cleanupDialogOpen} onOpenChange={setCleanupDialogOpen}>
             <AlertDialogTrigger asChild>
-              <Button variant="outline" className="gap-2" disabled={cleanupDisabled || isLoading || cleanableTables.length === 0}>
+              <Button
+                variant="outline"
+                className="gap-2"
+                disabled={cleanupDisabled || isLoading || cleanableTables.length === 0}
+              >
                 <Trash2 className="h-4 w-4" />
                 清理记录
               </Button>
@@ -439,10 +563,15 @@ function DatabaseManagementPanel({
                 </AlertDialogDescription>
               </AlertDialogHeader>
 
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <span id="database-cleanup-mode-label" className="text-xs text-muted-foreground">清理模式</span>
-                  <Select value={cleanupMode} onValueChange={(value) => onModeChange(value as DatabaseCleanupMode)}>
+              <div className="flex flex-wrap gap-3">
+                <div className="min-w-[12rem] flex-1 space-y-1.5">
+                  <span id="database-cleanup-mode-label" className="text-muted-foreground text-xs">
+                    清理模式
+                  </span>
+                  <Select
+                    value={cleanupMode}
+                    onValueChange={(value) => onModeChange(value as DatabaseCleanupMode)}
+                  >
                     <SelectTrigger aria-labelledby="database-cleanup-mode-label">
                       <SelectValue />
                     </SelectTrigger>
@@ -453,25 +582,32 @@ function DatabaseManagementPanel({
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <span id="database-keep-days-label" className="text-xs text-muted-foreground">保留最近</span>
+                  <span id="database-keep-days-label" className="text-muted-foreground text-xs">
+                    保留最近
+                  </span>
                   <Select
                     value={String(keepDays)}
                     onValueChange={(value) => onKeepDaysChange(Number(value))}
                     disabled={cleanupMode !== 'older_than_days'}
                   >
-                    <SelectTrigger aria-labelledby="database-keep-days-label">
+                    <SelectTrigger
+                      aria-labelledby="database-keep-days-label"
+                      className="w-36 sm:w-40"
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       {DATABASE_KEEP_DAY_OPTIONS.map((days) => (
-                        <SelectItem key={days} value={String(days)}>{days} 天</SelectItem>
+                        <SelectItem key={days} value={String(days)}>
+                          {days} 天
+                        </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </div>
               </div>
 
-              <div className="flex cursor-pointer items-center gap-3 rounded-md border p-3">
+              <div className="flex cursor-pointer items-center gap-3 rounded-lg border p-3">
                 <Checkbox
                   id="database-vacuum-after-cleanup"
                   checked={vacuumAfterCleanup}
@@ -479,13 +615,13 @@ function DatabaseManagementPanel({
                 />
                 <label htmlFor="database-vacuum-after-cleanup" className="cursor-pointer text-sm">
                   清理完成后执行 VACUUM
-                  <span className="mt-1 block text-xs text-muted-foreground">
+                  <span className="text-muted-foreground mt-1 block text-xs">
                     删除记录后会产生空闲页，VACUUM 才能尽量把主数据库文件缩小。
                   </span>
                 </label>
               </div>
 
-              <div className="space-y-3">
+              <div className="divide-border/60 divide-y overflow-hidden rounded-lg border">
                 {cleanableTables.map((table) => {
                   const checked = selectedTables.includes(table.name)
                   const checkboxId = `database-cleanup-${table.name}`
@@ -493,7 +629,7 @@ function DatabaseManagementPanel({
                     <label
                       key={table.name}
                       htmlFor={checkboxId}
-                      className="flex cursor-pointer items-start gap-3 rounded-md border p-3 hover:bg-muted/50"
+                      className="hover:bg-muted/50 flex cursor-pointer items-start gap-3 p-3 transition-colors"
                     >
                       <Checkbox
                         id={checkboxId}
@@ -506,9 +642,13 @@ function DatabaseManagementPanel({
                           <span className="text-sm font-medium">{table.label || table.name}</span>
                           <Badge variant="outline">{table.category}</Badge>
                         </span>
-                        <span className="mt-1 block break-all font-mono text-xs text-muted-foreground">{table.name}</span>
-                        <span className="mt-1 block text-xs text-muted-foreground">{table.description}</span>
-                        <span className="mt-1 block text-xs text-muted-foreground">
+                        <span className="text-muted-foreground mt-1 block font-mono text-xs break-all">
+                          {table.name}
+                        </span>
+                        <span className="text-muted-foreground mt-1 block text-xs">
+                          {table.description}
+                        </span>
+                        <span className="text-muted-foreground mt-1 block text-xs">
                           当前 {table.rows} 条记录，占用 {formatLocalCacheBytes(table.size)}
                           {table.cleanup_date_column ? `，时间列 ${table.cleanup_date_column}` : ''}
                         </span>
@@ -518,10 +658,21 @@ function DatabaseManagementPanel({
                 })}
               </div>
 
-              <div className="rounded-md bg-muted/50 p-3 text-xs text-muted-foreground">
-                将清理 {selectedTables.length} 张表
-                {cleanupMode === 'older_than_days' ? `，保留最近 ${keepDays} 天记录` : `，预计删除 ${selectedRows} 条记录`}。
-                {vacuumAfterCleanup ? ' 清理后会执行 VACUUM。' : ' 清理后不会立即缩小数据库文件。'}
+              <div className="bg-muted/50 text-muted-foreground rounded-md p-3 text-xs">
+                {cleanupMode === 'older_than_days' && visiblePreview?.total_records === 0 ? (
+                  `保留最近 ${keepDays} 天覆盖了全部现有记录，本次清理将删除 0 条数据；如需清空当前记录，请切换为「清空所选表」。`
+                ) : (
+                  <>
+                    将清理 {selectedTables.length} 张表
+                    {cleanupMode === 'older_than_days'
+                      ? `，保留最近 ${keepDays} 天记录${visiblePreview ? `，预计删除 ${visiblePreview.total_records} 条记录` : ''}`
+                      : `，预计删除 ${selectedRows} 条记录`}
+                    。
+                    {vacuumAfterCleanup
+                      ? ' 清理后会执行 VACUUM。'
+                      : ' 清理后不会立即缩小数据库文件。'}
+                  </>
+                )}
               </div>
 
               <AlertDialogFooter>
@@ -537,29 +688,33 @@ function DatabaseManagementPanel({
 
       <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
         <div>
-          <div className="text-xs text-muted-foreground">总体大小</div>
-          <div className="text-lg font-semibold">{formatLocalCacheBytes(databaseStats?.total_size ?? 0)}</div>
+          <div className="text-muted-foreground text-xs">总体大小</div>
+          <div className="text-lg font-semibold">
+            {formatLocalCacheBytes(databaseStats?.total_size ?? 0)}
+          </div>
         </div>
         <div>
-          <div className="text-xs text-muted-foreground">可回收空闲页</div>
-          <div className="text-lg font-semibold">{formatLocalCacheBytes(databaseStats?.free_size ?? 0)}</div>
+          <div className="text-muted-foreground text-xs">可回收空闲页</div>
+          <div className="text-lg font-semibold">
+            {formatLocalCacheBytes(databaseStats?.free_size ?? 0)}
+          </div>
         </div>
         <div>
-          <div className="text-xs text-muted-foreground">数据库文件</div>
+          <div className="text-muted-foreground text-xs">数据库文件</div>
           <div className="text-lg font-semibold">{databaseStats?.files.length ?? 0}</div>
         </div>
         <div>
-          <div className="text-xs text-muted-foreground">数据表</div>
+          <div className="text-muted-foreground text-xs">数据表</div>
           <div className="text-lg font-semibold">{tables.length}</div>
         </div>
         <div>
-          <div className="text-xs text-muted-foreground">总记录数</div>
+          <div className="text-muted-foreground text-xs">总记录数</div>
           <div className="text-lg font-semibold">{totalDatabaseRows}</div>
         </div>
       </div>
 
       <div className="mt-4 overflow-hidden rounded-md border">
-        <div className="grid grid-cols-[minmax(0,1fr)_90px_100px] gap-3 bg-muted/50 px-3 py-2 text-xs font-medium text-muted-foreground sm:grid-cols-[minmax(0,1fr)_120px_140px_90px]">
+        <div className="bg-muted/50 text-muted-foreground grid grid-cols-[minmax(0,1fr)_90px_100px] gap-3 px-3 py-2 text-xs font-medium sm:grid-cols-[minmax(0,1fr)_120px_140px_90px]">
           <span>表名</span>
           <span className="text-right">记录数</span>
           <span className="text-right">表大小</span>
@@ -568,7 +723,10 @@ function DatabaseManagementPanel({
         <div className="max-h-80 overflow-y-auto">
           {isLoading && !databaseStats ? (
             Array.from({ length: 6 }).map((_, index) => (
-              <div key={index} className="grid grid-cols-[minmax(0,1fr)_90px_100px] gap-3 border-t px-3 py-2 sm:grid-cols-[minmax(0,1fr)_120px_140px_90px]">
+              <div
+                key={index}
+                className="grid grid-cols-[minmax(0,1fr)_90px_100px] gap-3 border-t px-3 py-2 sm:grid-cols-[minmax(0,1fr)_120px_140px_90px]"
+              >
                 <Skeleton className="h-4 w-2/3" />
                 <Skeleton className="h-4 w-12 justify-self-end" />
                 <Skeleton className="h-4 w-16 justify-self-end" />
@@ -576,19 +734,26 @@ function DatabaseManagementPanel({
               </div>
             ))
           ) : tables.length === 0 ? (
-            <div className="border-t p-6 text-center text-sm text-muted-foreground">数据库详情加载后会显示表统计</div>
+            <div className="text-muted-foreground border-t p-6 text-center text-sm">
+              数据库详情加载后会显示表统计
+            </div>
           ) : (
             tables.map((table) => (
               <div
                 key={table.name}
                 className="grid grid-cols-[minmax(0,1fr)_90px_100px] gap-3 border-t px-3 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_120px_140px_90px]"
               >
-                <span className="min-w-0 truncate font-mono text-xs" title={table.description || table.name}>
+                <span
+                  className="min-w-0 truncate font-mono text-xs"
+                  title={table.description || table.name}
+                >
                   {table.name}
                 </span>
-                <span className="text-right text-muted-foreground">{table.rows}</span>
-                <span className="text-right text-muted-foreground">{formatLocalCacheBytes(table.size)}</span>
-                <span className="hidden text-right text-xs text-muted-foreground sm:block">
+                <span className="text-muted-foreground text-right">{table.rows}</span>
+                <span className="text-muted-foreground text-right">
+                  {formatLocalCacheBytes(table.size)}
+                </span>
+                <span className="text-muted-foreground hidden text-right text-xs sm:block">
                   {table.cleanup_supported ? '可清理' : '仅查看'}
                 </span>
               </div>
@@ -619,10 +784,18 @@ function DirectoryCard({
 }) {
   const imageTarget = getImageTarget(item.key)
   const isLogDirectory = item.key === 'logs'
-  const cleanupTarget = item.key === 'images' ? 'images' : item.key === 'emoji' ? 'emoji' : item.key === 'logs' ? 'log_files' : null
-  const cleanupDescription = cleanupTarget === 'log_files'
-    ? '这会删除 logs 目录中的日志文件。操作不可撤销。'
-    : '这会删除对应目录中的文件，并移除数据库里的相关记录。操作不可撤销。'
+  const cleanupTarget =
+    item.key === 'images'
+      ? 'images'
+      : item.key === 'emoji'
+        ? 'emoji'
+        : item.key === 'logs'
+          ? 'log_files'
+          : null
+  const cleanupDescription =
+    cleanupTarget === 'log_files'
+      ? '这会删除 logs 目录中的日志文件。操作不可撤销。'
+      : '这会删除对应目录中的文件，并移除数据库里的相关记录。操作不可撤销。'
   const cleanupLabel = cleanupTarget === 'images' || cleanupTarget === 'emoji' ? '全部删除' : '清理'
 
   return (
@@ -633,7 +806,7 @@ function DirectoryCard({
             <CacheIcon cacheKey={item.key} />
             <h4 className="font-semibold">{item.label}</h4>
           </div>
-          <p className="break-all text-xs text-muted-foreground">{item.path}</p>
+          <p className="text-muted-foreground text-xs break-all">{item.path}</p>
         </div>
         <div className="flex flex-wrap gap-2">
           {imageTarget && (
@@ -668,14 +841,17 @@ function DirectoryCard({
               </AlertDialogTrigger>
               <AlertDialogContent>
                 <AlertDialogHeader>
-                  <AlertDialogTitle>确认{cleanupLabel}{item.label}？</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    {cleanupDescription}
-                  </AlertDialogDescription>
+                  <AlertDialogTitle>
+                    确认{cleanupLabel}
+                    {item.label}？
+                  </AlertDialogTitle>
+                  <AlertDialogDescription>{cleanupDescription}</AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
                   <AlertDialogCancel>取消</AlertDialogCancel>
-                  <AlertDialogAction onClick={() => onCleanup(cleanupTarget)}>确认{cleanupLabel}</AlertDialogAction>
+                  <AlertDialogAction onClick={() => onCleanup(cleanupTarget)}>
+                    确认{cleanupLabel}
+                  </AlertDialogAction>
                 </AlertDialogFooter>
               </AlertDialogContent>
             </AlertDialog>
@@ -685,19 +861,19 @@ function DirectoryCard({
 
       <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div>
-          <div className="text-xs text-muted-foreground">文件数</div>
+          <div className="text-muted-foreground text-xs">文件数</div>
           <div className="text-lg font-semibold">{item.file_count}</div>
         </div>
         <div>
-          <div className="text-xs text-muted-foreground">占用空间</div>
+          <div className="text-muted-foreground text-xs">占用空间</div>
           <div className="text-lg font-semibold">{formatLocalCacheBytes(item.total_size)}</div>
         </div>
         <div>
-          <div className="text-xs text-muted-foreground">数据库记录</div>
+          <div className="text-muted-foreground text-xs">数据库记录</div>
           <div className="text-lg font-semibold">{item.db_records}</div>
         </div>
         <div>
-          <div className="text-xs text-muted-foreground">目录状态</div>
+          <div className="text-muted-foreground text-xs">目录状态</div>
           <div className="text-lg font-semibold">{item.exists ? '存在' : '未创建'}</div>
         </div>
       </div>
@@ -714,12 +890,15 @@ export function LocalCacheTab() {
   const [loadingDatabaseStats, setLoadingDatabaseStats] = useState(false)
   const [isVacuuming, setIsVacuuming] = useState(false)
   const [selectedDatabaseTables, setSelectedDatabaseTables] = useState<string[]>([])
-  const [databaseCleanupMode, setDatabaseCleanupMode] = useState<DatabaseCleanupMode>('older_than_days')
+  const [databaseCleanupMode, setDatabaseCleanupMode] =
+    useState<DatabaseCleanupMode>('older_than_days')
   const [databaseKeepDays, setDatabaseKeepDays] = useState(90)
   const [vacuumAfterCleanup, setVacuumAfterCleanup] = useState(true)
   const [browserTarget, setBrowserTarget] = useState<LocalCacheImageTarget | null>(null)
   const [isLogBrowserOpen, setIsLogBrowserOpen] = useState(false)
-  const [imageLists, setImageLists] = useState<Record<LocalCacheImageTarget, LocalCacheImageListResponse | null>>({
+  const [imageLists, setImageLists] = useState<
+    Record<LocalCacheImageTarget, LocalCacheImageListResponse | null>
+  >({
     images: null,
     emoji: null,
   })
@@ -727,13 +906,17 @@ export function LocalCacheTab() {
     images: 1,
     emoji: 1,
   })
-  const [imageDateFilters, setImageDateFilters] = useState<Record<LocalCacheImageTarget, ImageDateFilters>>({
+  const [imageDateFilters, setImageDateFilters] = useState<
+    Record<LocalCacheImageTarget, ImageDateFilters>
+  >({
     images: { endDate: '', startDate: '' },
     emoji: { endDate: '', startDate: '' },
   })
   const [loadingImageTarget, setLoadingImageTarget] = useState<LocalCacheImageTarget | null>(null)
   const [deletingImageKey, setDeletingImageKey] = useState<string | null>(null)
-  const [logDirectories, setLogDirectories] = useState<LocalCacheLogDirectoryListResponse | null>(null)
+  const [logDirectories, setLogDirectories] = useState<LocalCacheLogDirectoryListResponse | null>(
+    null
+  )
   const [loadingLogDirectories, setLoadingLogDirectories] = useState(false)
   const [deletingLogPath, setDeletingLogPath] = useState<string | null>(null)
   const [dataEntries, setDataEntries] = useState<LocalCacheDataEntriesResponse | null>(null)
@@ -741,31 +924,34 @@ export function LocalCacheTab() {
   const [loadingDataEntries, setLoadingDataEntries] = useState(false)
   const [deletingDataPath, setDeletingDataPath] = useState<string | null>(null)
 
-  const refreshImageList = useCallback(async (
-    target: LocalCacheImageTarget,
-    page: number,
-    filters: ImageDateFilters = imageDateFilters[target]
-  ) => {
-    setLoadingImageTarget(target)
-    try {
-      const result = await getLocalCacheImages({
-        target,
-        page,
-        page_size: LOCAL_CACHE_IMAGE_PAGE_SIZE,
-        start_date: filters.startDate || undefined,
-        end_date: filters.endDate || undefined,
-      })
-      setImageLists((current) => ({ ...current, [target]: result }))
-    } catch (error) {
-      toast({
-        title: '获取图片列表失败',
-        description: error instanceof Error ? error.message : '请稍后重试',
-        variant: 'destructive',
-      })
-    } finally {
-      setLoadingImageTarget(null)
-    }
-  }, [imageDateFilters, toast])
+  const refreshImageList = useCallback(
+    async (
+      target: LocalCacheImageTarget,
+      page: number,
+      filters: ImageDateFilters = imageDateFilters[target]
+    ) => {
+      setLoadingImageTarget(target)
+      try {
+        const result = await getLocalCacheImages({
+          target,
+          page,
+          page_size: LOCAL_CACHE_IMAGE_PAGE_SIZE,
+          start_date: filters.startDate || undefined,
+          end_date: filters.endDate || undefined,
+        })
+        setImageLists((current) => ({ ...current, [target]: result }))
+      } catch (error) {
+        toast({
+          title: '获取图片列表失败',
+          description: error instanceof Error ? error.message : '请稍后重试',
+          variant: 'destructive',
+        })
+      } finally {
+        setLoadingImageTarget(null)
+      }
+    },
+    [imageDateFilters, toast]
+  )
 
   const refreshLogDirectories = useCallback(async () => {
     setLoadingLogDirectories(true)
@@ -797,22 +983,25 @@ export function LocalCacheTab() {
     }
   }, [toast])
 
-  const refreshDataEntries = useCallback(async (relativePath: string) => {
-    setLoadingDataEntries(true)
-    try {
-      const result = await getLocalCacheDataEntries(relativePath)
-      setDataEntries(result)
-      setDataRelativePath(result.relative_path)
-    } catch (error) {
-      toast({
-        title: '获取 data 目录失败',
-        description: error instanceof Error ? error.message : '请稍后重试',
-        variant: 'destructive',
-      })
-    } finally {
-      setLoadingDataEntries(false)
-    }
-  }, [toast])
+  const refreshDataEntries = useCallback(
+    async (relativePath: string) => {
+      setLoadingDataEntries(true)
+      try {
+        const result = await getLocalCacheDataEntries(relativePath)
+        setDataEntries(result)
+        setDataRelativePath(result.relative_path)
+      } catch (error) {
+        toast({
+          title: '获取 data 目录失败',
+          description: error instanceof Error ? error.message : '请稍后重试',
+          variant: 'destructive',
+        })
+      } finally {
+        setLoadingDataEntries(false)
+      }
+    },
+    [toast]
+  )
 
   const refreshStats = useCallback(async () => {
     setIsLoading(true)
@@ -851,11 +1040,17 @@ export function LocalCacheTab() {
     void refreshImageList(target, imagePages[target])
   }
 
-  const handleImageDateFilterChange = (target: LocalCacheImageTarget, filters: ImageDateFilters) => {
+  const handleImageDateFilterChange = (
+    target: LocalCacheImageTarget,
+    filters: ImageDateFilters
+  ) => {
     setImageDateFilters((current) => ({ ...current, [target]: filters }))
   }
 
-  const handleImageDateFilterSubmit = (target: LocalCacheImageTarget, filters = imageDateFilters[target]) => {
+  const handleImageDateFilterSubmit = (
+    target: LocalCacheImageTarget,
+    filters = imageDateFilters[target]
+  ) => {
     setImagePages((current) => ({ ...current, [target]: 1 }))
     void refreshImageList(target, 1, filters)
   }
@@ -922,7 +1117,11 @@ export function LocalCacheTab() {
     const filters = imageDateFilters[target]
     setCleanupTarget(target)
     try {
-      const result = await deleteLocalCacheImagesByDateRange(target, filters.startDate, filters.endDate)
+      const result = await deleteLocalCacheImagesByDateRange(
+        target,
+        filters.startDate,
+        filters.endDate
+      )
       setImagePages((current) => ({ ...current, [target]: 1 }))
       await refreshStats()
       await refreshImageList(target, 1, filters)
@@ -942,7 +1141,10 @@ export function LocalCacheTab() {
     }
   }
 
-  const handleDeleteCacheImagesOlderThanRecentDays = async (target: LocalCacheImageTarget, days: 1 | 7 | 30) => {
+  const handleDeleteCacheImagesOlderThanRecentDays = async (
+    target: LocalCacheImageTarget,
+    days: 1 | 7 | 30
+  ) => {
     setCleanupTarget(target)
     try {
       const result = await deleteLocalCacheImagesOlderThanRecentDays(target, days)
@@ -965,13 +1167,19 @@ export function LocalCacheTab() {
     }
   }
 
-  const handleDeleteCacheImage = async (target: LocalCacheImageTarget, item: LocalCacheImageItem) => {
+  const handleDeleteCacheImage = async (
+    target: LocalCacheImageTarget,
+    item: LocalCacheImageItem
+  ) => {
     const itemKey = `${target}:${item.relative_path}`
     setDeletingImageKey(itemKey)
     try {
       const result = await deleteLocalCacheImage(target, item.relative_path)
       const remainingTotal = Math.max(0, (imageLists[target]?.total ?? 1) - 1)
-      const nextPage = Math.max(1, Math.min(imagePages[target], Math.ceil(remainingTotal / LOCAL_CACHE_IMAGE_PAGE_SIZE) || 1))
+      const nextPage = Math.max(
+        1,
+        Math.min(imagePages[target], Math.ceil(remainingTotal / LOCAL_CACHE_IMAGE_PAGE_SIZE) || 1)
+      )
 
       setImagePages((current) => ({ ...current, [target]: nextPage }))
       await refreshStats()
@@ -1005,7 +1213,7 @@ export function LocalCacheTab() {
       await refreshDatabaseStats()
       toast({
         title: result.message,
-        description: formatLocalCacheCleanupDescription(result),
+        description: formatDatabaseCleanupToastDescription(result),
       })
     } catch (error) {
       toast({
@@ -1086,9 +1294,12 @@ export function LocalCacheTab() {
     void refreshDataEntries('')
   }, [refreshDataEntries, refreshDatabaseStats, refreshStats])
 
-  const imageBrowserCleanupDisabled = cleanupTarget !== null || isLoading || loadingImageTarget !== null || deletingImageKey !== null
-  const dataCleanupDisabled = cleanupTarget !== null || isLoading || loadingDataEntries || deletingDataPath !== null
-  const databaseCleanupDisabled = cleanupTarget !== null || isLoading || loadingDatabaseStats || isVacuuming
+  const imageBrowserCleanupDisabled =
+    cleanupTarget !== null || isLoading || loadingImageTarget !== null || deletingImageKey !== null
+  const dataCleanupDisabled =
+    cleanupTarget !== null || isLoading || loadingDataEntries || deletingDataPath !== null
+  const databaseCleanupDisabled =
+    cleanupTarget !== null || isLoading || loadingDatabaseStats || isVacuuming
   const browserTargetLabel = browserTarget === 'images' ? '图片缓存' : '表情包缓存'
   const visibleCacheDirectories = (stats?.directories ?? []).filter((item) => item.key !== 'emoji')
 
@@ -1116,12 +1327,13 @@ export function LocalCacheTab() {
         {visibleCacheDirectories.map((item) => {
           const imageTarget = getImageTarget(item.key)
           const isBrowserOpen = imageTarget !== null && browserTarget === imageTarget
-          const cleanupDisabled = cleanupTarget !== null
-            || isLoading
-            || loadingImageTarget !== null
-            || deletingImageKey !== null
-            || loadingLogDirectories
-            || deletingLogPath !== null
+          const cleanupDisabled =
+            cleanupTarget !== null ||
+            isLoading ||
+            loadingImageTarget !== null ||
+            deletingImageKey !== null ||
+            loadingLogDirectories ||
+            deletingLogPath !== null
 
           return (
             <div key={item.key} className={`space-y-3 ${imageTarget ? '' : 'lg:col-span-2'}`}>
@@ -1149,7 +1361,10 @@ export function LocalCacheTab() {
         })}
       </div>
 
-      <Dialog open={browserTarget !== null} onOpenChange={(open) => !open && setBrowserTarget(null)}>
+      <Dialog
+        open={browserTarget !== null}
+        onOpenChange={(open) => !open && setBrowserTarget(null)}
+      >
         <DialogContent className="[--dialog-width:72rem]">
           <DialogHeader>
             <DialogTitle>{browserTargetLabel}浏览</DialogTitle>

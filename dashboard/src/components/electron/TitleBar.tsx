@@ -5,7 +5,9 @@ import { useWindowControls } from '@/hooks/useWindowControls'
 import { getPlatform, isElectron } from '@/lib/runtime'
 
 const dragStyle = { WebkitAppRegion: 'drag' } as React.CSSProperties & { WebkitAppRegion: string }
-const noDragStyle = { WebkitAppRegion: 'no-drag' } as React.CSSProperties & { WebkitAppRegion: string }
+const noDragStyle = { WebkitAppRegion: 'no-drag' } as React.CSSProperties & {
+  WebkitAppRegion: string
+}
 
 export function TitleBar() {
   const { close, isMaximized, minimize, toggleMaximize } = useWindowControls()
@@ -15,14 +17,14 @@ export function TitleBar() {
 
   return (
     <div
-      className={`flex items-center justify-between border-b border-border bg-background select-none ${isMac ? 'h-7' : 'h-8'}`}
+      className={`border-border bg-background flex items-center justify-between border-b select-none ${isMac ? 'h-7' : 'h-8'}`}
       style={dragStyle}
     >
       {/* macOS traffic light padding */}
       {isMac && <div className="h-full w-[78px]" style={noDragStyle} />}
 
       {/* Title / Drag area */}
-      <div className="flex flex-1 items-center justify-center text-xs font-semibold text-foreground/80">
+      <div className="text-foreground/80 flex flex-1 items-center justify-center text-xs font-semibold">
         MaiBot
       </div>
 
@@ -30,7 +32,7 @@ export function TitleBar() {
       {!isMac && (
         <div className="flex h-full items-center" style={noDragStyle}>
           <button
-            className="flex h-8 w-11 items-center justify-center hover:bg-accent hover:text-accent-foreground"
+            className="hover:bg-accent hover:text-accent-foreground flex h-8 w-11 items-center justify-center"
             onClick={minimize}
             tabIndex={-1}
             type="button"
@@ -39,20 +41,16 @@ export function TitleBar() {
             <Minus className="h-3.5 w-3.5" />
           </button>
           <button
-            className="flex h-8 w-11 items-center justify-center hover:bg-accent hover:text-accent-foreground"
+            className="hover:bg-accent hover:text-accent-foreground flex h-8 w-11 items-center justify-center"
             onClick={toggleMaximize}
             tabIndex={-1}
             type="button"
-            aria-label={isMaximized ? "还原窗口" : "最大化"}
+            aria-label={isMaximized ? '还原窗口' : '最大化'}
           >
-            {isMaximized ? (
-              <Copy className="h-3.5 w-3.5" />
-            ) : (
-              <Square className="h-3.5 w-3.5" />
-            )}
+            {isMaximized ? <Copy className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
           </button>
           <button
-            className="flex h-8 w-11 items-center justify-center hover:bg-destructive hover:text-destructive-foreground"
+            className="hover:bg-destructive hover:text-destructive-foreground flex h-8 w-11 items-center justify-center"
             onClick={close}
             tabIndex={-1}
             type="button"

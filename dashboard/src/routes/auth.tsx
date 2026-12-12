@@ -3,25 +3,10 @@ import { useNavigate } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 import { getHostRuntime } from '@/host/state'
 
-import {
-  AlertCircle,
-  FileText,
-  HelpCircle,
-  Key,
-  Lock,
-  Moon,
-  Sun,
-  Terminal,
-} from 'lucide-react'
+import { AlertCircle, FileText, HelpCircle, Key, Lock, Moon, Sun, Terminal } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import {
   Dialog,
   DialogContent,
@@ -52,12 +37,20 @@ function createGearPath(teeth: number, outerRadius: number, rootRadius: number) 
       { angle: centerAngle + topHalfWidth, radius: outerRadius },
       { angle: centerAngle + rootHalfWidth, radius: rootRadius },
     ]
-  }).flat().map(({ angle, radius }) => ({
-    x: 50 + Math.cos(angle) * radius,
-    y: 50 + Math.sin(angle) * radius,
-  }))
+  })
+    .flat()
+    .map(({ angle, radius }) => ({
+      x: 50 + Math.cos(angle) * radius,
+      y: 50 + Math.sin(angle) * radius,
+    }))
 
-  return points.map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`).join(' ') + ' Z'
+  return (
+    points
+      .map(
+        (point, index) => `${index === 0 ? 'M' : 'L'} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`
+      )
+      .join(' ') + ' Z'
+  )
 }
 
 const AUTH_GEAR_PATH = createGearPath(28, 48, 38)
@@ -65,16 +58,34 @@ const AUTH_GEAR_PATH = createGearPath(28, 48, 38)
 function AuthRetroGears() {
   return (
     <div className="auth-retro-gears" aria-hidden="true">
-      <svg className="auth-retro-gear auth-retro-gear--primary" viewBox="0 0 100 100" focusable="false">
+      <svg
+        className="auth-retro-gear auth-retro-gear--primary"
+        viewBox="0 0 100 100"
+        focusable="false"
+      >
         <path className="auth-retro-gear__body" d={AUTH_GEAR_PATH} />
         <circle className="auth-retro-gear__ring" cx="50" cy="50" r="31" />
-        <circle className="auth-retro-gear__ring auth-retro-gear__ring--inner" cx="50" cy="50" r="13" />
+        <circle
+          className="auth-retro-gear__ring auth-retro-gear__ring--inner"
+          cx="50"
+          cy="50"
+          r="13"
+        />
         <circle className="auth-retro-gear__cutout" cx="50" cy="50" r="8" />
       </svg>
-      <svg className="auth-retro-gear auth-retro-gear--secondary" viewBox="0 0 100 100" focusable="false">
+      <svg
+        className="auth-retro-gear auth-retro-gear--secondary"
+        viewBox="0 0 100 100"
+        focusable="false"
+      >
         <path className="auth-retro-gear__body" d={AUTH_GEAR_PATH} />
         <circle className="auth-retro-gear__ring" cx="50" cy="50" r="29" />
-        <circle className="auth-retro-gear__ring auth-retro-gear__ring--inner" cx="50" cy="50" r="12" />
+        <circle
+          className="auth-retro-gear__ring auth-retro-gear__ring--inner"
+          cx="50"
+          cy="50"
+          r="12"
+        />
         <circle className="auth-retro-gear__cutout" cx="50" cy="50" r="7" />
       </svg>
     </div>
@@ -271,7 +282,9 @@ export function AuthPage() {
         if (controller.signal.aborted) return
         // 启动期间无法探测认证状态时保留等待界面；串行重试，避免请求堆积。
         setConnectionError(err instanceof Error ? err.message : String(err))
-        retryTimer = setTimeout(() => { void verifyAuth() }, 2_000)
+        retryTimer = setTimeout(() => {
+          void verifyAuth()
+        }, 2_000)
       }
     }
     void verifyAuth()
@@ -284,29 +297,32 @@ export function AuthPage() {
   // 正在检查认证状态时显示加载
   if (checkingAuth) {
     return (
-      <div data-auth-page="true" className="relative isolate flex min-h-screen items-center justify-center overflow-hidden bg-background p-4">
+      <div
+        data-auth-page="true"
+        className="bg-background relative isolate flex min-h-screen items-center justify-center overflow-hidden p-4"
+      >
         {showRetroGears && <AuthRetroGears />}
-        <div role="status" className="max-w-md space-y-2 text-center text-muted-foreground">
+        <div role="status" className="text-muted-foreground max-w-md space-y-2 text-center">
           <p>{t(connectionError ? 'auth.waitingConnection' : 'auth.checkingAuth')}</p>
-          {connectionError && <p className="break-words text-xs">{connectionError}</p>}
+          {connectionError && <p className="text-xs break-words">{connectionError}</p>}
         </div>
       </div>
     )
   }
 
   return (
-    <div data-auth-page="true" className="relative isolate flex min-h-screen items-center justify-center overflow-hidden bg-background p-4">
+    <div
+      data-auth-page="true"
+      className="bg-background relative isolate flex min-h-screen items-center justify-center overflow-hidden p-4"
+    >
       {showRetroGears && <AuthRetroGears />}
 
       {/* 认证卡片 - 磨砂玻璃效果 */}
-      <Card className="relative z-10 w-full max-w-md shadow-2xl backdrop-blur-xl bg-card/80 border-border/50">
+      <Card className="bg-card/80 border-border/50 relative z-10 w-full max-w-md shadow-2xl backdrop-blur-xl">
         <CardHeader className="text-left">
           <div className="space-y-2">
             <CardTitle className="text-2xl font-bold">{t('auth.welcome')}</CardTitle>
-            <CardDescription className="flex items-center gap-2 text-base">
-              <span aria-hidden="true" className="font-mono text-primary">&gt;</span>
-              {t('auth.accessDesc')}
-            </CardDescription>
+            <CardDescription className="text-base">{t('auth.accessDesc')}</CardDescription>
           </div>
         </CardHeader>
 
@@ -315,7 +331,11 @@ export function AuthPage() {
             {/* Token 输入框 */}
             <div className="space-y-2">
               <div className="relative">
-                <Key className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" strokeWidth={2} fill="none" />
+                <Key
+                  className="text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2"
+                  strokeWidth={2}
+                  fill="none"
+                />
                 <Input
                   id="token"
                   aria-label="Access Token"
@@ -340,7 +360,11 @@ export function AuthPage() {
 
             {/* 错误提示 */}
             {error && (
-              <div id="token-error" role="alert" className="flex items-center gap-2 rounded-md bg-red-50 p-3 text-sm text-red-600 dark:bg-red-950/50 dark:text-red-400">
+              <div
+                id="token-error"
+                role="alert"
+                className="flex items-center gap-2 rounded-md bg-red-50 p-3 text-sm text-red-600 dark:bg-red-950/50 dark:text-red-400"
+              >
                 <AlertCircle className="h-4 w-4 flex-shrink-0" strokeWidth={2} fill="none" />
                 <span>{error}</span>
               </div>
@@ -362,7 +386,10 @@ export function AuthPage() {
             <div className="flex items-center justify-between gap-3">
               <Dialog>
                 <DialogTrigger asChild>
-                  <button type="button" className="flex items-center justify-start gap-1 text-left text-[11px] text-primary transition-colors underline-offset-4 hover:text-primary/80 hover:underline">
+                  <button
+                    type="button"
+                    className="text-primary hover:text-primary/80 flex items-center justify-start gap-1 text-left text-xs underline-offset-4 transition-colors hover:underline"
+                  >
                     <HelpCircle className="h-3 w-3" strokeWidth={2} fill="none" />
                     {t('auth.helpLink')}
                   </button>
@@ -370,22 +397,24 @@ export function AuthPage() {
                 <DialogContent className="sm:max-w-md">
                   <DialogHeader>
                     <DialogTitle className="flex items-center gap-2">
-                      <Lock className="h-5 w-5 text-primary" strokeWidth={2} fill="none" />
+                      <Lock className="text-primary h-5 w-5" strokeWidth={2} fill="none" />
                       {t('auth.helpTitle')}
                     </DialogTitle>
                   </DialogHeader>
 
                   <div className="space-y-4">
                     {/* 方式一：查看宿主启动输出 */}
-                    <div className="rounded-lg border bg-muted/50 p-4 space-y-2">
+                    <div className="bg-muted/50 space-y-2 rounded-lg border p-4">
                       <div className="flex items-start gap-3">
-                        <Terminal className="h-5 w-5 text-primary flex-shrink-0 mt-0.5" strokeWidth={2} fill="none" />
+                        <Terminal
+                          className="text-primary mt-0.5 h-5 w-5 flex-shrink-0"
+                          strokeWidth={2}
+                          fill="none"
+                        />
                         <div className="flex-1 space-y-2">
-                          <h4 className="font-semibold text-sm">{t('auth.method1Title')}</h4>
-                          <p className="text-sm text-muted-foreground">
-                            {t('auth.method1Desc')}
-                          </p>
-                          <div className="rounded bg-background p-2 font-mono text-xs">
+                          <h4 className="text-sm font-semibold">{t('auth.method1Title')}</h4>
+                          <p className="text-muted-foreground text-sm">{t('auth.method1Desc')}</p>
+                          <div className="bg-background rounded p-2 font-mono text-xs">
                             <p className="text-muted-foreground">{t('auth.method1Example1')}</p>
                             <p className="text-muted-foreground">{t('auth.method1Example2')}</p>
                           </div>
@@ -394,27 +423,30 @@ export function AuthPage() {
                     </div>
 
                     {/* 方式二：查看配置文件 */}
-                    <div className="rounded-lg border bg-muted/50 p-4 space-y-2">
+                    <div className="bg-muted/50 space-y-2 rounded-lg border p-4">
                       <div className="flex items-start gap-3">
-                        <FileText className="h-5 w-5 text-primary flex-shrink-0 mt-0.5" strokeWidth={2} fill="none" />
+                        <FileText
+                          className="text-primary mt-0.5 h-5 w-5 flex-shrink-0"
+                          strokeWidth={2}
+                          fill="none"
+                        />
                         <div className="flex-1 space-y-2">
-                          <h4 className="font-semibold text-sm">{t('auth.method2Title')}</h4>
-                          <p className="text-sm text-muted-foreground">
-                            {t('auth.method2Desc')}
-                          </p>
-                          <div className="rounded bg-background p-2 font-mono text-xs break-all">
+                          <h4 className="text-sm font-semibold">{t('auth.method2Title')}</h4>
+                          <p className="text-muted-foreground text-sm">{t('auth.method2Desc')}</p>
+                          <div className="bg-background rounded p-2 font-mono text-xs break-all">
                             <code className="text-primary">host/webui.json</code>
                           </div>
-                          <p className="text-xs text-muted-foreground">
-                            {t('auth.method2FileHint')} <code className="px-1 py-0.5 bg-background rounded">access_token</code>
+                          <p className="text-muted-foreground text-xs">
+                            {t('auth.method2FileHint')}{' '}
+                            <code className="bg-background rounded px-1 py-0.5">access_token</code>
                           </p>
                         </div>
                       </div>
                     </div>
 
                     {/* 安全提示 */}
-                    <div className="text-xs text-muted-foreground">
-                      <ul className="list-disc list-inside space-y-1">
+                    <div className="text-muted-foreground text-xs">
+                      <ul className="list-inside list-disc space-y-1">
                         <li>{t('auth.securityTip1')}</li>
                         <li>{t('auth.securityTip2')}</li>
                       </ul>
@@ -429,9 +461,11 @@ export function AuthPage() {
                 size="icon-sm"
                 data-auth-theme-toggle="true"
                 onClick={toggleTheme}
-                className="shrink-0 text-foreground"
+                className="text-foreground shrink-0"
                 title={actualTheme === 'dark' ? t('auth.switchToLight') : t('auth.switchToDark')}
-                aria-label={actualTheme === 'dark' ? t('auth.switchToLight') : t('auth.switchToDark')}
+                aria-label={
+                  actualTheme === 'dark' ? t('auth.switchToLight') : t('auth.switchToDark')
+                }
               >
                 {actualTheme === 'dark' ? (
                   <Sun className="h-5 w-5" strokeWidth={2.5} fill="none" />
@@ -445,7 +479,7 @@ export function AuthPage() {
       </Card>
 
       {/* 页脚信息 */}
-      <div className="absolute bottom-4 left-0 right-0 z-10 text-center text-xs text-muted-foreground">
+      <div className="text-muted-foreground absolute right-0 bottom-4 left-0 z-10 text-center text-xs">
         <p>{APP_FULL_NAME}</p>
       </div>
     </div>

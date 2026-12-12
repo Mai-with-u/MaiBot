@@ -63,7 +63,8 @@ def catalog(tmp_path, monkeypatch):
     monkeypatch.setattr(documents, "market_cache", MarketCache())
     monkeypatch.setattr(sources, "get_shared_ssl_context", lambda: None)
     monkeypatch.setattr(documents, "get_shared_ssl_context", lambda: None)
-    monkeypatch.setattr(documents, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(documents, "builtin_plugin_root", lambda: tmp_path / "built_in")
+    monkeypatch.setattr(documents, "third_party_plugin_root", lambda: tmp_path / "plugins")
     monkeypatch.setattr(documents, "validate_public_url", lambda url, **kwargs: url)
     monkeypatch.setattr("src.common.network_security.validate_public_url", lambda url, **kwargs: url)
     payload = Catalog(plugins=[item("a", 100, 9), item("b", 200, 2), item("c", 50, None)])
@@ -166,7 +167,7 @@ def test_default_source_is_cnb_and_legacy_official_setting_migrates(catalog):
     sources.SETTINGS_FILE.write_text('{"information_source":"official","download_source":"github"}', encoding="utf-8")
     assert sources.load_source_settings().download_source == "github"
     with pytest.raises(ValueError):
-        sources.PluginSourceSettings(information_source="official")
+        sources.PluginSourceSettings.model_validate({"information_source": "official"})
 
 
 def test_source_change_keeps_catalog_and_statistics_independent(catalog):
@@ -554,9 +555,13 @@ async def test_host_requires_declared_market_capability(catalog, monkeypatch):
         payload={"capability": "market.search", "args": {"query": "语音"}},
     )
     denied = await capabilities.handle_capability_request(envelope)
-    assert denied.error["code"] == "E_CAPABILITY_DENIED"
+    denied_error = denied.error
+    assert denied_error is not None
+    assert denied_error["code"] == "E_CAPABILITY_DENIED"
     search.assert_not_awaited()
     authorization.register_plugin("test", ["market.search"])
     response = await capabilities.handle_capability_request(envelope)
     assert response.error is None
-    assert search.await_args.args[0].query == "语音"
+    search_call = search.await_args
+    assert search_call is not None
+    assert search_call.args[0].query == "语音"

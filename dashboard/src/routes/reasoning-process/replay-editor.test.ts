@@ -63,7 +63,12 @@ describe('重放 Item 正文编辑', () => {
     expect(
       getReplayTextParts(
         JSON.stringify({
-          parts: [null, { type: 'text', text: 1 }, { type: 'image' }, { type: 'text', text: '可读' }],
+          parts: [
+            null,
+            { type: 'text', text: 1 },
+            { type: 'image' },
+            { type: 'text', text: '可读' },
+          ],
         })
       )
     ).toEqual([{ index: 3, text: '可读' }])

@@ -195,7 +195,7 @@ def find_messages(
                 exclusion_conditions.append(
                     or_(
                         *[
-                            and_(Messages.platform == platform_name, Messages.user_id == account)
+                            and_(col(Messages.platform) == platform_name, col(Messages.user_id) == account)
                             for platform_name, account in bot_accounts
                         ]
                     )
@@ -210,7 +210,7 @@ def find_messages(
         with get_db_session(auto_commit=False) as session:
             if limit > 0:
                 if limit_mode == "earliest":
-                    statement = statement.order_by(message_time_expression(time_field), Messages.id).limit(limit)
+                    statement = statement.order_by(message_time_expression(time_field), col(Messages.id)).limit(limit)
                     results = list(session.exec(statement).all())
                 else:
                     statement = statement.order_by(

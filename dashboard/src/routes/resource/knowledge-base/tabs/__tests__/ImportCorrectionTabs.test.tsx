@@ -35,7 +35,7 @@ afterEach(() => {
 /** makeCorrection 里 setter 实际是 vi.fn()，但对外类型是 React Dispatch */
 function pageUpdater(
   setter: UseMemoryCorrectionResult['setPlanPage'],
-  callIndex: number,
+  callIndex: number
 ): (current: number) => number {
   return (setter as unknown as Mock).mock.calls[callIndex][0] as (current: number) => number
 }
@@ -52,7 +52,9 @@ beforeEach(() => {
   }
 })
 
-function makeChat(overrides: Partial<MemoryImportChatTargetPayload> = {}): MemoryImportChatTargetPayload {
+function makeChat(
+  overrides: Partial<MemoryImportChatTargetPayload> = {}
+): MemoryImportChatTargetPayload {
   return {
     chat_id: 'chat-1',
     chat_name: '测试群',
@@ -201,7 +203,7 @@ function makeQueue(overrides: Partial<UseImportQueueResult> = {}): UseImportQueu
 }
 
 function makeRelation(
-  overrides: Partial<MemoryCorrectionRelationCascadePayload> = {},
+  overrides: Partial<MemoryCorrectionRelationCascadePayload> = {}
 ): MemoryCorrectionRelationCascadePayload {
   return {
     paragraph_hash: 'para-1',
@@ -216,7 +218,7 @@ function makeRelation(
 }
 
 function makeStaleMark(
-  overrides: Partial<MemoryCorrectionStaleMarkRollbackPayload> = {},
+  overrides: Partial<MemoryCorrectionStaleMarkRollbackPayload> = {}
 ): MemoryCorrectionStaleMarkRollbackPayload {
   return {
     success: true,
@@ -228,7 +230,7 @@ function makeStaleMark(
 }
 
 function makeCandidate(
-  overrides: Partial<MemoryCorrectionCandidatePayload> = {},
+  overrides: Partial<MemoryCorrectionCandidatePayload> = {}
 ): MemoryCorrectionCandidatePayload {
   return {
     candidate_id: 'cand-1',
@@ -243,7 +245,9 @@ function makeCandidate(
   }
 }
 
-function makePlan(overrides: Partial<MemoryCorrectionPlanPayload> = {}): MemoryCorrectionPlanPayload {
+function makePlan(
+  overrides: Partial<MemoryCorrectionPlanPayload> = {}
+): MemoryCorrectionPlanPayload {
   return {
     plan_id: 'plan-1',
     request_text: '把张三的常住城市改为杭州',
@@ -283,7 +287,9 @@ function makePlan(overrides: Partial<MemoryCorrectionPlanPayload> = {}): MemoryC
   }
 }
 
-function makeCorrection(overrides: Partial<UseMemoryCorrectionResult> = {}): UseMemoryCorrectionResult {
+function makeCorrection(
+  overrides: Partial<UseMemoryCorrectionResult> = {}
+): UseMemoryCorrectionResult {
   return {
     requestText: '',
     setRequestText: vi.fn(),
@@ -336,10 +342,12 @@ function makeCorrection(overrides: Partial<UseMemoryCorrectionResult> = {}): Use
   }
 }
 
-function renderImport(options: {
-  form?: Partial<UseImportFormResult>
-  queue?: Partial<UseImportQueueResult>
-} = {}) {
+function renderImport(
+  options: {
+    form?: Partial<UseImportFormResult>
+    queue?: Partial<UseImportQueueResult>
+  } = {}
+) {
   const form = makeForm(options.form)
   const queue = makeQueue(options.queue)
   const queryClient = new QueryClient({
@@ -350,7 +358,7 @@ function renderImport(options: {
       <Tabs defaultValue="import">
         <ImportTab form={form} queue={queue} />
       </Tabs>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   )
   // ImportTab 依赖 useQueryClient，rerender 时也要包上 Provider。
   const rerender = (ui: ReactElement) =>
@@ -363,13 +371,19 @@ function renderCorrection(overrides: Partial<UseMemoryCorrectionResult> = {}) {
   const view = render(
     <Tabs defaultValue="correction">
       <CorrectionTab correction={correction} />
-    </Tabs>,
+    </Tabs>
   )
   return { ...view, correction }
 }
 
 const manyChats: MemoryImportChatTargetPayload[] = [
-  makeChat({ chat_id: 'g-1', chat_name: '测试群', platform: 'qq', group_id: '10001', user_id: null }),
+  makeChat({
+    chat_id: 'g-1',
+    chat_name: '测试群',
+    platform: 'qq',
+    group_id: '10001',
+    user_id: null,
+  }),
   makeChat({
     chat_id: 'u-qq',
     chat_name: '小明私聊',
@@ -466,9 +480,7 @@ describe('ImportTab', () => {
   })
 })
 
-
 describe('CorrectionTab', () => {
-
   it('预览中与错误文案、聊天流加载/失败/筛选', async () => {
     const user = userEvent.setup()
     const { correction, rerender } = renderCorrection({
@@ -499,15 +511,15 @@ describe('CorrectionTab', () => {
             chatTargets: manyChats,
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText('加载聊天流')).toBeInTheDocument()
-    expect(screen.getByText('可直接填写，名称会在后端尝试转换为真实 session_id')).toBeInTheDocument()
+    expect(screen.getByPlaceholderText('输入聊天名、群号、QQ号或 session_id')).toBeInTheDocument()
 
     rerender(
       <Tabs defaultValue="correction">
         <CorrectionTab correction={makeCorrection({ chatId: '', chatTargets: manyChats })} />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText('无名会话')).toBeInTheDocument()
     expect(screen.queryByText('备用群 A')).not.toBeInTheDocument()
@@ -515,7 +527,7 @@ describe('CorrectionTab', () => {
     rerender(
       <Tabs defaultValue="correction">
         <CorrectionTab correction={makeCorrection({ chatId: '微信', chatTargets: manyChats })} />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText('微信好友')).toBeInTheDocument()
     expect(screen.getByText(/微信 wx-88/)).toBeInTheDocument()
@@ -523,21 +535,23 @@ describe('CorrectionTab', () => {
     rerender(
       <Tabs defaultValue="correction">
         <CorrectionTab correction={makeCorrection({ chatId: 'wx-99', chatTargets: manyChats })} />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText(/微信 wx-99/)).toBeInTheDocument()
 
     rerender(
       <Tabs defaultValue="correction">
         <CorrectionTab correction={makeCorrection({ chatId: 'tg-1', chatTargets: manyChats })} />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText(/用户 ID tg-1/)).toBeInTheDocument()
 
     rerender(
       <Tabs defaultValue="correction">
-        <CorrectionTab correction={makeCorrection({ chatTargetsErrorText: '聊天流加载失败', chatId: 'nope' })} />
-      </Tabs>,
+        <CorrectionTab
+          correction={makeCorrection({ chatTargetsErrorText: '聊天流加载失败', chatId: 'nope' })}
+        />
+      </Tabs>
     )
     expect(screen.getByText('聊天流加载失败')).toBeInTheDocument()
 
@@ -551,7 +565,7 @@ describe('CorrectionTab', () => {
             candidateLimit: '',
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByText('未匹配到聊天流，可继续手动填写')).toBeInTheDocument()
     expect(screen.getByLabelText('候选上限')).toHaveAttribute('placeholder', '按配置默认')
@@ -568,8 +582,24 @@ describe('CorrectionTab', () => {
   it('确认执行待确认计划，并渲染级联动作文案', async () => {
     const user = userEvent.setup()
     const operations: MemoryCorrectionOperationPayload[] = [
-      { action: 'mark_superseded', candidate_id: 'c1', target_type: 'paragraph', hash: 'h-old', reason: '过期' },
-      { action: 'ingest_text', text: '新记忆正文', source_type: 'manual', chat_id: 'chat-1', person_ids: [], participants: [], tags: [], relations: [], reason: '写入' },
+      {
+        action: 'mark_superseded',
+        candidate_id: 'c1',
+        target_type: 'paragraph',
+        hash: 'h-old',
+        reason: '过期',
+      },
+      {
+        action: 'ingest_text',
+        text: '新记忆正文',
+        source_type: 'manual',
+        chat_id: 'chat-1',
+        person_ids: [],
+        participants: [],
+        tags: [],
+        relations: [],
+        reason: '写入',
+      },
       { action: 'refresh_person_profile', person_id: 'person-1' },
       { action: 'custom_op', reason: '自定义原因' },
       { action: '', reason: '空动作' },
@@ -589,7 +619,14 @@ describe('CorrectionTab', () => {
         operations,
         candidates: [
           makeCandidate(),
-          makeCandidate({ candidate_id: 'cand-2', content: '', score: null, source: '', hash: 'h2', evidence_type: '' }),
+          makeCandidate({
+            candidate_id: 'cand-2',
+            content: '',
+            score: null,
+            source: '',
+            hash: 'h2',
+            evidence_type: '',
+          }),
         ],
         cascade_preview: {
           counts: {
@@ -601,7 +638,12 @@ describe('CorrectionTab', () => {
           },
           relations: [
             makeRelation({ action: 'mark_inactive', relation_hash: 'r-inactive' }),
-            makeRelation({ action: 'mark_stale_evidence', relation_hash: 'r-stale', subject: '李四', object: '上海' }),
+            makeRelation({
+              action: 'mark_stale_evidence',
+              relation_hash: 'r-stale',
+              subject: '李四',
+              object: '上海',
+            }),
             makeRelation({ action: 'skipped_protected', relation_hash: 'r-skip' }),
             makeRelation({
               action: 'unknown_action' as MemoryCorrectionRelationCascadePayload['action'],
@@ -683,7 +725,7 @@ describe('CorrectionTab', () => {
             executingPlanId: 'plan-1',
           })}
         />
-      </Tabs>,
+      </Tabs>
     )
     expect(screen.getByRole('button', { name: '确认执行' })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: '确认执行' }))
@@ -693,7 +735,9 @@ describe('CorrectionTab', () => {
     const user = userEvent.setup()
     const cascade = {
       relations_marked_inactive: [makeRelation()],
-      relations_marked_stale: [makeRelation({ action: 'mark_stale_evidence', relation_hash: 'stale' })],
+      relations_marked_stale: [
+        makeRelation({ action: 'mark_stale_evidence', relation_hash: 'stale' }),
+      ],
       relations_skipped: [makeRelation({ action: 'skipped_protected', relation_hash: 'skip' })],
       impacted_entities: [
         {
@@ -728,7 +772,9 @@ describe('CorrectionTab', () => {
             makeStaleMark({ paragraph_hash: 'd5', relation_hash: 'rd5' }),
             makeStaleMark({ paragraph_hash: 'd6', relation_hash: 'rd6' }),
           ],
-          stale_marks_restored: [makeStaleMark({ action: 'restored', paragraph_hash: 'rst1', relation_hash: 'rr1' })],
+          stale_marks_restored: [
+            makeStaleMark({ action: 'restored', paragraph_hash: 'rst1', relation_hash: 'rr1' }),
+          ],
           stale_marks_skipped: [],
           items: [],
           requested_by: 'knowledge_base',
@@ -739,7 +785,7 @@ describe('CorrectionTab', () => {
     const { correction } = renderCorrection({ selectedPlan: plan, selectedPreview: null })
 
     expect(screen.getByText('已执行')).toBeInTheDocument()
-    expect(screen.getByText('记忆段落')).toBeInTheDocument()
+    expect(screen.getByText('记忆内容（段落 / 关系）')).toBeInTheDocument()
     expect(screen.getByText('级联失效 1')).toBeInTheDocument()
     expect(screen.getByText('旧证据 1')).toBeInTheDocument()
     expect(screen.getByText('保护跳过 1')).toBeInTheDocument()
@@ -800,7 +846,9 @@ describe('CorrectionTab', () => {
     expect(screen.getByText('无修正内容')).toBeInTheDocument()
     expect(screen.getByText('当前命中 5 条记录')).toBeInTheDocument()
 
-    fireEvent.change(screen.getByPlaceholderText('搜索计划 / 人物 / 聊天流 / 原因'), { target: { value: '杭州' } })
+    fireEvent.change(screen.getByPlaceholderText('搜索计划 / 人物 / 聊天流 / 原因'), {
+      target: { value: '杭州' },
+    })
     expect(correction.setPlanSearch).toHaveBeenCalledWith('杭州')
 
     const comboboxes = screen.getAllByRole('combobox')

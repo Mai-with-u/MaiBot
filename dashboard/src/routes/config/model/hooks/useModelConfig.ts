@@ -37,7 +37,13 @@ import type {
 import { useToast } from '@/hooks/use-toast'
 import type { ConfigSchema } from '@/types/config-schema'
 
-import type { ModelInfo, ModelPricePeriod, ModelTaskConfig, ProviderConfig, TaskConfig } from '../types'
+import type {
+  ModelInfo,
+  ModelPricePeriod,
+  ModelTaskConfig,
+  ProviderConfig,
+  TaskConfig,
+} from '../types'
 import { serializeModel } from '../serializeModel'
 import type { APIProvider, DeleteConfirmState } from '../../modelProvider/types'
 import { cleanProviderData } from '../../modelProvider/utils'
@@ -89,7 +95,11 @@ function validatePricePeriods(periods: ModelPricePeriod[] = []): string | undefi
       ['start_time', '开始时间'],
       ['end_time', '结束时间'],
     ] as const) {
-      if (typeof period[field] !== 'string' || period[field].length !== 5 || !timePattern.test(period[field])) {
+      if (
+        typeof period[field] !== 'string' ||
+        period[field].length !== 5 ||
+        !timePattern.test(period[field])
+      ) {
         return `时段 ${index + 1} 的${label}必须为 HH:MM（00:00-23:59）`
       }
     }
@@ -128,6 +138,56 @@ function validatePricePeriods(periods: ModelPricePeriod[] = []): string | undefi
   return undefined
 }
 
+type BatchAddModelItem = {
+  model_identifier: string
+  name: string
+  model_type: ModelInfo['model_type']
+}
+
+function allocateBatchModelName(
+  desiredName: string,
+  providerName: string,
+  usedNames: Set<string>
+): string {
+  const base = desiredName.trim()
+  if (!usedNames.has(base.toLowerCase())) return base
+  const withProvider = `${base} (${providerName})`
+  if (!usedNames.has(withProvider.toLowerCase())) return withProvider
+  let suffix = 2
+  let candidate = `${withProvider} #${suffix}`
+  while (usedNames.has(candidate.toLowerCase())) {
+    suffix += 1
+    candidate = `${withProvider} #${suffix}`
+  }
+  return candidate
+}
+
+function createCleanBatchModel(
+  providerName: string,
+  item: BatchAddModelItem,
+  name: string
+): ModelInfo {
+  return serializeModel({
+    model_identifier: item.model_identifier,
+    model_type: item.model_type,
+    name,
+    api_provider: providerName,
+    price_in: 0,
+    price_out: 0,
+    cache_price_in: 0,
+    price_periods: [],
+    temperature: null,
+    send_temperature: true,
+    max_tokens: null,
+    visual: false,
+    max_images: 0,
+    image_max_side: 8000,
+    image_min_side: 1,
+    force_stream_mode: false,
+    extra_params: {},
+  })
+}
+
 interface ProviderSaveBarrierCheckpoint {
   generation: number
   sourceSnapshot: string
@@ -145,14 +205,20 @@ export function useModelConfig() {
   const [configWarnings, setConfigWarnings] = useState<string[]>([])
   const sharedRevision = useRef<string | undefined>(undefined)
   const updateModelConfig = useCallback(async (data: Record<string, unknown>) => {
-    const result = await (sharedRevision.current === undefined ? saveModelConfig(data) : saveModelConfig(data, sharedRevision.current))
-    if (typeof result.catalog_revision === 'string') sharedRevision.current = result.catalog_revision
+    const result = await (sharedRevision.current === undefined
+      ? saveModelConfig(data)
+      : saveModelConfig(data, sharedRevision.current))
+    if (typeof result.catalog_revision === 'string')
+      sharedRevision.current = result.catalog_revision
     setConfigWarnings((result.warnings as string[] | undefined) ?? [])
     return result
   }, [])
   const updateModelConfigSection = useCallback(async (section: string, data: unknown) => {
-    const result = await (sharedRevision.current === undefined ? saveModelSection(section, data) : saveModelSection(section, data, sharedRevision.current))
-    if (typeof result.catalog_revision === 'string') sharedRevision.current = result.catalog_revision
+    const result = await (sharedRevision.current === undefined
+      ? saveModelSection(section, data)
+      : saveModelSection(section, data, sharedRevision.current))
+    if (typeof result.catalog_revision === 'string')
+      sharedRevision.current = result.catalog_revision
     setConfigWarnings((result.warnings as string[] | undefined) ?? [])
     return result
   }, [])
@@ -259,7 +325,11 @@ export function useModelConfig() {
   const providerGenerationRef = useRef(0)
   const providerSaveCountRef = useRef(0)
   const configWriteChainRef = useRef<Promise<void>>(Promise.resolve())
-  latestProvidersSnapshotRef.current = JSON.stringify(apiProviders.map(cleanProviderData))
+  const providerSnapshotText = useMemo(
+    () => JSON.stringify(apiProviders.map(cleanProviderData)),
+    [apiProviders]
+  )
+  latestProvidersSnapshotRef.current = providerSnapshotText
 
   const enqueueConfigWrite = useCallback((operation: () => Promise<void>): Promise<void> => {
     const operationPromise = configWriteChainRef.current.then(operation)
@@ -498,12 +568,45 @@ export function useModelConfig() {
     loadConfig()
   }, [loadConfig])
 
+  const providerSnapshot = useMemo(() => {
+    const configs = new Map<string, ProviderConfig>()
+    for (const provider of providerConfigs) {
+      configs.set(provider.name, provider)
+    }
+    const apis = new Map<string, { provider: APIProvider; index: number }>()
+    apiProviders.forEach((provider, index) => {
+      apis.set(provider.name, { provider, index })
+    })
+    return { configs, apis }
+  }, [apiProviders, providerConfigs])
+
+  const modelIndexMap = useMemo(() => {
+    const indexes = new Map<ModelInfo, number>()
+    models.forEach((item, index) => {
+      if (!indexes.has(item)) indexes.set(item, index)
+    })
+    return indexes
+  }, [models])
+
+  const taskUsageMap = useMemo(() => {
+    const usage = new Map<string, string[]>()
+    if (!taskConfig) return usage
+    for (const [taskName, task] of Object.entries(taskConfig)) {
+      if (taskName === 'web_search' || !task?.model_list) continue
+      for (const modelName of task.model_list) {
+        const tasks = usage.get(modelName)
+        if (tasks) tasks.push(taskName)
+        else usage.set(modelName, [taskName])
+      }
+    }
+    return usage
+  }, [taskConfig])
+
   // 获取指定提供商的配置
   const getProviderConfig = useCallback(
-    (providerName: string): ProviderConfig | undefined => {
-      return providerConfigs.find((p) => p.name === providerName)
-    },
-    [providerConfigs]
+    (providerName: string): ProviderConfig | undefined =>
+      providerSnapshot.configs.get(providerName),
+    [providerSnapshot]
   )
 
   // ---- 提供商状态同步 / 级联删除 ----
@@ -630,6 +733,7 @@ export function useModelConfig() {
       enqueueConfigWrite,
       prepareProviderSaveBarrier,
       prepareSaveBarrier,
+      updateModelConfig,
     ]
   )
 
@@ -684,6 +788,7 @@ export function useModelConfig() {
       removeModelsAndTaskReferences,
       syncProviderState,
       taskConfig,
+      updateModelConfigSection,
     ]
   )
 
@@ -740,6 +845,7 @@ export function useModelConfig() {
       enqueueConfigWrite,
       initialLoadRef,
       toast,
+      updateModelConfigSection,
       updateProviderSavingCount,
     ]
   )
@@ -755,7 +861,7 @@ export function useModelConfig() {
   // 监听 apiProviders 变化，防抖自动保存
   useEffect(() => {
     if (initialLoadRef.current) return
-    const snapshot = JSON.stringify(apiProviders.map(cleanProviderData))
+    const snapshot = providerSnapshotText
     if (providersSnapshotRef.current === null) {
       providersSnapshotRef.current = snapshot
       return
@@ -781,7 +887,7 @@ export function useModelConfig() {
         }
       }
     }
-  }, [apiProviders, autoSaveProviders, initialLoadRef])
+  }, [apiProviders, autoSaveProviders, initialLoadRef, providerSnapshotText])
 
   // 一键删除所有无效模型引用
   const handleRemoveInvalidRefs = useCallback(() => {
@@ -953,28 +1059,30 @@ export function useModelConfig() {
       const defaultProvider = preferredProvider || providers[0] || ''
 
       setEditingModel(
-        model ? {
-          ...model,
-          price_periods: model.price_periods?.map((period) => ({ ...period })),
-        } : {
-          model_identifier: '',
-          model_type: modelType,
-          name: '',
-          api_provider: defaultProvider,
-          price_in: 0,
-          price_out: 0,
-          cache_price_in: 0,
-          price_periods: [],
-          temperature: null,
-          send_temperature: true,
-          max_tokens: null,
-          visual: false,
-          max_images: 0,
-          image_max_side: 8000,
-          image_min_side: 1,
-          force_stream_mode: false,
-          extra_params: {},
-        }
+        model
+          ? {
+              ...model,
+              price_periods: model.price_periods?.map((period) => ({ ...period })),
+            }
+          : {
+              model_identifier: '',
+              model_type: modelType,
+              name: '',
+              api_provider: defaultProvider,
+              price_in: 0,
+              price_out: 0,
+              cache_price_in: 0,
+              price_periods: [],
+              temperature: null,
+              send_temperature: true,
+              max_tokens: null,
+              visual: false,
+              max_images: 0,
+              image_max_side: 8000,
+              image_min_side: 1,
+              force_stream_mode: false,
+              extra_params: {},
+            }
       )
       onOpened?.()
       setEditingIndex(index)
@@ -1014,7 +1122,8 @@ export function useModelConfig() {
       try {
         setSaving(true)
         const template = PROVIDER_TEMPLATES.find((item) => item.id === templateId)
-        const presetModels = template?.base_url === providerToSave.base_url ? template.models : undefined
+        const presetModels =
+          template?.base_url === providerToSave.base_url ? template.models : undefined
         if (hasLinkedModels || presetModels?.length) {
           // 改名迁移供应商引用；预设模型与供应商一起写入，避免留下无效引用。
           const nextModels = models.map((model) =>
@@ -1025,9 +1134,14 @@ export function useModelConfig() {
           // 重复保存只补齐缺失项，保留已有模型参数；全局重名时加供应商后缀。
           const usedNames = new Set(nextModels.map((model) => model.name.toLowerCase()))
           for (const preset of presetModels ?? []) {
-            if (nextModels.some((model) =>
-              model.api_provider === providerToSave.name && model.model_identifier === preset.model_identifier
-            )) continue
+            if (
+              nextModels.some(
+                (model) =>
+                  model.api_provider === providerToSave.name &&
+                  model.model_identifier === preset.model_identifier
+              )
+            )
+              continue
             let name = preset.name
             let suffix = 2
             while (usedNames.has(name.toLowerCase())) {
@@ -1067,8 +1181,8 @@ export function useModelConfig() {
           description: presetModels?.length
             ? '提供商及全部预设模型已保存，请在回复模型中选择使用'
             : hasLinkedModels
-            ? '供应商名称及关联模型已同步保存，任务分配已保留'
-            : '模型配置已保存',
+              ? '供应商名称及关联模型已同步保存，任务分配已保留'
+              : '模型配置已保存',
         })
         return providerToSave
       } catch (error) {
@@ -1105,7 +1219,9 @@ export function useModelConfig() {
         if (!taskConfig) throw new Error('任务配置尚未加载')
 
         // 按服务地址识别已改名的提供商，保留用户的密钥和连接参数。
-        let provider = apiProviders.find((item) => findTemplateByBaseUrl(item.base_url)?.id === template.id)
+        let provider = apiProviders.find(
+          (item) => findTemplateByBaseUrl(item.base_url)?.id === template.id
+        )
         const nextProviders = [...apiProviders]
         if (!provider) {
           let name = template.name
@@ -1124,8 +1240,8 @@ export function useModelConfig() {
 
         const providerName = provider.name
         const nextModels = [...models]
-        let model = models.find((item) =>
-          item.api_provider === providerName && item.model_identifier === modelIdentifier
+        let model = models.find(
+          (item) => item.api_provider === providerName && item.model_identifier === modelIdentifier
         )
         if (!model) {
           let name = preset.name
@@ -1161,123 +1277,189 @@ export function useModelConfig() {
         setSaving(false)
       }
     },
-    [apiProviders, checkTaskConfigIssues, models, persistModelConfigDraft, syncProviderState, taskConfig, toast]
+    [
+      apiProviders,
+      checkTaskConfigIssues,
+      models,
+      persistModelConfigDraft,
+      syncProviderState,
+      taskConfig,
+      toast,
+    ]
+  )
+
+  const handleBatchAddModels = useCallback(
+    async (
+      providerName: string,
+      items: BatchAddModelItem[]
+    ): Promise<{ added: number; skipped: number }> => {
+      const usedNames = new Set(models.map((model) => model.name.trim().toLowerCase()))
+      const createdModels: ModelInfo[] = []
+      let skipped = 0
+
+      for (const item of items) {
+        const identifier = item.model_identifier
+        const exists =
+          models.some(
+            (model) => model.api_provider === providerName && model.model_identifier === identifier
+          ) || createdModels.some((model) => model.model_identifier === identifier)
+        if (exists) {
+          skipped += 1
+          continue
+        }
+        const desiredName = item.name.trim() || identifier.trim()
+        const name = allocateBatchModelName(desiredName, providerName, usedNames)
+        usedNames.add(name.toLowerCase())
+        createdModels.push(createCleanBatchModel(providerName, item, name))
+      }
+
+      if (createdModels.length === 0) return { added: 0, skipped }
+
+      const nextModels = [...models, ...createdModels]
+      try {
+        setSaving(true)
+        const persistResult = await persistModelConfigDraft(nextModels, taskConfig, apiProviders)
+        if (persistResult.applyModels) {
+          setModels(nextModels)
+          setModelNames(nextModels.map((model) => model.name))
+        }
+        if (persistResult.applyTaskConfig) setTaskConfig(taskConfig)
+        if (persistResult.applyModels && persistResult.applyTaskConfig) {
+          checkTaskConfigIssues(taskConfig, nextModels)
+        }
+        return { added: createdModels.length, skipped }
+      } finally {
+        setSaving(false)
+      }
+    },
+    [apiProviders, checkTaskConfigIssues, models, persistModelConfigDraft, taskConfig]
   )
 
   // 保存模型编辑
-  const handleSaveEdit = useCallback(async (newProvider?: APIProvider | null) => {
-    if (!editingModel) return
+  const handleSaveEdit = useCallback(
+    async (newProvider?: APIProvider | null) => {
+      if (!editingModel) return
 
-    // 验证必填项
-    const errors: ModelFormErrors = {}
-    if (!editingModel.name?.trim()) {
-      errors.name = '请输入模型名称'
-    } else {
-      // 检查名称是否与现有模型重复
-      const isDuplicate = models.some((m, index) => {
-        // 编辑时排除自身
-        if (editingIndex !== null && index === editingIndex) {
-          return false
+      // 验证必填项
+      const errors: ModelFormErrors = {}
+      if (!editingModel.name?.trim()) {
+        errors.name = '请输入模型名称'
+      } else {
+        // 检查名称是否与现有模型重复
+        const isDuplicate = models.some((m, index) => {
+          // 编辑时排除自身
+          if (editingIndex !== null && index === editingIndex) {
+            return false
+          }
+          return m.name.trim().toLowerCase() === editingModel.name.trim().toLowerCase()
+        })
+        if (isDuplicate) {
+          errors.name = '模型名称已存在，请使用其他名称'
         }
-        return m.name.trim().toLowerCase() === editingModel.name.trim().toLowerCase()
-      })
-      if (isDuplicate) {
-        errors.name = '模型名称已存在，请使用其他名称'
       }
-    }
-    if (!editingModel.api_provider?.trim()) {
-      errors.api_provider = '请选择 API 提供商'
-    }
-    if (!editingModel.model_identifier?.trim()) {
-      errors.model_identifier = '请输入模型标识符'
-    }
-    if (newProvider && !newProvider.api_key.trim()) errors.api_provider = '请输入 API Key'
-    if (newProvider && apiProviders.some((p) => p.name.toLowerCase() === newProvider.name.toLowerCase())) {
-      errors.api_provider = '厂商名称已存在，请重新选择提供商'
-    }
-    const pricePeriodsError = validatePricePeriods(editingModel.price_periods)
-    if (pricePeriodsError) errors.price_periods = pricePeriodsError
+      if (!editingModel.api_provider?.trim()) {
+        errors.api_provider = '请选择 API 提供商'
+      }
+      if (!editingModel.model_identifier?.trim()) {
+        errors.model_identifier = '请输入模型标识符'
+      }
+      if (newProvider && !newProvider.api_key.trim()) errors.api_provider = '请输入 API Key'
+      if (
+        newProvider &&
+        apiProviders.some((p) => p.name.toLowerCase() === newProvider.name.toLowerCase())
+      ) {
+        errors.api_provider = '厂商名称已存在，请重新选择提供商'
+      }
+      const pricePeriodsError = validatePricePeriods(editingModel.price_periods)
+      if (pricePeriodsError) errors.price_periods = pricePeriodsError
 
-    if (Object.keys(errors).length > 0) {
-      setFormErrors(errors)
-      return
-    }
-
-    // 清除错误状态
-    setFormErrors({})
-
-    const modelToSave = serializeModel(editingModel)
-
-    let newModels: ModelInfo[]
-    let oldModelName: string | null = null
-
-    if (editingIndex !== null) {
-      // 记录旧的模型名称，用于更新任务配置
-      oldModelName = models[editingIndex].name
-      newModels = [...models]
-      newModels[editingIndex] = modelToSave
-    } else {
-      newModels = [...models, modelToSave]
-    }
-
-    // 如果模型名称发生变化，更新任务配置中对该模型的引用
-    const modelRenamed = oldModelName !== null && oldModelName !== modelToSave.name
-    let newTaskConfig = taskConfig
-    if (modelRenamed && taskConfig) {
-      const updateModelList = (list: string[]): string[] => {
-        return list.map((name) => (name === oldModelName ? modelToSave.name : name))
+      if (Object.keys(errors).length > 0) {
+        setFormErrors(errors)
+        return
       }
 
-      newTaskConfig = {}
-      for (const [key, task] of Object.entries(taskConfig)) {
-        newTaskConfig[key] = key === 'web_search' ? task : { ...task, model_list: updateModelList(task?.model_list || []) }
-      }
-    }
+      // 清除错误状态
+      setFormErrors({})
 
-    try {
-      setSaving(true)
-      // 模型名称与任务引用必须在同一次写入中保存，避免热重载读到不一致的中间状态。
-      const nextProviders = newProvider ? [...apiProviders, cleanProviderData(newProvider)] : apiProviders
-      const persistResult = await persistModelConfigDraft(newModels, newTaskConfig, nextProviders)
-      if (newProvider && persistResult.applyProviders) syncProviderState(nextProviders)
-      if (persistResult.applyModels) {
-        setModels(newModels)
-        setModelNames(newModels.map((model) => model.name))
+      const modelToSave = serializeModel(editingModel)
+
+      let newModels: ModelInfo[]
+      let oldModelName: string | null = null
+
+      if (editingIndex !== null) {
+        // 记录旧的模型名称，用于更新任务配置
+        oldModelName = models[editingIndex].name
+        newModels = [...models]
+        newModels[editingIndex] = modelToSave
+      } else {
+        newModels = [...models, modelToSave]
       }
-      if (persistResult.applyTaskConfig) {
-        setTaskConfig(newTaskConfig)
+
+      // 如果模型名称发生变化，更新任务配置中对该模型的引用
+      const modelRenamed = oldModelName !== null && oldModelName !== modelToSave.name
+      let newTaskConfig = taskConfig
+      if (modelRenamed && taskConfig) {
+        const updateModelList = (list: string[]): string[] => {
+          return list.map((name) => (name === oldModelName ? modelToSave.name : name))
+        }
+
+        newTaskConfig = {}
+        for (const [key, task] of Object.entries(taskConfig)) {
+          newTaskConfig[key] =
+            key === 'web_search'
+              ? task
+              : { ...task, model_list: updateModelList(task?.model_list || []) }
+        }
       }
-      if (persistResult.applyModels && persistResult.applyTaskConfig) {
-        checkTaskConfigIssues(newTaskConfig, newModels)
+
+      try {
+        setSaving(true)
+        // 模型名称与任务引用必须在同一次写入中保存，避免热重载读到不一致的中间状态。
+        const nextProviders = newProvider
+          ? [...apiProviders, cleanProviderData(newProvider)]
+          : apiProviders
+        const persistResult = await persistModelConfigDraft(newModels, newTaskConfig, nextProviders)
+        if (newProvider && persistResult.applyProviders) syncProviderState(nextProviders)
+        if (persistResult.applyModels) {
+          setModels(newModels)
+          setModelNames(newModels.map((model) => model.name))
+        }
+        if (persistResult.applyTaskConfig) {
+          setTaskConfig(newTaskConfig)
+        }
+        if (persistResult.applyModels && persistResult.applyTaskConfig) {
+          checkTaskConfigIssues(newTaskConfig, newModels)
+        }
+        setEditDialogOpen(false)
+        setEditingModel(null)
+        setEditingIndex(null)
+        toast({
+          title: editingIndex !== null ? '模型已更新' : '模型已添加',
+          description: modelRenamed ? '模型名称及任务引用已同步保存' : '模型配置已保存',
+        })
+      } catch (error) {
+        console.error('保存模型配置失败:', error)
+        toast({
+          title: '保存失败',
+          description: (error as Error).message,
+          variant: 'destructive',
+        })
+      } finally {
+        setSaving(false)
       }
-      setEditDialogOpen(false)
-      setEditingModel(null)
-      setEditingIndex(null)
-      toast({
-        title: editingIndex !== null ? '模型已更新' : '模型已添加',
-        description: modelRenamed ? '模型名称及任务引用已同步保存' : '模型配置已保存',
-      })
-    } catch (error) {
-      console.error('保存模型配置失败:', error)
-      toast({
-        title: '保存失败',
-        description: (error as Error).message,
-        variant: 'destructive',
-      })
-    } finally {
-      setSaving(false)
-    }
-  }, [
-    apiProviders,
-    checkTaskConfigIssues,
-    editingIndex,
-    editingModel,
-    models,
-    persistModelConfigDraft,
-    syncProviderState,
-    taskConfig,
-    toast,
-  ])
+    },
+    [
+      apiProviders,
+      checkTaskConfigIssues,
+      editingIndex,
+      editingModel,
+      models,
+      persistModelConfigDraft,
+      syncProviderState,
+      taskConfig,
+      toast,
+    ]
+  )
 
   // 处理编辑对话框关闭
   const handleEditDialogClose = useCallback(
@@ -1322,7 +1504,14 @@ export function useModelConfig() {
     }
     setDeleteDialogOpen(false)
     setDeletingIndex(null)
-  }, [checkTaskConfigIssues, deletingIndex, models, removeModelsAndTaskReferences, taskConfig, toast])
+  }, [
+    checkTaskConfigIssues,
+    deletingIndex,
+    models,
+    removeModelsAndTaskReferences,
+    taskConfig,
+    toast,
+  ])
 
   const openProviderDeleteDialog = useCallback((index: number) => {
     setDeletingProviderIndex(index)
@@ -1382,7 +1571,7 @@ export function useModelConfig() {
   }, [deleteConfirmState, saveProviders, toast, updateProviderSavingCount])
 
   const handleCancelDeleteProviderImpact = useCallback(() => {
-    const currentSnapshot = JSON.stringify(apiProviders.map(cleanProviderData))
+    const currentSnapshot = providerSnapshotText
     const pendingSnapshot = JSON.stringify(
       deleteConfirmState.pendingProviders.map(cleanProviderData)
     )
@@ -1406,7 +1595,7 @@ export function useModelConfig() {
       context: 'auto',
       oldProviders: [],
     })
-  }, [apiProviders, deleteConfirmState, syncProviderState])
+  }, [deleteConfirmState, providerSnapshotText, syncProviderState])
 
   // ---- 提供商连接测试 ----
   const handleTestProviderConnection = useCallback(
@@ -1465,7 +1654,12 @@ export function useModelConfig() {
           })
         } else {
           toast({
-            title: testResult.test_kind === 'replyer' ? '回复测试未通过' : testResult.tool_call_ok ? '模型响应异常' : '工具调用未通过',
+            title:
+              testResult.test_kind === 'replyer'
+                ? '回复测试未通过'
+                : testResult.tool_call_ok
+                  ? '模型响应异常'
+                  : '工具调用未通过',
             description: `${modelName} 未通过模型能力测试，请点击“详情”查看完整错误信息`,
             variant: 'destructive',
             duration: 10000,
@@ -1530,10 +1724,13 @@ export function useModelConfig() {
       if (prev.size === filteredModels.length) {
         return new Set()
       }
-      const allIndices = filteredModels.map((fm) => models.findIndex((m) => m === fm))
+      const allIndices = filteredModels.flatMap((fm) => {
+        const index = modelIndexMap.get(fm)
+        return index === undefined ? [] : [index]
+      })
       return new Set(allIndices)
     })
-  }, [filteredModels, models])
+  }, [filteredModels, modelIndexMap])
 
   // 打开批量删除确认对话框
   const openBatchDeleteDialog = useCallback(() => {
@@ -1567,7 +1764,14 @@ export function useModelConfig() {
       title: '批量删除成功',
       description: `已删除 ${deletedCount} 个模型，配置将在 2 秒后自动保存`,
     })
-  }, [checkTaskConfigIssues, models, removeModelsAndTaskReferences, selectedModels, taskConfig, toast])
+  }, [
+    checkTaskConfigIssues,
+    models,
+    removeModelsAndTaskReferences,
+    selectedModels,
+    taskConfig,
+    toast,
+  ])
 
   // ---- 任务配置更新（与 embedding 警告协调）----
   const updateTaskConfig = useCallback(
@@ -1621,20 +1825,20 @@ export function useModelConfig() {
 
   // 检查模型是否被任务使用
   const isModelUsed = useCallback(
-    (modelName: string): boolean => {
-      if (!taskConfig) return false
-      return Object.entries(taskConfig).some(([name, task]) => name !== 'web_search' && task?.model_list?.includes(modelName))
-    },
-    [taskConfig]
+    (modelName: string): boolean => (taskUsageMap.get(modelName)?.length ?? 0) > 0,
+    [taskUsageMap]
   )
 
-  const saveWebConfig = useCallback(async (next: WebSearchConfig) => {
-    // 与模型自动保存共用写入队列，避免整份配置保存覆盖联网服务的修改。
-    await enqueueConfigWrite(async () => {
-      await updateModelConfigSection('web', next)
-      setWebConfig(next)
-    })
-  }, [enqueueConfigWrite])
+  const saveWebConfig = useCallback(
+    async (next: WebSearchConfig) => {
+      // 与模型自动保存共用写入队列，避免整份配置保存覆盖联网服务的修改。
+      await enqueueConfigWrite(async () => {
+        await updateModelConfigSection('web', next)
+        setWebConfig(next)
+      })
+    },
+    [enqueueConfigWrite, updateModelConfigSection]
+  )
 
   return {
     // 草稿态
@@ -1677,6 +1881,7 @@ export function useModelConfig() {
     setFormErrors,
     openEditDialog,
     handleSaveEdit,
+    handleBatchAddModels,
     handleEditDialogClose,
     deleteDialogOpen,
     setDeleteDialogOpen,
@@ -1737,6 +1942,9 @@ export function useModelConfig() {
     setJumpToPage,
     handleJumpToPage,
     isModelUsed,
+    providerSnapshot,
+    modelIndexMap,
+    taskUsageMap,
     // embedding 警告
     embeddingWarning,
   }

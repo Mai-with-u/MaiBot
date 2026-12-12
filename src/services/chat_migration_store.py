@@ -1,7 +1,7 @@
 """聊天迁移计划、幂等来源账本和主数据库复制。所有入口在线程池运行。"""
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import base64
 import hashlib
@@ -13,6 +13,8 @@ from sqlalchemy.engine import Connection, Engine
 
 
 from src.common.database.chat_migration_models import copies, jobs, metadata
+from src.common.database.jargon_snapshots import materialize, read_jargons
+from src.common.database.jargon_scope_transfers import inherit_scope_members, stored_jargon_members, term_key
 
 
 # 表归属须显式声明，新增聊天流数据表时不得静默漏迁。
@@ -30,7 +32,7 @@ SCOPES = {
     "learned_commands": "session_id",
 }
 # 消息小时统计按真实收发对象聚合，是实例历史统计，不属于聊天流副本。
-EXCLUDED = {"chat_sessions", "webui_help_turns", "statistics_message_hourly"}
+EXCLUDED = {"jargon_learning_records", "chat_sessions", "webui_help_turns", "statistics_message_hourly"}
 LABELS = {
     "mai_messages": "聊天消息",
     "tool_records": "工具调用",
@@ -61,12 +63,20 @@ def dumps(value: Any) -> str:
 
 
 def digest(value: Any) -> str:
-    return hashlib.sha256(dumps(value).encode()).hexdigest()
+    """按 JSON 片段增量哈希，避免把整库序列化成一张巨型字符串。"""
+    hasher = hashlib.sha256()
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, default=encode)
+    for chunk in encoder.iterencode(value):
+        hasher.update(chunk.encode("utf-8"))
+        hasher.update(b"\n")
+    return hasher.hexdigest()
 
 
 def public_row(row: Dict[str, Any]) -> Dict[str, Any]:
     result = {key: value for key, value in row.items() if key not in {"raw_content", "id", "session_id"}}
-    if "session_id_dict" in row:
+    if "scope_kind" in row:
+        result["scope_label"] = "单个聊天流"
+    elif "session_id_dict" in row:
         count = len(json.loads(row["session_id_dict"]))
         result["scope_label"] = (
             "全局" if row["is_global"] else (f"共享于 {count} 个聊天流" if count > 1 else "单个聊天流")
@@ -185,13 +195,26 @@ class MigrationStore:
             rows.sort(key=dumps)
             data["tables"][name] = rows
         table = self._table(conn, "jargons")
-        data["tables"]["jargons"] = [
-            dict(row)
-            for row in conn.execute(select(table).order_by(table.c.id)).mappings()
-            if {source, target}.intersection(json.loads(row["session_id_dict"]))
-        ]
+        if "scope_kind" in table.c:
+            if "jargon_snapshot_members" in names:
+                table = inspect(read_jargons(chats=[source, target])).selectable
+            owned = (
+                select(table)
+                .where(
+                    table.c.scope_kind == "chat", table.c.scope_id.in_([source, target]), table.c.archived.is_(False)
+                )
+                .order_by(table.c.id)
+            )
+            data["tables"]["jargons"] = [dict(row) for row in conn.execute(owned).mappings()]
+        else:
+            data["tables"]["jargons"] = [
+                dict(row)
+                for row in conn.execute(select(table).order_by(table.c.id)).mappings()
+                if {source, target}.intersection(json.loads(row["session_id_dict"]))
+            ]
         ledger = [dict(row) for row in conn.execute(select(copies)).mappings()]
         data["ledger"] = ledger
+        self._attach_lookup_indexes(data)
         for name in ("expressions", "jargons", "learned_commands"):
             for row in self.source_rows(data, name, source):
                 if self.already_copied(data, name, row, source, target):
@@ -205,7 +228,9 @@ class MigrationStore:
                             "label": row.get("content") or row.get("command") or f"{row['situation']} / {row['style']}",
                             "source": public_row(row),
                             "target": [public_row(item) for item in matches],
-                            "choices": ["source", "target", "both"],
+                            "choices": ["source", "target"]
+                            if name == "jargons" and "scope_id" in row
+                            else ["source", "target", "both"],
                         }
                     )
         identity_fields = ("session_id", "platform", "user_id", "group_id", "account_id", "scope")
@@ -221,68 +246,111 @@ class MigrationStore:
 
     @staticmethod
     def source_rows(data: Dict[str, Any], name: str, source: str) -> List[Dict[str, Any]]:
+        cache = data.get("_source_rows_cache")
+        cache_key = (name, source)
+        if isinstance(cache, dict) and cache_key in cache:
+            return cache[cache_key]
         rows = [
             row
             for row in data["tables"].get(name, [])
             if (
-                source in json.loads(row["session_id_dict"]) and not row["is_global"]
+                (
+                    row["scope_id"] == source
+                    if "scope_id" in row
+                    else source in json.loads(row["session_id_dict"]) and not row["is_global"]
+                )
                 if name == "jargons"
                 else row[SCOPES[name]] == source
             )
         ]
-        if not (name.startswith("statistics_") or name == "high_frequency_terms"):
-            return rows
-        # 聚合行可以同时包含多个来源的贡献；按来源拆开，避免 A→B→A 或 A→B→C→A 重复累加。
-        transfers: List[Dict[str, Any]] = []
-        for row in rows:
-            native = MigrationStore.amounts(row)
-            for item in data["ledger"]:
-                if item["table_name"] != name or item["target"] != source or item["target_key"] != str(row["id"]):
-                    continue
-                values = json.loads(item["amounts"])
-                for key, value in values.items():
-                    native[key] -= value
-                transfers.append({**row, **values, "__migration_origin": item["origin"]})
-            if any(native.values()):
-                transfers.append({**row, **native, "__migration_origin": f"{source}:{row['id']}"})
-        return transfers
+        if name.startswith("statistics_") or name == "high_frequency_terms":
+            # 聚合行可以同时包含多个来源的贡献；按来源拆开，避免 A→B→A 或 A→B→C→A 重复累加。
+            transfers: List[Dict[str, Any]] = []
+            for row in rows:
+                native = MigrationStore.amounts(row)
+                for item in data["_origin_by_target"].get((name, source, str(row["id"])), ()):
+                    values = json.loads(item["amounts"])
+                    for key, value in values.items():
+                        native[key] -= value
+                    transfers.append({**row, **values, "__migration_origin": item["origin"]})
+                if any(native.values()):
+                    transfers.append({**row, **native, "__migration_origin": f"{source}:{row['id']}"})
+            rows = transfers
+        if isinstance(cache, dict):
+            cache[cache_key] = rows
+        return rows
 
     @staticmethod
     def origin(data: Dict[str, Any], name: str, row: Dict[str, Any], source: str) -> str:
         if "__migration_origin" in row:
             return row["__migration_origin"]
         key = str(row.get("id", row.get("event_id", row.get("effect_id", row.get("group_id", "")))))
-        for copy in data["ledger"]:
-            if copy["table_name"] == name and copy["target"] == source and copy["target_key"] == key:
-                return copy["origin"]
+        matched = data["_origin_by_target"].get((name, source, key))
+        if matched:
+            return matched[0]["origin"]
         return f"{source}:{key}"
 
     def already_copied(self, data: Dict[str, Any], name: str, row: Dict[str, Any], source: str, target: str) -> bool:
         # 黑话可由多个聊天流直接共用；目标已在作用域内时，并不存在待迁入的副本。
-        if name == "jargons" and (row["is_global"] or target in json.loads(row["session_id_dict"])):
+        if (
+            name == "jargons"
+            and "scope_id" not in row
+            and (row["is_global"] or target in json.loads(row["session_id_dict"]))
+        ):
             return True
         origin = self.origin(data, name, row, source)
         if origin.startswith(f"{target}:"):
             return True
-        existing = next(
-            (
-                item
-                for item in data["ledger"]
-                if item["table_name"] == name and item["origin"] == origin and item["target"] == target
-            ),
-            None,
-        )
+        existing = data["_copied_keys"].get((name, origin, target))
         if existing is None:
             return False
         if name.startswith("statistics_") or name == "high_frequency_terms":
             return json.loads(existing["amounts"]) == self.amounts(row)
         if not existing["target_key"]:
             return True  # 用户选择了保留目标，保留该条处理决定。
-        return any(
-            str(item.get("id", item.get("event_id", item.get("effect_id", item.get("group_id", "")))))
-            == existing["target_key"]
-            for item in self.source_rows(data, name, target)
-        )
+        return existing["target_key"] in data["_target_ids"].get((name, target), ())
+
+    @staticmethod
+    def _row_identity(row: Dict[str, Any]) -> str:
+        return str(row.get("id", row.get("event_id", row.get("effect_id", row.get("group_id", "")))))
+
+    @staticmethod
+    def _dedup_key(name: str, row: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
+        if name == "jargons" and "scope_id" in row:
+            return ("term", term_key(row["content"]))
+        if name == "expressions":
+            return (row["situation"], row["style"])
+        if name == "learned_commands":
+            return (row["command"], row["target"])
+        if name == "jargons":
+            return (row["content"],)
+        return None
+
+    def _attach_lookup_indexes(self, data: Dict[str, Any]) -> None:
+        """预建账本来源、已复制记录和目标去重索引，避免预览/执行时嵌套全表扫描。"""
+        origin_by_target: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+        copied_keys: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        for item in data["ledger"]:
+            origin_by_target.setdefault((item["table_name"], item["target"], str(item["target_key"])), []).append(item)
+            copied_keys.setdefault((item["table_name"], item["origin"], item["target"]), item)
+        data["_origin_by_target"] = origin_by_target
+        data["_copied_keys"] = copied_keys
+        data["_source_rows_cache"] = {}
+        target_dedup_index: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+        target_ids: Dict[Tuple[str, str], Set[str]] = {}
+        for name in data["tables"]:
+            for session_id in data["identities"]:
+                indexed_rows = self.source_rows(data, name, session_id)
+                identities: Set[str] = set()
+                for row in indexed_rows:
+                    identities.add(self._row_identity(row))
+                    dedup_key = self._dedup_key(name, row)
+                    if dedup_key is None:
+                        continue
+                    target_dedup_index.setdefault((name, session_id, dedup_key), []).append(row)
+                target_ids[(name, session_id)] = identities
+        data["_target_dedup_index"] = target_dedup_index
+        data["_target_ids"] = target_ids
 
     @staticmethod
     def amounts(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -294,13 +362,13 @@ class MigrationStore:
 
     @staticmethod
     def matches(data: Dict[str, Any], name: str, row: Dict[str, Any], target: str) -> List[Dict[str, Any]]:
-        candidates = MigrationStore.source_rows(data, name, target)
-        keys = (
-            ("situation", "style")
-            if name == "expressions"
-            else (("command", "target") if name == "learned_commands" else ("content",))
-        )
-        return [item for item in candidates if item["id"] != row["id"] and all(item[key] == row[key] for key in keys)]
+        dedup_key = MigrationStore._dedup_key(name, row)
+        if dedup_key is None:
+            return []
+        candidates = data["_target_dedup_index"].get((name, target, dedup_key), ())
+        if name == "jargons" and "scope_id" in row:
+            return list(candidates)
+        return [item for item in candidates if item["id"] != row["id"]]
 
     def apply(self, job_id: str, expected: str, decisions: Dict[str, str]) -> Dict[str, int]:
         job = self.get(job_id)
@@ -314,6 +382,22 @@ class MigrationStore:
             for conflict in data["conflicts"]:
                 if decisions.get(conflict["id"]) not in conflict["choices"]:
                     raise ValueError("存在未处理的冲突")
+            if "jargon_snapshot_members" in inspect(conn).get_table_names():
+                materialize(conn, [r["id"] for r in data["tables"]["jargons"]])
+            before_groups = set()
+            scoped_groups = (
+                "sharing_groups" in inspect(conn).get_table_names() and "scope_id" in self._table(conn, "jargons").c
+            )
+            if scoped_groups:
+                before_groups = {g for g, _ in stored_jargon_members(conn, target)}
+            pending_copy_inserts: List[Dict[str, Any]] = []
+
+            def flush_copy_inserts() -> None:
+                while pending_copy_inserts:
+                    chunk = pending_copy_inserts[:500]
+                    del pending_copy_inserts[:500]
+                    conn.execute(copies.insert(), chunk)
+
             for name in data["tables"]:
                 table = self._table(conn, name)
                 counts[name] = 0
@@ -329,14 +413,7 @@ class MigrationStore:
                     row = dict(original)
                     row.pop("__migration_origin", None)
                     origin = self.origin(data, name, original, source)
-                    previous = next(
-                        (
-                            item
-                            for item in data["ledger"]
-                            if item["table_name"] == name and item["origin"] == origin and item["target"] == target
-                        ),
-                        None,
-                    )
+                    previous = data["_copied_keys"].get((name, origin, target))
                     choice = decisions.get(f"{name}:{row.get('id')}", "both")
                     matches = (
                         self.matches(data, name, row, target)
@@ -346,7 +423,13 @@ class MigrationStore:
                     target_key = ""
                     if choice == "source":
                         for match in matches:
-                            if name == "jargons":
+                            if name == "jargons" and "scope_id" in row:
+                                conn.execute(
+                                    table.update()
+                                    .where(table.c.id == match["id"])
+                                    .values(archived=True, revision=match["revision"] + 1)
+                                )
+                            elif name == "jargons":
                                 mapping = json.loads(match["session_id_dict"])
                                 mapping.pop(target, None)
                                 conn.execute(
@@ -362,7 +445,9 @@ class MigrationStore:
                             row.pop("event_id", None)
                         if name == "maisaka_reply_effects":
                             row["effect_id"] = uuid.uuid4().hex
-                        if name == "jargons":
+                        if name == "jargons" and "scope_id" in row:
+                            row.update(scope_id=target, baseline_id=row["baseline_id"] or original["id"], revision=0)
+                        elif name == "jargons":
                             mapping = json.loads(row["session_id_dict"])
                             row["session_id_dict"] = dumps({target: mapping[source]})
                             row["is_global"] = False
@@ -381,7 +466,16 @@ class MigrationStore:
                             target_key = str(existing.get("id", existing.get("group_id", "")))
                         else:
                             result = conn.execute(table.insert().values(**row))
-                            target_key = str(result.inserted_primary_key[0])
+                            inserted_key = result.inserted_primary_key
+                            if inserted_key is None:
+                                raise RuntimeError(f"迁移插入 {name} 未返回主键")
+                            target_key = str(inserted_key[0])
+                            if name == "jargons" and "scope_id" in row:
+                                conn.exec_driver_sql(
+                                    """INSERT INTO jargon_evidence_links
+                                    SELECT ?, record_id FROM jargon_evidence_links WHERE jargon_id=?""",
+                                    (inserted_key[0], original["id"]),
+                                )
                             counts[name] += 1
                     values = {
                         "table_name": name,
@@ -393,7 +487,19 @@ class MigrationStore:
                     if previous:
                         conn.execute(copies.update().where(copies.c.id == previous["id"]).values(**values))
                     else:
-                        conn.execute(copies.insert().values(**values))
+                        pending_copy_inserts.append(values)
+                        if len(pending_copy_inserts) >= 500:
+                            flush_copy_inserts()
+            flush_copy_inserts()
+            if scoped_groups:
+                after_groups = {g for g, _ in stored_jargon_members(conn, target)}
+                if len(after_groups) > 1 and after_groups != before_groups:
+                    raise ValueError("迁移后的聊天会属于多个黑话共享组，请先调整相通组成员")
+                if not after_groups:
+                    for group in before_groups:
+                        inherit_scope_members(conn, group, [target], joining=False)
+                if len(after_groups) == 1:
+                    inherit_scope_members(conn, next(iter(after_groups)), [target], joining=True)
             payload = job["payload"]
             payload["result"] = counts
             payload["database_committed"] = True

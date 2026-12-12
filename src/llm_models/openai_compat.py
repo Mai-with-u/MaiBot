@@ -3,6 +3,7 @@ from ipaddress import ip_address
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from src.common import network_security
 from src.config.model_configs import APIProvider, OpenAICompatibleAuthType
 
 
@@ -47,22 +48,54 @@ def normalize_openai_base_url(base_url: str) -> str:
     return base_url.rstrip("/")
 
 
+def normalize_openai_relative_endpoint(raw_path: Any, *, param_name: str) -> str:
+    """校验并规范化 OpenAI 兼容客户端使用的相对接口路径。"""
+    if not isinstance(raw_path, str):
+        raise ValueError(f"{param_name} 必须是非空相对路径字符串")
+    path = raw_path.strip()
+    if not path:
+        raise ValueError(f"{param_name} 必须是非空相对路径字符串")
+    if "://" in path or path.startswith("//"):
+        raise ValueError(f"{param_name} 只能填写相对路径，不能包含协议或主机地址")
+    if "?" in path or "#" in path or "\\" in path or any(ch.isspace() or ord(ch) < 32 for ch in path):
+        raise ValueError(f"{param_name} 不能包含查询参数、片段或空白字符")
+    stripped = path.lstrip("/")
+    if not stripped:
+        raise ValueError(f"{param_name} 必须是非空相对路径字符串")
+    normalized = f"/{stripped}"
+    if any(segment == ".." for segment in normalized.split("/")):
+        raise ValueError(f"{param_name} 不能包含 .. 路径片段")
+    return normalized
+
+
 def validate_image_embedding_transport(base_url: str) -> None:
-    """图片二进制只通过 HTTPS 或明确的本机回环 HTTP 地址发送。"""
+    """图片二进制只通过 HTTPS，或本机与内网私网 HTTP 地址发送。
+
+    关闭公网出站限制时允许任意 HTTP。开启时放行 localhost、回环、私网和链路本地地址；
+    非 IP 主机名必须解析出非空地址，且每个地址都属于上述范围。
+    """
     parsed = urlsplit(normalize_openai_base_url(base_url))
     if parsed.scheme == "https" and parsed.hostname:
         return
     host = parsed.hostname or ""
-    if parsed.scheme == "http":
+    if parsed.scheme == "http" and host:
+        if not network_security._should_enforce_public_network(None):
+            return
         if host.lower() == "localhost":
             return
         try:
             address = ip_address(host)
         except ValueError:
             address = None
-        if address is not None and address.is_loopback:
+        if address is not None and (address.is_loopback or address.is_private or address.is_link_local):
             return
-    raise ValueError("图片嵌入服务必须使用 HTTPS；仅本机回环地址允许 HTTP，请修改 Provider 地址")
+        if address is None:
+            resolved_addresses = network_security._resolve_ip_addresses(host, parsed.port or 80)
+            if resolved_addresses and all(
+                resolved.is_loopback or resolved.is_private or resolved.is_link_local for resolved in resolved_addresses
+            ):
+                return
+    raise ValueError("公网图片嵌入服务必须使用 HTTPS；仅本机或内网私网地址允许 HTTP，请修改 Provider 地址")
 
 
 def _build_auth_header_value(prefix: str, api_key: str) -> str:

@@ -2,11 +2,12 @@
 
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Protocol, Set, Tuple, Union, cast
 import json
 import logging
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -106,6 +107,10 @@ class RowMatrix:
 VectorMatrix = Union[np.ndarray, RowMatrix]
 
 
+class _MappedArray(Protocol):
+    _mmap: Any
+
+
 def stack_rows(rows: List[np.ndarray]) -> RowMatrix:
     return RowMatrix(rows)
 
@@ -136,7 +141,7 @@ class MappingLifecycle:
             if temporary:
                 self.temporary.add(path)
             # NumPy 切片/行视图通过 base 链持有根数组。不能以快照消失代替根数组消失。
-            weakref.finalize(array, self.release, path, array._mmap)
+            weakref.finalize(array, self.release, path, cast(_MappedArray, array)._mmap)
             if self.worker is None or not self.worker.is_alive():
                 self._wake()
             return array
@@ -323,7 +328,7 @@ def write_arrays(directory: Path, arrays: Dict[str, VectorMatrix], previous: Opt
                 if Path(base_name).name != base_name or not base_name.startswith("expression-array-"):
                     raise ValueError("表达基矩阵路径非法")
                 base = _mapping_lifecycle.open(directory / base_name)
-                changed = []
+                changed: List[int] = []
                 if base.shape[1] == matrix.shape[1]:
                     for part in blocks(*matrix.shape):
                         batch = matrix[part]
@@ -368,7 +373,7 @@ def write_arrays(directory: Path, arrays: Dict[str, VectorMatrix], previous: Opt
                         np.divide(batch, norms[:, None], out=output[part])
                 output.flush()
             finally:
-                output._mmap.close()
+                cast(_MappedArray, output)._mmap.close()
             with path.open("r+b") as handle:
                 os.fsync(handle.fileno())
             manifest["arrays"][key] = {"file": name, "shape": list(matrix.shape), "merged_at": time.time()}
@@ -398,8 +403,12 @@ def _active_index_paths(directory: Path) -> Iterable[Path]:
             yield candidate
 
 
+class _WindowsOSError(OSError):
+    winerror: int
+
+
 def _log_cleanup_error(message: str, path: Path, exc: OSError) -> None:
-    if hasattr(exc, "winerror") and exc.winerror in (32, 33):
+    if sys.platform == "win32" and cast(_WindowsOSError, exc).winerror in (32, 33):
         # Windows 上查询持有 mmap 时不能删除，这是延迟回收状态，不是业务异常。
         logger.debug("%s（映射仍被使用，将稍后重试）: %s", message, path)
     else:

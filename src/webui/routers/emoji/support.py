@@ -1,11 +1,11 @@
-import os
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, Set, Tuple
-
+from tempfile import NamedTemporaryFile
+from typing import Set, Tuple
 from PIL import Image
 from sqlmodel import col, select
+import os
+import threading
 
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Images, ImageType
@@ -19,8 +19,8 @@ THUMBNAIL_QUALITY = 80
 EMOJI_REGISTERED_DIR = os.path.join("data", "emoji")
 EMOJI_DIR = EMOJI_REGISTERED_DIR
 
-_thumbnail_locks: Dict[str, threading.Lock] = {}
-_locks_lock = threading.Lock()
+_THUMBNAIL_LOCK_COUNT = 64
+_THUMBNAIL_LOCKS: Tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(_THUMBNAIL_LOCK_COUNT))
 _thumbnail_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="thumbnail")
 _generating_thumbnails: Set[str] = set()
 _generating_lock = threading.Lock()
@@ -42,11 +42,8 @@ def get_generating_thumbnails() -> Set[str]:
 
 
 def _get_thumbnail_lock(file_hash: str) -> threading.Lock:
-    """获取指定文件哈希的锁，用于防止并发生成同一缩略图。"""
-    with _locks_lock:
-        if file_hash not in _thumbnail_locks:
-            _thumbnail_locks[file_hash] = threading.Lock()
-        return _thumbnail_locks[file_hash]
+    """按文件哈希落到固定分段锁，避免为每个表情无界创建锁对象。"""
+    return _THUMBNAIL_LOCKS[hash(file_hash) & (_THUMBNAIL_LOCK_COUNT - 1)]
 
 
 def _background_generate_thumbnail(source_path: str, file_hash: str) -> None:
@@ -81,6 +78,7 @@ def _generate_thumbnail(source_path: str, file_hash: str) -> Path:
         if cache_path.exists():
             return cache_path
 
+        temp_path: Path | None = None
         try:
             with Image.open(source_path) as img:
                 if getattr(img, "n_frames", 1) > 1:
@@ -94,11 +92,18 @@ def _generate_thumbnail(source_path: str, file_hash: str) -> Path:
                     img = img.convert("RGB")
 
                 img.thumbnail(THUMBNAIL_SIZE, Image.Resampling.LANCZOS)
-                img.save(cache_path, "WEBP", quality=THUMBNAIL_QUALITY, method=6)
+                # 读取端以缓存文件存在作为就绪信号，编码完成后再原子发布。
+                with NamedTemporaryFile(dir=cache_path.parent, suffix=".tmp", delete=False) as output:
+                    temp_path = Path(output.name)
+                    img.save(output, "WEBP", quality=THUMBNAIL_QUALITY, method=6)
+                temp_path.replace(cache_path)
                 logger.debug(f"生成缩略图: {file_hash} -> {cache_path}")
         except Exception as e:
-            logger.warning(f"生成缩略图失败 {file_hash}: {e}，将返回原图")
+            logger.warning(f"生成缩略图失败 {file_hash}: {e}")
             raise
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     return cache_path
 

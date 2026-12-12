@@ -182,7 +182,9 @@ export function useMemoryCorrection({
   const [scope, setScope] = useState<MemoryCorrectionScope>('person_profile')
   const [personId, setPersonId] = useState(initialPersonId)
   const [personKeyword, setPersonKeyword] = useState('')
-  const [personLookupMode, setPersonLookupMode] = useState<'id' | 'keyword'>(initialPersonId ? 'id' : 'keyword')
+  const [personLookupMode, setPersonLookupMode] = useState<'id' | 'keyword'>(
+    initialPersonId ? 'id' : 'keyword'
+  )
   const [chatId, setChatId] = useState(initialChatId)
   const [candidateLimit, setCandidateLimitValue] = useState(() =>
     formatCandidateLimit(configuredCandidateLimit)

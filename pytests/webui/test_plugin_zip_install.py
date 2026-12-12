@@ -1,4 +1,5 @@
 from io import BytesIO
+from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
 from fastapi import FastAPI
@@ -38,7 +39,7 @@ def client(tmp_path, monkeypatch):
     return TestClient(app), root
 
 
-def archive(prefix="", manifest_changes=None, extra=None):
+def archive(prefix="", manifest_changes=None, extra=None, plugin_py=None):
     manifest = {
         "manifest_version": 2,
         "id": "example.demo",
@@ -58,7 +59,10 @@ def archive(prefix="", manifest_changes=None, extra=None):
     buffer = BytesIO()
     with ZipFile(buffer, "w") as output:
         output.writestr(prefix + "_manifest.json", json.dumps(manifest))
-        output.writestr(prefix + "plugin.py", "raise RuntimeError('安装时不应执行插件')")
+        output.writestr(
+            prefix + "plugin.py",
+            "raise RuntimeError('安装时不应执行插件')" if plugin_py is None else plugin_py,
+        )
         if extra is not None:
             if isinstance(extra, str) and "\\" in extra:
                 # Windows 的 ZipInfo 构造器会自动替换反斜杠，手动保留以模拟外部 ZIP。
@@ -159,3 +163,93 @@ def test_offline_install_allows_sdk_range_mismatch(client, sdk):
     response = api.post("/install-zip", files={"file": ("plugin.zip", archive(manifest_changes={"sdk": sdk}))})
     assert response.status_code == 200, response.text
     assert json.loads((root / "example_demo" / "_manifest.json").read_text(encoding="utf-8"))["sdk"] == sdk
+
+
+def test_overwrite_false_still_rejects_installed_plugin(client):
+    api, root = client
+    installed = api.post("/install-zip", files={"file": ("plugin.zip", archive())})
+    assert installed.status_code == 200, installed.text
+    plugin_dir = root / "example_demo"
+    (plugin_dir / "legacy.txt").write_text("keep me", encoding="utf-8")
+    original_manifest = (plugin_dir / "_manifest.json").read_bytes()
+
+    response = api.post(
+        "/install-zip",
+        files={"file": ("plugin.zip", archive(manifest_changes={"version": "2.0.0"}, plugin_py="updated = True\n"))},
+        data={"overwrite": "false"},
+    )
+
+    assert response.status_code == 409, response.text
+    assert (plugin_dir / "_manifest.json").read_bytes() == original_manifest
+    assert (plugin_dir / "legacy.txt").read_text(encoding="utf-8") == "keep me"
+    assert json.loads((plugin_dir / "_manifest.json").read_text(encoding="utf-8"))["version"] == "1.0.0"
+
+
+def test_overwrite_true_replaces_installed_plugin(client):
+    api, root = client
+    installed = api.post("/install-zip", files={"file": ("plugin.zip", archive())})
+    assert installed.status_code == 200, installed.text
+    plugin_dir = root / "example_demo"
+    (plugin_dir / "legacy.txt").write_text("old residue", encoding="utf-8")
+    updated_source = "updated = True\n"
+
+    response = api.post(
+        "/install-zip",
+        files={
+            "file": (
+                "plugin.zip",
+                archive(manifest_changes={"version": "2.0.0"}, plugin_py=updated_source),
+            )
+        },
+        data={"overwrite": "true"},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["success"] is True
+    assert body["updated"] is True
+    assert body["plugin_id"] == "example.demo"
+    assert Path(body["path"]).resolve() == plugin_dir.resolve()
+    assert body["message"] == "ZIP 插件 更新成功，请重启麦麦使其生效"
+    manifest = json.loads((plugin_dir / "_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == "2.0.0"
+    assert (plugin_dir / "plugin.py").read_text(encoding="utf-8") == updated_source
+    assert not (plugin_dir / "legacy.txt").exists()
+    assert [path.name for path in root.iterdir() if path.name.startswith(".zip-")] == []
+
+
+def test_overwrite_rename_failure_restores_original_plugin(client, monkeypatch):
+    api, root = client
+    installed = api.post("/install-zip", files={"file": ("plugin.zip", archive())})
+    assert installed.status_code == 200, installed.text
+    plugin_dir = root / "example_demo"
+    (plugin_dir / "legacy.txt").write_text("keep me", encoding="utf-8")
+    original_manifest = (plugin_dir / "_manifest.json").read_bytes()
+    original_plugin = (plugin_dir / "plugin.py").read_bytes()
+    original_rename = Path.rename
+
+    def flaky_rename(self, target):
+        destination = Path(target)
+        if self.name.startswith(".zip-install-") and destination.resolve() == plugin_dir.resolve():
+            raise OSError("simulated rename failure")
+        return original_rename(self, destination)
+
+    monkeypatch.setattr(Path, "rename", flaky_rename)
+
+    with pytest.raises(OSError, match="simulated rename failure"):
+        api.post(
+            "/install-zip",
+            files={
+                "file": (
+                    "plugin.zip",
+                    archive(manifest_changes={"version": "9.9.9"}, plugin_py="updated = True\n"),
+                )
+            },
+            data={"overwrite": "true"},
+        )
+
+    assert plugin_dir.is_dir()
+    assert (plugin_dir / "_manifest.json").read_bytes() == original_manifest
+    assert (plugin_dir / "plugin.py").read_bytes() == original_plugin
+    assert (plugin_dir / "legacy.txt").read_text(encoding="utf-8") == "keep me"
+    assert [path.name for path in root.iterdir() if path.name.startswith(".zip-")] == []

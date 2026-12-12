@@ -146,9 +146,10 @@ def sanitize_generation_diagnostic(value: Any, *, key: str = "") -> Any:
         converted = json.loads(json.dumps(value, ensure_ascii=False, default=str))
         return sanitize_generation_diagnostic(converted, key=key)
     except (TypeError, ValueError):
+        value_type = type(value)
         return {
             "type": "diagnostic_object",
-            "class": f"{value.__class__.__module__}.{value.__class__.__qualname__}",
+            "class": f"{value_type.__module__}.{value_type.__qualname__}",
         }
 
 

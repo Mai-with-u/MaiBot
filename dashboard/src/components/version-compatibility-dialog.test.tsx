@@ -84,9 +84,7 @@ describe('VersionCompatibilityDialog', () => {
   })
 
   it('兼容性接口不可用时不猜测版本结论', async () => {
-    getVersionCompatibilityMock.mockRejectedValue(
-      new Error('当前主程序未提供版本兼容性检查接口')
-    )
+    getVersionCompatibilityMock.mockRejectedValue(new Error('当前主程序未提供版本兼容性检查接口'))
 
     render(<VersionCompatibilityDialog />)
     await act(async () => {

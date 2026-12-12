@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping
 
 import asyncio
 import base64
@@ -66,7 +66,15 @@ class PluginLLMClient(BaseClient):
         self._client_type = client_type
         self.formats = formats or ProviderFormats()
 
-    async def synthesize_speech(self, model: str, text: str, voice_id: str | None) -> SpeechAudio:
+    async def synthesize_speech(
+        self,
+        model: str,
+        text: str,
+        voice_id: str | None,
+        *,
+        extra_params: Mapping[str, Any] | None = None,
+    ) -> SpeechAudio:
+        _ = extra_params
         preset = self.formats.tts.get(model)
         if preset is None:
             raise ValueError(f"{self._client_type} 没有声明语音合成模型 {model}")

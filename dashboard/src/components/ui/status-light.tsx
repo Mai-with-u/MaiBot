@@ -25,7 +25,7 @@ export function StatusLight({
       data-glow={glow && status !== 'off'}
       role={decorative ? undefined : 'img'}
       aria-hidden={decorative || undefined}
-      aria-label={decorative ? undefined : label ?? labels[status]}
+      aria-label={decorative ? undefined : (label ?? labels[status])}
     />
   )
 }

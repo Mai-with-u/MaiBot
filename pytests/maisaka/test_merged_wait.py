@@ -1,14 +1,17 @@
 """统一等待工具的终止、定时续接和回复后控制。"""
 
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 from unittest.mock import AsyncMock, Mock
 
 from jsonschema import ValidationError, validate
 
 import pytest
 
-from src.core.tooling import ToolExecutionResult
+from src.chat.heart_flow.heartFC_utils import CycleDetail
+from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvocation
+from src.llm_models.payload_content.tool_option import ToolCall
+from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.reply import get_tool_spec as reply_spec
 from src.maisaka.builtin_tool.reply import handle_tool as handle_reply
 from src.maisaka.builtin_tool.wait import get_tool_spec as wait_spec
@@ -16,6 +19,21 @@ from src.maisaka.builtin_tool.wait import handle_tool as handle_wait
 from src.maisaka.builtin_tool.wait import resolve_wait_seconds
 from src.maisaka.focus.group_runtime import FocusGroupRuntime
 from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine
+from src.maisaka.runtime import MaisakaHeartFlowChatting
+
+
+def _tool_context(runtime: object) -> BuiltinToolRuntimeContext:
+    return cast(BuiltinToolRuntimeContext, runtime)
+
+
+def _invocation(**kwargs: Any) -> ToolInvocation:
+    return cast(ToolInvocation, SimpleNamespace(**kwargs))
+
+
+def _schema(spec_schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if spec_schema is None:
+        raise AssertionError("工具声明缺少参数 schema")
+    return spec_schema
 
 
 def make_context() -> SimpleNamespace:
@@ -36,7 +54,7 @@ def make_context() -> SimpleNamespace:
 async def test_wait_without_time_ends_but_zero_schedules(seconds: Optional[int]) -> None:
     ctx = make_context()
     arguments = {} if seconds is None else {"seconds": seconds}
-    result = await handle_wait(ctx, SimpleNamespace(arguments=arguments, tool_name="wait", call_id="call"))
+    result = await handle_wait(_tool_context(ctx), _invocation(arguments=arguments, tool_name="wait", call_id="call"))
     assert result.success and result.metadata["pause_execution"]
     if seconds is None:
         ctx.engine._end_planner_no_tool_cycle.assert_called_once()
@@ -53,14 +71,16 @@ def test_invalid_wait_time_is_rejected(arguments: Dict[str, Any]) -> None:
 
 
 def test_wait_schema_only_allows_optional_seconds() -> None:
-    validate({}, wait_spec().parameters_schema)
-    validate({"seconds": 0}, wait_spec().parameters_schema)
+    wait_schema = _schema(wait_spec().parameters_schema)
+    reply_schema = _schema(reply_spec().parameters_schema)
+    validate({}, wait_schema)
+    validate({"seconds": 0}, wait_schema)
     with pytest.raises(ValidationError):
-        validate({"seconds": 1, "until": "2026-11-13T20:00:00+08:00"}, wait_spec().parameters_schema)
-    assert set(wait_spec().parameters_schema["properties"]) == {"seconds"}
-    assert "wait_until" not in reply_spec().parameters_schema["properties"]
+        validate({"seconds": 1, "until": "2026-11-13T20:00:00+08:00"}, wait_schema)
+    assert set(wait_schema["properties"]) == {"seconds"}
+    assert "wait_until" not in reply_schema["properties"]
     with pytest.raises(ValidationError):
-        validate({"until": "2026-11-13T20:00:00+08:00"}, wait_spec().parameters_schema)
+        validate({"until": "2026-11-13T20:00:00+08:00"}, wait_schema)
 
 
 @pytest.mark.asyncio
@@ -76,7 +96,9 @@ async def test_reply_pause_defaults_and_time(
 ) -> None:
     execute = AsyncMock(return_value=ToolExecutionResult(tool_name="reply", success=True))
     monkeypatch.setattr("src.maisaka.builtin_tool.reply.execute_reply", execute)
-    result = await handle_reply(make_context(), SimpleNamespace(arguments=arguments, call_id="reply", tool_name="reply"))
+    result = await handle_reply(
+        _tool_context(make_context()), _invocation(arguments=arguments, call_id="reply", tool_name="reply"),
+    )
     execute.assert_awaited_once()
     assert result.metadata["after_reply"] == expected_action
     assert result.metadata.get("wait_seconds") == expected_seconds
@@ -92,7 +114,9 @@ async def test_reply_pause_defaults_and_time(
 async def test_invalid_reply_control_does_not_send(monkeypatch: pytest.MonkeyPatch, arguments: Dict[str, Any]) -> None:
     execute = AsyncMock()
     monkeypatch.setattr("src.maisaka.builtin_tool.reply.execute_reply", execute)
-    result = await handle_reply(make_context(), SimpleNamespace(arguments=arguments, call_id="reply", tool_name="reply"))
+    result = await handle_reply(
+        _tool_context(make_context()), _invocation(arguments=arguments, call_id="reply", tool_name="reply"),
+    )
     assert not result.success
     execute.assert_not_awaited()
 
@@ -101,9 +125,9 @@ async def test_invalid_reply_control_does_not_send(monkeypatch: pytest.MonkeyPat
 @pytest.mark.parametrize("seconds", [None, 0, 60])
 async def test_focus_wait_controls_group_without_pausing_member(seconds: Optional[int]) -> None:
     ctx = make_context()
-    result = await handle_wait(ctx, SimpleNamespace(
+    result = await handle_wait(_tool_context(ctx), _invocation(
         arguments={} if seconds is None else {"seconds": seconds}, call_id="call", tool_name="wait",
-    ), SimpleNamespace(is_focus=True))
+    ), cast(ToolExecutionContext, SimpleNamespace(is_focus=True)))
     ctx.runtime._enter_counted_wait_state.assert_not_called()
     ctx.engine._end_planner_no_tool_cycle.assert_not_called()
     group = object.__new__(FocusGroupRuntime)
@@ -149,13 +173,17 @@ async def test_ordinary_reply_pause_cancels_later_tools_and_keeps_failures_runni
         _enter_counted_wait_state=Mock(), _enter_stop_state=Mock(), _end_planner_continuation=Mock(),
         is_action_tool_currently_available=lambda _: True, log_prefix="test",
     )
-    engine = MaisakaReasoningEngine(runtime)
+    engine = MaisakaReasoningEngine(cast(MaisakaHeartFlowChatting, runtime))
     engine._turn_passive_replyer = False
     engine._active_logical_turn_id = "turn"
     engine._build_tool_execution_context = Mock()
     engine._build_tool_availability_context = Mock()
     engine._log_tool_call_source = Mock()
-    engine._build_tool_invocation = lambda call, _: SimpleNamespace(tool_name=call.func_name)
+    def build_tool_invocation(tool_call: ToolCall, latest_thought: str) -> ToolInvocation:
+        del latest_thought
+        return cast(ToolInvocation, SimpleNamespace(tool_name=tool_call.func_name))
+
+    engine._build_tool_invocation = build_tool_invocation
     engine._record_tool_execution_effects = AsyncMock()
     engine._append_tool_execution_result = Mock()
     engine._append_tool_post_history_messages = Mock()
@@ -165,8 +193,10 @@ async def test_ordinary_reply_pause_cancels_later_tools_and_keeps_failures_runni
         kwargs["tool_monitor_results"].append({})
 
     engine._append_tool_display_results = display
-    calls = [SimpleNamespace(func_name=name, call_id=name) for name in ("reply", "query_memory")]
-    paused, reason, _, _ = await engine._handle_tool_calls(calls, "test", SimpleNamespace(), CycleRuntimeState())
+    calls = [cast(ToolCall, SimpleNamespace(func_name=name, call_id=name)) for name in ("reply", "query_memory")]
+    paused, reason, _, _ = await engine._handle_tool_calls(
+        calls, "test", cast(CycleDetail, SimpleNamespace()), CycleRuntimeState(),
+    )
     assert paused is success
     assert invoke.await_count == (1 if success else 2)
     if success and seconds is None:
@@ -180,3 +210,92 @@ async def test_ordinary_reply_pause_cancels_later_tools_and_keeps_failures_runni
     else:
         runtime._enter_stop_state.assert_not_called()
         runtime._enter_counted_wait_state.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("seconds", "success", "expected_resets"),
+    [
+        (60, True, []),
+        (0, True, []),
+        (None, True, ["tool:reply"]),
+        (None, False, ["tool:reply", "tool:ping"]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_reply_pause_preserves_consecutive_wait_count_when_timed(
+    seconds: int | None,
+    success: bool,
+    expected_resets: list[str],
+) -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+    from unittest.mock import AsyncMock, Mock
+
+    from src.chat.heart_flow.heartFC_utils import CycleDetail
+    from src.core.tooling import ToolExecutionResult
+    from src.llm_models.payload_content.tool_option import ToolCall
+    from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine
+
+    async def fake_invoke(invocation: Any, _context: Any) -> ToolExecutionResult:
+        if invocation.tool_name == "reply":
+            return ToolExecutionResult(
+                tool_name="reply",
+                success=success,
+                content="ok" if success else "",
+                error_message="" if success else "reply failed",
+                metadata={"after_reply": "wait", "wait_seconds": seconds} if success else {},
+            )
+        return ToolExecutionResult(tool_name=invocation.tool_name, success=True, content="pong")
+
+    reset_mock = Mock()
+    runtime = SimpleNamespace(
+        _tool_registry=SimpleNamespace(
+            list_tools=AsyncMock(return_value=[]),
+            invoke=AsyncMock(side_effect=fake_invoke),
+            get_tool=Mock(return_value=None),
+        ),
+        _reset_consecutive_wait_count=reset_mock,
+        _enter_counted_wait_state=Mock(),
+        _enter_stop_state=Mock(),
+        _end_planner_continuation=Mock(),
+        _update_stage_status=Mock(),
+        is_action_tool_currently_available=Mock(return_value=True),
+        _get_deferred_tool_spec=Mock(return_value=None),
+        chat_history=[],
+        _chat_history=[],
+        session_id="session-1",
+        _session_id="session-1",
+        chat_stream=SimpleNamespace(is_group_session=False, group_id="", user_id="user-1", platform="qq"),
+        log_prefix="[test]",
+        _turn_scheduler=SimpleNamespace(allows_timed_wakeup=True),
+        _state_lock=None,
+    )
+    engine = MaisakaReasoningEngine(cast(Any, runtime))
+    engine._turn_passive_replyer = False
+    engine._log_tool_call_source = Mock()
+    engine._build_tool_invocation = Mock(
+        side_effect=lambda call, _thought="": SimpleNamespace(
+            tool_name=call.func_name,
+            arguments=call.args,
+            call_id=call.call_id,
+        )
+    )
+    engine._block_repeated_tool_call = Mock(return_value=None)
+    engine._record_tool_execution_effects = AsyncMock()
+    engine._append_tool_execution_result = Mock()
+
+    async def fake_append_display(*, tool_monitor_results: list[dict[str, Any]], **_kwargs: Any) -> None:
+        tool_monitor_results.append({})
+
+    engine._append_tool_display_results = AsyncMock(side_effect=fake_append_display)
+    engine._emit_planner_progress = AsyncMock()
+
+    tool_calls = [
+        ToolCall(call_id="call-1", func_name="reply", args={"after_reply": "wait", "wait_seconds": seconds}),
+        ToolCall(call_id="call-2", func_name="ping", args={}),
+    ]
+    cycle_detail = cast(CycleDetail, SimpleNamespace(time_records={}))
+    state = CycleRuntimeState()
+
+    await engine._handle_tool_calls(tool_calls, "", cycle_detail, state)
+    assert [call.args[0] for call in reset_mock.call_args_list] == expected_resets

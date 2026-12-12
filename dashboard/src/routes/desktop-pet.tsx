@@ -26,8 +26,7 @@ export function DesktopPetPage() {
       viewportClassName="max-lg:h-auto max-lg:!overflow-visible max-lg:overscroll-auto"
       scrollbars="vertical"
     >
-      <div className="mx-auto w-full max-w-6xl space-y-4 p-4 sm:p-6">
-        <h1 className="text-2xl font-semibold">{t('observation.pet.statusTitle')}</h1>
+      <div className="mx-auto w-full max-w-6xl p-4 sm:p-6">
         <Board>
           <BoardModule
             code="PET"
@@ -37,11 +36,20 @@ export function DesktopPetPage() {
             className="min-h-[22rem]"
           >
             {statusQuery.isError && (
-              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+              >
                 <p className="text-destructive text-sm">
                   {t('observation.pet.statusLoadFailed', { error: statusQuery.error.message })}
                 </p>
-                <Button type="button" size="sm" variant="outline" onClick={refresh} disabled={statusQuery.isFetching}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={refresh}
+                  disabled={statusQuery.isFetching}
+                >
                   {t('common.retry')}
                 </Button>
               </div>
@@ -49,7 +57,9 @@ export function DesktopPetPage() {
             {status?.enabled && <DesktopPetCardBody status={status} onChanged={refresh} />}
             {!status?.enabled && !statusQuery.isError && (
               <BoardScreen className="items-center justify-center">
-                <p role="status" className="text-muted-foreground text-sm">{t('common.loading')}</p>
+                <p role="status" className="text-muted-foreground text-sm">
+                  {t('common.loading')}
+                </p>
               </BoardScreen>
             )}
           </BoardModule>

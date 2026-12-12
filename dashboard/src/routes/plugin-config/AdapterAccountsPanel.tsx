@@ -19,23 +19,31 @@ function useAdapterAccountsEditor(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return
     let cancelled = false
-    void getBotConfig().then((config) => {
-      const bot = getNestedRecord(config, 'bot')
-      if (!bot) throw new Error('配置中缺少 bot 节')
-      // 只编辑和保存账号字段，避免覆盖昵称等其他基础设置。
-      const initial = { platform: bot.platform, qq_account: bot.qq_account, platforms: bot.platforms }
-      if (!cancelled) {
-        setAccounts(initial)
-        setSavedAccounts(initial)
-      }
-    }).catch((error: unknown) => {
-      if (!cancelled) setError(error instanceof Error ? error.message : '读取平台账号失败')
-    })
-    return () => { cancelled = true }
+    void getBotConfig()
+      .then((config) => {
+        const bot = getNestedRecord(config, 'bot')
+        if (!bot) throw new Error('配置中缺少 bot 节')
+        // 只编辑和保存账号字段，避免覆盖昵称等其他基础设置。
+        const initial = {
+          platform: bot.platform,
+          qq_account: bot.qq_account,
+          platforms: bot.platforms,
+        }
+        if (!cancelled) {
+          setAccounts(initial)
+          setSavedAccounts(initial)
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setError(error instanceof Error ? error.message : '读取平台账号失败')
+      })
+    return () => {
+      cancelled = true
+    }
   }, [enabled])
 
   const updateAccountField = (field: string, value: unknown) => {
-    setAccounts((current) => current ? { ...current, [field]: value } : current)
+    setAccounts((current) => (current ? { ...current, [field]: value } : current))
   }
 
   const saveAccounts = async () => {
@@ -55,7 +63,11 @@ function useAdapterAccountsEditor(enabled: boolean) {
 
   return (
     <div className="space-y-3">
-      {error && <p className="text-destructive text-sm" role="alert">{error}</p>}
+      {error && (
+        <p className="text-destructive text-sm" role="alert">
+          {error}
+        </p>
+      )}
       {accounts ? (
         <>
           <fieldset disabled={saving} className="min-w-0 space-y-3">
@@ -74,7 +86,9 @@ function useAdapterAccountsEditor(enabled: boolean) {
             </Button>
           </div>
         </>
-      ) : !error && <p className="text-muted-foreground text-sm">正在读取平台账号…</p>}
+      ) : (
+        !error && <p className="text-muted-foreground text-sm">正在读取平台账号…</p>
+      )}
     </div>
   )
 }
@@ -103,7 +117,7 @@ export function AdapterAccountsPanel() {
         align="end"
         sideOffset={8}
         aria-label="平台账号"
-        className="w-[min(32rem,calc(100vw-2rem))] max-h-[min(36rem,var(--radix-popover-content-available-height))] overflow-y-auto"
+        className="max-h-[min(36rem,var(--radix-popover-content-available-height))] w-[min(32rem,calc(100vw-2rem))] overflow-y-auto"
       >
         {editor}
       </PopoverContent>

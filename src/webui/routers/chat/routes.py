@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, cast
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -14,12 +14,15 @@ import tomlkit
 
 from src.chat.heart_flow.heartflow_manager import heartflow_manager
 from src.chat.message_receive.chat_manager import chat_manager as core_chat_manager
+from src.common.database.jargon_snapshots import detach_snapshots
 from src.common.database.database import get_db_session
 from src.common.database.database_model import (
     ChatSession,
     Expression,
     HighFrequencyTerm,
     Jargon,
+    JargonEvidenceLink,
+    JargonLearningRecord,
     Messages,
     Individual,
     PersonInfo,
@@ -36,6 +39,8 @@ from src.common.utils.utils_config import (
 from src.config.config import BOT_CONFIG_PATH, config_manager, global_config
 from src.config.config_utils import recursive_parse_item_to_table
 from src.config.official_configs import TalkRuleGroups, TalkRulesItem, get_active_talk_rule_group
+from src.core.chat_pause import chat_pause_state
+from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 from src.platform_io import (
     AdapterIdentity,
     AdapterPolicyManager,
@@ -216,28 +221,28 @@ def _get_latest_messages_by_session(session_ids: List[str]) -> Dict[str, Any]:
     with get_db_session() as session:
         latest_timestamp_subquery = (
             select(
-                Messages.session_id,
-                func.max(Messages.timestamp).label("latest_timestamp"),
+                col(Messages.session_id),
+                func.max(col(Messages.timestamp)).label("latest_timestamp"),
             )
             .where(col(Messages.session_id).in_(session_ids))
-            .group_by(Messages.session_id)
+            .group_by(col(Messages.session_id))
             .subquery()
         )
         statement = (
-            select(
-                Messages.session_id,
-                Messages.group_id,
-                Messages.group_name,
-                Messages.user_id,
-                Messages.user_nickname,
-                Messages.user_cardname,
-                Messages.timestamp,
+            cast(Any, select)(
+                col(Messages.session_id),
+                col(Messages.group_id),
+                col(Messages.group_name),
+                col(Messages.user_id),
+                col(Messages.user_nickname),
+                col(Messages.user_cardname),
+                col(Messages.timestamp),
             )
             .join(
                 latest_timestamp_subquery,
                 and_(
-                    Messages.session_id == latest_timestamp_subquery.c.session_id,
-                    Messages.timestamp == latest_timestamp_subquery.c.latest_timestamp,
+                    col(Messages.session_id) == latest_timestamp_subquery.c.session_id,
+                    col(Messages.timestamp) == latest_timestamp_subquery.c.latest_timestamp,
                 ),
             )
             .order_by(col(Messages.session_id).asc(), col(Messages.id).desc())
@@ -266,9 +271,9 @@ def _get_message_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
 
     with get_db_session() as session:
         statement = (
-            select(Messages.session_id, func.count(Messages.id))
+            select(col(Messages.session_id), func.count(col(Messages.id)))
             .where(col(Messages.session_id).in_(session_ids))
-            .group_by(Messages.session_id)
+            .group_by(col(Messages.session_id))
         )
         return {
             str(session_id): int(count)
@@ -285,9 +290,9 @@ def _get_expression_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
 
     with get_db_session() as session:
         statement = (
-            select(Expression.session_id, func.count(Expression.id))
+            select(col(Expression.session_id), func.count(col(Expression.id)))
             .where(col(Expression.session_id).in_(session_ids))
-            .group_by(Expression.session_id)
+            .group_by(col(Expression.session_id))
         )
         return {
             str(session_id): int(count)
@@ -302,21 +307,25 @@ def _get_jargon_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
     if not session_ids:
         return {}
 
-    session_id_set = set(session_ids)
-    counts = {session_id: 0 for session_id in session_ids}
-    with get_db_session() as session:
-        statement = select(Jargon.session_id_dict).where(col(Jargon.session_id_dict).is_not(None))
-        for raw_session_id_dict in session.exec(statement).all():
-            try:
-                session_counts = json.loads(raw_session_id_dict or "{}")
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(session_counts, dict):
-                continue
-            for session_id in session_counts:
-                if session_id in session_id_set:
-                    counts[session_id] += 1
-    return counts
+    with get_db_session(auto_commit=False) as session:
+        counts = dict(session.exec(select(Jargon.scope_id, func.count()).where(
+            Jargon.scope_kind == "chat", col(Jargon.scope_id).in_(session_ids), col(Jargon.archived).is_(False)
+        ).group_by(Jargon.scope_id)).all())
+        # 每个快照只统计一次总词数；扣除该聊天已分离（包括已归档）的词。
+        for chat, inherited in session.connection().exec_driver_sql("""WITH members AS (
+                SELECT * FROM jargon_snapshot_members WHERE chat IN (SELECT value FROM json_each(?))
+            ), sizes AS (
+                SELECT scope_id,count(*) n FROM jargons WHERE scope_kind='snapshot'
+                AND scope_id IN (SELECT snapshot FROM members) GROUP BY scope_id
+            ), overrides AS (
+                SELECT m.chat,count(*) n FROM jargons j JOIN members m ON m.end_id=(
+                    SELECT min(end_id) FROM jargon_snapshot_members WHERE end_id>=-j.id)
+                WHERE j.id<0 GROUP BY m.chat
+            )
+            SELECT m.chat,s.n-coalesce(o.n,0) FROM members m JOIN sizes s ON m.snapshot=s.scope_id
+            LEFT JOIN overrides o ON o.chat=m.chat""", (json.dumps(session_ids),)):
+            counts[chat] = counts.get(chat, 0) + inherited
+        return counts
 
 
 def _chat_session_to_response(
@@ -473,7 +482,8 @@ def _is_same_learning_target(rule: Dict[str, Any], chat_session: ChatSession) ->
 
 def _format_frequency(value: float) -> str:
     normalized_value = max(0.0, float(value))
-    return f"{normalized_value:.2f}（{normalized_value * 100:.1f}%）"
+    prob = min(1.0, max(0.0, normalized_value)) ** 2
+    return f"{normalized_value:.2f}（查看概率 {prob * 100:.1f}%）"
 
 
 def _talk_rule_to_dict(
@@ -742,7 +752,7 @@ async def _save_chat_talk_frequency_rule(
     """写入当前聊天流的精确查看频率规则，并热重载配置。"""
 
     await asyncio.to_thread(_write_chat_talk_frequency_rule, chat_session, request)
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -802,7 +812,7 @@ async def _delete_chat_talk_frequency_rule(
     """删除当前聊天流的一条精确查看频率规则，并热重载配置。"""
 
     await asyncio.to_thread(_remove_chat_talk_frequency_rule, chat_session, rule_time, active_group)
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -845,8 +855,8 @@ def _get_config_table(config_data: Any, section_name: str) -> Any:
     return config_section
 
 
-async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request: LearningUpdateRequest) -> None:
-    """写入当前聊天流的精确学习规则，并热重载配置。"""
+def _write_chat_learning_rule(chat_session: ChatSession, kind: str, request: LearningUpdateRequest) -> str:
+    """在线程池中写入当前聊天流的精确学习规则，返回需要热重载的配置节名。"""
 
     learning_config_map = {
         "expression": ("expression", "learning_list"),
@@ -894,17 +904,23 @@ async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request
 
     config_section[field_name] = rules
     save_toml_with_format(config_data, str(config_path))
+    return section_name
 
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=[section_name]):
+
+async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request: LearningUpdateRequest) -> None:
+    """写入当前聊天流的精确学习规则，并热重载配置。"""
+
+    section_name = await asyncio.to_thread(_write_chat_learning_rule, chat_session, kind, request)
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=[section_name])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
-async def _save_chat_prompt_rule(
+def _write_chat_prompt_rule(
     chat_session: ChatSession,
     prompt_index: Optional[int],
     request: ChatPromptUpdateRequest,
 ) -> None:
-    """新增或更新当前聊天流的一条专属 Prompt，并热重载配置。"""
+    """在线程池中新增或更新当前聊天流的一条专属 Prompt。"""
 
     config_path = BOT_CONFIG_PATH
     if not config_path.exists():
@@ -952,12 +968,21 @@ async def _save_chat_prompt_rule(
     reply_style_config["chat_prompts"] = prompts
     save_toml_with_format(config_data, str(config_path))
 
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"]):
+
+async def _save_chat_prompt_rule(
+    chat_session: ChatSession,
+    prompt_index: Optional[int],
+    request: ChatPromptUpdateRequest,
+) -> None:
+    """新增或更新当前聊天流的一条专属 Prompt，并热重载配置。"""
+
+    await asyncio.to_thread(_write_chat_prompt_rule, chat_session, prompt_index, request)
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
-async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int) -> None:
-    """删除当前聊天流的一条专属 Prompt，并热重载配置。"""
+def _remove_chat_prompt_rule(chat_session: ChatSession, prompt_index: int) -> None:
+    """在线程池中删除当前聊天流的一条专属 Prompt。"""
 
     config_path = BOT_CONFIG_PATH
     if not config_path.exists():
@@ -988,7 +1013,12 @@ async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int)
     reply_style_config["chat_prompts"] = prompts
     save_toml_with_format(config_data, str(config_path))
 
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"]):
+
+async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int) -> None:
+    """删除当前聊天流的一条专属 Prompt，并热重载配置。"""
+
+    await asyncio.to_thread(_remove_chat_prompt_rule, chat_session, prompt_index)
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -1184,40 +1214,20 @@ def _delete_rows_by_text_field(session: Any, model: Any, field_name: str, sessio
 
 
 def _delete_or_unlink_jargons(session: Any, session_id: str) -> Dict[str, int]:
-    """清理黑话中的聊天流关联；仅剩当前聊天流时删除整条黑话。"""
-
-    deleted = 0
-    unlinked = 0
-    removed_refs = 0
-    candidate_statement = select(Jargon).where(func.instr(col(Jargon.session_id_dict), f'"{session_id}"') > 0)
-    candidates = session.exec(candidate_statement).all()
-    for jargon in candidates:
-        try:
-            session_counts = json.loads(jargon.session_id_dict or "{}")
-        except json.JSONDecodeError:
-            logger.warning(f"跳过无法解析 session_id_dict 的黑话记录: jargon_id={jargon.id}")
-            continue
-        if not isinstance(session_counts, dict) or session_id not in session_counts:
-            continue
-
-        removed_count = int(session_counts.pop(session_id, 0) or 0)
-        removed_refs += 1
-        if not session_counts and not jargon.is_global:
-            session.delete(jargon)
-            deleted += 1
-            continue
-
-        jargon.session_id_dict = json.dumps(session_counts, ensure_ascii=False)
-        if removed_count > 0:
-            jargon.count = max(0, int(jargon.count or 0) - removed_count)
-        session.add(jargon)
-        unlinked += 1
-
-    return {
-        "deleted": deleted,
-        "unlinked": unlinked,
-        "removed_refs": removed_refs,
-    }
+    """删除聊天时清理可确定来源的原始素材，保留其他作用域的释义及推断进度。"""
+    evidence = select(col(JargonLearningRecord.id)).where(col(JargonLearningRecord.session_id) == session_id)
+    removed_links = session.exec(delete(JargonEvidenceLink).where(col(JargonEvidenceLink.record_id).in_(evidence)))
+    detach_snapshots(session.connection(), [session_id])
+    removed_records = session.exec(
+        delete(JargonLearningRecord).where(col(JargonLearningRecord.session_id) == session_id)
+    )
+    rows = session.exec(select(Jargon).where(
+        Jargon.scope_kind == "chat", Jargon.scope_id == session_id, col(Jargon.archived).is_(False)
+    )).all()
+    for row in rows:
+        row.archived = True
+        row.revision += 1
+    return {"deleted": len(rows), "unlinked": removed_records.rowcount, "removed_refs": removed_links.rowcount}
 
 
 def _release_deleted_chat_runtime(session_id: str) -> None:
@@ -1337,14 +1347,18 @@ def search_config_targets(
                 statement = statement.where(ChatSession.platform == platform)
             if search:
                 statement = statement.where(col(ChatSession.group_name).contains(search) | col(ChatSession.group_id).contains(search))
-            statement = statement.group_by(ChatSession.platform, ChatSession.group_id).order_by(ChatSession.platform, ChatSession.group_id).limit(limit)
+            statement = statement.group_by(col(ChatSession.platform), col(ChatSession.group_id)).order_by(
+                col(ChatSession.platform), col(ChatSession.group_id)
+            ).limit(limit)
         else:
             statement = select(PersonInfo.platform, PersonInfo.user_id, func.max(PersonInfo.user_nickname))
             if platform:
                 statement = statement.where(PersonInfo.platform == platform)
             if search:
                 statement = statement.where(col(PersonInfo.user_nickname).contains(search) | col(PersonInfo.person_name).contains(search) | col(PersonInfo.user_id).contains(search))
-            statement = statement.group_by(PersonInfo.platform, PersonInfo.user_id).order_by(PersonInfo.platform, PersonInfo.user_id).limit(limit)
+            statement = statement.group_by(col(PersonInfo.platform), col(PersonInfo.user_id)).order_by(
+                col(PersonInfo.platform), col(PersonInfo.user_id)
+            ).limit(limit)
         targets = [{"platform": p, "type": target_type, "id": identity, "name": name or identity}
                    for p, identity, name in session.exec(statement).all()]
     return {"success": True, "targets": targets}
@@ -1358,7 +1372,9 @@ def get_persons_by_platform(
 ) -> Dict[str, object]:
     """获取指定平台的用户列表。"""
     try:
-        statement = select(PersonInfo).join(Individual, PersonInfo.individual_id == Individual.individual_id).where(col(PersonInfo.platform) == platform)
+        statement = select(PersonInfo).join(
+            Individual, col(PersonInfo.individual_id) == col(Individual.individual_id)
+        ).where(col(PersonInfo.platform) == platform)
         if search:
             statement = statement.where(
                 (col(Individual.display_name).contains(search))
@@ -1502,6 +1518,44 @@ def get_chat_session_detail(session_id: str) -> Dict[str, object]:
     return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
 
 
+@router.get("/sessions/{session_id}/scheduling")
+async def get_chat_scheduling_status(session_id: str) -> Dict[str, object]:
+    """获取观察页所选聊天流的调度快照。"""
+    return await run_on_main_loop(_read_chat_scheduling_status(session_id))
+
+
+async def _read_chat_scheduling_status(session_id: str) -> Dict[str, object]:
+    session = core_chat_manager.get_session_by_session_id(session_id)
+    if session is None:
+        session = await asyncio.to_thread(core_chat_manager.get_existing_session_by_session_id, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="聊天流不存在")
+
+    is_group = session.is_group_session
+    configured = ChatConfigUtils.get_talk_value(session_id, is_group_chat=is_group)
+    runtime = heartflow_manager.heartflow_chat_list.get(session_id)
+    mode = "group" if is_group else "private"
+    effective = None
+    adjustment = None
+    group_status = None
+    if runtime is not None and runtime._running:
+        effective = runtime._get_effective_reply_frequency()
+        scheduler = runtime._message_turn_scheduler
+        if runtime._focus_group is not None:
+            mode = "focus"
+        elif isinstance(scheduler, GroupTurnScheduler):
+            adjustment = runtime._talk_frequency_adjust
+            group_status = scheduler.monitor_status(effective)
+    return {
+        "mode": mode,
+        "configured_frequency": configured,
+        "effective_frequency": effective,
+        "adjustment": adjustment,
+        "paused": chat_pause_state.is_paused(session_id, is_group),
+        "group_status": group_status,
+    }
+
+
 @router.delete("/sessions/{session_id}")
 def delete_chat_session(session_id: str) -> Dict[str, object]:
     """删除聊天流及所有与该 session_id 直接关联的数据。"""
@@ -1546,7 +1600,7 @@ async def update_private_reply_pause(
     """切换当前私聊的暂停回复开关，或恢复跟随全局。"""
     chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await asyncio.to_thread(_write_private_reply_pause, chat_session, request.paused)
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
     return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
@@ -1559,20 +1613,9 @@ async def update_chat_session_learning(
 ) -> Dict[str, object]:
     """为当前聊天流新增或更新一条精确学习配置。"""
 
-    normalized_session_id = str(session_id or "").strip()
-    if not normalized_session_id:
-        raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
-
-    with get_db_session() as session:
-        chat_session = session.exec(
-            select(ChatSession).where(col(ChatSession.session_id) == normalized_session_id)
-        ).first()
-
-    if chat_session is None:
-        raise HTTPException(status_code=404, detail=f"聊天流不存在: {normalized_session_id}")
-
+    chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await _save_chat_learning_rule(chat_session, kind, request)
-    return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
+    return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
 
 @router.put("/sessions/{session_id}/prompts")
@@ -1583,20 +1626,9 @@ async def upsert_chat_session_prompt(
 ) -> Dict[str, object]:
     """为当前聊天流新增或更新一条专属 Prompt。"""
 
-    normalized_session_id = str(session_id or "").strip()
-    if not normalized_session_id:
-        raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
-
-    with get_db_session() as session:
-        chat_session = session.exec(
-            select(ChatSession).where(col(ChatSession.session_id) == normalized_session_id)
-        ).first()
-
-    if chat_session is None:
-        raise HTTPException(status_code=404, detail=f"聊天流不存在: {normalized_session_id}")
-
+    chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await _save_chat_prompt_rule(chat_session, index, request)
-    return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
+    return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
 
 @router.put("/sessions/{session_id}/adapters/policy")
@@ -1757,20 +1789,9 @@ def update_adapter_plugin_policy(
 async def delete_chat_session_prompt(session_id: str, index: int) -> Dict[str, object]:
     """删除当前聊天流的一条专属 Prompt。"""
 
-    normalized_session_id = str(session_id or "").strip()
-    if not normalized_session_id:
-        raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
-
-    with get_db_session() as session:
-        chat_session = session.exec(
-            select(ChatSession).where(col(ChatSession.session_id) == normalized_session_id)
-        ).first()
-
-    if chat_session is None:
-        raise HTTPException(status_code=404, detail=f"聊天流不存在: {normalized_session_id}")
-
+    chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await _delete_chat_prompt_rule(chat_session, index)
-    return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
+    return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
 
 @router.delete("/history")

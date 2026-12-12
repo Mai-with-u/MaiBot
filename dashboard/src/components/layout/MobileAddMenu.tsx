@@ -7,7 +7,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { cn } from '@/lib/utils'
-import { MOBILE_GLASS_CLASS } from './mobile-glass'
+import { MOBILE_GLASS_CLASS, MOBILE_GLASS_MENU_CLASS } from './mobile-glass'
 
 export interface MobileAddMenuItem {
   label: string
@@ -30,7 +30,7 @@ export function MobileAddMenu({ label, items }: MobileAddMenuProps) {
           aria-label={label}
           data-mobile-header-button="true"
           className={cn(
-            'text-foreground flex h-11 w-11 items-center justify-center rounded-full data-[state=open]:rotate-45 transition-transform',
+            'text-foreground flex h-11 w-11 items-center justify-center rounded-full transition-transform data-[state=open]:rotate-45',
             MOBILE_GLASS_CLASS
           )}
         >
@@ -41,7 +41,7 @@ export function MobileAddMenu({ label, items }: MobileAddMenuProps) {
         align="end"
         sideOffset={8}
         data-mobile-add-menu="true"
-        className={cn('w-60 rounded-3xl border-0 p-1.5', MOBILE_GLASS_CLASS)}
+        className={cn('w-60 rounded-3xl border-0 p-1.5', MOBILE_GLASS_MENU_CLASS)}
       >
         {items.map((item) => (
           <DropdownMenuItem

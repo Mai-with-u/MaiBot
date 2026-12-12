@@ -1,10 +1,9 @@
-{extra_info_block}{expression_habits_block}
-
 あなたはグループでチャットしています。以下はグループで交わされている内容です。
 {bot_name}(あなた) と表示された発言はあなた自身の発言なので、区別してください:
-{time_block}
 {dialogue_prompt}
 
+{time_block}
+{extra_info_block}{expression_habits_block}
 {reply_target_block}
 {planner_reasoning}
 {reply_guidance}

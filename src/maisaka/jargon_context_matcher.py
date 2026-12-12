@@ -1,12 +1,13 @@
 """基于当前上下文的黑话机械匹配。"""
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Sequence
 
 from sqlmodel import col, select
 
-import json
+import ahocorasick_rs
 import re
 import threading
 import time
@@ -14,8 +15,11 @@ import time
 from src.common.data_models.message_component_data_model import TextComponent
 from src.common.database.database import get_db_session
 from src.common.database.database_model import HighFrequencyTerm, Jargon
+from src.common.database.jargon_snapshots import read_jargons
+from src.common.database.jargon_scope_transfers import stored_jargon_members
 from src.common.logger import get_logger
 from src.common.utils.utils_config import JargonConfigUtils
+from src.services.jargon_scope_service import effective_scope_ids
 from src.chat.utils.utils import is_bot_self
 from src.maisaka.context.messages import LLMContextMessage, ReferenceMessage, ReferenceMessageType, SessionBackedMessage
 
@@ -23,6 +27,9 @@ logger = get_logger("maisaka_jargon_context")
 
 MAX_JARGON_REFERENCE_MATCHES = 10
 _HIGH_FREQUENCY_TERM_TTL_SECONDS = 60.0
+_HIGH_FREQUENCY_TERM_CACHE_MAX = 256
+_JARGON_AUTOMATON_TTL_SECONDS = 60.0
+_JARGON_AUTOMATON_CACHE_MAX = 64
 _PLANNER_MESSAGE_PREFIX_RE = re.compile(r"^<message\b[^>]*>\s*", re.IGNORECASE)
 _JARGON_REFERENCE_ITEM_RE = re.compile(r"^\s*(?:\d+\.\s*)?(?P<content>.+?)：")
 _JARGON_REFERENCE_HEADER = "以下释义来自当前上下文中部分词汇的猜测含义，仅作理解聊天语境的参考，不一定为真，需要根据情景理解："
@@ -34,8 +41,6 @@ class _JargonCandidate:
     content: str
     meaning: str
     count: int
-    is_global: bool
-    session_id_dict: str
 
 
 @dataclass(slots=True)
@@ -61,8 +66,21 @@ class _HighFrequencyTermSummary:
 
 # 高频词是慢变量，而每个规划轮次都会读取一次，因此按会话做短 TTL 缓存，
 # 并用锁保护缓存字典，避免缓存被其他线程访问时出现并发写入。
-_high_frequency_terms_cache: dict[str, tuple[float, dict[str, _HighFrequencyTermSummary]]] = {}
+_high_frequency_terms_cache: OrderedDict[str, tuple[float, dict[str, _HighFrequencyTermSummary]]] = OrderedDict()
 _high_frequency_terms_lock = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledJargonScope:
+    """一个作用域上已编译的自动机，以及与模式下标对齐的黑话元数据。"""
+
+    automaton: ahocorasick_rs.AhoCorasick | None
+    candidates: tuple[_JargonCandidate, ...]
+
+
+# 黑话表按作用域短 TTL 复用，避免每轮重新编译自动机。
+_jargon_automaton_cache: OrderedDict[str, tuple[float, _CompiledJargonScope]] = OrderedDict()
+_jargon_automaton_lock = threading.Lock()
 
 
 def build_jargon_reference_message(
@@ -135,43 +153,47 @@ def match_jargons_for_context(
     if not user_texts:
         return []
 
-    candidates = _load_scoped_jargon_candidates(session_id)
-    if not candidates:
+    compiled = _load_compiled_jargon_scope(session_id)
+    if compiled is None or compiled.automaton is None:
         return []
 
     high_frequency_terms = _load_high_frequency_terms(session_id)
+    haystack, spans = _build_match_haystack(user_texts)
+    if not haystack:
+        return []
+
     matches_by_content: dict[str, _JargonMatch] = {}
-    for message_index, text in enumerate(user_texts):
-        normalized_text = _normalize_match_text(text)
-        if not normalized_text:
+    first_message_by_pattern: dict[int, int] = {}
+    for pattern_index, start, end in compiled.automaton.find_matches_as_indexes(haystack, overlapping=True):
+        message_index = _message_index_for_span(spans, start, end)
+        if message_index is None:
             continue
+        previous = first_message_by_pattern.get(pattern_index)
+        if previous is None or message_index < previous:
+            first_message_by_pattern[pattern_index] = message_index
 
-        for candidate in candidates:
-            content_key = _normalize_match_text(candidate.content)
-            if not content_key or content_key in matches_by_content:
-                continue
-            if not _contains_mechanical_match(normalized_text, content_key):
-                continue
-
-            high_frequency_term = high_frequency_terms.get(content_key)
-            high_frequency_rank = high_frequency_term.rank if high_frequency_term else 0
-            high_frequency_count = high_frequency_term.occurrence_count if high_frequency_term else 0
-            matches_by_content[content_key] = _JargonMatch(
-                content=candidate.content,
-                meaning=candidate.meaning,
-                score=_calculate_match_score(
-                    candidate_count=candidate.count,
-                    first_message_index=message_index,
-                    high_frequency_rank=high_frequency_rank,
-                    high_frequency_count=high_frequency_count,
-                    hit_high_frequency=high_frequency_term is not None,
-                ),
+    for pattern_index, message_index in first_message_by_pattern.items():
+        candidate = compiled.candidates[pattern_index]
+        content_key = _normalize_match_text(candidate.content)
+        high_frequency_term = high_frequency_terms.get(content_key)
+        high_frequency_rank = high_frequency_term.rank if high_frequency_term else 0
+        high_frequency_count = high_frequency_term.occurrence_count if high_frequency_term else 0
+        matches_by_content[content_key] = _JargonMatch(
+            content=candidate.content,
+            meaning=candidate.meaning,
+            score=_calculate_match_score(
+                candidate_count=candidate.count,
                 first_message_index=message_index,
-                jargon_count=candidate.count,
-                high_frequency_term=high_frequency_term.term if high_frequency_term else "",
                 high_frequency_rank=high_frequency_rank,
                 high_frequency_count=high_frequency_count,
-            )
+                hit_high_frequency=high_frequency_term is not None,
+            ),
+            first_message_index=message_index,
+            jargon_count=candidate.count,
+            high_frequency_term=high_frequency_term.term if high_frequency_term else "",
+            high_frequency_rank=high_frequency_rank,
+            high_frequency_count=high_frequency_count,
+        )
 
     return sorted(
         matches_by_content.values(),
@@ -185,35 +207,107 @@ def match_jargons_for_context(
 
 
 def _load_scoped_jargon_candidates(session_id: str) -> list[_JargonCandidate]:
-    related_session_ids, _ = JargonConfigUtils.resolve_jargon_group_scope(session_id)
     candidates: list[_JargonCandidate] = []
 
     with get_db_session(auto_commit=False) as session:
+        groups = [group for group, _ in stored_jargon_members(session.connection(), session_id)]
+        version = Jargon if groups else read_jargons(chats=[session_id])
         records = session.exec(
-            select(Jargon)
-            .where(col(Jargon.is_jargon).is_(True))
-            .where(col(Jargon.meaning) != "")
-            .order_by(col(Jargon.count).desc(), col(Jargon.id).desc())
+            select(version.content, version.meaning, version.count)
+            .where(col(version.id).in_(effective_scope_ids(session_id, groups)))
+            .where(col(version.is_jargon).is_(True))
+            .where(col(version.meaning) != "")
+            .order_by(col(version.count).desc(), col(version.id).desc())
         ).all()
 
     for record in records:
-        content = str(record.content or "").strip()
-        meaning = str(record.meaning or "").strip()
+        content_value, meaning_value, count_value = record
+        content = str(content_value or "").strip()
+        meaning = str(meaning_value or "").strip()
         if not content or not meaning:
-            continue
-        if not record.is_global and not _jargon_in_scope(str(record.session_id_dict or "{}"), related_session_ids):
             continue
         candidates.append(
             _JargonCandidate(
                 content=content,
                 meaning=meaning,
-                count=int(record.count or 0),
-                is_global=bool(record.is_global),
-                session_id_dict=str(record.session_id_dict or "{}"),
+                count=int(count_value or 0),
             )
         )
 
     return candidates
+
+
+def _compile_jargon_scope(candidates: Sequence[_JargonCandidate]) -> _CompiledJargonScope:
+    """把归一化后的黑话编译成一次扫描用的自动机。重复词保留计数更高的第一条。"""
+
+    patterns: list[str] = []
+    compiled_candidates: list[_JargonCandidate] = []
+    seen_keys: set[str] = set()
+    for candidate in candidates:
+        content_key = _normalize_match_text(candidate.content)
+        if not content_key or content_key in seen_keys:
+            continue
+        seen_keys.add(content_key)
+        patterns.append(content_key)
+        compiled_candidates.append(candidate)
+    if not patterns:
+        return _CompiledJargonScope(automaton=None, candidates=())
+    automaton = ahocorasick_rs.AhoCorasick(patterns, matchkind=ahocorasick_rs.MATCHKIND_STANDARD)
+    return _CompiledJargonScope(automaton=automaton, candidates=tuple(compiled_candidates))
+
+
+def _jargon_scope_cache_key(session_id: str) -> str:
+    return str(session_id or "").strip()
+
+
+def _load_compiled_jargon_scope(session_id: str) -> _CompiledJargonScope | None:
+    """按会话缓存已编译自动机；TTL 内不再读库、不再重编译。"""
+
+    cache_key = _jargon_scope_cache_key(session_id)
+    if not cache_key:
+        return None
+
+    now = time.monotonic()
+    with _jargon_automaton_lock:
+        cached = _jargon_automaton_cache.get(cache_key)
+        if cached is not None and now - cached[0] < _JARGON_AUTOMATON_TTL_SECONDS:
+            _jargon_automaton_cache.move_to_end(cache_key)
+            return cached[1]
+
+    compiled = _compile_jargon_scope(_load_scoped_jargon_candidates(cache_key))
+    with _jargon_automaton_lock:
+        _jargon_automaton_cache[cache_key] = (now, compiled)
+        _jargon_automaton_cache.move_to_end(cache_key)
+        while len(_jargon_automaton_cache) > _JARGON_AUTOMATON_CACHE_MAX:
+            _jargon_automaton_cache.popitem(last=False)
+    return compiled
+
+
+def _build_match_haystack(user_texts: Sequence[str]) -> tuple[str, list[tuple[int, int, int]]]:
+    """把各条消息归一化后用换行拼成一次扫描文本。归一化结果不含换行，匹配不会跨消息。"""
+
+    parts: list[str] = []
+    spans: list[tuple[int, int, int]] = []
+    cursor = 0
+    for message_index, text in enumerate(user_texts):
+        normalized_text = _normalize_match_text(text)
+        if not normalized_text:
+            continue
+        parts.append(normalized_text)
+        spans.append((cursor, cursor + len(normalized_text), message_index))
+        cursor += len(normalized_text) + 1
+    return "\n".join(parts), spans
+
+
+def _message_index_for_span(
+    spans: Sequence[tuple[int, int, int]],
+    start: int,
+    end: int,
+) -> int | None:
+    for span_start, span_end, message_index in spans:
+        if span_start <= start < span_end and end <= span_end:
+            return message_index
+    return None
 
 
 def _load_high_frequency_terms(session_id: str) -> dict[str, _HighFrequencyTermSummary]:
@@ -230,6 +324,7 @@ def _load_high_frequency_terms(session_id: str) -> dict[str, _HighFrequencyTermS
     with _high_frequency_terms_lock:
         cached = _high_frequency_terms_cache.get(normalized_session_id)
         if cached is not None and now - cached[0] < _HIGH_FREQUENCY_TERM_TTL_SECONDS:
+            _high_frequency_terms_cache.move_to_end(normalized_session_id)
             return cached[1]
 
     with get_db_session(auto_commit=False) as session:
@@ -254,6 +349,9 @@ def _load_high_frequency_terms(session_id: str) -> dict[str, _HighFrequencyTermS
     with _high_frequency_terms_lock:
         _prune_high_frequency_terms_cache_locked(now)
         _high_frequency_terms_cache[normalized_session_id] = (now, terms_by_key)
+        _high_frequency_terms_cache.move_to_end(normalized_session_id)
+        while len(_high_frequency_terms_cache) > _HIGH_FREQUENCY_TERM_CACHE_MAX:
+            _high_frequency_terms_cache.popitem(last=False)
     return terms_by_key
 
 
@@ -284,17 +382,6 @@ def _extract_jargon_reference_content_from_line(line: str) -> str:
     normalized_line = re.sub(r"^\s*\d+\.\s*", "", str(line or "").strip(), count=1)
     match = _JARGON_REFERENCE_ITEM_RE.match(normalized_line)
     return match.group("content").strip() if match else ""
-
-
-def _jargon_in_scope(session_id_dict: str, related_session_ids: set[str]) -> bool:
-    try:
-        parsed_session_counts = json.loads(session_id_dict) if session_id_dict else {}
-    except (json.JSONDecodeError, TypeError) as exc:
-        logger.warning(f"解析黑话 session_id_dict 失败，已跳过该条黑话: {exc}")
-        return False
-    if not isinstance(parsed_session_counts, dict):
-        return False
-    return bool(related_session_ids.intersection(str(session_id) for session_id in parsed_session_counts))
 
 
 def _extract_other_user_texts(context_messages: Sequence[LLMContextMessage]) -> list[str]:
@@ -340,10 +427,6 @@ def _extract_text_from_message(message: SessionBackedMessage) -> str:
 
 def _normalize_match_text(text: object) -> str:
     return " ".join(str(text or "").strip().lower().split())
-
-
-def _contains_mechanical_match(normalized_text: str, normalized_term: str) -> bool:
-    return normalized_term in normalized_text
 
 
 def _calculate_match_score(

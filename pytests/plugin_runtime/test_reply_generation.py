@@ -1,8 +1,10 @@
 """插件可复用真正的 Replyer 写作，生成结果不会作为聊天消息发送。"""
 
-from maibot_sdk.context import PluginContext
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
+
+from maibot_sdk.context import PluginContext
 
 import pytest
 
@@ -85,7 +87,7 @@ async def test_unknown_stream_does_not_create_session(generation, monkeypatch):
         "stream_id": "missing", "reference": "材料",
     })
     assert not result["success"] and "未找到" in result["error"]
-    heartflow_manager.get_or_create_heartflow_chat.assert_not_called()
+    cast(AsyncMock, heartflow_manager.get_or_create_heartflow_chat).assert_not_called()
     generation.factory.assert_not_called()
 
 

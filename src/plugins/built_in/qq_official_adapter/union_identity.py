@@ -1,5 +1,6 @@
 """官方确认的 Union 身份、场景 OpenID 和历史 QQ 号；与消息指纹推断分开保存。"""
 
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -10,6 +11,10 @@ import time
 
 
 UNION_IDENTITIES_FILE = "union_user_ids.json"
+UNION_SAVE_DEBOUNCE_SEC = 1.0
+MAX_UNION_BINDINGS = 100_000
+_BindingKey = Tuple[str, str, str]
+_ScopeKey = Tuple[str, str]
 
 
 @dataclass
@@ -25,26 +30,91 @@ class UnionBinding:
 
 class UnionIdentities:
     def __init__(self, bindings: Optional[List[UnionBinding]] = None) -> None:
-        self.bindings: Dict[Tuple[str, str, str], UnionBinding] = {}
-        for binding in bindings or []:
-            if not binding.app_id or not binding.openid or not binding.union_openid:
-                raise ValueError("Union 身份缺少应用、OpenID 或 union_openid")
-            if binding.qq_id and (not binding.qq_id.isascii() or not binding.qq_id.isdecimal()):
-                raise ValueError("Union 身份的历史 QQ 号必须为数字")
-            if binding.qq_source not in {"", "manual", "silent"}:
-                raise ValueError("未知 QQ 号关联来源")
-            if bool(binding.qq_id) != bool(binding.qq_source):
-                raise ValueError("QQ 号与关联来源必须同时提供")
+        self.bindings: Dict[_BindingKey, UnionBinding] = {}
+        self._user_maps: Dict[_ScopeKey, Dict[str, str]] = {}
+        self._reverse_maps: Dict[_ScopeKey, Dict[str, str]] = {}
+        self._order: OrderedDict[_BindingKey, None] = OrderedDict()
+        for binding in sorted(bindings or [], key=lambda row: row.observed_at):
+            self._validate_binding(binding)
             key = (binding.app_id, binding.group_openid, binding.openid)
             if key in self.bindings:
                 raise ValueError("Union 身份记录重复")
-            self.bindings[key] = binding
-        self._user_maps: Dict[Tuple[str, str], Dict[str, str]] = {}
-        self._reverse_maps: Dict[Tuple[str, str], Dict[str, str]] = {}
-        for row in sorted(self.bindings.values(), key=lambda row: row.observed_at):
-            scope = (row.app_id, row.group_openid)
-            self._user_maps.setdefault(scope, {})[row.openid] = row.union_openid
-            self._reverse_maps.setdefault(scope, {})[row.union_openid] = row.openid
+            self._put(binding, copy_scope=False)
+
+    @staticmethod
+    def _validate_binding(binding: UnionBinding) -> None:
+        if not binding.app_id or not binding.openid or not binding.union_openid:
+            raise ValueError("Union 身份缺少应用、OpenID 或 union_openid")
+        if binding.qq_id and (not binding.qq_id.isascii() or not binding.qq_id.isdecimal()):
+            raise ValueError("Union 身份的历史 QQ 号必须为数字")
+        if binding.qq_source not in {"", "manual", "silent"}:
+            raise ValueError("未知 QQ 号关联来源")
+        if bool(binding.qq_id) != bool(binding.qq_source):
+            raise ValueError("QQ 号与关联来源必须同时提供")
+
+    def _clone(self) -> "UnionIdentities":
+        clone = UnionIdentities.__new__(UnionIdentities)
+        clone.bindings = dict(self.bindings)
+        clone._user_maps = dict(self._user_maps)
+        clone._reverse_maps = dict(self._reverse_maps)
+        clone._order = OrderedDict(self._order)
+        return clone
+
+    def _scope_map(
+        self, maps: Dict[_ScopeKey, Dict[str, str]], scope: _ScopeKey, *, copy_scope: bool,
+    ) -> Dict[str, str]:
+        current = maps.get(scope)
+        if current is None:
+            copied: Dict[str, str] = {}
+            maps[scope] = copied
+            return copied
+        if not copy_scope:
+            return current
+        copied = dict(current)
+        maps[scope] = copied
+        return copied
+
+    def _put(self, binding: UnionBinding, *, copy_scope: bool) -> None:
+        key = (binding.app_id, binding.group_openid, binding.openid)
+        scope = (binding.app_id, binding.group_openid)
+        self.bindings[key] = binding
+        user_map = self._scope_map(self._user_maps, scope, copy_scope=copy_scope)
+        user_map[binding.openid] = binding.union_openid
+        reverse = self._scope_map(self._reverse_maps, scope, copy_scope=copy_scope)
+        current_openid = reverse.get(binding.union_openid)
+        if current_openid is None or current_openid == binding.openid:
+            reverse[binding.union_openid] = binding.openid
+        else:
+            current = self.bindings.get((binding.app_id, binding.group_openid, current_openid))
+            if current is None or binding.observed_at >= current.observed_at:
+                reverse[binding.union_openid] = binding.openid
+        self._order[key] = None
+        self._order.move_to_end(key)
+        self._evict(copy_scope=copy_scope)
+
+    def _remove(self, key: _BindingKey, *, copy_scope: bool) -> None:
+        binding = self.bindings.pop(key)
+        self._order.pop(key, None)
+        scope = (binding.app_id, binding.group_openid)
+        user_map = self._scope_map(self._user_maps, scope, copy_scope=copy_scope)
+        if user_map.get(binding.openid) == binding.union_openid:
+            user_map.pop(binding.openid, None)
+        reverse = self._scope_map(self._reverse_maps, scope, copy_scope=copy_scope)
+        if reverse.get(binding.union_openid) != binding.openid:
+            return
+        reverse.pop(binding.union_openid, None)
+        replacement: Optional[UnionBinding] = None
+        for row in self.bindings.values():
+            if (row.app_id, row.group_openid) == scope and row.union_openid == binding.union_openid:
+                if replacement is None or row.observed_at >= replacement.observed_at:
+                    replacement = row
+        if replacement is not None:
+            reverse[binding.union_openid] = replacement.openid
+
+    def _evict(self, *, copy_scope: bool) -> None:
+        while len(self.bindings) > MAX_UNION_BINDINGS:
+            key, _marker = self._order.popitem(last=False)
+            self._remove(key, copy_scope=copy_scope)
 
     @classmethod
     def load(cls, path: Path) -> "UnionIdentities":
@@ -77,9 +147,10 @@ class UnionIdentities:
                                existing.observed_at if existing is not None else time.time())
         if existing is not None and qq_id is None:
             binding = replace(binding, qq_id=existing.qq_id, qq_source=existing.qq_source)
-        entries = dict(self.bindings)
-        entries[(app_id, group_openid, openid)] = binding
-        return UnionIdentities(list(entries.values()))
+        self._validate_binding(binding)
+        clone = self._clone()
+        clone._put(binding, copy_scope=True)
+        return clone
 
     def user_map(self, app_id: str, group_openid: str = "") -> Dict[str, str]:
         return dict(self._user_maps.get((app_id, group_openid), {}))

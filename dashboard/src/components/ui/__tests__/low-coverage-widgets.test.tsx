@@ -4,12 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import {
-  ChartContainer,
-  ChartLegendContent,
-  ChartStyle,
-  ChartTooltipContent,
-} from '../chart'
+import { ChartContainer, ChartLegendContent, ChartStyle, ChartTooltipContent } from '../chart'
 import { DraftNumberInput } from '../draft-number-input'
 import { ExtraParamsDialog } from '../extra-params-dialog'
 import { FloatingPanel } from '../floating-panel'
@@ -89,7 +84,11 @@ const MULTI_OPTIONS = [
 
 function setViewport(width: number, height: number) {
   Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width })
-  Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: height })
+  Object.defineProperty(window, 'innerHeight', {
+    configurable: true,
+    writable: true,
+    value: height,
+  })
 }
 
 function mockRect(
@@ -452,7 +451,9 @@ describe('ExtraParamsDialog', () => {
     )
 
     const dialog = screen.getByRole('dialog', { name: '编辑额外参数' })
-    expect(within(dialog).getByText('配置模型调用时的额外参数，支持嵌套对象和数组')).toBeInTheDocument()
+    expect(
+      within(dialog).getByText('配置模型调用时的额外参数，支持嵌套对象和数组')
+    ).toBeInTheDocument()
     const valueInput = within(dialog).getByDisplayValue('0.8')
     fireEvent.change(valueInput, { target: { value: '1.2' } })
     fireEvent.click(within(dialog).getByRole('button', { name: '保存' }))
@@ -503,12 +504,7 @@ describe('ExtraParamsDialog', () => {
     const onChange = vi.fn()
     const onOpenChange = vi.fn()
     render(
-      <ExtraParamsDialog
-        open
-        value={{ a: 1 }}
-        onChange={onChange}
-        onOpenChange={onOpenChange}
-      />
+      <ExtraParamsDialog open value={{ a: 1 }} onChange={onChange} onOpenChange={onOpenChange} />
     )
 
     await user.click(screen.getByRole('tab', { name: 'JSON 编辑' }))
@@ -650,13 +646,16 @@ describe('FloatingPanel', () => {
 describe('MultiSelect', () => {
   it('空选展示占位；未知值回退显示 value 本身', () => {
     const { rerender } = render(
-      <MultiSelect options={MULTI_OPTIONS} selected={[]} onChange={vi.fn()} placeholder="请选择水果" />
+      <MultiSelect
+        options={MULTI_OPTIONS}
+        selected={[]}
+        onChange={vi.fn()}
+        placeholder="请选择水果"
+      />
     )
     expect(screen.getByText('请选择水果')).toBeInTheDocument()
 
-    rerender(
-      <MultiSelect options={MULTI_OPTIONS} selected={['ghost']} onChange={vi.fn()} />
-    )
+    rerender(<MultiSelect options={MULTI_OPTIONS} selected={['ghost']} onChange={vi.fn()} />)
     expect(screen.getByText('ghost')).toBeInTheDocument()
   })
 
@@ -715,12 +714,7 @@ describe('MultiSelect', () => {
     const user = userEvent.setup()
     const onChange = vi.fn()
     render(
-      <MultiSelect
-        options={MULTI_OPTIONS}
-        selected={['apple']}
-        onChange={onChange}
-        singleSelect
-      />
+      <MultiSelect options={MULTI_OPTIONS} selected={['apple']} onChange={onChange} singleSelect />
     )
     await user.click(getMultiSelectTrigger())
     await user.click(await screen.findByRole('option', { name: '樱桃' }))
@@ -813,11 +807,7 @@ describe('KeyValueEditor', () => {
     const onChange = vi.fn()
     const onValidationChange = vi.fn()
     render(
-      <KeyValueEditor
-        value={{}}
-        onChange={onChange}
-        onValidationChange={onValidationChange}
-      />
+      <KeyValueEditor value={{}} onChange={onChange} onValidationChange={onValidationChange} />
     )
     const user = userEvent.setup()
     await user.click(screen.getByRole('tab', { name: 'JSON 编辑' }))
@@ -882,12 +872,7 @@ describe('DraftNumberInput', () => {
     const onBlur = vi.fn()
     const onFocus = vi.fn()
     render(
-      <DraftNumberInput
-        value={3}
-        onValueChange={onValueChange}
-        onBlur={onBlur}
-        onFocus={onFocus}
-      />
+      <DraftNumberInput value={3} onValueChange={onValueChange} onBlur={onBlur} onFocus={onFocus} />
     )
     const input = screen.getByRole('spinbutton')
 
@@ -909,17 +894,13 @@ describe('DraftNumberInput', () => {
   })
 
   it('integer 截断小数；非法 value 回退 defaultValue，再不行落到 0', () => {
-    const { rerender } = render(
-      <DraftNumberInput value="3.8" integer onValueChange={vi.fn()} />
-    )
+    const { rerender } = render(<DraftNumberInput value="3.8" integer onValueChange={vi.fn()} />)
     expect(screen.getByRole('spinbutton')).toHaveValue(3)
 
     rerender(<DraftNumberInput value="nope" defaultValue={8} integer onValueChange={vi.fn()} />)
     expect(screen.getByRole('spinbutton')).toHaveValue(8)
 
-    rerender(
-      <DraftNumberInput value="nope" defaultValue="still-nope" onValueChange={vi.fn()} />
-    )
+    rerender(<DraftNumberInput value="nope" defaultValue="still-nope" onValueChange={vi.fn()} />)
     expect(screen.getByRole('spinbutton')).toHaveValue(0)
 
     rerender(<DraftNumberInput value={Number.NaN} onValueChange={vi.fn()} />)

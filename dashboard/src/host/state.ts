@@ -28,25 +28,72 @@ export function getHostRuntime(): HostRuntime {
 
 /** 用于 img/audio/link 等同步资源地址，外部 URL 和已固定实例的地址保持原样。 */
 export function scopeBotResourcePath(path: string): string {
-  if (
-    !state.host ||
-    path.startsWith('/api/host/') ||
-    !path.startsWith('/api/')
-  )
-    return path
+  if (!state.host || path.startsWith('/api/host/') || !path.startsWith('/api/')) return path
   if (!state.selected_bot_id) throw new Error('请先选择 Bot')
   return `/api/host/bots/${encodeURIComponent(state.selected_bot_id)}/proxy${path}`
 }
 
-export function setHostRuntime(next: HostRuntime): void {
-  state = next
+const HOST_BOT_COMPARE_KEYS = [
+  'bot_id',
+  'name',
+  'directory',
+  'created_at',
+  'owned',
+  'initialization',
+  'initialization_error',
+  'desired_state',
+  'restart_policy',
+  'status',
+  'detail',
+  'pid',
+  'started_at',
+  'exited_at',
+  'exit_code',
+  'error',
+  'retry_at',
+  'log_path',
+] as const satisfies readonly (keyof HostBot)[]
+
+function hostBotsEqual(current: readonly HostBot[], next: readonly HostBot[]): boolean {
+  if (current === next) return true
+  if (current.length !== next.length) return false
+  for (let index = 0; index < current.length; index += 1) {
+    const left = current[index]
+    const right = next[index]
+    if (left === right) continue
+    for (const key of HOST_BOT_COMPARE_KEYS) {
+      if (left[key] !== right[key]) return false
+    }
+  }
+  return true
+}
+
+function hostRuntimeEqual(current: HostRuntime, next: HostRuntime): boolean {
+  return (
+    current.host === next.host &&
+    current.authenticated === next.authenticated &&
+    current.selected_bot_id === next.selected_bot_id &&
+    current.selected_bot_running === next.selected_bot_running &&
+    hostBotsEqual(current.bots, next.bots)
+  )
+}
+
+function notifyHostRuntime(): void {
   for (const listener of listeners) listener()
+}
+
+export function setHostRuntime(next: HostRuntime): void {
+  if (hostRuntimeEqual(state, next)) return
+  state = next
+  notifyHostRuntime()
 }
 
 export function updateHostBots(bots: HostBot[]): void {
   if (!state.host) return
   const selected = bots.find((bot) => bot.bot_id === state.selected_bot_id)
-  setHostRuntime({ ...state, bots, selected_bot_running: selected?.status === 'running' })
+  const selectedBotRunning = selected?.status === 'running'
+  if (selectedBotRunning === state.selected_bot_running && hostBotsEqual(state.bots, bots)) return
+  setHostRuntime({ ...state, bots, selected_bot_running: selectedBotRunning })
 }
 
 function subscribe(listener: () => void) {
@@ -67,7 +114,20 @@ export function isBotIndependentPath(path: string | undefined): boolean {
   return BOT_INDEPENDENT_PATHS.includes(path ?? '')
 }
 
+function getBotAvailable(): boolean {
+  return !state.host || state.selected_bot_running
+}
+
+function getSelectedBotId(): string | null {
+  return state.selected_bot_id
+}
+
+/** 只订阅「当前是否有可用 Bot」，bots 列表的其他字段变化不会重渲染。 */
 export function useBotAvailable(): boolean {
-  const runtime = useHostRuntime()
-  return !runtime.host || runtime.selected_bot_running
+  return useSyncExternalStore(subscribe, getBotAvailable, getBotAvailable)
+}
+
+/** 只订阅当前选中的 Bot ID。 */
+export function useSelectedBotId(): string | null {
+  return useSyncExternalStore(subscribe, getSelectedBotId, getSelectedBotId)
 }

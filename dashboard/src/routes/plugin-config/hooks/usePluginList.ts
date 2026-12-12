@@ -47,7 +47,15 @@ export interface PluginUpdateState {
 }
 
 export interface PluginListGroup {
-  key: 'success' | 'loading' | 'offline' | 'failed' | 'disabled' | 'inactive' | 'stopped' | 'not_loaded'
+  key:
+    | 'success'
+    | 'loading'
+    | 'offline'
+    | 'failed'
+    | 'disabled'
+    | 'inactive'
+    | 'stopped'
+    | 'not_loaded'
   label: string
   dotClassName: string
   plugins: InstalledPlugin[]
@@ -255,11 +263,14 @@ export function usePluginList() {
         void refreshPlugins(true)
       }
     })
-    void unifiedWsClient.subscribe('plugin_runtime', 'main').then(() => {
-      if (cancelled && runtimeSubscriptionRef.current === subscriptionId) {
-        void unifiedWsClient.unsubscribe('plugin_runtime', 'main')
-      }
-    }).catch((error) => console.error('订阅插件运行状态失败:', error))
+    void unifiedWsClient
+      .subscribe('plugin_runtime', 'main')
+      .then(() => {
+        if (cancelled && runtimeSubscriptionRef.current === subscriptionId) {
+          void unifiedWsClient.unsubscribe('plugin_runtime', 'main')
+        }
+      })
+      .catch((error) => console.error('订阅插件运行状态失败:', error))
     return () => {
       cancelled = true
       refreshGenerationRef.current += 1
@@ -298,11 +309,13 @@ export function usePluginList() {
 
   // 统计数据 / 状态派生
   const isPluginDisabled = (plugin: InstalledPlugin) =>
-    plugin.load_status === 'disabled' || (!plugin.load_status && (plugin.disabled === true || plugin.enabled === false))
-  const isPluginLoadSuccess = (plugin: InstalledPlugin) =>
-    plugin.load_status === 'success'
+    plugin.load_status === 'disabled' ||
+    (!plugin.load_status && (plugin.disabled === true || plugin.enabled === false))
+  const isPluginLoadSuccess = (plugin: InstalledPlugin) => plugin.load_status === 'success'
   const isPluginLoading = (plugin: InstalledPlugin) =>
-    plugin.load_status === 'loading' || plugin.load_status === 'timed_out' || plugin.load_status === 'stopping'
+    plugin.load_status === 'loading' ||
+    plugin.load_status === 'timed_out' ||
+    plugin.load_status === 'stopping'
   const isPluginOffline = (plugin: InstalledPlugin) =>
     !isPluginDisabled(plugin) && plugin.load_status === 'offline'
   const isPluginCircuitOpen = (plugin: InstalledPlugin) =>
@@ -311,8 +324,7 @@ export function usePluginList() {
     !isPluginDisabled(plugin) && plugin.circuit_status?.state === 'half_open'
   const isPluginCircuitActive = (plugin: InstalledPlugin) =>
     isPluginCircuitOpen(plugin) || isPluginCircuitHalfOpen(plugin)
-  const isPluginLoadFailed = (plugin: InstalledPlugin) =>
-    plugin.load_status === 'failed'
+  const isPluginLoadFailed = (plugin: InstalledPlugin) => plugin.load_status === 'failed'
   const isPluginVersionIncompatible = (plugin: InstalledPlugin) => {
     if (!isPluginLoadFailed(plugin)) {
       return false
@@ -360,8 +372,11 @@ export function usePluginList() {
   const getPluginStatusBarClassName = (plugin: InstalledPlugin) =>
     getPluginStatusMeta(plugin).dotClassName
   const getPluginStatusLabel = (plugin: InstalledPlugin) =>
-    isPluginLoadSuccess(plugin) ? '已启用' : isPluginLoadFailed(plugin) && !isPluginCircuitActive(plugin)
-      ? '启动失败' : getPluginStatusMeta(plugin).label
+    isPluginLoadSuccess(plugin)
+      ? '已启用'
+      : isPluginLoadFailed(plugin) && !isPluginCircuitActive(plugin)
+        ? '启动失败'
+        : getPluginStatusMeta(plugin).label
   const getPluginStatusMeta = (plugin: InstalledPlugin): PluginStatusMeta => {
     if (isPluginDisabled(plugin)) {
       return { dotClassName: 'bg-muted-foreground/45', label: '已禁用', showsBadge: false }
@@ -413,7 +428,12 @@ export function usePluginList() {
     if (!isPluginLoadFailed(plugin)) {
       return {
         dotClassName: 'bg-slate-500',
-        label: plugin.load_status === 'inactive' ? '未激活' : plugin.load_status === 'stopped' ? '运行时未启动' : '尚未加载',
+        label:
+          plugin.load_status === 'inactive'
+            ? '未激活'
+            : plugin.load_status === 'stopped'
+              ? '运行时未启动'
+              : '尚未加载',
         badgeClassName: 'border-slate-500 text-slate-600',
       }
     }
@@ -528,7 +548,12 @@ export function usePluginList() {
     try {
       const toggleResult = await togglePlugin(plugin.id)
       toast({
-        title: toggleResult.runtime_status === 'stopped' ? '启停配置已保存' : toggleResult.enabled ? '插件已启动' : '插件已关闭',
+        title:
+          toggleResult.runtime_status === 'stopped'
+            ? '启停配置已保存'
+            : toggleResult.enabled
+              ? '插件已启动'
+              : '插件已关闭',
         description: toggleResult.message || `${plugin.manifest.name} 状态已更新`,
       })
       await loadPlugins()
@@ -545,7 +570,7 @@ export function usePluginList() {
 
   // 取列表里的最新插件对象；列表里没有时沿用打开时的快照
   const liveSelectedPlugin = selectedPlugin
-    ? plugins.find((plugin) => plugin.id === selectedPlugin.id) ?? selectedPlugin
+    ? (plugins.find((plugin) => plugin.id === selectedPlugin.id) ?? selectedPlugin)
     : null
 
   return {

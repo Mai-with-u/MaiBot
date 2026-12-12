@@ -37,7 +37,7 @@ function makeQueryFn(total = 95) {
 }
 
 function renderDataList(
-  overrides: Partial<Parameters<typeof useDataList<Row, RowFilters, number>>[0]> = {},
+  overrides: Partial<Parameters<typeof useDataList<Row, RowFilters, number>>[0]> = {}
 ) {
   const queryFn = overrides.queryFn ?? makeQueryFn()
   const result = renderHook(
@@ -50,7 +50,7 @@ function renderDataList(
         queryFn,
         ...overrides,
       }),
-    { wrapper: makeWrapper() },
+    { wrapper: makeWrapper() }
   )
   return { ...result, queryFn }
 }
@@ -138,7 +138,7 @@ describe('useDataList', () => {
           ...filters,
           status: 'active',
           flagged: true,
-        })),
+        }))
       )
 
       expect(result.current.page).toBe(1)
@@ -229,7 +229,7 @@ describe('useDataList', () => {
             searchDebounceMs: 300,
             queryFn,
           }),
-        { wrapper: makeWrapper() },
+        { wrapper: makeWrapper() }
       )
 
       // 连续输入：searchInput 立即变化，但防抖后的 search 尚未更新
@@ -242,9 +242,7 @@ describe('useDataList', () => {
         vi.advanceTimersByTime(300)
       })
       await vi.waitFor(() =>
-        expect(queryFn).toHaveBeenLastCalledWith(
-          expect.objectContaining({ search: 'ab', page: 1 }),
-        ),
+        expect(queryFn).toHaveBeenLastCalledWith(expect.objectContaining({ search: 'ab', page: 1 }))
       )
     })
   })

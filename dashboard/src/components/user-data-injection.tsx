@@ -39,9 +39,13 @@ const endpoint = '/api/webui/person-migrations/user-injection'
 
 function validatePreview(preview: Preview): Preview {
   if (
-    preview.status === 'preview' && preview.kind === 'injection' &&
-    (typeof preview.ready !== 'boolean' || !preview.preview_id ||
-      !Array.isArray(preview.conflicts) || !preview.counts || !preview.decisions ||
+    preview.status === 'preview' &&
+    preview.kind === 'injection' &&
+    (typeof preview.ready !== 'boolean' ||
+      !preview.preview_id ||
+      !Array.isArray(preview.conflicts) ||
+      !preview.counts ||
+      !preview.decisions ||
       !preview.relations?.length)
   ) {
     return { kind: 'injection', status: 'invalid', error: '预览数据不完整，请重新预览' }
@@ -71,7 +75,10 @@ export function UserDataInjection({
   useEffect(() => {
     if (!busy) return
     const started = Date.now()
-    const timer = window.setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000)
+    const timer = window.setInterval(
+      () => setElapsed(Math.floor((Date.now() - started) / 1000)),
+      1000
+    )
     return () => window.clearInterval(timer)
   }, [busy])
   const [loading, setLoading] = useState(true)
@@ -116,7 +123,9 @@ export function UserDataInjection({
   async function act(action: 'preview' | 'execute' | 'cancel') {
     if (busy) return
     setElapsed(0)
-    setActionLabel(action === 'preview' ? '正在生成预览' : action === 'execute' ? '正在合并数据' : '正在取消预览')
+    setActionLabel(
+      action === 'preview' ? '正在生成预览' : action === 'execute' ? '正在合并数据' : '正在取消预览'
+    )
     setBusy(true)
     setError('')
     setPreview((current) => ({ ...current, error: undefined }))
@@ -200,9 +209,10 @@ export function UserDataInjection({
         )}
         {!pending && (
           <div className="flex flex-wrap items-end gap-3">
-            <label className="space-y-2 text-sm">
+            <label htmlFor="user-migration-source" className="space-y-2 text-sm">
               来源用户 ID
               <Input
+                id="user-migration-source"
                 value={source}
                 disabled={busy}
                 onChange={(event) => {
@@ -213,9 +223,10 @@ export function UserDataInjection({
               />
             </label>
             <span aria-hidden="true">→</span>
-            <label className="space-y-2 text-sm">
+            <label htmlFor="user-migration-target" className="space-y-2 text-sm">
               目标用户 ID
               <Input
+                id="user-migration-target"
                 value={target}
                 disabled={busy}
                 onChange={(event) => {
@@ -303,8 +314,9 @@ export function UserDataInjection({
               </Button>
             )}
             {canExecute && (
-              <label className="flex gap-2 text-sm">
+              <label htmlFor="user-migration-confirm" className="flex gap-2 text-sm">
                 <Checkbox
+                  id="user-migration-confirm"
                   checked={confirmed}
                   disabled={busy}
                   onCheckedChange={(value) => setConfirmed(value === true)}

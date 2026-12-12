@@ -1,0 +1,213 @@
+name: Main-to-Dev Sync Check
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+
+concurrency:
+  group: main-dev-sync-check
+  cancel-in-progress: false
+
+jobs:
+  check-sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch main and dev branches
+        run: git fetch origin main:refs/remotes/origin/main dev:refs/remotes/origin/dev
+
+      - name: Inspect unsynced commits on main
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { execFileSync } = require('child_process');
+            const { owner, repo } = context.repo;
+            const marker = '<!-- maibot-main-dev-sync -->';
+            const RELEASE_META_FILES = new Set([
+              'pyproject.toml',
+              'requirements.txt',
+              'dashboard/package.json',
+              'changelogs/changelog.md',
+            ]);
+
+            function git(...args) {
+              return execFileSync('git', args, { encoding: 'utf8' }).trim();
+            }
+
+            function hasCommitObject(sha) {
+              try {
+                execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], { stdio: 'ignore' });
+                return true;
+              } catch {
+                return false;
+              }
+            }
+
+            function isPatchAlreadyInDev(sha) {
+              const cherry = git('cherry', 'origin/dev', sha);
+              return cherry.startsWith('-');
+            }
+
+            // 收集 origin/dev 上所有提交 SHA，用于判定 release/* PR 内是否有未合入 dev 的热修提交
+            const devCommits = new Set(git('rev-list', 'origin/dev').split('\n').filter(Boolean));
+
+            // 统一扫描 origin/dev...origin/main 上最近 30 条未合入提交，确保 push 与手动复核口径一致、不会覆盖丢弃先前未同步告警
+            const rawShas = git(
+              'rev-list',
+              '--cherry-pick',
+              '--right-only',
+              '--no-merges',
+              '-n',
+              '30',
+              'origin/dev...origin/main',
+            )
+              .split('\n')
+              .filter(Boolean);
+
+            const seenReleasePrs = new Set();
+            const unsyncedItems = [];
+
+            for (const sha of rawShas) {
+              if (devCommits.has(sha)) continue;
+              const subject = git('show', '-s', '--format=%s', sha);
+
+              const { data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner,
+                repo,
+                commit_sha: sha,
+              });
+              const releasePr = pulls.find(
+                (pr) =>
+                  pr.base?.ref === 'main' &&
+                  pr.head?.repo?.full_name === `${owner}/${repo}` &&
+                  /^release\/\d+\.\d+\.\d+$/.test(pr.head?.ref || ''),
+              );
+
+              if (!releasePr) {
+                if (isPatchAlreadyInDev(sha)) continue;
+                unsyncedItems.push(`- \`${sha.slice(0, 8)}\` ${subject}（直接合入 \`main\`，尚未同步至 \`dev\`）`);
+                continue;
+              }
+
+              if (seenReleasePrs.has(releasePr.number)) continue;
+              seenReleasePrs.add(releasePr.number);
+
+              // release/* PR：检查其内部提交里是否存在未在 dev 出现且未被 cherry-pick 的非发版元数据改动
+              const prCommits = await github.paginate(github.rest.pulls.listCommits, {
+                owner,
+                repo,
+                pull_number: releasePr.number,
+                per_page: 100,
+              });
+              let fetchedPrHead = false;
+              const hotfixFiles = new Set();
+
+              for (const prCommit of prCommits) {
+                if (devCommits.has(prCommit.sha)) continue;
+                if (!hasCommitObject(prCommit.sha) && !fetchedPrHead) {
+                  fetchedPrHead = true;
+                  try {
+                    git('fetch', 'origin', `+refs/pull/${releasePr.number}/head`);
+                  } catch (err) {
+                    core.warning(`Failed to fetch refs/pull/${releasePr.number}/head: ${err.message}`);
+                  }
+                }
+                if (hasCommitObject(prCommit.sha) && isPatchAlreadyInDev(prCommit.sha)) {
+                  continue;
+                }
+                const { data: detail } = await github.rest.repos.getCommit({
+                  owner,
+                  repo,
+                  ref: prCommit.sha,
+                });
+                for (const f of detail.files || []) {
+                  if (!RELEASE_META_FILES.has(f.filename)) {
+                    hotfixFiles.add(f.filename);
+                  }
+                }
+              }
+
+              if (hotfixFiles.size > 0) {
+                const filePreview = Array.from(hotfixFiles).slice(0, 8).map((f) => `\`${f}\``).join(', ');
+                unsyncedItems.push(
+                  `- \`${sha.slice(0, 8)}\` ${subject}（PR #${releasePr.number} 含未同步至 \`dev\` 的改动文件：${filePreview}${hotfixFiles.size > 8 ? ' 等' : ''}）`,
+                );
+              }
+            }
+
+            // 不按标签过滤查找已有提醒 Issue，避免人工移除 triage 标签后重复建单
+            const openIssues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: 'open',
+              creator: 'github-actions[bot]',
+              per_page: 100,
+            });
+            const existing = openIssues.find(
+              (issue) => !issue.pull_request && (issue.body || '').includes(marker),
+            );
+
+            if (unsyncedItems.length === 0) {
+              core.info('main 近期变更均已同步回 dev，未发现需回流的代码热修。');
+              if (existing) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: existing.number,
+                  body: '复核确认 `main` 近期热修改动均已同步回 `dev`，自动关闭本提醒。',
+                });
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: existing.number,
+                  state: 'closed',
+                });
+                core.info(`Closed sync reminder issue #${existing.number}`);
+              }
+              return;
+            }
+
+            const title = 'chore(sync): 检测到 main 分支存在未同步回 dev 的热修改动';
+            const body = [
+              marker,
+              '检测到 `main` 分支包含以下未同步回 `dev` 的非发版元数据改动：',
+              '',
+              ...unsyncedItems.slice(0, 20),
+              '',
+              '### 处理指引',
+              '- 请通过 `git cherry-pick` 或向 `dev` 提交 PR 同步上述热修，避免下次从 `dev` 发版时覆盖丢失修复。',
+              '- 同步完成后可手动关闭此 Issue，或在 Actions 手动触发 **Main-to-Dev Sync Check** 自动复核关闭。',
+            ].join('\n');
+
+            if (existing) {
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: existing.number,
+                title,
+                body,
+              });
+              core.info(`Updated sync reminder issue #${existing.number}`);
+            } else {
+              const { data: created } = await github.rest.issues.create({
+                owner,
+                repo,
+                title,
+                body,
+                labels: ['triage'],
+              });
+              core.info(`Created sync reminder issue #${created.number}`);
+            }

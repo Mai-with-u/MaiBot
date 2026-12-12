@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 import asyncio
 import copy
@@ -70,7 +71,7 @@ class ExpressionEmbeddingProfile:
     embedding_fingerprint: Dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class IndexedExpression:
     """向量索引中的表达方式记录。"""
 
@@ -87,6 +88,15 @@ class IndexedExpression:
 
 
 @dataclass(frozen=True)
+class _VectorIndexSnapshot:
+    """热读路径使用的不可变归一化矩阵、表达 ID 和聚类标签。"""
+
+    unit_matrix: VectorMatrix
+    expression_ids: Tuple[int, ...]
+    cluster_ids: Tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class ExpressionVectorIndexSnapshot:
     """一次加载完成的表达方式向量索引。"""
 
@@ -95,7 +105,8 @@ class ExpressionVectorIndexSnapshot:
     embedding_model: str
     expressions: List[IndexedExpression]
     profile_vectors: Dict[str, VectorMatrix]
-    profile_cluster_centers: Dict[str, np.ndarray]
+    profile_cluster_centers: Dict[str, VectorMatrix]
+    hot_views: Dict[str, _VectorIndexSnapshot] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -149,9 +160,15 @@ class _MutableExpressionIndexState:
     vectors_path: Path
     raw_expressions: List[dict[str, Any]]
     vector_by_expression_id: Dict[int, np.ndarray]
-    previous_profile_cluster_centers: Dict[str, np.ndarray]
+    previous_profile_cluster_centers: Dict[str, VectorMatrix]
     prior_changes_since_recluster: int
     prior_changed_expression_ids: set[int]
+
+
+def _dump_compact_json(payload: Dict[str, Any]) -> str:
+    """紧凑编码索引 JSON，避免 pretty-print 放大落盘体积。"""
+
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def normalize_text(value: Any) -> str:
@@ -411,6 +428,12 @@ def l2_normalize(matrix: np.ndarray) -> np.ndarray:
     return normalize(matrix)
 
 
+def _as_ndarray(matrix: VectorMatrix) -> np.ndarray:
+    if isinstance(matrix, np.ndarray):
+        return matrix
+    return np.asarray(matrix)
+
+
 def _load_npz_array(npz_path: Path, key: str) -> VectorMatrix:
     """兼容历史 NPZ，或加载已归一化的只读 NPY 映射。"""
     return load_array(npz_path, key)
@@ -473,8 +496,9 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
     if not index_path.exists():
         return None
     try:
-        raw_content = index_path.read_text(encoding="utf-8")
-        payload = json.loads(raw_content)
+        # JSON 接受 CR 和 LF；大索引无需为换行符转换再分配一份文本。
+        with index_path.open(encoding="utf-8", newline="\n") as source:
+            payload = json.load(source)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         logger.error(
             "表达向量索引 JSON 已损坏，将忽略该生成文件并从数据库重建: "
@@ -493,6 +517,8 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
     valid_rows = []
     rejected = 0
     seen = set()
+    # 每份索引内共享重复的元数据；文本和指纹大多唯一，无需放入共享表。
+    shared_strings: Dict[str, str] = {}
     for position, row in enumerate(raw_rows):
         try:
             if not isinstance(row, dict):
@@ -508,6 +534,10 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
             seen.add(expression_id)
             # 旧版以记录位置关联向量；过滤坏记录前固定原位置，防止后续行错配。
             row.setdefault("vector_index", position)
+            for key in ("session_id", "modified_by", "embedding_profile_marker", "embedding_model"):
+                value = row.get(key)
+                if isinstance(value, str):
+                    row[key] = shared_strings.setdefault(value, value)
             valid_rows.append(row)
         except (ValueError, TypeError, OverflowError) as exc:
             rejected += 1
@@ -521,12 +551,38 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
 # 按「路径 + mtime」缓存解析结果。索引 JSON 有 11MB，解析一次约 110ms；而历史
 # 补建扫描、指纹比对等只读流程会反复读取同一份内容，每次重新解析会长时间占用 GIL，
 # 进而阻塞两个事件循环。缓存条目在文件变更时自动失效。
-_index_payload_cache: Dict[Path, tuple[float, dict[str, Any]]] = {}
+_INDEX_PAYLOAD_CACHE_MAX_ENTRIES = 2
+_INDEX_PAYLOAD_CACHE_TTL_SECONDS = 30.0
+_index_payload_cache: OrderedDict[Path, tuple[float, float, dict[str, Any]]] = OrderedDict()
 _index_payload_cache_lock = threading.Lock()
 
 
+def _prune_index_payload_cache_locked(now: float) -> None:
+    """清理过期的表达式索引载荷缓存并保持 LRU 容量上限。"""
+
+    expired_paths = [
+        path
+        for path, (_, cached_at, _) in _index_payload_cache.items()
+        if now - cached_at >= _INDEX_PAYLOAD_CACHE_TTL_SECONDS
+    ]
+    for path in expired_paths:
+        _index_payload_cache.pop(path, None)
+    while len(_index_payload_cache) > _INDEX_PAYLOAD_CACHE_MAX_ENTRIES:
+        _index_payload_cache.popitem(last=False)
+
+
+def clear_index_payload_cache(index_path: Optional[Path] = None) -> None:
+    """清空指定路径或全部表达式索引载荷缓存。"""
+
+    with _index_payload_cache_lock:
+        if index_path is None:
+            _index_payload_cache.clear()
+        else:
+            _index_payload_cache.pop(index_path, None)
+
+
 def _load_index_payload(index_path: Path) -> dict[str, Any] | None:
-    """读取生成索引（带 mtime 缓存）；损坏内容会被明确记录，并交由数据库重建。
+    """读取生成索引（带 mtime、TTL 与 LRU 缓存）；损坏内容会被明确记录，并交由数据库重建。
 
     返回的对象由缓存持有，调用方不得原地修改；需要改写的场景请使用
     ``_load_mutable_index_payload``。
@@ -535,20 +591,28 @@ def _load_index_payload(index_path: Path) -> dict[str, Any] | None:
     try:
         mtime = index_path.stat().st_mtime
     except OSError:
-        # 文件不存在或无法访问，交给非缓存路径给出明确日志。
+        # 文件不存在或无法访问，先清除旧缓存再交给非缓存路径给出明确日志。
+        clear_index_payload_cache(index_path)
         return _read_and_parse_index_payload(index_path)
 
+    now = time.monotonic()
     with _index_payload_cache_lock:
+        _prune_index_payload_cache_locked(now)
         cached = _index_payload_cache.get(index_path)
         if cached is not None and cached[0] == mtime:
-            return cached[1]
+            _index_payload_cache.move_to_end(index_path)
+            return cached[2]
 
     payload = _read_and_parse_index_payload(index_path)
     if payload is None:
+        clear_index_payload_cache(index_path)
         return None
 
+    cached_at = time.monotonic()
     with _index_payload_cache_lock:
-        _index_payload_cache[index_path] = (mtime, payload)
+        _index_payload_cache[index_path] = (mtime, cached_at, payload)
+        _index_payload_cache.move_to_end(index_path)
+        _prune_index_payload_cache_locked(cached_at)
     return payload
 
 
@@ -585,22 +649,26 @@ def _load_expression_rows_snapshot() -> List[tuple[Any, ...]]:
         if cached is not None and now - cached[0] < _EXPRESSION_ROWS_TTL_SECONDS:
             return cached[1]
 
-    from sqlmodel import select
+    from sqlalchemy import select as select_columns
+    from sqlmodel import col
 
     from src.common.database.database import get_db_session
     from src.common.database.database_model import Expression
 
     with get_db_session(auto_commit=False) as session:
         rows = session.exec(
-            select(
-                Expression.id,
-                Expression.situation,
-                Expression.style,
-                Expression.count,
-                Expression.session_id,
-                Expression.checked,
-                Expression.modified_by,
-            ).order_by(Expression.id)
+            cast(
+                Any,
+                select_columns(
+                    col(Expression.id),
+                    col(Expression.situation),
+                    col(Expression.style),
+                    col(Expression.count),
+                    col(Expression.session_id),
+                    col(Expression.checked),
+                    col(Expression.modified_by),
+                ).order_by(col(Expression.id)),
+            )
         ).all()
 
     materialized = [tuple(row) for row in rows]
@@ -737,7 +805,8 @@ class ExpressionVectorIndex:
             fingerprint = item.get("embedding_fingerprint") or {
                 "model": item.get("embedding_model", ""), "dimension": item.get("embedding_dimension", 0),
             }
-            stored = payload.get("embedding_profile", {})
+            raw_stored = payload.get("embedding_profile", {}) if payload is not None else {}
+            stored = raw_stored if isinstance(raw_stored, dict) else {}
             if marker == stored.get("marker"):
                 fingerprint = self._stored_profile_fingerprint(stored)
             vector_count = int(item.get("expression_count", 0))
@@ -820,7 +889,7 @@ class ExpressionVectorIndex:
                 index_path=index_path, vectors_path=vectors_path, payload=payload,
                 profile_vectors=vectors, profile_cluster_centers=centers,
             )
-        self._snapshot = None
+        self._publish_read_snapshot(index_path)
         self._history_backfill_last_empty_at = 0.0
         return {"success": True, "deleted": space_id}
 
@@ -1038,7 +1107,7 @@ class ExpressionVectorIndex:
         vectors_path = _resolve_vectors_path(index_path, payload)
 
         profile_vectors: Dict[str, VectorMatrix] = {}
-        profile_cluster_centers: Dict[str, np.ndarray] = {}
+        profile_cluster_centers: Dict[str, VectorMatrix] = {}
         raw_profiles = payload.get("embedding_profiles")
         if isinstance(raw_profiles, list) and raw_profiles:
             for raw_profile in raw_profiles:
@@ -1079,7 +1148,10 @@ class ExpressionVectorIndex:
                 or LEGACY_EMBEDDING_PROFILE_MARKER
             )
             profile_vectors_for_marker = profile_vectors.get(profile_marker)
-            vector_index = int(raw_expression.get("vector_index") if "vector_index" in raw_expression else index)
+            if "vector_index" in raw_expression:
+                vector_index = int(raw_expression["vector_index"])
+            else:
+                vector_index = index
             if profile_vectors_for_marker is None:
                 continue
             if vector_index < 0 or vector_index >= profile_vectors_for_marker.shape[0]:
@@ -1115,6 +1187,23 @@ class ExpressionVectorIndex:
                 )
             )
 
+        hot_views: Dict[str, _VectorIndexSnapshot] = {}
+        for marker, matrix in profile_vectors.items():
+            expression_ids = [0] * int(matrix.shape[0])
+            cluster_ids = [0] * int(matrix.shape[0])
+            for indexed_expression in expressions:
+                if indexed_expression.embedding_profile_marker != marker:
+                    continue
+                vector_index = indexed_expression.index
+                if vector_index < 0 or vector_index >= matrix.shape[0]:
+                    continue
+                expression_ids[vector_index] = indexed_expression.id
+                cluster_ids[vector_index] = indexed_expression.cluster_id
+            hot_views[marker] = _VectorIndexSnapshot(
+                unit_matrix=matrix,
+                expression_ids=tuple(expression_ids),
+                cluster_ids=tuple(cluster_ids),
+            )
         self._snapshot = ExpressionVectorIndexSnapshot(
             path=index_path,
             mtime=mtime,
@@ -1122,6 +1211,7 @@ class ExpressionVectorIndex:
             expressions=expressions,
             profile_vectors=profile_vectors,
             profile_cluster_centers=profile_cluster_centers,
+            hot_views=hot_views,
         )
         profile_summary = ", ".join(
             f"{marker[:12] or 'legacy'}:{vectors.shape[0]}x{vectors.shape[1]}"
@@ -1132,6 +1222,28 @@ class ExpressionVectorIndex:
             f"profiles=[{profile_summary}]"
         )
         return self._snapshot
+
+    def _snapshot_for_read(self, index_path: Path) -> ExpressionVectorIndexSnapshot | None:
+        """命中未过期的不可变快照时直接返回，不获取更新锁。"""
+
+        snapshot = self._snapshot
+        if snapshot is None or snapshot.path != index_path:
+            return None
+        try:
+            mtime = index_path.stat().st_mtime
+        except OSError:
+            return snapshot
+        if snapshot.mtime != mtime:
+            return None
+        return snapshot
+
+    def _publish_read_snapshot(self, index_path: Path) -> None:
+        """索引落盘后一次性换成新快照；文件已删除时清空，避免读到旧矩阵。"""
+
+        if not index_path.exists():
+            self._snapshot = None
+            return
+        self._load_snapshot(index_path)
 
     @staticmethod
     def _filter_indexed_expressions(
@@ -1414,7 +1526,7 @@ class ExpressionVectorIndex:
                 continue
 
             failure_record = failure_records.get(int(expression_id))
-            if self._matches_embedding_failure_record(
+            if failure_record is not None and self._matches_embedding_failure_record(
                 failure_record,
                 expression_id=int(expression_id),
                 situation=normalized_situation,
@@ -1736,18 +1848,15 @@ class ExpressionVectorIndex:
         if vectors.size == 0:
             return np.empty((0, 0), dtype=np.float32)
 
-        max_expression_cluster_id = max(
-            (int(raw_expression.get("cluster_id") or 0) for raw_expression in raw_expressions),
-            default=0,
-        )
+        members_by_cluster: Dict[int, List[int]] = {}
+        for index, raw_expression in enumerate(raw_expressions):
+            cluster_id = int(raw_expression.get("cluster_id") or 0)
+            members_by_cluster.setdefault(cluster_id, []).append(index)
+        max_expression_cluster_id = max(members_by_cluster, default=0)
         cluster_count = max(max_expression_cluster_id + 1, int(previous_cluster_centers.shape[0] or 0), 1)
         centers: List[np.ndarray] = []
         for cluster_id in range(cluster_count):
-            member_indices = [
-                index
-                for index, raw_expression in enumerate(raw_expressions)
-                if int(raw_expression.get("cluster_id") or 0) == cluster_id
-            ]
+            member_indices = members_by_cluster.get(cluster_id, [])
             if member_indices:
                 center = vectors[member_indices].mean(axis=0)
                 norm = float(np.linalg.norm(center))
@@ -1765,20 +1874,16 @@ class ExpressionVectorIndex:
     def _build_cluster_summaries(raw_expressions: Sequence[dict[str, Any]]) -> List[dict[str, Any]]:
         """生成索引 JSON 中的轻量聚类摘要。"""
 
+        members_by_cluster: Dict[Tuple[str, int], List[dict[str, Any]]] = {}
+        for raw_expression in raw_expressions:
+            cluster_key = (
+                normalize_text(raw_expression.get("embedding_profile_marker")),
+                int(raw_expression.get("cluster_id") or 0),
+            )
+            members_by_cluster.setdefault(cluster_key, []).append(raw_expression)
         summaries: List[dict[str, Any]] = []
-        profile_cluster_keys = sorted(
-            {
-                (normalize_text(raw_expression.get("embedding_profile_marker")), int(raw_expression.get("cluster_id") or 0))
-                for raw_expression in raw_expressions
-            }
-        )
-        for profile_marker, cluster_id in profile_cluster_keys:
-            members = [
-                raw_expression
-                for raw_expression in raw_expressions
-                if normalize_text(raw_expression.get("embedding_profile_marker")) == profile_marker
-                and int(raw_expression.get("cluster_id") or 0) == cluster_id
-            ]
+        for profile_marker, cluster_id in sorted(members_by_cluster):
+            members = members_by_cluster[(profile_marker, cluster_id)]
             summaries.append(
                 {
                     "embedding_profile_marker": profile_marker,
@@ -1802,9 +1907,9 @@ class ExpressionVectorIndex:
         *,
         raw_expressions: List[dict[str, Any]],
         vector_by_expression_id: Dict[int, np.ndarray],
-        previous_profile_cluster_centers: Dict[str, np.ndarray],
+        previous_profile_cluster_centers: Dict[str, VectorMatrix],
         reuse_previous_centers: bool = True,
-    ) -> tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], List[dict[str, Any]]]:
+    ) -> tuple[Dict[str, VectorMatrix], Dict[str, VectorMatrix], List[dict[str, Any]]]:
         """按 embedding profile 分组重建向量矩阵、聚类中心和 profile 元数据。"""
 
         grouped_expression_indices: Dict[str, List[int]] = {}
@@ -1816,7 +1921,7 @@ class ExpressionVectorIndex:
             grouped_expression_indices.setdefault(profile_marker, []).append(expression_index)
 
         profile_vectors: Dict[str, VectorMatrix] = {}
-        profile_cluster_centers: Dict[str, np.ndarray] = {}
+        profile_cluster_centers: Dict[str, VectorMatrix] = {}
         profile_metadata: List[dict[str, Any]] = []
         for profile_index, profile_marker in enumerate(sorted(grouped_expression_indices)):
             expression_indices = grouped_expression_indices[profile_marker]
@@ -1839,7 +1944,7 @@ class ExpressionVectorIndex:
                 and previous_centers is not None
                 and previous_centers.shape == (cluster_count, vectors.shape[1])
             ):
-                initial_centers = previous_centers
+                initial_centers = _as_ndarray(previous_centers)
             labels = self._run_kmeans(
                 vectors,
                 cluster_count=cluster_count,
@@ -1888,9 +1993,9 @@ class ExpressionVectorIndex:
         *,
         raw_expressions: List[dict[str, Any]],
         vector_by_expression_id: Dict[int, np.ndarray],
-        previous_profile_cluster_centers: Dict[str, np.ndarray],
+        previous_profile_cluster_centers: Dict[str, VectorMatrix],
         changed_expression_ids: set[int],
-    ) -> tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], List[dict[str, Any]]]:
+    ) -> tuple[Dict[str, VectorMatrix], Dict[str, VectorMatrix], List[dict[str, Any]]]:
         """保留已有标签，仅将变化表达分配到最近的现有簇。"""
 
         grouped_expression_indices: Dict[str, List[int]] = {}
@@ -1903,7 +2008,7 @@ class ExpressionVectorIndex:
             grouped_expression_indices.setdefault(profile_marker, []).append(expression_index)
 
         profile_vectors: Dict[str, VectorMatrix] = {}
-        profile_cluster_centers: Dict[str, np.ndarray] = {}
+        profile_cluster_centers: Dict[str, VectorMatrix] = {}
         profile_metadata: List[dict[str, Any]] = []
         for profile_index, profile_marker in enumerate(sorted(grouped_expression_indices)):
             expression_indices = grouped_expression_indices[profile_marker]
@@ -1945,7 +2050,7 @@ class ExpressionVectorIndex:
                 changed_vectors = vectors[changed_local_indices]
                 labels[changed_local_indices] = self._select_nearest_clusters(
                     changed_vectors,
-                    previous_centers,
+                    _as_ndarray(previous_centers),
                 )
 
             labels = self._compact_cluster_labels(labels)
@@ -1987,7 +2092,7 @@ class ExpressionVectorIndex:
         *,
         raw_expressions: Sequence[dict[str, Any]],
         vector_by_expression_id: Dict[int, np.ndarray],
-        previous_profile_cluster_centers: Dict[str, np.ndarray],
+        previous_profile_cluster_centers: Dict[str, VectorMatrix],
     ) -> bool:
         """判断当前各向量空间是否都有可复用的聚类中心。"""
 
@@ -2055,7 +2160,7 @@ class ExpressionVectorIndex:
         vectors_path = index_path.with_suffix(".npz")
         raw_expressions: List[dict[str, Any]] = []
         vector_by_expression_id: Dict[int, np.ndarray] = {}
-        previous_profile_cluster_centers: Dict[str, np.ndarray] = {}
+        previous_profile_cluster_centers: Dict[str, VectorMatrix] = {}
         prior_changes_since_recluster = 0
         prior_changed_expression_ids: set[int] = set()
         # 这份 payload 会被改写并写回索引文件，必须取独立副本，不能改到缓存对象上。
@@ -2105,7 +2210,7 @@ class ExpressionVectorIndex:
                                              or cached_snapshot.mtime != index_path.stat().st_mtime):
             cached_snapshot = None
 
-        def read_vectors(marker: str, key: str, *, centers: bool = False) -> np.ndarray:
+        def read_vectors(marker: str, key: str, *, centers: bool = False) -> VectorMatrix:
             if cached_snapshot is not None:
                 cached_arrays = (cached_snapshot.profile_cluster_centers if centers else cached_snapshot.profile_vectors)
                 if marker in cached_arrays:
@@ -2231,7 +2336,7 @@ class ExpressionVectorIndex:
         vectors_path: Path,
         payload: dict[str, Any],
         profile_vectors: Dict[str, VectorMatrix],
-        profile_cluster_centers: Dict[str, np.ndarray],
+        profile_cluster_centers: Dict[str, VectorMatrix],
         publish: Optional[Callable[[Path, Path], bool]] = None,
     ) -> Optional[Path]:
         """先提交不可变 NPY 代，再原子切换 JSON 清单；保留旧 NPZ 供恢复。"""
@@ -2267,7 +2372,7 @@ class ExpressionVectorIndex:
         committed = False
         try:
             payload["vectors_file"] = next_vectors_path.name
-            serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+            serialized = _dump_compact_json(payload)
             encoding_finished = time.monotonic()
             with generation_guard():
                 committed = _atomic_write_text(index_path, serialized, publish=publish)
@@ -2621,13 +2726,13 @@ class ExpressionVectorIndex:
                 payload["updated_at"] = datetime.now().isoformat(timespec="seconds")
                 published = _atomic_write_text(
                     resolved_index_path,
-                    json.dumps(payload, ensure_ascii=False, indent=2),
+                    _dump_compact_json(payload),
                     publish=lambda temporary, path: self._publish_current_manifest(temporary, path, profile_generation),
                 )
                 if not published:
                     return None
                 _remove_embedding_failures_file(resolved_index_path)
-                self._snapshot = None
+                self._publish_read_snapshot(resolved_index_path)
             elif embedding_failures:
                 standalone_payload = {
                     "version": 1,
@@ -2636,7 +2741,7 @@ class ExpressionVectorIndex:
                 }
                 published = _atomic_write_text(
                     _resolve_embedding_failures_path(resolved_index_path),
-                    json.dumps(standalone_payload, ensure_ascii=False, indent=2),
+                    _dump_compact_json(standalone_payload),
                     publish=lambda temporary, path: self._publish_current_manifest(temporary, path, profile_generation),
                 )
                 if not published:
@@ -2679,13 +2784,13 @@ class ExpressionVectorIndex:
                 payload["updated_at"] = datetime.now().isoformat(timespec="seconds")
                 published = _atomic_write_text(
                     resolved_index_path,
-                    json.dumps(payload, ensure_ascii=False, indent=2),
+                    _dump_compact_json(payload),
                     publish=lambda temporary, path: self._publish_current_manifest(temporary, path, profile_generation),
                 )
                 if not published:
                     return None
                 _remove_embedding_failures_file(resolved_index_path)
-                self._snapshot = None
+                self._publish_read_snapshot(resolved_index_path)
             elif embedding_failures:
                 standalone_payload = {
                     "version": 1,
@@ -2694,7 +2799,7 @@ class ExpressionVectorIndex:
                 }
                 published = _atomic_write_text(
                     _resolve_embedding_failures_path(resolved_index_path),
-                    json.dumps(standalone_payload, ensure_ascii=False, indent=2),
+                    _dump_compact_json(standalone_payload),
                     publish=lambda temporary, path: self._publish_current_manifest(temporary, path, profile_generation),
                 )
                 if not published:
@@ -2832,7 +2937,7 @@ class ExpressionVectorIndex:
         if published_path is None:
             return None
         _remove_embedding_failures_file(resolved_index_path)
-        self._snapshot = None
+        self._publish_read_snapshot(resolved_index_path)
         update_result = ExpressionVectorIndexUpdateResult(
             batch_count=len(normalized_items),
             total_count=len(raw_expressions),
@@ -2983,7 +3088,7 @@ class ExpressionVectorIndex:
         if published_path is None:
             return False
         _remove_embedding_failures_file(index_path)
-        self._snapshot = None
+        self._publish_read_snapshot(index_path)
         logger.info(
             f"表达向量索引首次追平，已切换为稳定聚类: index={index_path} "
             f"profile={profile.marker[:12]} count={len(raw_expressions)}"
@@ -3155,11 +3260,10 @@ class ExpressionVectorIndex:
             logger.info("表达向量召回已跳过：query 为空")
             return []
 
-        async with self._update_lock:
-            snapshot = await asyncio.to_thread(
-                self._load_snapshot,
-                resolve_project_path(index_path),
-            )
+        resolved_index_path = resolve_project_path(index_path)
+        snapshot = self._snapshot_for_read(resolved_index_path)
+        if snapshot is None:
+            snapshot = await asyncio.to_thread(self._load_snapshot, resolved_index_path)
         if snapshot is None:
             return []
 
@@ -3204,7 +3308,7 @@ class ExpressionVectorIndex:
 
     def _score_indexed_candidates(
         self, *, indexed_candidates: Sequence[IndexedExpression], query_embedding: Sequence[float],
-        profile_vectors: VectorMatrix, profile_cluster_centers: np.ndarray,
+        profile_vectors: VectorMatrix, profile_cluster_centers: VectorMatrix,
         candidate_pool_size: int, cluster_pool_size: int,
     ) -> List[dict[str, Any]]:
         """工作线程内完成映射页读取、向量打分及 MMR，避免同步计算占住主循环。"""
@@ -3238,10 +3342,11 @@ class ExpressionVectorIndex:
         if not pool_candidates:
             return []
 
+        unit_scores = profile_vectors @ query_vector
         scored_candidates: List[dict[str, Any]] = []
         total_weight = VECTOR_ITEM_WEIGHT + VECTOR_CLUSTER_WEIGHT
         for candidate in pool_candidates:
-            item_similarity = float(profile_vectors[candidate.index] @ query_vector)
+            item_similarity = float(unit_scores[candidate.index])
             cluster_similarity = float(cluster_scores[candidate.cluster_id])
             score = (
                 item_similarity * VECTOR_ITEM_WEIGHT

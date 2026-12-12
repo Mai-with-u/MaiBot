@@ -9,7 +9,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.A_memorix.host_service import a_memorix_host_service
-from src.webui.webui_server import get_webui_server
+from src.webui.webui_server import get_webui_server  # type: ignore[reportMissingImports]
 
 
 async def main() -> None:

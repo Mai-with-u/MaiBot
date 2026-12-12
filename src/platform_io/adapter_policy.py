@@ -2,10 +2,11 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
-
-import tomlkit
 from tomlkit.items import AoT, Table
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
+
+import tomllib
+import tomlkit
 
 from src.common.paths import get_instance_root
 from src.common.logger import get_logger
@@ -62,11 +63,34 @@ class AdapterPolicyResult:
         }
 
 
+@dataclass(slots=True)
+class _CompiledAdapter:
+    adapter_id: str
+    plugin_id: str
+    gateway_name: str
+    platform: str
+    account_id: str
+    scope: str
+    specificity: int
+    disabled: bool
+    chats: Dict[str, Dict[str, Any]]
+
+
+@dataclass(slots=True)
+class _CompiledDocument:
+    adapters: List[_CompiledAdapter]
+    defaults: Dict[str, Dict[str, Any]]
+
+
 class AdapterPolicyManager:
     """读取并执行主程序统一适配器黑白名单策略。"""
 
     def __init__(self, policy_path: Path = _DEFAULT_POLICY_PATH) -> None:
         self._policy_path = policy_path
+        self._cache_signature: Optional[Tuple[int, int]] = None
+        self._cache_raw: Dict[str, Any] = {}
+        self._cache_compiled: Optional[_CompiledDocument] = None
+        self._cache_ready = False
 
     @property
     def policy_path(self) -> Path:
@@ -105,8 +129,8 @@ class AdapterPolicyManager:
                 reason="internal_platform_exempt",
             )
 
-        policy_data = self._load_policy_data()
-        for policy, source in self._iter_resolved_policies(policy_data, identity, normalized_chat_type):
+        _policy_data, compiled = self._cached_policy()
+        for policy, source in self._iter_compiled_policies(compiled, identity, normalized_chat_type):
             policy_result = self._evaluate_policy(
                 policy,
                 source=source,
@@ -512,9 +536,9 @@ class AdapterPolicyManager:
             )
 
         # 停用条目仍保存在名单中，但不参与运行时匹配（包括通配符）。
-        disabled_ids = set(self._normalize_id_list(policy.get("disabled_ids")))
-        deny_ids = [item for item in self._normalize_id_list(policy.get("deny_ids")) if item not in disabled_ids]
-        allow_ids = [item for item in self._normalize_id_list(policy.get("allow_ids")) if item not in disabled_ids]
+        disabled_ids = self._id_set(policy.get("disabled_ids"))
+        deny_ids = self._id_set(policy.get("deny_ids")) - disabled_ids
+        allow_ids = self._id_set(policy.get("allow_ids")) - disabled_ids
         if target_id in deny_ids or "*" in deny_ids:
             return AdapterPolicyResult(
                 allowed=False,
@@ -556,7 +580,7 @@ class AdapterPolicyManager:
         if list_type not in _SUPPORTED_LIST_TYPES:
             list_type = "whitelist"
 
-        ids = self._normalize_id_list(policy.get("ids"))
+        ids = self._id_set(policy.get("ids"))
         wildcard_matched = "*" in ids
         target_matched = target_id in ids or wildcard_matched
         if list_type == "whitelist":
@@ -577,14 +601,145 @@ class AdapterPolicyManager:
             matched_ids=["*"] if wildcard_matched else ([target_id] if target_matched else []),
         )
 
+    def _id_set(self, value: Any) -> FrozenSet[str]:
+        if isinstance(value, frozenset):
+            return value
+        return frozenset(self._normalize_id_list(value))
+
+    def _compile_chat_policy(self, chat_policy: Mapping[str, Any]) -> Dict[str, Any]:
+        disabled_ids = frozenset(self._normalize_id_list(chat_policy.get("disabled_ids")))
+        compiled: Dict[str, Any] = {
+            "disabled": bool(chat_policy.get("disabled", False)),
+            "disabled_ids": frozenset(),
+            "deny_ids": frozenset(self._normalize_id_list(chat_policy.get("deny_ids"))) - disabled_ids,
+            "allow_ids": frozenset(self._normalize_id_list(chat_policy.get("allow_ids"))) - disabled_ids,
+        }
+        if "list_type" in chat_policy:
+            compiled["list_type"] = chat_policy.get("list_type")
+        if "ids" in chat_policy:
+            compiled["ids"] = frozenset(self._normalize_id_list(chat_policy.get("ids")))
+        if "default_action" in chat_policy:
+            compiled["default_action"] = chat_policy.get("default_action")
+        return compiled
+
+    def _compile_policy(self, policy_data: Mapping[str, Any]) -> _CompiledDocument:
+        adapters: List[_CompiledAdapter] = []
+        raw_adapters = policy_data.get("adapters")
+        if isinstance(raw_adapters, list):
+            for item in raw_adapters:
+                if not isinstance(item, Mapping):
+                    continue
+                chats: Dict[str, Dict[str, Any]] = {}
+                for chat_type in _SUPPORTED_CHAT_TYPES:
+                    typed = item.get(chat_type)
+                    if isinstance(typed, Mapping):
+                        chats[chat_type] = self._compile_chat_policy(typed)
+                adapters.append(
+                    _CompiledAdapter(
+                        adapter_id=str(item.get("adapter_id") or "").strip(),
+                        plugin_id=str(item.get("plugin_id") or "").strip(),
+                        gateway_name=str(item.get("gateway_name") or "").strip(),
+                        platform=str(item.get("platform") or "").strip(),
+                        account_id=str(item.get("account_id") or "").strip(),
+                        scope=str(item.get("scope") or "").strip(),
+                        specificity=self._adapter_policy_specificity(item),
+                        disabled=bool(item.get("disabled", False)),
+                        chats=chats,
+                    )
+                )
+        defaults: Dict[str, Dict[str, Any]] = {}
+        raw_defaults = policy_data.get("defaults")
+        if isinstance(raw_defaults, Mapping):
+            for chat_type in _SUPPORTED_CHAT_TYPES:
+                typed = raw_defaults.get(chat_type)
+                if isinstance(typed, Mapping):
+                    defaults[chat_type] = self._compile_chat_policy(typed)
+        return _CompiledDocument(adapters=adapters, defaults=defaults)
+
+    def _compiled_adapter_matches(self, adapter: _CompiledAdapter, identity: AdapterIdentity) -> bool:
+        if adapter.adapter_id and adapter.adapter_id != identity.adapter_id:
+            return False
+        if adapter.plugin_id and adapter.plugin_id != identity.plugin_id:
+            return False
+        if adapter.gateway_name and adapter.gateway_name != identity.gateway_name:
+            return False
+        if adapter.platform and adapter.platform != identity.platform:
+            return False
+        if adapter.account_id and adapter.account_id != (identity.account_id or ""):
+            return False
+        if adapter.scope and adapter.scope != (identity.scope or ""):
+            return False
+        return bool(
+            adapter.adapter_id or adapter.plugin_id or adapter.gateway_name
+            or adapter.platform or adapter.account_id or adapter.scope
+        )
+
+    def _iter_compiled_policies(
+        self,
+        document: _CompiledDocument,
+        identity: AdapterIdentity,
+        chat_type: str,
+    ) -> List[tuple[Dict[str, Any], str]]:
+        matched: List[Tuple[int, Dict[str, Any]]] = []
+        for adapter in document.adapters:
+            if not self._compiled_adapter_matches(adapter, identity):
+                continue
+            if adapter.disabled:
+                matched.append((adapter.specificity, {"disabled": True}))
+                continue
+            chat = adapter.chats.get(chat_type)
+            if chat is not None:
+                matched.append((adapter.specificity, chat))
+        resolved: List[tuple[Dict[str, Any], str]] = [
+            (policy, "adapter") for _score, policy in sorted(matched, key=lambda pair: pair[0], reverse=True)
+        ]
+        default_policy = document.defaults.get(chat_type)
+        if default_policy is not None:
+            resolved.append((default_policy, "defaults"))
+        return resolved
+
+    def _store_policy_cache(
+        self,
+        signature: Optional[Tuple[int, int]],
+        raw: Dict[str, Any],
+        compiled: _CompiledDocument,
+    ) -> None:
+        self._cache_signature = signature
+        self._cache_raw = raw
+        self._cache_compiled = compiled
+        self._cache_ready = True
+
+    def _invalidate_policy_cache(self) -> None:
+        self._cache_ready = False
+        self._cache_compiled = None
+        self._cache_signature = None
+        self._cache_raw = {}
+
+    def _cached_policy(self) -> Tuple[Dict[str, Any], _CompiledDocument]:
+        """按 mtime 与大小复用已编译规则；文件没变时不再解析 TOML。"""
+        try:
+            info = self._policy_path.stat()
+        except FileNotFoundError:
+            if self._cache_ready and self._cache_signature is None and self._cache_compiled is not None:
+                return self._cache_raw, self._cache_compiled
+            compiled = self._compile_policy({})
+            self._store_policy_cache(None, {}, compiled)
+            return {}, compiled
+        signature = (info.st_mtime_ns, info.st_size)
+        if self._cache_ready and self._cache_signature == signature and self._cache_compiled is not None:
+            return self._cache_raw, self._cache_compiled
+        with self._policy_path.open("rb") as policy_file:
+            loaded = tomllib.load(policy_file)
+        raw = loaded if isinstance(loaded, dict) else {}
+        compiled = self._compile_policy(raw)
+        self._store_policy_cache(signature, raw, compiled)
+        return raw, compiled
+
     def _load_policy_data(self) -> Dict[str, Any]:
         """读取策略 TOML；不存在时返回空策略。"""
 
-        if not self._policy_path.exists():
-            return {}
-
-        with self._policy_path.open("r", encoding="utf-8") as policy_file:
-            return tomlkit.load(policy_file).unwrap()
+        raw, _compiled = self._cached_policy()
+        return raw
 
     def _load_policy_doc(self) -> Any:
         """读取可写 TOML 文档；不存在时创建空文档。"""
@@ -692,6 +847,7 @@ class AdapterPolicyManager:
         with temporary_path.open("w", encoding="utf-8") as policy_file:
             policy_file.write(tomlkit.dumps(policy_doc))
         temporary_path.replace(self._policy_path)
+        self._invalidate_policy_cache()
 
     @staticmethod
     def _normalize_id_list(value: Any) -> List[str]:

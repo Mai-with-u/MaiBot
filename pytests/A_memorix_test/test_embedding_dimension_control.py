@@ -7,9 +7,9 @@ import asyncio
 import numpy as np
 import pytest
 
-from A_memorix.core.embedding import api_adapter as api_adapter_module
-from A_memorix.core.embedding.api_adapter import EmbeddingAPIAdapter
-from A_memorix.core.utils.runtime_self_check import run_embedding_runtime_self_check
+from src.A_memorix.core.embedding import api_adapter as api_adapter_module
+from src.A_memorix.core.embedding.api_adapter import EmbeddingAPIAdapter
+from src.A_memorix.core.utils.runtime_self_check import run_embedding_runtime_self_check
 
 
 class _FakeEmbeddingClient:

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ComponentGalleryCanvas } from '../component-gallery-canvas'
@@ -28,13 +28,22 @@ function setupCanvas() {
 
 function readCamera(board: HTMLElement) {
   const values = board.style.transform.match(
-    /translate\(([-\d.]+)px, ([-\d.]+)px\) scale\(([-\d.]+)\)/
-  )!
+    /translate3d\(([-\d.]+)px, ([-\d.]+)px, 0(?:px)?\) scale\(([-\d.]+)\)/
+  )
+  if (!values) throw new Error(`unexpected transform: ${board.style.transform}`)
   return { x: Number(values[1]), y: Number(values[2]), scale: Number(values[3]) }
 }
 
+async function flushFrame() {
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => resolve())
+    })
+  })
+}
+
 describe('组件画布缩放', () => {
-  it('容器有偏移且祖先缩放为 125% 时仍保持鼠标下的画布坐标不变', () => {
+  it('容器有偏移且祖先缩放为 125% 时仍保持鼠标下的画布坐标不变', async () => {
     const { area, board } = setupCanvas()
     const event = new WheelEvent('wheel', {
       bubbles: true,
@@ -44,6 +53,7 @@ describe('组件画布缩放', () => {
       clientY: 247.5,
     })
     fireEvent(area, event)
+    await flushFrame()
     const camera = readCamera(board)
     expect(event.defaultPrevented).toBe(true)
     expect(camera.scale).toBeGreaterThan(1)

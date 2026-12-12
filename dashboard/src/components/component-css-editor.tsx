@@ -38,16 +38,14 @@ export function ComponentCSSEditor({
   return (
     <div className={disabled ? 'space-y-2 opacity-50' : 'space-y-2'}>
       <div className="flex items-center justify-between">
-        <Label className="text-sm font-medium">
-          {label || '自定义 CSS'}
-        </Label>
-        
+        <Label className="text-sm font-medium">{label || '自定义 CSS'}</Label>
+
         <Button
           variant="ghost"
           size="sm"
           onClick={() => onChange('')}
           disabled={disabled || !value}
-          className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
+          className="text-muted-foreground hover:text-destructive h-7 px-2 text-xs"
           title="清除所有 CSS"
         >
           <Trash2 className="mr-1.5 h-3.5 w-3.5" />
@@ -66,12 +64,12 @@ export function ComponentCSSEditor({
         />
 
         {warnings.length > 0 && (
-          <div className="border-t border-yellow-200 dark:border-yellow-800 bg-yellow-50 dark:bg-yellow-950/30 p-3">
-            <div className="flex items-center gap-2 text-yellow-800 dark:text-yellow-200 text-xs font-medium mb-1">
+          <div className="border-t border-yellow-200 bg-yellow-50 p-3 dark:border-yellow-800 dark:bg-yellow-950/30">
+            <div className="mb-1 flex items-center gap-2 text-xs font-medium text-yellow-800 dark:text-yellow-200">
               <AlertTriangle className="h-3.5 w-3.5" />
               检测到不安全的 CSS 规则：
             </div>
-            <ul className="text-[10px] sm:text-xs text-yellow-700 dark:text-yellow-300 space-y-0.5 ml-5 list-disc">
+            <ul className="ml-5 list-disc space-y-0.5 text-[10px] text-yellow-700 sm:text-xs dark:text-yellow-300">
               {warnings.map((w, i) => (
                 <li key={i}>{w}</li>
               ))}

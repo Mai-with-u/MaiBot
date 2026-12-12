@@ -89,7 +89,8 @@ function getModelTestStatus(result: ModelTestResult | undefined, isTesting: bool
   }
 
   if (result.success) {
-    const isEmbeddingTest = result.test_kind === 'text_embedding' || result.test_kind === 'image_embedding'
+    const isEmbeddingTest =
+      result.test_kind === 'text_embedding' || result.test_kind === 'image_embedding'
     const summary = isEmbeddingTest
       ? `测试通过：嵌入向量正常${result.embedding_dimension ? `（维度 ${result.embedding_dimension}）` : ''}`
       : result.test_kind === 'replyer'
@@ -131,133 +132,162 @@ export const ModelTable = React.memo(function ModelTable({
       padding="none"
       className="hidden overflow-hidden md:block"
     >
-        <Table aria-label="模型列表" className="table-fixed min-w-0 [&_th]:px-2 [&_td]:px-2 [&_td]:py-2">
-          <TableHeader>
+      <Table
+        aria-label="模型列表"
+        className="min-w-0 table-fixed [&_td]:px-2 [&_td]:py-2 [&_th]:px-2"
+      >
+        <TableHeader>
+          <TableRow>
+            <TableHead className="w-8">
+              <Checkbox
+                checked={selectedModels.size === filteredModels.length && filteredModels.length > 0}
+                onCheckedChange={onToggleSelectAll}
+              />
+            </TableHead>
+            <TableHead>模型</TableHead>
+            <TableHead data-model-column="provider">厂商</TableHead>
+            <TableHead data-model-column="capabilities">能力</TableHead>
+            <TableHead data-model-column="price" className="whitespace-nowrap">
+              价格 <span className="text-muted-foreground font-normal">¥/M</span>
+            </TableHead>
+            <TableHead data-model-column="tasks" className="whitespace-nowrap">
+              负责的工作
+            </TableHead>
+            <TableHead {...ACTION_CELL_ATTR} className={ACTION_CELL_CLASS}>
+              <span className="sr-only">操作</span>
+            </TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {paginatedModels.length === 0 ? (
             <TableRow>
-              <TableHead className="w-8">
-                <Checkbox
-                  checked={
-                    selectedModels.size === filteredModels.length && filteredModels.length > 0
-                  }
-                  onCheckedChange={onToggleSelectAll}
-                />
-              </TableHead>
-              <TableHead>模型</TableHead>
-              <TableHead data-model-column="provider">厂商</TableHead>
-              <TableHead data-model-column="capabilities">能力</TableHead>
-              <TableHead data-model-column="price" className="whitespace-nowrap">
-                价格 <span className="font-normal text-muted-foreground">¥/M</span>
-              </TableHead>
-              <TableHead data-model-column="tasks" className="whitespace-nowrap">负责的工作</TableHead>
-              <TableHead {...ACTION_CELL_ATTR} className={ACTION_CELL_CLASS}>
-                <span className="sr-only">操作</span>
-              </TableHead>
+              <TableCell colSpan={7} className="text-muted-foreground py-8 text-center">
+                {searchQuery ? '未找到匹配的模型' : '暂无模型配置'}
+              </TableCell>
             </TableRow>
-          </TableHeader>
-          <TableBody>
-            {paginatedModels.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={7} className="text-muted-foreground py-8 text-center">
-                  {searchQuery ? '未找到匹配的模型' : '暂无模型配置'}
-                </TableCell>
-              </TableRow>
-            ) : (
-              paginatedModels.map((model, displayIndex) => {
-                const actualIndex = allModels.findIndex((m) => m === model)
-                const used = isModelUsed(model.name)
-                const isTesting = testingModels.has(model.name)
-                const testResult = modelTestResults.get(model.name)
-                const testStatus = getModelTestStatus(testResult, isTesting)
-                return (
-                  <TableRow key={displayIndex}>
-                    <TableCell>
-                      <Checkbox
-                        checked={selectedModels.has(actualIndex)}
-                        onCheckedChange={() => onToggleSelection(actualIndex)}
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <span
-                        className={`block w-fit max-w-full truncate border-b-2 font-mono text-sm ${testStatus.className}`}
-                        title={`${model.name}：${testStatus.description}`}
-                        aria-label={testStatus.description}
-                      >
-                        {model.name}
+          ) : (
+            paginatedModels.map((model, displayIndex) => {
+              const actualIndex = allModels.findIndex((m) => m === model)
+              const used = isModelUsed(model.name)
+              const isTesting = testingModels.has(model.name)
+              const testResult = modelTestResults.get(model.name)
+              const testStatus = getModelTestStatus(testResult, isTesting)
+              return (
+                <TableRow key={displayIndex}>
+                  <TableCell>
+                    <Checkbox
+                      checked={selectedModels.has(actualIndex)}
+                      onCheckedChange={() => onToggleSelection(actualIndex)}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    <span
+                      className={`block w-fit max-w-full truncate border-b-2 font-mono text-sm ${testStatus.className}`}
+                      title={`${model.name}：${testStatus.description}`}
+                      aria-label={testStatus.description}
+                    >
+                      {model.name}
+                    </span>
+                    <span
+                      className="text-muted-foreground block truncate font-mono text-xs"
+                      title={model.model_identifier}
+                    >
+                      {model.model_identifier}
+                    </span>
+                  </TableCell>
+                  <TableCell
+                    data-model-column="provider"
+                    className="truncate font-mono text-sm"
+                    title={model.api_provider}
+                  >
+                    {model.api_provider}
+                  </TableCell>
+                  <TableCell data-model-column="capabilities">
+                    <span
+                      data-model-capabilities="true"
+                      className="text-muted-foreground block truncate text-xs"
+                      aria-label={model.visual ? '已启用视觉' : '未启用视觉'}
+                    >
+                      {modelCapabilityTags(model).join(' · ')}
+                    </span>
+                  </TableCell>
+                  <TableCell
+                    data-model-column="price"
+                    className="font-mono text-sm"
+                    title={
+                      model.model_type === 'tts'
+                        ? undefined
+                        : `输入 ¥${model.price_in}/M，输出 ¥${model.price_out}/M`
+                    }
+                  >
+                    <span className="block truncate">
+                      {model.model_type === 'tts'
+                        ? '按字符计费'
+                        : `${formatModelPrice(model.price_in)} · ${formatModelPrice(model.price_out)}`}
+                    </span>
+                    {!!model.price_periods?.length && (
+                      <span className="text-primary block truncate text-xs font-normal">
+                        {model.price_periods.length} 个价格时段
                       </span>
-                      <span
-                        className="block truncate font-mono text-xs text-muted-foreground"
-                        title={model.model_identifier}
+                    )}
+                  </TableCell>
+                  <TableCell data-model-column="tasks">
+                    <ModelTaskSummary used={used} tasks={getModelTasks?.(model.name) ?? []} />
+                  </TableCell>
+                  <TableCell {...ACTION_CELL_ATTR} className={ACTION_CELL_CLASS}>
+                    <div data-model-row-actions="true">
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        className="shrink-0"
+                        onClick={() => onTest(model.name)}
+                        disabled={
+                          isTesting || model.model_type === 'asr' || model.model_type === 'tts'
+                        }
+                        title={
+                          model.model_type === 'tts'
+                            ? '编辑模型即可试听音色'
+                            : model.model_type === 'asr'
+                              ? '请发送语音消息验证转写'
+                              : '测试模型'
+                        }
+                        aria-label={`测试模型 ${model.name}`}
                       >
-                        {model.model_identifier}
-                      </span>
-                    </TableCell>
-                    <TableCell data-model-column="provider" className="truncate font-mono text-sm" title={model.api_provider}>{model.api_provider}</TableCell>
-                    <TableCell data-model-column="capabilities">
-                      <span
-                        data-model-capabilities="true"
-                        className="block truncate text-xs text-muted-foreground"
-                        aria-label={model.visual ? '已启用视觉' : '未启用视觉'}
+                        {isTesting ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Zap className="h-4 w-4" />
+                        )}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        className="shrink-0"
+                        onClick={() => onEdit(model, actualIndex)}
+                        title="编辑"
+                        aria-label={`编辑模型 ${model.name}`}
                       >
-                        {modelCapabilityTags(model).join(' · ')}
-                      </span>
-                    </TableCell>
-                    <TableCell data-model-column="price" className="font-mono text-sm" title={model.model_type === 'tts' ? undefined : `输入 ¥${model.price_in}/M，输出 ¥${model.price_out}/M`}>
-                      <span className="block truncate">{model.model_type === 'tts' ? '按字符计费' : `${formatModelPrice(model.price_in)} · ${formatModelPrice(model.price_out)}`}</span>
-                      {!!model.price_periods?.length && (
-                        <span className="block truncate text-xs font-normal text-primary">
-                          {model.price_periods.length} 个价格时段
-                        </span>
-                      )}
-                    </TableCell>
-                    <TableCell data-model-column="tasks">
-                      <ModelTaskSummary used={used} tasks={getModelTasks?.(model.name) ?? []} />
-                    </TableCell>
-                    <TableCell {...ACTION_CELL_ATTR} className={ACTION_CELL_CLASS}>
-                      <div data-model-row-actions="true">
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          className="shrink-0"
-                          onClick={() => onTest(model.name)}
-                          disabled={isTesting || model.model_type === 'asr' || model.model_type === 'tts'}
-                          title={model.model_type === 'tts' ? '编辑模型即可试听音色' : model.model_type === 'asr' ? '请发送语音消息验证转写' : '测试模型'}
-                          aria-label={`测试模型 ${model.name}`}
-                        >
-                          {isTesting ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                          ) : (
-                            <Zap className="h-4 w-4" />
-                          )}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          className="shrink-0"
-                          onClick={() => onEdit(model, actualIndex)}
-                          title="编辑"
-                          aria-label={`编辑模型 ${model.name}`}
-                        >
-                          <Pencil className="h-4 w-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          data-action="delete"
-                          className="shrink-0"
-                          onClick={() => onDelete(actualIndex)}
-                          title="删除"
-                          aria-label={`删除模型 ${model.name}`}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                )
-              })
-            )}
-          </TableBody>
-        </Table>
+                        <Pencil className="h-4 w-4" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        data-action="delete"
+                        className="shrink-0"
+                        onClick={() => onDelete(actualIndex)}
+                        title="删除"
+                        aria-label={`删除模型 ${model.name}`}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              )
+            })
+          )}
+        </TableBody>
+      </Table>
     </DataPanel>
   )
 })

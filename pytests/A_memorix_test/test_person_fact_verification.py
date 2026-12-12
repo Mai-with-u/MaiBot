@@ -2,10 +2,11 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, cast
 
 import pytest
 
+from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.runtime.services.ingest_service import MemoryIngestService
 from src.A_memorix.core.runtime.services.profile_admin_service import MemoryProfileAdminService
 from src.A_memorix.core.storage.metadata_store import MetadataStore
@@ -66,7 +67,7 @@ def test_direct_person_fact_requires_same_sender_stream_and_quote(monkeypatch: p
 def test_verified_repeat_promotes_existing_uncertain_claim(tmp_path: Path) -> None:
     store = MetadataStore(data_dir=tmp_path)
     store.connect()
-    writer = MemoryIngestService(SimpleNamespace(metadata_store=store))
+    writer = MemoryIngestService(cast(SDKMemoryKernel, SimpleNamespace(metadata_store=store)))
     try:
         content = "她喜欢猫。"
         paragraph_hash = store.add_paragraph(content=content, source="person_fact:test:alice", knowledge_type="factual")
@@ -118,7 +119,7 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
 ) -> None:
     store = MetadataStore(data_dir=tmp_path / "metadata")
     store.connect()
-    writer = MemoryIngestService(SimpleNamespace(metadata_store=store))
+    writer = MemoryIngestService(cast(SDKMemoryKernel, SimpleNamespace(metadata_store=store)))
     try:
         for index in range(257):
             text = f"她收藏藏品{index:03d}。"
@@ -144,7 +145,7 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
                 metadata=metadata,
                 timestamp=None,
             )
-        service = MemoryProfileAdminService(SimpleNamespace(metadata_store=store))
+        service = MemoryProfileAdminService(cast(SDKMemoryKernel, SimpleNamespace(metadata_store=store)))
         candidates = service._uncertain_profile_candidates("test:alice", "你还收藏藏品256吗")
         assert candidates["uncertain_fact_count"] == 257
         assert any("藏品256" in item["text"] for item in candidates["uncertain_candidates"])
@@ -154,10 +155,13 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
             return None
 
         admin = MemoryProfileAdminService(
-            SimpleNamespace(
-                metadata_store=store,
-                person_profile_service=PersonProfileService(metadata_store=store),
-                initialize=initialize,
+            cast(
+                SDKMemoryKernel,
+                SimpleNamespace(
+                    metadata_store=store,
+                    person_profile_service=PersonProfileService(metadata_store=store),
+                    initialize=initialize,
+                ),
             )
         )
         profile = await admin.memory_profile_admin(

@@ -89,7 +89,8 @@ const examples: ComponentExample[] = [
     name: 'DashedButton',
     file: 'dashed-button',
     category: '基础',
-    description: '虚线按钮：用于添加厂商、安排模型等操作。千禧风格下，悬停时像键帽一样凸起，按下或展开菜单时呈现压入效果。',
+    description:
+      '虚线按钮：用于添加厂商、安排模型等操作。千禧风格下，悬停时像键帽一样凸起，按下或展开菜单时呈现压入效果。',
     preview: (
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -552,7 +553,7 @@ export default function ComponentGallery({ heading }: { heading?: ReactNode }) {
           >
             {group.examples.map((example) => (
               <section
-                key={example.file}
+                key={example.name}
                 data-gallery-item
                 aria-label={example.name}
                 className="mb-4 inline-block w-full break-inside-avoid align-top"

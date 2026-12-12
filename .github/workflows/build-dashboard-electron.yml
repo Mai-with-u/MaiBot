@@ -1,0 +1,124 @@
+name: Build Dashboard Electron (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要构建的分支、Tag 或提交 SHA'
+        required: false
+        default: 'dev'
+        type: string
+      platform:
+        description: '目标构建平台'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - windows
+          - macos
+          - linux
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    if: github.repository == 'Mai-with-u/MaiBot'
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Lock source reachable from a repository branch or tag
+        id: source
+        run: |
+          commit=$(git rev-parse HEAD)
+          test -n "$(git for-each-ref --format='%(refname)' --contains "$commit" refs/remotes/origin/ refs/tags/)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: source
+    name: Build Electron (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.platform == 'windows' && '[{"target":"windows","os":"windows-latest","script":"electron:dist:win"}]' || inputs.platform == 'macos' && '[{"target":"macos","os":"macos-latest","script":"electron:dist:mac"}]' || inputs.platform == 'linux' && '[{"target":"linux","os":"ubuntu-24.04","script":"electron:dist:linux"}]' || '[{"target":"windows","os":"windows-latest","script":"electron:dist:win"},{"target":"macos","os":"macos-latest","script":"electron:dist:mac"},{"target":"linux","os":"ubuntu-24.04","script":"electron:dist:linux"}]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Dashboard (Bun + Electron Cache)
+        uses: ./.github/actions/setup-dashboard # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
+        with:
+          skip-electron-download: "false"
+
+      - name: Run quality checks before packaging
+        working-directory: dashboard
+        shell: bash
+        run: |
+          bun run typecheck
+          bun run lint
+          bun run test:run
+
+      - name: Package Electron installer
+        working-directory: dashboard
+        shell: bash
+        env:
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/electron-builder-cache
+          BUILD_SCRIPT: ${{ matrix.script }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          bun run "$BUILD_SCRIPT"
+          bun run electron:verify
+
+      - name: Upload Electron distributables
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashboard-electron-${{ matrix.target }}
+          path: |
+            dashboard/dist-electron/*.exe
+            dashboard/dist-electron/*.dmg
+            dashboard/dist-electron/*.AppImage
+            dashboard/dist-electron/*.blockmap
+            dashboard/dist-electron/latest*.yml
+          if-no-files-found: error
+          retention-days: 30
+
+  attest:
+    needs: [source, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dashboard-electron-*
+          path: installers
+      - name: Record the Electron build source
+        env:
+          SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
+        run: python .github/scripts/build_provenance.py build-dashboard-electron.yml
+      - name: Attest Electron installers
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            installers/*/*.exe
+            installers/*/*.dmg
+            installers/*/*.AppImage
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: ${{ runner.temp }}/provenance.json

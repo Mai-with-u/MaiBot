@@ -33,7 +33,12 @@ describe('SurveyQuestion 公共结构', () => {
   it('渲染标题、必填星号、描述与错误提示', () => {
     render(
       <SurveyQuestion
-        question={makeQuestion({ type: 'text', title: '你的昵称', description: '请如实填写', required: true })}
+        question={makeQuestion({
+          type: 'text',
+          title: '你的昵称',
+          description: '请如实填写',
+          required: true,
+        })}
         value={undefined}
         onChange={vi.fn()}
         error="此题为必填项"
@@ -191,11 +196,7 @@ describe('SurveyQuestion 评分题', () => {
     const user = userEvent.setup()
     const onChange = vi.fn()
     render(
-      <SurveyQuestion
-        question={makeQuestion({ type: 'rating' })}
-        value={3}
-        onChange={onChange}
-      />
+      <SurveyQuestion question={makeQuestion({ type: 'rating' })} value={3} onChange={onChange} />
     )
     const stars = screen.getAllByRole('button')
     expect(stars).toHaveLength(5)
@@ -226,7 +227,13 @@ describe('SurveyQuestion 量表题', () => {
   it('渲染滑块的范围、当前值与两端标签', () => {
     render(
       <SurveyQuestion
-        question={makeQuestion({ type: 'scale', min: 1, max: 10, minLabel: '很差', maxLabel: '很好' })}
+        question={makeQuestion({
+          type: 'scale',
+          min: 1,
+          max: 10,
+          minLabel: '很差',
+          maxLabel: '很好',
+        })}
         value={7}
         onChange={vi.fn()}
       />

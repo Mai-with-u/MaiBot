@@ -34,7 +34,8 @@ export const desktopPetStatusQueryOptions = queryOptions({
   queryKey: ['desktop-pet-status'],
   queryFn: ({ signal }) => getDesktopPetStatus(signal),
   // 开启时及时更新状态，关闭时降低轮询频率。
-  refetchInterval: (query) => query.state.data?.enabled ? 3_000 : 30_000,
+  refetchInterval: (query) => (query.state.data?.enabled ? 3_000 : 30_000),
+  refetchIntervalInBackground: false,
   retry: false,
 })
 
@@ -76,7 +77,7 @@ export function getDesktopPetSkin(skinId: string, signal?: AbortSignal) {
 export type DesktopPetCardState = 'idle' | 'thinking' | 'hidden' | 'starting' | 'waiting' | 'error'
 
 export function desktopPetCardState(status: DesktopPetStatus): DesktopPetCardState {
-  if (status.error || !status.supported) return 'error'
+  if (!status.supported || (status.error && !(status.running && status.ready))) return 'error'
   if (status.mode === 'remote' && !status.running) return 'waiting'
   if (!status.ready) return 'starting'
   if (status.thinking) return 'thinking'

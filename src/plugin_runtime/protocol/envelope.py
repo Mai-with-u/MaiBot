@@ -76,7 +76,7 @@ class Envelope(BaseModel):
 
     protocol_version: str = Field(default=PROTOCOL_VERSION, description="协议版本")
     """协议版本"""
-    request_id: int = Field(description="单调递增请求 ID")
+    request_id: int = Field(strict=True, description="单调递增请求 ID")
     """单调递增请求 ID"""
     message_type: MessageType = Field(description="消息类型")
     """消息类型"""
@@ -84,9 +84,13 @@ class Envelope(BaseModel):
     """RPC 方法名"""
     plugin_id: str = Field(default="", description="目标插件 ID")
     """目标插件 ID"""
-    timestamp_ms: int = Field(default_factory=lambda: int(time.time() * 1000), description="发送时间戳 (ms)")
+    timestamp_ms: int = Field(
+        default_factory=lambda: int(time.time() * 1000),
+        strict=True,
+        description="发送时间戳 (ms)",
+    )
     """发送时间戳 (ms)"""
-    timeout_ms: int = Field(default=30000, description="相对超时 (ms)")
+    timeout_ms: int = Field(default=30000, strict=True, description="相对超时 (ms)")
     """相对超时 (ms)"""
     payload: Dict[str, Any] = Field(default_factory=dict, description="业务数据")
     """业务数据"""

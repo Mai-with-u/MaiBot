@@ -258,11 +258,11 @@ describe('BackendManager', () => {
     const api = installElectronAPI({
       getBackends: vi.fn().mockImplementation(async () => backends),
       getActiveBackend: vi.fn().mockResolvedValue(localBackend),
-      updateBackend: vi.fn().mockImplementation(
-        async (id: string, patch: Partial<BackendConnection>) => {
+      updateBackend: vi
+        .fn()
+        .mockImplementation(async (id: string, patch: Partial<BackendConnection>) => {
           backends = backends.map((item) => (item.id === id ? { ...item, ...patch } : item))
-        }
-      ),
+        }),
     })
     await renderLoaded(<BackendManager open onOpenChange={vi.fn()} />)
 

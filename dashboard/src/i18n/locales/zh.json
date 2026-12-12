@@ -181,7 +181,7 @@
     "moveCard": "拖动或用方向键移动「{{name}}」",
     "cardWidth": "卡片宽度",
     "addCard": "把「{{name}}」加到面板",
-    "libraryHint": "点 + 加回面板；统计类卡片会放在刻线以下。",
+    "libraryHint": "点 + 加回面板；统计类卡片会放在统计区域。",
     "libraryEmpty": "所有卡片都在面板上了",
     "closeLibrary": "收起卡片库",
     "refreshQuote": "换一句",
@@ -298,7 +298,10 @@
       "agent": "独立 Agent",
       "localChat": "本地聊天室",
       "settings": "WEBUI设置"
-    }
+    },
+    "restartConfirmTitle": "重启麦麦",
+    "restartConfirmDescription": "重启期间会短暂断开连接并重新加载配置，确定现在重启吗？",
+    "restartConfirmAction": "确认重启"
   },
   "statisticsPage": {
     "title": "详细统计数据",
@@ -628,7 +631,49 @@
       "send": "发送",
       "thinking": "思考中",
       "tool": "操作中",
-      "idle": "空闲"
+      "idle": "空闲",
+      "pause": "暂停运行",
+      "cancelTask": "取消任务",
+      "resetSession": "重置会话",
+      "allSessions": "全部会话",
+      "directSession": "WebUI 直接对话",
+      "sharedSession": "共享会话",
+      "unknownChat": "聊天会话",
+      "sessionsLabel": "Agent 会话筛选",
+      "scopePerChat": "按聊天隔离",
+      "scopeShared": "共享会话",
+      "concurrencyBadge": "并发 {{active}}/{{max}}",
+      "planTitle": "执行计划",
+      "tokensBadge": "{{count}} tokens",
+      "permissionRequests": "待审批权限",
+      "permissionTitle": "工具权限审批",
+      "allowOnce": "仅本次允许",
+      "allowAlways": "本会话始终允许",
+      "rejectOnce": "拒绝",
+      "rejectAlways": "始终拒绝",
+      "outsideWorkspace": "超出工作区",
+      "sessionMode": "会话模式",
+      "sessionControls": "会话运行参数",
+      "sessionControlsTempHint": "仅当前连接生效，重连后将恢复默认配置",
+      "policyApprovalRequired": "需审批",
+      "policyApprovalRequiredDesc": "执行命令和修改文件前询问",
+      "policyAutoAcceptEdits": "自动接受编辑",
+      "policyAutoAcceptEditsDesc": "自动批准编辑，其他操作前询问",
+      "policyFullAccess": "完全访问",
+      "policyFullAccessDesc": "允许执行命令和编辑，无需确认",
+      "cancelDetachedNotice": "取消请求未获外部 Agent 确认，已摘除原会话绑定，后续将开启新会话。",
+      "cancelPreservedNotice": "取消请求未获远端确认（本轮可能已在取消前结束），原会话绑定已保留。",
+      "legacySharedSessionNotice": "检测到旧版本留下的共享会话（session_id），当前配置为按聊天隔离（per_chat），旧共享上下文不会自动加载。如需继续沿用原共享会话，请在设置中将 agent.session_scope 切回 shared。",
+      "dismissLegacyNotice": "关闭旧共享会话提示",
+      "closeNotice": "关闭",
+      "staleDraftNotice": "原目标会话（{{label}}）已消失，草稿已保留。请重新选择目标会话，或确认改发至当前目标。",
+      "confirmSendToCurrentTarget": "确认改发至当前目标",
+      "targetSessionPrefix": "目标会话：",
+      "targetReplyToChatEnabled": "（已开启回传：回复将发回原聊天）",
+      "targetContextWebuiOnly": "（共用该聊天上下文，结果仅在 WebUI 显示，不发回原聊天）",
+      "directTargetPrefix": "当前发往：",
+      "directTargetWebuiOnly": "（仅在 WebUI 显示）",
+      "allowReplyToChat": "允许将回复发回原聊天"
     },
     "setupTrial": {
       "title": "试试和麦麦聊天",
@@ -705,7 +750,7 @@
       "newVirtual": "新建虚拟身份对话",
       "observedAvatarAlt": "{{name}} 的头像",
       "observedBadge": "观察",
-      "observedChats": "麦麦的聊天流",
+      "observedChats": "{{name}}的聊天流",
       "openSettings": "打开 {{name}} 的聊天设置",
       "online": "在线",
       "searchPlaceholder": "搜索聊天流…",
@@ -796,7 +841,7 @@
     }
   },
   "layout": {
-    "verifyingLogin": "麦麦正在啃食服务器...",
+    "verifyingLogin": "正在加载...",
     "logoTitle": "MaiBot WebUI",
     "logoTitleShort": "M"
   },
@@ -1169,7 +1214,7 @@
       "buildTool": "构建工具",
       "openSourceThanks": "开源库感谢",
       "openSourceLicense": "开源许可",
-      "openSourceDesc": "本项目在 GitHub 开源，欢迎 Star ⭐ 支持！",
+      "openSourceDesc": "本项目在 GitHub 开源，欢迎 Star 支持。",
       "visitGitHub": "前往 GitHub",
       "appDesc": "麦麦（MaiBot）的现代化 Web 管理界面",
       "maimaiCore": "MaiBot 核心",
@@ -1275,11 +1320,11 @@
         "description": ""
       },
       "replyer": {
-        "title": "设置 回复模型",
-        "description": "这个模型决定了ta说话的风格，适合文笔和风格好的模型"
+        "title": "设置回复模型",
+        "description": "这个模型决定了麦麦说话的风格，适合文笔和风格好的模型"
       },
       "planner": {
-        "title": "设置 行为模型",
+        "title": "设置行为模型",
         "description": "这个模型控制麦麦的行为，需要能够使用工具，理解任务，拥有Agent能力的模型"
       },
       "basicSettings": {
@@ -1467,17 +1512,17 @@
         "personality": {
           "label": "人格特征",
           "placeholder": "描述机器人的人格特质和身份特征（建议 120 字以内）",
-          "description": "ta的性格特点和关键信息"
+          "description": "麦麦的性格特点和关键信息"
         },
         "behaviorStyle": {
           "label": "行为风格",
           "placeholder": "描述何时参与聊天、如何观察局面以及何时保持安静",
-          "description": "ta聊天时的行为和做事风格"
+          "description": "麦麦聊天时的行为和做事风格"
         },
         "replyStyle": {
           "label": "表达风格",
           "placeholder": "描述机器人说话的表达风格、表达习惯",
-          "description": "ta说话的风格"
+          "description": "麦麦说话的风格"
         },
         "multipleReplyStyle": {
           "label": "备用表达风格",

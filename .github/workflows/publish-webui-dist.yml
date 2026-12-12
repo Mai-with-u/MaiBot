@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - dev
-      - r-dev
     paths:
       - "dashboard/**"
   workflow_dispatch:
@@ -17,24 +16,96 @@ permissions:
   contents: read
 
 jobs:
-  build-and-publish:
-    outputs:
-      webui_version: ${{ steps.package_version.outputs.webui_version }}
+  build:
+    if: github.repository == 'Mai-with-u/MaiBot'
     runs-on: ubuntu-24.04
-    environment: webui
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          bun-version: "1.2.1"
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Verify dashboard version is ahead of all published stable releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-project --with packaging python - <<'PY'
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          import json
+          import re
+          import time
+
+          from packaging.version import InvalidVersion, Version
+
+          base_version = str(json.loads(Path("dashboard/package.json").read_text(encoding="utf-8"))["version"]).strip()
+          if re.fullmatch(r"\d+\.\d+\.\d+", base_version) is None:
+              raise SystemExit(f"dashboard/package.json 版本号必须为正式 x.y.z 序列（如 1.10.10），当前为: {base_version}")
+          target = Version(base_version)
+
+          data = None
+          last_error = None
+          for attempt in range(1, 4):
+              try:
+                  req = Request("https://pypi.org/pypi/maibot-dashboard/json", headers={"User-Agent": "MaiBot-CI"})
+                  with urlopen(req, timeout=30) as resp:
+                      data = json.load(resp)
+                  break
+              except HTTPError as exc:
+                  if exc.code == 404:
+                      data = {"releases": {}}
+                      break
+                  last_error = exc
+              except Exception as exc:
+                  last_error = exc
+              if attempt < 3:
+                  time.sleep(5)
+          if data is None:
+              raise SystemExit(f"检查 PyPI maibot-dashboard 发布列表失败: {last_error}")
+
+          stable_versions = []
+          for raw_ver, files in data.get("releases", {}).items():
+              if not files or all(f.get("yanked", False) for f in files):
+                  continue
+              try:
+                  parsed = Version(raw_ver)
+              except InvalidVersion:
+                  continue
+              if not parsed.is_prerelease and not parsed.is_devrelease:
+                  stable_versions.append(parsed)
+
+          latest_stable = max(stable_versions) if stable_versions else None
+          if latest_stable is not None and latest_stable >= target:
+              raise SystemExit(
+                  f"PyPI 已存在正式版 maibot-dashboard=={latest_stable}（>= 当前 dashboard/package.json 的 {target}）；"
+                  f"请先将 dev 分支的 dashboard/package.json 推进到高于 {latest_stable} 的未发布版本号，避免 PEP 440 排序倒挂"
+              )
+          print(f"版本号校验通过：目标序列 {target} 严格高于 PyPI 最新正式版 {latest_stable}")
+          PY
+
+      - name: Setup Dashboard (Bun + Cache)
+        uses: ./.github/actions/setup-dashboard # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
+
+      - name: Type check dashboard
+        working-directory: dashboard
+        run: bun run typecheck
+
+      - name: Lint dashboard
+        working-directory: dashboard
+        run: bun run lint
+
+      - name: Test dashboard
+        working-directory: dashboard
+        run: bun run test:run
 
       - name: Build dashboard
         working-directory: dashboard
-        run: |
-          bash ../.github/scripts/install_dashboard_dependencies.sh
-          bun run build
+        run: bun run build
 
       - name: Prepare dist package
         id: package_version
@@ -43,7 +114,7 @@ jobs:
 
           rm -rf .webui_dist_pkg
           mkdir -p .webui_dist_pkg/maibot_dashboard/dist
-          BASE_VERSION=$(python -c "import json; print(json.load(open('dashboard/package.json'))['version'])")
+          BASE_VERSION=$(python3 -c "import json; print(json.load(open('dashboard/package.json', encoding='utf-8'))['version'])")
           TODAY=$(date -u +%Y%m%d)
           WEBUI_VERSION="${BASE_VERSION}.dev${TODAY}${GITHUB_RUN_NUMBER}"
           echo "webui_version=${WEBUI_VERSION}" >> "$GITHUB_OUTPUT"
@@ -88,65 +159,35 @@ jobs:
           EOF
           cp -a dashboard/dist/. .webui_dist_pkg/maibot_dashboard/dist/
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Build and publish
+      - name: Build and validate distributions
         working-directory: .webui_dist_pkg
         env:
-          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+          UV_INDEX: https://pypi.org/simple
         run: |
-          python -m pip install --upgrade build twine
-          python -m build
-          python -m twine upload -u __token__ -p "$PYPI_API_TOKEN" dist/*
-
-  update-dev-dependency:
-    name: Update Dashboard Dependency
-    needs: build-and-publish
-    if: github.ref_name == 'dev'
-    runs-on: ubuntu-24.04
-    # 构建发布仍可并行，仅串行执行向 dev 写入依赖的阶段。
-    concurrency:
-      group: dashboard-dependency-dev
-      cancel-in-progress: false
-    env:
-      # 优先从官方 PyPI 解析刚发布的包，避免镜像同步延迟。
-      UV_INDEX: https://pypi.org/simple
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout dev
-        uses: actions/checkout@v4
+          uv build --out-dir ../webui-dist
+          uvx twine check --strict ../webui-dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          ref: dev
-          fetch-depth: 0
+          name: webui-dist
+          path: webui-dist/
+          if-no-files-found: error
 
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v5
-
-      - name: Wait for PyPI index and update dashboard dev dependency
-        env:
-          DASHBOARD_DEV_VERSION: ${{ needs.build-and-publish.outputs.webui_version }}
-        run: |
-          uv run --no-project --with packaging --with tomlkit python .github/scripts/update_dashboard_dependency.py
-          uv lock --upgrade-package maibot-dashboard --verbose
-
-      - name: Commit dependency update
-        env:
-          DASHBOARD_DEV_VERSION: ${{ needs.build-and-publish.outputs.webui_version }}
-        run: |
-          set -euo pipefail
-
-          if git diff --quiet -- pyproject.toml requirements.txt; then
-            echo "Dashboard dev 依赖已是 ${DASHBOARD_DEV_VERSION}"
-            exit 0
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml requirements.txt
-          git commit -m "chore: 更新 dashboard dev 依赖至 ${DASHBOARD_DEV_VERSION}"
-          git pull --rebase origin dev
-          git push origin HEAD:dev
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: webui
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webui-dist
+          path: dist
+      - name: Attest Dashboard wheel and source distribution
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'dist/*'
+      - name: Publish Dashboard using PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

@@ -47,13 +47,30 @@ async function loadMarketplace() {
 /** 构造一个满足必需字段的插件市场条目 */
 function createMarketItem(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    id: 'plugin-a', marketplace_id: 'market-a', stats: null,
-    manifest: { manifest_version: 2, id: 'plugin-a', name: '插件 A', version: '1.0.0',
-      description: '测试插件', author: { name: '作者' }, license: 'MIT',
-      host_application: { min_version: '1.0.0' }, keywords: ['测试'],
-      plugin_type: 'chat', i18n: { default_locale: 'ja', locales_path: '_locales' } },
-    releases: { id: 'market-a', manifest_id: 'plugin-a', repositoryUrl: 'https://github.com/test/a',
-      mode: 'releases', versions: [], recommended_version: null },
+    id: 'plugin-a',
+    marketplace_id: 'market-a',
+    stats: null,
+    manifest: {
+      manifest_version: 2,
+      id: 'plugin-a',
+      name: '插件 A',
+      version: '1.0.0',
+      description: '测试插件',
+      author: { name: '作者' },
+      license: 'MIT',
+      host_application: { min_version: '1.0.0' },
+      keywords: ['测试'],
+      plugin_type: 'chat',
+      i18n: { default_locale: 'ja', locales_path: '_locales' },
+    },
+    releases: {
+      id: 'market-a',
+      manifest_id: 'plugin-a',
+      repositoryUrl: 'https://github.com/test/a',
+      mode: 'releases',
+      versions: [],
+      recommended_version: null,
+    },
     ...overrides,
   }
 }
@@ -62,7 +79,9 @@ describe('plugin-api/marketplace', () => {
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
-    httpMocks.backendApi.get.mockReset().mockResolvedValue({ source: 'cnb', plugins: [createMarketItem()] })
+    httpMocks.backendApi.get
+      .mockReset()
+      .mockResolvedValue({ source: 'cnb', plugins: [createMarketItem()] })
     httpMocks.backendApi.post.mockReset()
     localStorage.clear()
     vi.spyOn(console, 'warn').mockImplementation(() => {})
@@ -73,7 +92,11 @@ describe('plugin-api/marketplace', () => {
       httpMocks.backendApi.get.mockResolvedValue({ source, plugins: [createMarketItem()] })
       const marketplace = await loadMarketplace()
       const plugins = await marketplace.fetchPluginList()
-      expect(plugins[0]).toMatchObject({ id: 'plugin-a', marketplace_id: 'market-a', market_data_source: source })
+      expect(plugins[0]).toMatchObject({
+        id: 'plugin-a',
+        marketplace_id: 'market-a',
+        market_data_source: source,
+      })
       expect(plugins[0].manifest).toMatchObject({ default_locale: 'ja', locales_path: '_locales' })
       expect(httpMocks.backendApi.get).toHaveBeenCalledTimes(1)
       expect(httpMocks.backendApi.post).not.toHaveBeenCalled()
@@ -81,12 +104,16 @@ describe('plugin-api/marketplace', () => {
 
     it('列表不含统计，统计由官方统计服务单独提供；强制刷新透传到 Host', async () => {
       const marketplace = await loadMarketplace()
-      expect((await marketplace.fetchPluginList())[0]).toMatchObject({ id: 'plugin-a', marketplace_stats: undefined })
+      expect((await marketplace.fetchPluginList())[0]).toMatchObject({
+        id: 'plugin-a',
+        marketplace_stats: undefined,
+      })
       await marketplace.fetchPluginList()
       expect(httpMocks.backendApi.get).toHaveBeenCalledTimes(1)
       await marketplace.fetchPluginList({ forceRefresh: true })
       expect(httpMocks.backendApi.get).toHaveBeenLastCalledWith('/api/webui/plugins/marketplace', {
-        query: { compatible_only: false, force_refresh: true }, errorMessage: '获取插件市场数据失败',
+        query: { compatible_only: false, force_refresh: true },
+        errorMessage: '获取插件市场数据失败',
       })
       marketplace.invalidatePluginMarketCache()
       expect(marketplace.getCachedPluginList()).toBeNull()
@@ -108,24 +135,42 @@ describe('plugin-api/marketplace', () => {
     it('不同信息源的详情都使用公共接口', async () => {
       const marketplace = await loadMarketplace()
       const plugins = await marketplace.fetchPluginList()
-      httpMocks.backendApi.get.mockResolvedValue({ plugin: createMarketItem(), releases: plugins[0].releases })
-      const detail = await marketplace.fetchPluginDetail({ ...plugins[0], market_data_source: 'github' })
-      expect(detail.id).toBe('plugin-a')
-      expect(httpMocks.backendApi.get).toHaveBeenLastCalledWith('/api/webui/plugins/marketplace/plugin-a', {
-        errorMessage: '获取插件详情失败',
+      httpMocks.backendApi.get.mockResolvedValue({
+        plugin: createMarketItem(),
+        releases: plugins[0].releases,
       })
+      const detail = await marketplace.fetchPluginDetail({
+        ...plugins[0],
+        market_data_source: 'github',
+      })
+      expect(detail.id).toBe('plugin-a')
+      expect(httpMocks.backendApi.get).toHaveBeenLastCalledWith(
+        '/api/webui/plugins/marketplace/plugin-a',
+        {
+          errorMessage: '获取插件详情失败',
+        }
+      )
     })
 
     it('文档只传插件 ID、所选 ref 和本地优先选项，不在前端解析仓库', async () => {
       const marketplace = await loadMarketplace()
       httpMocks.backendApi.get.mockResolvedValue({ content: '# 文档' })
       const signal = new AbortController().signal
-      await expect(marketplace.fetchPluginDocument('plugin/a', 'readme', {
-        preferLocal: false, branch: 'commit', signal,
-      })).resolves.toBe('# 文档')
-      expect(httpMocks.backendApi.get).toHaveBeenCalledWith('/api/webui/plugins/marketplace/plugin%2Fa/readme', {
-        query: { prefer_local: false, branch: 'commit' }, signal, errorMessage: '获取插件文档失败',
-      })
+      await expect(
+        marketplace.fetchPluginDocument('plugin/a', 'readme', {
+          preferLocal: false,
+          branch: 'commit',
+          signal,
+        })
+      ).resolves.toBe('# 文档')
+      expect(httpMocks.backendApi.get).toHaveBeenCalledWith(
+        '/api/webui/plugins/marketplace/plugin%2Fa/readme',
+        {
+          query: { prefer_local: false, branch: 'commit' },
+          signal,
+          errorMessage: '获取插件文档失败',
+        }
+      )
     })
   })
 
@@ -214,16 +259,19 @@ describe('plugin-api/marketplace', () => {
       // 同主次版本、修订号更高：允许
       expect(marketplace.isPluginCompatible('0.10.0', '0.10.2', currentVersion)).toBe(true)
       // 同主版本内，上限落后一个次版本：允许，并标记兼容模式。
-      expect(
-        marketplace.isPluginCompatible('0.9.0', '0.9.9', currentVersion)
-      ).toBe(true)
+      expect(marketplace.isPluginCompatible('0.9.0', '0.9.9', currentVersion)).toBe(true)
       expect(marketplace.isPluginCompatibilityMode('0.9.0', '0.9.9', currentVersion)).toBe(true)
       expect(marketplace.isPluginCompatibilityMode('0.9.0', '0.10.5', currentVersion)).toBe(false)
       // 超过一个次版本或跨主版本仍然拒绝。
       expect(marketplace.isPluginCompatible('0.8.0', '0.8.9', currentVersion)).toBe(false)
-      expect(marketplace.isPluginCompatible('0.0.0', '0.99.99', {
-        version: '1.0.0', version_major: 1, version_minor: 0, version_patch: 0,
-      })).toBe(false)
+      expect(
+        marketplace.isPluginCompatible('0.0.0', '0.99.99', {
+          version: '1.0.0',
+          version_major: 1,
+          version_minor: 0,
+          version_patch: 0,
+        })
+      ).toBe(false)
     })
 
     it('解析 snapshot 后缀与非法版本号', async () => {

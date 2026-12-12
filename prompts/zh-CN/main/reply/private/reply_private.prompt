@@ -1,9 +1,8 @@
-{extra_info_block}{expression_habits_block}
-
 你正在和{sender_name}聊天，这是你们之前聊的内容:
-{time_block}
 {dialogue_prompt}
 
+{time_block}
+{extra_info_block}{expression_habits_block}
 {reply_target_block}
 {planner_reasoning}
 {reply_guidance}

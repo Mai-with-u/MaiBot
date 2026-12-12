@@ -68,7 +68,7 @@ export function usePluginLifecycle(options: UsePluginLifecycleOptions) {
           deletingPlugin &&
           progress.plugin_id === deletingPlugin.id
         ) {
-          setDeleteProgress((current) => current?.stage === 'loading' ? progress : current)
+          setDeleteProgress((current) => (current?.stage === 'loading' ? progress : current))
         }
         if (
           progress.operation === 'update' &&
@@ -76,7 +76,7 @@ export function usePluginLifecycle(options: UsePluginLifecycleOptions) {
           !updateController.current?.signal.aborted &&
           progress.plugin_id === updatingPlugin.id
         ) {
-          setUpdateProgress((current) => current?.stage === 'loading' ? progress : current)
+          setUpdateProgress((current) => (current?.stage === 'loading' ? progress : current))
         }
       })
       .then((cleanup) => {

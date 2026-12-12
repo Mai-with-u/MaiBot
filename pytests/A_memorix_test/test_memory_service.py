@@ -1,3 +1,5 @@
+from typing import Any, Dict, Optional
+
 import pytest
 
 from src.services.memory_service import MemorySearchResult, MemoryService
@@ -309,8 +311,14 @@ async def test_memory_correction_admin_uses_new_component_and_keeps_legacy_alias
     service = MemoryService()
     calls = []
 
-    async def fake_invoke(component_name, args=None, **kwargs):
+    async def fake_invoke(
+        component_name: str,
+        args: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
         calls.append((component_name, args, kwargs))
+        if args is None:
+            raise AssertionError("args 必须存在")
         return {"success": True, "plan_id": args["plan_id"]}
 
     monkeypatch.setattr(service, "_invoke", fake_invoke)

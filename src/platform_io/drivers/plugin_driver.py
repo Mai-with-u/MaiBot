@@ -1,6 +1,8 @@
 """提供 Platform IO 的插件消息网关驱动实现。"""
 
-from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol
+
+import asyncio
 
 from src.platform_io.drivers.base import PlatformIODriver
 from src.platform_io.types import DeliveryReceipt, DeliveryStatus, DriverDescriptor, DriverKind, RouteKey
@@ -8,6 +10,26 @@ from src.plugin_runtime.host.component_timeout import resolve_component_rpc_time
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
+
+
+def _message_has_binary_media(message: "SessionMessage") -> bool:
+    """图片、表情或语音带有原始字节时，序列化会做大块 Base64。"""
+    from src.common.data_models.message_component_data_model import (
+        EmojiComponent,
+        ForwardNodeComponent,
+        ImageComponent,
+        VoiceComponent,
+    )
+
+    pending: List[Any] = list(message.raw_message.components)
+    while pending:
+        component = pending.pop()
+        if isinstance(component, (ImageComponent, EmojiComponent, VoiceComponent)) and component.binary_data:
+            return True
+        if isinstance(component, ForwardNodeComponent):
+            for node in component.forward_components:
+                pending.extend(node.content)
+    return False
 
 
 class _GatewaySupervisorProtocol(Protocol):
@@ -109,7 +131,10 @@ class PluginPlatformDriver(PlatformIODriver):
             )
 
         try:
-            message_dict = PluginMessageUtils._session_message_to_dict(message)
+            if _message_has_binary_media(message):
+                message_dict = await asyncio.to_thread(PluginMessageUtils._session_message_to_dict, message)
+            else:
+                message_dict = PluginMessageUtils._session_message_to_dict(message)
             from src.files.service import disk_call, get_file_service
 
             pending_segments = list(message_dict.get("raw_message", []))

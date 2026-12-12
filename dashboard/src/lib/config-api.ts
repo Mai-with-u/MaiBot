@@ -7,6 +7,7 @@
  */
 
 import { backendApi } from '@/lib/http'
+import { queryClient } from '@/lib/query'
 import type { ConfigSchema } from '@/types/config-schema'
 
 const API_BASE = '/api/webui/config'
@@ -89,6 +90,7 @@ function notifyBotConfigUpdated(): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event(BOT_CONFIG_UPDATED_EVENT))
   }
+  void queryClient.invalidateQueries({ queryKey: ['local-chat-info'] })
 }
 
 /**
@@ -189,10 +191,13 @@ export async function updateModelConfig(
   config: Record<string, unknown>,
   catalogRevision?: string
 ): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(`${API_BASE}/model${catalogRevision ? `?catalog_revision=${encodeURIComponent(catalogRevision)}` : ""}`, {
-    body: config,
-    errorMessage: '更新配置失败',
-  })
+  const result = await backendApi.post<Record<string, unknown>>(
+    `${API_BASE}/model${catalogRevision ? `?catalog_revision=${encodeURIComponent(catalogRevision)}` : ''}`,
+    {
+      body: config,
+      errorMessage: '更新配置失败',
+    }
+  )
   invalidateConfigDataCache('model')
   return result
 }
@@ -315,7 +320,7 @@ export async function updateModelConfigSection(
   catalogRevision?: string
 ): Promise<Record<string, unknown>> {
   const result = await backendApi.post<Record<string, unknown>>(
-    `${API_BASE}/model/section/${sectionName}${catalogRevision ? `?catalog_revision=${encodeURIComponent(catalogRevision)}` : ""}`,
+    `${API_BASE}/model/section/${sectionName}${catalogRevision ? `?catalog_revision=${encodeURIComponent(catalogRevision)}` : ''}`,
     {
       body: sectionData,
       errorMessage: '更新配置失败',
@@ -476,15 +481,24 @@ export async function testModelCapability(modelName: string): Promise<ModelTestR
 }
 
 export function previewSpeech(
-  model: string, voice: string, connection: { api_provider: string } | { draft_api_key: string }, signal: AbortSignal,
+  model: string,
+  voice: string,
+  connection: { api_provider: string } | { draft_api_key: string },
+  signal: AbortSignal
 ) {
   return backendApi.post<Blob>('/api/webui/models/preview-speech', {
     body: { model_identifier: model, voice_id: voice, ...connection },
-    parse: 'blob', signal, errorMessage: '语音试听失败',
+    parse: 'blob',
+    signal,
+    errorMessage: '语音试听失败',
   })
 }
 
-export type ThinkingProbeMode = 'thinking_type' | 'enable_thinking' | 'reasoning_effort_nested' | 'reasoning_effort'
+export type ThinkingProbeMode =
+  | 'thinking_type'
+  | 'enable_thinking'
+  | 'reasoning_effort_nested'
+  | 'reasoning_effort'
 
 export interface ThinkingProbeResult {
   status: 'matched' | 'inconclusive'
@@ -505,7 +519,7 @@ export async function probeModelThinking(
     extra_params: Record<string, unknown>
     force_stream_mode: boolean
   },
-  signal?: AbortSignal,
+  signal?: AbortSignal
 ): Promise<ThinkingProbeResult> {
   return backendApi.post<ThinkingProbeResult>('/api/webui/models/probe-thinking', {
     body: draft,

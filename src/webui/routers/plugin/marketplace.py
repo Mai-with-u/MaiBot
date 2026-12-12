@@ -1,13 +1,14 @@
 """公共市场服务的 WebUI HTTP 适配层，不实现选源、合并或版本判断。"""
 
+from typing import Any, Callable, Coroutine, Dict
+from urllib.error import HTTPError
+
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from starlette.requests import Request
 from starlette.responses import Response
-from typing import Any, Awaitable, Callable, Dict
-from urllib.error import HTTPError
 
 from src.config.config import global_config
 from src.plugin_market import engagement, feedback, service, statistics
@@ -16,7 +17,7 @@ from src.plugin_market.sources import PluginSourceSettings, load_source_settings
 
 
 class MarketRoute(APIRoute):
-    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
 
         async def handle(request: Request) -> Response:

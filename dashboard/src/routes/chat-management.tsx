@@ -15,6 +15,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { MultiSelectChips } from '@/components/ui/multi-select-chips'
 import { Switch } from '@/components/ui/switch'
 import {
   RelationshipGraph,
@@ -31,6 +32,7 @@ import {
   type SharingCapability,
   type SharingGroup,
   type SharingGroupInput,
+  type SharingRule,
 } from '@/lib/sharing-groups-api'
 
 const labels: Record<SharingCapability, string> = {
@@ -39,6 +41,11 @@ const labels: Record<SharingCapability, string> = {
   memory: '记忆',
 }
 const palette = ['#39845A', '#397FAE', '#B97132', '#9863A5', '#B45C6E', '#438E91']
+
+const allChatsRule: SharingRule = { platform: '*', item_id: '*', rule_type: 'all' }
+function coversAllChats(rule: SharingRule) {
+  return rule.platform === '*' && rule.item_id === '*' && rule.rule_type === 'all'
+}
 
 function GroupEditor({
   group,
@@ -65,6 +72,7 @@ function GroupEditor({
         }
   )
   const [search, setSearch] = useState('')
+  const isGlobal = draft.rules.some(coversAllChats)
   const chats = useQuery({ queryKey: ['chat-streams'], queryFn: () => getChatStreams() })
   const { toast } = useToast()
   const mutation = useMutation({
@@ -138,24 +146,49 @@ function GroupEditor({
               启用相通组
             </Label>
             <div className="flex flex-wrap gap-4">
-                  {(Object.keys(labels) as SharingCapability[]).map((capability) => (
-                    <Label key={capability} className="flex items-center gap-2">
-                      <Switch
-                        aria-label={`共享${labels[capability]}`}
-                        checked={draft.capabilities[capability] === true}
-                        onCheckedChange={(enabled) =>
-                          setDraft({
-                            ...draft,
-                            capabilities: { ...draft.capabilities, [capability]: enabled },
-                          })
-                        }
-                      />
-                      共享{labels[capability]}
-                    </Label>
-                  ))}
-                </div>
-                <div className="space-y-2">
-                  <Label>成员聊天</Label>
+              {(Object.keys(labels) as SharingCapability[]).map((capability) => (
+                <Label key={capability} className="flex items-center gap-2">
+                  <Switch
+                    aria-label={`共享${labels[capability]}`}
+                    checked={draft.capabilities[capability] === true}
+                    onCheckedChange={(enabled) =>
+                      setDraft({
+                        ...draft,
+                        capabilities: { ...draft.capabilities, [capability]: enabled },
+                      })
+                    }
+                  />
+                  共享{labels[capability]}
+                </Label>
+              ))}
+            </div>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-sm font-medium">成员聊天</span>
+                <Label htmlFor="group-all-chats" className="flex items-center gap-2">
+                  <Switch
+                    id="group-all-chats"
+                    checked={isGlobal}
+                    onCheckedChange={(checked) =>
+                      setDraft((current) => ({
+                        ...current,
+                        rules: checked
+                          ? [...current.rules, allChatsRule]
+                          : current.rules.filter((rule) => !coversAllChats(rule)),
+                      }))
+                    }
+                  />
+                  覆盖所有聊天
+                </Label>
+              </div>
+              {isGlobal ? (
+                <p className="text-muted-foreground text-xs">
+                  包含所有平台现有和以后新增的群聊、私聊。
+                  {draft.capabilities.jargon &&
+                    '启用黑话学习的聊天会在此组共同积累线索和推断释义。'}
+                </p>
+              ) : (
+                <>
                   <Input
                     placeholder="搜索聊天名称"
                     value={search}
@@ -208,172 +241,186 @@ function GroupEditor({
                           </Button>
                         </div>
                       ))}
-                </div>
-                {draft.rules.length > 0 && (
-                  <div className="space-y-2">
-                    <Label>迁移保留的成员规则</Label>
-                    <p className="text-muted-foreground text-xs">
-                      规则会持续匹配聊天，删除规则后可改为勾选固定成员。
-                    </p>
-                    {draft.rules.map((rule, index) => (
-                      <div
-                        key={index}
-                        className="flex items-center justify-between border-2 p-2 text-sm"
-                      >
-                        <span>
-                          {rule.platform} · {rule.item_id} ·{' '}
-                          {rule.rule_type === 'all'
-                            ? '全部聊天'
-                            : rule.rule_type === 'group'
-                              ? '群聊'
-                              : '私聊'}
-                        </span>
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          onClick={() =>
-                            setDraft({ ...draft, rules: draft.rules.filter((_, i) => i !== index) })
-                          }
-                        >
-                          移除规则
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </fieldset>
-            </DialogBody>
-            <DialogFooter>
-              {group && (
-                <Button variant="destructive" disabled={busy} onClick={() => remove.mutate()}>
-                  <Trash2 className="h-4 w-4" />
-                  删除组
-                </Button>
+                </>
               )}
-              <Button variant="outline" disabled={busy} onClick={onClose}>
-                取消
-              </Button>
-              <Button disabled={busy || !draft.name.trim()} onClick={() => mutation.mutate()}>
-                保存
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-      )
-    }
-
-    export function SharedGroupsSettings({
-      fullHeight = false,
-    }: {
-      fullHeight?: boolean
-      onSectionSaved?: (sectionName: string, value: Record<string, unknown>) => void
-    } = {}) {
-      const queryClient = useQueryClient()
-      const query = useQuery({ queryKey: ['sharing-groups'], queryFn: getSharingGroups })
-      const chats = useQuery({ queryKey: ['chat-streams'], queryFn: () => getChatStreams() })
-      const [editing, setEditing] = useState<string | null>(() => {
-        const id = new URLSearchParams(window.location.search).get('group')
-        return id && id !== 'all' ? id : null
-      })
-      const [selected, setSelected] = useState<string>()
-      const [layers, setLayers] = useState<Record<SharingCapability, boolean>>({
-        expression: true,
-        jargon: true,
-        memory: true,
-      })
-      const groups = query.data?.data ?? []
-      const nodes: RelationshipNode[] = []
-      const edges: RelationshipEdge[] = []
-      const memberNodes = new Map<string, RelationshipNode>()
-      for (const group of groups) {
-        const active =
-          group.enabled &&
-          (Object.keys(labels) as SharingCapability[]).some(
-            (key) => layers[key] && group.capabilities[key]
-          )
-        const opacity = active ? 1 : 0.2
-        nodes.push({
-          id: group.id,
-          label: group.name,
-          description: group.enabled
-            ? (Object.keys(labels) as SharingCapability[])
-                .filter((key) => group.capabilities[key])
-                .map((key) => labels[key])
-                .join(' · ') || '未开启共享内容'
-            : '已停用',
-          colors: [group.color],
-          column: 0,
-          opacity,
-        })
-        for (const id of group.resolved_ids) {
-          const chat = chats.data?.find((item) => item.session_id === id)
-          const nodeId = `member:${id}`
-          const existing = memberNodes.get(nodeId)
-          memberNodes.set(nodeId, {
-            id: nodeId,
-            label: chat ? formatChatDisplayName(chat.display_name, chat.account_id) : '未找到聊天流',
-            colors: [...new Set([...(existing?.colors ?? []), group.color])],
-            column: 1,
-            opacity: Math.max(existing?.opacity ?? 0, opacity),
-          })
-          edges.push({ from: group.id, to: nodeId, color: group.color, opacity })
-        }
-        group.rules.forEach((rule, index) => {
-          const resolved = chats.data?.some(
-            (chat) =>
-              group.resolved_ids.includes(chat.session_id) &&
-              (rule.platform === '*' || rule.platform === chat.platform) &&
-              (rule.item_id === '*' || rule.item_id === chat.target_id) &&
-              (rule.rule_type === 'all' || rule.rule_type === chat.chat_type)
-          )
-          if (resolved) return
-          const id = `rule:${group.id}:${index}`
-          nodes.push({
-            id,
-            label: rule.item_id === '*' ? '动态匹配全部目标' : `目标 ${rule.item_id}`,
-            description: `${rule.platform} · ${rule.rule_type === 'all' ? '全部聊天' : rule.rule_type === 'group' ? '群聊' : '私聊'}`,
-            column: 1,
-            colors: [group.color],
-            opacity,
-          })
-          edges.push({ from: group.id, to: id, color: group.color, opacity })
-        })
-      }
-      for (const node of memberNodes.values()) {
-        const related = groups.filter((group) =>
-          group.resolved_ids.includes(node.id.slice('member:'.length))
-        )
-        if (related.length > 1)
-          node.description = `共同成员 · ${related.map((group) => group.name).join('、')}`
-      }
-      nodes.push(...memberNodes.values())
-      const refresh = () => {
-        for (const key of ['sharing-groups', 'expression', 'jargon', 'memory'])
-          void queryClient.invalidateQueries({ queryKey: [key] })
-      }
-      return (
-        <div
-          className={fullHeight ? 'flex min-h-0 flex-1 flex-col' : 'flex h-[70vh] min-h-80 flex-col'}
-        >
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {query.isPending ? (
-              <p>正在加载相通组…</p>
-            ) : query.isError ? (
-              <p className="text-destructive">加载相通组失败</p>
-            ) : (
-              <RelationshipGraph
-                layout="overview"
-                toolbarActions={
-                  <>
-                {(Object.keys(labels) as SharingCapability[]).map((key) => (
-                  <Label key={key} className="flex items-center gap-1">
-                    <Checkbox
-                      checked={layers[key]}
-                      onCheckedChange={(checked) => setLayers({ ...layers, [key]: checked === true })}
-                    />
-                    {labels[key]}层
-                  </Label>
+            </div>
+            {!isGlobal && draft.rules.length > 0 && (
+              <div className="space-y-2">
+                <Label>迁移保留的成员规则</Label>
+                <p className="text-muted-foreground text-xs">
+                  规则会持续匹配聊天，删除规则后可改为勾选固定成员。
+                </p>
+                {draft.rules.map((rule, index) => (
+                  <div
+                    key={index}
+                    className="flex items-center justify-between border-2 p-2 text-sm"
+                  >
+                    <span>
+                      {rule.platform} · {rule.item_id} ·{' '}
+                      {rule.rule_type === 'all'
+                        ? '全部聊天'
+                        : rule.rule_type === 'group'
+                          ? '群聊'
+                          : '私聊'}
+                    </span>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        setDraft({ ...draft, rules: draft.rules.filter((_, i) => i !== index) })
+                      }
+                    >
+                      移除规则
+                    </Button>
+                  </div>
                 ))}
+              </div>
+            )}
+          </fieldset>
+        </DialogBody>
+        <DialogFooter>
+          {group && (
+            <Button variant="destructive" disabled={busy} onClick={() => remove.mutate()}>
+              <Trash2 className="h-4 w-4" />
+              {remove.isPending ? '正在删除…' : '删除组'}
+            </Button>
+          )}
+          <Button variant="outline" disabled={busy} onClick={onClose}>
+            取消
+          </Button>
+          <Button disabled={busy || !draft.name.trim()} onClick={() => mutation.mutate()}>
+            保存
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function SharedGroupsSettings({
+  fullHeight = false,
+}: {
+  fullHeight?: boolean
+  onSectionSaved?: (sectionName: string, value: Record<string, unknown>) => void
+} = {}) {
+  const queryClient = useQueryClient()
+  const query = useQuery({ queryKey: ['sharing-groups'], queryFn: getSharingGroups })
+  const chats = useQuery({ queryKey: ['chat-streams'], queryFn: () => getChatStreams() })
+  const [editing, setEditing] = useState<string | null>(() => {
+    const id = new URLSearchParams(window.location.search).get('group')
+    return id && id !== 'all' ? id : null
+  })
+  const [selected, setSelected] = useState<string>()
+  const [layers, setLayers] = useState<Record<SharingCapability, boolean>>({
+    expression: true,
+    jargon: true,
+    memory: true,
+  })
+  const groups = query.data?.data ?? []
+  const nodes: RelationshipNode[] = []
+  const edges: RelationshipEdge[] = []
+  const memberNodes = new Map<string, RelationshipNode>()
+  const memberGroupNames = new Map<string, string[]>()
+  for (const group of groups) {
+    const active =
+      group.enabled &&
+      (Object.keys(labels) as SharingCapability[]).some(
+        (key) => layers[key] && group.capabilities[key]
+      )
+    const opacity = active ? 1 : 0.2
+    const isGlobal = group.rules.some(coversAllChats)
+    nodes.push({
+      id: group.id,
+      label: group.name,
+      isGlobal,
+      description: group.enabled
+        ? (Object.keys(labels) as SharingCapability[])
+            .filter((key) => group.capabilities[key])
+            .map((key) => labels[key])
+            .join(' · ') || '未开启共享内容'
+        : '已停用',
+      colors: [group.color],
+      column: 0,
+      opacity,
+    })
+    if (isGlobal) continue
+    for (const id of group.resolved_ids) {
+      const chat = chats.data?.find((item) => item.session_id === id)
+      const nodeId = `member:${id}`
+      const existing = memberNodes.get(nodeId)
+      const owners = [...(memberGroupNames.get(nodeId) ?? []), group.name]
+      memberGroupNames.set(nodeId, owners)
+      memberNodes.set(nodeId, {
+        id: nodeId,
+        label: chat ? formatChatDisplayName(chat.display_name, chat.account_id) : '未找到聊天流',
+        description: owners.length > 1 ? `共同成员 · ${owners.join('、')}` : undefined,
+        colors: [...new Set([...(existing?.colors ?? []), group.color])],
+        column: 1,
+        opacity: Math.max(existing?.opacity ?? 0, opacity),
+      })
+      edges.push({ from: group.id, to: nodeId, color: group.color, opacity })
+    }
+    group.rules.forEach((rule, index) => {
+      const resolved = chats.data?.some(
+        (chat) =>
+          group.resolved_ids.includes(chat.session_id) &&
+          (rule.platform === '*' || rule.platform === chat.platform) &&
+          (rule.item_id === '*' || rule.item_id === chat.target_id) &&
+          (rule.rule_type === 'all' || rule.rule_type === chat.chat_type)
+      )
+      if (resolved) return
+      const id = `rule:${group.id}:${index}`
+      nodes.push({
+        id,
+        label: rule.item_id === '*' ? '动态匹配全部目标' : `目标 ${rule.item_id}`,
+        description: `${rule.platform} · ${rule.rule_type === 'all' ? '全部聊天' : rule.rule_type === 'group' ? '群聊' : '私聊'}`,
+        column: 1,
+        colors: [group.color],
+        opacity,
+      })
+      edges.push({ from: group.id, to: id, color: group.color, opacity })
+    })
+  }
+  nodes.push(...memberNodes.values())
+  const refresh = () => {
+    for (const key of ['sharing-groups', 'expression', 'jargon', 'memory'])
+      void queryClient.invalidateQueries({ queryKey: [key] })
+  }
+  return (
+    <div
+      className={fullHeight ? 'flex min-h-0 flex-1 flex-col' : 'flex h-[70vh] min-h-80 flex-col'}
+    >
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {query.data?.jargon_conflicts?.map(({ left, right }, i) => (
+          <p key={i} role="alert" className="text-destructive">
+            「{left}」与「{right}
+            」的黑话范围重叠。线索会先记在来源聊天下。调整成员或规则后，系统会将线索用于后续推断。
+          </p>
+        ))}
+        {query.isPending ? (
+          <p>正在加载相通组…</p>
+        ) : query.isError ? (
+          <p className="text-destructive">加载相通组失败</p>
+        ) : (
+          <RelationshipGraph
+            layout="overview"
+            toolbarActions={
+              <>
+                <MultiSelectChips<SharingCapability>
+                  mode="chips"
+                  size="xs"
+                  ariaLabel="关系图层"
+                  selected={
+                    new Set(
+                      (Object.keys(labels) as SharingCapability[]).filter((key) => layers[key])
+                    )
+                  }
+                  onToggle={(key) => setLayers((prev) => ({ ...prev, [key]: !prev[key] }))}
+                  options={(Object.keys(labels) as SharingCapability[]).map((key) => ({
+                    value: key,
+                    label: `${labels[key]}层`,
+                  }))}
+                />
                 <Button onClick={() => setEditing('new')}>
                   <Plus className="h-4 w-4" />
                   新建相通组
