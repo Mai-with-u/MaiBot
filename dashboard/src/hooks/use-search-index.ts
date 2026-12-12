@@ -45,25 +45,6 @@ function resolveSchemaTitle(schema: ConfigSchema, fallback: string) {
   return schema.uiLabel || schema.classDoc || schema.className || fallback
 }
 
-function unwrapConfigSchema(payload: unknown): ConfigSchema | null {
-  if (!payload || typeof payload !== 'object') {
-    return null
-  }
-
-  if ('fields' in payload) {
-    return payload as ConfigSchema
-  }
-
-  if ('schema' in payload) {
-    const schema = (payload as { schema?: unknown }).schema
-    if (schema && typeof schema === 'object' && 'fields' in schema) {
-      return schema as ConfigSchema
-    }
-  }
-
-  return null
-}
-
 function buildFieldSearchText(
   field: FieldSchema,
   fieldPath: string,
@@ -175,10 +156,9 @@ export function useSearchIndex(open: boolean) {
       setConfigIndexLoading(true)
       // 两个 schema 独立加载，一个失败仍可索引另一个的字段。
       const results = await Promise.allSettled(
-        configSources.map(async (source) => {
-          const schema = unwrapConfigSchema(await source.load())
-          return schema ? collectConfigFields(schema, source, language) : []
-        })
+        configSources.map(async (source) =>
+          collectConfigFields(await source.load(), source, language)
+        )
       )
       if (cancelled) return
 

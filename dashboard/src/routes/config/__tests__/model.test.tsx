@@ -36,6 +36,7 @@ vi.mock('@/lib/restart-context', () => ({
   useRestart: () => ({ isRestarting: false, triggerRestart: vi.fn() }),
 }))
 vi.mock('@/components/restart-overlay', () => ({ RestartOverlay: () => null }))
+vi.mock('../model/components/TaskUsageStats', () => ({ TaskUsageStats: () => null }))
 
 // 仅 stub useModelTour（页面只取 startTour/isRunning），保留 useModelAutoSave/useModelFetcher 真实
 vi.mock('../model/hooks', async (importActual) => {
@@ -122,6 +123,8 @@ function useLoadedModelConfig(config: unknown, schema?: unknown) {
 
 function baseConfig() {
   return {
+    _shared_catalog: { revision: 'catalog-1' },
+    _task_revision: 'tasks-1',
     models: [
       { model_type: 'llm', name: 'gpt-4', model_identifier: 'gpt-4', api_provider: 'openai' },
     ],
@@ -284,8 +287,7 @@ function deferred<T>() {
 
 function clickLatestToastAction() {
   const payload = toastMock.mock.calls.at(-1)?.[0] as
-    | { action?: { props?: { onClick?: () => void } } }
-    | undefined
+    { action?: { props?: { onClick?: () => void } } } | undefined
   payload?.action?.props?.onClick?.()
 }
 
@@ -364,7 +366,7 @@ beforeEach(() => {
   installPointerCaptureStub()
   vi.mocked(configApi.fetchModelClientTypes).mockResolvedValue([])
   useLoadedModelConfig(makeMockModelConfig())
-  vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(baseSchema() as never)
+  vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(baseSchema().schema as never)
   vi.mocked(configApi.getModelConfigVersions).mockResolvedValue(baseVersions() as never)
   vi.mocked(expressionApi.getExpressionVectorBuildProgress).mockResolvedValue({
     status: 'running',
@@ -733,7 +735,7 @@ describe('ModelConfigPage 特征化', () => {
       ...config,
       model_task_config: { ...config.model_task_config, voice: { model_list: [] } },
     } as never)
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
     await renderModelPage()
     await user.click(screen.getByRole('tab', { name: /^分工/ }))
     await user.click(screen.getByRole('button', { name: /MORE/ }))
@@ -768,7 +770,7 @@ describe('ModelConfigPage 特征化', () => {
       ],
       model_task_config: { ...config.model_task_config, tts: { model_list: [] } },
     } as never)
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
     await renderModelPage()
     await user.click(screen.getByRole('button', { name: /MORE/ }))
     const row = document.querySelector<HTMLElement>(
@@ -1038,7 +1040,8 @@ describe('ModelConfigPage 特征化', () => {
     expect(configApi.updateModelConfig).toHaveBeenLastCalledWith(
       expect.objectContaining({
         models: [expect.objectContaining({ price_periods: [] })],
-      })
+      }),
+      'catalog-1'
     )
     expect(screen.queryByText('1 个价格时段')).not.toBeInTheDocument()
   })
@@ -1104,7 +1107,8 @@ describe('ModelConfigPage 特征化', () => {
             ],
           }),
         ],
-      })
+      }),
+      'catalog-1'
     )
   })
 
@@ -1224,7 +1228,7 @@ describe('ModelConfigPage 特征化', () => {
       },
     }
     useLoadedModelConfig(emptyConfig)
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
 
     await renderModelPage()
     expect(screen.getByText('以下任务未配置模型')).toBeInTheDocument()
@@ -1404,7 +1408,9 @@ describe('ModelConfigPage 特征化', () => {
       () => {
         expect(configApi.updateModelConfigSection).toHaveBeenCalledWith(
           'model_task_config',
-          expect.objectContaining({ replyer: { model_list: [] } })
+          expect.objectContaining({ replyer: { model_list: [] } }),
+          'catalog-1',
+          'tasks-1'
         )
         expect(screen.queryByText('模型配置需要修正')).not.toBeInTheDocument()
       },
@@ -1534,7 +1540,7 @@ describe('ModelConfigPage 特征化', () => {
 
   it('任务搜索直接打开对应抽屉，其他任务仍可从面板编辑', async () => {
     const user = userEvent.setup()
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
     routeState.searchStr = '?field=model_task_config.vlm.model_list'
     window.history.replaceState(null, '', '/config/model?field=model_task_config.vlm.model_list')
 
@@ -1609,7 +1615,7 @@ describe('ModelConfigPage 特征化', () => {
       },
     }
     useLoadedModelConfig(emptyEmbeddingConfig)
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
 
     await renderModelPage()
     await user.click(screen.getByRole('tab', { name: /^分工/ }))
@@ -2066,7 +2072,7 @@ describe('ModelConfigPage 特征化', () => {
       },
     }
     useLoadedModelConfig(emptyModelsConfig)
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
 
     await renderModelPage()
     expect(screen.getByText('以下任务未配置模型')).toBeInTheDocument()

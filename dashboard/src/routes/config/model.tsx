@@ -208,7 +208,6 @@ function ModelConfigPageContent() {
     handleRemoveInvalidRefs,
     // 模型编辑
     editDialogOpen,
-    setEditDialogOpen,
     editingModel,
     setEditingModel,
     editingIndex,
@@ -224,7 +223,7 @@ function ModelConfigPageContent() {
     handleConfirmDelete,
     // 提供商编辑
     providerDialogOpen,
-    setProviderDialogOpen,
+    handleProviderDialogOpenChange,
     editingProvider,
     editingProviderIndex,
     openProviderDialog: openProviderDialogBase,
@@ -264,7 +263,6 @@ function ModelConfigPageContent() {
     filteredModels,
     isModelUsed,
     providerSnapshot,
-    modelIndexMap,
     taskUsageMap,
     getProviderConfig,
     // embedding 警告
@@ -293,16 +291,6 @@ function ModelConfigPageContent() {
     () => shownModels.slice(0, visibleModelCount),
     [shownModels, visibleModelCount]
   )
-  // 全选只作用于当前筛选出的模型
-  const toggleShownSelectAll = () => {
-    const indices = shownModels.flatMap((shown) => {
-      const index = modelIndexMap.get(shown)
-      return index === undefined ? [] : [index]
-    })
-    const allSelected = indices.length > 0 && indices.every((index) => selectedModels.has(index))
-    mc.setSelectedModels(allSelected ? new Set() : new Set(indices))
-  }
-
   const modelListFilterKey = `${modelProviderFilter}:${searchQuery}:${modelKindFilter}`
   const [seenModelListFilterKey, setSeenModelListFilterKey] = useState(modelListFilterKey)
   if (seenModelListFilterKey !== modelListFilterKey) {
@@ -700,11 +688,11 @@ function ModelConfigPageContent() {
     isRunning: tourIsRunning,
   } = useModelTour({
     onOpenEditDialog: () => openEditDialog(null, null),
-    onCloseEditDialog: () => setEditDialogOpen(false),
+    onCloseEditDialog: () => handleEditDialogClose(false),
     onOpenProviderDialog: () => {
       if (!providerDialogOpen) openProviderDialog(null, null)
     },
-    onCloseProviderDialog: () => setProviderDialogOpen(false),
+    onCloseProviderDialog: () => handleProviderDialogOpenChange(false),
     onOpenProvidersTab: () => handleActiveTabChange('configuration'),
     onOpenModelsTab: () => handleActiveTabChange('configuration'),
     onOpenTasksTab: () => handleActiveTabChange('tasks'),
@@ -913,7 +901,10 @@ function ModelConfigPageContent() {
                     <div data-model-library-filter-select="true">
                       <Select
                         value={modelKindFilter}
-                        onValueChange={(value) => setModelKindFilter(value as ModelKindFilter)}
+                        onValueChange={(value) => {
+                          setModelKindFilter(value as ModelKindFilter)
+                          mc.setSelectedModels(new Set())
+                        }}
                       >
                         <SelectTrigger aria-label="筛选模型" className="h-8 w-24">
                           <SelectValue />
@@ -1050,7 +1041,7 @@ function ModelConfigPageContent() {
                         onDelete={openDeleteDialog}
                         onTest={handleTestModelCapability}
                         onToggleSelection={toggleModelSelection}
-                        onToggleSelectAll={toggleShownSelectAll}
+                        onToggleSelectAll={() => mc.toggleSelectAll(shownModels)}
                         isModelUsed={isModelUsed}
                         getModelTasks={getModelTasks}
                         testingModels={testingModels}
@@ -1432,7 +1423,7 @@ function ModelConfigPageContent() {
 
         <ProviderForm
           open={providerDialogOpen}
-          onOpenChange={setProviderDialogOpen}
+          onOpenChange={handleProviderDialogOpenChange}
           editingProvider={editingProvider}
           editingIndex={editingProviderIndex}
           providers={apiProviders}
@@ -1496,9 +1487,12 @@ function ModelConfigPageContent() {
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel onClick={handleCancelDeleteProviderImpact}>取消</AlertDialogCancel>
+              <AlertDialogCancel onClick={handleCancelDeleteProviderImpact} disabled={saving}>
+                取消
+              </AlertDialogCancel>
               <AlertDialogAction
                 onClick={handleConfirmDeleteProviderImpact}
+                disabled={saving}
                 className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
               >
                 确认删除
@@ -1510,7 +1504,9 @@ function ModelConfigPageContent() {
         {selectedProviderInfo && (
           <BatchAddModelsDialog
             open={batchAddOpen}
-            onOpenChange={setBatchAddOpen}
+            onOpenChange={(open) => {
+              if (!saving) setBatchAddOpen(open)
+            }}
             providerName={selectedProviderInfo.name}
             existingModels={models}
             availableModels={availableModels}
@@ -1528,6 +1524,7 @@ function ModelConfigPageContent() {
           <DialogContent
             className="max-w-[95vw] gap-3 p-4 sm:gap-4 sm:p-6 sm:[--dialog-width:64rem]"
             data-tour="model-dialog"
+            hideCloseButton={saving}
             // 模型编辑是数据录入弹窗，只通过关闭按钮和底部操作显式退出。
             // 始终拦截 outside-interaction，避免内层弹窗关闭后的延迟触摸事件击穿外层。
             preventOutsideClose
@@ -2575,7 +2572,8 @@ function ModelConfigPageContent() {
               <Button
                 variant="outline"
                 className="flex-1 sm:flex-none"
-                onClick={() => setEditDialogOpen(false)}
+                onClick={() => handleEditDialogClose(false)}
+                disabled={saving}
                 data-tour="model-cancel-button"
               >
                 取消

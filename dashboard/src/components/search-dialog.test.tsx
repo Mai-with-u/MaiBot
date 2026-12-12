@@ -716,23 +716,7 @@ describe('SearchDialog', () => {
     })
   })
 
-  it('配置接口返回无法识别的 payload 时不生成配置搜索项', async () => {
-    getBotConfigSchemaMock.mockResolvedValue(null)
-    const user = userEvent.setup()
-    const firstView = render(<SearchDialog open onOpenChange={onOpenChangeMock} />)
-
-    await user.type(screen.getByPlaceholderText('search.aiHint'), '人格')
-    expect(await screen.findByText('search.noResults')).toBeInTheDocument()
-    firstView.unmount()
-
-    getBotConfigSchemaMock.mockResolvedValue({ foo: 1 })
-    render(<SearchDialog open onOpenChange={onOpenChangeMock} />)
-    await userEvent.setup().type(screen.getByPlaceholderText('search.aiHint'), '人格')
-    expect(await screen.findByText('search.noResults')).toBeInTheDocument()
-    await flushConfigIndex()
-  })
-
-  it('从 schema 包裹结构与模型配置建立索引，选项描述可被搜索', async () => {
+  it('从主程序与模型配置建立索引，选项描述可被搜索', async () => {
     const modelSchema: ConfigSchema = {
       className: 'ModelConfig',
       classDoc: '',
@@ -751,8 +735,8 @@ describe('SearchDialog', () => {
         },
       ],
     }
-    getBotConfigSchemaMock.mockResolvedValue({ success: true, schema: botConfigSchema })
-    getModelConfigSchemaMock.mockResolvedValue({ success: true, schema: modelSchema })
+    getBotConfigSchemaMock.mockResolvedValue(botConfigSchema)
+    getModelConfigSchemaMock.mockResolvedValue(modelSchema)
     const user = userEvent.setup()
     render(<SearchDialog open onOpenChange={onOpenChangeMock} />)
     await settleSearchDialog()

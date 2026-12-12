@@ -112,6 +112,8 @@ import { CommonSettings } from './bot/CommonSettings'
 
 type ConfigSectionData = Record<string, unknown>
 type BotSettingsMode = 'groups' | 'detail' | 'commands' | 'source' | 'common'
+type BotConfigView =
+  Exclude<BotSettingsMode, 'source'> | Awaited<ReturnType<typeof getBotConfigRaw>>
 // ==================== 常量定义 ====================
 /** Toast 显示前的延迟时间 (毫秒) */
 const TOAST_DISPLAY_DELAY = 500
@@ -149,12 +151,13 @@ function BotConfigPageContent() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [autoSaving, setAutoSaving] = useState(false)
-  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false)
-  const [editMode, setEditMode] = useState<BotSettingsMode>('detail')
+  const [formDirty, setFormDirty] = useState(false)
+  const [view, setView] = useState<BotConfigView>('detail')
+  const editMode = typeof view === 'string' ? view : 'source'
   const [advancedVisible, setAdvancedVisible] = useState(false)
   const [activeConfigTab, setActiveConfigTab] = useState('bot')
   const [sourceCode, setSourceCode] = useState<string>('')
-  const [hasTomlError, setHasTomlError] = useState(false)
+  const hasUnsavedChanges = typeof view === 'string' ? formDirty : sourceCode !== view.content
   const [tomlErrorMessage, setTomlErrorMessage] = useState<string>('')
   const [showFileModeNotice, setShowFileModeNotice] = useState(
     () => localStorage.getItem(FILE_MODE_NOTICE_DISMISSED_KEY) !== 'true'
@@ -174,12 +177,12 @@ function BotConfigPageContent() {
     const params = new URLSearchParams(routeSearch)
     const mode = params.get('mode')
     const tab = params.get('tab')
-    if (hasUnsavedChanges || (tab && !configSchema)) return
+    if (saving || hasUnsavedChanges || (tab && !configSchema)) return
     lastRouteSearchRef.current = routeSearch
     if (mode === 'groups' || mode === 'commands') {
-      setEditMode(mode)
+      setView(mode)
     } else {
-      setEditMode('detail')
+      setView('detail')
       if (
         tab &&
         configSchema &&
@@ -188,7 +191,7 @@ function BotConfigPageContent() {
         setActiveConfigTab(tab)
       }
     }
-  }, [configSchema, hasUnsavedChanges, routeSearch])
+  }, [configSchema, hasUnsavedChanges, routeSearch, saving])
 
   const [sectionValues, setSectionValues] = useState<Record<string, ConfigSectionData | null>>({})
 
@@ -196,7 +199,6 @@ function BotConfigPageContent() {
   const initialLoadRef = useRef(true)
   const configRef = useRef<Record<string, unknown>>({})
   const revisionsRef = useRef<Record<string, string> | undefined>(undefined)
-  const rawRevisionRef = useRef<string | undefined>(undefined)
 
   // ==================== 辅助函数 ====================
 
@@ -303,32 +305,28 @@ function BotConfigPageContent() {
     }
   }, [sectionValues])
 
-  // 加载源代码
-  const loadSourceCode = useCallback(async () => {
+  // 原文与版本一起载入。加载期间保留原有草稿，成功后才替换编辑器内容。
+  const loadSourceCode = async () => {
+    const route = lastRouteSearchRef.current
+    setLoading(true)
     try {
-      const { content: raw, revision } = await getBotConfigRaw()
-      rawRevisionRef.current = revision
-      // 将 TOML 基本字符串中的转义序列转换为实际字符以便在编辑器中正确显示
-      // 使用正则表达式只处理双引号字符串内的转义序列，不影响单引号字符串
-      const unescaped = raw.replace(/"([^"]*)"/g, (_match, content) => {
-        const decoded = content
-          .replace(/\\n/g, '\n') // 换行符
-          .replace(/\\t/g, '\t') // 制表符
-          .replace(/\\r/g, '\r') // 回车符
-          .replace(/\\"/g, '"') // 双引号
-          .replace(/\\\\/g, '\\') // 反斜杠（必须放在最后）
-        return `"${decoded}"`
-      })
-      setSourceCode(unescaped)
-      setHasTomlError(false)
+      const source = await getBotConfigRaw()
+      if (lastRouteSearchRef.current !== route) return false
+      setView(source)
+      setSourceCode(source.content)
+      setTomlErrorMessage('')
+      return true
     } catch (error) {
       toast({
         variant: 'destructive',
         title: '加载失败',
         description: error instanceof Error ? error.message : '加载源代码失败',
       })
+      return false
+    } finally {
+      setLoading(false)
     }
-  }, [toast])
+  }
 
   // 加载配置
   const loadConfig = useCallback(
@@ -346,16 +344,22 @@ function BotConfigPageContent() {
             description: result.reason instanceof Error ? result.reason.message : '加载配置失败',
             variant: 'destructive',
           })
-          setLoading(false)
           return false
         }
         parseAndSetConfig(result.value)
-        if (schemaResult.status === 'fulfilled' && schemaResult.value) {
-          setConfigSchema(
-            (schemaResult.value as unknown as Record<string, unknown>).schema as ConfigSchema
-          )
+        if (schemaResult.status === 'fulfilled') {
+          setConfigSchema(schemaResult.value)
+        } else {
+          toast({
+            title: '加载配置架构失败',
+            description:
+              schemaResult.reason instanceof Error
+                ? schemaResult.reason.message
+                : '无法加载详细设置',
+            variant: 'destructive',
+          })
         }
-        setHasUnsavedChanges(false)
+        setFormDirty(false)
         initialLoadRef.current = false
         return true
       } catch (error) {
@@ -375,6 +379,10 @@ function BotConfigPageContent() {
 
   useEffect(() => {
     void loadConfig()
+    return () => {
+      // 离开设置页后，迟到的模式加载结果不能把用户带回这里。
+      lastRouteSearchRef.current = null
+    }
   }, [loadConfig])
 
   useEffect(() => {
@@ -452,7 +460,7 @@ function BotConfigPageContent() {
     [toast]
   )
   const { triggerAutoSave, cancelPendingAutoSave, resetAutoSaveState, runWithAutoSaveBarrier } =
-    useAutoSave(initialLoadRef.current, setAutoSaving, setHasUnsavedChanges, {
+    useAutoSave(initialLoadRef.current, setAutoSaving, setFormDirty, {
       saveSection,
       onSaveError,
     })
@@ -469,60 +477,30 @@ function BotConfigPageContent() {
     setShowFileModeNotice(false)
   }, [])
 
-  // 保存源代码
-  const saveSourceCode = async () => {
+  // 源文件直接按 TOML 原文校验和提交。
+  const saveSourceCode = async (revision: string) => {
+    try {
+      parseToml(sourceCode)
+    } catch (error) {
+      const message = translateTomlError(error instanceof Error ? error.message : 'TOML 格式错误')
+      setTomlErrorMessage(message)
+      toast({ variant: 'destructive', title: 'TOML 格式错误', description: message })
+      return
+    }
+
     try {
       setSaving(true)
-      // 编辑器展示时会把 basic string 内的 \n 展开成真实换行；保存前先转回 TOML 转义序列。
-      const escapedSourceCode = sourceCode.replace(/"([^"]*)"/g, (_match, content) => {
-        const encoded = content
-          .replace(/\\/g, '\\\\') // 反斜杠必须先转义，避免 \s 等序列被 TOML 当作非法转义
-          .replace(/"/g, '\\"')
-          .replace(/\n/g, '\\n')
-          .replace(/\t/g, '\\t')
-          .replace(/\r/g, '\\r')
-        return `"${encoded}"`
-      })
-
-      // 前端验证 TOML 格式
-      try {
-        parseToml(escapedSourceCode)
-      } catch (error) {
-        const errorMsg = error instanceof Error ? error.message : 'TOML 格式错误'
-        const translatedMsg = translateTomlError(errorMsg)
-        setHasTomlError(true)
-        setTomlErrorMessage(translatedMsg)
-        toast({
-          variant: 'destructive',
-          title: 'TOML 格式错误',
-          description: translatedMsg,
-        })
-        setSaving(false)
-        return
-      }
-
-      const saved = await updateBotConfigRaw(escapedSourceCode, rawRevisionRef.current)
-      rawRevisionRef.current = saved.revision
-      setHasUnsavedChanges(false)
-      setHasTomlError(false)
+      const saved = await updateBotConfigRaw(sourceCode, revision)
+      // 保存期间可以继续编辑，只推进已提交快照的版本。
+      setView({ content: sourceCode, revision: saved.revision })
       setTomlErrorMessage('')
-      toast({
-        title: '保存成功',
-        description: '配置已保存',
-      })
+      toast({ title: '保存成功', description: '配置已保存' })
       // 重新加载可视化配置
-      if (await loadConfig()) {
-        resetAutoSaveState()
-      }
+      if (await loadConfig()) resetAutoSaveState()
     } catch (error) {
-      setHasTomlError(true)
-      const errorMsg = error instanceof Error ? error.message : '保存配置失败'
-      setTomlErrorMessage(errorMsg)
-      toast({
-        variant: 'destructive',
-        title: '保存失败',
-        description: errorMsg,
-      })
+      const message = error instanceof Error ? error.message : '保存配置失败'
+      setTomlErrorMessage(message)
+      toast({ variant: 'destructive', title: '保存失败', description: message })
     } finally {
       setSaving(false)
     }
@@ -530,7 +508,8 @@ function BotConfigPageContent() {
 
   // 处理模式切换
   const handleModeChange = async (mode: BotSettingsMode) => {
-    if (hasUnsavedChanges) {
+    if (mode === editMode) return
+    if (saving || hasUnsavedChanges) {
       toast({
         variant: 'destructive',
         title: '切换失败',
@@ -539,7 +518,30 @@ function BotConfigPageContent() {
       return
     }
 
-    setEditMode(mode)
+    if (mode === 'source') {
+      if (!(await loadSourceCode())) return
+    } else if (mode !== 'common') {
+      const route = lastRouteSearchRef.current
+      setLoading(true)
+      try {
+        const result = await getBotConfig()
+        if (lastRouteSearchRef.current !== route) return
+        parseAndSetConfig(result)
+        resetAutoSaveState()
+        setView(mode)
+      } catch (error) {
+        console.error('加载配置失败:', error)
+        toast({
+          title: '加载失败',
+          description: '无法加载配置文件',
+          variant: 'destructive',
+        })
+        return
+      } finally {
+        setLoading(false)
+      }
+    }
+
     const params = new URLSearchParams(routeSearch)
     params.delete('field')
     params.delete('tab')
@@ -551,25 +553,6 @@ function BotConfigPageContent() {
     const nextSearch = params.size ? `?${params.toString()}` : ''
     lastRouteSearchRef.current = nextSearch
     await navigate({ href: `/config/bot${nextSearch}`, replace: true })
-    if (mode === 'common') return
-    if (mode === 'source') {
-      await loadSourceCode()
-    } else {
-      // 切换回可视化时,直接重新加载配置但不显示全局 loading
-      try {
-        const result = await getBotConfig()
-        parseAndSetConfig(result)
-        resetAutoSaveState()
-        setHasUnsavedChanges(false)
-      } catch (error) {
-        console.error('加载配置失败:', error)
-        toast({
-          title: '加载失败',
-          description: '无法加载配置文件',
-          variant: 'destructive',
-        })
-      }
-    }
   }
 
   // 手动保存
@@ -595,14 +578,12 @@ function BotConfigPageContent() {
   }
 
   const handleReloadFromFile = async () => {
-    await cancelPendingAutoSave()
-    const loaded = await loadConfig(true)
-    if (!loaded) {
-      return
-    }
-    resetAutoSaveState()
     if (editMode === 'source') {
-      await loadSourceCode()
+      if (!(await loadSourceCode())) return
+    } else {
+      await cancelPendingAutoSave()
+      if (!(await loadConfig(true))) return
+      resetAutoSaveState()
     }
     toast({
       title: '已刷新',
@@ -679,15 +660,6 @@ function BotConfigPageContent() {
           .map((pinned) => tabGroups.find((tab) => tab.id === pinned.id))
           .filter((tab): tab is TabGroup => tab !== undefined)
       : []
-
-  useEffect(() => {
-    if (!searchFieldPath) {
-      return
-    }
-
-    const frameId = window.requestAnimationFrame(() => setEditMode('detail'))
-    return () => window.cancelAnimationFrame(frameId)
-  }, [searchFieldPath])
 
   const setSectionValue = useCallback(
     (sectionName: string, value: ConfigSectionData) => {
@@ -916,7 +888,9 @@ function BotConfigPageContent() {
               <DropdownMenuContent align="end" className="w-44">
                 <DropdownMenuItem
                   disabled={saving || autoSaving || !hasUnsavedChanges || isRestarting}
-                  onSelect={() => void (editMode === 'source' ? saveSourceCode() : saveConfig())}
+                  onSelect={() =>
+                    void (typeof view === 'string' ? saveConfig() : saveSourceCode(view.revision))
+                  }
                 >
                   <Save className="mr-2 h-4 w-4" />
                   手动保存
@@ -979,7 +953,7 @@ function BotConfigPageContent() {
         {/* 源代码模式 */}
         {editMode === 'source' && (
           <div className="space-y-4">
-            {(showFileModeNotice || (hasTomlError && tomlErrorMessage)) && (
+            {(showFileModeNotice || tomlErrorMessage) && (
               <Alert className={showFileModeNotice ? 'pr-10' : undefined}>
                 <Info className="h-4 w-4" />
                 {showFileModeNotice && (
@@ -1002,7 +976,7 @@ function BotConfigPageContent() {
                       语法的用户。只有格式完全正确才能保存。
                     </>
                   )}
-                  {hasTomlError && tomlErrorMessage && (
+                  {tomlErrorMessage && (
                     <div className="text-destructive bg-destructive/10 mt-3 rounded-md p-3 font-semibold">
                       <div className="mb-2 flex items-center gap-1.5 font-bold">
                         <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
@@ -1021,12 +995,8 @@ function BotConfigPageContent() {
               value={sourceCode}
               onChange={(value) => {
                 setSourceCode(value)
-                setHasUnsavedChanges(true)
                 // 清除之前的错误状态
-                if (hasTomlError) {
-                  setHasTomlError(false)
-                  setTomlErrorMessage('')
-                }
+                setTomlErrorMessage('')
               }}
               language="toml"
               height="calc(100vh - 280px)"
@@ -1057,7 +1027,7 @@ function BotConfigPageContent() {
             sectionValues={sectionValues}
             setSectionValue={setSectionValue}
             onPersonalityChange={savePersonality}
-            setHasUnsavedChanges={setHasUnsavedChanges}
+            setHasUnsavedChanges={setFormDirty}
             searchFieldPath={searchFieldPath}
           />
         )}
@@ -1068,14 +1038,14 @@ function BotConfigPageContent() {
               pluginSection={sectionValues.plugin ?? null}
               onChange={(value) => {
                 setSectionValue('plugin', value)
-                setHasUnsavedChanges(true)
+                setFormDirty(true)
               }}
             />
             <CommandPermissions
               pluginSection={sectionValues.plugin ?? null}
               onChange={(value) => {
                 setSectionValue('plugin', value)
-                setHasUnsavedChanges(true)
+                setFormDirty(true)
               }}
             />
           </>

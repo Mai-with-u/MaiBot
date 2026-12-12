@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -12,6 +12,7 @@ import type { ConfigSchema, FieldSchema } from '@/types/config-schema'
 import type { ReactNode } from 'react'
 
 const toastMock = vi.fn()
+const navigateMock = vi.fn()
 
 it('复制规则组后只修改当前组的规则开关', async () => {
   const user = userEvent.setup()
@@ -75,7 +76,7 @@ afterEach(() => {
 
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: toastMock }) }))
 vi.mock('@tanstack/react-router', () => ({
-  useNavigate: () => async () => {},
+  useNavigate: () => navigateMock,
   Link: ({ children }: { children?: ReactNode }) => (
     <span data-testid="router-link">{children}</span>
   ),
@@ -115,6 +116,8 @@ vi.mock('@/components/CodeEditor', () => ({
 vi.mock('@/routes/chat-management', () => ({
   SharedGroupsSettings: () => <div data-testid="shared-groups-settings" />,
 }))
+
+vi.mock('../bot/PluginUsagePermissions', () => ({ PluginUsagePermissions: () => null }))
 
 // CommandPermissions 桩：只验证页面把 plugin 分节传入并回写
 vi.mock('../bot/CommandPermissions', () => ({
@@ -329,93 +332,89 @@ const EXPECTED_FIELD_HOOKS: Array<[string, 'replace' | 'wrapper' | 'hidden']> = 
   ['mcp.servers', 'replace'],
 ]
 
-function chatSubtabSchema(): { schema: ConfigSchema } {
+function chatSubtabSchema(): ConfigSchema {
   return {
-    schema: {
-      className: 'BotConfigRoot',
-      classDoc: '',
-      fields: [],
-      nested: {
-        chat: {
-          className: 'ChatSection',
-          classDoc: '聊天配置',
-          fields: [
-            field('enabled', 'boolean', { 'x-chat-settings': { scope: 'group', row: 1 } }),
-            field('reply_timing', 'object'),
-            field('reply_style', 'object'),
-            field('advanced_box', 'object'),
-          ],
-          nested: {
-            reply_timing: {
-              className: 'ReplyTiming',
-              classDoc: '回复时机文档',
-              fields: [field('talk_value', 'number')],
-              nested: {},
-              uiLabel: '回复时机',
-              uiSubLabel: '时机子页',
-            },
-            reply_style: {
-              className: 'ReplyStyle',
-              classDoc: '',
-              fields: [field('chat_prompts', 'string')],
-              nested: {},
-              uiLabel: '回复风格',
-            },
-            advanced_box: {
-              className: 'AdvancedBox',
-              classDoc: '高级文档',
-              fields: [field('debug_flag', 'boolean')],
-              nested: {},
-              uiAdvanced: true,
-            },
+    className: 'BotConfigRoot',
+    classDoc: '',
+    fields: [],
+    nested: {
+      chat: {
+        className: 'ChatSection',
+        classDoc: '聊天配置',
+        fields: [
+          field('enabled', 'boolean', { 'x-chat-settings': { scope: 'group', row: 1 } }),
+          field('reply_timing', 'object'),
+          field('reply_style', 'object'),
+          field('advanced_box', 'object'),
+        ],
+        nested: {
+          reply_timing: {
+            className: 'ReplyTiming',
+            classDoc: '回复时机文档',
+            fields: [field('talk_value', 'number')],
+            nested: {},
+            uiLabel: '回复时机',
+            uiSubLabel: '时机子页',
           },
-          uiLabel: '聊天',
-          uiOrder: 1,
-          uiUseSubTabs: true,
-          uiRootSubLabel: '总览',
+          reply_style: {
+            className: 'ReplyStyle',
+            classDoc: '',
+            fields: [field('chat_prompts', 'string')],
+            nested: {},
+            uiLabel: '回复风格',
+          },
+          advanced_box: {
+            className: 'AdvancedBox',
+            classDoc: '高级文档',
+            fields: [field('debug_flag', 'boolean')],
+            nested: {},
+            uiAdvanced: true,
+          },
         },
-        chat_inner: sectionSchema('ChatInner', '', {
-          uiParent: 'chat',
-          uiLabel: '内部组',
-          uiAdvanced: true,
-        }),
-        chat_leaf: sectionSchema('ChatLeaf', '叶子文档', { uiParent: 'chat_inner' }),
-        personality: sectionSchema('PersonalitySection', '人格配置', {
-          uiLabel: '人格',
-          uiOrder: 2,
-        }),
-        empty_sub: sectionSchema('EmptySub', '空', {
-          uiLabel: '空栏目',
-          uiOrder: 9,
-          uiUseSubTabs: true,
-        }),
+        uiLabel: '聊天',
+        uiOrder: 1,
+        uiUseSubTabs: true,
+        uiRootSubLabel: '总览',
       },
+      chat_inner: sectionSchema('ChatInner', '', {
+        uiParent: 'chat',
+        uiLabel: '内部组',
+        uiAdvanced: true,
+      }),
+      chat_leaf: sectionSchema('ChatLeaf', '叶子文档', { uiParent: 'chat_inner' }),
+      personality: sectionSchema('PersonalitySection', '人格配置', {
+        uiLabel: '人格',
+        uiOrder: 2,
+      }),
+      empty_sub: sectionSchema('EmptySub', '空', {
+        uiLabel: '空栏目',
+        uiOrder: 9,
+        uiUseSubTabs: true,
+      }),
     },
   }
 }
 
-function baseSchema(): { schema: ConfigSchema } {
+function baseSchema(): ConfigSchema {
   return {
-    schema: {
-      className: 'BotConfigRoot',
-      classDoc: '',
-      fields: [],
-      nested: {
-        // uiOrder 故意与书写顺序相反，用于验证排序逻辑
-        bot: sectionSchema('BotSection', '机器人配置', { uiLabel: '机器人', uiOrder: 2 }),
-        personality: sectionSchema('PersonalitySection', '人格配置', {
-          uiLabel: '人格',
-          uiOrder: 1,
-        }),
-        // 无 uiLabel、有 uiParent：应归并进「机器人」tab
-        sub_feature: sectionSchema('SubFeatureSection', '子功能配置', { uiParent: 'bot' }),
-        // 高级栏目也应直接显示在页面下拉列表中。
-        experimental: sectionSchema('ExperimentalSection', '实验性配置', {
-          uiLabel: '实验性',
-          uiOrder: 3,
-          uiAdvanced: true,
-        }),
-      },
+    className: 'BotConfigRoot',
+    classDoc: '',
+    fields: [],
+    nested: {
+      // uiOrder 故意与书写顺序相反，用于验证排序逻辑
+      bot: sectionSchema('BotSection', '机器人配置', { uiLabel: '机器人', uiOrder: 2 }),
+      personality: sectionSchema('PersonalitySection', '人格配置', {
+        uiLabel: '人格',
+        uiOrder: 1,
+      }),
+      // 无 uiLabel、有 uiParent：应归并进「机器人」tab
+      sub_feature: sectionSchema('SubFeatureSection', '子功能配置', { uiParent: 'bot' }),
+      // 高级栏目也应直接显示在页面下拉列表中。
+      experimental: sectionSchema('ExperimentalSection', '实验性配置', {
+        uiLabel: '实验性',
+        uiOrder: 3,
+        uiAdvanced: true,
+      }),
     },
   }
 }
@@ -427,19 +426,18 @@ beforeEach(() => {
   vi.mocked(scrollToConfigSearchField).mockImplementation(() => document.createElement('div'))
   vi.mocked(configApi.getBotConfigCached).mockResolvedValue(baseConfig())
   vi.mocked(configApi.getBotConfig).mockResolvedValue(baseConfig())
-  vi.mocked(configApi.getBotConfigSchema).mockResolvedValue(baseSchema() as never)
+  vi.mocked(configApi.getBotConfigSchema).mockResolvedValue(baseSchema())
   vi.mocked(configApi.getModelConfig).mockResolvedValue({
     models: [],
     api_providers: [],
     model_task_config: { embedding: { model_list: [] } },
   } as never)
-  // 实际接口返回 { content } 对象，页面从 .content 取原始 TOML
   vi.mocked(configApi.getBotConfigRaw).mockResolvedValue({
     content: 'title = "hello\\nworld"',
     revision: 'raw-v1',
-  } as never)
+  })
   vi.mocked(configApi.updateBotConfig).mockResolvedValue({})
-  vi.mocked(configApi.updateBotConfigRaw).mockResolvedValue({})
+  vi.mocked(configApi.updateBotConfigRaw).mockResolvedValue({ revision: 'raw-saved' })
   vi.mocked(configApi.updateBotConfigSection).mockResolvedValue({})
 })
 
@@ -595,27 +593,25 @@ describe('BotConfigPage 特征化', () => {
   })
 
   describe('源文件模式', () => {
-    it('切换后加载原始 TOML，并把双引号字符串内的转义换行展开为真实换行', async () => {
+    it('切换后展示未改写的 TOML 原文', async () => {
       const user = userEvent.setup()
       await renderBotPage()
 
       await selectMoreMode(user, '源文件编辑')
       const editor = await screen.findByPlaceholderText('TOML 配置内容')
       expect(configApi.getBotConfigRaw).toHaveBeenCalledTimes(1)
-      // \n 转义序列被展开成真实换行
-      expect(editor).toHaveValue('title = "hello\nworld"')
+      expect(editor).toHaveValue('title = "hello\\nworld"')
       // 文件模式提示默认可见
       expect(screen.getByText('文件模式：')).toBeInTheDocument()
     })
 
-    it('编辑后保存：换行被转义回 \\n，保存成功后回读配置', async () => {
+    it('编辑后按原文和加载时的版本保存，保存成功后回读配置', async () => {
       const user = userEvent.setup()
       await renderBotPage()
 
       await selectMoreMode(user, '源文件编辑')
       const editor = await screen.findByPlaceholderText('TOML 配置内容')
-      // 双引号字符串内含真实换行，保存前应转义回 \n
-      fireEvent.change(editor, { target: { value: 'title = "a\nb"' } })
+      fireEvent.change(editor, { target: { value: 'title = "a\\nb"' } })
 
       await user.click(await getSaveMenuItem(user))
       await waitFor(() =>
@@ -817,32 +813,25 @@ describe('BotConfigPage 特征化', () => {
       )
     })
 
-    it('schema 加载失败时仍可进入详细设置，但不渲染分节 tab', async () => {
+    it('schema 加载失败时给出失败原因，仍可进入源文件编辑', async () => {
       vi.mocked(configApi.getBotConfigSchema).mockRejectedValue(new Error('schema 不可用'))
       const user = userEvent.setup()
       await renderBotPage()
 
-      await user.click(screen.getByRole('tab', { name: '详细设置' }))
-      expect(configApi.getBotConfig).not.toHaveBeenCalled()
-
-      expect(document.querySelector('[data-config-bot-tab-list="true"]')).toBeNull()
+      expect(toastMock).toHaveBeenCalledWith({
+        title: '加载配置架构失败',
+        description: 'schema 不可用',
+        variant: 'destructive',
+      })
       expect(screen.queryByTestId(/form-/)).not.toBeInTheDocument()
-    })
-
-    it('schema 返回空值时详细设置不渲染分组', async () => {
-      vi.mocked(configApi.getBotConfigSchema).mockResolvedValue(null as never)
-      const user = userEvent.setup()
-      await renderBotPage()
-
-      await user.click(screen.getByRole('tab', { name: '详细设置' }))
-      expect(configApi.getBotConfig).not.toHaveBeenCalled()
-      expect(document.querySelector('[data-config-bot-tab-list="true"]')).toBeNull()
+      await selectMoreMode(user, '源文件编辑')
+      expect(await screen.findByLabelText('源码编辑器')).toBeInTheDocument()
     })
 
     it('schema 缺少 nested 时详细设置不渲染分组', async () => {
-      vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-        schema: { className: 'EmptyRoot', classDoc: '', fields: [] },
-      } as never)
+      vi.mocked(configApi.getBotConfigSchema).mockResolvedValue(
+        sectionSchema('EmptyRoot', '', { nested: undefined })
+      )
       const user = userEvent.setup()
       await renderBotPage()
 
@@ -901,7 +890,7 @@ describe('BotConfigPage 特征化', () => {
       )
     })
 
-    it('切到源文件模式时加载原始配置失败（Error）', async () => {
+    it('加载原始配置失败时保留可视化表单，不显示空的文件编辑器', async () => {
       vi.mocked(configApi.getBotConfigRaw).mockRejectedValue(new Error('源码失败'))
       const user = userEvent.setup()
       await renderBotPage()
@@ -914,6 +903,9 @@ describe('BotConfigPage 特征化', () => {
           description: '源码失败',
         })
       )
+      expect(screen.queryByLabelText('源码编辑器')).not.toBeInTheDocument()
+      expect(screen.getByRole('tab', { name: '详细设置' })).toHaveAttribute('data-state', 'active')
+      expect(configApi.updateBotConfigRaw).not.toHaveBeenCalled()
     })
 
     it('切到源文件模式时加载失败且原因不是 Error 时使用兜底文案', async () => {
@@ -952,47 +944,95 @@ describe('BotConfigPage 特征化', () => {
       })
     })
 
-    it('源文件模式下刷新会同时回读可视化配置和原始 TOML', async () => {
+    it('源文件刷新只读取 TOML，下一次保存使用新版本', async () => {
       const user = userEvent.setup()
       await renderBotPage()
-
       await selectMoreMode(user, '源文件编辑')
-      await screen.findByPlaceholderText('TOML 配置内容')
+      await screen.findByLabelText('源码编辑器')
+      vi.mocked(configApi.getBotConfigRaw).mockResolvedValueOnce({
+        content: 'a = 2',
+        revision: 'raw-v2',
+      })
       await user.click(screen.getByRole('button', { name: '刷新' }))
 
-      await waitFor(() =>
-        expect(toastMock).toHaveBeenCalledWith({
-          title: '已刷新',
-          description: '已从 bot_config.toml 重新读取配置',
-        })
-      )
-      expect(configApi.getBotConfigCached).toHaveBeenCalledTimes(2)
-      expect(configApi.getBotConfigRaw).toHaveBeenCalledTimes(2)
-    })
-
-    it('源文件模式刷新时原始 TOML 再读失败仍提示已刷新', async () => {
-      vi.mocked(configApi.getBotConfigRaw)
-        .mockResolvedValueOnce({ content: 'title = "ok"' } as never)
-        .mockRejectedValueOnce(new Error('二次失败'))
-      const user = userEvent.setup()
-      await renderBotPage()
-
-      await selectMoreMode(user, '源文件编辑')
-      await screen.findByPlaceholderText('TOML 配置内容')
-      toastMock.mockClear()
-      await user.click(screen.getByRole('button', { name: '刷新' }))
-
-      await waitFor(() =>
-        expect(toastMock).toHaveBeenCalledWith({
-          variant: 'destructive',
-          title: '加载失败',
-          description: '二次失败',
-        })
-      )
+      const editor = await screen.findByLabelText('源码编辑器')
+      expect(editor).toHaveValue('a = 2')
       expect(toastMock).toHaveBeenCalledWith({
         title: '已刷新',
         description: '已从 bot_config.toml 重新读取配置',
       })
+      expect(configApi.getBotConfigCached).toHaveBeenCalledTimes(1)
+      expect(configApi.getBotConfigRaw).toHaveBeenCalledTimes(2)
+      fireEvent.change(editor, { target: { value: 'a = 3' } })
+      await user.click(await getSaveMenuItem(user))
+      expect(configApi.updateBotConfigRaw).toHaveBeenCalledWith('a = 3', 'raw-v2')
+    })
+
+    it('源文件刷新失败保留未保存的草稿和原版本，只提示失败', async () => {
+      const user = userEvent.setup()
+      await renderBotPage()
+      await selectMoreMode(user, '源文件编辑')
+      const editor = await screen.findByLabelText('源码编辑器')
+      fireEvent.change(editor, { target: { value: 'a = 123' } })
+      vi.mocked(configApi.getBotConfigRaw).mockRejectedValueOnce(new Error('二次失败'))
+      toastMock.mockClear()
+      await user.click(screen.getByRole('button', { name: '刷新' }))
+
+      expect(await screen.findByLabelText('源码编辑器')).toHaveValue('a = 123')
+      expect(toastMock).toHaveBeenCalledTimes(1)
+      expect(toastMock).toHaveBeenCalledWith({
+        variant: 'destructive',
+        title: '加载失败',
+        description: '二次失败',
+      })
+      await user.click(await getSaveMenuItem(user))
+      expect(configApi.updateBotConfigRaw).toHaveBeenCalledWith('a = 123', 'raw-v1')
+    })
+
+    it('源文件读取期间改走命令管理后，旧请求返回不会覆盖导航', async () => {
+      const pending = createDeferred<{ content: string; revision: string }>()
+      vi.mocked(configApi.getBotConfigRaw).mockReturnValueOnce(pending.promise)
+      const user = userEvent.setup()
+      const page = await renderBotPage()
+      await selectMoreMode(user, '源文件编辑')
+      expect(screen.queryByLabelText('源码编辑器')).not.toBeInTheDocument()
+      routerSearchStr = '?mode=commands'
+      page.rerender(<BotConfigPage />)
+      pending.resolve({ content: 'a = 1', revision: 'raw-v1' })
+      expect(await screen.findByTestId('command-plugin')).toBeInTheDocument()
+      expect(screen.queryByLabelText('源码编辑器')).not.toBeInTheDocument()
+    })
+
+    it('切到其他页面后，迟到的原文读取不会跳回配置页', async () => {
+      const pending = createDeferred<{ content: string; revision: string }>()
+      vi.mocked(configApi.getBotConfigRaw).mockReturnValueOnce(pending.promise)
+      const user = userEvent.setup()
+      const page = await renderBotPage()
+      await selectMoreMode(user, '源文件编辑')
+      page.unmount()
+      await act(async () => {
+        pending.resolve({ content: 'a = 1', revision: 'raw-v1' })
+        await pending.promise
+      })
+      expect(navigateMock).not.toHaveBeenCalled()
+    })
+
+    it('保存期间继续输入，下一次保存保留最新内容并使用上次写入的版本', async () => {
+      const pending = createDeferred<{ revision: string }>()
+      vi.mocked(configApi.updateBotConfigRaw).mockReturnValueOnce(pending.promise)
+      const user = userEvent.setup()
+      await renderBotPage()
+      await selectMoreMode(user, '源文件编辑')
+      const editor = await screen.findByLabelText('源码编辑器')
+      fireEvent.change(editor, { target: { value: 'a = 1' } })
+      await user.click(await getSaveMenuItem(user))
+      fireEvent.change(editor, { target: { value: 'a = 2' } })
+      pending.resolve({ revision: 'raw-v2' })
+      await waitFor(() => expect(configApi.getBotConfigCached).toHaveBeenCalledTimes(2))
+      expect(await screen.findByLabelText('源码编辑器')).toHaveValue('a = 2')
+      await user.click(await getSaveMenuItem(user))
+      expect(configApi.updateBotConfigRaw).toHaveBeenNthCalledWith(1, 'a = 1', 'raw-v1')
+      expect(configApi.updateBotConfigRaw).toHaveBeenNthCalledWith(2, 'a = 2', 'raw-v2')
     })
 
     it('源文件保存接口失败时展示保存失败并写入错误面板', async () => {
@@ -1048,25 +1088,26 @@ describe('BotConfigPage 特征化', () => {
       expect(screen.queryByText('TOML 格式错误：')).not.toBeInTheDocument()
     })
 
-    it('加载时展开双引号内的 \\t/\\\\，保存时再转回转义序列', async () => {
-      // jsdom textarea 会把 \\r 归一成换行，这里只锁定 tab 与反斜杠
-      vi.mocked(configApi.getBotConfigRaw).mockResolvedValue({
-        content: 'msg = "a\\tb\\\\e"',
-        revision: 'raw-v2',
-      } as never)
+    it('修改其他字段不会改写 Unicode、制表符、路径、转义引号和多行字符串', async () => {
+      const content = String.raw`[bot]
+nickname = "\u9EA6"
+msg = "a\tb\\e\"标题\""
+path = "C:\\new"
+literal = 'hello\nworld'
+bio = """first
+second"""
+`
+      vi.mocked(configApi.getBotConfigRaw).mockResolvedValue({ content, revision: 'raw-v2' })
       const user = userEvent.setup()
       await renderBotPage()
 
       await selectMoreMode(user, '源文件编辑')
-      const editor = await screen.findByPlaceholderText('TOML 配置内容')
-      expect(editor).toHaveValue('msg = "a\tb\\e"')
-
-      // 必须改成不同内容，相同值不会把保存按钮切到「保存」
-      fireEvent.change(editor, { target: { value: 'msg = "z\tb\\e"' } })
+      const editor = await screen.findByLabelText('源码编辑器')
+      expect(editor).toHaveValue(content)
+      const draft = content + 'platform = "qq"'
+      fireEvent.change(editor, { target: { value: draft } })
       await user.click(await getSaveMenuItem(user))
-      await waitFor(() =>
-        expect(configApi.updateBotConfigRaw).toHaveBeenCalledWith('msg = "z\\tb\\\\e"', 'raw-v2')
-      )
+      expect(configApi.updateBotConfigRaw).toHaveBeenCalledWith(draft, 'raw-v2')
     })
 
     it('手动保存进行中时按钮显示保存中', async () => {
@@ -1166,18 +1207,16 @@ describe('BotConfigPage 特征化', () => {
 
     it('没有高级 tab 时不渲染更多按钮', async () => {
       vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-        schema: {
-          className: 'BotConfigRoot',
-          classDoc: '',
-          fields: [],
-          nested: {
-            personality: sectionSchema('PersonalitySection', '人格配置', {
-              uiLabel: '人格',
-              uiOrder: 1,
-            }),
-          },
+        className: 'BotConfigRoot',
+        classDoc: '',
+        fields: [],
+        nested: {
+          personality: sectionSchema('PersonalitySection', '人格配置', {
+            uiLabel: '人格',
+            uiOrder: 1,
+          }),
         },
-      } as never)
+      })
       localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
       const user = userEvent.setup()
       await renderBotPage()
@@ -1188,23 +1227,21 @@ describe('BotConfigPage 特征化', () => {
 
     it('第一个 tab 就是实验性时进入详细设置即弹出提示', async () => {
       vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-        schema: {
-          className: 'BotConfigRoot',
-          classDoc: '',
-          fields: [],
-          nested: {
-            experimental: sectionSchema('ExperimentalSection', '实验性配置', {
-              uiLabel: '实验性',
-              uiOrder: 0,
-              uiAdvanced: true,
-            }),
-            personality: sectionSchema('PersonalitySection', '人格配置', {
-              uiLabel: '人格',
-              uiOrder: 1,
-            }),
-          },
+        className: 'BotConfigRoot',
+        classDoc: '',
+        fields: [],
+        nested: {
+          experimental: sectionSchema('ExperimentalSection', '实验性配置', {
+            uiLabel: '实验性',
+            uiOrder: 0,
+            uiAdvanced: true,
+          }),
+          personality: sectionSchema('PersonalitySection', '人格配置', {
+            uiLabel: '人格',
+            uiOrder: 1,
+          }),
         },
-      } as never)
+      })
       localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
       render(<BotConfigPage />)
       expect(await screen.findByText('实验性功能')).toBeInTheDocument()
@@ -1239,19 +1276,17 @@ describe('BotConfigPage 特征化', () => {
 
     it('全部为高级栏目时下拉菜单直接显示全部栏目', async () => {
       vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-        schema: {
-          className: 'BotConfigRoot',
-          classDoc: '',
-          fields: [],
-          nested: {
-            experimental: sectionSchema('ExperimentalSection', '实验性配置', {
-              uiLabel: '实验性',
-              uiOrder: 1,
-              uiAdvanced: true,
-            }),
-          },
+        className: 'BotConfigRoot',
+        classDoc: '',
+        fields: [],
+        nested: {
+          experimental: sectionSchema('ExperimentalSection', '实验性配置', {
+            uiLabel: '实验性',
+            uiOrder: 1,
+            uiAdvanced: true,
+          }),
         },
-      } as never)
+      })
       localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
       localStorage.setItem('bot-config-experimental-features-notice-dismissed', 'true')
       const user = userEvent.setup()
@@ -1271,7 +1306,7 @@ describe('BotConfigPage 特征化', () => {
       }
       vi.mocked(configApi.getBotConfigCached).mockResolvedValue(config)
       vi.mocked(configApi.getBotConfig).mockResolvedValue(config)
-      vi.mocked(configApi.getBotConfigSchema).mockResolvedValue(chatSubtabSchema() as never)
+      vi.mocked(configApi.getBotConfigSchema).mockResolvedValue(chatSubtabSchema())
       localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
       const user = userEvent.setup()
       await renderBotPage()
@@ -1324,31 +1359,29 @@ describe('BotConfigPage 特征化', () => {
       vi.mocked(configApi.getBotConfigCached).mockResolvedValue(config)
       vi.mocked(configApi.getBotConfig).mockResolvedValue(config)
       vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-        schema: {
-          className: 'BotConfigRoot',
-          classDoc: '',
-          fields: [],
-          nested: {
-            feature: {
-              className: 'FeatureSection',
-              classDoc: '特性配置',
-              fields: [field('enabled', 'boolean'), field('sub', 'object')],
-              nested: {
-                sub: {
-                  className: 'SubSection',
-                  classDoc: '子项',
-                  fields: [],
-                  nested: {},
-                },
+        className: 'BotConfigRoot',
+        classDoc: '',
+        fields: [],
+        nested: {
+          feature: {
+            className: 'FeatureSection',
+            classDoc: '特性配置',
+            fields: [field('enabled', 'boolean'), field('sub', 'object')],
+            nested: {
+              sub: {
+                className: 'SubSection',
+                classDoc: '子项',
+                fields: [],
+                nested: {},
               },
-              uiLabel: '特性',
-              uiOrder: 1,
-              uiUseSubTabs: true,
-              uiRootSubLabel: '总览',
             },
+            uiLabel: '特性',
+            uiOrder: 1,
+            uiUseSubTabs: true,
+            uiRootSubLabel: '总览',
           },
         },
-      } as never)
+      })
       localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
       const user = userEvent.setup()
       await renderBotPage()
@@ -1397,7 +1430,7 @@ describe('BotConfigPage 特征化', () => {
       }
       vi.mocked(configApi.getBotConfigCached).mockResolvedValue(config)
       vi.mocked(configApi.getBotConfig).mockResolvedValue(config)
-      vi.mocked(configApi.getBotConfigSchema).mockResolvedValue(chatSubtabSchema() as never)
+      vi.mocked(configApi.getBotConfigSchema).mockResolvedValue(chatSubtabSchema())
       routerSearchStr = '?field=chat.reply_timing'
       localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
       await renderBotPage()
@@ -1419,25 +1452,23 @@ describe('BotConfigPage 特征化', () => {
 
     it('uiParent 成环的字段不会生成 tab，只保留可解析的 host', async () => {
       vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-        schema: {
-          className: 'BotConfigRoot',
-          classDoc: '',
-          fields: [],
-          nested: {
-            solo: sectionSchema('SoloSection', '单独', { uiLabel: '单独', uiOrder: 0 }),
-            loop_a: sectionSchema('LoopA', '环A', {
-              uiLabel: '环A',
-              uiParent: 'loop_b',
-              uiOrder: 1,
-            }),
-            loop_b: sectionSchema('LoopB', '环B', {
-              uiLabel: '环B',
-              uiParent: 'loop_a',
-              uiOrder: 2,
-            }),
-          },
+        className: 'BotConfigRoot',
+        classDoc: '',
+        fields: [],
+        nested: {
+          solo: sectionSchema('SoloSection', '单独', { uiLabel: '单独', uiOrder: 0 }),
+          loop_a: sectionSchema('LoopA', '环A', {
+            uiLabel: '环A',
+            uiParent: 'loop_b',
+            uiOrder: 1,
+          }),
+          loop_b: sectionSchema('LoopB', '环B', {
+            uiLabel: '环B',
+            uiParent: 'loop_a',
+            uiOrder: 2,
+          }),
         },
-      } as never)
+      })
       localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
       const user = userEvent.setup()
       await renderBotPage()
@@ -1450,16 +1481,14 @@ describe('BotConfigPage 特征化', () => {
 
     it('相同 uiOrder 的 tab 按中文 locale 标签排序', async () => {
       vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-        schema: {
-          className: 'BotConfigRoot',
-          classDoc: '',
-          fields: [],
-          nested: {
-            zeta: sectionSchema('ZetaSection', 'Z', { uiLabel: 'zeta配置', uiOrder: 5 }),
-            alpha: sectionSchema('AlphaSection', 'A', { uiLabel: 'alpha配置', uiOrder: 5 }),
-          },
+        className: 'BotConfigRoot',
+        classDoc: '',
+        fields: [],
+        nested: {
+          zeta: sectionSchema('ZetaSection', 'Z', { uiLabel: 'zeta配置', uiOrder: 5 }),
+          alpha: sectionSchema('AlphaSection', 'A', { uiLabel: 'alpha配置', uiOrder: 5 }),
         },
-      } as never)
+      })
       localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
       const user = userEvent.setup()
       await renderBotPage()
@@ -1475,28 +1504,26 @@ describe('BotConfigPage 特征化', () => {
 describe('BotConfigPage 补充覆盖', () => {
   it('无 uiOrder 的 tab 排在后面；无 uiLabel / 指向缺失 host 的分节不生成 tab', async () => {
     vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-      schema: {
-        className: 'BotConfigRoot',
-        classDoc: '',
-        fields: [],
-        nested: {
-          ordered: sectionSchema('OrderedSection', '有序', {
-            uiLabel: '有序',
-            uiOrder: 0,
-          }),
-          plain: sectionSchema('PlainSection', '无序', { uiLabel: '无序' }),
-          ghost: sectionSchema('GhostSection', '幽灵'),
-          lost: sectionSchema('LostSection', '丢失', {
-            uiLabel: '丢失',
-            uiParent: 'missing_host',
-          }),
-          child: sectionSchema('ChildSection', '子', {
-            uiLabel: '子栏目',
-            uiParent: 'ghost',
-          }),
-        },
+      className: 'BotConfigRoot',
+      classDoc: '',
+      fields: [],
+      nested: {
+        ordered: sectionSchema('OrderedSection', '有序', {
+          uiLabel: '有序',
+          uiOrder: 0,
+        }),
+        plain: sectionSchema('PlainSection', '无序', { uiLabel: '无序' }),
+        ghost: sectionSchema('GhostSection', '幽灵'),
+        lost: sectionSchema('LostSection', '丢失', {
+          uiLabel: '丢失',
+          uiParent: 'missing_host',
+        }),
+        child: sectionSchema('ChildSection', '子', {
+          uiLabel: '子栏目',
+          uiParent: 'ghost',
+        }),
       },
-    } as never)
+    })
     localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
     const user = userEvent.setup()
     await renderBotPage()
@@ -1673,18 +1700,16 @@ describe('BotConfigPage 补充覆盖', () => {
     expect(await screen.findByTestId('form-bot')).toBeInTheDocument()
 
     vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-      schema: {
-        className: 'BotConfigRoot',
-        classDoc: '',
-        fields: [],
-        nested: {
-          personality: sectionSchema('PersonalitySection', '人格配置', {
-            uiLabel: '人格',
-            uiOrder: 1,
-          }),
-        },
+      className: 'BotConfigRoot',
+      classDoc: '',
+      fields: [],
+      nested: {
+        personality: sectionSchema('PersonalitySection', '人格配置', {
+          uiLabel: '人格',
+          uiOrder: 1,
+        }),
       },
-    } as never)
+    })
 
     await user.click(screen.getByRole('button', { name: '刷新' }))
     expect(await screen.findByTestId('form-personality')).toBeInTheDocument()
@@ -1698,7 +1723,7 @@ describe('BotConfigPage 补充覆盖', () => {
     }
     vi.mocked(configApi.getBotConfigCached).mockResolvedValue(config)
     vi.mocked(configApi.getBotConfig).mockResolvedValue(config)
-    vi.mocked(configApi.getBotConfigSchema).mockResolvedValue(chatSubtabSchema() as never)
+    vi.mocked(configApi.getBotConfigSchema).mockResolvedValue(chatSubtabSchema())
     localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
     const user = userEvent.setup()
     await renderBotPage()
@@ -1727,54 +1752,52 @@ describe('BotConfigPage 补充覆盖', () => {
 
   it('子页标签回退到字段名；nested 缺失时仍渲染根子页', async () => {
     vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-      schema: {
-        className: 'BotConfigRoot',
-        classDoc: '',
-        fields: [],
-        nested: {
-          feature: {
-            className: 'FeatureSection',
-            classDoc: '',
-            fields: [
-              field('enabled', 'boolean'),
-              field('mystery', 'object'),
-              field('notes', 'string'),
-            ],
-            nested: {
-              mystery: {
-                className: 'Mystery',
-                classDoc: '',
-                fields: [],
-                nested: {},
-              },
-              notes: {
-                className: 'Notes',
-                classDoc: '备注',
-                fields: [],
-                nested: {},
-              },
+      className: 'BotConfigRoot',
+      classDoc: '',
+      fields: [],
+      nested: {
+        feature: {
+          className: 'FeatureSection',
+          classDoc: '',
+          fields: [
+            field('enabled', 'boolean'),
+            field('mystery', 'object'),
+            field('notes', 'string'),
+          ],
+          nested: {
+            mystery: {
+              className: 'Mystery',
+              classDoc: '',
+              fields: [],
+              nested: {},
             },
-            uiLabel: '特性',
-            uiOrder: 1,
-            uiUseSubTabs: true,
+            notes: {
+              className: 'Notes',
+              classDoc: '备注',
+              fields: [],
+              nested: {},
+            },
           },
-          feature_inner: sectionSchema('FeatureInner', '', {
-            uiParent: 'feature',
-            uiAdvanced: true,
-          }),
-          feature_leaf: sectionSchema('FeatureLeaf', '', { uiParent: 'feature_inner' }),
-          bare: {
-            className: 'Bare',
-            classDoc: '裸',
-            fields: [field('enabled', 'boolean')],
-            nested: undefined,
-            uiLabel: '裸配置',
-            uiOrder: 2,
-            uiUseSubTabs: true,
-          },
+          uiLabel: '特性',
+          uiOrder: 1,
+          uiUseSubTabs: true,
+        },
+        feature_inner: sectionSchema('FeatureInner', '', {
+          uiParent: 'feature',
+          uiAdvanced: true,
+        }),
+        feature_leaf: sectionSchema('FeatureLeaf', '', { uiParent: 'feature_inner' }),
+        bare: {
+          className: 'Bare',
+          classDoc: '裸',
+          fields: [field('enabled', 'boolean')],
+          nested: undefined,
+          uiLabel: '裸配置',
+          uiOrder: 2,
+          uiUseSubTabs: true,
         },
       },
-    } as never)
+    })
     localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
     const user = userEvent.setup()
     await renderBotPage()
@@ -1797,30 +1820,28 @@ describe('BotConfigPage 补充覆盖', () => {
 
   it('子页全部为高级时收起回退到第一个子页 id', async () => {
     vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-      schema: {
-        className: 'BotConfigRoot',
-        classDoc: '',
-        fields: [],
-        nested: {
-          secret_host: {
-            className: 'SecretHost',
-            classDoc: '',
-            fields: [field('secret', 'object')],
-            nested: {
-              secret: {
-                className: 'Secret',
-                classDoc: '机密页',
-                fields: [],
-                nested: {},
-                uiAdvanced: true,
-              },
+      className: 'BotConfigRoot',
+      classDoc: '',
+      fields: [],
+      nested: {
+        secret_host: {
+          className: 'SecretHost',
+          classDoc: '',
+          fields: [field('secret', 'object')],
+          nested: {
+            secret: {
+              className: 'Secret',
+              classDoc: '机密页',
+              fields: [],
+              nested: {},
+              uiAdvanced: true,
             },
-            uiLabel: '机密',
-            uiUseSubTabs: true,
           },
+          uiLabel: '机密',
+          uiUseSubTabs: true,
         },
       },
-    } as never)
+    })
     localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
     const user = userEvent.setup()
     await renderBotPage()
@@ -1844,19 +1865,17 @@ describe('BotConfigPage 补充覆盖', () => {
 
   it('全部为高级栏目时关闭菜单保持唯一页面', async () => {
     vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-      schema: {
-        className: 'BotConfigRoot',
-        classDoc: '',
-        fields: [],
-        nested: {
-          experimental: sectionSchema('ExperimentalSection', '实验性配置', {
-            uiLabel: '实验性',
-            uiOrder: 1,
-            uiAdvanced: true,
-          }),
-        },
+      className: 'BotConfigRoot',
+      classDoc: '',
+      fields: [],
+      nested: {
+        experimental: sectionSchema('ExperimentalSection', '实验性配置', {
+          uiLabel: '实验性',
+          uiOrder: 1,
+          uiAdvanced: true,
+        }),
       },
-    } as never)
+    })
     localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
     localStorage.setItem('bot-config-experimental-features-notice-dismissed', 'true')
     const user = userEvent.setup()

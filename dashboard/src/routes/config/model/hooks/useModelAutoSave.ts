@@ -1,353 +1,190 @@
 /**
- * 模型配置页自动保存 Hook。
- * 监听 models 和 taskConfig 变化，自动保存到服务器。
+ * 模型列表与任务引用可能同时改变。一次编辑只提交变化的小节，共用一次防抖和一次写入。
  */
-import type { RefObject } from 'react'
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 
 import type { ModelInfo, ModelTaskConfig } from '../types'
 import { serializeModel } from '../serializeModel'
 
-type EnqueueConfigWrite = (operation: () => Promise<void>) => Promise<void>
-
 interface UseModelAutoSaveOptions {
-  /** 模型列表 */
   models: ModelInfo[]
-  /** 任务配置 */
   taskConfig: ModelTaskConfig | null
-  /** 所有模型配置写入共用的串行队列 */
-  enqueueWrite: EnqueueConfigWrite
-  /** 与手动保存共用版本校验和诊断更新。 */
+  enqueueWrite: (operation: () => Promise<void>) => Promise<void>
   saveSection: (section: string, data: unknown) => Promise<unknown>
-  /** 防抖延迟时间 (ms) */
+  saveChanges: (changes: Record<string, unknown>) => Promise<unknown>
   debounceMs?: number
-  /** 保存状态回调 */
-  onSavingChange?: (saving: boolean) => void
-  /** 未保存变更回调 */
-  onUnsavedChange?: (hasUnsaved: boolean) => void
-  /** 自动保存失败时通知页面 */
-  onSaveError?: (domain: 'models' | 'taskConfig', error: unknown) => void
+  onSavingChange: (saving: boolean) => void
+  onUnsavedChange: (hasUnsaved: boolean) => void
+  onSaveError: (domain: 'models' | 'taskConfig', error: unknown) => void
 }
 
-export interface ModelSaveBarrierCheckpoint {
-  modelsGeneration: number
-  modelsSourceSnapshot: string
-  modelsTargetSnapshot: string
-  taskConfigGeneration: number
-  taskConfigSourceSnapshot: string | null
-  taskConfigTargetSnapshot: string | null
+interface Snapshot {
+  models: string
+  tasks: string
 }
 
-export interface ModelSaveBarrierCommit {
-  applyModels: boolean
-  applyTaskConfig: boolean
+interface Checkpoint {
+  source: Snapshot
+  target: Snapshot
+  changes: Record<string, unknown>
 }
 
-interface UseModelAutoSaveReturn {
-  /** 取消尚未入队的模型与任务配置保存 */
-  cancelPendingTimers: () => void
-  /** 在整份配置写入入队前，同步记录它要保存的快照 */
-  prepareSaveBarrier: (
-    nextModels: ModelInfo[],
-    nextTaskConfig: ModelTaskConfig | null
-  ) => ModelSaveBarrierCheckpoint
-  /** 整份配置写入成功后提交快照，并判断目标状态是否仍可安全回填到界面 */
-  commitSaveBarrier: (checkpoint: ModelSaveBarrierCheckpoint) => ModelSaveBarrierCommit
-  /** 初始加载状态标记引用（用于设置初始加载完成） */
-  initialLoadRef: RefObject<boolean>
-  resetSnapshots: (nextModels: ModelInfo[], nextTaskConfig: ModelTaskConfig | null) => void
+function snapshot(models: ModelInfo[], taskConfig: ModelTaskConfig | null): Snapshot {
+  return {
+    models: JSON.stringify(models.map(serializeModel)),
+    tasks: JSON.stringify(taskConfig),
+  }
 }
 
-type SaveDomain = 'models' | 'taskConfig'
-
-interface DirtyDomains {
-  models: boolean
-  taskConfig: boolean
-}
-
-interface DomainGenerations {
-  models: number
-  taskConfig: number
-}
-
-/**
- * 模型配置自动保存 Hook。
- */
-export function useModelAutoSave(options: UseModelAutoSaveOptions): UseModelAutoSaveReturn {
-  const {
-    models,
-    taskConfig,
-    enqueueWrite,
-    saveSection,
-    debounceMs = 2000,
-    onSavingChange,
-    onUnsavedChange,
-    onSaveError,
-  } = options
-
-  const modelsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const taskConfigTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+export function useModelAutoSave({
+  models,
+  taskConfig,
+  enqueueWrite,
+  saveSection,
+  saveChanges,
+  debounceMs = 2000,
+  onSavingChange,
+  onUnsavedChange,
+  onSaveError,
+}: UseModelAutoSaveOptions) {
   const initialLoadRef = useRef(true)
-  const modelsSnapshotRef = useRef<string | null>(null)
-  const taskConfigSnapshotRef = useRef<string | null>(null)
-  const latestModelsSnapshotRef = useRef('')
-  const latestTaskConfigSnapshotRef = useRef<string | null>(null)
-  const dirtyDomainsRef = useRef<DirtyDomains>({ models: false, taskConfig: false })
-  const generationsRef = useRef<DomainGenerations>({ models: 0, taskConfig: 0 })
-  const pendingModelsSaveCountRef = useRef(0)
-  const pendingTaskConfigSaveCountRef = useRef(0)
-  const activeSaveCountRef = useRef(0)
-  const isMountedRef = useRef(true)
-
-  const publishUnsavedState = useCallback(() => {
-    if (!isMountedRef.current) return
-    onUnsavedChange?.(dirtyDomainsRef.current.models || dirtyDomainsRef.current.taskConfig)
-  }, [onUnsavedChange])
-
-  const setDomainDirty = useCallback(
-    (domain: SaveDomain, dirty: boolean) => {
-      dirtyDomainsRef.current[domain] = dirty
-      publishUnsavedState()
-    },
-    [publishUnsavedState]
-  )
-
-  const updateSavingCount = useCallback(
-    (delta: number) => {
-      activeSaveCountRef.current += delta
-      if (isMountedRef.current) {
-        onSavingChange?.(activeSaveCountRef.current > 0)
-      }
-    },
-    [onSavingChange]
-  )
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const isMounted = useRef(true)
+  const current = useMemo(() => snapshot(models, taskConfig), [models, taskConfig])
+  const latest = useRef(current)
+  const saved = useRef(current)
+  const pending = useRef({ models: 0, tasks: 0 })
+  useLayoutEffect(() => {
+    latest.current = current
+  }, [current])
 
   const cancelPendingTimers = useCallback(() => {
-    if (modelsTimerRef.current) {
-      clearTimeout(modelsTimerRef.current)
-      modelsTimerRef.current = null
-    }
-    if (taskConfigTimerRef.current) {
-      clearTimeout(taskConfigTimerRef.current)
-      taskConfigTimerRef.current = null
-    }
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = null
   }, [])
 
-  const snapshotModels = useCallback(
-    (nextModels: ModelInfo[]): string => JSON.stringify(nextModels.map(serializeModel)),
-    []
-  )
-
-  const snapshotTaskConfig = useCallback(
-    (nextTaskConfig: ModelTaskConfig | null): string | null =>
-      nextTaskConfig ? JSON.stringify(nextTaskConfig) : null,
-    []
-  )
-
-  // 这些 ref 每次渲染都指向最新草稿，供异步屏障完成时判断期间是否又发生编辑。
-  latestModelsSnapshotRef.current = snapshotModels(models)
-  latestTaskConfigSnapshotRef.current = snapshotTaskConfig(taskConfig)
-
   const resetSnapshots = useCallback(
-    (nextModels: ModelInfo[], nextTaskConfig: ModelTaskConfig | null) => {
-      const modelsSnapshot = snapshotModels(nextModels)
-      const taskSnapshot = snapshotTaskConfig(nextTaskConfig)
-      modelsSnapshotRef.current = modelsSnapshot
-      taskConfigSnapshotRef.current = taskSnapshot
-      latestModelsSnapshotRef.current = modelsSnapshot
-      latestTaskConfigSnapshotRef.current = taskSnapshot
-      generationsRef.current.models += 1
-      generationsRef.current.taskConfig += 1
-      dirtyDomainsRef.current = { models: false, taskConfig: false }
-      publishUnsavedState()
+    (nextModels: ModelInfo[], nextTasks: ModelTaskConfig | null) => {
+      cancelPendingTimers()
+      saved.current = latest.current = snapshot(nextModels, nextTasks)
+      onUnsavedChange(false)
     },
-    [publishUnsavedState, snapshotModels, snapshotTaskConfig]
+    [cancelPendingTimers, onUnsavedChange]
   )
 
   const prepareSaveBarrier = useCallback(
-    (
-      nextModels: ModelInfo[],
-      nextTaskConfig: ModelTaskConfig | null
-    ): ModelSaveBarrierCheckpoint => {
-      // 只取消屏障之前尚未入队的保存；屏障之后的新编辑会创建新定时器。
+    (nextModels: ModelInfo[], nextTasks: ModelTaskConfig | null): Checkpoint => {
       cancelPendingTimers()
-      return {
-        modelsGeneration: generationsRef.current.models,
-        modelsSourceSnapshot: latestModelsSnapshotRef.current,
-        modelsTargetSnapshot: snapshotModels(nextModels),
-        taskConfigGeneration: generationsRef.current.taskConfig,
-        taskConfigSourceSnapshot: latestTaskConfigSnapshotRef.current,
-        taskConfigTargetSnapshot: snapshotTaskConfig(nextTaskConfig),
+      const target =
+        nextModels === models && nextTasks === taskConfig
+          ? current
+          : snapshot(nextModels, nextTasks)
+      const changes: Record<string, unknown> = {}
+      // 已入队的旧修订仍会落盘。即使用户撤销到基线，也要把最新编辑排在其后。
+      if (target.models !== saved.current.models || pending.current.models) {
+        changes.models = nextModels.map(serializeModel)
       }
+      if (nextTasks && (target.tasks !== saved.current.tasks || pending.current.tasks)) {
+        changes.model_task_config = nextTasks
+      }
+      return { source: latest.current, target, changes }
     },
-    [cancelPendingTimers, snapshotModels, snapshotTaskConfig]
+    [cancelPendingTimers, current, models, taskConfig]
   )
 
   const commitSaveBarrier = useCallback(
-    (checkpoint: ModelSaveBarrierCheckpoint): ModelSaveBarrierCommit => {
-      modelsSnapshotRef.current = checkpoint.modelsTargetSnapshot
-      taskConfigSnapshotRef.current = checkpoint.taskConfigTargetSnapshot
-
-      const applyModels =
-        checkpoint.modelsGeneration === generationsRef.current.models &&
-        checkpoint.modelsSourceSnapshot === latestModelsSnapshotRef.current
-      const applyTaskConfig =
-        checkpoint.taskConfigGeneration === generationsRef.current.taskConfig &&
-        checkpoint.taskConfigSourceSnapshot === latestTaskConfigSnapshotRef.current
-
-      if (applyModels) {
-        latestModelsSnapshotRef.current = checkpoint.modelsTargetSnapshot
+    ({ source, target, changes }: Checkpoint) => {
+      // 仅回填保存期间没有被继续编辑的小节。
+      const applyModels = latest.current.models === source.models
+      const applyTaskConfig = latest.current.tasks === source.tasks
+      if ('models' in changes) saved.current = { ...saved.current, models: target.models }
+      if ('model_task_config' in changes) saved.current = { ...saved.current, tasks: target.tasks }
+      latest.current = {
+        models: applyModels ? target.models : latest.current.models,
+        tasks: applyTaskConfig ? target.tasks : latest.current.tasks,
       }
-      if (applyTaskConfig) {
-        latestTaskConfigSnapshotRef.current = checkpoint.taskConfigTargetSnapshot
+      if (isMounted.current) {
+        onUnsavedChange(
+          latest.current.models !== saved.current.models ||
+            latest.current.tasks !== saved.current.tasks
+        )
       }
-
-      dirtyDomainsRef.current.models =
-        latestModelsSnapshotRef.current !== checkpoint.modelsTargetSnapshot
-      dirtyDomainsRef.current.taskConfig =
-        latestTaskConfigSnapshotRef.current !== checkpoint.taskConfigTargetSnapshot
-      publishUnsavedState()
-
       return { applyModels, applyTaskConfig }
     },
-    [publishUnsavedState]
+    [onUnsavedChange]
   )
 
-  const queueModelsSave = useCallback(
-    (newModels: ModelInfo[], snapshot: string, generation: number): Promise<void> => {
-      pendingModelsSaveCountRef.current += 1
-      updateSavingCount(1)
-
+  const queueSave = useCallback(
+    (checkpoint: Checkpoint) => {
+      const { changes } = checkpoint
+      const saveModels = 'models' in changes
+      const saveTasks = 'model_task_config' in changes
+      if (saveModels) pending.current.models++
+      if (saveTasks) pending.current.tasks++
+      if (isMounted.current) onSavingChange(true)
       return enqueueWrite(async () => {
         try {
-          const cleanedModels = newModels.map(serializeModel)
-          await saveSection('models', cleanedModels)
-          if (
-            generation === generationsRef.current.models &&
-            snapshot === latestModelsSnapshotRef.current
-          ) {
-            modelsSnapshotRef.current = snapshot
-            setDomainDirty('models', false)
-          }
+          if (saveModels && saveTasks) await saveChanges(changes)
+          else if (saveModels) await saveSection('models', changes.models)
+          else await saveSection('model_task_config', changes.model_task_config)
+          commitSaveBarrier(checkpoint)
         } catch (error) {
-          console.error('自动保存模型列表失败:', error)
-          onSaveError?.('models', error)
-          if (generation === generationsRef.current.models) {
-            setDomainDirty('models', true)
-          }
+          onSaveError(saveModels ? 'models' : 'taskConfig', error)
+          if (isMounted.current) onUnsavedChange(true)
         } finally {
-          pendingModelsSaveCountRef.current -= 1
-          updateSavingCount(-1)
+          if (saveModels) pending.current.models--
+          if (saveTasks) pending.current.tasks--
+          if (isMounted.current)
+            onSavingChange(Boolean(pending.current.models || pending.current.tasks))
         }
       })
     },
-    [enqueueWrite, onSaveError, saveSection, setDomainDirty, updateSavingCount]
-  )
-
-  const queueTaskConfigSave = useCallback(
-    (newTaskConfig: ModelTaskConfig, snapshot: string, generation: number): Promise<void> => {
-      pendingTaskConfigSaveCountRef.current += 1
-      updateSavingCount(1)
-
-      return enqueueWrite(async () => {
-        try {
-          await saveSection('model_task_config', newTaskConfig)
-          if (
-            generation === generationsRef.current.taskConfig &&
-            snapshot === latestTaskConfigSnapshotRef.current
-          ) {
-            taskConfigSnapshotRef.current = snapshot
-            setDomainDirty('taskConfig', false)
-          }
-        } catch (error) {
-          console.error('自动保存任务配置失败:', error)
-          onSaveError?.('taskConfig', error)
-          if (generation === generationsRef.current.taskConfig) {
-            setDomainDirty('taskConfig', true)
-          }
-        } finally {
-          pendingTaskConfigSaveCountRef.current -= 1
-          updateSavingCount(-1)
-        }
-      })
-    },
-    [enqueueWrite, onSaveError, saveSection, setDomainDirty, updateSavingCount]
+    [
+      commitSaveBarrier,
+      enqueueWrite,
+      onSaveError,
+      onSavingChange,
+      onUnsavedChange,
+      saveChanges,
+      saveSection,
+    ]
   )
 
   // 先登记卸载状态，后面的定时器清理才能区分重新编辑与离开页面。
   useEffect(() => {
-    isMountedRef.current = true
+    isMounted.current = true
     return () => {
-      isMountedRef.current = false
+      isMounted.current = false
     }
   }, [])
 
-  // 监听 models 变化。
   useEffect(() => {
     if (initialLoadRef.current) return
-
-    const snapshot = snapshotModels(models)
-    if (modelsSnapshotRef.current === null) {
-      modelsSnapshotRef.current = snapshot
-      return
-    }
-
-    generationsRef.current.models += 1
-    const generation = generationsRef.current.models
-    // 若旧修订已入队，即使用户回退到基线也要补写一次，覆盖旧请求即将落盘的内容。
-    const dirty = snapshot !== modelsSnapshotRef.current || pendingModelsSaveCountRef.current > 0
-    setDomainDirty('models', dirty)
+    const checkpoint = prepareSaveBarrier(models, taskConfig)
+    const dirty = Object.keys(checkpoint.changes).length > 0
+    onUnsavedChange(dirty)
     if (!dirty) return
 
-    modelsTimerRef.current = setTimeout(() => {
-      modelsTimerRef.current = null
-      void queueModelsSave(models, snapshot, generation)
+    timer.current = setTimeout(() => {
+      timer.current = null
+      void queueSave(checkpoint)
     }, debounceMs)
 
     return () => {
-      if (modelsTimerRef.current) {
-        clearTimeout(modelsTimerRef.current)
-        modelsTimerRef.current = null
-        // 离开页面时立即入队，不能丢弃防抖期间尚未保存的最新草稿。
-        if (!isMountedRef.current) {
-          void queueModelsSave(models, snapshot, generation)
-        }
-      }
+      if (!timer.current) return
+      cancelPendingTimers()
+      // 离开页面时立即入队，保留防抖期间的最后一次编辑。
+      if (!isMounted.current) void queueSave(checkpoint)
     }
-  }, [models, debounceMs, queueModelsSave, setDomainDirty, snapshotModels])
-
-  // 监听 taskConfig 变化。
-  useEffect(() => {
-    if (initialLoadRef.current || !taskConfig) return
-
-    const snapshot = snapshotTaskConfig(taskConfig)
-    if (taskConfigSnapshotRef.current === null) {
-      taskConfigSnapshotRef.current = snapshot
-      return
-    }
-
-    generationsRef.current.taskConfig += 1
-    const generation = generationsRef.current.taskConfig
-    const dirty =
-      snapshot !== taskConfigSnapshotRef.current || pendingTaskConfigSaveCountRef.current > 0
-    setDomainDirty('taskConfig', dirty)
-    if (!dirty || snapshot === null) return
-
-    taskConfigTimerRef.current = setTimeout(() => {
-      taskConfigTimerRef.current = null
-      void queueTaskConfigSave(taskConfig, snapshot, generation)
-    }, debounceMs)
-
-    return () => {
-      if (taskConfigTimerRef.current) {
-        clearTimeout(taskConfigTimerRef.current)
-        taskConfigTimerRef.current = null
-        if (!isMountedRef.current) {
-          void queueTaskConfigSave(taskConfig, snapshot, generation)
-        }
-      }
-    }
-  }, [taskConfig, debounceMs, queueTaskConfigSave, setDomainDirty, snapshotTaskConfig])
+  }, [
+    cancelPendingTimers,
+    debounceMs,
+    models,
+    onUnsavedChange,
+    prepareSaveBarrier,
+    queueSave,
+    taskConfig,
+  ])
 
   return {
     cancelPendingTimers,

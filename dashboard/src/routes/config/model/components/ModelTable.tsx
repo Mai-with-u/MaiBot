@@ -29,8 +29,8 @@ interface ModelTableProps {
   allModels: ModelInfo[]
   /** 过滤后的模型列表 */
   filteredModels: ModelInfo[]
-  /** 已选中的模型索引集合 */
-  selectedModels: Set<number>
+  /** 已选中的模型名称 */
+  selectedModels: Set<string>
   /** 编辑模型回调 */
   onEdit: (model: ModelInfo, index: number) => void
   /** 删除模型回调 */
@@ -38,7 +38,7 @@ interface ModelTableProps {
   /** 测试模型回调 */
   onTest: (modelName: string) => void
   /** 切换选中状态回调 */
-  onToggleSelection: (index: number) => void
+  onToggleSelection: (name: string) => void
   /** 切换全选回调 */
   onToggleSelectAll: () => void
   /** 检查模型是否被使用 */
@@ -140,7 +140,10 @@ export const ModelTable = React.memo(function ModelTable({
           <TableRow>
             <TableHead className="w-8">
               <Checkbox
-                checked={selectedModels.size === filteredModels.length && filteredModels.length > 0}
+                checked={
+                  filteredModels.length > 0 &&
+                  filteredModels.every((model) => selectedModels.has(model.name))
+                }
                 onCheckedChange={onToggleSelectAll}
               />
             </TableHead>
@@ -166,18 +169,18 @@ export const ModelTable = React.memo(function ModelTable({
               </TableCell>
             </TableRow>
           ) : (
-            paginatedModels.map((model, displayIndex) => {
+            paginatedModels.map((model) => {
               const actualIndex = allModels.findIndex((m) => m === model)
               const used = isModelUsed(model.name)
               const isTesting = testingModels.has(model.name)
               const testResult = modelTestResults.get(model.name)
               const testStatus = getModelTestStatus(testResult, isTesting)
               return (
-                <TableRow key={displayIndex}>
+                <TableRow key={model.name}>
                   <TableCell>
                     <Checkbox
-                      checked={selectedModels.has(actualIndex)}
-                      onCheckedChange={() => onToggleSelection(actualIndex)}
+                      checked={selectedModels.has(model.name)}
+                      onCheckedChange={() => onToggleSelection(model.name)}
                     />
                   </TableCell>
                   <TableCell>
