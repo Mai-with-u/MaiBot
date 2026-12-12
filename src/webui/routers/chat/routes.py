@@ -14,6 +14,7 @@ import tomlkit
 
 from src.chat.heart_flow.heartflow_manager import heartflow_manager
 from src.chat.message_receive.chat_manager import chat_manager as core_chat_manager
+from src.common.async_work import run_sync_work
 from src.common.database.jargon_snapshots import detach_snapshots
 from src.common.database.database import get_db_session
 from src.common.database.database_model import (
@@ -49,6 +50,7 @@ from src.platform_io import (
     get_adapter_policy_manager,
     get_platform_io_manager,
 )
+from src.services.chat_migration_gate import chat_migration_gate
 from src.webui.utils.toml_utils import save_toml_with_format
 
 from .service import (
@@ -1230,39 +1232,13 @@ def _delete_or_unlink_jargons(session: Any, session_id: str) -> Dict[str, int]:
     return {"deleted": len(rows), "unlinked": removed_records.rowcount, "removed_refs": removed_links.rowcount}
 
 
-def _release_deleted_chat_runtime(session_id: str) -> None:
-    """移除运行期缓存，避免定时保存把已删除聊天流重新写回数据库。"""
-
-    core_chat_manager.sessions.pop(session_id, None)
-    heartflow_manager.heartflow_chat_list.pop(session_id, None)
-
-
-def _delete_chat_session_scope(session_id: str) -> Dict[str, Any]:
+def _delete_chat_session_scope(chat_session: ChatSession) -> Dict[str, Any]:
     """删除聊天流及所有直接归属该 session_id 的数据库记录。"""
 
-    with get_db_session() as session:
-        chat_session = session.exec(select(ChatSession).where(col(ChatSession.session_id) == session_id)).first()
-        if chat_session is None:
-            raise HTTPException(status_code=404, detail=f"聊天流不存在: {session_id}")
-
+    session_id = chat_session.session_id
+    with core_chat_manager.deleting_session(session_id), get_db_session() as session:
         items: List[Dict[str, Any]] = []
         total_deleted = 0
-
-        removed_adapter_policy_count = get_adapter_policy_manager().remove_chat_overrides(
-            chat_type=_get_chat_type(chat_session),
-            target_id=_get_chat_target_id(chat_session),
-            platform=str(chat_session.platform or "").strip(),
-            account_id=str(chat_session.account_id or "").strip() or None,
-            scope=str(chat_session.scope or "").strip() or None,
-        )
-        if removed_adapter_policy_count:
-            items.append(
-                {
-                    "key": "adapter_policy_overrides",
-                    "label": "适配器显式放行规则",
-                    "count": removed_adapter_policy_count,
-                }
-            )
 
         jargon_result = _delete_or_unlink_jargons(session, session_id)
         if jargon_result["deleted"] or jargon_result["unlinked"]:
@@ -1278,10 +1254,27 @@ def _delete_chat_session_scope(session_id: str) -> Dict[str, Any]:
 
         for key, label, model, field_name in SESSION_DELETE_TABLES:
             deleted_count = _delete_rows_by_text_field(session, model, field_name, session_id)
+            if model is ChatSession and deleted_count != 1:
+                raise HTTPException(status_code=404, detail=f"聊天流不存在: {session_id}")
             total_deleted += deleted_count
             items.append({"key": key, "label": label, "count": deleted_count})
 
-    _release_deleted_chat_runtime(session_id)
+        # 先执行全部数据库写入，避免 SQL 失败时已删除文件中的策略。
+        session.flush()
+        removed_adapter_policy_count = get_adapter_policy_manager().remove_chat_overrides(
+            chat_type=_get_chat_type(chat_session),
+            target_id=_get_chat_target_id(chat_session),
+            platform=chat_session.platform,
+            account_id=chat_session.account_id,
+            scope=chat_session.scope,
+        )
+        if removed_adapter_policy_count:
+            items.insert(0, {
+                "key": "adapter_policy_overrides",
+                "label": "适配器显式放行规则",
+                "count": removed_adapter_policy_count,
+            })
+
     logger.warning(
         "已删除聊天流及关联数据: "
         f"session_id={session_id} total_deleted={total_deleted} items={items}"
@@ -1557,14 +1550,31 @@ async def _read_chat_scheduling_status(session_id: str) -> Dict[str, object]:
 
 
 @router.delete("/sessions/{session_id}")
-def delete_chat_session(session_id: str) -> Dict[str, object]:
+async def delete_chat_session(session_id: str) -> Dict[str, object]:
     """删除聊天流及所有与该 session_id 直接关联的数据。"""
 
     normalized_session_id = str(session_id or "").strip()
     if not normalized_session_id:
         raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
 
-    return _delete_chat_session_scope(normalized_session_id)
+    return await run_on_main_loop(_delete_chat_session_on_main_loop(normalized_session_id))
+
+
+async def _delete_chat_session_on_main_loop(session_id: str) -> Dict[str, object]:
+    """与迁移共用主循环门控，等在途消息退出，停机并提交删除后再放行新消息。"""
+    target = {session_id}
+    try:
+        await chat_migration_gate.pause(target)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="聊天流正在迁移或删除，请稍后重试") from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=409, detail="等待聊天流完成在途任务超时") from exc
+    try:
+        chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
+        await heartflow_manager.clear_chat_history_context(session_id)
+        return await run_sync_work(_delete_chat_session_scope, chat_session)
+    finally:
+        chat_migration_gate.resume(target)
 
 
 @router.put("/sessions/{session_id}/talk-frequency")

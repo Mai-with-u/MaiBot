@@ -140,6 +140,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     """会话级别的 Maisaka 运行时。"""
 
     _focus_group: Optional["FocusGroupRuntime"] = None
+    stop_pending: bool = False
 
     _STATE_RUNNING: Literal["running"] = "running"
     _STATE_WAIT: Literal["wait"] = "wait"
@@ -533,9 +534,11 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
         unregister_monitor_image_refreshes(self.session_id)
         heuristic_memory_injector.evict(self.session_id)
-        if not self._running:
+        if not self._running and not self.stop_pending:
             return
 
+        # 先关闭入站。清理失败或取消时，下次 stop 仍须完成未结束的工作。
+        self.stop_pending = True
         self._running = False
         self._message_turn_scheduler.close()
         # 先向普通推理循环发出取消，再等待 Focus、学习器或子代理的清理。
@@ -562,6 +565,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
         await self._tool_registry.close()
         remove_stage_status(self.session_id)
+        self.stop_pending = False
 
         logger.debug(f"{self.log_prefix} Maisaka 运行时已停止")
 

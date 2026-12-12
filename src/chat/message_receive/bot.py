@@ -995,9 +995,6 @@ class ChatBot:
             group_info = message.message_info.group_info
             user_info = message.message_info.user_info
 
-            # Hook 处理后重新读取正式归属，确保消息注册和聊天流创建使用同一条路由。
-            route_key = RouteKeyFactory.from_session_message(message)
-            account_id, scope = route_key.account_id, route_key.scope
             # 平台层的 @ 检测由底层 is_mentioned_bot_in_message 统一处理；此处不做用户名硬编码匹配
 
             # 已注册命令优先进入命令链；普通消息仍需先通过聊天过滤。
@@ -1024,16 +1021,15 @@ class ChatBot:
                     logger.info(f"[正则表达式过滤]消息匹配到{pattern}，filtered")
                     return
 
-            chat_manager.register_message(message)
+            # Hook 处理后按正式路由一次完成消息注册和会话创建。
+            await chat_manager.register_and_get_session(message)
 
             platform = message.platform
             user_id = user_info.user_id
-            group_id = group_info.group_id if group_info else None
 
             from src.desktop_pet.service import desktop_pet_service
 
             desktop_pet_service.notify_user_message(platform, user_id, is_group=group_info is not None)
-            await chat_manager.get_or_create_session(platform, user_id, group_id, account_id=account_id, scope=scope)
 
             from src.files.service import get_file_service
 
