@@ -7,6 +7,7 @@
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Dict, List, TypeVar
+from unittest.mock import AsyncMock, Mock
 
 import base64
 import importlib
@@ -23,7 +24,7 @@ def load_model_routes(monkeypatch: pytest.MonkeyPatch):
 
     class DummyConfigManager:
         def get_model_config(self):
-            return SimpleNamespace(api_providers=[], model_task_config=ModelTaskConfig())
+            return SimpleNamespace(models=[], api_providers=[], model_task_config=ModelTaskConfig())
 
         def register_reload_callback(self, callback: Any) -> None:
             return None
@@ -36,6 +37,16 @@ def load_model_routes(monkeypatch: pytest.MonkeyPatch):
 
     sys.modules.pop("src.webui.routers.model", None)
     return importlib.import_module("src.webui.routers.model")
+
+
+def stub_test_client(routes, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    def create_client(provider, *, force_new):
+        assert force_new
+        return SimpleNamespace(api_provider=provider, aclose=AsyncMock(), get_support_image_formats=lambda: ["png"])
+
+    factory = Mock(side_effect=create_client)
+    monkeypatch.setattr(routes.client_registry, "get_client_class_instance", factory)
+    return factory
 
 
 @pytest.mark.asyncio
@@ -67,30 +78,30 @@ async def test_replyer_model_uses_chat_reply_instead_of_tools(
 ) -> None:
     """专用回复模型应使用真实回复模板，正文为空才判失败，不要求工具调用。"""
     model_routes = load_model_routes(monkeypatch)
-    model = {"name": "V麦回复", "model_type": "llm", "model_identifier": identifier, "visual": True}
-    monkeypatch.setattr(model_routes, "read_effective_config", lambda path: {"models": [model]})
-    captured = {}
+    stub_test_client(model_routes, monkeypatch)
+    model = {"name": "V麦回复", "model_type": "llm", "model_identifier": identifier, "visual": True, "api_provider": "Fake"}
+    provider = {"name": "Fake", "base_url": "https://saved.test/v1"}
+    monkeypatch.setattr(model_routes, "read_effective_config", lambda path: {"models": [model], "api_providers": [provider]})
+    from src.llm_models.model_client.base_client import APIResponse
+    from src.llm_models.payload_content.context_item import build_portable_output_items, get_item_text
 
-    class FakeOrchestrator:
-        def __init__(self, model_name: str, *, replyer_test: bool = False) -> None:
-            captured["replyer_test"] = replyer_test
+    messages = []
 
-        async def generate_response_with_context_async(self, **kwargs: Any):
-            captured.update(kwargs)
-            return model_routes.LLMResponseResult.from_portable_output(response=response, model_name="V麦回复")
+    async def attempt(self, api_provider, client, request, model_name):
+        assert request.model_info.model_identifier == identifier
+        assert request.trace_context.task_name == "replyer"
+        assert request.tool_options is None
+        assert api_provider is client.api_provider
+        messages.extend(request.context_items)
+        return APIResponse(output_items=build_portable_output_items(content=response, logical_turn_id="reply-test"))
 
-    monkeypatch.setattr(model_routes, "_SingleModelTestOrchestrator", FakeOrchestrator)
+    monkeypatch.setattr(model_routes.LLMOrchestrator, "_attempt_request_on_model_with_timeout", attempt)
     result = await model_routes.test_model_capability(model_routes.ModelTestRequest(model_name="V麦回复"))
 
     assert result.success is expected_success
     assert result.test_kind == "replyer"
     assert result.visual_tested is False
     assert result.tool_call_ok is False
-    assert captured["replyer_test"] is True
-    assert captured["tools"] is None
-    messages = captured["context_factory"](None)
-    from src.llm_models.payload_content.context_item import get_item_text
-
     assert len(messages) == 2
     assert "麦麦" in get_item_text(messages[0])
     assert "散步" in get_item_text(messages[1])
@@ -122,7 +133,8 @@ model_type = "llm"
     )
     monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
 
-    async def fake_model_test(model):
+    async def fake_model_test(model, provider):
+        assert provider["name"] == model["api_provider"] == "renamed-provider"
         assert model["name"] == "mai_replier"
         return model_routes.ModelTestResponse(
             success=True, model_name=model["name"], visual_tested=False,
@@ -319,73 +331,81 @@ client_type = "gemini"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("visual", [True, False])
 async def test_test_model_capability_requires_tool_call_and_keeps_visual_flag(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, visual: bool,
 ) -> None:
-    """模型能力测试应要求测试工具调用，并按模型 visual 配置附带视觉测试标记。"""
+    """对话模型应使用保存的厂商、模型和视觉配置，并调用测试工具。"""
     model_routes = load_model_routes(monkeypatch)
+    from src.llm_models.model_client.base_client import APIResponse, UsageRecord
+    from src.llm_models.payload_content.context_item import ContextImagePart, ContextToolCall, build_portable_output_items
+
+    stub_test_client(model_routes, monkeypatch)
     config_path = tmp_path / "model_config.toml"
     config_path.write_text(
-        """
+        f"""
+[[api_providers]]
+name = "Fake"
+base_url = "https://saved.test/v1"
+
 [[models]]
-name = "vision-model"
-model_identifier = "vision-model-id"
+name = "chat-model"
+model_identifier = "chat-model-id"
 model_type = "llm"
 api_provider = "Fake"
-visual = true
+visual = {str(visual).lower()}
+
+[model_task_config.embedding]
+model_list = ["other-embed-model"]
 """.strip(),
         encoding="utf-8",
     )
+    monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", config_path)
 
-    monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
+    async def attempt(self, provider, client, request, model_name):
+        assert provider is client.api_provider
+        assert provider.base_url == "https://saved.test/v1"
+        assert model_name == "chat-model"
+        assert request.model_info.model_identifier == "chat-model-id"
+        assert request.trace_context.task_name == "webui_model_test"
+        assert request.tool_options[0].name == model_routes.MODEL_TEST_TOOL_NAME
+        assert any(isinstance(part, ContextImagePart) for part in request.context_items[0].parts) is visual
+        call = ContextToolCall.create(
+            call_id="call-1",
+            func_name=model_routes.MODEL_TEST_TOOL_NAME,
+            args={"status": "ok", "echo": "maibot model test", "saw_image": visual},
+        )
+        return APIResponse(
+            output_items=build_portable_output_items(tool_calls=[call], logical_turn_id="chat-test"),
+            usage=UsageRecord(model_name, provider.name, 10, 5, 15),
+        )
 
-    captured: dict[str, Any] = {}
-
-    class FakeOrchestrator:
-        def __init__(self, model_name: str, *, replyer_test: bool) -> None:
-            assert not replyer_test
-            captured["model_name"] = model_name
-
-        async def generate_response_with_context_async(self, **kwargs: Any):
-            captured.update(kwargs)
-            return model_routes.LLMResponseResult.from_portable_output(
-                response="",
-                model_name="vision-model",
-                tool_calls=[
-                    model_routes.ToolCall(
-                        call_id="call-1",
-                        func_name=model_routes.MODEL_TEST_TOOL_NAME,
-                        args={"status": "ok", "echo": "maibot model test", "saw_image": True},
-                    )
-                ],
-                prompt_tokens=10,
-                completion_tokens=5,
-                total_tokens=15,
-            )
-
-    monkeypatch.setattr(model_routes, "_SingleModelTestOrchestrator", FakeOrchestrator)
-
-    result = await model_routes.test_model_capability(model_routes.ModelTestRequest(model_name="vision-model"))
+    monkeypatch.setattr(model_routes.LLMOrchestrator, "_attempt_request_on_model_with_timeout", attempt)
+    result = await model_routes.test_model_capability(model_routes.ModelTestRequest(model_name="chat-model"))
 
     assert result.success is True
-    assert result.visual_tested is True
+    assert result.visual_tested is visual
     assert result.tool_call_ok is True
     assert result.total_tokens == 15
-    assert captured["model_name"] == "vision-model"
-    assert captured["tools"][0]["name"] == model_routes.MODEL_TEST_TOOL_NAME
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("last_dimension", [8, 3])
 async def test_test_model_capability_tests_embedding_task_model_via_embedding(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
+    last_dimension: int,
 ) -> None:
-    """嵌入任务中的模型应通过嵌入接口测试，而不是对话接口。"""
+    """运行时尚未加载新模型时，三次请求仍复用已保存的厂商配置，测试结束后关闭客户端。"""
     model_routes = load_model_routes(monkeypatch)
+    factory = stub_test_client(model_routes, monkeypatch)
     config_path = tmp_path / "model_config.toml"
     config_path.write_text(
         """
+[[api_providers]]
+name = "Fake"
+base_url = "https://saved.test/v1"
+
 [[models]]
 name = "embed-model"
 model_identifier = "embed-model-id"
@@ -400,29 +420,32 @@ model_list = ["embed-model"]
 
     monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
 
-    captured: dict[str, Any] = {}
+    calls = []
 
-    class FakeOrchestrator:
-        def __init__(self, model_name: str):
-            captured["model_name"] = model_name
+    async def attempt(self, provider, client, request, model_name):
+        assert provider is client.api_provider
+        assert provider.base_url == "https://saved.test/v1"
+        assert model_name == "embed-model"
+        assert request.model_info.model_identifier == "embed-model-id"
+        calls.append((client, request.embedding_input))
+        return SimpleNamespace(embedding=[0.1] * (last_dimension if len(calls) == 3 else 8))
 
-        async def get_embedding(self, embedding_input: str, **kwargs: Any):
-            captured["embedding_input"] = embedding_input
-            return SimpleNamespace(embedding=[0.1] * 8, model_name="embed-model")
-
-        async def generate_response_with_context_async(self, **kwargs: Any):
-            raise AssertionError("嵌入模型测试不应调用对话接口")
-
-    monkeypatch.setattr(model_routes, "_SingleModelTestOrchestrator", FakeOrchestrator)
-
+    monkeypatch.setattr(model_routes.LLMOrchestrator, "_attempt_request_on_model_with_timeout", attempt)
     result = await model_routes.test_model_capability(model_routes.ModelTestRequest(model_name="embed-model"))
 
-    assert result.success is True
+    factory.assert_called_once()
+    client = calls[0][0]
+    assert calls == [(client, text) for text in model_routes._EMBEDDING_TEST_TEXTS]
+    client.aclose.assert_awaited_once()
+    assert result.test_kind == "text_embedding"
     assert result.tool_call_ok is False
     assert result.visual_tested is False
-    assert result.response == "嵌入向量维度: 8"
-    assert captured["model_name"] == "embed-model"
-    assert captured["embedding_input"]
+    if last_dimension == 8:
+        assert result.success is True
+        assert result.response == "嵌入向量维度: 8"
+    else:
+        assert result.success is False
+        assert "向量维度不一致" in result.error
 
 
 @pytest.mark.asyncio
@@ -433,6 +456,7 @@ async def test_test_model_capability_tests_visual_embedding_via_images(
     """model_type 为 image_embedding 的模型应发送图片测试，而非走对话或文本嵌入。"""
     model_routes = load_model_routes(monkeypatch)
     (tmp_path / "model_config.toml").write_text(
+        '[[api_providers]]\nname = "Fake"\nbase_url = "https://saved.test/v1"\n'
         '[[models]]\nname = "my-vector"\nmodel_identifier = "custom-vector-model"\n'
         'model_type = "image_embedding"\napi_provider = "Fake"\n',
         encoding="utf-8",
@@ -440,22 +464,14 @@ async def test_test_model_capability_tests_visual_embedding_via_images(
     monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
     images: list[bytes] = []
 
-    class FakeOrchestrator:
-        def __init__(self, model_name: str):
-            assert model_name == "my-vector"
+    stub_test_client(model_routes, monkeypatch)
 
-        async def get_image_embedding(self, image_bytes: bytes, **kwargs: Any):
-            images.append(image_bytes)
-            return SimpleNamespace(embedding=[0.1, 0.2])
+    async def attempt(self, provider, client, request, model_name):
+        assert model_name == "my-vector"
+        images.append(request.image_bytes)
+        return SimpleNamespace(embedding=[0.1, 0.2], request_protocol_hash="img")
 
-        async def get_embedding(self, embedding_input: str, **kwargs: Any):
-            raise AssertionError("视觉嵌入模型不应调用文本嵌入接口")
-
-        async def generate_response_with_context_async(self, **kwargs: Any):
-            raise AssertionError("视觉嵌入模型不应调用对话接口")
-
-    monkeypatch.setattr(model_routes, "_SingleModelTestOrchestrator", FakeOrchestrator)
-
+    monkeypatch.setattr(model_routes.LLMOrchestrator, "_attempt_request_on_model_with_timeout", attempt)
     result = await model_routes.test_model_capability(model_routes.ModelTestRequest(model_name="my-vector"))
 
     assert result.success is True
@@ -465,62 +481,6 @@ async def test_test_model_capability_tests_visual_embedding_via_images(
     assert images[0].startswith(b"\x89PNG\r\n\x1a\n")
     assert images[0] == images[1]
     assert images[0] != images[2]
-
-
-@pytest.mark.asyncio
-async def test_test_model_capability_keeps_chat_test_for_non_embedding_model(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    """未配置在嵌入任务中的模型应保持原有对话测试流程。"""
-    model_routes = load_model_routes(monkeypatch)
-    config_path = tmp_path / "model_config.toml"
-    config_path.write_text(
-        """
-[[models]]
-name = "chat-model"
-model_identifier = "chat-model-id"
-model_type = "llm"
-api_provider = "Fake"
-
-[model_task_config.embedding]
-model_list = ["other-embed-model"]
-""".strip(),
-        encoding="utf-8",
-    )
-
-    monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
-
-    class FakeOrchestrator:
-        def __init__(self, model_name: str, *, replyer_test: bool) -> None:
-            assert not replyer_test
-            self.model_name = model_name
-
-        async def get_embedding(self, embedding_input: str, **kwargs: Any):
-            raise AssertionError("对话模型测试不应调用嵌入接口")
-
-        async def generate_response_with_context_async(self, **kwargs: Any):
-            return model_routes.LLMResponseResult.from_portable_output(
-                response="",
-                model_name="chat-model",
-                tool_calls=[
-                    model_routes.ToolCall(
-                        call_id="call-1",
-                        func_name=model_routes.MODEL_TEST_TOOL_NAME,
-                        args={"status": "ok", "echo": "maibot model test", "saw_image": False},
-                    )
-                ],
-                prompt_tokens=10,
-                completion_tokens=5,
-                total_tokens=15,
-            )
-
-    monkeypatch.setattr(model_routes, "_SingleModelTestOrchestrator", FakeOrchestrator)
-
-    result = await model_routes.test_model_capability(model_routes.ModelTestRequest(model_name="chat-model"))
-
-    assert result.success is True
-    assert result.tool_call_ok is True
 
 
 def test_model_test_image_base64_is_valid_png(monkeypatch: pytest.MonkeyPatch) -> None:

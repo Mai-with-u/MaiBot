@@ -4,7 +4,8 @@
 提供从各个 AI 厂商 API 获取可用模型列表的代理接口
 """
 
-from typing import Annotated, Any, Callable, Dict, List, Mapping, Optional, Tuple
+from contextlib import aclosing
+from typing import Annotated, Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 import asyncio
 import io
@@ -15,7 +16,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 from PIL import Image
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, ValidationError
 
 import httpx
 
@@ -28,7 +29,7 @@ from src.common.network_security import validate_public_url
 from src.common.prompt_i18n import load_prompt
 from src.common.runtime_loop import run_on_main_loop
 from src.config.config import MODEL_CONFIG_PATH
-from src.config.model_configs import APIProvider, TaskConfig
+from src.config.model_configs import APIProvider, ModelInfo, TaskConfig
 from src.config.shared_models import read_effective_config
 from src.llm_models.exceptions import RespNotOkException, RespParseException
 from src.llm_models.model_client import (
@@ -108,9 +109,11 @@ class ModelTestResponse(BaseModel):
 class _SingleModelTestOrchestrator(LLMOrchestrator):
     """复用 LLM 调度器，但将 WebUI 测试请求限制到单个模型。"""
 
-    def __init__(self, model_name: str, *, replyer_test: bool = False) -> None:
+    def __init__(self, model: ModelInfo, client: BaseClient, *, replyer_test: bool) -> None:
+        self._model = model
+        self._client = client
         self._model_test_task_config = TaskConfig(
-            model_list=[model_name],
+            model_list=[model.name],
             max_tokens=512,
             temperature=0.7,
             selection_strategy="sequential",
@@ -123,6 +126,15 @@ class _SingleModelTestOrchestrator(LLMOrchestrator):
 
     def _get_task_config_or_raise(self) -> TaskConfig:
         return self._model_test_task_config
+
+    async def _select_model(
+        self,
+        exclude_models: Optional[Set[str]] = None,
+        model_name: Optional[str] = None,
+    ) -> Tuple[ModelInfo, APIProvider, BaseClient]:
+        """同一次测试只使用已保存的模型和厂商，避免热重载前的同名缓存影响结果。"""
+        self._adjust_model_usage(self._model.name, usage_penalty_delta=1)
+        return self._model, self._client.api_provider, self._client
 
 
 @router.get("/client-types")
@@ -238,49 +250,56 @@ async def test_model_capability(request: ModelTestRequest):
     config = await _read_model_config()
     for model in config.get("models", []):
         if model["name"] == model_name:
-            return await _test_configured_model(model)
+            if model["model_type"] == "tts":
+                raise HTTPException(status_code=400, detail="请在模型编辑卡片中试听音色")
+            if model["model_type"] == "asr":
+                raise HTTPException(status_code=400, detail="请在语音识别任务中选用该服务并发送语音消息验证转写")
+            return await _test_configured_model(model, _get_provider_config(config, model["api_provider"]))
     raise HTTPException(status_code=404, detail=f"未找到模型: {model_name}")
 
 
-async def _test_configured_model(model_config: Mapping[str, Any]) -> ModelTestResponse:
-    model_name = model_config["name"]
+async def _test_configured_model(
+    model_config: Mapping[str, Any], provider_config: Mapping[str, Any]
+) -> ModelTestResponse:
     # 按升级后持久化的显式类型选择测试接口，缺失或非法类型直接报错。
-    model_type = model_config["model_type"]
-    if model_type == "tts":
-        raise HTTPException(status_code=400, detail="请在模型编辑卡片中试听音色")
-    if model_type == "asr":
-        raise HTTPException(status_code=400, detail="请在语音识别任务中选用该服务并发送语音消息验证转写")
-    if model_type == "image_embedding":
-        return await _test_image_embedding_model(model_name)
-    if model_type == "embedding":
-        return await _test_text_embedding_model(model_name)
-    if model_type != "llm":
-        raise ValueError(f"模型 {model_name} 的 model_type 无效: {model_type}")
+    try:
+        model = ModelInfo.model_validate(model_config)
+        provider = APIProvider.model_validate(provider_config)
+    except ValidationError as exc:
+        detail = "；".join(item["msg"] for item in exc.errors(include_input=False, include_context=False))
+        raise HTTPException(400, f"模型或提供商配置无效：{detail}") from exc
 
     # 按统一档位注册表识别专用回复模型，允许修改显示名称或提供商名称。
-    replyer_test = is_dedicated_replyer_model(model_config)
-    visual_enabled = not replyer_test and bool(model_config.get("visual", False))
+    model_name = model.name
+    replyer_test = model.model_type == "llm" and is_dedicated_replyer_model(model)
+    visual_enabled = model.model_type == "llm" and not replyer_test and model.visual
+    test_kind = {"embedding": "text_embedding", "image_embedding": "image_embedding"}.get(
+        model.model_type, "replyer" if replyer_test else "chat"
+    )
     start_time = time.time()
     try:
-        orchestrator = _SingleModelTestOrchestrator(model_name=model_name, replyer_test=replyer_test)
-        context_factory = (
-            await asyncio.to_thread(_build_replyer_test_context_factory)
-            if replyer_test
-            else _build_model_test_context_factory(visual_enabled)
-        )
-        result = await orchestrator.generate_response_with_context_async(
-            context_factory=context_factory,
-            max_tokens=512,
-            model_name=model_name,
-            tools=None if replyer_test else _build_model_test_tools(),
-        )
+        client = await asyncio.to_thread(client_registry.get_client_class_instance, provider, force_new=True)
+        async with aclosing(client):
+            orchestrator = _SingleModelTestOrchestrator(model, client, replyer_test=replyer_test)
+            if model.model_type != "llm":
+                return await _test_embedding_model(orchestrator, model_name, test_kind, start_time)
+            context_factory = (
+                await asyncio.to_thread(_build_replyer_test_context_factory)
+                if replyer_test
+                else _build_model_test_context_factory(visual_enabled)
+            )
+            result = await orchestrator.generate_response_with_context_async(
+                context_factory=context_factory,
+                max_tokens=512,
+                tools=None if replyer_test else _build_model_test_tools(),
+            )
         latency_ms = round((time.time() - start_time) * 1000, 2)
         return _build_model_test_response(
             model_name=model_name,
             visual_tested=visual_enabled,
             latency_ms=latency_ms,
             result=result,
-            test_kind="replyer" if replyer_test else "chat",
+            test_kind=test_kind,
         )
     except HTTPException:
         raise
@@ -292,7 +311,7 @@ async def _test_configured_model(model_config: Mapping[str, Any]) -> ModelTestRe
             visual_tested=visual_enabled,
             latency_ms=latency_ms,
             error=_format_model_test_error(e),
-            test_kind="replyer" if replyer_test else "chat",
+            test_kind=test_kind,
         )
 
 
@@ -421,107 +440,44 @@ def _cosine_similarity(left: List[float], right: List[float]) -> float:
     return round(dot_product / (left_norm * right_norm), 4)
 
 
-async def _test_text_embedding_model(model_name: str) -> ModelTestResponse:
-    """对文本嵌入模型执行嵌入测试，并对比相近/无关文本的相似度。"""
-    start_time = time.time()
-    try:
-        orchestrator = _SingleModelTestOrchestrator(model_name=model_name)
-        embeddings = []
+async def _test_embedding_model(
+    orchestrator: LLMOrchestrator, model_name: str, test_kind: str, start_time: float
+) -> ModelTestResponse:
+    """以第一份输入为基准，分别对比相近和无关文本，或相同和不同图片。"""
+    embeddings: List[List[float]] = []
+    if test_kind == "image_embedding":
+        red = await asyncio.to_thread(_build_solid_png, (196, 42, 42))
+        blue = await asyncio.to_thread(_build_solid_png, (42, 68, 196))
+        for image in (red, red, blue):
+            result = await orchestrator.get_image_embedding(
+                image, mime_type="image/png", preprocess_version="webui_model_test_v1"
+            )
+            embeddings.append(result.embedding)
+        labels = ("相同图片（一致性）", "不同图片（区分度）")
+        title = "图片嵌入向量维度"
+    else:
         for text in _EMBEDDING_TEST_TEXTS:
             result = await orchestrator.get_embedding(text)
             embeddings.append(result.embedding)
-        dimension = len(embeddings[0])
-        return ModelTestResponse(
-            success=True,
-            model_name=model_name,
-            visual_tested=False,
-            tool_call_ok=False,
-            response=f"嵌入向量维度: {dimension}",
-            latency_ms=round((time.time() - start_time) * 1000, 2),
-            test_kind="text_embedding",
-            embedding_dimension=dimension,
-            embedding_pairs=[
-                ModelTestEmbeddingPair(
-                    label=f"相近文本：「{_EMBEDDING_TEST_TEXTS[0]}」×「{_EMBEDDING_TEST_TEXTS[1]}」",
-                    similarity=_cosine_similarity(embeddings[0], embeddings[1]),
-                ),
-                ModelTestEmbeddingPair(
-                    label=f"无关文本：「{_EMBEDDING_TEST_TEXTS[0]}」×「{_EMBEDDING_TEST_TEXTS[2]}」",
-                    similarity=_cosine_similarity(embeddings[0], embeddings[2]),
-                ),
-            ],
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"嵌入模型测试失败: model={model_name}, error={e}", exc_info=True)
-        return ModelTestResponse(
-            success=False,
-            model_name=model_name,
-            visual_tested=False,
-            tool_call_ok=False,
-            latency_ms=round((time.time() - start_time) * 1000, 2),
-            error=_format_model_test_error(e),
-            test_kind="text_embedding",
-        )
+        first, similar, unrelated = _EMBEDDING_TEST_TEXTS
+        labels = (f"相近文本：「{first}」×「{similar}」", f"无关文本：「{first}」×「{unrelated}」")
+        title = "嵌入向量维度"
 
-
-async def _test_image_embedding_model(model_name: str) -> ModelTestResponse:
-    """对图片嵌入模型发送测试图片，并对比相同/不同图片的相似度。"""
-    start_time = time.time()
-    try:
-        orchestrator = _SingleModelTestOrchestrator(model_name=model_name)
-        red_png = _build_solid_png((196, 42, 42))
-        blue_png = _build_solid_png((42, 68, 196))
-        red_first = await orchestrator.get_image_embedding(
-            red_png,
-            mime_type="image/png",
-            preprocess_version="webui_model_test_v1",
-        )
-        red_second = await orchestrator.get_image_embedding(
-            red_png,
-            mime_type="image/png",
-            preprocess_version="webui_model_test_v1",
-        )
-        blue = await orchestrator.get_image_embedding(
-            blue_png,
-            mime_type="image/png",
-            preprocess_version="webui_model_test_v1",
-        )
-        dimension = len(red_first.embedding)
-        return ModelTestResponse(
-            success=True,
-            model_name=model_name,
-            visual_tested=False,
-            tool_call_ok=False,
-            response=f"图片嵌入向量维度: {dimension}",
-            latency_ms=round((time.time() - start_time) * 1000, 2),
-            test_kind="image_embedding",
-            embedding_dimension=dimension,
-            embedding_pairs=[
-                ModelTestEmbeddingPair(
-                    label="相同图片（一致性）",
-                    similarity=_cosine_similarity(red_first.embedding, red_second.embedding),
-                ),
-                ModelTestEmbeddingPair(
-                    label="不同图片（区分度）",
-                    similarity=_cosine_similarity(red_first.embedding, blue.embedding),
-                ),
-            ],
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"图片嵌入模型测试失败: model={model_name}, error={e}", exc_info=True)
-        return ModelTestResponse(
-            success=False,
-            model_name=model_name,
-            visual_tested=False,
-            tool_call_ok=False,
-            latency_ms=round((time.time() - start_time) * 1000, 2),
-            error=_format_model_test_error(e),
-            test_kind="image_embedding",
-        )
+    dimension = len(embeddings[0])
+    return ModelTestResponse(
+        success=True,
+        model_name=model_name,
+        visual_tested=False,
+        tool_call_ok=False,
+        response=f"{title}: {dimension}",
+        latency_ms=round((time.time() - start_time) * 1000, 2),
+        test_kind=test_kind,
+        embedding_dimension=dimension,
+        embedding_pairs=[
+            ModelTestEmbeddingPair(label=label, similarity=_cosine_similarity(embeddings[0], vector))
+            for label, vector in zip(labels, embeddings[1:], strict=True)
+        ],
+    )
 
 
 def _format_model_test_error(error: Exception) -> str:
@@ -916,7 +872,7 @@ async def test_provider_connection_by_name(
                 status_code=400,
                 detail=profile_spec.dedicated_connection_test_empty_error or "请先为专用回复服务添加一个回复模型",
             )
-        result = await _test_configured_model(selected_model)
+        result = await _test_configured_model(selected_model, provider)
         return {
             "network_ok": result.success,
             "api_key_valid": result.success,
