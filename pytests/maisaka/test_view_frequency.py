@@ -103,8 +103,8 @@ def test_pending_times_follow_window_and_consumption(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("src.maisaka.turn_trigger.messages.get_online_bot_accounts", lambda platform: {"self"})
     cast(_RuntimeOverrides, runtime)._max_context_size = 3
     runtime._chat_history = [
-        SimpleNamespace(source="user", count_in_context=True, received_at=datetime.fromtimestamp(1040, timezone.utc)),
-        SimpleNamespace(source="user", count_in_context=False, received_at=datetime.fromtimestamp(1100, timezone.utc)),
+        Mock(source="user", count_in_context=True, received_at=datetime.fromtimestamp(1040, timezone.utc)),
+        Mock(source="user", count_in_context=False, received_at=datetime.fromtimestamp(1100, timezone.utc)),
     ]
     runtime.message_cache = [_session_message("done", 1500), _session_message("a", 1010)]
     runtime._last_processed_index = 1

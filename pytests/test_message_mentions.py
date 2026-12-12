@@ -3,7 +3,6 @@ from pathlib import Path
 from typing import Any, List, Tuple
 
 from sqlalchemy import event
-from sqlalchemy.orm import class_mapper
 from sqlmodel import SQLModel, Session, create_engine
 
 import threading
@@ -19,7 +18,7 @@ from src.common.data_models.message_component_data_model import (
     ForwardNodeComponent,
     MessageSequence,
 )
-from src.common.database.database_model import Individual, PersonInfo
+from src.common.database.database_model import PersonInfo
 from src.common.utils import system_utils
 from src.config.config import global_config
 
@@ -27,16 +26,23 @@ from src.config.config import global_config
 @pytest.mark.asyncio
 async def test_mentions_share_one_query_with_forwarded_nodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine = create_engine(f"sqlite:///{tmp_path / 'mentions.db'}")
-    SQLModel.metadata.create_all(engine, tables=[class_mapper(model).local_table for model in (Individual, PersonInfo)])
+    SQLModel.metadata.create_all(
+        engine, tables=[SQLModel.metadata.tables[name] for name in ("individuals", "person_info")]
+    )
     with Session(engine) as session:
-        session.add_all([
-            PersonInfo(
-                person_id="qq-a", platform="qq", user_id="a", user_nickname="昵称甲",
-                group_cardname='[{"group_id":"g2","group_cardname":"别群"},{"group_id":"g1","group_cardname":"名片甲"}]',
-            ),
-            PersonInfo(person_id="qq-b", platform="qq", user_id="b", user_nickname="昵称乙"),
-            PersonInfo(person_id="other-a", platform="other", user_id="a", user_nickname="其他平台"),
-        ])
+        session.add_all(
+            [
+                PersonInfo(
+                    person_id="qq-a",
+                    platform="qq",
+                    user_id="a",
+                    user_nickname="昵称甲",
+                    group_cardname='[{"group_id":"g2","group_cardname":"别群"},{"group_id":"g1","group_cardname":"名片甲"}]',
+                ),
+                PersonInfo(person_id="qq-b", platform="qq", user_id="b", user_nickname="昵称乙"),
+                PersonInfo(person_id="other-a", platform="other", user_id="a", user_nickname="其他平台"),
+            ]
+        )
         session.commit()
 
     queries: List[Tuple[int, Any]] = []
@@ -53,15 +59,23 @@ async def test_mentions_share_one_query_with_forwarded_nodes(tmp_path: Path, mon
     first = AtComponent("a")
     duplicate = AtComponent("a")
     bot = AtComponent("bot")
-    message.raw_message = MessageSequence([
-        first, AtComponent("known", target_user_cardname="已知"), bot, AtComponent("unknown"),
-        ForwardNodeComponent([ForwardComponent("节点", "m2", [duplicate, AtComponent("b"), AtComponent("unknown")])]),
-    ])
+    message.raw_message = MessageSequence(
+        [
+            first,
+            AtComponent("known", target_user_cardname="已知"),
+            bot,
+            AtComponent("unknown"),
+            ForwardNodeComponent(
+                [ForwardComponent("节点", "m2", [duplicate, AtComponent("b"), AtComponent("unknown")])]
+            ),
+        ]
+    )
     await message.process()
 
     assert len(queries) == 1
     assert queries[0][0] != threading.get_ident()
     assert queries[0][1] == ("qq", "a", "unknown", "b")
+    assert message.processed_plain_text is not None
     assert message.processed_plain_text.startswith("@名片甲 @已知 @机器人 @unknown")
     assert "【节点】: @名片甲 @昵称乙 @unknown" in message.processed_plain_text
     assert first.target_user_nickname == duplicate.target_user_nickname == "昵称甲"

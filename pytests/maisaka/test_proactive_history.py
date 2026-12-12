@@ -3,18 +3,20 @@
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Iterator, Optional
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from sqlalchemy import create_engine
-from sqlmodel import Session
+from sqlmodel import SQLModel, Session
 import pytest
 
+from src.chat.message_receive.chat_manager import BotChatSession
+from src.chat.message_receive.message import SessionMessage
 from src.common import message_repository
 from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
 from src.common.database.database_model import Messages
 from src.common.utils.utils_message import MessageUtils
+from src.maisaka.context.messages import SessionBackedMessage
 from src.maisaka.runtime import MaisakaHeartFlowChatting
 from src.services import bot_account_service
 
@@ -23,11 +25,15 @@ def _runtime(group_id: Optional[str]) -> MaisakaHeartFlowChatting:
     runtime = object.__new__(MaisakaHeartFlowChatting)
     runtime.session_id = "current"
     runtime.log_prefix = "[current]"
-    runtime.chat_stream = SimpleNamespace(
-        platform="test", is_group_session=bool(group_id), user_id="u", group_id=group_id
-    )
+    runtime.chat_stream = BotChatSession("current", "test", user_id="u" if not group_id else None, group_id=group_id)
     runtime._chat_history = []
-    runtime._reasoning_engine = SimpleNamespace(_build_history_message=AsyncMock(side_effect=lambda msg, **kw: msg))
+
+    def as_context(msg: SessionMessage, *, source_kind: str) -> SessionBackedMessage:
+        return SessionBackedMessage.from_session_message(
+            msg, raw_message=msg.raw_message, visible_text=msg.processed_plain_text or "", source_kind=source_kind
+        )
+
+    runtime._reasoning_engine = Mock(_build_history_message=AsyncMock(side_effect=as_context))
     return runtime
 
 
@@ -37,7 +43,7 @@ async def test_proactive_history_is_scoped_to_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, group_id: Optional[str]
 ) -> None:
     engine = create_engine(f"sqlite:///{tmp_path / 'messages.db'}")
-    Messages.__table__.create(engine)
+    SQLModel.metadata.tables["mai_messages"].create(engine)
     monkeypatch.setattr(bot_account_service, "get_all_bot_account_pairs", lambda: {("test", "bot")})
 
     @contextmanager
@@ -78,7 +84,9 @@ async def test_proactive_history_is_scoped_to_session(
             session.add(row("current", group_id, "a", "main"))
             session.commit()
         assert await runtime.restore_proactive_user_context() == 1
-        assert [item.session_id for item in runtime._chat_history] == ["current"]
+        (item,) = runtime._chat_history
+        assert isinstance(item, SessionBackedMessage) and item.original_message.session_id == "current"
+        assert await runtime.restore_proactive_user_context() == 0
     finally:
         engine.dispose()
 

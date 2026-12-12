@@ -88,7 +88,7 @@ async def test_gateway_reports_busy_via_back_pressure(monkeypatch):
         },
     )
     response = await supervisor._handle_route_message(request)
-    assert response.error["code"] == ErrorCode.E_BACK_PRESSURE.value
+    assert response.error is not None and response.error["code"] == ErrorCode.E_BACK_PRESSURE.value
     await asyncio.gather(*manager._inbound_dispatch_tasks)
     response = await supervisor._handle_route_message(request)
     assert response.payload["accepted"] is True
@@ -107,7 +107,7 @@ async def test_storage_failure_allows_retry_but_post_commit_failure_does_not(mon
     monkeypatch.setattr(processor.chat_pause_state, "is_paused", lambda *_: False)
     store = AsyncMock(side_effect=[RuntimeError("before commit"), None])
     monkeypatch.setattr(processor.MessageUtils, "store_message_to_db_async", store)
-    message = SimpleNamespace(
+    message = Mock(
         message_id="id",
         session_id="session",
         platform="qq",
@@ -137,7 +137,7 @@ async def test_receive_only_sessions_still_store_messages(monkeypatch, reason):
     monkeypatch.setattr("src.services.memory_flow_service.memory_automation_service.on_incoming_message", AsyncMock())
     monkeypatch.setattr(processor.chat_manager, "get_session_name", lambda _: "test")
     monkeypatch.setattr(processor.Person, "has_unchanged_registration", lambda **_: True)
-    message = SimpleNamespace(
+    message = Mock(
         message_id="id",
         session_id="session",
         platform="qq",
@@ -151,7 +151,7 @@ async def test_receive_only_sessions_still_store_messages(monkeypatch, reason):
 @pytest.mark.asyncio
 async def test_executed_command_is_not_replayed_after_storage_error(monkeypatch):
     instance = bot.ChatBot.__new__(bot.ChatBot)
-    message = SimpleNamespace(
+    message = Mock(
         message_id="id",
         session_id="session",
         platform="qq",
@@ -171,7 +171,7 @@ async def test_executed_command_is_not_replayed_after_storage_error(monkeypatch)
     monkeypatch.setattr(instance, "_invoke_message_hook", AsyncMock(return_value=(hook, message)))
     monkeypatch.setattr(bot.MessageUtils, "store_message_to_db_async", AsyncMock(side_effect=RuntimeError("write")))
 
-    async def dispatch(_: InboundMessageEnvelope) -> None:
+    async def dispatch(envelope: InboundMessageEnvelope) -> None:
         _, result, proceed = await instance._process_commands(message)
         await instance._handle_command_processing_result(message, result, proceed)
 

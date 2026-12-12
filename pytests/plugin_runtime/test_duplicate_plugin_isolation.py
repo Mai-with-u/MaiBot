@@ -73,7 +73,9 @@ async def test_adapter_depends_on_extension_in_same_directory(tmp_path: Path, mo
     original_load = ManifestValidator.load_from_plugin_path
 
     def record_load(
-        self: ManifestValidator, plugin_path: Path, require_entrypoint: bool = True,
+        self: ManifestValidator,
+        plugin_path: Path,
+        require_entrypoint: bool = True,
     ) -> Optional[PluginManifest]:
         assert get_ident() != loop_thread
         reads[plugin_path] += 1
@@ -94,7 +96,10 @@ async def test_cross_group_cycle_excludes_disabled_and_blocked_plugins(tmp_path:
     with pytest.raises(RuntimeError, match="跨 Supervisor 循环依赖"):
         await manager._start_supervisors([], [tmp_path])
     for plugin_id in ("test.adapter", "test.extension"):
-        assert await asyncio.to_thread(manager._get_group_dependency_flags, [], [tmp_path], {plugin_id}) == (False, False)
+        assert await asyncio.to_thread(manager._get_group_dependency_flags, [], [tmp_path], {plugin_id}) == (
+            False,
+            False,
+        )
     (adapter / "config.toml").write_text("[plugin]\nenabled = false\n", encoding="utf-8")
     assert await asyncio.to_thread(manager._get_group_dependency_flags, [], [tmp_path]) == (False, False)
 

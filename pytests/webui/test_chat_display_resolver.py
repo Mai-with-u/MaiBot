@@ -4,7 +4,8 @@ from datetime import datetime, timedelta
 from typing import List
 
 from sqlalchemy import create_engine, event
-from sqlmodel import Session
+from sqlmodel import SQLModel, Session
+import sqlite3
 
 from src.common.database.database_model import Messages
 from src.webui.services.chat_display_resolver import (
@@ -17,12 +18,13 @@ from src.webui.services.chat_display_resolver import (
 
 def test_latest_message_queries_use_index_and_resolve_ties() -> None:
     engine = create_engine("sqlite://")
-    Messages.__table__.create(engine)
+    messages = SQLModel.metadata.tables["mai_messages"]
+    messages.create(engine)
     latest = datetime(2026, 1, 1, 0, 0, 0, 123456)
     with engine.begin() as connection:
         connection.exec_driver_sql("CREATE INDEX latest ON mai_messages(session_id, timestamp)")
         connection.execute(
-            Messages.__table__.insert(),
+            messages.insert(),
             [
                 dict(
                     message_id=str(i),
@@ -61,6 +63,7 @@ def test_latest_message_queries_use_index_and_resolve_ties() -> None:
         # 使用 SQLite 指令计数验证不会遍历 5000 条历史，避免按机器速度设耗时阈值。
         ticks: List[int] = []
         db = session.connection().connection.driver_connection
+        assert isinstance(db, sqlite3.Connection)
         db.set_progress_handler(lambda: ticks.append(1), 1000)
         try:
             assert batch_latest_message_times(ids, session) == {"群": latest, "私聊": latest}

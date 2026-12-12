@@ -53,7 +53,7 @@ async def test_failed_virtual_open_cannot_route_to_owner(
         chat = chats.get_session("conn:tab")
         assert chat is not None and chat.virtual_config is None
         await unified._open_chat_session("conn", {"id": "reopen", "session": "tab", "data": identity})
-        result = response.await_args.kwargs
+        result = response.await_args_list[-1].kwargs
         assert result["request_id"] == "reopen" and result["ok"] is False
         assert result["error"]["code"] == "virtual_identity_unavailable"
         assert manager.get_chat_session_id("conn", "tab") is None
@@ -64,7 +64,7 @@ async def test_failed_virtual_open_cannot_route_to_owner(
         await unified._open_chat_session(
             "conn", {"id": "retry", "session": "tab", "data": {"platform": "qq", "person_id": "valid"}}
         )
-        assert response.await_args.kwargs["ok"] is True
+        assert response.await_args_list[-1].kwargs["ok"] is True
         chat = chats.get_session("conn:tab")
         assert chat is not None and chat.virtual_config is not None and chat.virtual_config.person_id == "valid"
         assert lookup_threads and loop_thread not in lookup_threads
