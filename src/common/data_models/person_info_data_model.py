@@ -16,7 +16,7 @@ class GroupCardnameInfo:
     group_cardname: str
 
 
-def _normalize_group_cardname_item(raw_item: Mapping[str, Any]) -> Optional[GroupCardnameInfo]:
+def _normalize_group_cardname_item(raw_item: Any) -> Optional[GroupCardnameInfo]:
     """将单条群名片数据规范化为统一结构。
 
     Args:
@@ -25,24 +25,34 @@ def _normalize_group_cardname_item(raw_item: Mapping[str, Any]) -> Optional[Grou
     Returns:
         Optional[GroupCardnameInfo]: 规范化后的群名片信息；若数据不完整则返回 ``None``。
     """
-    group_id = str(raw_item.get("group_id") or "").strip()
-    group_cardname = str(raw_item.get("group_cardname") or "").strip()
+    if not isinstance(raw_item, Mapping):
+        return None
+    raw_id = raw_item.get("group_id")
+    raw_card = raw_item.get("group_cardname")
+    if not isinstance(raw_id, (str, int)) or isinstance(raw_id, bool) or not isinstance(raw_card, str):
+        return None
+    group_id = str(raw_id).strip()
+    group_cardname = raw_card.strip()
     if not group_id or not group_cardname:
         return None
     return GroupCardnameInfo(group_id=group_id, group_cardname=group_cardname)
 
 
-def parse_group_cardname_json(group_cardname_json: Optional[str]) -> Optional[List[GroupCardnameInfo]]:
+def parse_group_cardname_json(
+    group_cardname_json: Optional[str], *, strict: bool = False
+) -> Optional[List[GroupCardnameInfo]]:
     """解析数据库中的群名片 JSON 字段。
 
     Args:
         group_cardname_json: 数据库存储的群名片 JSON 字符串。
+        strict: 身份判断和可回写的资料要求所有条目有效，展示时允许只读取有效项。
 
     Returns:
         Optional[List[GroupCardnameInfo]]: 解析并规范化后的群名片列表；若字段为空或无有效项则返回 ``None``。
 
     Raises:
         json.JSONDecodeError: 当 JSON 文本格式非法时抛出。
+        ValueError: 严格模式下名片列表或条目结构错误。
         TypeError: 当输入值类型不符合 `json.loads()` 要求时抛出。
     """
     if not group_cardname_json:
@@ -50,14 +60,16 @@ def parse_group_cardname_json(group_cardname_json: Optional[str]) -> Optional[Li
 
     raw_items = json.loads(group_cardname_json)
     if not isinstance(raw_items, list):
+        if strict:
+            raise ValueError("group_cardname 必须是 JSON 列表")
         return None
 
     normalized_items: List[GroupCardnameInfo] = []
-    for raw_item in raw_items:
-        if not isinstance(raw_item, Mapping):
-            continue
+    for index, raw_item in enumerate(raw_items):
         if normalized_item := _normalize_group_cardname_item(raw_item):
             normalized_items.append(normalized_item)
+        elif strict:
+            raise ValueError(f"group_cardname[{index}] 必须包含有效的群号和名片文本")
 
     return normalized_items or None
 
@@ -75,13 +87,14 @@ def dump_group_cardname_records(
         str: 统一使用 `group_cardname` 键名的 JSON 字符串。
     """
     normalized_items: List[GroupCardnameInfo] = []
-    for raw_item in group_cardname_records or []:
+    for index, raw_item in enumerate(group_cardname_records or []):
         if isinstance(raw_item, GroupCardnameInfo):
             normalized_items.append(raw_item)
             continue
-        if isinstance(raw_item, Mapping):
-            if normalized_item := _normalize_group_cardname_item(raw_item):
-                normalized_items.append(normalized_item)
+        normalized_item = _normalize_group_cardname_item(raw_item)
+        if normalized_item is None:
+            raise ValueError(f"group_cardname[{index}] 必须包含有效的群号和名片文本")
+        normalized_items.append(normalized_item)
 
     return json.dumps([asdict(item) for item in normalized_items], ensure_ascii=False)
 
@@ -134,7 +147,7 @@ class MaiPersonInfo(BaseDatabaseDataModel[PersonInfo]):
         Returns:
             MaiPersonInfo: 转换后的数据模型对象。
         """
-        group_cardname_list = parse_group_cardname_json(db_record.group_cardname)
+        group_cardname_list = parse_group_cardname_json(db_record.group_cardname, strict=True)
         return cls(
             is_known=db_record.individual.is_known,
             person_id=db_record.person_id,

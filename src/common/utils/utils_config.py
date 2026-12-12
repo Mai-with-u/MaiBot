@@ -1,10 +1,13 @@
-from typing import Any, Iterator, Optional, cast
+from typing import TYPE_CHECKING, Any, Iterator, Optional, cast
 
 import time
 
 from src.common.logger import get_logger
 from src.config.config import global_config
 from src.config.official_configs import PrivateReplyPauseRule, get_active_talk_rule_group
+
+if TYPE_CHECKING:
+    from src.chat.message_receive.chat_manager import BotChatSession
 
 logger = get_logger("config_utils")
 
@@ -240,24 +243,16 @@ class ChatConfigUtils:
         return platform == "*" or item_id == "*"
 
     @staticmethod
-    def _get_chat_stream(session_id: str):
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
+    def _get_chat_stream(session_id: str) -> Optional["BotChatSession"]:
+        from src.chat.message_receive.chat_manager import chat_manager
 
-            return chat_manager.get_session_by_session_id(session_id)
-        except Exception as e:
-            logger.debug(f"获取聊天流失败: session_id={session_id} error={e}")
-            return None
+        return chat_manager.get_session_by_session_id(session_id)
 
     @staticmethod
-    def _get_existing_chat_stream(session_id: str):
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
+    def _get_existing_chat_stream(session_id: str) -> Optional["BotChatSession"]:
+        from src.chat.message_receive.chat_manager import chat_manager
 
-            return chat_manager.get_existing_session_by_session_id(session_id)
-        except Exception as e:
-            logger.debug(f"获取已存在聊天流失败: session_id={session_id} error={e}")
-            return None
+        return chat_manager.get_existing_session_by_session_id(session_id)
 
     @staticmethod
     def _get_stream_id(platform: str, id_str: str, is_group: bool = False) -> Optional[str]:
@@ -274,74 +269,19 @@ class ChatConfigUtils:
     def resolve_existing_session_ids(platform: str, item_id: str, rule_type: str) -> set[str]:
         """按配置目标解析系统已知的真实聊天流 ID。"""
 
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
+        from src.chat.message_receive.chat_manager import chat_manager
 
-            return chat_manager.resolve_session_ids_by_target(
-                platform=str(platform or "").strip(),
-                target_id=str(item_id or "").strip(),
-                chat_type=str(rule_type or "").strip(),
-            )
-        except Exception as e:
-            logger.debug(
-                f"解析配置目标真实聊天流失败: platform={platform} item_id={item_id} rule_type={rule_type} error={e}"
-            )
-            return set()
+        return chat_manager.resolve_session_ids_by_target(
+            platform=platform, target_id=item_id, chat_type=rule_type,
+        )
 
     @staticmethod
     def get_target_session_ids_with_wildcards(target_item) -> set[str]:
         """获取配置目标对应的已知真实聊天流 ID，允许 platform/item_id 使用 * 通配。"""
+        from src.chat.message_receive.chat_manager import chat_manager
+
         platform, item_id, rule_type = ChatConfigUtils._target_values(target_item)
-        if not platform or not item_id:
-            return set()
-
-        if not ChatConfigUtils.is_wildcard_target(target_item):
-            return ChatConfigUtils.get_target_session_ids(target_item)
-
-        if rule_type == "group":
-            target_attr = "group_id"
-        elif rule_type == "private":
-            target_attr = "user_id"
-        else:
-            return set()
-
-        matched_session_ids: set[str] = set()
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
-
-            for chat_stream in chat_manager.sessions.values():
-                chat_stream_platform = str(chat_stream.platform or "").strip()
-                chat_stream_target_id = str(getattr(chat_stream, target_attr) or "").strip()
-                if not chat_stream_target_id:
-                    continue
-                if (platform == "*" or chat_stream_platform == platform) and (
-                    item_id == "*" or chat_stream_target_id == item_id
-                ):
-                    matched_session_ids.add(chat_stream.session_id)
-        except Exception as e:
-            logger.debug(f"解析通配配置内存聊天流失败: platform={platform} item_id={item_id} error={e}")
-
-        try:
-            from sqlmodel import select
-
-            from src.common.database.database import get_db_session
-            from src.common.database.database_model import ChatSession
-
-            with get_db_session() as session:
-                statement = select(ChatSession)
-                if platform != "*":
-                    statement = statement.where(ChatSession.platform == platform)
-                if item_id != "*":
-                    statement = statement.where(getattr(ChatSession, target_attr) == item_id)
-                for chat_session in session.exec(statement).all():
-                    target_id = str(getattr(chat_session, target_attr) or "").strip()
-                    if not target_id:
-                        continue
-                    matched_session_ids.add(chat_session.session_id)
-        except Exception as e:
-            logger.debug(f"解析通配配置数据库聊天流失败: platform={platform} item_id={item_id} error={e}")
-
-        return matched_session_ids
+        return chat_manager.resolve_session_ids_by_rule(platform=platform, target_id=item_id, chat_type=rule_type)
 
     @staticmethod
     def target_matches_session(target_item, session_id: str, is_group_chat: Optional[bool] = None) -> bool:
@@ -428,16 +368,8 @@ class ChatConfigUtils:
         if not session_id:
             return None
 
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
-
-            chat_stream = chat_manager.get_session_by_session_id(session_id)
-        except Exception as e:
-            logger.debug(f"解析聊天流类型失败: session_id={session_id} error={e}")
-            return None
-        if chat_stream is None:
-            return None
-        return bool(chat_stream.is_group_session)
+        chat_stream = ChatConfigUtils._get_chat_stream(session_id)
+        return chat_stream.is_group_session if chat_stream is not None else None
 
     @staticmethod
     def find_private_reply_pause_rule(session_id: Optional[str]) -> Optional[PrivateReplyPauseRule]:

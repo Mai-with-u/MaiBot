@@ -10,7 +10,6 @@ from sqlmodel import col, select
 
 import asyncio
 import hashlib
-import json
 import threading
 import time
 
@@ -161,10 +160,10 @@ def _to_group_cardname_records(group_cardname_json: Optional[str]) -> list[dict[
         list[dict[str, str]]: 统一使用 `group_cardname` 键名的群名片列表。
 
     Raises:
-        json.JSONDecodeError: 当 JSON 文本格式非法时抛出。
+        ValueError: 当 JSON 文本或名片结构非法时抛出。
         TypeError: 当输入值类型不符合 `json.loads()` 要求时抛出。
     """
-    group_cardname_list = parse_group_cardname_json(group_cardname_json)
+    group_cardname_list = parse_group_cardname_json(group_cardname_json, strict=True)
     if not group_cardname_list:
         return []
 
@@ -184,19 +183,15 @@ def get_person_id(platform: str, user_id: Union[int, str]) -> str:
 
 def get_person_id_by_person_name(person_name: str) -> str:
     """根据用户名获取用户ID"""
-    try:
-        with get_db_session(auto_commit=False) as session:
-            statement = (
-                select(PersonInfo.person_id)
-                .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
-                .where(col(Individual.display_name) == person_name)
-                .limit(2)
-            )
-            person_ids = session.exec(statement).all()
-            return str(person_ids[0]) if len(person_ids) == 1 else ""
-    except Exception as e:
-        logger.error(f"根据用户名 {person_name} 获取用户ID时出错: {e}")
-        return ""
+    with get_db_session(auto_commit=False) as session:
+        statement = (
+            select(PersonInfo.person_id)
+            .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
+            .where(col(Individual.display_name) == person_name)
+            .limit(2)
+        )
+        person_ids = session.exec(statement).all()
+        return str(person_ids[0]) if len(person_ids) == 1 else ""
 
 
 def resolve_person_id_for_memory(
@@ -451,17 +446,10 @@ class Person:
         self.know_since = None
         self.last_know = None
         self.group_cardname_list = []
-        try:
-            found = self._load_record()
-        except Exception as e:
-            logger.error(f"从数据库加载用户 {self.person_id} 信息时出错: {e}")
-            self.person_name = f"未知用户{self.person_id[:4]}"
-            return
-        if not found:
+        if not self._load_record():
             logger.debug(f"用户 {platform}:{user_id}:{person_name}:{person_id} 尚未认识")
             self.person_name = f"未知用户{self.person_id[:4]}"
             return
-            # raise ValueError(f"用户 {platform}:{user_id}:{person_name}:{person_id} 尚未认识")
         logger.debug(f"已从数据库加载用户 {self.person_id} 的信息")
 
     def add_group_nick_name(self, group_id: str, group_nick_name: str):
@@ -506,10 +494,16 @@ class Person:
             return True
 
     def _apply_person_record(self, record: PersonInfo) -> None:
-        self.user_id = record.user_id or ""
-        self.platform = record.platform or ""
+        # 先完整解析群名片，避免损坏的 JSON 被下次资料同步覆盖。
+        try:
+            self.group_cardname_list = _to_group_cardname_records(record.group_cardname)
+        except (ValueError, TypeError) as exc:
+            exc.add_note(f"读取用户 {record.person_id} 的群名片失败")
+            raise
+        self.user_id = record.user_id
+        self.platform = record.platform
         self.is_known = record.individual.is_known
-        self.nickname = record.user_nickname or ""
+        self.nickname = record.user_nickname
         self.person_name = record.individual.display_name
         self.individual_id = record.individual_id
         self._loaded_individual_profile = (
@@ -517,30 +511,15 @@ class Person:
         )
         self.know_since = record.first_known_time.timestamp() if record.first_known_time else None
         self.last_know = record.last_known_time.timestamp() if record.last_known_time else None
-        self.know_times = record.know_counts or 0
+        self.know_times = record.know_counts
 
-        # 处理 group_cardname 字段（JSON 格式的列表）
-        if record.group_cardname:
-            try:
-                self.group_cardname_list = _to_group_cardname_records(record.group_cardname)
-            except (json.JSONDecodeError, TypeError):
-                logger.warning(f"解析用户 {self.person_id} 的group_cardname字段失败，使用默认值")
-                self.group_cardname_list = []
-        else:
-            self.group_cardname_list = []
-
-    def load_from_database(self):
+    def load_from_database(self) -> None:
         """从数据库加载个人信息数据"""
-        try:
-            if self._load_record():
-                logger.debug(f"已从数据库加载用户 {self.person_id} 的信息")
-            else:
-                self.sync_to_database()
-                logger.info(f"用户 {self.person_id} 在数据库中不存在，使用默认值并创建")
-
-        except Exception as e:
-            logger.error(f"从数据库加载用户 {self.person_id} 信息时出错: {e}")
-            # 出错时保持默认值
+        if self._load_record():
+            logger.debug(f"已从数据库加载用户 {self.person_id} 的信息")
+        else:
+            logger.debug(f"用户 {self.person_id} 在数据库中不存在")
+            self.sync_to_database()
 
     def sync_to_database(self) -> None:
         """将所有属性同步回数据库"""

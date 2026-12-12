@@ -599,6 +599,32 @@ class ChatManager:
             )
         }
 
+    def resolve_session_ids_by_rule(self, *, platform: str, target_id: str, chat_type: str) -> Set[str]:
+        """按共享规则解析成员。仅配置规则中的 * 表示通配，消息路由仍按实际 ID 匹配。"""
+        if not platform or not target_id or chat_type not in ("group", "private"):
+            return set()
+        if "*" not in (platform, target_id):
+            return self.resolve_session_ids_by_target(platform=platform, target_id=target_id, chat_type=chat_type)
+
+        is_group = chat_type == "group"
+        target = col(ChatSession.group_id) if is_group else col(ChatSession.user_id)
+        statement = select(ChatSession.session_id).where(target.is_not(None), target != "")
+        if not is_group:
+            # 旧群聊记录也可能带有发言者的 user_id，不能据此纳入私聊。
+            statement = statement.where(or_(col(ChatSession.group_id).is_(None), col(ChatSession.group_id) == ""))
+        if platform != "*":
+            statement = statement.where(ChatSession.platform == platform)
+        if target_id != "*":
+            statement = statement.where(target == target_id)
+        with get_db_session(auto_commit=False) as session:
+            matched = set(session.exec(statement).all())
+        for chat in tuple(self.sessions.values()):
+            if chat.is_group_session != is_group or platform not in ("*", chat.platform):
+                continue
+            if target_id in ("*", chat.group_id if is_group else chat.user_id):
+                matched.add(chat.session_id)
+        return matched
+
     @staticmethod
     def _db_row_matches_chat_type(db_instance: ChatSession, *, chat_type: str, target_id: str) -> bool:
         if chat_type == "group":
@@ -681,9 +707,9 @@ class ChatManager:
             if db_instance is None:
                 return None
             return self._register_loaded_session(db_instance, read_revision)
-        except Exception as e:
-            logger.error(f"从数据库获取已有会话失败: session_id={normalized_session_id} error={e}")
-            return None
+        except Exception as exc:
+            exc.add_note(f"从数据库获取已有会话失败: session_id={normalized_session_id}")
+            raise
 
     def _register_loaded_session(self, row: ChatSession, read_revision: int) -> Optional[BotChatSession]:
         """查询先归还数据库连接，再登记结果，避免连接池与会话锁互相等待。"""
