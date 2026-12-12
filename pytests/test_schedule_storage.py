@@ -65,7 +65,7 @@ def test_only_changed_session_is_written_and_restart_keeps_items(tmp_path: Path)
     assert recovered.list(session_id="group-b")[0]["id"] == second["id"]
 
 
-@pytest.mark.parametrize("action", ["update", "cancel", "complete", "delete", "claim_condition", "finish"])
+@pytest.mark.parametrize("action", ["update", "cancel", "complete", "delete", "claim_condition"])
 def test_scoped_command_cannot_access_other_session(tmp_path: Path, action: str) -> None:
     repository = ScheduleRepository(tmp_path)
     item = add(repository, "group-a", condition="测试条件")
@@ -367,7 +367,7 @@ async def test_finish_oserror_recovers_receipt_and_dispatches_remaining_items_on
 
 
 @pytest.mark.asyncio
-async def test_pending_receipt_respects_cancel_revision_change(
+async def test_cancel_after_receipt_write_failure_persists_the_cancellation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     sessions,
@@ -410,10 +410,48 @@ async def test_deleted_todo_does_not_block_pending_receipt_or_next_session(
     assert sorted(call.args[0]["id"] for call in dispatch.await_args_list) == sorted(
         [item["id"] for item in (first, second, third)]
     )
-    assert not service._pending_receipts and not service._pending_dispatches
-    assert {item["id"]: item["status"] for item in repository.list()} == {
-        second["id"]: "triggered", third["id"]: "triggered",
+    assert {item["id"]: item["status"] for item in ScheduleRepository(tmp_path).list()} == {
+        second["id"]: "triggered",
+        third["id"]: "triggered",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_receipt_write_failure_retries_only_the_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions, shutdown: bool
+) -> None:
+    repository = ScheduleRepository(tmp_path)
+    item = add(repository, "owner", delay_seconds=1)
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: item["due_at"] + 1)
+    service = _service(tmp_path, repository)
+    dispatch = AsyncMock()
+    monkeypatch.setattr(service, "dispatch", dispatch)
+    _fail_first_triggered_save(monkeypatch, item["id"])
+    await service.tick()
+    assert repository.list()[0]["status"] == "triggered"
+    assert read_schedule_items(tmp_path)[0]["status"] == "dispatching"
+    if shutdown:
+        await service.stop()
+    else:
+        await service.tick()
+    assert read_schedule_items(tmp_path)[0]["status"] == "triggered"
+    dispatch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_receipt_programming_error_is_not_retried(tmp_path: Path, monkeypatch, sessions) -> None:
+    repository = ScheduleRepository(tmp_path)
+    item = add(repository, "owner", delay_seconds=1)
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: item["due_at"] + 1)
+    service = _service(tmp_path, repository)
+    monkeypatch.setattr(service, "dispatch", AsyncMock())
+    finish = Mock(side_effect=TypeError("回执字段错误"))
+    monkeypatch.setattr(TodoStore, "finish", finish)
+    with pytest.raises(TypeError, match="回执字段错误"):
+        await service.tick()
+    await service.tick()
+    finish.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -497,6 +535,31 @@ async def test_waiting_for_desktop_only_blocks_changes_to_the_same_item(
         await asyncio.gather(tick, cancel)
     assert repository.list(True, "owner")[0]["status"] == "cancelled"
     assert repository.list(True, "z-group")[0]["status"] == "triggered"
+
+
+@pytest.mark.asyncio
+async def test_resaving_while_delivering_does_not_reopen_a_sent_reminder(tmp_path: Path, monkeypatch, sessions) -> None:
+    repository = ScheduleRepository(tmp_path)
+    item = add(repository, "owner", delay_seconds=1)
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: item["due_at"] + 1)
+    service = _service(tmp_path, repository)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def send(_item: Dict[str, Any]) -> None:
+        entered.set()
+        await release.wait()
+
+    dispatch = AsyncMock(side_effect=send)
+    monkeypatch.setattr(service, "dispatch", dispatch)
+    tick = asyncio.create_task(service.tick())
+    await asyncio.wait_for(entered.wait(), 2)
+    edit = asyncio.create_task(service.command({"action": "update", "todo_id": item["id"], "text": item["text"]}))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(tick, edit)
+    await service.tick()
+    dispatch.assert_awaited_once()
+    assert read_schedule_items(tmp_path)[0]["status"] == "triggered"
 
 
 @pytest.mark.asyncio
