@@ -26,9 +26,10 @@ export interface FileText {
   next_offset: number
   total_characters: number
 }
-export const listFiles = (session_id?: string, offset = 0) =>
-  backendApi.get<FileList>(root, { query: { session_id, offset } })
-export const listFileChats = () => backendApi.get<FileChat[]>(`${root}/chats`)
+export const listFiles = (session_id?: string, offset = 0, signal?: AbortSignal) =>
+  backendApi.get<FileList>(root, { query: { session_id, offset }, signal })
+export const listFileChats = (signal?: AbortSignal) =>
+  backendApi.get<FileChat[]>(`${root}/chats`, { signal })
 export const uploadFile = (file: File, session_id: string, chat = false) =>
   backendApi.post<StoredFile>(`${root}/${chat ? 'chat-uploads' : 'uploads'}`, {
     query: { session_id, name: file.name },
