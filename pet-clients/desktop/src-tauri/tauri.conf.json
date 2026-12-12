@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MaiBot Desktop Pet",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "identifier": "org.maibot.desktop-pet",
   "build": {
     "beforeDevCommand": "node scripts/prepare.cjs",
@@ -14,24 +14,75 @@
     "security": {
       "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' https: http:; font-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'",
       "capabilities": [
-        { "identifier": "login", "windows": ["login"], "permissions": ["allow-login-call"] },
-        { "identifier": "preferences", "platforms": ["windows"], "windows": ["settings", "pet"], "permissions": ["allow-preferences-call"] },
-        { "identifier": "pet", "windows": ["pet", "records"], "permissions": ["allow-pet-call", "allow-page-result", "allow-page-open-external"] }
+        {
+          "identifier": "login",
+          "windows": [
+            "login"
+          ],
+          "permissions": [
+            "allow-login-call"
+          ]
+        },
+        {
+          "identifier": "preferences",
+          "platforms": [
+            "windows"
+          ],
+          "windows": [
+            "settings",
+            "pet"
+          ],
+          "permissions": [
+            "allow-preferences-call"
+          ]
+        },
+        {
+          "identifier": "pet",
+          "windows": [
+            "pet",
+            "records"
+          ],
+          "permissions": [
+            "allow-pet-call",
+            "allow-page-result",
+            "allow-page-open-external"
+          ]
+        }
       ]
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "icon": ["icons/icon.png", "icons/icon.icns", "../../../dashboard/public/maimai.ico"],
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.icns",
+      "../../../dashboard/public/maimai.ico"
+    ],
     "copyright": "MaiBot contributors",
     "licenseFile": "../../../LICENSE",
     "category": "Entertainment",
     "shortDescription": "连接本机或远端 MaiBot 的轻量桌宠",
     "windows": {
-      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
-      "nsis": { "installMode": "currentUser", "compression": "lzma", "languages": ["SimpChinese", "English", "Japanese"] }
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "compression": "lzma",
+        "languages": [
+          "SimpChinese",
+          "English",
+          "Japanese"
+        ]
+      }
     },
-    "macOS": { "minimumSystemVersion": "10.15", "infoPlist": "Info.plist" }
+    "macOS": {
+      "minimumSystemVersion": "10.15",
+      "infoPlist": "Info.plist"
+    }
   }
 }
