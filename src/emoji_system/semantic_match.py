@@ -33,6 +33,7 @@ _tag_lock = asyncio.Lock()
 _pending: Dict[str, asyncio.Task[None]] = {}
 _backfill_cursor = 0
 _BACKFILL_BATCH_SIZE = 4
+_MAX_TAGS_PER_AXIS = 5
 _COOLDOWN_SECONDS = 600.0
 _RECENT_USE_WEIGHT = 0.2
 _MATCH_SCORE_WINDOW = 0.1
@@ -90,15 +91,18 @@ class EmojiTags(BaseModel):
 
 
 class RecognizedEmojiTags(EmojiTags):
-    emotion_tags: List[str] = Field(max_length=5)
-    content_tags: List[str] = Field(max_length=5)
+    emotion_tags: List[str] = Field(max_length=_MAX_TAGS_PER_AXIS)
+    content_tags: List[str] = Field(max_length=_MAX_TAGS_PER_AXIS)
 
     @field_validator("emotion_tags", "content_tags", mode="before")
     @classmethod
     def normalize_tags(cls, value: object) -> object:
         tags = super().normalize_tags(value)
         if isinstance(tags, list):
-            return [tag for tag in tags if not isinstance(tag, str) or len(tag) <= 20]
+            filtered = [tag for tag in tags if not isinstance(tag, str) or len(tag) <= 20]
+            if all(isinstance(tag, str) for tag in filtered):
+                return filtered[:_MAX_TAGS_PER_AXIS]
+            return filtered
         return tags
 
     @model_validator(mode="after")
