@@ -18,6 +18,11 @@ RECEIPT_NAME = ".maibot-release.json"
 _METADATA_FILES = {"_manifest.json", "config.toml", RECEIPT_NAME}
 
 
+def plugin_runtime_group(builtin: bool, plugin_type: str) -> str:
+    """内置插件和所有适配器在核心组运行，第三方扩展在扩展组运行。"""
+    return "builtin" if builtin or plugin_type.strip().lower() == "adapter" else "third_party"
+
+
 @dataclass(frozen=True)
 class PluginCatalogEntry:
     """一次完整读取的插件元数据；发布后只替换记录，不原地修改。"""
@@ -32,8 +37,8 @@ class PluginCatalogEntry:
 
     @property
     def group_name(self) -> str:
-        plugin_type = str(self.manifest.get("plugin_type", self.manifest.get("type", "extension"))).strip().lower()
-        return "builtin" if self.builtin or plugin_type == "adapter" else "third_party"
+        plugin_type = str(self.manifest.get("plugin_type", self.manifest.get("type", "extension")))
+        return plugin_runtime_group(self.builtin, plugin_type)
 
 
 def _resource_path(plugin_path: Path, filename: str) -> Path:
@@ -181,7 +186,8 @@ class PluginCatalog:
                 self._on_changed()
 
     async def refresh_plugins(self, plugin_ids: Sequence[str]) -> None:
-        paths = [entry.path for entry in self._entries.values() if entry.plugin_id in plugin_ids]
+        requested = set(plugin_ids)
+        paths = [entry.path for entry in self._entries.values() if entry.plugin_id in requested]
         if paths:
             await self.refresh(paths)
 
