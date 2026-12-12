@@ -191,6 +191,48 @@ def test_installed_plugins_expose_duplicate_id_failure_reason(client: TestClient
     assert payload["plugins"][0]["load_error"] == failure_reason
 
 
+@pytest.mark.parametrize(
+    "operation, plugin_id", [("uninstall", "test.demo"), ("uninstall", "TEST.DEMO"), ("update", "test.demo")]
+)
+def test_duplicate_manifests_block_file_changes(client: TestClient, monkeypatch, operation: str, plugin_id: str) -> None:
+    root = support_module.get_plugins_dir()
+    original = root / "demo_plugin"
+    duplicate = root / "another_copy"
+    duplicate.mkdir()
+    manifest = (original / "_manifest.json").read_bytes()
+    (duplicate / "_manifest.json").write_bytes(manifest)
+    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: pytest.fail("重复插件不应下载"))
+    response = client.post(
+        f"/api/webui/plugins/{operation}",
+        json={"plugin_id": plugin_id, "repository_url": "https://github.com/test/demo"},
+    )
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "插件 ID 重复" in detail
+    for path in (original, duplicate):
+        assert path.name in detail
+        assert (path / "_manifest.json").read_bytes() == manifest
+
+
+def test_branch_install_rejects_custom_existing_directory_before_cleanup(client: TestClient, monkeypatch) -> None:
+    root = support_module.get_plugins_dir()
+    target, _ = support_module.get_plugin_candidate_paths("test.demo")
+    target.mkdir()
+    (target / "config.toml").write_text("value = 1\n", encoding="utf-8")
+    scan = Mock(wraps=support_module.iter_plugin_directories)
+    monkeypatch.setattr(support_module, "iter_plugin_directories", scan)
+    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: pytest.fail("已安装插件不应下载"))
+    response = client.post(
+        "/api/webui/plugins/install",
+        json={"plugin_id": "test.demo", "repository_url": "https://github.com/test/demo"},
+    )
+    assert response.status_code == 409
+    assert "已安装" in response.json()["detail"]
+    assert (root / "demo_plugin" / "_manifest.json").is_file()
+    assert (target / "config.toml").read_text(encoding="utf-8") == "value = 1\n"
+    scan.assert_called_once_with()
+
+
 @pytest.mark.parametrize("runtime_status, expected", [
     ("failed", "disabled"), ("offline", "disabled"),
     ("success", "success"), ("loading", "loading"), ("timed_out", "timed_out"), ("stopping", "stopping"),

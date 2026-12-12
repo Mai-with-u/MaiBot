@@ -137,6 +137,8 @@ async def _install_or_update_plugin(request: InstallPluginRequest | UpdatePlugin
     async with _exclusive_plugin_operation(plugin_id, operation) as installed:
         if isinstance(request, UpdatePluginRequest):
             return await _update_from_branch(request, installed)
+        if installed is not None:
+            raise HTTPException(status_code=409, detail="插件已安装")
         return await _install_from_branch(request)
 
 
