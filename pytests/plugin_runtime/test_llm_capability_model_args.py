@@ -1,9 +1,11 @@
 """插件 LLM 能力的任务与模型参数路由回归测试。"""
 
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import pytest
 
+from src.config.model_configs import ModelTaskConfig, TaskConfig
 from src.plugin_runtime.capabilities.core import RuntimeCoreCapabilityMixin
 from src.services import llm_service, service_task_resolver
 
@@ -14,6 +16,31 @@ AVAILABLE_TASKS = {
     "utils": object(),
 }
 AVAILABLE_MODEL_NAMES = {"deepseek-v4-flash", "glm-5.2", "replyer"}
+
+
+def test_task_resolver_lists_only_model_tasks_in_name_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    tasks = ModelTaskConfig()
+    monkeypatch.setattr(
+        service_task_resolver.config_manager, "get_model_config", lambda: SimpleNamespace(model_task_config=tasks)
+    )
+    models = service_task_resolver.get_available_models()
+    assert list(models) == sorted(
+        name for name, field in ModelTaskConfig.model_fields.items() if field.annotation is TaskConfig
+    )
+    assert models["planner"] is tasks.planner
+    assert service_task_resolver.resolve_task_name() == next(iter(models))
+    assert service_task_resolver.resolve_task_name("emoji") == "planner"
+    with pytest.raises(ValueError, match="web_search"):
+        service_task_resolver.resolve_task_name("web_search")
+
+
+def test_task_resolver_propagates_config_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_read() -> None:
+        raise RuntimeError("模型配置尚未初始化")
+
+    monkeypatch.setattr(service_task_resolver.config_manager, "get_model_config", fail_read)
+    with pytest.raises(RuntimeError, match="模型配置尚未初始化"):
+        service_task_resolver.resolve_task_name("planner")
 
 
 class _StubGenerateResult:
