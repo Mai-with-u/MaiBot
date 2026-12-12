@@ -246,7 +246,7 @@ afterEach(() => {
 })
 
 describe('AgentWorkspace', () => {
-  it.each(['cancelled', 'committed'])('does not restore a %s message as queued', async (outcome) => {
+  it.each(['cancelled', 'committed'])('keeps %s messages off the queue', async (outcome) => {
     vi.useFakeTimers()
     const api = makeMockApi()
     const initial: AgentEventsResponse = {
@@ -279,6 +279,7 @@ describe('AgentWorkspace', () => {
       fireEvent.submit(input.closest('form')!)
     })
     expect(input).toHaveValue('')
+    expect(screen.queryByText('chat.agent.queued')).not.toBeInTheDocument()
 
     await poll({ queued: [message] })
     expect(screen.getByText('本轮提问')).toBeInTheDocument()
