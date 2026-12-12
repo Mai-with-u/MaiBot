@@ -1,15 +1,17 @@
 import type { ReactNode } from 'react'
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { MCPSettingsPage } from '../mcp-settings'
 import * as configApi from '@/lib/config-api'
 import { fieldHooks } from '@/lib/field-hooks'
+import { ApiError } from '@/lib/http/errors'
 import * as mcpApi from '@/lib/mcp-api'
 import type { MCPConnectionTestResponse, MCPServerStatus } from '@/lib/mcp-api'
+import type { ConfigSchema } from '@/types/config-schema'
 
 afterEach(() => {
   cleanup()
@@ -89,8 +91,9 @@ if (!Element.prototype.releasePointerCapture) {
   Element.prototype.releasePointerCapture = () => {}
 }
 
-function makeWrapper() {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+function makeWrapper(
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+) {
   return ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
   )
@@ -125,8 +128,11 @@ function makeRuntimeServer(overrides: Partial<MCPServerStatus> = {}): MCPServerS
   }
 }
 
-function mockMcpConfig(mcp: Record<string, unknown>) {
-  vi.mocked(configApi.getBotConfig).mockResolvedValue({ mcp } as never)
+function mockMcpConfig(mcp: Record<string, unknown>, revision = 'v1') {
+  vi.mocked(configApi.getBotConfig).mockResolvedValue({
+    mcp,
+    _section_revisions: { mcp: revision },
+  })
 }
 
 function renderPage() {
@@ -134,13 +140,11 @@ function renderPage() {
 }
 
 beforeEach(() => {
-  vi.mocked(configApi.getBotConfig).mockResolvedValue({
-    mcp: { enabled: false, servers: [] },
-  } as never)
+  mockMcpConfig({ enabled: false, servers: [] })
   vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
     nested: { mcp: { className: 'MCP', classDoc: 'MCP 设置', fields: [], nested: {} } },
   } as never)
-  vi.mocked(configApi.updateBotConfigSection).mockResolvedValue({} as never)
+  vi.mocked(configApi.updateBotConfigSection).mockResolvedValue({ revision: 'v2' })
   vi.mocked(mcpApi.getMCPStatus).mockResolvedValue({
     initialized: true,
     server_count: 0,
@@ -168,40 +172,88 @@ describe('MCPSettingsPage 特征化', () => {
     expect(await screen.findByRole('button', { name: '保存并应用' })).toBeEnabled()
   })
 
-  it('保存调用 updateBotConfigSection(mcp, ...)', async () => {
+  it('后台刷新不改变草稿基于的配置和版本', async () => {
+    const client = new QueryClient()
+    mockMcpConfig({ servers: [makeServer()] })
+    render(<MCPSettingsPage />, { wrapper: makeWrapper(client) })
+    const command = await screen.findByDisplayValue('uvx')
+    fireEvent.change(command, { target: { value: 'mine' } })
+    mockMcpConfig({ servers: [makeServer({ command: 'theirs' })] }, 'v3')
+    await act(async () => client.invalidateQueries({ queryKey: ['mcp-settings', 'config'] }))
+    expect(configApi.getBotConfig).toHaveBeenCalledTimes(2)
+    expect(screen.getByDisplayValue('mine')).toBe(command)
+    fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
+    await waitFor(() => expect(configApi.updateBotConfigSection).toHaveBeenCalled())
+    expect(vi.mocked(configApi.updateBotConfigSection).mock.calls[0][3]).toBe('v1')
+  })
+
+  it('保存携带 MCP 节版本，后续保存沿用新版本且不覆盖保存期间的编辑', async () => {
     const user = userEvent.setup()
-    renderPage()
-    await user.click(await screen.findByText('edit-field'))
-    await user.click(await screen.findByRole('button', { name: '保存并应用' }))
-    await waitFor(() =>
-      expect(configApi.updateBotConfigSection).toHaveBeenCalledWith(
-        'mcp',
-        expect.objectContaining({ enabled: true })
-      )
+    const save = vi.mocked(configApi.updateBotConfigSection)
+    let finish!: (response: { revision: string }) => void
+    save.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
     )
+    mockMcpConfig({ servers: [makeServer()] })
+    renderPage()
+    const command = await screen.findByDisplayValue('uvx')
+    fireEvent.change(command, { target: { value: 'first' } })
+    await user.click(screen.getByRole('button', { name: '保存并应用' }))
+    expect(save.mock.calls[0][3]).toBe('v1')
+    fireEvent.change(command, { target: { value: 'second' } })
+    finish({ revision: 'v2' })
+    await user.click(await screen.findByRole('button', { name: '保存并应用' }))
+    expect(save.mock.calls[1][3]).toBe('v2')
+    expect(save.mock.calls[1][1]).toMatchObject({ servers: [{ command: 'second' }] })
+    expect(await screen.findByRole('button', { name: '已应用' })).toBeDisabled()
+    expect(configApi.getBotConfig).toHaveBeenCalledTimes(1)
+    expect(configApi.getBotConfigSchema).toHaveBeenCalledTimes(1)
+  })
+
+  it('冲突时保留草稿，主动重载后使用最新版本', async () => {
+    const user = userEvent.setup()
+    const save = vi.mocked(configApi.updateBotConfigSection)
+    save.mockRejectedValueOnce(new ApiError('配置节已改变', { status: 409 }))
+    mockMcpConfig({ servers: [makeServer()] })
+    renderPage()
+    fireEvent.change(await screen.findByDisplayValue('uvx'), { target: { value: 'mine' } })
+    await user.click(screen.getByRole('button', { name: '保存并应用' }))
+    expect(await screen.findByText('配置节已改变')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('mine')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '保存并应用' })).toBeDisabled()
+    vi.mocked(configApi.getBotConfig).mockRejectedValueOnce(new Error('重新读取失败'))
+    await user.click(screen.getByRole('button', { name: '放弃修改并重新加载' }))
+    expect(await screen.findByText('重新读取失败')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('mine')).toBeInTheDocument()
+    mockMcpConfig({ servers: [makeServer({ command: 'theirs' })] }, 'v3')
+    await user.click(screen.getByRole('button', { name: '放弃修改并重新加载' }))
+    fireEvent.change(await screen.findByDisplayValue('theirs'), { target: { value: 'merged' } })
+    await user.click(screen.getByRole('button', { name: '保存并应用' }))
+    expect(save.mock.calls[1][3]).toBe('v3')
   })
 
   it('编辑旧版 SSE 服务时保留 transport，不会静默改写为 stdio', async () => {
-    vi.mocked(configApi.getBotConfig).mockResolvedValue({
-      mcp: {
-        enabled: true,
-        servers: [
-          {
-            name: 'legacy-sse',
-            enabled: true,
-            transport: 'sse',
-            command: '',
-            args: [],
-            env: {},
-            url: 'https://example.com/sse',
-            headers: {},
-            http_timeout_seconds: 30,
-            read_timeout_seconds: 300,
-            authorization: { mode: 'none', bearer_token: '' },
-          },
-        ],
-      },
-    } as never)
+    mockMcpConfig({
+      enabled: true,
+      servers: [
+        {
+          name: 'legacy-sse',
+          enabled: true,
+          transport: 'sse',
+          command: '',
+          args: [],
+          env: {},
+          url: 'https://example.com/sse',
+          headers: {},
+          http_timeout_seconds: 30,
+          read_timeout_seconds: 300,
+          authorization: { mode: 'none', bearer_token: '' },
+        },
+      ],
+    })
     const user = userEvent.setup()
     renderPage()
 
@@ -228,10 +280,7 @@ describe('MCPSettingsPage 特征化', () => {
 
 describe('MCPSettingsPage 连接状态与工具列表', () => {
   it('运行时已连接时展示服务数，空工具列表显示 0 工具', async () => {
-    // seed 兼容 { config: { mcp } } 信封，避免只覆盖裸对象回退
-    vi.mocked(configApi.getBotConfig).mockResolvedValue({
-      config: { mcp: { servers: [makeServer({ name: 'weather' })] } },
-    } as never)
+    mockMcpConfig({ servers: [makeServer({ name: 'weather' })] })
     vi.mocked(mcpApi.getMCPStatus).mockResolvedValue({
       initialized: true,
       server_count: 1,
@@ -366,6 +415,34 @@ describe('MCPSettingsPage 远程 URL 校验', () => {
 })
 
 describe('MCPSettingsPage 测试连接', () => {
+  it('修改配置后不展示旧的连接测试结果，迟到的返回也不能覆盖新测试', async () => {
+    mockMcpConfig({ servers: [makeServer()] })
+    let finish!: (result: MCPConnectionTestResponse) => void
+    const success = { success: true, error: '', protocol_version: '2024-11-05', tools: [] }
+    vi.mocked(mcpApi.testMCPConnection)
+      .mockResolvedValueOnce(success)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          })
+      )
+      .mockResolvedValueOnce({ ...success, success: false, error: '当前命令失败' })
+    renderPage()
+    const command = await screen.findByDisplayValue('uvx')
+    const test = screen.getByRole('button', { name: '测试' })
+    fireEvent.click(test)
+    expect(await screen.findByText(/连接成功/)).toBeInTheDocument()
+    fireEvent.change(command, { target: { value: 'next' } })
+    expect(screen.queryByText(/连接成功/)).not.toBeInTheDocument()
+    fireEvent.click(test)
+    fireEvent.change(command, { target: { value: 'last' } })
+    fireEvent.click(test)
+    expect(await screen.findByText('当前命令失败')).toBeInTheDocument()
+    await act(async () => finish(success))
+    expect(screen.getByText('当前命令失败')).toBeInTheDocument()
+  })
+
   it('连接成功且工具列表为空时只展示发现 0 个工具', async () => {
     const user = userEvent.setup()
     mockMcpConfig({ servers: [makeServer({ name: 'weather' })] })
@@ -612,11 +689,46 @@ describe('MCPSettingsPage Roots 编辑器', () => {
 })
 
 describe('MCPSettingsPage 加载与 schema', () => {
+  it('缺少 MCP 节版本时提示重载，避免盲写', async () => {
+    vi.mocked(configApi.getBotConfig).mockResolvedValue({ mcp: { servers: [] } })
+    renderPage()
+    expect(await screen.findByText('缺少 MCP 配置或版本，请重新加载')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '添加服务' })).not.toBeInTheDocument()
+  })
+
+  it('schema 迟到时服务列表已可编辑，加载完成后不重置草稿', async () => {
+    mockMcpConfig({ servers: [makeServer()] })
+    let finish!: (schema: ConfigSchema) => void
+    vi.mocked(configApi.getBotConfigSchema).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    renderPage()
+    const command = await screen.findByDisplayValue('uvx')
+    fireEvent.change(command, { target: { value: 'npx' } })
+    expect(screen.queryByText(/没有找到 MCP 设置/)).not.toBeInTheDocument()
+    finish({ className: 'root', classDoc: '', fields: [], nested: { mcp: schemaNode() } })
+    expect(await screen.findByText('edit-field')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('npx')).toBe(command)
+    expect(screen.getByRole('button', { name: '保存并应用' })).toBeEnabled()
+  })
+
+  it('schema 请求失败单独重试，不重拉配置或重置新增服务', async () => {
+    vi.mocked(configApi.getBotConfigSchema).mockRejectedValueOnce(new Error('字段加载中断'))
+    renderPage()
+    expect(await screen.findByText(/字段加载中断/)).toBeInTheDocument()
+    fireEvent.click(await screen.findByRole('button', { name: '添加服务' }))
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    expect(await screen.findByText('edit-field')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('mcp-server-1')).toBeInTheDocument()
+    expect(configApi.getBotConfig).toHaveBeenCalledTimes(1)
+  })
+
   it('配置加载失败时展示错误并支持重试', async () => {
     const user = userEvent.setup()
-    vi.mocked(configApi.getBotConfig)
-      .mockRejectedValueOnce(new Error('后端不可用'))
-      .mockResolvedValue({ mcp: { enabled: false, servers: [] } } as never)
+    vi.mocked(configApi.getBotConfig).mockRejectedValueOnce(new Error('后端不可用'))
 
     renderPage()
 
@@ -787,35 +899,33 @@ describe('MCPSettingsPage 规范化与表单编辑', () => {
     expect(await screen.findByRole('button', { name: '保存并应用' })).toBeEnabled()
   })
 
-  it('schema 信封会过滤 servers 与 elicitation', async () => {
+  it('MCP schema 会过滤 servers 与 elicitation', async () => {
     vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
-      schema: {
-        className: 'Root',
-        classDoc: '',
-        fields: [],
-        nested: {
-          mcp: schemaNode({
-            className: 'MCP',
-            classDoc: 'MCP 设置',
-            fields: [schemaField('enabled'), schemaField('servers')],
-            nested: {
-              servers: schemaNode({ className: 'Servers' }),
-              other: schemaNode({ className: 'Other' }),
-              client: schemaNode({
-                className: 'Client',
-                fields: [schemaField('elicitation'), schemaField('info')],
-                nested: {
-                  elicitation: schemaNode({ className: 'Elicitation' }),
-                  sampling: schemaNode({
-                    className: 'Sampling',
-                    fields: [schemaField('temperature')],
-                  }),
-                  roots: schemaNode({ className: 'Roots' }),
-                },
-              }),
-            },
-          }),
-        },
+      className: 'Root',
+      classDoc: '',
+      fields: [],
+      nested: {
+        mcp: schemaNode({
+          className: 'MCP',
+          classDoc: 'MCP 设置',
+          fields: [schemaField('enabled'), schemaField('servers')],
+          nested: {
+            servers: schemaNode({ className: 'Servers' }),
+            other: schemaNode({ className: 'Other' }),
+            client: schemaNode({
+              className: 'Client',
+              fields: [schemaField('elicitation'), schemaField('info')],
+              nested: {
+                elicitation: schemaNode({ className: 'Elicitation' }),
+                sampling: schemaNode({
+                  className: 'Sampling',
+                  fields: [schemaField('temperature')],
+                }),
+                roots: schemaNode({ className: 'Roots' }),
+              },
+            }),
+          },
+        }),
       },
     } as never)
 
