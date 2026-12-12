@@ -995,7 +995,7 @@ def test_webui_memory_profile_list_covering_expands_without_exponential_loops(
         requested_limits.append(limit)
         return {"success": True, "items": all_items[:limit]}
 
-    monkeypatch.setattr(memory_router_module, "_find_person_ids_by_identity_keyword", lambda _kw: [])
+    monkeypatch.setattr(memory_router_module, "_find_person_ids_by_identity_keyword", lambda _kw, _aliases: [])
     monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
 
     response = client.get("/api/webui/memory/profiles/search", params={"person_keyword": "拿铁"})
@@ -1518,7 +1518,8 @@ def test_import_guide_route(client: TestClient, monkeypatch):
     assert "长期记忆导入说明" in response.json()["content"]
 
 
-def test_import_upload_route(client: TestClient, monkeypatch, tmp_path):
+@pytest.mark.parametrize("nested", [True, False])
+def test_import_upload_route(client: TestClient, monkeypatch, tmp_path, nested: bool):
     monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path)
     monkeypatch.setattr(
         memory_router_module._chat_manager,
@@ -1537,9 +1538,10 @@ def test_import_upload_route(client: TestClient, monkeypatch, tmp_path):
 
     monkeypatch.setattr(memory_router_module.memory_service, "import_admin", fake_import_admin)
 
+    payload = {"source": "upload", "chat_id": "session-1"}
     response = client.post(
         "/api/import/upload",
-        data={"payload_json": "{\"source\": \"upload\", \"chat_id\": \"session-1\"}"},
+        data={"payload_json": json.dumps({"payload": payload} if nested else payload)},
         files=[("files", ("demo.txt", b"hello world", "text/plain"))],
     )
 
@@ -1582,13 +1584,62 @@ def test_import_upload_route_uses_runtime_import_staging(client: TestClient, mon
     assert list((data_dir / "imports" / "staging").iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    ("payload_json", "field"),
+    [
+        ('{"chat_id":"session-1",}', "payload_json"),
+        ('["session-1"]', "payload_json"),
+        ("null", "payload_json"),
+        ('{"payload":[]}', "payload 必须为对象"),
+        ('{"chat_id":false}', "chat_id"),
+    ],
+)
+def test_import_upload_rejects_invalid_payload_before_staging(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, payload_json: str, field: str,
+) -> None:
+    monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path / "staging")
+    spy = _patch_admin(monkeypatch, "import_admin", [{"success": True}])
+
+    response = client.post(
+        "/api/webui/memory/import/upload",
+        data={"payload_json": payload_json},
+        files={"files": ("demo.txt", b"hello world", "text/plain")},
+    )
+
+    assert response.status_code == 400
+    assert field in response.json()["detail"]
+    assert spy.calls == []
+    assert not (tmp_path / "staging").exists()
+
+
+def test_import_cleanup_error_preserves_submitted_task(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    def fail_cleanup(path: Path) -> None:
+        raise PermissionError(path)
+
+    errors: list[str] = []
+    monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path)
+    monkeypatch.setattr(memory_router_module, "shutil", SimpleNamespace(rmtree=fail_cleanup))
+    monkeypatch.setattr(memory_router_module, "logger", SimpleNamespace(exception=errors.append))
+    result = {"success": True, "task_id": "task-already-submitted"}
+    spy = _patch_admin(monkeypatch, "import_admin", [result])
+
+    response = client.post("/api/import/upload", files={"files": ("demo.txt", b"hello", "text/plain")})
+
+    assert response.json() == result
+    assert len(spy.calls) == 1
+    assert "chat_id" not in spy.calls[0][1]
+    assert len(errors) == 1 and str(tmp_path) in errors[0]
+
+
 def test_import_upload_route_rejects_unknown_chat_id(client: TestClient, monkeypatch, tmp_path):
     monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path)
     monkeypatch.setattr(memory_router_module._chat_manager, "get_existing_session_by_session_id", lambda chat_id: None)
     monkeypatch.setattr(
         memory_router_module,
         "get_db_session",
-        lambda: _FakeDbContext(SimpleNamespace(exec=lambda statement: SimpleNamespace(first=lambda: None))),
+        lambda: pytest.fail("聊天流归属由 ChatManager 判定"),
     )
 
     response = client.post(
@@ -1600,6 +1651,18 @@ def test_import_upload_route_rejects_unknown_chat_id(client: TestClient, monkeyp
     assert response.status_code == 400
     assert "聊天流不存在" in response.json()["detail"]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_import_propagates_chat_lookup_error(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_lookup(chat_id: str) -> None:
+        raise RuntimeError("会话存储不可用")
+
+    monkeypatch.setattr(memory_router_module._chat_manager, "get_existing_session_by_session_id", fail_lookup)
+    monkeypatch.setattr(memory_router_module, "get_db_session", lambda: pytest.fail("不能绕过 ChatManager 重查"))
+    spy = _patch_admin(monkeypatch, "import_admin", [{"success": True}])
+    with pytest.raises(RuntimeError, match="会话存储不可用"):
+        client.post("/api/webui/memory/import/paste", json={"chat_id": "session-1"})
+    assert spy.calls == []
 
 
 def test_memory_bundle_import_route_uses_real_chat_and_cleans_staging(
@@ -1939,6 +2002,53 @@ def test_memory_correction_preview_resolves_fuzzy_chat_id(client: TestClient, mo
     assert response.json()["plan"]["plan_id"] == "corr-1"
     assert spy.calls[0][0] == "preview"
     assert spy.calls[0][1]["chat_id"] == "session-1"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["overrides", "identity", "person", "card", "card_shape", "aliases", "same_alias", "same_card"],
+)
+def test_profile_query_requires_unique_alias_across_sources(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    def query(sql: str, params: Sequence[Any]):
+        if "person_profile_alias_overrides" in sql:
+            if case == "overrides":
+                raise RuntimeError("人工别名读取失败")
+            rows = [{"person_id": "person-1", "aliases_json": '["可儿"]'}]
+            if case == "aliases":
+                rows.append({"person_id": "person-2", "aliases_json": '["可儿",]'})
+            return rows
+        assert "person_identity_aliases" in sql
+        if case == "identity":
+            raise RuntimeError("身份别名读取失败")
+        if case == "same_alias":
+            return [{"person_id": "person-2", "alias": "可儿"}]
+        return []
+
+    def read_people(statement: Any):
+        if case == "person":
+            raise RuntimeError("人物档案读取失败")
+        if case == "card":
+            return [("person-2", "乙", "乙", '[{"group_cardname":"可儿",]')]
+        if case == "card_shape":
+            return [("person-2", "乙", "乙", '[{"group_cardname":"可儿"}]')]
+        if case == "same_card":
+            return [("person-2", "乙", "乙", '[{"group_id":"1","group_cardname":"可儿"}]')]
+        return []
+
+    monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: SimpleNamespace(query=query))
+    monkeypatch.setattr(
+        memory_router_module, "get_db_session", lambda auto_commit: _FakeDbContext(SimpleNamespace(exec=read_people)),
+    )
+    spy = _patch_admin(monkeypatch, "profile_admin", [{"success": True}])
+    response = client.get("/api/webui/memory/profiles/query", params={"person_keyword": "可儿"})
+    if case in ("same_alias", "same_card"):
+        assert response.status_code == 200
+        assert spy.calls[0][1]["person_id"] == ""
+    else:
+        assert response.status_code == 500
+        assert spy.calls == []
 
 
 def test_webui_memory_profile_search_and_query_support_alias_overrides_and_ranking(

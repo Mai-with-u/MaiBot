@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import threading
 
-from src.webui.routers.chat import service
+from src.webui.routers.chat import routes, service
 from src.webui.routers.websocket import unified
 from src.webui.routers.websocket.manager import UnifiedWebSocketManager
 
@@ -78,3 +78,38 @@ def test_clear_history_propagates_database_failure(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(service, "get_db_session", Mock(side_effect=RuntimeError("数据库不可用")))
     with pytest.raises(RuntimeError, match="数据库不可用"):
         history.clear_history(user_id="owner")
+
+
+def test_history_only_reports_empty_after_successful_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(service.chat_history, "_resolve_session_ids", lambda **kwargs: {"session"})
+    query = Mock(side_effect=OSError("读取失败"))
+    monkeypatch.setattr(service, "find_messages", query)
+    with pytest.raises(OSError, match="读取失败"):
+        routes.get_chat_history(limit=50, group_id=None)
+    query.side_effect = None
+    query.return_value = []
+    assert routes.get_chat_history(limit=50, group_id=None) == {"success": True, "messages": [], "total": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["open", "enable", "disable"])
+async def test_history_failure_keeps_previous_messages_and_identity(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    monkeypatch.setattr(service.chat_history, "_resolve_session_ids", lambda **kwargs: {"session"})
+    monkeypatch.setattr(service, "find_messages", Mock(side_effect=OSError("读取失败")))
+    sender = AsyncMock()
+    monkeypatch.setattr(service.chat_manager, "send_message", sender)
+    if action == "open":
+        await service.send_initial_chat_state("tab", "owner", "人类", None)
+    else:
+        person = SimpleNamespace(platform="qq", person_id="p", user_id="123", person_name="测试")
+        monkeypatch.setattr(service, "get_person_by_person_id", lambda key: person)
+        previous = service.VirtualIdentityConfig(enabled=True, group_id="old") if action == "disable" else None
+        config = {"enabled": action == "enable", "person_id": "p", "platform": "qq"}
+        result = await service.handle_virtual_identity_update("tab", "prefix", {"config": config}, previous, "owner")
+        assert result is previous
+    events = [call.args[1] for call in sender.await_args_list]
+    assert events[-1]["type"] == "error"
+    assert events[-1]["code"] == "history_unavailable"
+    assert not any(event["type"] in ("history", "virtual_identity_set") for event in events)

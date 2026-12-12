@@ -813,7 +813,9 @@ export function ChatPage() {
           break
 
         case 'error':
-          if (tabId === 'webui-default' && trialMessagePending.current) {
+          if (data.code === 'history_unavailable') {
+            setIsLoadingHistory(false)
+          } else if (tabId === 'webui-default' && trialMessagePending.current) {
             clearTrialTimeout()
             setTrialFailed(true)
           }

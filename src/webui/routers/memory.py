@@ -400,11 +400,8 @@ def _get_chat_name_from_latest_message(message: Optional[dict[str, Any]]) -> Opt
 
 def _get_chat_name(chat_session: _ChatNameSource, latest_messages: dict[str, dict[str, Any]]) -> str:
     chat_id = str(chat_session.session_id or "").strip()
-    try:
-        if name := _chat_manager.get_session_name(chat_id):
-            return name
-    except Exception:
-        pass
+    if name := _chat_manager.get_session_name(chat_id):
+        return name
 
     latest_message = latest_messages.get(chat_id)
     if chat_session.group_id:
@@ -429,38 +426,26 @@ def _prefetch_latest_messages_by_session(db_session: Any, session_ids: List[str]
     return batch_latest_message_identities(session_ids, db_session)
 
 
-def _validate_import_chat_id(payload: dict[str, Any]) -> dict[str, Any]:
-    normalized = dict(payload)
-    chat_id = str(normalized.get("chat_id") or "").strip()
+async def _validate_import_chat_id(payload: Dict[str, Any]) -> Dict[str, Any]:
+    if "payload" in payload and not isinstance(payload["payload"], dict):
+        raise HTTPException(status_code=400, detail="payload 必须为对象")
+    normalized = _unwrap_payload(payload)
+    raw_chat_id = normalized.get("chat_id")
+    if raw_chat_id is not None and not isinstance(raw_chat_id, str):
+        raise HTTPException(status_code=400, detail="chat_id 必须为字符串")
+    chat_id = raw_chat_id.strip() if raw_chat_id is not None else ""
     if not chat_id:
         normalized.pop("chat_id", None)
         return normalized
-    try:
-        if _chat_manager.get_existing_session_by_session_id(chat_id) is not None:
-            normalized["chat_id"] = chat_id
-            return normalized
-    except Exception:
-        pass
-    with get_db_session() as session:
-        chat_session = session.exec(select(ChatSession).where(col(ChatSession.session_id) == chat_id)).first()
+    chat_session = await asyncio.to_thread(_find_real_chat_session, chat_id)
     if chat_session is None:
         raise HTTPException(status_code=400, detail=f"聊天流不存在: {chat_id}")
-    normalized["chat_id"] = chat_id
+    normalized["chat_id"] = chat_session.session_id
     return normalized
 
 
 def _find_real_chat_session(chat_id: str) -> Optional[_ChatNameSource]:
-    token = str(chat_id or "").strip()
-    if not token:
-        return None
-    try:
-        managed_session = _chat_manager.get_existing_session_by_session_id(token)
-        if managed_session is not None:
-            return managed_session
-    except Exception:
-        pass
-    with get_db_session() as session:
-        return session.exec(select(ChatSession).where(col(ChatSession.session_id) == token)).first()
+    return _chat_manager.get_existing_session_by_session_id(chat_id)
 
 
 def _normalize_chat_lookup_token(value: Any) -> str:
@@ -3406,7 +3391,7 @@ def _get_person_profile_manual_aliases(person_ids: Optional[list[str]] = None) -
         for chunk in _iter_token_chunks(clean_ids):
             placeholders = ",".join("?" for _ in chunk)
             rows.extend(
-                _query_memory_rows(
+                _query_memory_records(
                     f"""
                     SELECT person_id, aliases_json
                     FROM person_profile_alias_overrides
@@ -3416,7 +3401,7 @@ def _get_person_profile_manual_aliases(person_ids: Optional[list[str]] = None) -
                 )
             )
     else:
-        rows = _query_memory_rows(
+        rows = _query_memory_records(
             """
             SELECT person_id, aliases_json
             FROM person_profile_alias_overrides
@@ -3428,10 +3413,13 @@ def _get_person_profile_manual_aliases(person_ids: Optional[list[str]] = None) -
         pid = str(row.get("person_id") or "").strip()
         if not pid:
             continue
-        decoded = _decode_json_payload(row.get("aliases_json"), [])
-        if not isinstance(decoded, list):
-            continue
-        aliases = [str(alias).strip() for alias in decoded if isinstance(alias, str) and str(alias).strip()]
+        try:
+            decoded = json.loads(row["aliases_json"])
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise HTTPException(status_code=500, detail=f"人物 {pid} 的人工别名数据解析失败") from exc
+        if not isinstance(decoded, list) or not all(isinstance(alias, str) for alias in decoded):
+            raise HTTPException(status_code=500, detail=f"人物 {pid} 的人工别名必须是字符串列表")
+        aliases = [alias.strip() for alias in decoded if alias.strip()]
         if aliases:
             aliases_by_person[pid] = aliases
     return aliases_by_person
@@ -3450,17 +3438,17 @@ def _resolve_exact_person_id_from_alias_overrides(keyword: str) -> str:
         for pid, aliases in manual_aliases.items()
         if pid.casefold() == folded or any(alias.casefold() == folded for alias in aliases)
     }
-    if not override_candidates:
+    if len(override_candidates) != 1:
         return ""
 
-    all_candidates = set(override_candidates)
-    for row in _query_memory_rows(
+    candidate = next(iter(override_candidates))
+    for row in _query_memory_records(
         "SELECT DISTINCT person_id, alias FROM person_identity_aliases"
     ):
         pid = str(row.get("person_id") or "").strip()
         alias = str(row.get("alias") or "").strip()
-        if pid and alias and alias.casefold() == folded:
-            all_candidates.add(pid)
+        if pid and pid != candidate and alias.casefold() == folded:
+            return ""
 
     try:
         with get_db_session(auto_commit=False) as session:
@@ -3472,12 +3460,12 @@ def _resolve_exact_person_id_from_alias_overrides(keyword: str) -> str:
             )
             for pid_raw, person_name, user_nickname, group_cardname in session.exec(statement):
                 pid = str(pid_raw or "").strip()
-                if not pid:
+                if not pid or pid == candidate:
                     continue
                 try:
-                    cardnames = parse_group_cardname_json(group_cardname) or []
-                except (json.JSONDecodeError, TypeError):
-                    cardnames = []
+                    cardnames = parse_group_cardname_json(group_cardname, strict=True) or []
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(f"人物 {pid} 的群名片解析失败") from exc
                 tokens = [
                     pid,
                     str(person_name or "").strip(),
@@ -3485,21 +3473,21 @@ def _resolve_exact_person_id_from_alias_overrides(keyword: str) -> str:
                     *(str(item.group_cardname or "").strip() for item in cardnames),
                 ]
                 if any(token and token.casefold() == folded for token in tokens):
-                    all_candidates.add(pid)
-    except Exception:
-        pass
+                    return ""
+    except Exception as exc:
+        logger.exception("核对人物同名冲突失败")
+        raise HTTPException(status_code=500, detail="核对人物同名冲突失败") from exc
+    return candidate
 
-    return next(iter(all_candidates)) if len(all_candidates) == 1 else ""
 
-
-def _find_person_ids_by_identity_keyword(keyword: str) -> list[str]:
+def _find_person_ids_by_identity_keyword(keyword: str, manual_aliases: Dict[str, List[str]]) -> List[str]:
     """按姓名、平台昵称、群名片及画像别名覆盖找出 person_id。"""
 
     needle = str(keyword or "").strip().casefold()
     if not needle:
         return []
     matched: list[str] = []
-    for pid, aliases in _get_person_profile_manual_aliases().items():
+    for pid, aliases in manual_aliases.items():
         if needle in pid.casefold() or any(needle in alias.casefold() for alias in aliases):
             matched.append(pid)
 
@@ -3676,7 +3664,7 @@ async def _profile_search(
 
     matched_ids: list[str] = []
     if keyword:
-        matched_ids = await asyncio.to_thread(_find_person_ids_by_identity_keyword, keyword)
+        matched_ids = await asyncio.to_thread(_find_person_ids_by_identity_keyword, keyword, manual_aliases_by_person)
         matched_id_set = set(matched_ids)
         payload = await _profile_list_covering(max(limit, 200))
     else:
@@ -3854,7 +3842,8 @@ async def _import_guide() -> dict:
     }
 
 async def _import_create(action: str, payload: dict[str, Any]) -> dict:
-    return await memory_service.import_admin(action=action, **_validate_import_chat_id(_unwrap_payload(payload)))
+    normalized = await _validate_import_chat_id(payload)
+    return await memory_service.import_admin(action=action, **normalized)
 
 
 async def _import_list(limit: int) -> dict:
@@ -3927,6 +3916,16 @@ async def _tuning_report(task_id: str, fmt: str) -> dict:
     }
 
 
+async def _parse_upload_payload(payload_json: str) -> Dict[str, Any]:
+    try:
+        payload = json.loads(payload_json)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"payload_json 不是有效 JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload_json 必须为对象")
+    return await _validate_import_chat_id(payload)
+
+
 async def _stage_upload_files(files: list[UploadFile]) -> tuple[Path, list[dict[str, Any]]]:
     payloads: list[tuple[str, bytes]] = []
     for index, upload in enumerate(files):
@@ -3952,6 +3951,15 @@ async def _stage_upload_files(files: list[UploadFile]) -> tuple[Path, list[dict[
         return staging_dir, staged_files
 
     return await asyncio.to_thread(write_payloads)
+
+
+def _cleanup_upload_staging(staging_dir: Path) -> None:
+    """清理失败需要留痕，同时保留导入服务已经给出的结果。"""
+    try:
+        shutil.rmtree(staging_dir)
+    except OSError:
+        logger.exception(f"清理记忆导入暂存目录失败: {staging_dir}")
+
 
 def _register_endpoints(
     handler: Callable[..., Any],
@@ -4757,18 +4765,13 @@ async def create_memory_import_upload(
     files: list[UploadFile] = File(...),
     payload_json: str = Form("{}"),
 ):
+    payload = await _parse_upload_payload(payload_json)
     staging_dir, staged_files = await _stage_upload_files(files)
     try:
-        try:
-            payload = json.loads(payload_json or "{}")
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
         payload["staged_files"] = staged_files
-        return await _import_create("create_upload", payload)
+        return await memory_service.import_admin(action="create_upload", **payload)
     finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        await asyncio.to_thread(_cleanup_upload_staging, staging_dir)
 
 _register_endpoints(
     create_memory_import_upload,
@@ -4778,7 +4781,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_paste(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_paste', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_paste", payload)
 
 _register_endpoints(
     create_memory_import_paste,
@@ -4788,7 +4791,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_raw_scan(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_raw_scan', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_raw_scan", payload)
 
 _register_endpoints(
     create_memory_import_raw_scan,
@@ -4798,7 +4801,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_lpmm_openie(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_lpmm_openie', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_lpmm_openie", payload)
 
 _register_endpoints(
     create_memory_import_lpmm_openie,
@@ -4808,7 +4811,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_lpmm_convert(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_lpmm_convert', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_lpmm_convert", payload)
 
 _register_endpoints(
     create_memory_import_lpmm_convert,
@@ -4818,7 +4821,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_temporal_backfill(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_temporal_backfill', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_temporal_backfill", payload)
 
 _register_endpoints(
     create_memory_import_temporal_backfill,
@@ -4828,7 +4831,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_maibot_migration(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_maibot_migration', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_maibot_migration", payload)
 
 _register_endpoints(
     create_memory_import_maibot_migration,
@@ -4902,15 +4905,9 @@ async def import_memory_bundle(
     payload_json: str = Form("{}"),
     preview: bool = Form(False),
 ):
+    payload = await _parse_upload_payload(payload_json)
     staging_dir, staged_files = await _stage_upload_files([file])
     try:
-        try:
-            payload = json.loads(payload_json or "{}")
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"payload_json 不是有效 JSON: {exc}") from exc
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="payload_json 必须为对象")
-        payload = _validate_import_chat_id(_unwrap_payload(payload))
         staged_path = str(staged_files[0]["staged_path"])
         if preview:
             return await memory_service.bundle_admin(action="inspect", path=staged_path, timeout_ms=600000)
@@ -4921,7 +4918,7 @@ async def import_memory_bundle(
             **payload,
         )
     finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        await asyncio.to_thread(_cleanup_upload_staging, staging_dir)
 
 @router.get("/bundles")
 async def list_memory_bundles(limit: int = Query(50, ge=1, le=200)):
