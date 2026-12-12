@@ -235,7 +235,7 @@ class ConfigManager:
         self._file_watcher_subscription_id: str | None = None
         self._hot_reload_min_interval_s: float = 1.0
         self._hot_reload_timeout_s: float = 20.0
-        self._last_hot_reload_monotonic: float = 0.0
+        self._last_hot_reload_monotonic: float | None = None
         self._config_file_fingerprints: dict[str, str] = {}
         self.reload_revision: int = 0
 
@@ -693,7 +693,10 @@ class ConfigManager:
             logger.debug("配置文件内容未变化，跳过重复热重载")
             return
         now_monotonic = asyncio.get_running_loop().time()
-        if now_monotonic - self._last_hot_reload_monotonic < self._hot_reload_min_interval_s:
+        if (
+            self._last_hot_reload_monotonic is not None
+            and now_monotonic - self._last_hot_reload_monotonic < self._hot_reload_min_interval_s
+        ):
             logger.debug(t("config.reload_skipped_too_frequent"))
             return
         self._last_hot_reload_monotonic = now_monotonic
