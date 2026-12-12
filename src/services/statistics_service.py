@@ -1,16 +1,16 @@
 from datetime import datetime, timedelta
+from sqlalchemy import case, desc, func, or_
+from sqlmodel import col, select
+from threading import Lock
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, cast
 
 import asyncio
 
-from sqlalchemy import case, desc, func, or_
-from sqlmodel import col, select
-
+from .statistics_cache_files import dashboard_statistics_cache, detailed_statistics_cache
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Messages, ModelUsage, OnlineTime, ToolRecord
 from src.common.logger import get_logger
 from src.common.message_repository import count_messages, message_time_expression
-from src.services.statistics_cache_files import dashboard_statistics_cache, detailed_statistics_cache
 from src.webui.schemas.statistics import (
     DashboardData,
     DetailedStatisticsData,
@@ -21,11 +21,12 @@ from src.webui.schemas.statistics import (
 
 logger = get_logger("statistics_service")
 
-DASHBOARD_STATISTICS_CACHE_VERSION = 7
+DASHBOARD_STATISTICS_CACHE_VERSION = 8
 DEFAULT_DASHBOARD_CACHE_MAX_AGE_SECONDS = 20 * 60
 DEFAULT_DASHBOARD_CACHE_HOURS = (24, 168, 720)
 _SPARSE_TIME_SERIES_FIELDS = ("hourly_data", "daily_data")
 MODEL_USAGE_BATCH_SIZE = 1000
+_dashboard_cache_write_lock = Lock()
 
 
 def _select(*entities: Any) -> Any:
@@ -100,9 +101,10 @@ async def get_dashboard_statistics(hours: int = 24, *, use_cache: bool = True) -
         if cached_data is not None:
             return cached_data
 
-    data = await compute_dashboard_statistics(hours=hours)
+    generated_at = datetime.now()
+    data = await compute_dashboard_statistics(hours=hours, generated_at=generated_at)
     if use_cache:
-        await asyncio.to_thread(update_dashboard_statistics_cache_entry, hours, data)
+        await asyncio.to_thread(store_dashboard_statistics_cache, {hours: data}, generated_at=generated_at, merge=True)
     return data
 
 
@@ -135,9 +137,11 @@ def build_empty_dashboard_statistics() -> DashboardData:
     )
 
 
-async def compute_dashboard_statistics(hours: int = 24, *, usage_hourly: Any = None) -> DashboardData:
+async def compute_dashboard_statistics(
+    hours: int = 24, *, generated_at: datetime | None = None, usage_hourly: Any = None,
+) -> DashboardData:
     """获取 WebUI 仪表盘统计数据；小时汇总就绪时用量部分读汇总，结果与直接查明细一致。"""
-    now = datetime.now()
+    now = generated_at or datetime.now()
     start_time = now - timedelta(hours=hours)
     usage_items = await asyncio.to_thread(_window_usage_items, start_time, now, True, usage_hourly)
 
@@ -159,103 +163,75 @@ async def compute_dashboard_statistics(hours: int = 24, *, usage_hourly: Any = N
     )
 
 
+def _dashboard_cache_entries() -> Dict[str, Any]:
+    cache = dashboard_statistics_cache.load()
+    if not isinstance(cache, dict) or cache.get("version") != DASHBOARD_STATISTICS_CACHE_VERSION:
+        return {}
+    entries = cache.get("entries")
+    return entries if isinstance(entries, dict) else {}
+
+
 def get_cached_dashboard_statistics(
     hours: int = 24,
     *,
     max_age_seconds: int = DEFAULT_DASHBOARD_CACHE_MAX_AGE_SECONDS,
 ) -> DashboardData | None:
     """从本地快照读取 WebUI 仪表盘统计数据。"""
-    raw_cache = dashboard_statistics_cache.load()
-    if not isinstance(raw_cache, dict):
-        return None
-    if raw_cache.get("version") != DASHBOARD_STATISTICS_CACHE_VERSION:
-        return None
-
-    generated_at = raw_cache.get("generated_at")
-    if not isinstance(generated_at, (int, float)):
-        return None
-    if datetime.now().timestamp() - float(generated_at) > max_age_seconds:
-        return None
-
-    entries = raw_cache.get("entries")
-    if not isinstance(entries, dict):
-        return None
-
-    entry = entries.get(str(hours))
+    entry = _dashboard_cache_entries().get(str(hours))
     if not isinstance(entry, dict):
         return None
 
+    generated_at = entry.get("generated_at")
+    if not isinstance(generated_at, (int, float)):
+        return None
+    if datetime.now().timestamp() - generated_at > max_age_seconds:
+        return None
+
     try:
-        expanded_entry = _expand_dashboard_cache_entry(entry, hours=hours, generated_at=float(generated_at))
+        expanded_entry = _expand_dashboard_cache_entry(entry, hours=hours, generated_at=generated_at)
         return DashboardData.model_validate(expanded_entry)
     except Exception as e:
-        logger.warning(f"读取 WebUI 统计缓存失败，将实时计算: {e}")
+        logger.warning(f"读取 WebUI {hours} 小时统计缓存失败，将实时计算: {e}")
         return None
 
 
 def store_dashboard_statistics_cache(
-    entries: dict[int, DashboardData], *, generated_at: datetime | None = None
+    entries: Dict[int, DashboardData], *, generated_at: datetime | None = None, merge: bool = False
 ) -> None:
-    """保存 WebUI 仪表盘统计数据快照。"""
-    snapshot_time = generated_at or datetime.now()
-    dashboard_statistics_cache.save(
-        {
-            "version": DASHBOARD_STATISTICS_CACHE_VERSION,
-            "generated_at": snapshot_time.timestamp(),
-            "entries": {str(hours): _compact_dashboard_cache_entry(data) for hours, data in entries.items()},
-        }
-    )
-
-
-def update_dashboard_statistics_cache_entry(
-    hours: int,
-    data: DashboardData,
-    *,
-    generated_at: datetime | None = None,
-) -> None:
-    """更新单个 WebUI 仪表盘统计缓存条目。"""
-    raw_cache = dashboard_statistics_cache.load()
-    entries: dict[str, Any] = {}
-    if isinstance(raw_cache, dict) and isinstance(raw_cache.get("entries"), dict):
-        entries.update(raw_cache["entries"])
-
-    snapshot_time = generated_at or datetime.now()
-    entries[str(hours)] = _compact_dashboard_cache_entry(data)
-    dashboard_statistics_cache.save(
-        {
-            "version": DASHBOARD_STATISTICS_CACHE_VERSION,
-            "generated_at": snapshot_time.timestamp(),
-            "entries": entries,
-        }
-    )
+    """定时刷新整份快照，按需计算只更新所请求周期及其时间窗口。"""
+    timestamp = (generated_at or datetime.now()).timestamp()
+    updated = {str(hours): _compact_dashboard_cache_entry(data, timestamp) for hours, data in entries.items()}
+    # 主循环与 WebUI 的写入来自不同线程，合并时要一起保护读取和替换。
+    with _dashboard_cache_write_lock:
+        if merge:
+            updated = {**_dashboard_cache_entries(), **updated}
+        dashboard_statistics_cache.save({"version": DASHBOARD_STATISTICS_CACHE_VERSION, "entries": updated})
 
 
 async def refresh_dashboard_statistics_cache(
     hours_values: tuple[int, ...] = DEFAULT_DASHBOARD_CACHE_HOURS, *, usage_hourly: Any = None,
 ) -> None:
     """刷新 WebUI 仪表盘统计数据快照。"""
-    cache_entries: dict[int, DashboardData] = {}
+    generated_at = datetime.now()
+    cache_entries: Dict[int, DashboardData] = {}
     for hours in hours_values:
-        cache_entries[hours] = await compute_dashboard_statistics(hours=hours, usage_hourly=usage_hourly)
-    await asyncio.to_thread(store_dashboard_statistics_cache, cache_entries)
+        cache_entries[hours] = await compute_dashboard_statistics(
+            hours=hours, generated_at=generated_at, usage_hourly=usage_hourly
+        )
+    await asyncio.to_thread(store_dashboard_statistics_cache, cache_entries, generated_at=generated_at)
 
 
-def _compact_dashboard_cache_entry(data: DashboardData) -> dict[str, Any]:
+def _compact_dashboard_cache_entry(data: DashboardData, generated_at: float) -> Dict[str, Any]:
     """压缩 WebUI 仪表盘缓存条目，去掉全 0 时间桶。"""
     entry = data.model_dump(mode="json")
     for field_name in _SPARSE_TIME_SERIES_FIELDS:
-        series = entry.get(field_name)
-        if isinstance(series, list):
-            entry[field_name] = [item for item in series if not _is_empty_time_series_item(item)]
-    entry["sparse"] = True
+        entry[field_name] = [item for item in entry[field_name] if not _is_empty_time_series_item(item)]
+    entry["generated_at"] = generated_at
     return entry
 
 
-def _expand_dashboard_cache_entry(entry: dict[str, Any], *, hours: int, generated_at: float) -> dict[str, Any]:
+def _expand_dashboard_cache_entry(entry: Dict[str, Any], *, hours: int, generated_at: float) -> Dict[str, Any]:
     """将稀疏缓存条目展开为前端需要的完整时间序列。"""
-    if entry.get("sparse") is not True:
-        return entry
-
     expanded = dict(entry)
     generated_datetime = datetime.fromtimestamp(generated_at)
     expanded["hourly_data"] = _expand_time_series(
@@ -272,7 +248,7 @@ def _expand_dashboard_cache_entry(entry: dict[str, Any], *, hours: int, generate
         step=timedelta(days=1),
         timestamp_format="%Y-%m-%dT00:00:00",
     )
-    expanded.pop("sparse", None)
+    expanded.pop("generated_at")
     return expanded
 
 
