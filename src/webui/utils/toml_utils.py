@@ -4,14 +4,44 @@ TOML 工具函数
 提供 TOML 文件的格式化保存功能，确保数组等元素以美观的多行格式输出。
 """
 
+from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+from fastapi import HTTPException
+from fastapi.encoders import jsonable_encoder
+from tomlkit import TOMLDocument
 from tomlkit.items import AoT, Array, InlineTable, Table
 
+import json
 import re
 import tomlkit
 
 from src.common.atomic_file import write_private
+from src.config.config_utils import BOT_CONFIG_WRITE_LOCK
+
+
+def config_revision(value: Any) -> str:
+    """按客户端读取的配置内容比较版本，分节保存时只校验编辑的部分。"""
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=jsonable_encoder)
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def edit_bot_config(path: Path) -> Iterator[TOMLDocument]:
+    """在同一次加锁期间读取、修改并保存配置。调用方验证失败时不写盘。"""
+    with BOT_CONFIG_WRITE_LOCK:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="配置文件不存在") from exc
+        # 向文件末尾的数组表追加条目时，tomlkit 需要已有行以换行结束。
+        document = tomlkit.loads(raw if raw.endswith("\n") else raw + "\n")
+        yield document
+        output = tomlkit.dumps(document)
+        tomlkit.loads(output)
+        write_private(path, output)
 
 
 def _create_inline_table(data: dict[str, Any]) -> InlineTable:
@@ -109,8 +139,6 @@ def save_toml_with_format(
         multiline_threshold: 数组多行格式化阈值，-1 表示不格式化
         preserve_comments: 是否保留原文件的注释和格式
     """
-    from tomlkit import TOMLDocument
-
     path = Path(file_path).resolve()
     if preserve_comments and path.exists() and not isinstance(data, TOMLDocument):
         with path.open("r", encoding="utf-8") as f:

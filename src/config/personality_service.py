@@ -2,14 +2,14 @@
 
 from pathlib import Path
 from typing import Any, Dict
-import asyncio
-import os
-import tempfile
 
+import asyncio
 import tomlkit
 
 from .config_base import AttributeData
+from .config_utils import BOT_CONFIG_WRITE_LOCK
 from .official_configs import ChatReplyStyleConfig, PersonalityConfig, PersonalityProfile
+from src.common.atomic_file import write_private
 
 _switch_lock = asyncio.Lock()
 _FIELDS = {"personality", "behavior_style", "reply_style", "multiple_reply_style", "multiple_probability"}
@@ -31,7 +31,15 @@ def profile_data(profile: PersonalityProfile) -> Dict[str, Any]:
 
 def persist_switch(path: Path, name: str) -> bool:
     """在线程池中读改写配置；保留其他配置与注释，原子替换避免半写文件。"""
-    document = tomlkit.parse(path.read_text(encoding="utf-8"))
+    with BOT_CONFIG_WRITE_LOCK:
+        document = tomlkit.parse(path.read_text(encoding="utf-8"))
+        if not _select_profile(document, name):
+            return False
+        write_private(path, tomlkit.dumps(document))
+        return True
+
+
+def _select_profile(document: tomlkit.TOMLDocument, name: str) -> bool:
     section = document["personality"]
     config = PersonalityConfig.from_dict(AttributeData(), section.unwrap())
     chat_section = document["chat"]["reply_style"]
@@ -62,15 +70,6 @@ def persist_switch(path: Path, name: str) -> bool:
         chat_section[key] = value
     section["profiles"] = profiles
     section["selected_profile"] = name
-    temporary_path = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temporary:
-            temporary_path = Path(temporary.name)
-            temporary.write(tomlkit.dumps(document))
-        os.replace(temporary_path, path)
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
     return True
 
 

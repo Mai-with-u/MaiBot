@@ -4,11 +4,11 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import os
-
 import tomlkit
 
 from .chat_migration_store import digest
+from src.common.atomic_file import write_private
+from src.config.config_utils import BOT_CONFIG_WRITE_LOCK
 
 
 def identity(session: Dict[str, Any]) -> Dict[str, str]:
@@ -144,11 +144,7 @@ def render(state: Dict[str, Any], decisions: Dict[str, str]) -> str:
 
 
 def replace(path: Path, expected: str, content: str) -> None:
-    if digest(path.read_text(encoding="utf-8")) != expected:
-        raise ValueError("配置在预览后发生变化，请重新预览")
-    temporary = path.with_name(path.name + ".chat-migration.tmp")
-    try:
-        temporary.write_text(content, encoding="utf-8")
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with BOT_CONFIG_WRITE_LOCK:
+        if digest(path.read_text(encoding="utf-8")) != expected:
+            raise ValueError("配置在预览后发生变化，请重新预览")
+        write_private(path, content)

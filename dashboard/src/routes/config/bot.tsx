@@ -62,12 +62,14 @@ import { RestartOverlay } from '@/components/restart-overlay'
 import { useToast } from '@/hooks/use-toast'
 import { usePinnedConfigTabs } from '@/hooks/use-pinned-config-tabs'
 import {
+  type BotConfigData,
   getBotConfig,
   getBotConfigCached,
   getBotConfigRaw,
   getBotConfigSchema,
   updateBotConfig,
   updateBotConfigRaw,
+  updateBotConfigSection,
 } from '@/lib/config-api'
 import { buildTabGroupsFromSchema, type TabGroup } from '@/lib/config-tab-groups'
 import { fieldHooks } from '@/lib/field-hooks'
@@ -193,6 +195,8 @@ function BotConfigPageContent() {
   // 用于标记初始加载和配置缓存
   const initialLoadRef = useRef(true)
   const configRef = useRef<Record<string, unknown>>({})
+  const revisionsRef = useRef<Record<string, string> | undefined>(undefined)
+  const rawRevisionRef = useRef<string | undefined>(undefined)
 
   // ==================== 辅助函数 ====================
 
@@ -266,8 +270,13 @@ function BotConfigPageContent() {
    * 解析并设置所有配置状态
    * 抽取自 loadConfig 和 handleModeChange 中的重复逻辑
    */
-  const parseAndSetConfig = useCallback((config: Record<string, unknown>) => {
-    const { memory: _legacyMemory, ...configWithoutLegacyMemory } = config
+  const parseAndSetConfig = useCallback((config: BotConfigData) => {
+    const {
+      memory: _legacyMemory,
+      _section_revisions: revisions,
+      ...configWithoutLegacyMemory
+    } = config
+    revisionsRef.current = revisions && { ...revisions }
     configRef.current = configWithoutLegacyMemory
 
     setSectionValues(
@@ -297,8 +306,8 @@ function BotConfigPageContent() {
   // 加载源代码
   const loadSourceCode = useCallback(async () => {
     try {
-      const result = await getBotConfigRaw()
-      const raw = (result as unknown as Record<string, unknown>).content as string
+      const { content: raw, revision } = await getBotConfigRaw()
+      rawRevisionRef.current = revision
       // 将 TOML 基本字符串中的转义序列转换为实际字符以便在编辑器中正确显示
       // 使用正则表达式只处理双引号字符串内的转义序列，不影响单引号字符串
       const unescaped = raw.replace(/"([^"]*)"/g, (_match, content) => {
@@ -322,44 +331,47 @@ function BotConfigPageContent() {
   }, [toast])
 
   // 加载配置
-  const loadConfig = useCallback(async (): Promise<boolean> => {
-    try {
-      setLoading(true)
-      // 用 allSettled：主配置为必需，schema 为可选，二者失败互不影响
-      const [result, schemaResult] = await Promise.allSettled([
-        getBotConfigCached(),
-        getBotConfigSchema(),
-      ])
-      if (result.status !== 'fulfilled') {
+  const loadConfig = useCallback(
+    async (refresh = false): Promise<boolean> => {
+      try {
+        setLoading(true)
+        // 用 allSettled：主配置为必需，schema 为可选，二者失败互不影响
+        const [result, schemaResult] = await Promise.allSettled([
+          getBotConfigCached(refresh),
+          getBotConfigSchema(),
+        ])
+        if (result.status !== 'fulfilled') {
+          toast({
+            title: '加载失败',
+            description: result.reason instanceof Error ? result.reason.message : '加载配置失败',
+            variant: 'destructive',
+          })
+          setLoading(false)
+          return false
+        }
+        parseAndSetConfig(result.value)
+        if (schemaResult.status === 'fulfilled' && schemaResult.value) {
+          setConfigSchema(
+            (schemaResult.value as unknown as Record<string, unknown>).schema as ConfigSchema
+          )
+        }
+        setHasUnsavedChanges(false)
+        initialLoadRef.current = false
+        return true
+      } catch (error) {
+        console.error('加载配置失败:', error)
         toast({
           title: '加载失败',
-          description: result.reason instanceof Error ? result.reason.message : '加载配置失败',
+          description: '无法加载配置文件',
           variant: 'destructive',
         })
-        setLoading(false)
         return false
+      } finally {
+        setLoading(false)
       }
-      parseAndSetConfig(result.value)
-      if (schemaResult.status === 'fulfilled' && schemaResult.value) {
-        setConfigSchema(
-          (schemaResult.value as unknown as Record<string, unknown>).schema as ConfigSchema
-        )
-      }
-      setHasUnsavedChanges(false)
-      initialLoadRef.current = false
-      return true
-    } catch (error) {
-      console.error('加载配置失败:', error)
-      toast({
-        title: '加载失败',
-        description: '无法加载配置文件',
-        variant: 'destructive',
-      })
-      return false
-    } finally {
-      setLoading(false)
-    }
-  }, [toast, parseAndSetConfig])
+    },
+    [toast, parseAndSetConfig]
+  )
 
   useEffect(() => {
     void loadConfig()
@@ -428,8 +440,29 @@ function BotConfigPageContent() {
     }
   })
 
+  const saveSection = useCallback(async (section: string, data: unknown) => {
+    const revisions = revisionsRef.current
+    const saved = await updateBotConfigSection(section, data, undefined, revisions?.[section])
+    if (revisions && saved.revision) revisions[section] = saved.revision
+  }, [])
+  const onSaveError = useCallback(
+    (error: Error) => {
+      toast({ title: '自动保存失败', description: error.message, variant: 'destructive' })
+    },
+    [toast]
+  )
   const { triggerAutoSave, cancelPendingAutoSave, resetAutoSaveState, runWithAutoSaveBarrier } =
-    useAutoSave(initialLoadRef.current, setAutoSaving, setHasUnsavedChanges)
+    useAutoSave(initialLoadRef.current, setAutoSaving, setHasUnsavedChanges, {
+      saveSection,
+      onSaveError,
+    })
+
+  // 等待先前的分节写入返回最新版本，再校验并提交完整表单。
+  const saveFullConfig = (config: Record<string, unknown>) =>
+    runWithAutoSaveBarrier(async () => {
+      const result = await updateBotConfig({ ...config, _section_revisions: revisionsRef.current })
+      revisionsRef.current = result.revisions
+    })
 
   const dismissFileModeNotice = useCallback(() => {
     localStorage.setItem(FILE_MODE_NOTICE_DISMISSED_KEY, 'true')
@@ -468,7 +501,8 @@ function BotConfigPageContent() {
         return
       }
 
-      await updateBotConfigRaw(escapedSourceCode)
+      const saved = await updateBotConfigRaw(escapedSourceCode, rawRevisionRef.current)
+      rawRevisionRef.current = saved.revision
       setHasUnsavedChanges(false)
       setHasTomlError(false)
       setTomlErrorMessage('')
@@ -543,7 +577,7 @@ function BotConfigPageContent() {
     try {
       setSaving(true)
       const configToSave = buildFullConfig()
-      await runWithAutoSaveBarrier(() => updateBotConfig(configToSave))
+      await saveFullConfig(configToSave)
       toast({
         title: '保存成功',
         description: '麦麦设置已保存',
@@ -562,7 +596,7 @@ function BotConfigPageContent() {
 
   const handleReloadFromFile = async () => {
     await cancelPendingAutoSave()
-    const loaded = await loadConfig()
+    const loaded = await loadConfig(true)
     if (!loaded) {
       return
     }
@@ -586,7 +620,7 @@ function BotConfigPageContent() {
     try {
       setSaving(true)
       const configToSave = buildFullConfig()
-      await runWithAutoSaveBarrier(() => updateBotConfig(configToSave))
+      await saveFullConfig(configToSave)
       toast({
         title: '保存成功',
         description: '配置已保存，即将重启麦麦...',
@@ -624,7 +658,7 @@ function BotConfigPageContent() {
     triggerAutoSave('personality', personality)
     triggerAutoSave('chat', chat)
     try {
-      await runWithAutoSaveBarrier(() => updateBotConfig(configToSave))
+      await saveFullConfig(configToSave)
     } catch (error) {
       toast({
         title: '保存人设失败',
@@ -915,7 +949,7 @@ function BotConfigPageContent() {
           {editMode === 'detail' && tabGroups.length > 0 && (
             <div
               data-mobile-pill-nav="true"
-              className="-mx-4 flex items-center gap-2 overflow-x-auto px-4 pb-1 [scrollbar-width:none] lg:hidden [&::-webkit-scrollbar]:hidden"
+              className="-mx-4 flex [scrollbar-width:none] items-center gap-2 overflow-x-auto px-4 pb-1 lg:hidden [&::-webkit-scrollbar]:hidden"
             >
               <PillNav
                 as="nav"

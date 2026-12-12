@@ -10,7 +10,6 @@ from sqlalchemy import and_, case, delete, func
 from sqlmodel import col, select
 import asyncio
 import json
-import tomlkit
 
 from src.chat.heart_flow.heartflow_manager import heartflow_manager
 from src.chat.message_receive.chat_manager import chat_manager as core_chat_manager
@@ -57,7 +56,7 @@ from src.platform_io import (
     get_platform_io_manager,
 )
 from src.services.chat_migration_gate import chat_migration_gate
-from src.webui.utils.toml_utils import save_toml_with_format
+from src.webui.utils.toml_utils import config_revision, edit_bot_config
 
 from .service import (
     INTERNAL_CHAT_USER_ID,
@@ -99,6 +98,7 @@ class ChatPromptUpdateRequest(BaseModel):
     """聊天流专属 Prompt 编辑请求。"""
 
     prompt: str = Field(default="")
+    revision: Optional[str] = None
 
 
 class AdapterPolicyUpdateRequest(BaseModel):
@@ -620,20 +620,16 @@ def _write_private_reply_pause(chat_session: ChatSession, paused: Optional[bool]
     item_id = _get_chat_target_id(chat_session)
     if not platform or not item_id:
         raise HTTPException(status_code=400, detail="私聊缺少平台或用户 ID")
-    if not BOT_CONFIG_PATH.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-    with BOT_CONFIG_PATH.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
-    reply_timing = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
-    rules = [
-        rule
-        for rule in reply_timing.get("private_reply_pause_rules", [])
-        if not (rule["platform"] == platform and rule["item_id"] == item_id)
-    ]
-    if paused is not None:
-        rules.append({"platform": platform, "item_id": item_id, "paused": paused})
-    reply_timing["private_reply_pause_rules"] = rules
-    save_toml_with_format(config_data, str(BOT_CONFIG_PATH))
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        reply_timing = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
+        rules = [
+            rule
+            for rule in reply_timing.get("private_reply_pause_rules", [])
+            if not (rule["platform"] == platform and rule["item_id"] == item_id)
+        ]
+        if paused is not None:
+            rules.append({"platform": platform, "item_id": item_id, "paused": paused})
+        reply_timing["private_reply_pause_rules"] = rules
 
 
 def _chat_prompt_item_values(chat_prompt_item: Any) -> Optional[Dict[str, Any]]:
@@ -647,7 +643,7 @@ def _chat_prompt_item_values(chat_prompt_item: Any) -> Optional[Dict[str, Any]]:
     elif isinstance(chat_prompt_item, dict):
         platform = str(chat_prompt_item.get("platform") or "").strip()
         item_id = str(chat_prompt_item.get("item_id") or "").strip()
-        rule_type = str(chat_prompt_item.get("rule_type") or chat_prompt_item.get("type") or "").strip()
+        rule_type = str(chat_prompt_item.get("rule_type", chat_prompt_item.get("type", "group"))).strip()
         prompt = str(chat_prompt_item.get("prompt") or "").strip()
     elif isinstance(chat_prompt_item, str):
         parts = chat_prompt_item.split(":", 3)
@@ -667,14 +663,17 @@ def _chat_prompt_item_values(chat_prompt_item: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def _is_same_prompt_target(prompt_item: Dict[str, Any], chat_session: ChatSession) -> bool:
-    """判断 Prompt 配置是否精确作用于当前聊天流。"""
-
-    return (
-        str(prompt_item.get("platform") or "").strip() == str(chat_session.platform or "").strip()
-        and str(prompt_item.get("item_id") or "").strip() == _get_chat_target_id(chat_session)
-        and str(prompt_item.get("rule_type") or "").strip() == _get_chat_type(chat_session)
-    )
+def _chat_prompt_rows(chat_session: ChatSession, items: List[Any]) -> List[Dict[str, Any]]:
+    """展示和写入均保留原始数组下标，包含同一聊天流的全部规则。"""
+    platform = chat_session.platform.strip()
+    item_id = _get_chat_target_id(chat_session)
+    rule_type = _get_chat_type(chat_session)
+    rows = []
+    for index, item in enumerate(items):
+        row = _chat_prompt_item_values(item)
+        if row and row["platform"] == platform and row["item_id"] == item_id and row["rule_type"] == rule_type:
+            rows.append({"index": index, **row})
+    return rows
 
 
 def _get_chat_prompt_details(chat_session: ChatSession) -> Dict[str, Any]:
@@ -685,27 +684,13 @@ def _get_chat_prompt_details(chat_session: ChatSession) -> Dict[str, Any]:
     base_prompt_type = "group" if is_group_chat else "private"
     base_prompt_title = "群聊提示词" if is_group_chat else "私聊提示词"
     base_prompt = reply_style_config.group_chat_prompt if is_group_chat else reply_style_config.private_chat_prompts
-    chat_prompts = []
-    for index, chat_prompt_item in enumerate(reply_style_config.chat_prompts):
-        prompt_config = _chat_prompt_item_values(chat_prompt_item)
-        if prompt_config is None:
-            continue
-        if not _is_same_prompt_target(prompt_config, chat_session):
-            continue
-        chat_prompts.append(
-            {
-                "index": index,
-                "platform": prompt_config["platform"],
-                "item_id": prompt_config["item_id"],
-                "rule_type": prompt_config["rule_type"],
-                "prompt": prompt_config["prompt"],
-            }
-        )
+    chat_prompts = _chat_prompt_rows(chat_session, reply_style_config.chat_prompts)
     return {
         "base_prompt_type": base_prompt_type,
         "base_prompt_title": base_prompt_title,
         "base_prompt": base_prompt,
         "chat_prompts": chat_prompts,
+        "revision": config_revision(chat_prompts),
     }
 
 
@@ -752,10 +737,6 @@ def _write_chat_talk_frequency_rule(chat_session: ChatSession, request: TalkFreq
     """在线程池中保存群聊频率，拒绝继续创建已停用的私聊频率规则。"""
     if _get_chat_type(chat_session) != "group":
         raise HTTPException(status_code=400, detail="私聊不再使用查看频率，请使用暂停回复开关")
-    config_path = BOT_CONFIG_PATH
-    if not config_path.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-
     normalized_time = _normalize_talk_rule_time(request.time)
     previous_time = (
         _normalize_talk_rule_time(request.previous_time)
@@ -767,35 +748,32 @@ def _write_chat_talk_frequency_rule(chat_session: ChatSession, request: TalkFreq
     if not platform or not item_id:
         raise HTTPException(status_code=400, detail="聊天流缺少平台或目标 ID，无法保存规则")
 
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        reply_timing_config = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
+        groups = _read_talk_rule_groups(reply_timing_config, request.active_group)
+        rules = get_active_talk_rule_group(groups).rules
+        replace_index: Optional[int] = None
+        fallback_index: Optional[int] = None
+        for index, rule in enumerate(rules):
+            if not _is_same_talk_rule_target(rule, chat_session):
+                continue
+            if rule.time.strip() == normalized_time:
+                replace_index = index
+                break
+            if previous_time is not None and rule.time.strip() == previous_time:
+                fallback_index = index
 
-    reply_timing_config = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
-    groups = _read_talk_rule_groups(reply_timing_config, request.active_group)
-    rules = get_active_talk_rule_group(groups).rules
-    replace_index: Optional[int] = None
-    fallback_index: Optional[int] = None
-    for index, rule in enumerate(rules):
-        if not _is_same_talk_rule_target(rule, chat_session):
-            continue
-        if rule.time.strip() == normalized_time:
-            replace_index = index
-            break
-        if previous_time is not None and rule.time.strip() == previous_time:
-            fallback_index = index
+        target_index = replace_index if replace_index is not None else fallback_index
+        enabled = request.enabled
+        if enabled is None:
+            enabled = target_index is None or rules[target_index].enabled
+        next_rule = TalkRulesItem(platform=platform, item_id=item_id, time=normalized_time, value=request.value, enabled=enabled)
+        if target_index is None:
+            rules.append(next_rule)
+        else:
+            rules[target_index] = next_rule
 
-    target_index = replace_index if replace_index is not None else fallback_index
-    enabled = request.enabled
-    if enabled is None:
-        enabled = target_index is None or rules[target_index].enabled
-    next_rule = TalkRulesItem(platform=platform, item_id=item_id, time=normalized_time, value=request.value, enabled=enabled)
-    if target_index is None:
-        rules.append(next_rule)
-    else:
-        rules[target_index] = next_rule
-
-    reply_timing_config["talk_rule_groups"] = recursive_parse_item_to_table(groups)
-    save_toml_with_format(config_data, str(config_path))
+        reply_timing_config["talk_rule_groups"] = recursive_parse_item_to_table(groups)
 
 
 async def _delete_chat_talk_frequency_rule(
@@ -814,28 +792,21 @@ def _remove_chat_talk_frequency_rule(
     """在线程池中删除群聊频率规则。"""
     if _get_chat_type(chat_session) != "group":
         raise HTTPException(status_code=400, detail="私聊不再使用查看频率，请使用暂停回复开关")
-    config_path = BOT_CONFIG_PATH
-    if not config_path.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-
     normalized_time = _normalize_talk_rule_time(rule_time)
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        reply_timing_config = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
+        groups = _read_talk_rule_groups(reply_timing_config, active_group)
+        group = get_active_talk_rule_group(groups)
+        next_rules = [
+            rule
+            for rule in group.rules
+            if not (_is_same_talk_rule_target(rule, chat_session) and rule.time.strip() == normalized_time)
+        ]
+        if len(next_rules) == len(group.rules):
+            raise HTTPException(status_code=404, detail="未找到可删除的当前聊天流查看频率规则")
 
-    reply_timing_config = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
-    groups = _read_talk_rule_groups(reply_timing_config, active_group)
-    group = get_active_talk_rule_group(groups)
-    next_rules = [
-        rule
-        for rule in group.rules
-        if not (_is_same_talk_rule_target(rule, chat_session) and rule.time.strip() == normalized_time)
-    ]
-    if len(next_rules) == len(group.rules):
-        raise HTTPException(status_code=404, detail="未找到可删除的当前聊天流查看频率规则")
-
-    group.rules = next_rules
-    reply_timing_config["talk_rule_groups"] = recursive_parse_item_to_table(groups)
-    save_toml_with_format(config_data, str(config_path))
+        group.rules = next_rules
+        reply_timing_config["talk_rule_groups"] = recursive_parse_item_to_table(groups)
 
 
 def _get_config_table(config_data: Any, section_name: str) -> Any:
@@ -858,10 +829,6 @@ def _write_chat_learning_rule(chat_session: ChatSession, kind: str, request: Lea
     if config_target is None:
         raise HTTPException(status_code=400, detail="未知学习类型")
 
-    config_path = BOT_CONFIG_PATH
-    if not config_path.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-
     next_rule = {
         "platform": str(chat_session.platform or "").strip(),
         "item_id": _get_chat_target_id(chat_session),
@@ -872,30 +839,27 @@ def _write_chat_learning_rule(chat_session: ChatSession, kind: str, request: Lea
     if not next_rule["platform"] or not next_rule["item_id"]:
         raise HTTPException(status_code=400, detail="聊天流缺少平台或目标 ID，无法保存学习规则")
 
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        section_name, field_name = config_target
+        config_section = _get_config_table(config_data, section_name)
+        raw_rules = config_section.get(field_name)
+        rules = (
+            [_learning_item_to_config_dict(rule) for rule in raw_rules]
+            if raw_rules is not None and not isinstance(raw_rules, (str, bytes, dict))
+            else []
+        )
+        replace_index: Optional[int] = None
+        for index, rule in enumerate(rules):
+            if _is_same_learning_target(rule, chat_session):
+                replace_index = index
+                break
 
-    section_name, field_name = config_target
-    config_section = _get_config_table(config_data, section_name)
-    raw_rules = config_section.get(field_name)
-    rules = (
-        [_learning_item_to_config_dict(rule) for rule in raw_rules]
-        if raw_rules is not None and not isinstance(raw_rules, (str, bytes, dict))
-        else []
-    )
-    replace_index: Optional[int] = None
-    for index, rule in enumerate(rules):
-        if _is_same_learning_target(rule, chat_session):
-            replace_index = index
-            break
+        if replace_index is None:
+            rules.append(next_rule)
+        else:
+            rules[replace_index] = next_rule
 
-    if replace_index is None:
-        rules.append(next_rule)
-    else:
-        rules[replace_index] = next_rule
-
-    config_section[field_name] = rules
-    save_toml_with_format(config_data, str(config_path))
+        config_section[field_name] = rules
     return section_name
 
 
@@ -907,58 +871,58 @@ async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
+def _chat_prompt_list(config_data: Dict[str, Any]) -> List[Any]:
+    reply_style = _get_config_table(_get_config_table(config_data, "chat"), "reply_style")
+    if "chat_prompts" not in reply_style:
+        reply_style["chat_prompts"] = []
+    prompts = reply_style["chat_prompts"]
+    if not isinstance(prompts, list):
+        raise HTTPException(status_code=400, detail="chat.reply_style.chat_prompts 必须是数组")
+    return prompts
+
+
+def _check_chat_prompt(
+    chat_session: ChatSession, prompts: List[Any], index: int, revision: Optional[str]
+) -> None:
+    """同一群可有多条规则，按目标和显示时的原始下标、内容共同校验。"""
+    rows = _chat_prompt_rows(chat_session, prompts)
+    if revision != config_revision(rows):
+        raise HTTPException(status_code=409, detail="聊天流 Prompt 版本不一致，请刷新后重试")
+    if not any(row["index"] == index for row in rows):
+        raise HTTPException(status_code=404, detail="未找到当前聊天流的 Prompt")
+
+
 def _write_chat_prompt_rule(
     chat_session: ChatSession,
     prompt_index: Optional[int],
     request: ChatPromptUpdateRequest,
 ) -> None:
     """在线程池中新增或更新当前聊天流的一条专属 Prompt。"""
-
-    config_path = BOT_CONFIG_PATH
-    if not config_path.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-
     prompt = request.prompt.strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="Prompt 不能为空")
 
-    next_prompt = {
-        "platform": str(chat_session.platform or "").strip(),
-        "item_id": _get_chat_target_id(chat_session),
-        "rule_type": _get_chat_type(chat_session),
-        "prompt": prompt,
-    }
-    if not next_prompt["platform"] or not next_prompt["item_id"]:
+    platform = chat_session.platform.strip()
+    item_id = _get_chat_target_id(chat_session)
+    if not platform or not item_id:
         raise HTTPException(status_code=400, detail="聊天流缺少平台或目标 ID，无法保存 Prompt")
 
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
-
-    chat_config = _get_config_table(config_data, "chat")
-    reply_style_config = chat_config.get("reply_style")
-    if not isinstance(reply_style_config, dict):
-        raise HTTPException(status_code=400, detail="配置文件缺少 [chat.reply_style] 配置节")
-
-    raw_prompts = reply_style_config.get("chat_prompts")
-    prompts = (
-        [
-            prompt_config
-            for item in raw_prompts
-            if (prompt_config := _chat_prompt_item_values(item)) is not None
-        ]
-        if raw_prompts is not None and not isinstance(raw_prompts, (str, bytes, dict))
-        else []
-    )
-
-    if prompt_index is None:
-        prompts.append(next_prompt)
-    elif 0 <= prompt_index < len(prompts) and _is_same_prompt_target(prompts[prompt_index], chat_session):
-        prompts[prompt_index] = next_prompt
-    else:
-        raise HTTPException(status_code=404, detail="未找到可修改的当前聊天流 Prompt")
-
-    reply_style_config["chat_prompts"] = prompts
-    save_toml_with_format(config_data, str(config_path))
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        prompts = _chat_prompt_list(config_data)
+        if prompt_index is None:
+            prompts.append({
+                "platform": platform,
+                "item_id": item_id,
+                "rule_type": _get_chat_type(chat_session),
+                "prompt": prompt,
+            })
+        else:
+            _check_chat_prompt(chat_session, prompts, prompt_index, request.revision)
+            item = prompts[prompt_index]
+            if isinstance(item, str):
+                prompts[prompt_index] = f"{platform}:{item_id}:{_get_chat_type(chat_session)}:{prompt}"
+            else:
+                item["prompt"] = prompt
 
 
 async def _save_chat_prompt_rule(
@@ -973,43 +937,18 @@ async def _save_chat_prompt_rule(
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
-def _remove_chat_prompt_rule(chat_session: ChatSession, prompt_index: int) -> None:
+def _remove_chat_prompt_rule(chat_session: ChatSession, prompt_index: int, revision: Optional[str]) -> None:
     """在线程池中删除当前聊天流的一条专属 Prompt。"""
-
-    config_path = BOT_CONFIG_PATH
-    if not config_path.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
-
-    chat_config = _get_config_table(config_data, "chat")
-    reply_style_config = chat_config.get("reply_style")
-    if not isinstance(reply_style_config, dict):
-        raise HTTPException(status_code=400, detail="配置文件缺少 [chat.reply_style] 配置节")
-
-    raw_prompts = reply_style_config.get("chat_prompts")
-    prompts = (
-        [
-            prompt_config
-            for item in raw_prompts
-            if (prompt_config := _chat_prompt_item_values(item)) is not None
-        ]
-        if raw_prompts is not None and not isinstance(raw_prompts, (str, bytes, dict))
-        else []
-    )
-    if not (0 <= prompt_index < len(prompts)) or not _is_same_prompt_target(prompts[prompt_index], chat_session):
-        raise HTTPException(status_code=404, detail="未找到可删除的当前聊天流 Prompt")
-
-    del prompts[prompt_index]
-    reply_style_config["chat_prompts"] = prompts
-    save_toml_with_format(config_data, str(config_path))
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        prompts = _chat_prompt_list(config_data)
+        _check_chat_prompt(chat_session, prompts, prompt_index, revision)
+        del prompts[prompt_index]
 
 
-async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int) -> None:
+async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int, revision: Optional[str]) -> None:
     """删除当前聊天流的一条专属 Prompt，并热重载配置。"""
 
-    await asyncio.to_thread(_remove_chat_prompt_rule, chat_session, prompt_index)
+    await asyncio.to_thread(_remove_chat_prompt_rule, chat_session, prompt_index, revision)
     if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
@@ -1787,11 +1726,11 @@ def update_adapter_plugin_policy(
 
 
 @router.delete("/sessions/{session_id}/prompts/{index}")
-async def delete_chat_session_prompt(session_id: str, index: int) -> Dict[str, object]:
+async def delete_chat_session_prompt(session_id: str, index: int, revision: Optional[str] = None) -> Dict[str, object]:
     """删除当前聊天流的一条专属 Prompt。"""
 
     chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
-    await _delete_chat_prompt_rule(chat_session, index)
+    await _delete_chat_prompt_rule(chat_session, index, revision)
     return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
 

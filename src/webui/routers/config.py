@@ -33,6 +33,7 @@ from src.common.paths import resource_path
 from src.common.runtime_loop import run_on_main_loop
 from src.config.config import CONFIG_DIR, MODEL_CONFIG_VERSION, Config, ModelConfig, PROJECT_ROOT, config_manager
 from src.config.config_base import AttributeData, ConfigBase
+from src.config.config_utils import BOT_CONFIG_WRITE_LOCK
 from src.config.shared_settings import shared_settings_path, strip_shared_settings
 from src.config.shared_models import (
     catalog_revision,
@@ -70,7 +71,7 @@ from src.config.official_configs import (
     WebUIConfig,
 )
 from src.webui.config_schema import ConfigSchemaGenerator
-from src.webui.utils.toml_utils import _update_toml_doc, save_toml_with_format
+from src.webui.utils.toml_utils import _update_toml_doc, config_revision, edit_bot_config, save_toml_with_format
 
 logger = get_logger("webui")
 _MODEL_CONFIG_LOCK = Lock()
@@ -1370,6 +1371,17 @@ def get_config_section_schema(section_name: str):
 # ===== 配置读取接口 =====
 
 
+def _section_revisions(document: Dict[str, Any]) -> Dict[str, str]:
+    return {name: config_revision(data) for name, data in document.items()}
+
+
+def _validate_bot_config(document: tomlkit.TOMLDocument) -> None:
+    try:
+        Config.from_dict(AttributeData(), document.unwrap())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"配置数据验证失败: {exc}") from exc
+
+
 @router.get("/bot")
 def get_bot_config():
     """获取麦麦主程序配置"""
@@ -1381,7 +1393,7 @@ def get_bot_config():
         with open(config_path, "r", encoding="utf-8") as f:
             config_data = tomlkit.load(f)
 
-        return {"success": True, "config": config_data}
+        return {"success": True, "config": config_data, "revisions": _section_revisions(config_data)}
     except HTTPException:
         raise
     except Exception as e:
@@ -1538,7 +1550,7 @@ async def activate_model_config_version(version_id: str, request: ModelConfigVer
     """切换当前启用的模型配置文件副本。"""
     active_version = await asyncio.to_thread(_activate_model_config_version, version_id, request)
     if _active_model_config_path() == config_manager.model_config_path.resolve():
-        await run_on_main_loop(config_manager.reload_config(changed_scopes=["model"]))
+        await _reload_model_config_after_save()
     return ModelConfigVersionResponse(version=active_version, message="模型配置副本已切换")
 
 
@@ -1549,22 +1561,20 @@ async def activate_model_config_version(version_id: str, request: ModelConfigVer
 def update_bot_config(config_data: ConfigBody):
     """更新麦麦主程序配置"""
     try:
+        revisions = config_data.pop("_section_revisions", None)
         config_data = _coerce_config_numeric_values(config_data, Config)
         if shared_settings_path() is not None:
             strip_shared_settings(config_data)
 
-        # 验证配置数据
-        try:
-            Config.from_dict(AttributeData(), copy.deepcopy(config_data))
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"配置数据验证失败: {str(e)}") from e
-
-        # 保存配置文件（自动保留注释和格式）
-        config_path = os.path.join(CONFIG_DIR, "bot_config.toml")
-        save_toml_with_format(config_data, config_path)
+        with edit_bot_config(Path(CONFIG_DIR) / "bot_config.toml") as document:
+            if revisions is not None and revisions != _section_revisions(document):
+                raise HTTPException(409, "配置已改变，请刷新后再保存")
+            _update_toml_doc(document, config_data)
+            _validate_bot_config(document)
+            saved_revisions = _section_revisions(document)
 
         logger.info("麦麦主程序配置已更新")
-        return {"success": True, "message": "配置已保存"}
+        return {"success": True, "message": "配置已保存", "revisions": saved_revisions}
     except HTTPException:
         raise
     except Exception as e:
@@ -1594,8 +1604,8 @@ async def update_model_config(config_data: ConfigBody, catalog_revision: str | N
 
 
 @router.post("/bot/section/desktop_pet")
-async def update_desktop_pet_config(section_data: SectionBody):
-    result = await asyncio.to_thread(update_bot_config_section, "desktop_pet", section_data)
+async def update_desktop_pet_config(section_data: SectionBody, revision: str | None = None):
+    result = await asyncio.to_thread(update_bot_config_section, "desktop_pet", section_data, revision)
     if not await run_on_main_loop(
         config_manager.reload_config(changed_scopes=["bot"], skip_if_unchanged=True)
     ):
@@ -1604,8 +1614,8 @@ async def update_desktop_pet_config(section_data: SectionBody):
 
 
 @router.post("/bot/section/emoji")
-async def update_emoji_config(section_data: SectionBody):
-    result = await asyncio.to_thread(update_bot_config_section, "emoji", section_data)
+async def update_emoji_config(section_data: SectionBody, revision: str | None = None):
+    result = await asyncio.to_thread(update_bot_config_section, "emoji", section_data, revision)
     if not await run_on_main_loop(
         config_manager.reload_config(changed_scopes=["bot"], skip_if_unchanged=True)
     ):
@@ -1614,49 +1624,25 @@ async def update_emoji_config(section_data: SectionBody):
 
 
 @router.post("/bot/section/{section_name}")
-def update_bot_config_section(section_name: str, section_data: SectionBody):
+def update_bot_config_section(section_name: str, section_data: SectionBody, revision: str | None = None):
     """更新麦麦主程序配置的指定节（保留注释和格式）"""
     try:
-        # 读取现有配置
-        config_path = os.path.join(CONFIG_DIR, "bot_config.toml")
-        if not os.path.exists(config_path):
-            raise HTTPException(status_code=404, detail="配置文件不存在")
-
-        with open(config_path, "r", encoding="utf-8") as f:
-            config_data = tomlkit.load(f)
-
-        # 更新指定节
-        if section_name not in config_data:
-            raise HTTPException(status_code=404, detail=f"配置节 '{section_name}' 不存在")
-
-        # 使用递归合并保留注释（对于字典类型）
-        # 对于数组类型（如 platforms, aliases），直接替换
-        if isinstance(section_data, list):
-            # 列表直接替换
-            config_data[section_name] = section_data
-        elif isinstance(section_data, dict) and isinstance(config_data[section_name], dict):
-            # 字典递归合并
-            _update_toml_doc(config_data[section_name], section_data)
-        else:
-            # 其他类型直接替换
-            config_data[section_name] = section_data
-
-        # 验证完整配置
-        try:
-            plain_config_data = _coerce_config_numeric_values(_toml_to_plain_dict(config_data), Config)
-            Config.from_dict(AttributeData(), copy.deepcopy(plain_config_data))
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"配置数据验证失败: {str(e)}") from e
-
-        config_data = plain_config_data
+        patch = _coerce_config_numeric_values({section_name: section_data}, Config)
         if shared_settings_path() is not None:
-            strip_shared_settings(config_data)
+            strip_shared_settings(patch)
+        with edit_bot_config(Path(CONFIG_DIR) / "bot_config.toml") as document:
+            if section_name not in document:
+                raise HTTPException(status_code=404, detail=f"配置节 '{section_name}' 不存在")
+            if revision is not None and revision != config_revision(document[section_name]):
+                raise HTTPException(409, f"配置节 '{section_name}' 已改变，请刷新后再保存")
 
-        # 保存配置（格式化数组为多行，保留注释）
-        save_toml_with_format(config_data, config_path)
+            # 字典递归合并，数组（如 platforms、aliases）整项替换。
+            _update_toml_doc(document, patch)
+            _validate_bot_config(document)
+            saved_revision = config_revision(document[section_name])
 
         logger.info(f"配置节 '{section_name}' 已更新（保留注释）")
-        return {"success": True, "message": f"配置节 '{section_name}' 已保存"}
+        return {"success": True, "message": f"配置节 '{section_name}' 已保存", "revision": saved_revision}
     except HTTPException:
         raise
     except Exception as e:
@@ -1678,7 +1664,7 @@ def get_bot_config_raw():
         with open(config_path, "r", encoding="utf-8") as f:
             raw_content = f.read()
 
-        return {"success": True, "content": raw_content}
+        return {"success": True, "content": raw_content, "revision": config_revision(raw_content)}
     except HTTPException:
         raise
     except Exception as e:
@@ -1687,7 +1673,7 @@ def get_bot_config_raw():
 
 
 @router.post("/bot/raw")
-def update_bot_config_raw(raw_content: RawContentBody):
+def update_bot_config_raw(raw_content: RawContentBody, revision: str | None = None):
     """更新麦麦主程序配置（直接保存原始 TOML 内容，会先验证格式）"""
     try:
         # 验证 TOML 格式
@@ -1696,21 +1682,18 @@ def update_bot_config_raw(raw_content: RawContentBody):
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"TOML 格式错误: {str(e)}") from e
 
-        # 验证配置数据结构
-        try:
-            Config.from_dict(AttributeData(), _toml_to_plain_dict(config_data))
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"配置数据验证失败: {str(e)}") from e
-
-        # 保存配置文件
+        _validate_bot_config(config_data)
         config_path = Path(CONFIG_DIR) / "bot_config.toml"
         if shared_settings_path() is not None:
             strip_shared_settings(config_data)
             raw_content = tomlkit.dumps(config_data)
-        write_private(config_path, raw_content)
+        with BOT_CONFIG_WRITE_LOCK:
+            if revision is not None and revision != config_revision(config_path.read_text(encoding="utf-8")):
+                raise HTTPException(409, "配置文件已改变，请刷新后再保存")
+            write_private(config_path, raw_content)
 
         logger.info("麦麦主程序配置已更新（原始模式）")
-        return {"success": True, "message": "配置已保存"}
+        return {"success": True, "message": "配置已保存", "revision": config_revision(raw_content)}
     except HTTPException:
         raise
     except Exception as e:
@@ -1725,9 +1708,9 @@ def get_compat_bot_config_raw():
 
 
 @compat_router.post("/raw")
-def update_compat_bot_config_raw(raw_content: RawContentBody):
+def update_compat_bot_config_raw(raw_content: RawContentBody, revision: str | None = None):
     """兼容旧版 /api/config/raw，写入主程序原始 TOML。"""
-    return update_bot_config_raw(raw_content)
+    return update_bot_config_raw(raw_content, revision)
 
 
 @router.post("/model/section/{section_name}")

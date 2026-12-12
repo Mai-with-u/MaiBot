@@ -235,6 +235,7 @@ vi.mock('smol-toml', async (importOriginal) => {
 
 function baseConfig(): Record<string, unknown> {
   return {
+    _section_revisions: { personality: 'v1' },
     bot: { nickname: '麦麦', qq_account: 12345 },
     personality: { personality: '原始人格' },
     sub_feature: { enabled: true },
@@ -435,6 +436,7 @@ beforeEach(() => {
   // 实际接口返回 { content } 对象，页面从 .content 取原始 TOML
   vi.mocked(configApi.getBotConfigRaw).mockResolvedValue({
     content: 'title = "hello\\nworld"',
+    revision: 'raw-v1',
   } as never)
   vi.mocked(configApi.updateBotConfig).mockResolvedValue({})
   vi.mocked(configApi.updateBotConfigRaw).mockResolvedValue({})
@@ -526,6 +528,7 @@ describe('BotConfigPage 特征化', () => {
 
     await waitFor(() => expect(configApi.updateBotConfig).toHaveBeenCalledTimes(1))
     const savedConfig = vi.mocked(configApi.updateBotConfig).mock.calls[0][0]
+    expect(savedConfig._section_revisions).toEqual({ personality: 'v1' })
     expect(savedConfig.personality).toEqual({
       personality: '原始人格',
       stub_field: 'personality-新值',
@@ -616,7 +619,7 @@ describe('BotConfigPage 特征化', () => {
 
       await user.click(await getSaveMenuItem(user))
       await waitFor(() =>
-        expect(configApi.updateBotConfigRaw).toHaveBeenCalledWith('title = "a\\nb"')
+        expect(configApi.updateBotConfigRaw).toHaveBeenCalledWith('title = "a\\nb"', 'raw-v1')
       )
       expect(toastMock).toHaveBeenCalledWith({ title: '保存成功', description: '配置已保存' })
       // 保存成功后重新加载可视化配置
@@ -677,6 +680,7 @@ describe('BotConfigPage 特征化', () => {
     })
 
     it('表单修改更新分节值，防抖后按分节自动保存', async () => {
+      vi.mocked(configApi.updateBotConfigSection).mockResolvedValueOnce({ revision: 'v2' })
       localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
       const user = userEvent.setup()
       await renderBotPage()
@@ -691,14 +695,21 @@ describe('BotConfigPage 特征化', () => {
       // 2 秒防抖后触发分区自动保存
       await waitFor(
         () =>
-          expect(configApi.updateBotConfigSection).toHaveBeenCalledWith('personality', {
-            personality: '原始人格',
-            stub_field: 'personality-新值',
-          }),
+          expect(configApi.updateBotConfigSection).toHaveBeenCalledWith(
+            'personality',
+            { personality: '原始人格', stub_field: 'personality-新值' },
+            undefined,
+            'v1'
+          ),
         { timeout: 4000 }
       )
-      // 自动保存完成后回到「已保存」状态
-      await getSaveMenuItem(user)
+      await user.keyboard('{Escape}')
+      await user.click(screen.getByText('change-personality-personality'))
+      await user.click(await getSaveMenuItem(user))
+      await waitFor(() => expect(configApi.updateBotConfig).toHaveBeenCalledOnce())
+      expect(vi.mocked(configApi.updateBotConfig).mock.calls[0][0]._section_revisions).toEqual({
+        personality: 'v2',
+      })
     })
 
     it('「高级设置」按钮切换表单的 advancedVisible', async () => {
@@ -1041,6 +1052,7 @@ describe('BotConfigPage 特征化', () => {
       // jsdom textarea 会把 \\r 归一成换行，这里只锁定 tab 与反斜杠
       vi.mocked(configApi.getBotConfigRaw).mockResolvedValue({
         content: 'msg = "a\\tb\\\\e"',
+        revision: 'raw-v2',
       } as never)
       const user = userEvent.setup()
       await renderBotPage()
@@ -1053,7 +1065,7 @@ describe('BotConfigPage 特征化', () => {
       fireEvent.change(editor, { target: { value: 'msg = "z\tb\\e"' } })
       await user.click(await getSaveMenuItem(user))
       await waitFor(() =>
-        expect(configApi.updateBotConfigRaw).toHaveBeenCalledWith('msg = "z\\tb\\\\e"')
+        expect(configApi.updateBotConfigRaw).toHaveBeenCalledWith('msg = "z\\tb\\\\e"', 'raw-v2')
       )
     })
 

@@ -99,6 +99,7 @@ export interface ChatPromptDetail {
   base_prompt_title: string
   base_prompt: string
   chat_prompts: ChatPromptRule[]
+  revision: string
 }
 
 export interface ChatPromptRule {
@@ -285,6 +286,7 @@ interface UpdateLearningPayload {
 
 interface UpdateChatPromptPayload {
   prompt: string
+  revision?: string
 }
 
 interface UpdateAdapterPolicyPayload {
@@ -457,11 +459,13 @@ export async function upsertChatStreamPrompt(
 
 export async function deleteChatStreamPrompt(
   sessionId: string,
-  index: number
+  index: number,
+  revision: string
 ): Promise<ChatStreamDetail> {
   const result = await backendApi.delete<ChatStreamDetailResponse>(
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/prompts/${index}`,
     {
+      query: { revision },
       errorMessage: '删除聊天 Prompt 失败',
     }
   )

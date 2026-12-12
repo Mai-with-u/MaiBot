@@ -177,3 +177,20 @@ async def test_activate_model_config_version_rejects_invalid_version(model_confi
     assert exc_info.value.status_code == 400
     assert "模型配置副本无效" in str(exc_info.value.detail)
     assert model_config_workspace.reload_calls == []
+
+
+@pytest.mark.asyncio
+async def test_activate_model_config_version_reports_reload_failure(model_config_workspace, monkeypatch) -> None:
+    version = config_routes.create_model_config_version(
+        config_routes.ModelConfigVersionCreateRequest(label="备用副本")
+    ).version
+
+    async def fail_reload(changed_scopes):
+        assert changed_scopes == ["model"]
+        return False
+
+    monkeypatch.setattr(config_routes.config_manager, "reload_config", fail_reload)
+    with pytest.raises(config_routes.HTTPException) as caught:
+        await config_routes.activate_model_config_version(version.id, config_routes.ModelConfigVersionSwitchRequest())
+    assert caught.value.status_code == 500
+    assert "热重载失败" in caught.value.detail

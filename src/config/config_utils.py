@@ -1,3 +1,4 @@
+from threading import RLock
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Set, Tuple, Union, get_args, get_origin
 
 from pydantic.fields import FieldInfo
@@ -11,6 +12,9 @@ from src.common.i18n import t
 
 if TYPE_CHECKING:
     from .config_base import AttributeData
+
+# 同一进程的主循环和 WebUI 共用。在线程内覆盖 bot_config.toml 的读、改、校验与原子替换，重载前释放。
+BOT_CONFIG_WRITE_LOCK = RLock()
 
 
 def recursive_parse_item_to_table(

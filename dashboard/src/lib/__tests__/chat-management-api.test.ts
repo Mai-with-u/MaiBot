@@ -248,10 +248,10 @@ describe('upsertChatStreamPrompt', () => {
   it('提供 index 时以 query 指定要更新的 Prompt', async () => {
     putMock.mockResolvedValue({ success: true, detail: detailStub })
 
-    await upsertChatStreamPrompt('s1', { prompt: '简短一点' }, 2)
+    await upsertChatStreamPrompt('s1', { prompt: '简短一点', revision: 'r1' }, 2)
 
     expect(putMock).toHaveBeenCalledWith('/api/chat/sessions/s1/prompts', {
-      body: { prompt: '简短一点' },
+      body: { prompt: '简短一点', revision: 'r1' },
       query: { index: 2 },
       errorMessage: '保存聊天 Prompt 失败',
     })
@@ -268,8 +268,9 @@ describe('deleteChatStreamPrompt', () => {
   it('按 index 拼接删除路径并返回最新详情', async () => {
     deleteMock.mockResolvedValue({ success: true, detail: detailStub })
 
-    await expect(deleteChatStreamPrompt('s1', 3)).resolves.toBe(detailStub)
+    await expect(deleteChatStreamPrompt('s1', 3, 'r2')).resolves.toBe(detailStub)
     expect(deleteMock).toHaveBeenCalledWith('/api/chat/sessions/s1/prompts/3', {
+      query: { revision: 'r2' },
       errorMessage: '删除聊天 Prompt 失败',
     })
   })
@@ -277,7 +278,7 @@ describe('deleteChatStreamPrompt', () => {
   it('后端未返回 detail 时抛出「聊天流详情为空」', async () => {
     deleteMock.mockResolvedValue({ success: true })
 
-    await expect(deleteChatStreamPrompt('s1', 0)).rejects.toThrow('聊天流详情为空')
+    await expect(deleteChatStreamPrompt('s1', 0, 'r2')).rejects.toThrow('聊天流详情为空')
   })
 })
 

@@ -767,7 +767,12 @@ function PromptRuleEditor({
   const { toast } = useToast()
   const [draft, setDraft] = useState(prompt.prompt)
   const saveMutation = useMutation({
-    mutationFn: () => upsertChatStreamPrompt(detail.session_id, { prompt: draft }, prompt.index),
+    mutationFn: () =>
+      upsertChatStreamPrompt(
+        detail.session_id,
+        { prompt: draft, revision: detail.prompts.revision },
+        prompt.index
+      ),
     onSuccess: (nextDetail) => {
       queryClient.setQueryData(['chat-stream-detail', detail.session_id], nextDetail)
       toast({ title: '聊天 Prompt 已保存' })
@@ -781,7 +786,8 @@ function PromptRuleEditor({
     },
   })
   const deleteMutation = useMutation({
-    mutationFn: () => deleteChatStreamPrompt(detail.session_id, prompt.index),
+    mutationFn: () =>
+      deleteChatStreamPrompt(detail.session_id, prompt.index, detail.prompts.revision),
     onSuccess: (nextDetail) => {
       queryClient.setQueryData(['chat-stream-detail', detail.session_id], nextDetail)
       toast({ title: '聊天 Prompt 已删除' })

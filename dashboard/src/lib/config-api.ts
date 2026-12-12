@@ -19,6 +19,14 @@ const configDataCache = new Map<
 >()
 const CONFIG_DATA_CACHE_TTL = 30_000
 
+export type BotConfigData = Record<string, unknown> & {
+  _section_revisions?: Record<string, string>
+}
+type BotSaveResult = Record<string, unknown> & {
+  revision?: string
+  revisions?: Record<string, string>
+}
+
 function unwrapConfigResponse(data: unknown): Record<string, unknown> {
   if (
     data &&
@@ -27,7 +35,8 @@ function unwrapConfigResponse(data: unknown): Record<string, unknown> {
     (data as Record<string, unknown>).config &&
     typeof (data as Record<string, unknown>).config === 'object'
   ) {
-    return (data as { config: Record<string, unknown> }).config
+    const { config } = data as { config: Record<string, unknown> }
+    return 'revisions' in data ? { ...config, _section_revisions: data.revisions } : config
   }
 
   if (data && typeof data === 'object') {
@@ -117,7 +126,7 @@ export async function getConfigSectionSchema(sectionName: string): Promise<Confi
 /**
  * 获取麦麦主程序配置数据
  */
-export async function getBotConfig(): Promise<Record<string, unknown>> {
+export async function getBotConfig(): Promise<BotConfigData> {
   const data = await backendApi.get<unknown>(`${API_BASE}/bot`, {
     cache: 'no-store',
     errorMessage: '获取配置失败',
@@ -126,7 +135,8 @@ export async function getBotConfig(): Promise<Record<string, unknown>> {
 }
 
 /** Cached config data for lightweight status summaries. */
-export async function getBotConfigCached(): Promise<Record<string, unknown>> {
+export async function getBotConfigCached(refresh = false): Promise<BotConfigData> {
+  if (refresh) invalidateConfigDataCache('bot')
   return getCachedConfigData('bot', `${API_BASE}/bot`)
 }
 
@@ -149,10 +159,8 @@ export async function getModelConfigCached(): Promise<Record<string, unknown>> {
 /**
  * 更新麦麦主程序配置
  */
-export async function updateBotConfig(
-  config: Record<string, unknown>
-): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(`${API_BASE}/bot`, {
+export async function updateBotConfig(config: Record<string, unknown>): Promise<BotSaveResult> {
+  const result = await backendApi.post<BotSaveResult>(`${API_BASE}/bot`, {
     body: config,
     errorMessage: '更新配置失败',
   })
@@ -164,8 +172,8 @@ export async function updateBotConfig(
 /**
  * 获取麦麦主程序配置的原始 TOML 内容
  */
-export async function getBotConfigRaw(): Promise<string> {
-  return backendApi.get<string>(`${API_BASE}/bot/raw`, {
+export async function getBotConfigRaw(): Promise<{ content: string; revision: string }> {
+  return backendApi.get(`${API_BASE}/bot/raw`, {
     cache: 'no-store',
     errorMessage: '获取原始配置失败',
   })
@@ -174,8 +182,12 @@ export async function getBotConfigRaw(): Promise<string> {
 /**
  * 更新麦麦主程序配置（原始 TOML 内容）
  */
-export async function updateBotConfigRaw(rawContent: string): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(`${API_BASE}/bot/raw`, {
+export async function updateBotConfigRaw(
+  rawContent: string,
+  revision?: string
+): Promise<BotSaveResult> {
+  const result = await backendApi.post<BotSaveResult>(`${API_BASE}/bot/raw`, {
+    query: { revision },
     body: { raw_content: rawContent },
     errorMessage: '更新配置失败',
   })
@@ -297,15 +309,14 @@ export async function deleteModelConfigVersion(versionId: string): Promise<void>
 export async function updateBotConfigSection(
   sectionName: string,
   sectionData: unknown,
-  errorMessage = '更新配置失败'
-): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(
-    `${API_BASE}/bot/section/${sectionName}`,
-    {
-      body: sectionData,
-      errorMessage,
-    }
-  )
+  errorMessage = '更新配置失败',
+  revision?: string
+): Promise<BotSaveResult> {
+  const result = await backendApi.post<BotSaveResult>(`${API_BASE}/bot/section/${sectionName}`, {
+    body: sectionData,
+    query: revision ? { revision } : undefined,
+    errorMessage,
+  })
   invalidateConfigDataCache('bot')
   notifyBotConfigUpdated()
   return result
@@ -495,10 +506,7 @@ export function previewSpeech(
 }
 
 export type ThinkingProbeMode =
-  | 'thinking_type'
-  | 'enable_thinking'
-  | 'reasoning_effort_nested'
-  | 'reasoning_effort'
+  'thinking_type' | 'enable_thinking' | 'reasoning_effort_nested' | 'reasoning_effort'
 
 export interface ThinkingProbeResult {
   status: 'matched' | 'inconclusive'
