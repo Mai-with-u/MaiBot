@@ -2,7 +2,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Deque, Dict, Iterable, Literal, Optional, Sequence, Set
+from typing import Any, Deque, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
 
 import asyncio
 import hashlib
@@ -36,6 +36,7 @@ install(extra_lines=3)
 
 PROJECT_ROOT = get_instance_root()
 DATA_DIR = PROJECT_ROOT / "data"
+EmojiDescription = Tuple[str, List[str]]
 EmojiRegisterStatus = Literal["registered", "skipped", "failed"]
 EMOJI_DIR = DATA_DIR / "emoji"  # 表情包存储目录
 MAX_EMOJI_FOR_PROMPT = 20  # 最大允许的表情包描述数量于图片替换的 prompt 中
@@ -206,17 +207,6 @@ def _resolve_existing_emoji_path(raw_path: str | Path | None) -> Optional[Path]:
     return record_path
 
 
-def _is_vlm_task_configured() -> bool:
-    """判断是否配置了可用于表情包识别和审核的视觉模型任务。"""
-
-    try:
-        vlm_models = config_manager.get_model_config().model_task_config.vlm.model_list
-        return any(str(model_name).strip() for model_name in vlm_models)
-    except Exception as exc:
-        logger.warning(f"读取 VLM 模型配置失败，跳过表情包识别和审核: {exc}")
-        return False
-
-
 def _get_max_collected_emoji_bytes() -> int:
     """获取收集表情包的最大字节数；配置为 0 时不限制。"""
 
@@ -255,7 +245,7 @@ class EmojiManager:
         # 按成功发送顺序记录；重复发送也占一次，最近一次使用重新开始冷却。
         self.recent_emoji_hashes: Deque[str] = deque(maxlen=RECENT_EMOJI_WINDOW)
         self._maintenance_wakeup_event: asyncio.Event = asyncio.Event()
-        self._pending_description_tasks: dict[str, asyncio.Task[None]] = {}
+        self._pending_description_tasks: Dict[str, asyncio.Task[Optional[EmojiDescription]]] = {}
         self._emoji_save_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._reload_callback_registered: bool = False
 
@@ -306,7 +296,7 @@ class EmojiManager:
         emoji_hash: Optional[str] = None,
         session_id: str = "",
         wait_for_build: bool = True,
-    ) -> Optional[tuple[str, list[str]]]:
+    ) -> Optional[EmojiDescription]:
         """
         根据表情包哈希获取表情包描述和情感列表的封装方法
 
@@ -356,17 +346,14 @@ class EmojiManager:
         if hook_result.aborted:
             logger.info(f"插件跳过聊天表情缓存: {emoji_hash} {HookAbortedError(hook_result)}")
             return None
-        if not _is_vlm_task_configured():
-            await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
+        saved_emoji = await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
+        if not config_manager.is_vlm_task_configured():
             logger.info("未配置 VLM 模型，跳过表情包识别、打标签和审核")
             return None
         if not wait_for_build:
-            await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
-            self._schedule_description_build(emoji_hash, emoji_bytes, session_id=session_id)
+            self._schedule_description_build(saved_emoji, session_id=session_id)
             return None
-
-        # 找不到尝试构建
-        return await self._build_and_cache_emoji_description(emoji_hash, emoji_bytes, session_id=session_id)
+        return await self._build_and_cache_emoji_description(saved_emoji, session_id=session_id)
 
     async def ensure_emoji_saved(
         self,
@@ -450,90 +437,44 @@ class EmojiManager:
         emoji.image_bytes = None
         return emoji
 
-    def _schedule_description_build(self, emoji_hash: str, emoji_bytes: bytes, *, session_id: str = "") -> None:
-        """调度表情包描述后台构建任务。
-
-        Args:
-            emoji_hash: 表情包哈希值。
-            emoji_bytes: 表情包字节数据。
-        """
-        if not _is_vlm_task_configured():
-            logger.info("未配置 VLM 模型，跳过表情包后台识别任务")
-            return
-
+    def _schedule_description_build(self, emoji: MaiEmoji, *, session_id: str) -> None:
+        """按哈希合并后台识别任务，复用已缓存的表情包。"""
+        emoji_hash = emoji.file_hash
         if emoji_hash in self._pending_description_tasks:
             return
 
-        task = asyncio.create_task(self._build_description_in_background(emoji_hash, emoji_bytes, session_id=session_id))
+        task = asyncio.create_task(self._build_and_cache_emoji_description(emoji, session_id=session_id))
         self._pending_description_tasks[emoji_hash] = task
         task.add_done_callback(lambda finished_task: self._finalize_description_build(emoji_hash, finished_task))
 
-    async def _build_description_in_background(
-        self,
-        emoji_hash: str,
-        emoji_bytes: bytes,
-        *,
-        session_id: str = "",
-    ) -> None:
-        """在后台构建并缓存表情包描述。
-
-        Args:
-            emoji_hash: 表情包哈希值。
-            emoji_bytes: 表情包字节数据。
-        """
-        try:
-            logger.debug(f"表情包描述后台构建已开始，哈希值: {emoji_hash}")
-            await self._build_and_cache_emoji_description(emoji_hash, emoji_bytes, session_id=session_id)
-            logger.debug(f"表情包描述后台构建完成，哈希值: {emoji_hash}")
-        except Exception as exc:
-            logger.warning(f"表情包描述后台构建失败，哈希值: {emoji_hash}，错误: {exc}")
-
-    def _finalize_description_build(self, emoji_hash: str, task: asyncio.Task[None]) -> None:
-        """回收表情包描述后台构建任务。
-
-        Args:
-            emoji_hash: 表情包哈希值。
-            task: 已完成的后台任务。
-        """
-        self._pending_description_tasks.pop(emoji_hash, None)
+    def _finalize_description_build(self, emoji_hash: str, task: asyncio.Task[Optional[EmojiDescription]]) -> None:
+        """回收表情包描述后台构建任务。"""
+        del self._pending_description_tasks[emoji_hash]
+        if task.cancelled():
+            return
         try:
             task.result()
-        except Exception as exc:
-            logger.debug(f"表情包描述后台任务结束时捕获异常，哈希值: {emoji_hash}，错误: {exc}")
+        except Exception:
+            logger.exception("表情包描述后台构建失败，哈希值: %s", emoji_hash)
 
     async def _build_and_cache_emoji_description(
-        self,
-        emoji_hash: str,
-        emoji_bytes: bytes,
-        *,
-        session_id: str = "",
-    ) -> Optional[tuple[str, list[str]]]:
-        """构建并缓存表情包描述（返回标签化结果，不再走额外识别流程）。"""
-        # logger.info(f"Start building cached emoji description, hash={emoji_hash}")
-        new_emoji = await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
-
-        success_desc, new_emoji = await self.build_emoji_description(new_emoji, session_id=session_id)
-        if not success_desc:
-            logger.error("Build emoji description failed")
+        self, emoji: MaiEmoji, *, session_id: str
+    ) -> Optional[EmojiDescription]:
+        """构建并缓存表情包描述和情绪标签。"""
+        success, emoji = await self.build_emoji_description(emoji, session_id=session_id)
+        if not success:
             return None
+        await asyncio.to_thread(self._persist_cached_emoji_description, emoji)
+        return emoji.description, emoji.emotion
 
-        # 情绪标签已在 build_emoji_description 内一次性生成，这里仅做兼容性兜底处理
-        await asyncio.to_thread(self._persist_cached_emoji_description, new_emoji)
-        return new_emoji.description, _get_emoji_emotions(new_emoji)
-
-    def _persist_cached_emoji_description(self, new_emoji: MaiEmoji) -> None:
+    def _persist_cached_emoji_description(self, emoji: MaiEmoji) -> None:
         with get_db_session() as session:
-            try:
-                statement = select(Images).filter_by(
-                    image_hash=new_emoji.file_hash, image_type=ImageType.EMOJI,
-                ).limit(1)
-                if image_record := session.exec(statement).first():
-                    image_record.full_path = serialize_stored_image_path(new_emoji.full_path)
-                    image_record.description = new_emoji.description
-                    image_record.mark_file_present()
-                    session.add(image_record)
-            except Exception as exc:
-                logger.error(f"Update cached emoji description failed: {exc}")
+            statement = select(Images).filter_by(image_hash=emoji.file_hash, image_type=ImageType.EMOJI).limit(1)
+            if image_record := session.exec(statement).first():
+                image_record.full_path = serialize_stored_image_path(emoji.full_path)
+                image_record.description = emoji.description
+                image_record.mark_file_present()
+                session.add(image_record)
 
     def load_emojis_from_db(self) -> None:
 
@@ -1037,7 +978,7 @@ class EmojiManager:
         """注册前审核表情包内容，审核关闭时直接通过。"""
         if not global_config.emoji.content_filtration:
             return True
-        if not _is_vlm_task_configured():
+        if not config_manager.is_vlm_task_configured():
             logger.warning(f"[表情包审查] 已启用内容过滤但未配置 VLM 模型，拒绝注册: {target_emoji.file_name}")
             return False
 
@@ -1074,7 +1015,7 @@ class EmojiManager:
         Returns:
             return (Tuple[bool, MaiEmoji]): 返回是否成功构建描述，及表情包对象
         """
-        if not _is_vlm_task_configured():
+        if not config_manager.is_vlm_task_configured():
             logger.info(
                 f"[构建描述] 未配置 VLM 模型，跳过表情包识别和打标签: {target_emoji.file_name}"
             )

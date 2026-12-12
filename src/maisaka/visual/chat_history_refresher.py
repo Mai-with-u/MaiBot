@@ -129,7 +129,7 @@ def _signal_image_recognition_waiters() -> None:
 def has_pending_image_recognition(chat_history: list[LLMContextMessage]) -> bool:
     """判断历史中是否仍有可等待的图片识别任务。"""
 
-    if not _is_vlm_task_configured():
+    if not config_manager.is_vlm_task_configured():
         return False
 
     image_components = _collect_history_image_components(chat_history)
@@ -152,7 +152,7 @@ def log_pending_image_recognition_before_text_planner(
 ) -> int:
     """记录非多模态 planner 开始前仍在等待识别的图片数量。"""
 
-    if not _is_vlm_task_configured():
+    if not config_manager.is_vlm_task_configured():
         return 0
 
     image_components = [
@@ -220,7 +220,7 @@ def register_monitor_image_placeholder_refresh(
 
     if not image_hash or runtime is None or not str(message_id or "").strip() or not session_id:
         return
-    if not _is_vlm_task_configured():
+    if not config_manager.is_vlm_task_configured():
         return
     _prune_monitor_image_refreshers()
     message_ref: Optional[weakref.ReferenceType[Any]] = None
@@ -282,15 +282,6 @@ def _prune_monitor_image_refreshers() -> None:
             stale_hashes.append(image_hash)
     for image_hash in stale_hashes:
         del _MONITOR_PENDING_IMAGE_REFRESHERS[image_hash]
-
-
-def _is_vlm_task_configured() -> bool:
-    try:
-        vlm_models = config_manager.get_model_config().model_task_config.vlm.model_list
-        return any(str(model_name).strip() for model_name in vlm_models)
-    except Exception as exc:
-        logger.warning(f"读取 VLM 模型配置失败，跳过图片识别等待: {exc}")
-        return False
 
 
 def _collect_history_image_components(chat_history: list[LLMContextMessage]) -> list[ImageComponent]:

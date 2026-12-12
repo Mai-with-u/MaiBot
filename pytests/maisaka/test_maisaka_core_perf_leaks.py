@@ -103,7 +103,7 @@ def test_monitor_refresher_is_weak_and_stop_evicts_heuristic_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "src.maisaka.visual.chat_history_refresher._is_vlm_task_configured",
+        "src.config.config.config_manager.is_vlm_task_configured",
         lambda: True,
     )
     session_id = "perf-w2-weakref-session"

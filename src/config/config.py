@@ -255,16 +255,15 @@ class ConfigManager:
         if global_updated or model_updated:
             logger.info("配置已自动升级，将继续使用更新后的配置启动")
         self._config_file_fingerprints = {"bot": bot_fingerprint, "model": model_fingerprint}
-        self._warn_if_vlm_not_configured(self.model_config)
+        if not self.is_vlm_task_configured():
+            logger.warning(self.VLM_NOT_CONFIGURED_WARNING)
         for warning in model_config_warnings(self.model_config.model_dump()):
             logger.warning(f"模型配置：{warning}")
         logger.info(t("config.loaded"))
 
-    @classmethod
-    def _warn_if_vlm_not_configured(cls, model_config: ModelConfig) -> None:
-        if any(model_name.strip() for model_name in model_config.model_task_config.vlm.model_list):
-            return
-        logger.warning(cls.VLM_NOT_CONFIGURED_WARNING)
+    def is_vlm_task_configured(self) -> bool:
+        """判断当前视觉识别任务是否配置了模型。"""
+        return any(name.strip() for name in self.get_model_config().model_task_config.vlm.model_list)
 
     def load_global_config(self) -> Config:
         config, updated = load_config_from_file(Config, self.bot_config_path, CONFIG_VERSION)

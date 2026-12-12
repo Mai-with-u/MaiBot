@@ -104,7 +104,7 @@ async def test_focus_group_waits_and_refreshes_image_placeholder_before_planner(
         image_hash: _ImageRecordView(description="", vlm_processed=False, no_file_flag=False)
     }
 
-    monkeypatch.setattr(refresher_module, "_is_vlm_task_configured", lambda: True)
+    monkeypatch.setattr(refresher_module.config_manager, "is_vlm_task_configured", lambda: True)
     monkeypatch.setattr(
         refresher_module,
         "_load_image_record_views",

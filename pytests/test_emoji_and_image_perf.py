@@ -209,7 +209,7 @@ async def test_image_builds_limit_vlm_and_drop_saved_bytes(monkeypatch, tmp_path
     payload = _png_bytes((9, 8, 7))
     manager = image_module.image_manager
     monkeypatch.setattr(image_module, "IMAGE_DIR", tmp_path)
-    monkeypatch.setattr(image_module, "_is_vlm_task_configured", lambda: True)
+    monkeypatch.setattr(image_module.config_manager, "is_vlm_task_configured", lambda: True)
     monkeypatch.setattr(manager, "get_image_from_db", lambda _image_hash: None)
     monkeypatch.setattr(manager, "update_image_description", lambda _image: True)
     monkeypatch.setattr(image_module.prompt_manager, "get_prompt", lambda _name: SimpleNamespace())

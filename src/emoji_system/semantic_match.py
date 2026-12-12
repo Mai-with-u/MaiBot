@@ -24,7 +24,7 @@ from src.common.runtime_loop import get_main_loop
 from src.config.config import config_manager
 from src.services.embedding_service import EmbeddingServiceClient, resolve_embedding_model_fingerprint
 
-from .emoji_manager import RECENT_EMOJI_WINDOW, _is_vlm_task_configured, emoji_manager
+from .emoji_manager import RECENT_EMOJI_WINDOW, emoji_manager
 
 logger = get_logger("emoji_semantic_index")
 _index_path = get_instance_root() / "data" / "emoji_semantic_index.sqlite3"
@@ -433,7 +433,7 @@ def save_emoji_tags(emoji_hash: str, tags: EmojiTags, *, overwrite: bool = True)
 
 async def _index_emoji(emoji: MaiEmoji, config_key: Optional[str]) -> None:
     tags = await asyncio.to_thread(get_emoji_tags, emoji.file_hash)
-    if tags is None and _is_vlm_task_configured():
+    if tags is None and config_manager.is_vlm_task_configured():
         async with _tag_lock:
             tags = await asyncio.to_thread(get_emoji_tags, emoji.file_hash)
             if tags is None:
@@ -498,7 +498,7 @@ def schedule_emoji_index(emoji_hash: str) -> None:
             logger.warning(f"表情包索引计算失败，下次维护时重试: hash={emoji_hash}", exc_info=True)
 
     def start() -> None:
-        if emoji_hash in _pending or not (_is_vlm_task_configured() or _config_key()):
+        if emoji_hash in _pending or not (config_manager.is_vlm_task_configured() or _config_key()):
             return
         task = asyncio.create_task(index_registered())
         _pending[emoji_hash] = task
@@ -515,7 +515,7 @@ async def backfill_emoji_index() -> None:
     global _backfill_cursor
     config_key = _config_key()
     _note_config_key(config_key)
-    can_tag = _is_vlm_task_configured()
+    can_tag = config_manager.is_vlm_task_configured()
     if not can_tag and not config_key:
         return
     tags_by_hash = await asyncio.to_thread(_read_tags)

@@ -36,17 +36,6 @@ def _ensure_image_dir_exists() -> None:
     IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _is_vlm_task_configured() -> bool:
-    """判断是否配置了可用于图片识别的视觉模型任务。"""
-
-    try:
-        vlm_models = config_manager.get_model_config().model_task_config.vlm.model_list
-        return any(str(model_name).strip() for model_name in vlm_models)
-    except Exception as exc:
-        logger.warning(f"读取 VLM 模型配置失败，跳过图片识别: {exc}")
-        return False
-
-
 vlm = LLMServiceClient(task_name="vlm", request_type="image")
 
 
@@ -154,7 +143,7 @@ class ImageManager:
         if saved_image is None:
             logger.warning("图片哈希值未找到，且未提供图片字节数据，返回无描述")
             return ""
-        if not _is_vlm_task_configured():
+        if not config_manager.is_vlm_task_configured():
             logger.info("未配置 VLM 模型，跳过图片识别")
             return ""
         if not wait_for_build:
@@ -177,10 +166,6 @@ class ImageManager:
             image_hash: 图片哈希值。
             file_path: 已落盘的图片路径。后台任务拿到 VLM 槽位后才读盘。
         """
-        if not _is_vlm_task_configured():
-            logger.info("未配置 VLM 模型，跳过图片后台识别任务")
-            return
-
         if image_hash in self._pending_description_tasks:
             return
 
@@ -450,7 +435,7 @@ class ImageManager:
             await mai_image.calculate_hash_format()
         if mai_image.vlm_processed and mai_image.description:
             return mai_image
-        if not _is_vlm_task_configured():
+        if not config_manager.is_vlm_task_configured():
             logger.info(f"未配置 VLM 模型，跳过图片识别: {mai_image.file_hash}")
             return mai_image
 
@@ -529,7 +514,7 @@ class ImageManager:
 
     async def describe_image(self, image_bytes: bytes, image_format: str, *, prompt_suffix: str = "") -> str:
         """生成描述，不读取或写入聊天图片缓存。"""
-        if not _is_vlm_task_configured():
+        if not config_manager.is_vlm_task_configured():
             raise ImageDescriptionNotConfiguredError("未配置 VLM 图片识别模型")
         async with self._vlm_semaphore:
             return await self._describe_image_unlocked(image_bytes, image_format, prompt_suffix=prompt_suffix)

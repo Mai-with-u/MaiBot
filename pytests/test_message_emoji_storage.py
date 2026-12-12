@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -48,7 +48,6 @@ def cache_hook(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     manager = emoji_module.emoji_manager
     monkeypatch.setattr(manager, "_emoji_by_hash", {})
     monkeypatch.setattr(manager, "_read_emoji_description_record", lambda key: None)
-    monkeypatch.setattr(emoji_module, "_is_vlm_task_configured", lambda: False)
     hook = AsyncMock(return_value=HookDispatchResult(hook_name="emoji.receive.before_cache"))
     monkeypatch.setattr(emoji_module, "_get_runtime_manager", lambda: SimpleNamespace(invoke_hook=hook))
     return hook
@@ -97,6 +96,15 @@ async def test_cache_lookup_failure_does_not_start_a_new_write(
 
 
 @pytest.mark.asyncio
+async def test_emoji_config_read_error_is_not_an_empty_model_list(
+    monkeypatch: pytest.MonkeyPatch, cached_file: MaiEmoji
+) -> None:
+    monkeypatch.setattr(emoji_module.config_manager, "get_model_config", Mock(side_effect=RuntimeError("配置未初始化")))
+    with pytest.raises(RuntimeError, match="配置未初始化"):
+        await emoji_module.emoji_manager.build_emoji_description(cached_file)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("policy", ["oversize", "aborted", "no_model", "background", "recognition_failed", "pending"])
 async def test_emoji_placeholder_obeys_cache_and_recognition_policy(
     monkeypatch: pytest.MonkeyPatch, cache_hook: AsyncMock, policy: str, cached_file: MaiEmoji
@@ -105,23 +113,58 @@ async def test_emoji_placeholder_obeys_cache_and_recognition_policy(
     if policy == "pending":
         monkeypatch.setattr(manager, "_read_emoji_description_record", lambda key: ("", False, True))
     monkeypatch.setattr(emoji_module, "_is_collected_emoji_size_allowed", lambda size: policy != "oversize")
-    monkeypatch.setattr(emoji_module, "_is_vlm_task_configured", lambda: policy != "no_model")
+    vlm = emoji_module.config_manager.get_model_config().model_task_config.vlm
+    monkeypatch.setattr(vlm, "model_list", [] if policy == "no_model" else ["test"])
     cache_hook.return_value.aborted = policy == "aborted"
     save = AsyncMock(return_value=cached_file)
-    schedule = Mock()
+    build = AsyncMock(return_value=(False, cached_file))
     monkeypatch.setattr(manager, "ensure_emoji_saved", save)
-    monkeypatch.setattr(manager, "_schedule_description_build", schedule)
-    monkeypatch.setattr(manager, "build_emoji_description", AsyncMock(return_value=(False, cached_file)))
+    monkeypatch.setattr(manager, "_pending_description_tasks", {})
+    monkeypatch.setattr(manager, "build_emoji_description", build)
     emoji = EmojiComponent(binary_data=b"original")
+    cached_file.file_hash = emoji.binary_hash
     message = _message(emoji)
 
     await message.process(enable_heavy_media_analysis=policy == "recognition_failed")
+    await asyncio.gather(*manager._pending_description_tasks.values())
 
     assert message.processed_plain_text == "正文 [表情包]"
     assert not emoji.binary_data
     assert save.await_count == (0 if policy in ("oversize", "aborted", "pending") else 1)
     assert cache_hook.await_count == (0 if policy in ("oversize", "pending") else 1)
-    assert schedule.call_count == (1 if policy == "background" else 0)
+    if policy in ("background", "recognition_failed"):
+        build.assert_awaited_once_with(cached_file, session_id=message.session_id)
+    else:
+        build.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_description_write_error_propagates_or_logs_once_per_pending_hash(
+    monkeypatch: pytest.MonkeyPatch, cached_file: MaiEmoji
+) -> None:
+    manager = emoji_module.emoji_manager
+    cached_file.file_hash = "same-hash"
+    build = AsyncMock(return_value=(True, cached_file))
+    session = Mock()
+    session.exec.side_effect = RuntimeError("db offline")
+    failure = Mock()
+    monkeypatch.setattr(manager, "build_emoji_description", build)
+    monkeypatch.setattr(manager, "_pending_description_tasks", {})
+    monkeypatch.setattr(emoji_module, "get_db_session", lambda: nullcontext(session))
+    monkeypatch.setattr(emoji_module.logger, "exception", failure)
+
+    with pytest.raises(RuntimeError, match="db offline"):
+        await manager._build_and_cache_emoji_description(cached_file, session_id="sync")
+    failure.assert_not_called()
+
+    build.reset_mock()
+    manager._schedule_description_build(cached_file, session_id="first")
+    manager._schedule_description_build(cached_file, session_id="second")
+    with pytest.raises(RuntimeError, match="db offline"):
+        await manager._pending_description_tasks[cached_file.file_hash]
+    build.assert_awaited_once_with(cached_file, session_id="first")
+    failure.assert_called_once()
+    assert not manager._pending_description_tasks
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,7 @@ import pytest
 from src.desktop_pet import service as pet_module
 from src.desktop_pet.screen import DesktopScreenshot
 from src.desktop_pet.service import DesktopPetService
+from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
 
 
 SHOT = DesktopScreenshot(b"test-png", "2026-11-26T12:00:00+00:00", 320, 180, "screen-hash")
@@ -223,7 +224,7 @@ async def test_private_screen_caption_uses_vlm_without_image_storage_or_failure_
     from src.prompt.prompt_manager import prompt_manager
 
     operation = AsyncMock(return_value=SimpleNamespace(response=f" {MARKER} "))
-    monkeypatch.setattr(image_module, "_is_vlm_task_configured", lambda: True)
+    monkeypatch.setattr(image_module.config_manager, "is_vlm_task_configured", lambda: True)
     monkeypatch.setattr(image_module.vlm, "generate_response_for_image", operation)
     monkeypatch.setattr(prompt_manager, "get_prompt", Mock(return_value="caption"))
     monkeypatch.setattr(prompt_manager, "render_prompt", AsyncMock(return_value="caption"))
@@ -302,13 +303,14 @@ async def test_planner_consumes_private_observation_without_preview_or_hook_payl
         snapshot = SimpleNamespace(copy_with=lambda **changes: SimpleNamespace(**changes), context_items=items)
         return LLMResponseResult(request_snapshot=cast(ResponseRequest, snapshot))
 
-    async def hook(name, **kwargs):
+    async def hook(name: str, **kwargs) -> HookDispatchResult:
         assert MARKER not in repr(kwargs)
-        return SimpleNamespace(kwargs=kwargs)
+        return HookDispatchResult(hook_name=name, kwargs=kwargs)
 
     service = chat_loop_service.MaisakaChatLoopService(session_id="owner-test", is_group_chat=False)
     monkeypatch.setattr(service, "_resolve_enable_visual_message", lambda _: visual)
-    monkeypatch.setattr(service, "_get_runtime_manager", lambda: SimpleNamespace(invoke_hook=hook))
+    runtime = SimpleNamespace(has_hook_handlers=lambda _: True, invoke_hook=hook)
+    monkeypatch.setattr(service, "_get_runtime_manager", lambda: runtime)
     monkeypatch.setattr(
         service, "_get_llm_chat_client", lambda _: SimpleNamespace(generate_response_with_context=model)
     )
