@@ -66,6 +66,8 @@ interface AdapterHostPolicyPanelProps {
   pluginId: string
   /** 账号与分组操作工具栏的挂载点（页签同一行）；未提供时渲染在面板顶部 */
   toolbarContainer?: HTMLElement | null
+  /** 停止编辑后的自动保存防抖时长（毫秒），默认沿用 AUTOSAVE_DELAY_MS */
+  autosaveDelayMs?: number
 }
 
 interface AdapterHostPolicyEditorProps {
@@ -631,6 +633,7 @@ function AdapterHostPolicyEditor({
 export function AdapterHostPolicyPanel({
   pluginId,
   toolbarContainer,
+  autosaveDelayMs = AUTOSAVE_DELAY_MS,
 }: AdapterHostPolicyPanelProps) {
   const queryClient = useQueryClient()
   const { toast } = useToast()
@@ -714,7 +717,7 @@ export function AdapterHostPolicyPanel({
       autosaveTimerRef.current = null
       pendingSaveRef.current = null
       mutate(policy)
-    }, AUTOSAVE_DELAY_MS)
+    }, autosaveDelayMs)
     autosaveTimerRef.current = timer
     return () => {
       window.clearTimeout(timer)
@@ -722,7 +725,14 @@ export function AdapterHostPolicyPanel({
         autosaveTimerRef.current = null
       }
     }
-  }, [policy, hasUnsavedChanges, hasActiveIdentity, saveMutation.isPending, mutate])
+  }, [
+    policy,
+    hasUnsavedChanges,
+    hasActiveIdentity,
+    saveMutation.isPending,
+    mutate,
+    autosaveDelayMs,
+  ])
 
   // 切换页签会卸载面板；立即提交尚在防抖期的最新草稿，避免编辑丢失
   useEffect(

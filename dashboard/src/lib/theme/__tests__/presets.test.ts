@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * theme/presets 单元测试：验证内置主题预设与查询工具。
  */

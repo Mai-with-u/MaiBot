@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it, vi } from 'vitest'
 import { invokePluginWebUI } from '@/lib/plugin-webui'
 import { invokeQQWebUI } from '@/lib/qq-webui'

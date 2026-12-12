@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * theme/sanitizer 单元测试：验证 CSS 危险模式过滤与安全检查。
  *

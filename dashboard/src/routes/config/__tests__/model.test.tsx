@@ -415,8 +415,8 @@ beforeEach(() => {
 
 async function renderModelPage() {
   render(<ModelConfigPage />)
-  // 等待初始加载完成（任意一个 tab 出现）
-  await screen.findByRole('tab', { name: /^模型库/ })
+  // 等待初始加载完成（任意一个 tab 出现；深链打开抽屉时 Radix Dialog 会将背景 tab 标为 aria-hidden）
+  await screen.findByRole('tab', { name: /^模型库/, hidden: true })
 }
 
 async function openConfigurationTab(user: ReturnType<typeof userEvent.setup>) {

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * AppearanceTab 特征化测试
  *

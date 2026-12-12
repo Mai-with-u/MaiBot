@@ -249,7 +249,7 @@ describe('SearchDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'search.aiSearch' }))
     expect(await screen.findByText('5 → 8')).toBeInTheDocument()
     expect(screen.getByText('配置已保存')).toBeInTheDocument()
-    expect(screen.getAllByText('答案生成失败').length).toBeGreaterThan(0)
+    expect((await screen.findAllByText('答案生成失败')).length).toBeGreaterThan(0)
   })
 
   it('独立答疑区只保留最新计划，并合并重复加载的技能', async () => {
