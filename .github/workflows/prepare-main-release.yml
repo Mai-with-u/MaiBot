@@ -280,6 +280,7 @@ jobs:
           version = "${WEBUI_VERSION}"
           description = "MaiBot WebUI static assets"
           readme = "README.md"
+          license = "GPL-3.0-only"
           requires-python = ">=3.10"
 
           [build-system]
