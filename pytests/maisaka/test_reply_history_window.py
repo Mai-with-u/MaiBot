@@ -71,7 +71,7 @@ async def test_full_reply_window_grows_by_appending(rows: List[SessionMessage], 
     for expected in [*range(retained, limit + 1), retained]:
         i = len(rows)
         rows.append(_message(i))
-        history = await runtime.build_reply_history()
+        history = await runtime.build_reply_history(target_message_ids={str(i - 1), str(i)})
         assert _originals(history) == rows[-expected:]
         items = generator._build_request_messages(
             history, rows[-1], "", reply_requirements=f"本轮要求#{i}", prompt_profile="reply"
@@ -89,16 +89,25 @@ async def test_reply_window_keeps_target_and_rereads_edits_and_clear(rows: List[
     rows.extend(_message(i) for i in range(30))
     await runtime.build_reply_history()
     rows.append(_message(30))
-    history = await runtime.build_reply_history(target_message_id="2")
+    history = await runtime.build_reply_history(target_message_ids={"30", "2"})
     assert _originals(history) == rows[2:]
     rows[2].raw_message = MessageSequence([TextComponent("修订后的内容")])
     assert "修订后的内容" in (await runtime.build_reply_history())[0].processed_plain_text
     mark_clear_context_command(rows[-1])
-    assert await runtime.build_reply_history(target_message_id="2") == []
+    assert await runtime.build_reply_history(target_message_ids={"2"}) == []
     rows.extend([_message(31), _message(32), _message(33)])
     rows[-3].is_notify = True
     rows[-2].is_command = True
-    assert _originals(await runtime.build_reply_history(target_message_id="2")) == [rows[-1]]
+    assert _originals(await runtime.build_reply_history(target_message_ids={"2"})) == [rows[-1]]
+
+
+@pytest.mark.asyncio
+async def test_pending_reply_without_known_candidates_keeps_full_window(rows: List[SessionMessage]):
+    runtime = _runtime()
+    rows.extend(_message(i) for i in range(30))
+    await runtime.build_reply_history()
+    rows.append(_message(30))
+    assert _originals(await runtime.build_reply_history(target_message_ids=None)) == rows[1:]
 
 
 @pytest.mark.asyncio
