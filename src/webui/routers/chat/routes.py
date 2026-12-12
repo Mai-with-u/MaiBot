@@ -1236,7 +1236,7 @@ def _delete_chat_session_scope(chat_session: ChatSession) -> Dict[str, Any]:
     """删除聊天流及所有直接归属该 session_id 的数据库记录。"""
 
     session_id = chat_session.session_id
-    with core_chat_manager.deleting_session(session_id), get_db_session() as session:
+    with core_chat_manager.deleting_session(session_id), get_db_session(auto_commit=False) as session:
         items: List[Dict[str, Any]] = []
         total_deleted = 0
 
@@ -1261,13 +1261,14 @@ def _delete_chat_session_scope(chat_session: ChatSession) -> Dict[str, Any]:
 
         # 先执行全部数据库写入，避免 SQL 失败时已删除文件中的策略。
         session.flush()
-        removed_adapter_policy_count = get_adapter_policy_manager().remove_chat_overrides(
+        with get_adapter_policy_manager().deleting_chat_overrides(
             chat_type=_get_chat_type(chat_session),
             target_id=_get_chat_target_id(chat_session),
             platform=chat_session.platform,
             account_id=chat_session.account_id,
             scope=chat_session.scope,
-        )
+        ) as removed_adapter_policy_count:
+            session.commit()
         if removed_adapter_policy_count:
             items.insert(0, {
                 "key": "adapter_policy_overrides",

@@ -1,6 +1,6 @@
 """聊天流删除与后台保存、运行时和新消息之间的时序。"""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +21,7 @@ from src.cli import maisaka_cli
 from src.common import runtime_loop
 from src.common.database.database_model import ChatSession, Messages
 from src.maisaka import runtime as maisaka_runtime
+from src.platform_io.adapter_policy import AdapterIdentity, AdapterPolicyManager
 from src.services import chat_migration_gate
 from src.webui.routers.chat import routes
 
@@ -32,7 +33,8 @@ def chats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNam
     manager = ChatManager()
     runtimes = heartflow.HeartflowManager()
     gate = chat_migration_gate.ChatMigrationGate()
-    policy = SimpleNamespace(remove_chat_overrides=Mock(return_value=0))
+    policy = AdapterPolicyManager(tmp_path / "adapter_policy.toml")
+    monkeypatch.setattr(policy, "deleting_chat_overrides", Mock(wraps=policy.deleting_chat_overrides))
     manager_module = sys.modules["src.chat.message_receive.chat_manager"]
 
     @contextmanager
@@ -244,7 +246,7 @@ async def test_conflict_and_stop_failure_preserve_chat_for_retry(chats, monkeypa
     assert not runtime._running and runtime.stop_pending
     assert chats.runtimes._chat_last_active_at[sid] == 123.0
     assert sid not in chats.gate.blocked and chats.manager.sessions[sid] is chats.chat
-    chats.policy.remove_chat_overrides.assert_not_called()
+    chats.policy.deleting_chat_overrides.assert_not_called()
     assert (await routes.delete_chat_session(sid))["success"]
     with pytest.raises(HTTPException) as missing:
         await routes.delete_chat_session(sid)
@@ -270,7 +272,7 @@ async def test_new_message_finishes_an_interrupted_stop_before_recreating_runtim
 @pytest.mark.asyncio
 async def test_transaction_failure_preserves_dirty_session_and_retry_cleans_cold_caches(chats):
     chats.chat.user_nickname = "新昵称"
-    chats.policy.remove_chat_overrides.side_effect = OSError("策略文件写入失败")
+    chats.policy.deleting_chat_overrides.side_effect = OSError("策略文件写入失败")
     with pytest.raises(OSError, match="策略文件写入失败"):
         await routes.delete_chat_session(chats.sid)
     assert chats.sid not in chats.gate.blocked
@@ -278,9 +280,38 @@ async def test_transaction_failure_preserves_dirty_session_and_retry_cleans_cold
     await asyncio.to_thread(chats.manager.save_all_sessions)
     rows, messages = await asyncio.to_thread(chats.stored)
     assert len(rows) == len(messages) == 1 and rows[0].user_nickname == "新昵称"
-    chats.policy.remove_chat_overrides.side_effect = None
+    chats.policy.deleting_chat_overrides.side_effect = None
     assert (await routes.delete_chat_session(chats.sid))["success"]
     assert chats.clear_tools.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_database_commit_restores_policy_bytes_and_chat(chats, monkeypatch):
+    identity = AdapterIdentity(platform=chats.chat.platform)
+    scope = {"chat_type": "private", "target_id": chats.chat.user_id}
+    policy = chats.policy
+    policy.set_chat_override(identity, **scope, action="block")
+    path = policy.policy_path
+    original = b"# keep comment\r\n" + path.read_bytes()
+    path.write_bytes(original)
+    commit = Session.commit
+
+    def fail_delete(session):
+        if path.read_bytes() != original:
+            assert policy.get_adapter_policy(identity)["private"]["deny_ids"] == []
+            raise OSError("提交失败")
+        commit(session)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "commit", fail_delete)
+        with pytest.raises(OSError, match="提交失败"):
+            await routes.delete_chat_session(chats.sid)
+    assert path.read_bytes() == original
+    assert policy.get_adapter_policy(identity)["private"]["deny_ids"] == [chats.chat.user_id]
+    assert chats.manager.sessions[chats.sid] is chats.chat
+    assert [len(rows) for rows in chats.stored()] == [1, 1]
+    assert (await routes.delete_chat_session(chats.sid))["success"]
+    assert policy.get_adapter_policy(identity)["private"]["deny_ids"] == []
 
 
 @pytest.mark.asyncio
@@ -291,9 +322,9 @@ async def test_cancel_does_not_release_gate_before_commit(chats):
     def hold_transaction(**kwargs):
         deleting.set()
         assert release.wait(5)
-        return 0
+        return nullcontext(0)
 
-    chats.policy.remove_chat_overrides.side_effect = hold_transaction
+    chats.policy.deleting_chat_overrides.side_effect = hold_transaction
     task = asyncio.create_task(routes.delete_chat_session(chats.sid))
     try:
         assert await asyncio.to_thread(deleting.wait, 5)

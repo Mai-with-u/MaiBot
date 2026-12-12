@@ -226,6 +226,21 @@ def test_invalid_policy_groups_do_not_change_file(tmp_path: Path, invalid: str) 
     assert manager.policy_path.read_bytes() == before
 
 
+def test_deleting_unscoped_chat_keeps_other_accounts_and_scopes(tmp_path: Path) -> None:
+    path = tmp_path / "adapter_policy.toml"
+    path.write_text(
+        '[[adapters]]\nplatform="qq"\n[adapters.private]\ndeny_ids=["a","b"]\ndisabled_ids=["a"]\n'
+        '[[adapters]]\nplatform="qq"\naccount_id="other"\n[adapters.private]\nallow_ids=["a"]\n'
+        '[[adapters]]\nplatform="qq"\nscope="scope"\n[adapters.private]\nallow_ids=["a"]\n',
+        encoding="utf-8",
+    )
+    manager = AdapterPolicyManager(path)
+    assert manager.remove_chat_overrides(chat_type="private", target_id="a", platform="qq") == 1
+    default, account, scoped = tomlkit.loads(path.read_text(encoding="utf-8")).unwrap()["adapters"]
+    assert default["private"] == {"deny_ids": ["b"]}
+    assert account["private"] == scoped["private"] == {"allow_ids": ["a"]}
+
+
 def test_adapter_policy_missing_file_defaults_to_allow(tmp_path: Path) -> None:
     manager = AdapterPolicyManager(tmp_path / "missing.toml")
 
