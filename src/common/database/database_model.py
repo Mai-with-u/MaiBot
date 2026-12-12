@@ -163,7 +163,10 @@ class Images(SQLModel, table=True):
 
     is_locked: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})  # 禁止自动替换
 
-    no_file_flag: bool = Field(default=False)  # 文件不存在标记，如果为True表示文件已经不存在，仅保留描述字段
+    no_file_flag: bool = Field(default=False)  # 原件缺失时仍可保留描述和禁用状态
+    file_missing_since: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime, nullable=True)
+    )  # 表情包原件删除或首次确认缺失的时间
 
     record_time: datetime = Field(
         default_factory=datetime.now, sa_column=Column(DateTime, index=True)
@@ -174,6 +177,16 @@ class Images(SQLModel, table=True):
     last_used_time: Optional[datetime] = Field(default=None, sa_column=Column(DateTime, nullable=True))  # 上次使用时间
 
     vlm_processed: bool = Field(default=False)  # 是否已经过VLM处理
+
+    def mark_file_missing(self, since: datetime) -> None:
+        """原件缺失时开始计算描述保留期。"""
+        self.no_file_flag = True
+        self.file_missing_since = since
+
+    def mark_file_present(self) -> None:
+        """原件恢复后结束本次缺失计时。"""
+        self.no_file_flag = False
+        self.file_missing_since = None
 
 
 class ToolRecord(SQLModel, table=True):

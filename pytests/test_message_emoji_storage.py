@@ -143,7 +143,10 @@ async def test_restore_missing_file_keeps_existing_description(tmp_path: Path, m
 
     monkeypatch.setattr(emoji_module, "get_db_session", session_scope)
     with session_scope() as session:
-        session.add(Images(image_hash=emoji.binary_hash, description="微笑", full_path="", no_file_flag=True))
+        session.add(Images(
+            image_hash=emoji.binary_hash, description="微笑", full_path="", no_file_flag=True,
+            file_missing_since=datetime(2026, 1, 1), is_banned=True,
+        ))
     message = _message(emoji)
     await message.process(enable_heavy_media_analysis=False)
     assert message.processed_plain_text == "正文 [表情包: 微笑]"
@@ -151,6 +154,8 @@ async def test_restore_missing_file_keeps_existing_description(tmp_path: Path, m
     with session_scope() as session:
         record = session.exec(select(Images)).one()
         assert not record.no_file_flag
+        assert record.file_missing_since is None
+        assert record.is_banned
         assert record.description == "微笑"
         assert (tmp_path / record.full_path).read_bytes() == buffer.getvalue()
     engine.dispose()

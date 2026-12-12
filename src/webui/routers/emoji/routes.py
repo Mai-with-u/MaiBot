@@ -997,7 +997,7 @@ def _commit_upload(
         else:
             if emoji.no_file_flag or _resolve_existing_emoji_file_path(emoji.full_path) is None:
                 emoji.full_path = _save_uploaded_emoji_file(file_content, emoji_hash, img_format)
-                emoji.no_file_flag = False
+                emoji.mark_file_present()
             emoji.description = final_description
             message = "表情包已存在，已更新标签并注册"
 
@@ -1136,7 +1136,7 @@ def batch_upload_emoji(
                     if existing_emoji is not None:
                         if _resolve_existing_emoji_file_path(existing_emoji.full_path) is None or existing_emoji.no_file_flag:
                             existing_emoji.full_path = _save_uploaded_emoji_file(file_content, emoji_hash, img_format)
-                            existing_emoji.no_file_flag = False
+                            existing_emoji.mark_file_present()
                         existing_emoji.description = final_description
                         existing_emoji.is_locked = True
                         existing_emoji.is_registered = True

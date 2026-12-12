@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
+from sqlalchemy import delete
 from sqlmodel import col, select
 
 import asyncio
@@ -101,14 +102,16 @@ def _record_file_exists(record: Images) -> bool:
     return path is not None and path.is_file()
 
 
-def _cleanup_unregistered_emoji_files(
+def _cleanup_unregistered_emojis(
     *,
     now: datetime,
-    cutoff_time: datetime,
+    file_cutoff: datetime,
+    record_cutoff: datetime,
     batch_size: int,
 ) -> EmojiCacheCleanupResult:
     result = EmojiCacheCleanupResult()
     processed_records = 0
+    expired_ids = []
     emoji_root = EMOJI_DIR.resolve()
     registered_paths = _get_registered_emoji_paths()
 
@@ -121,26 +124,25 @@ def _cleanup_unregistered_emoji_files(
             if processed_records >= batch_size:
                 break
 
-            cache_path = _resolve_cache_emoji_path(record.full_path, emoji_root)
-            file_exists = _record_file_exists(record)
-
-            if record.no_file_flag:
-                if file_exists:
-                    record.no_file_flag = False
-                    session.add(record)
-                    result.restored_file_flags += 1
+            if not _record_file_exists(record):
+                if not record.no_file_flag or record.file_missing_since is None:
+                    record.mark_file_missing(now)
+                    result.marked_no_file_records += 1
+                    processed_records += 1
+                elif not record.is_banned and record.file_missing_since <= record_cutoff:
+                    expired_ids.append(record.id)
                     processed_records += 1
                 continue
 
-            if not file_exists:
-                record.no_file_flag = True
-                session.add(record)
-                result.marked_no_file_records += 1
+            if record.no_file_flag:
+                record.mark_file_present()
+                result.restored_file_flags += 1
                 processed_records += 1
                 continue
 
-            if _record_reference_time(record, now) > cutoff_time:
+            if _record_reference_time(record, now) > file_cutoff:
                 continue
+            cache_path = _resolve_cache_emoji_path(record.full_path, emoji_root)
             if cache_path is None:
                 logger.warning(f"跳过不在表情包缓存目录内的文件清理: {record.full_path}")
                 continue
@@ -155,12 +157,22 @@ def _cleanup_unregistered_emoji_files(
                 logger.warning(f"清理表情包缓存文件失败: {cache_path}, error={exc}")
                 continue
 
-            record.no_file_flag = True
-            session.add(record)
+            record.mark_file_missing(now)
             result.removed_files += 1
             result.removed_bytes += file_size
             result.marked_no_file_records += 1
             processed_records += 1
+
+        if expired_ids:
+            # 扫描过程中可能有用户禁用、注册或恢复表情，删除时再次核对状态。
+            removed = session.exec(delete(Images).where(
+                col(Images.id).in_(expired_ids),
+                col(Images.is_registered).is_(False),
+                col(Images.is_banned).is_(False),
+                col(Images.no_file_flag).is_(True),
+                col(Images.file_missing_since) <= record_cutoff,
+            ))
+            result.removed_records = removed.rowcount
 
     return result
 
@@ -233,49 +245,6 @@ def _cleanup_orphan_emoji_files(*, cutoff_time: datetime, batch_size: int) -> Em
     return result
 
 
-def _cleanup_unregistered_no_file_records(
-    *,
-    now: datetime,
-    cutoff_time: datetime,
-    batch_size: int,
-) -> EmojiCacheCleanupResult:
-    result = EmojiCacheCleanupResult()
-    processed_records = 0
-
-    with get_db_session() as session:
-        statement = select(Images).where(
-            col(Images.image_type) == ImageType.EMOJI,
-            col(Images.is_registered).is_(False),
-        )
-        for record in session.exec(statement).yield_per(100):
-            if processed_records >= batch_size:
-                break
-
-            if _record_file_exists(record):
-                if record.no_file_flag:
-                    record.no_file_flag = False
-                    session.add(record)
-                    result.restored_file_flags += 1
-                    processed_records += 1
-                continue
-
-            if not record.no_file_flag:
-                record.no_file_flag = True
-                session.add(record)
-                result.marked_no_file_records += 1
-                processed_records += 1
-                continue
-
-            if _record_reference_time(record, now) > cutoff_time:
-                continue
-
-            session.delete(record)
-            result.removed_records += 1
-            processed_records += 1
-
-    return result
-
-
 def _merge_results(target: EmojiCacheCleanupResult, source: EmojiCacheCleanupResult) -> EmojiCacheCleanupResult:
     target.removed_files += source.removed_files
     target.removed_bytes += source.removed_bytes
@@ -289,18 +258,14 @@ def _merge_results(target: EmojiCacheCleanupResult, source: EmojiCacheCleanupRes
 
 
 def run_emoji_cache_cleanup(config: EmojiCacheCleanupConfigLike) -> EmojiCacheCleanupResult:
-    """执行一次表情包缓存清理，始终保护已注册表情。"""
+    """清理未注册表情。原件缺失后单独计算描述保留期，手动禁用标记持续生效。"""
     now = datetime.now()
     file_cutoff = now - timedelta(days=max(1, int(config.emoji_file_retention_days or 1)))
-    result = _cleanup_unregistered_emoji_files(now=now, cutoff_time=file_cutoff, batch_size=_CLEANUP_BATCH_SIZE)
-
-    _merge_results(result, _cleanup_orphan_emoji_files(cutoff_time=file_cutoff, batch_size=_CLEANUP_BATCH_SIZE))
-
     record_cutoff = now - timedelta(days=max(1, int(config.no_file_record_retention_days or 1)))
-    _merge_results(
-        result,
-        _cleanup_unregistered_no_file_records(now=now, cutoff_time=record_cutoff, batch_size=_CLEANUP_BATCH_SIZE),
+    result = _cleanup_unregistered_emojis(
+        now=now, file_cutoff=file_cutoff, record_cutoff=record_cutoff, batch_size=_CLEANUP_BATCH_SIZE,
     )
+    _merge_results(result, _cleanup_orphan_emoji_files(cutoff_time=file_cutoff, batch_size=_CLEANUP_BATCH_SIZE))
 
     if result.changed:
         logger.info(

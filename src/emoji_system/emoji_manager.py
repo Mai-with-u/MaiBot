@@ -414,13 +414,13 @@ class EmojiManager:
                 statement = select(Images).filter_by(image_hash=emoji.file_hash, image_type=ImageType.EMOJI).limit(1)
                 if existing_record := session.exec(statement).first():
                     existing_record.full_path = serialize_stored_image_path(emoji.full_path)
-                    existing_record.no_file_flag = False
+                    existing_record.mark_file_present()
                     session.add(existing_record)
                 else:
                     image_record = emoji.to_db_instance()
                     image_record.is_registered = False
                     image_record.is_banned = False
-                    image_record.no_file_flag = False
+                    image_record.mark_file_present()
                     image_record.query_count = 0
                     session.add(image_record)
         except Exception as e:
@@ -530,7 +530,7 @@ class EmojiManager:
                 if image_record := session.exec(statement).first():
                     image_record.full_path = serialize_stored_image_path(new_emoji.full_path)
                     image_record.description = new_emoji.description
-                    image_record.no_file_flag = False
+                    image_record.mark_file_present()
                     session.add(image_record)
             except Exception as exc:
                 logger.error(f"Update cached emoji description failed: {exc}")
@@ -627,7 +627,7 @@ class EmojiManager:
                     existing_record.last_used_time = emoji.last_used_time or existing_record.last_used_time
                     existing_record.is_registered = True
                     existing_record.is_banned = False
-                    existing_record.no_file_flag = False
+                    existing_record.mark_file_present()
                     existing_record.register_time = register_time
                     session.add(existing_record)
 
@@ -642,7 +642,7 @@ class EmojiManager:
                     image_record = emoji.to_db_instance()
                     image_record.is_registered = True
                     image_record.is_banned = False
-                    image_record.no_file_flag = False
+                    image_record.mark_file_present()
                     image_record.register_time = datetime.now()
                     session.add(image_record)
                     session.flush()
@@ -676,8 +676,8 @@ class EmojiManager:
 
         Args:
             emoji (MaiEmoji): 需要删除的表情包对象
-            keep_desc (bool): 如果为 True，则删除文件后保留数据库描述缓存，并将 `no_file_flag`
-                标记为 True；如果为 False，则同时删除数据库记录。默认为 True。
+            keep_desc (bool): 默认为 True，删除原件后取消注册并保留描述缓存。
+                传入 False 会同时删除数据库记录。
         Returns:
             return (bool): 删除是否成功
         """
@@ -698,7 +698,8 @@ class EmojiManager:
                 statement = select(Images).filter_by(image_hash=emoji.file_hash, image_type=ImageType.EMOJI).limit(1)
                 if image_record := session.exec(statement).first():
                     if keep_desc:
-                        image_record.no_file_flag = True
+                        image_record.is_registered = False
+                        image_record.mark_file_missing(datetime.now())
                         session.add(image_record)
                         logger.info(f"[删除表情包] 成功修改数据库中的表情包记录: {emoji.file_name}")
                     else:
@@ -1166,7 +1167,7 @@ class EmojiManager:
                 image_record.full_path = serialize_stored_image_path(target_emoji.full_path)
                 if target_emoji.description:
                     image_record.description = target_emoji.description
-                image_record.no_file_flag = False
+                image_record.mark_file_present()
                 image_record.vlm_processed = True
                 session.add(image_record)
         except Exception as exc:
@@ -1187,6 +1188,8 @@ class EmojiManager:
             statement = select(Images).filter_by(image_type=ImageType.EMOJI)
             records = session.exec(statement).all()
             for record in records:
+                if record.is_banned:
+                    continue
                 record_path = _resolve_existing_emoji_path(record.full_path)
                 if record.no_file_flag or record_path is None:
                     if record.is_registered:
@@ -1200,7 +1203,7 @@ class EmojiManager:
                             f"[完整性检查] 未注册表情包缺少实际文件，保留为描述缓存: id={record.id}, path={record.full_path}"
                         )
                     continue
-                if not record.is_registered or record.is_banned:
+                if not record.is_registered:
                     continue
                 try:
                     available_emojis.append(MaiEmoji.from_db_instance(record))
