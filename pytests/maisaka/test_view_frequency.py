@@ -14,7 +14,7 @@ from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import CycleEnd, CycleRuntimeState, MaisakaReasoningEngine, TurnStartContext
 from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
 from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
-from src.maisaka.turn_trigger.gates import WaitTimeoutTrigger
+from src.maisaka.turn_trigger.gates import MessageTurnTrigger, WaitTimeoutTrigger
 from src.maisaka.turn_trigger.view_frequency import mean_message_interval, predict_message_interval
 
 
@@ -137,6 +137,7 @@ def make_engine(monkeypatch: pytest.MonkeyPatch) -> MaisakaReasoningEngine:
     runtime = scheduler._runtime
     runtime._message_turn_scheduler = scheduler
     runtime._planner_interrupt = PlannerInterruptController()
+    runtime._consume_forced_turn_reason = lambda: None
     runtime._max_internal_rounds = 100
     cast(_RuntimeOverrides, runtime)._max_context_size = 100
     runtime._chat_history = []
@@ -227,8 +228,7 @@ async def test_internal_loop_runs_to_frequency_limit(
     scheduler = _group_scheduler(runtime)
     runtime._get_effective_reply_frequency = lambda: frequency
     runtime._internal_turn_queue = asyncio.Queue()
-    runtime._internal_turn_queue.put_nowait("message")
-    runtime._consume_forced_turn_reason = lambda: None
+    runtime._internal_turn_queue.put_nowait(MessageTurnTrigger())
     runtime._has_pending_messages = lambda: False
     runtime._start_planner_continuation = Mock()
     runtime._update_stage_status = Mock()
@@ -337,7 +337,7 @@ async def test_accepted_message_and_wait_timeout_share_wakeup(monkeypatch: pytes
     runtime._message_turn_scheduler.accepted_wait_started_at = runtime._pending_wait_started_at
     runtime._pending_wait_tool_call_id = "timer"
     runtime._internal_turn_queue = asyncio.Queue()
-    runtime._internal_turn_queue.put_nowait("message")
+    runtime._internal_turn_queue.put_nowait(MessageTurnTrigger())
     runtime._is_reply_frequency_silent = lambda: False
     runtime._has_pending_messages = lambda: True
     runtime._has_pending_wait_tool_call = lambda: True
@@ -442,7 +442,7 @@ async def test_silence_reuses_context_without_pending_messages(monkeypatch: pyte
     runtime._enter_running_state = Mock()
     engine._emit_flow_step = AsyncMock()
     original_cache = list(runtime.message_cache)
-    context = await engine._prepare_turn_start_context("message")
+    context = await engine._prepare_turn_start_context(MessageTurnTrigger())
     assert context.trigger_message is original_cache[-1]
     assert context.cached_messages == []
     assert runtime.message_cache == original_cache

@@ -19,6 +19,7 @@ from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine, TurnStartContext
 from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
 from src.maisaka.turn_trigger.scheduler import MessageTurnScheduler
+from src.maisaka.turn_trigger.gates import MessageTurnTrigger
 
 REPEAT_GUARD_TEXT = "本轮已连续使用相同参数调用 query_memory 超过上限，请勿重复查询；请立即根据现有信息回复用户，或调用 wait 结束本轮。"
 MEMORY_ARGS = {
@@ -144,7 +145,7 @@ async def _run_turn(monkeypatch: pytest.MonkeyPatch, planner) -> tuple[MaisakaHe
         return await planner(executed, names)
 
     engine._run_interruptible_planner = wrapped_planner
-    await chat._internal_turn_queue.put("message")
+    await chat._internal_turn_queue.put(MessageTurnTrigger())
     await engine.run_loop()
     return chat, engine, executed, seen_tools
 

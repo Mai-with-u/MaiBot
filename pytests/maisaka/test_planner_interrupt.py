@@ -51,7 +51,8 @@ async def test_pending_messages_interrupt_before_planner_starts(
 ) -> None:
     runtime = _runtime(monkeypatch, steering=steering, is_group=is_group)
     monkeypatch.setattr(reasoning_engine, "global_config", runtime_module.global_config)
-    runtime._has_pending_messages = lambda: True
+    runtime.message_cache.append(cast(SessionMessage, SimpleNamespace(message_id="pending")))
+    runtime._last_processed_index = 0
     runtime._chat_history = []
     monkeypatch.setattr(MaisakaHeartFlowChatting, "_max_context_size", property(lambda self: 1000))
     set_interrupt_flag = Mock()
