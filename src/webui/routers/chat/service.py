@@ -1,22 +1,22 @@
 """WebUI 聊天运行时服务。"""
 
 from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, cast
+
+from pydantic import BaseModel
+from sqlmodel import col, delete, select
 import asyncio
 import base64
 import binascii
 import time
 import uuid
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, cast
-
-from pydantic import BaseModel
-from sqlmodel import col, delete, select
 
 from src.chat.message_receive.bot import chat_bot
 from src.chat.message_receive.chat_manager import chat_manager as core_chat_manager
 from src.chat.message_receive.message import SessionMessage
 from src.chat.utils.utils import is_bot_self
 from src.common.database.database import get_db_session
-from src.common.database.database_model import Messages, PersonInfo
+from src.common.database.database_model import ChatSession, Messages, PersonInfo
 from src.common.logger import get_logger
 from src.common.message_repository import find_messages
 from src.config.config import global_config
@@ -72,6 +72,10 @@ class ChatSessionConnection:
     virtual_config: Optional[VirtualIdentityConfig]
     client_info: Dict[str, Any]
     sender: AsyncMessageSender
+
+
+class AmbiguousVirtualGroup(ValueError):
+    """旧客户端只提供了群号，但有多个平台使用这个虚拟群号。"""
 
 
 class ChatHistoryManager:
@@ -194,6 +198,7 @@ class ChatHistoryManager:
         self,
         group_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        platform: Optional[str] = None,
     ) -> Set[str]:
         """根据会话标识解析已存在的内部聊天会话 ID。
 
@@ -202,17 +207,32 @@ class ChatHistoryManager:
         Args:
             group_id: 群组标识（虚拟群聊模式）。
             user_id: 用户标识（私聊模式）。
+            platform: 虚拟身份所属平台。旧客户端未传时只接受唯一归属。
 
         Returns:
             Set[str]: 已存在的聊天流 ID，包含迁移到正式账号归属前的历史聊天流。
         """
-        target_id = group_id or user_id
-        if not target_id:
+        if group_id is not None:
+            if not group_id:
+                raise ValueError("虚拟群号不能为空")
+            if platform is None:
+                # 早期接口只传虚拟群号。群号可以自定义，不能从字符串切分出平台名。
+                with get_db_session(auto_commit=False) as session:
+                    platforms = session.exec(
+                        select(ChatSession.platform).where(ChatSession.group_id == group_id).distinct().limit(2)
+                    ).all()
+                if not platforms:
+                    return set()
+                if len(platforms) > 1:
+                    raise AmbiguousVirtualGroup(f"多个平台使用虚拟群号 {group_id}，请指定 platform")
+                platform = platforms[0]
+            return core_chat_manager.resolve_session_ids_by_target(
+                platform=platform, target_id=group_id, chat_type="group",
+            )
+        if not user_id:
             return set()
         return core_chat_manager.resolve_session_ids_by_target(
-            platform=WEBUI_CHAT_PLATFORM if group_id else INTERNAL_CHAT_PLATFORM,
-            target_id=target_id,
-            chat_type="group" if group_id else "private",
+            platform=INTERNAL_CHAT_PLATFORM, target_id=user_id, chat_type="private",
         )
 
     def get_history(
@@ -220,6 +240,7 @@ class ChatHistoryManager:
         limit: int = 50,
         group_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        platform: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """获取指定会话的历史消息。
 
@@ -227,11 +248,12 @@ class ChatHistoryManager:
             limit: 最大返回条数。
             group_id: 群组标识（虚拟群聊模式）。
             user_id: 用户标识（私聊模式）。
+            platform: 虚拟身份所属平台。
 
         Returns:
             List[Dict[str, Any]]: 历史消息列表。
         """
-        session_ids = self._resolve_session_ids(group_id=group_id, user_id=user_id)
+        session_ids = self._resolve_session_ids(group_id=group_id, user_id=user_id, platform=platform)
         if not session_ids:
             logger.debug("获取聊天历史时未找到已存在的聊天流，返回空列表")
             return []
@@ -261,7 +283,7 @@ class ChatHistoryManager:
                 self._enrich_reply_segments(segments, message_index, msg.session_id)
             result.append(item)
         logger.debug(
-            f"从数据库加载了 {len(result)} 条聊天记录 (group_id={group_id}, user_id={user_id})"
+            f"从数据库加载了 {len(result)} 条聊天记录 (platform={platform}, group_id={group_id}, user_id={user_id})"
         )
         return result
 
@@ -269,24 +291,31 @@ class ChatHistoryManager:
         self,
         group_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        platform: Optional[str] = None,
     ) -> int:
         """清空指定会话的历史消息。
 
         Args:
             group_id: 群组标识（虚拟群聊模式）。
             user_id: 用户标识（私聊模式）。
+            platform: 虚拟身份所属平台。
 
         Returns:
             int: 被删除的消息数量。
         """
-        session_ids = self._resolve_session_ids(group_id=group_id, user_id=user_id)
+        session_ids = self._resolve_session_ids(group_id=group_id, user_id=user_id, platform=platform)
+        return self.clear_session_messages(session_ids)
+
+    @staticmethod
+    def clear_session_messages(session_ids: Set[str]) -> int:
+        """删除已解析的聊天流消息，保证停止运行时和清理数据库使用同一组 ID。"""
         if not session_ids:
             return 0
         with get_db_session() as session:
             statement = delete(Messages).where(col(Messages.session_id).in_(session_ids))
             result = session.exec(statement)
             deleted = result.rowcount
-        logger.info(f"已清空 {deleted} 条聊天记录 (group_id={group_id}, user_id={user_id})")
+        logger.info(f"已清空 {deleted} 条聊天记录 (session_ids={sorted(session_ids)})")
         return deleted
 
 
@@ -306,7 +335,7 @@ class ChatConnectionManager:
 
         Args:
             session_id: 内部会话 ID。
-            channel_key: 频道键（``group:<gid>`` 或 ``private:<uid>``）。
+            channel_key: 频道键（``group:<platform>:<gid>`` 或 ``private:<uid>``）。
         """
         channel_session_ids = self.group_sessions.setdefault(channel_key, set())
         channel_session_ids.add(session_id)
@@ -512,11 +541,14 @@ class ChatConnectionManager:
         """向指定逻辑频道下的全部会话广播消息。
 
         Args:
-            channel_key: 频道键（``group:<gid>`` 或 ``private:<uid>``）。
+            channel_key: 频道键（``group:<platform>:<gid>`` 或 ``private:<uid>``）。
             message: 待广播的消息内容。
         """
         for session_id in list(self.group_sessions.get(channel_key, set())):
-            await self.send_message(session_id, message)
+            # 向上一个标签发送期间，后续标签可能已经切换身份。
+            current = self.active_connections.get(session_id)
+            if current is not None and current.channel_key == channel_key:
+                await self.send_message(session_id, message)
 
     async def broadcast_to_group(
         self,
@@ -524,18 +556,20 @@ class ChatConnectionManager:
         message: Dict[str, Any],
         *,
         user_id: Optional[str] = None,
+        platform: Optional[str] = None,
     ) -> None:
         """向指定群组或私聊会话广播消息。
 
-        当 ``group_id`` 非空时按群聊广播；否则按 ``user_id`` 私聊广播。
+        当 ``group_id`` 非空时按平台和群号广播；否则按 ``user_id`` 私聊广播。
 
         Args:
             group_id: 群组标识；为空时使用 ``user_id``。
             message: 待广播的消息内容。
             user_id: 私聊接收方用户 ID。
+            platform: 群聊所属平台。
         """
         if group_id:
-            channel_key = f"group:{group_id}"
+            channel_key = _group_channel_key(platform, group_id)
         elif user_id:
             channel_key = f"private:{user_id}"
         else:
@@ -559,21 +593,27 @@ def is_virtual_mode_enabled(virtual_config: Optional[VirtualIdentityConfig]) -> 
     return bool(virtual_config and virtual_config.enabled)
 
 
+def _group_channel_key(platform: Optional[str], group_id: Optional[str]) -> str:
+    if not platform or not group_id:
+        raise ValueError("群聊频道需要指定平台和群号")
+    return f"group:{platform}:{group_id}"
+
+
 def compute_channel_key(virtual_config: Optional[VirtualIdentityConfig], user_id: str) -> str:
     """计算当前会话的逻辑频道键。
 
-    虚拟身份启用时使用虚拟群聊 ID，否则使用当前 WebUI 用户 ID 作为私聊频道。
+    虚拟身份启用时使用平台和虚拟群聊 ID，否则使用当前 WebUI 用户 ID 作为私聊频道。
 
     Args:
         virtual_config: 虚拟身份配置。
         user_id: 当前 WebUI 用户 ID。
 
     Returns:
-        str: 频道键，格式为 ``group:<gid>`` 或 ``private:<uid>``。
+        str: 频道键，格式为 ``group:<platform>:<gid>`` 或 ``private:<uid>``。
     """
     if is_virtual_mode_enabled(virtual_config):
         assert virtual_config is not None
-        return f"group:{virtual_config.group_id}"
+        return _group_channel_key(virtual_config.platform, virtual_config.group_id)
     return f"private:{user_id}"
 
 
@@ -643,6 +683,11 @@ def build_virtual_identity_config(person: PersonInfo, group_id: str, group_name:
     Returns:
         VirtualIdentityConfig: 虚拟身份配置对象。
     """
+    group_id = group_id.strip()
+    if not group_id:
+        raise ValueError("虚拟群号不能为空")
+    if not group_id.startswith(VIRTUAL_GROUP_ID_PREFIX):
+        group_id = f"{VIRTUAL_GROUP_ID_PREFIX}{group_id}"
     return VirtualIdentityConfig(
         enabled=True,
         platform=person.platform,
@@ -818,14 +863,16 @@ async def send_chat_error(session_id: str, content: str) -> None:
 
 
 async def _load_history_event(
-    session_id: str, *, group_id: Optional[str] = None, user_id: Optional[str] = None
+    session_id: str, *, group_id: Optional[str] = None, user_id: Optional[str] = None, platform: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """读取失败时通知客户端保留现有消息，身份切换也须等历史读取成功。"""
     try:
         # 历史消息查询是同步 SQLite 读取，放到工作线程执行，避免阻塞 WebUI 事件循环。
-        history = await asyncio.to_thread(chat_history.get_history, 50, group_id=group_id, user_id=user_id)
+        history = await asyncio.to_thread(
+            chat_history.get_history, 50, group_id=group_id, user_id=user_id, platform=platform,
+        )
     except Exception:
-        logger.exception(f"读取聊天历史失败: session={session_id} group_id={group_id} user_id={user_id}")
+        logger.exception(f"读取聊天历史失败: session={session_id} platform={platform} group_id={group_id} user_id={user_id}")
         await chat_manager.send_message(
             session_id,
             {
@@ -871,6 +918,7 @@ async def send_initial_chat_state(
     history_group_id = get_active_history_group_id(virtual_config)
     history = await _load_history_event(
         session_id, group_id=history_group_id, user_id=None if history_group_id else user_id,
+        platform=virtual_config.platform if history_group_id and virtual_config else None,
     )
     if history is None:
         return
@@ -1202,6 +1250,28 @@ async def handle_chat_message(
     Returns:
         str: 处理后的最新昵称。
     """
+    message_id = str(uuid.uuid4())
+    try:
+        return await _deliver_chat_message(
+            session_id, message_id, data, current_user_name, normalized_user_id, current_virtual_config,
+        )
+    except Exception as exc:
+        logger.exception(f"处理聊天消息失败: session_id={session_id} message_id={message_id}")
+        # 同一标签可以复用会话 ID，旧身份的发送错误不能投递给新身份。
+        current = chat_manager.get_session(session_id)
+        if current is None or current.virtual_config == current_virtual_config:
+            await send_chat_error(session_id, f"处理消息时出错: {exc}")
+        return current_user_name
+
+
+async def _deliver_chat_message(
+    session_id: str,
+    message_id: str,
+    data: Dict[str, Any],
+    current_user_name: str,
+    normalized_user_id: str,
+    current_virtual_config: Optional[VirtualIdentityConfig],
+) -> str:
     # 普通聊天的称呼由主程序统一管理，旧标签页或插件不能在发送时覆盖它。
     if not is_virtual_mode_enabled(current_virtual_config):
         current_user_name = await asyncio.to_thread(get_internal_chat_user_name)
@@ -1233,7 +1303,6 @@ async def handle_chat_message(
         str(data.get("user_name", current_user_name))
         if is_virtual_mode_enabled(current_virtual_config) else current_user_name
     )
-    message_id = str(uuid.uuid4())
     timestamp = time.time()
     sender_name, sender_user_id = resolve_sender_identity(
         current_user_name=next_user_name,
@@ -1241,6 +1310,7 @@ async def handle_chat_message(
         virtual_config=current_virtual_config,
     )
     target_group_id = get_current_group_id(current_virtual_config)
+    target_platform = current_virtual_config.platform if current_virtual_config else None
 
     await chat_manager.broadcast_to_group(
         target_group_id,
@@ -1265,6 +1335,7 @@ async def handle_chat_message(
             "origin": session_id,
         },
         user_id=normalized_user_id,
+        platform=target_platform,
     )
 
     message_data = create_message_data(
@@ -1285,16 +1356,15 @@ async def handle_chat_message(
             target_group_id,
             {"type": "typing", "is_typing": True},
             user_id=normalized_user_id,
+            platform=target_platform,
         )
         await chat_bot.message_process(message_data)
-    except Exception as exc:
-        logger.exception(f"处理聊天消息失败: session_id={session_id} message_id={message_id}")
-        await send_chat_error(session_id, f"处理消息时出错: {exc}")
     finally:
         await chat_manager.broadcast_to_group(
             target_group_id,
             {"type": "typing", "is_typing": False},
             user_id=normalized_user_id,
+            platform=target_platform,
         )
 
     return next_user_name
@@ -1416,21 +1486,15 @@ async def enable_virtual_identity(
     try:
         person = await asyncio.to_thread(_resolve_virtual_person, virtual_data.get("platform"), virtual_data.get("person_id"))
 
-        custom_group_id = str(virtual_data.get("group_id") or "").strip()
-        if custom_group_id:
-            current_group_id = custom_group_id
-            if not current_group_id.startswith(VIRTUAL_GROUP_ID_PREFIX):
-                current_group_id = f"{VIRTUAL_GROUP_ID_PREFIX}{current_group_id}"
-        else:
-            current_group_id = f"{VIRTUAL_GROUP_ID_PREFIX}{session_prefix}"
-
         current_virtual_config = build_virtual_identity_config(
             person=person,
-            group_id=current_group_id,
+            group_id=str(virtual_data.get("group_id") or session_prefix),
             group_name=str(virtual_data.get("group_name", "WebUI虚拟群聊")),
         )
 
-        history = await _load_history_event(session_id, group_id=current_virtual_config.group_id)
+        history = await _load_history_event(
+            session_id, group_id=current_virtual_config.group_id, platform=current_virtual_config.platform,
+        )
         if history is None:
             return None
         await chat_manager.send_message(

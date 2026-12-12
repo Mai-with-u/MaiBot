@@ -122,6 +122,7 @@ async def _send_message(message: SessionMessage, show_log: bool = True) -> bool:
                     },
                 },
                 user_id=target_user_id,
+                platform=platform,
             )
 
             # 注意：机器人消息会由 MessageStorage.store_message 自动保存到数据库

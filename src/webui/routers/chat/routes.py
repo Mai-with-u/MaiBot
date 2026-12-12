@@ -6,29 +6,26 @@ from typing import Any, Dict, List, Literal, Optional, cast
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, case, delete, func
-from sqlmodel import col, select
+from sqlalchemy import and_, case, delete, func, or_
+from sqlmodel import SQLModel, Session, col, select
 import asyncio
 import json
 
 from src.chat.heart_flow.heartflow_manager import heartflow_manager
 from src.chat.message_receive.chat_manager import chat_manager as core_chat_manager
 from src.common.async_work import run_sync_work
-from src.common.database.jargon_snapshots import detach_snapshots
 from src.common.database.database import get_db_session
 from src.common.database.database_model import (
     ChatSession,
     Expression,
-    HighFrequencyTerm,
+    Individual,
     Jargon,
     JargonEvidenceLink,
     JargonLearningRecord,
     Messages,
-    Individual,
     PersonInfo,
-    StatisticsMessageHourly,
-    ToolRecord,
 )
+from src.common.database.jargon_snapshots import detach_snapshots
 from src.common.logger import get_logger
 from src.common.runtime_loop import run_on_main_loop
 from src.common.utils.utils_config import (
@@ -55,12 +52,16 @@ from src.platform_io import (
     get_adapter_policy_manager,
     get_platform_io_manager,
 )
+from src.services.chat_data_scopes import CHAT_DATA_SCOPES, ChatDataScope
 from src.services.chat_migration_gate import chat_migration_gate
 from src.webui.utils.toml_utils import config_revision, edit_bot_config
 
 from .service import (
-    INTERNAL_CHAT_USER_ID,
     INTERNAL_CHAT_PLATFORM,
+    INTERNAL_CHAT_USER_ID,
+    VIRTUAL_GROUP_ID_PREFIX,
+    WEBUI_CHAT_PLATFORM,
+    AmbiguousVirtualGroup,
     chat_history,
     chat_manager,
     get_chat_bot_qq,
@@ -1126,22 +1127,19 @@ def _save_adapter_policy_rule(chat_session: ChatSession, request: AdapterPolicyU
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-SESSION_DELETE_TABLES = [
-    ("messages", "消息", Messages, "session_id"),
-    ("expressions", "表达", Expression, "session_id"),
-    ("tool_records", "工具调用记录", ToolRecord, "session_id"),
-    ("statistics_message_hourly", "消息统计", StatisticsMessageHourly, "chat_id"),
-    ("high_frequency_terms", "高频词", HighFrequencyTerm, "chat_id"),
-    ("chat_sessions", "聊天流记录", ChatSession, "session_id"),
-]
-
-
-def _delete_rows_by_text_field(session: Any, model: Any, field_name: str, session_id: str) -> int:
+def _delete_scoped_rows(session: Session, scope: ChatDataScope, session_id: str) -> int:
     """删除指定模型中归属于当前聊天流的记录。"""
 
-    field = getattr(model, field_name)
-    result = session.exec(delete(model).where(col(field) == session_id))
-    return int(result.rowcount or 0)
+    table = SQLModel.metadata.tables[scope.table]
+    column = table.c[scope.column]
+    belongs_to_chat = column == session_id
+    if scope.table == "maisaka_monitor_events":
+        # Focus 流另存了一份成员消息，按来源清除，保留其他成员的时间线。
+        belongs_to_chat = or_(
+            belongs_to_chat,
+            and_(column.startswith("focus:"), func.json_extract(table.c.payload_json, "$.source_session_id") == session_id),
+        )
+    return session.exec(delete(table).where(belongs_to_chat)).rowcount
 
 
 def _delete_or_unlink_jargons(session: Any, session_id: str) -> Dict[str, int]:
@@ -1162,7 +1160,7 @@ def _delete_or_unlink_jargons(session: Any, session_id: str) -> Dict[str, int]:
 
 
 def _delete_chat_session_scope(chat_session: ChatSession) -> Dict[str, Any]:
-    """删除聊天流及所有直接归属该 session_id 的数据库记录。"""
+    """在同一事务内清理聊天流、观察记录、附件绑定和学习数据。"""
 
     session_id = chat_session.session_id
     with core_chat_manager.deleting_session(session_id), get_db_session(auto_commit=False) as session:
@@ -1181,12 +1179,14 @@ def _delete_chat_session_scope(chat_session: ChatSession) -> Dict[str, Any]:
             )
         total_deleted += jargon_result["deleted"]
 
-        for key, label, model, field_name in SESSION_DELETE_TABLES:
-            deleted_count = _delete_rows_by_text_field(session, model, field_name, session_id)
-            if model is ChatSession and deleted_count != 1:
+        for scope in CHAT_DATA_SCOPES:
+            if scope.delete_key is None:
+                continue
+            deleted_count = _delete_scoped_rows(session, scope, session_id)
+            if scope.table == ChatSession.__tablename__ and deleted_count != 1:
                 raise HTTPException(status_code=404, detail=f"聊天流不存在: {session_id}")
             total_deleted += deleted_count
-            items.append({"key": key, "label": label, "count": deleted_count})
+            items.append({"key": scope.delete_key, "label": scope.label, "count": deleted_count})
 
         # 先执行全部数据库写入，避免 SQL 失败时已删除文件中的策略。
         session.flush()
@@ -1218,19 +1218,38 @@ def _delete_chat_session_scope(chat_session: ChatSession) -> Dict[str, Any]:
     }
 
 
+def _history_target(group_id: Optional[str], platform: Optional[str]) -> Dict[str, Optional[str]]:
+    """本地历史接口只接受主人私聊、虚拟群或旧 WebUI 群聊。"""
+    if group_id is None and platform is None:
+        return {"user_id": INTERNAL_CHAT_USER_ID}
+    if not group_id or not group_id.strip():
+        raise HTTPException(status_code=400, detail="虚拟群聊需要指定 group_id")
+    group_id = group_id.strip()
+    if platform is not None:
+        platform = platform.strip()
+        if not platform:
+            raise HTTPException(status_code=400, detail="platform 不能为空")
+    if not group_id.startswith(VIRTUAL_GROUP_ID_PREFIX):
+        if platform is not None and platform != WEBUI_CHAT_PLATFORM:
+            raise HTTPException(status_code=400, detail="本地聊天历史接口不能操作平台真实群聊")
+        platform = WEBUI_CHAT_PLATFORM
+    return {"group_id": group_id, "platform": platform}
+
+
 @router.get("/history")
 def get_chat_history(
     limit: int = Query(default=50, ge=1, le=200),
-    group_id: Optional[str] = Query(default=None),
+    group_id: Optional[str] = None,
+    platform: Optional[str] = None,
 ) -> Dict[str, object]:
     """获取聊天历史记录。
 
-    优先按 ``group_id`` 加载虚拟群聊历史；未提供时加载内部统一聊天的历史。
+    按 ``platform`` 和 ``group_id`` 加载虚拟群聊历史；均未提供时加载内部统一聊天的历史。
     """
-    if group_id:
-        history = chat_history.get_history(limit, group_id=group_id)
-    else:
-        history = chat_history.get_history(limit, user_id=INTERNAL_CHAT_USER_ID)
+    try:
+        history = chat_history.get_history(limit, **_history_target(group_id, platform))
+    except AmbiguousVirtualGroup as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"success": True, "messages": history, "total": len(history)}
 
 
@@ -1481,7 +1500,7 @@ async def _read_chat_scheduling_status(session_id: str) -> Dict[str, object]:
 
 @router.delete("/sessions/{session_id}")
 async def delete_chat_session(session_id: str) -> Dict[str, object]:
-    """删除聊天流及所有与该 session_id 直接关联的数据。"""
+    """删除聊天流及关联的消息、观察记录、附件绑定、学习数据和策略。"""
 
     normalized_session_id = str(session_id or "").strip()
     if not normalized_session_id:
@@ -1736,17 +1755,20 @@ async def delete_chat_session_prompt(session_id: str, index: int, revision: Opti
 
 @router.delete("/history")
 async def clear_chat_history(
-    group_id: Optional[str] = Query(default=None),
+    group_id: Optional[str] = None,
+    platform: Optional[str] = None,
 ) -> Dict[str, object]:
     """清空聊天历史记录。
 
-    优先按 ``group_id`` 清理虚拟群聊历史；未提供时清理内部统一聊天的历史。
+    按 ``platform`` 和 ``group_id`` 清理虚拟群聊历史；均未提供时清理内部统一聊天的历史。
     """
-    target = {"group_id": group_id} if group_id else {"user_id": INTERNAL_CHAT_USER_ID}
-    session_ids = await asyncio.to_thread(chat_history._resolve_session_ids, **target)
+    try:
+        session_ids = await asyncio.to_thread(chat_history._resolve_session_ids, **_history_target(group_id, platform))
+    except AmbiguousVirtualGroup as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     for session_id in session_ids:
         await run_on_main_loop(heartflow_manager.clear_chat_history_context(session_id))
-    deleted = await asyncio.to_thread(chat_history.clear_history, **target)
+    deleted = await asyncio.to_thread(chat_history.clear_session_messages, session_ids)
     return {"success": True, "message": f"已清空 {deleted} 条聊天记录"}
 
 

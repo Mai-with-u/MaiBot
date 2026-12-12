@@ -184,8 +184,6 @@ const defaultHistoryState: SessionHistoryState = { loaded: false, loading: false
 const historyStates = new Map<string, SessionHistoryState>()
 /** 重新订阅时各聊天流已有条目的最大事件号；其后可能漏掉事件，下次同步最新一页时据此判断是否断档 */
 const staleBoundaries = new Map<string, number>()
-/** 每次重新订阅或清空后递增，用于丢弃过期的历史加载结果 */
-let historyGeneration = 0
 let maxObservedEventId = 0
 /** 用户清空时间线时的最大事件号，此前的事件不再通过历史加载恢复 */
 let clearedThroughEventId = 0
@@ -374,7 +372,9 @@ function detachRemovedEntries(removed: TimelineEntry[], reopenHistory: boolean) 
     markTimelineDirty(sessionId)
     if (!reopenHistory) continue
     const state = historyStates.get(sessionId)
-    if (state && !state.hasMore) historyStates.set(sessionId, { ...state, hasMore: true })
+    if (state && !state.loading && !state.hasMore) {
+      historyStates.set(sessionId, { ...state, hasMore: true })
+    }
   }
 }
 
@@ -1133,7 +1133,6 @@ function getNewestEventId(timeline: TimelineEntry[]) {
  * 已有条目先保留，记录其最大事件号，等最新一页到达后再判断中间是否断档。
  */
 function markHistoryStale() {
-  historyGeneration += 1
   historyStates.clear()
   for (const sessionId of Array.from(timelinesBySession.keys())) {
     // 上一次断档还没来得及同步又再次断开：更早的那段已无法确认连续，直接丢弃。
@@ -1180,13 +1179,14 @@ function loadSessionHistory(sessionId: string, mode: 'latest' | 'older') {
     return
   }
 
-  const generation = historyGeneration
-  historyStates.set(sessionId, { ...state, loading: true })
+  // 删除单个聊天流、清空或重新订阅后，只接受当前分页请求的结果。
+  const loadingState = { ...state, loading: true }
+  historyStates.set(sessionId, loadingState)
   notifyStoreListeners()
   maisakaMonitorClient
     .loadHistory(sessionId, beforeEventId)
     .then((page) => {
-      if (generation !== historyGeneration) return
+      if (historyStates.get(sessionId) !== loadingState) return
       if (mode === 'latest') resolveStaleBoundary(sessionId, page)
       historyStates.set(sessionId, {
         loaded: true,
@@ -1196,7 +1196,7 @@ function loadSessionHistory(sessionId: string, mode: 'latest' | 'older') {
       notifyStoreListeners()
     })
     .catch((error) => {
-      if (generation !== historyGeneration) return
+      if (historyStates.get(sessionId) !== loadingState) return
       console.error('MaiSaka 监控历史加载失败:', error)
       // 失败后不自动重试，避免触顶加载反复请求；重新订阅时会重置。
       historyStates.set(sessionId, { loaded: mode === 'older', loading: false, hasMore: false })
@@ -1277,6 +1277,49 @@ function stopMonitorSubscriptionIfIdle() {
   }
 }
 
+/** 服务端删除成功后，同步移除本标签缓存的聊天流和 Focus 组里的成员消息。 */
+export function removeDeletedChatFromMonitor(sessionId: string) {
+  const belongsToChat = (data: MaisakaMonitorEvent['data']) =>
+    'session_id' in data &&
+    (data.session_id === sessionId ||
+      (data.session_id.startsWith('focus:') &&
+        'source_session_id' in data &&
+        data.source_session_id === sessionId))
+
+  removeTimelineEntries(sessionId, () => true)
+  timelinesBySession.delete(sessionId)
+  for (const id of timelinesBySession.keys()) {
+    if (id.startsWith('focus:')) removeTimelineEntries(id, (entry) => belongsToChat(entry.data))
+  }
+  cachedLatestMessages = new Map(cachedLatestMessages)
+  for (const [id, entry] of cachedLatestMessages) {
+    if (!belongsToChat(entry.data)) continue
+    const remaining = timelinesBySession.get(id)?.filter(isMessageEntry).at(-1)
+    if (remaining) cachedLatestMessages.set(id, remaining)
+    else cachedLatestMessages.delete(id)
+  }
+  latestMessagesDirty = true
+  cachedSessions = new Map(cachedSessions)
+  cachedSessions.delete(sessionId)
+  sessionsDirty = true
+  ensureMutableStageStatuses().delete(sessionId)
+  llmNotices = new Map(llmNotices)
+  llmNotices.delete(sessionId)
+  llmNoticesDirty = true
+  cachedSubagentTasks.delete(sessionId)
+  dirtySubagentSessions.add(sessionId)
+  subagentLogs.delete(sessionId)
+  countedEventIds.delete(sessionId)
+  historyStates.delete(sessionId)
+  staleBoundaries.delete(sessionId)
+  for (const [key, event] of orphanMessageUpdates) {
+    if (belongsToChat(event.data)) orphanMessageUpdates.delete(key)
+  }
+  filterInPlace(pendingReplayEvents, (event) => !belongsToChat(event.data))
+  if (cachedSelectedSession === sessionId) setSelectedSession(null)
+  notifyStoreListeners()
+}
+
 function clearTimeline() {
   cachedTimeline = []
   timelinesBySession.clear()
@@ -1295,7 +1338,6 @@ function clearTimeline() {
   subagentLogs.clear()
   historyStates.clear()
   staleBoundaries.clear()
-  historyGeneration += 1
   dirtySessionTimelines.clear()
   dirtySubagentSessions.clear()
   publishedSessionTimelines.clear()

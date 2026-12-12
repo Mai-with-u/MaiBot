@@ -60,6 +60,7 @@ import {
   type ChatTalkFrequencyRule,
 } from '@/lib/chat-management-api'
 import { cn } from '@/lib/utils'
+import { removeDeletedChatFromMonitor } from '@/routes/monitor/use-maisaka-monitor'
 
 type LearningKind = 'expression' | 'jargon'
 
@@ -1277,6 +1278,7 @@ function DeleteChatStreamDialog({
       setProgress(35)
       setStage('清理聊天流关联数据')
       const result = await deleteMutation.mutateAsync(chat.session_id)
+      removeDeletedChatFromMonitor(chat.session_id)
       setProgress(82)
       setStage('刷新聊天流列表')
       await Promise.all([
@@ -1310,18 +1312,16 @@ function DeleteChatStreamDialog({
             <AlertTriangle className="h-5 w-5" />
             严肃确认：删除聊天流
           </DialogTitle>
-          <DialogDescription>
-            此操作不可撤销。删除后会清理所有与该 session_id 直接相关的数据。
-          </DialogDescription>
+          <DialogDescription>删除后无法恢复。附件原件和其他聊天流的访问权限会保留。</DialogDescription>
         </DialogHeader>
         <DialogBody>
           <div className="space-y-4">
             <div className="border-destructive/40 bg-destructive/10 rounded-md border p-3 text-sm">
               <div className="text-destructive font-medium">将被清理的数据包括：</div>
               <ul className="text-muted-foreground mt-2 list-disc space-y-1 pl-5">
-                <li>聊天流记录和该 session_id 下的所有消息。</li>
+                <li>聊天流记录、消息、观察记录和附件绑定。</li>
                 <li>表达学习、黑话关联、工具调用记录。</li>
-                <li>消息统计、高频词等以该聊天流为归属的数据。</li>
+                <li>消息统计、高频词和本聊天流的适配器放行规则。</li>
               </ul>
             </div>
 

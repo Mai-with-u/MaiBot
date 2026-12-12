@@ -1,5 +1,6 @@
 """统一 WebSocket 路由。"""
 
+from dataclasses import replace
 from typing import Any, Dict, Optional, Set, cast
 
 import asyncio
@@ -13,6 +14,7 @@ from src.services.internal_chat_profile import get_internal_chat_user_name
 from src.webui.logs_ws import load_recent_logs
 from src.webui.routers.chat.service import (
     INTERNAL_CHAT_USER_ID,
+    ChatSessionConnection,
     chat_manager,
     dispatch_chat_event,
     normalize_chat_client_info,
@@ -489,34 +491,15 @@ async def _close_chat_session(connection_id: str, message: Dict[str, Any]) -> No
     )
 
 
-async def _process_chat_message(connection_id: str, client_session_id: str, data: Dict[str, Any]) -> None:
-    """在后台处理聊天消息事件。
-
-    Args:
-        connection_id: 连接 ID。
-        client_session_id: 前端会话 ID。
-        data: 客户端提交的消息数据。
-    """
-    session_id = websocket_manager.get_chat_session_id(connection_id, client_session_id)
-    if session_id is None:
-        return
-
-    session_state = chat_manager.get_session(session_id)
-    if session_state is None:
-        return
-
-    next_user_name, next_virtual_config = await dispatch_chat_event(
-        session_id=session_id,
-        session_id_prefix=session_id[:8],
+async def _process_chat_message(sender: ChatSessionConnection, data: Dict[str, Any]) -> None:
+    """按接收请求时的身份处理消息。发送完成时，标签可能已经切换身份或关闭。"""
+    await dispatch_chat_event(
+        session_id=sender.session_id,
+        session_id_prefix=sender.session_id[:8],
         data=data,
-        current_user_name=session_state.user_name,
-        normalized_user_id=session_state.user_id,
-        current_virtual_config=session_state.virtual_config,
-    )
-    chat_manager.update_session_context(
-        session_id=session_id,
-        user_name=next_user_name,
-        virtual_config=next_virtual_config,
+        current_user_name=sender.user_name,
+        normalized_user_id=sender.user_id,
+        current_virtual_config=sender.virtual_config,
     )
 
 
@@ -530,7 +513,8 @@ async def _handle_chat_message_send(connection_id: str, message: Dict[str, Any])
     request_id = cast(Optional[str], message.get("id"))
     client_session_id = str(message.get("session") or "").strip()
     session_id = websocket_manager.get_chat_session_id(connection_id, client_session_id)
-    if session_id is None:
+    session_state = chat_manager.get_session(session_id) if session_id is not None else None
+    if session_state is None:
         await websocket_manager.send_response(
             connection_id,
             request_id=request_id,
@@ -539,6 +523,8 @@ async def _handle_chat_message_send(connection_id: str, message: Dict[str, Any])
         )
         return
 
+    # session.open 可复用同一连接并替换身份。在应答前固定这条消息的收发上下文。
+    sender = replace(session_state)
     data = _get_request_data(message)
     payload = {
         "type": "message",
@@ -555,7 +541,7 @@ async def _handle_chat_message_send(connection_id: str, message: Dict[str, Any])
         ok=True,
         data={"accepted": True, "session": client_session_id},
     )
-    _track_background_task(asyncio.create_task(_process_chat_message(connection_id, client_session_id, payload)))
+    _track_background_task(asyncio.create_task(_process_chat_message(sender, payload)))
 
 
 async def _handle_chat_nickname_update(connection_id: str, message: Dict[str, Any]) -> None:

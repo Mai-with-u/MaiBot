@@ -1,10 +1,16 @@
 from base64 import b64encode
+from unittest.mock import AsyncMock
 
 import asyncio
 
 import pytest
 
-from src.webui.routers.chat.service import create_message_data, normalize_chat_images
+from src.webui.routers.chat.service import (
+    ChatConnectionManager,
+    ChatSessionConnection,
+    create_message_data,
+    normalize_chat_images,
+)
 from src.webui.routers.websocket import unified as unified_ws
 
 
@@ -121,18 +127,23 @@ async def test_chat_websocket_send_accepts_image_payload(monkeypatch: pytest.Mon
             )
 
     async def fake_process_chat_message(
-        connection_id: str,
-        client_session_id: str,
+        sender: ChatSessionConnection,
         data: dict[str, object],
     ) -> None:
         processed_payloads.append(
             {
-                "connection_id": connection_id,
-                "client_session_id": client_session_id,
+                "connection_id": sender.connection_id,
+                "client_session_id": sender.client_session_id,
                 **data,
             }
         )
 
+    chats = ChatConnectionManager()
+    await chats.connect(
+        session_id="internal-session-1", connection_id="connection-1", client_session_id="tab-1",
+        user_id="owner", user_name="Alice", virtual_config=None, client_info=None, sender=AsyncMock(),
+    )
+    monkeypatch.setattr(unified_ws, "chat_manager", chats)
     monkeypatch.setattr(unified_ws, "websocket_manager", FakeWebSocketManager())
     monkeypatch.setattr(unified_ws, "_process_chat_message", fake_process_chat_message)
 

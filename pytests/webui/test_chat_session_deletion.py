@@ -4,7 +4,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Iterator
+from typing import Iterator, List
 from unittest.mock import AsyncMock, Mock
 
 from fastapi import HTTPException
@@ -21,7 +21,10 @@ from src.chat.message_receive.chat_manager import ChatManager
 from src.cli import maisaka_cli
 from src.common import runtime_loop
 from src.common.database.database_model import ChatSession, Messages
+from src.files.config import FilesConfig
+from src.files.store import FileStore
 from src.maisaka import runtime as maisaka_runtime
+from src.maisaka.monitor import event_store
 from src.platform_io.adapter_policy import AdapterIdentity, AdapterPolicyManager
 from src.services import chat_migration_gate
 from src.webui.routers.chat import routes
@@ -56,6 +59,7 @@ def chats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNam
     monkeypatch.setattr(chat_migration_gate, "chat_migration_gate", gate)
     monkeypatch.setattr(routes, "chat_migration_gate", gate)
     monkeypatch.setattr(routes, "get_db_session", db)
+    monkeypatch.setattr(event_store, "get_db_session", db)
     monkeypatch.setattr(routes, "get_adapter_policy_manager", lambda: policy)
     monkeypatch.setattr(routes, "core_chat_manager", manager)
     monkeypatch.setattr(routes, "heartflow_manager", runtimes)
@@ -157,6 +161,53 @@ async def test_delete_drains_inbound_on_main_loop_and_fences_stale_work(chats, m
     assert await asyncio.to_thread(save, [(old_revision, old_row)]) == 0
     rows, messages = await asyncio.to_thread(chats.stored)
     assert len(rows) == 1 and rows[0].user_nickname == "用户" and not messages
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_observation_and_detaches_only_its_own_files(
+    chats: SimpleNamespace, tmp_path: Path,
+) -> None:
+    sid = chats.sid
+    other = "other-session"
+    focus = "focus:team"
+    files = await asyncio.to_thread(FileStore, tmp_path / "files", chats.engine, FilesConfig())
+    asset = await asyncio.to_thread(files.begin_upload, sid, "shared.txt")
+    await asyncio.to_thread(files.append, asset.file_ref, asset.transfer_id, b"shared")
+    await asyncio.to_thread(files.finish, asset.file_ref, asset.transfer_id)
+    await asyncio.to_thread(files.grant, asset.file_ref, other)
+    for source in (sid, other):
+        payload = {"session_id": source, "content": source, "message_id": source}
+        await asyncio.to_thread(event_store.record_monitor_event, "message.ingested", payload)
+        await asyncio.to_thread(
+            event_store.record_monitor_event, "message.ingested",
+            {**payload, "session_id": focus, "source_session_id": source},
+        )
+
+    async def replay(session_id: str) -> List[str]:
+        page = await asyncio.to_thread(event_store.load_session_event_page, session_id=session_id)
+        return [event["data"]["content"] for event in page.events]
+
+    chats.policy.deleting_chat_overrides.side_effect = OSError("策略写入失败")
+    with pytest.raises(OSError, match="策略写入失败"):
+        await routes.delete_chat_session(sid)
+    assert await replay(sid) == [sid]
+    assert await replay(focus) == [sid, other]
+    assert await asyncio.to_thread(files.read_bytes, asset.file_ref, sid) == b"shared"
+
+    chats.policy.deleting_chat_overrides.side_effect = None
+    result = await routes.delete_chat_session(sid)
+    assert isinstance(result["items"], list)
+    counts = {item["key"]: item["count"] for item in result["items"]}
+    assert await replay(sid) == []
+    assert await replay(other) == [other]
+    assert await replay(focus) == [other]
+    assert counts["maisaka_monitor_events"] == 2 and counts["file_bindings"] == 1
+    recreated = await chats.manager.register_and_get_session(chats.message)
+    assert recreated.session_id == sid
+    assert await asyncio.to_thread(files.list, sid) == []
+    with pytest.raises(PermissionError):
+        await asyncio.to_thread(files.read_bytes, asset.file_ref, sid)
+    assert await asyncio.to_thread(files.read_bytes, asset.file_ref, other) == b"shared"
 
 
 @pytest.mark.asyncio
