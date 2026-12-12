@@ -1,16 +1,18 @@
-"""expression 与 jargon 共用的聊天流批量查询。
+"""表达、黑话和记忆管理页面共用的聊天流批量查询。
 
 展示名回退文案两边不一致，留在各自路由里。这里只提供同构的批量读取、
 存在性校验、共享组全局标记、空值置后排序、计数和分页偏移。
 """
 
+from datetime import datetime
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from fastapi import HTTPException
-from sqlalchemy import case, func
+from sqlalchemy import DateTime, case, func, text
 from sqlmodel import col, select
+import json
 
-from src.common.database.database_model import ChatSession, Messages
+from src.common.database.database_model import ChatSession
 
 GLOBAL_SHARING_RULE: Dict[str, str] = {"platform": "*", "item_id": "*", "rule_type": "all"}
 
@@ -26,46 +28,74 @@ def display_name_from_message(message: Any) -> Optional[str]:
 
     if message.group_id:
         return message.group_name or f"群聊{message.group_id}"
-    private_name = message.user_cardname or message.user_nickname or (
-        f"用户{message.user_id}" if message.user_id else None
+    private_name = (
+        message.user_cardname or message.user_nickname or (f"用户{message.user_id}" if message.user_id else None)
     )
     return f"{private_name}的私聊" if private_name else None
 
 
+# 在 (session_id, timestamp) 索引末端定位最新消息。同一时间取最大的主键，
+# 与历史消息列表的排序保持一致。一次绑定整个会话集合，不随会话数增加 SQL 次数。
+_LATEST_MESSAGE_FROM = """
+    FROM json_each(:ids) AS target
+    JOIN mai_messages AS m ON m.id = (
+        SELECT id FROM mai_messages WHERE session_id = target.value
+        ORDER BY timestamp DESC, id DESC LIMIT 1
+    )
+"""
+_LATEST_TIMES = text("SELECT m.session_id, m.timestamp " + _LATEST_MESSAGE_FROM).columns(timestamp=DateTime)
+_IDENTITY_COLUMNS = "m.session_id, m.group_id, m.group_name, m.user_id, m.user_cardname, m.user_nickname"
+_LATEST_IDENTITIES = text("SELECT " + _IDENTITY_COLUMNS + _LATEST_MESSAGE_FROM)
+# 名称解析需要保留同一最新时刻的其他候选，部分平台的发送侧记录缺少身份信息。
+_LATEST_NAME_CANDIDATES = text(
+    "SELECT "
+    + _IDENTITY_COLUMNS
+    + """
+    FROM json_each(:ids) AS target
+    JOIN mai_messages AS m ON m.session_id = target.value AND m.timestamp = (
+        SELECT timestamp FROM mai_messages WHERE session_id = target.value ORDER BY timestamp DESC LIMIT 1
+    )
+    ORDER BY m.id DESC
+    """
+)
+
+
+def batch_latest_message_identities(
+    session_ids: Iterable[Optional[str]], db_session: Any
+) -> Dict[str, Dict[str, Optional[str]]]:
+    """仅取每个会话的最新消息身份字段，不加载正文和媒体。"""
+    ids = unique_session_ids(session_ids)
+    if not ids:
+        return {}
+    rows = db_session.connection().execute(_LATEST_IDENTITIES, {"ids": json.dumps(ids)})
+    return {
+        row.session_id: {
+            "group_id": row.group_id,
+            "group_name": row.group_name,
+            "user_id": row.user_id,
+            "user_cardname": row.user_cardname,
+            "user_nickname": row.user_nickname,
+        }
+        for row in rows
+    }
+
+
 def latest_message_display_name(session_id: str, db_session: Any) -> Optional[str]:
     """读取单个聊天流最新一条消息上的展示名。"""
-
-    message = db_session.exec(
-        select(Messages)
-        .where(col(Messages.session_id) == session_id)
-        .order_by(col(Messages.timestamp).desc())
-        .limit(1)
-    ).first()
-    return display_name_from_message(message) if message else None
+    return batch_latest_message_display_names([session_id], db_session).get(session_id)
 
 
 def batch_latest_message_display_names(session_ids: Sequence[Optional[str]], db_session: Any) -> Dict[str, str]:
     """一次取回各聊天流最新消息上的展示名。空列表不查询。
 
-    同一时间戳多行时保留先读到且能解析出名称的那条。
+    同一时间戳多行时按主键倒序保留首个能解析的名称。
     """
-
-    ordered_ids = unique_session_ids(session_ids)
-    if not ordered_ids:
+    ids = unique_session_ids(session_ids)
+    if not ids:
         return {}
-
-    latest = (
-        select(Messages.session_id, func.max(Messages.timestamp).label("latest_timestamp"))
-        .where(col(Messages.session_id).in_(ordered_ids))
-        .group_by(Messages.session_id)
-        .subquery()
-    )
-    statement = select(Messages).join(
-        latest,
-        (col(Messages.session_id) == latest.c.session_id) & (col(Messages.timestamp) == latest.c.latest_timestamp),
-    )
     resolved: Dict[str, str] = {}
-    for message in db_session.exec(statement).all():
+    rows = db_session.connection().execute(_LATEST_NAME_CANDIDATES, {"ids": json.dumps(ids)})
+    for message in rows:
         if message.session_id in resolved:
             continue
         if name := display_name_from_message(message):
@@ -83,19 +113,12 @@ def load_chat_sessions(session_ids: Sequence[Optional[str]], db_session: Any) ->
     return {row.session_id: row for row in rows}
 
 
-def batch_latest_message_times(session_ids: Iterable[Optional[str]], db_session: Any) -> Dict[str, Any]:
+def batch_latest_message_times(session_ids: Iterable[Optional[str]], db_session: Any) -> Dict[str, datetime]:
     """一次取回各聊天流最新消息时间。空列表不查询。"""
-
-    ordered_ids = unique_session_ids(session_ids)
-    if not ordered_ids:
+    ids = unique_session_ids(session_ids)
+    if not ids:
         return {}
-    return dict(
-        db_session.exec(
-            select(Messages.session_id, func.max(Messages.timestamp))
-            .where(col(Messages.session_id).in_(ordered_ids))
-            .group_by(col(Messages.session_id))
-        ).all()
-    )
+    return dict(db_session.connection().execute(_LATEST_TIMES, {"ids": json.dumps(ids)}).all())
 
 
 def require_known_chat_id(chat_id: Optional[str], chat_manager: Any) -> str:

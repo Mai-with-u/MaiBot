@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Protocol, Tuple, cast
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Protocol, Tuple
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func
 from sqlmodel import col, select
 
 import asyncio
@@ -28,6 +27,7 @@ from src.common.logger import get_logger
 from src.person_info.person_info import resolve_person_id_for_memory
 from src.services.memory_flow_service import memory_automation_service
 from src.services.memory_service import MemorySearchResult, memory_service
+from src.webui.services.chat_display_resolver import batch_latest_message_identities
 
 
 router = APIRouter(prefix="/memory", tags=["memory"])
@@ -425,38 +425,8 @@ def _get_chat_name(chat_session: _ChatNameSource, latest_messages: dict[str, dic
     return f"{private_name}的私聊" if private_name else chat_id
 
 
-def _prefetch_latest_messages_by_session(db_session: Any, session_ids: list[str]) -> dict[str, dict[str, Any]]:
-    if not session_ids:
-        return {}
-
-    # 只取每个聊天流时间戳最大的一条消息（SQLite 对唯一 max 聚合的裸列取值来自命中行），
-    # 原写法把会话内全部消息拉回 Python 再逐行丢弃，大聊天流会拖回几十万行
-    statement = (
-        cast(Any, select)(
-            col(Messages.session_id),
-            col(Messages.group_id),
-            col(Messages.group_name),
-            col(Messages.user_id),
-            col(Messages.user_cardname),
-            col(Messages.user_nickname),
-            func.max(col(Messages.timestamp)).label("max_timestamp"),
-        )
-        .where(col(Messages.session_id).in_(session_ids))
-        .group_by(col(Messages.session_id))
-    )
-    latest: dict[str, dict[str, Any]] = {}
-    for row in db_session.exec(statement).all():
-        chat_id = str(row[0] or "").strip()
-        if not chat_id:
-            continue
-        latest[chat_id] = {
-            "group_id": row[1],
-            "group_name": row[2],
-            "user_id": row[3],
-            "user_cardname": row[4],
-            "user_nickname": row[5],
-        }
-    return latest
+def _prefetch_latest_messages_by_session(db_session: Any, session_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    return batch_latest_message_identities(session_ids, db_session)
 
 
 def _validate_import_chat_id(payload: dict[str, Any]) -> dict[str, Any]:

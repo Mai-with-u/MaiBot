@@ -1,0 +1,76 @@
+"""聊天流列表按已有索引定位最新消息，浅历史与长历史使用同一条查询。"""
+
+from datetime import datetime, timedelta
+from typing import List
+
+from sqlalchemy import create_engine, event
+from sqlmodel import Session
+
+from src.common.database.database_model import Messages
+from src.webui.services.chat_display_resolver import (
+    batch_latest_message_display_names,
+    batch_latest_message_identities,
+    batch_latest_message_times,
+    latest_message_display_name,
+)
+
+
+def test_latest_message_queries_use_index_and_resolve_ties() -> None:
+    engine = create_engine("sqlite://")
+    Messages.__table__.create(engine)
+    latest = datetime(2026, 1, 1, 0, 0, 0, 123456)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE INDEX latest ON mai_messages(session_id, timestamp)")
+        connection.execute(
+            Messages.__table__.insert(),
+            [
+                dict(
+                    message_id=str(i),
+                    timestamp=latest - timedelta(seconds=5000 - i),
+                    session_id="群",
+                    platform="test",
+                    user_id="user",
+                    user_nickname="旧名称",
+                    raw_content=b"",
+                )
+                for i in range(5000)
+            ],
+        )
+    with Session(engine) as session:
+        for sid, name, group_id in (("群", "一", "g"), ("群", "二", "g"), ("私聊", "甲", None), ("私聊", "", None)):
+            session.add(
+                Messages(
+                    message_id=f"{sid}-{name}",
+                    timestamp=latest,
+                    session_id=sid,
+                    platform="test",
+                    user_id="user" if name else "",
+                    user_nickname=name,
+                    group_id=group_id,
+                    group_name=name if group_id else None,
+                    raw_content=b"",
+                )
+            )
+        session.commit()
+        sql: List[str] = []
+        event.listen(engine, "before_cursor_execute", lambda conn, cursor, stmt, *args: sql.append(stmt))
+        for query in (batch_latest_message_times, batch_latest_message_identities, batch_latest_message_display_names):
+            assert query(["", None], session) == {}
+        assert not sql
+        ids = ["群", "私聊", "群", "缺失", "", None]
+        # 使用 SQLite 指令计数验证不会遍历 5000 条历史，避免按机器速度设耗时阈值。
+        ticks: List[int] = []
+        db = session.connection().connection.driver_connection
+        db.set_progress_handler(lambda: ticks.append(1), 1000)
+        try:
+            assert batch_latest_message_times(ids, session) == {"群": latest, "私聊": latest}
+            identities = batch_latest_message_identities(ids, session)
+            assert set(identities) == {"群", "私聊"}
+            assert identities["群"]["group_name"] == "二"
+            assert batch_latest_message_display_names(ids, session) == {"群": "二", "私聊": "甲的私聊"}
+            assert latest_message_display_name("群", session) == "二"
+        finally:
+            db.set_progress_handler(None, 0)
+        assert len(sql) == 4
+        assert not ticks
+    engine.dispose()
