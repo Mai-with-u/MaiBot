@@ -364,6 +364,8 @@ def _is_bot_mentioned(event_type: str, payload: Mapping[str, Any], content: str,
     if event_type != GROUP_MESSAGE_EVENT or not account_id:
         return False
     for mention in payload.get("mentions") or []:
+        if isinstance(mention, Mapping) and mention.get("is_you") is True:
+            return True
         if isinstance(mention, Mapping) and any(
             str(mention.get(key) or "").strip() == account_id
             for key in ("id", "openid", "user_openid", "member_openid")
