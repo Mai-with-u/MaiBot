@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { useHostRuntime } from '@/host/state'
 
 import { DashboardStylePreviewContext, ThemeProviderContext } from '@/lib/theme-context'
+import { getSetting } from '@/lib/settings-manager'
 import { getCommonSettings, saveWebUIStyle } from '@/host/api'
 import { buildFutureRetroTexture } from '@/lib/theme/future-retro'
 import { DEFAULT_DASHBOARD_STYLE, DEFAULT_FUTURE_RETRO_STYLE_CONFIG } from '@/lib/theme/tokens'
@@ -76,6 +77,19 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
     if (themeMode !== 'system') return themeMode
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
   }, [themeMode, systemThemeTick])
+
+  useEffect(() => {
+    const syncSetting = (event: Event) => {
+      const { key } = (event as CustomEvent<{ key: string }>).detail
+      if (key === 'theme') setThemeMode(getSetting('theme'))
+      if (key === 'accentColor') {
+        const accentColor = getSetting('accentColor')
+        setThemeConfig((prev) => ({ ...prev, accentColor }))
+      }
+    }
+    window.addEventListener('maibot-settings-change', syncSetting)
+    return () => window.removeEventListener('maibot-settings-change', syncSetting)
+  }, [])
 
   useEffect(() => {
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
@@ -240,10 +254,11 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
   const resetTheme = useCallback(() => {
     resetThemeToDefault()
     removeCustomCSS()
+    setThemeMode(defaultTheme)
     const defaultThemeConfig = loadThemeConfig()
     setThemeConfig(defaultThemeConfig)
     void persistRemoteWebUIStyle(defaultThemeConfig.dashboardStyle)
-  }, [persistRemoteWebUIStyle])
+  }, [defaultTheme, persistRemoteWebUIStyle])
 
   const value = useMemo(
     () => ({

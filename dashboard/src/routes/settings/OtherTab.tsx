@@ -210,14 +210,6 @@ export function OtherTab() {
                 ? t('settings.other.importSkippedSuffix', { skipped: result.skipped.length })
                 : ''),
           })
-
-          // 提示用户刷新页面以应用所有更改
-          if (result.imported.includes('theme') || result.imported.includes('accentColor')) {
-            toast({
-              title: t('settings.other.importRefreshHint'),
-              description: t('settings.other.importRefreshHintDesc'),
-            })
-          }
         } else {
           toast({
             title: t('settings.other.importFailed'),

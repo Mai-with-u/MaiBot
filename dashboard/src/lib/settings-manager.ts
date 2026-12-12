@@ -3,15 +3,12 @@
  * 统一管理所有前端 localStorage 设置
  */
 
-import { DEFAULT_ACCENT_COLOR_HSL } from './theme/palette'
+import { DEFAULT_ACCENT_COLOR_HSL, isValidHSLString, normalizeAccentColor } from './theme/palette'
+import { THEME_STORAGE_KEYS } from './theme/storage'
 
-// 所有设置的 key 定义
+// 主题键由 theme/storage 维护
 export const STORAGE_KEYS = {
   // 外观设置
-  /** @deprecated 使用新的主题系统 — 见 @/lib/theme/storage.ts 的 THEME_STORAGE_KEYS.MODE */
-  THEME: 'maibot-ui-theme',
-  /** @deprecated 使用新的主题系统 — 见 @/lib/theme/storage.ts 的 THEME_STORAGE_KEYS.ACCENT */
-  ACCENT_COLOR: 'accent-color',
   ENABLE_ANIMATIONS: 'maibot-animations',
   ENABLE_AVATAR_FETCH: 'maibot-enable-avatar-fetch',
 
@@ -103,6 +100,10 @@ export function getSetting<K extends keyof Settings>(key: K): Settings[K] {
     return DEFAULT_SETTINGS[key]
   }
 
+  if (key === 'accentColor') {
+    return normalizeAccentColor(stored) as Settings[K]
+  }
+
   // 根据默认值类型进行转换
   const defaultValue = DEFAULT_SETTINGS[key]
 
@@ -123,12 +124,13 @@ export function getSetting<K extends keyof Settings>(key: K): Settings[K] {
  */
 export function setSetting<K extends keyof Settings>(key: K, value: Settings[K]): void {
   const storageKey = getStorageKey(key)
-  localStorage.setItem(storageKey, String(value))
+  const stored = key === 'accentColor' ? normalizeAccentColor(String(value)) : value
+  localStorage.setItem(storageKey, String(stored))
 
   // 触发自定义事件，通知其他组件设置已更新
   window.dispatchEvent(
     new CustomEvent('maibot-settings-change', {
-      detail: { key, value },
+      detail: { key, value: stored },
     })
   )
 }
@@ -209,6 +211,13 @@ export function importSettings(settings: Partial<ExportableSettings>): {
         if (settingKey === 'theme' && !['light', 'dark', 'system'].includes(value as string)) {
           skipped.push(key)
           continue
+        }
+        if (settingKey === 'accentColor') {
+          const color = (value as string).trim()
+          if (!isValidHSLString(color) && !/^#(?:[0-9a-f]{3}){1,2}$/i.test(color)) {
+            skipped.push(key)
+            continue
+          }
         }
         if (settingKey === 'logFontSize' && !['xs', 'sm', 'base'].includes(value as string)) {
           skipped.push(key)
@@ -379,8 +388,8 @@ export function formatBytes(bytes: number): string {
 // 内部辅助函数：获取 localStorage key
 function getStorageKey(settingKey: keyof Settings): string {
   const keyMap: Record<keyof Settings, string> = {
-    theme: STORAGE_KEYS.THEME,
-    accentColor: STORAGE_KEYS.ACCENT_COLOR,
+    theme: THEME_STORAGE_KEYS.MODE,
+    accentColor: THEME_STORAGE_KEYS.ACCENT,
     enableAnimations: STORAGE_KEYS.ENABLE_ANIMATIONS,
     enableAvatarFetch: STORAGE_KEYS.ENABLE_AVATAR_FETCH,
     alwaysShowUpdateNotice: STORAGE_KEYS.ALWAYS_SHOW_UPDATE_NOTICE,

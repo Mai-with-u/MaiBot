@@ -9,6 +9,7 @@ import { BackgroundEffectsControls } from '@/components/background-effects-contr
 import { BackgroundLayer } from '@/components/background-layer'
 import { ThemeProvider } from '@/components/theme-provider'
 import { useTheme } from '@/components/use-theme'
+import { DEFAULT_SETTINGS, importSettings, resetAllSettings } from '@/lib/settings-manager'
 import { DashboardStylePreviewContext } from '@/lib/theme-context'
 import type { BackgroundConfig, BackgroundEffects, UserThemeConfig } from '@/lib/theme/tokens'
 import { DEFAULT_DASHBOARD_STYLE_CONFIG, defaultBackgroundEffects } from '@/lib/theme/tokens'
@@ -37,8 +38,8 @@ vi.mock('@/host/api', () => ({
   saveWebUIStyle: mocks.saveWebUIStyle,
 }))
 
-vi.mock('@/lib/theme/storage', () => ({
-  THEME_STORAGE_KEYS: { MODE: 'maibot-theme-mode' },
+vi.mock('@/lib/theme/storage', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/theme/storage')>()),
   loadThemeConfig: mocks.loadThemeConfig,
   resetThemeToDefault: mocks.resetThemeToDefault,
   saveThemePartial: mocks.saveThemePartial,
@@ -219,6 +220,31 @@ describe('ThemeProvider', () => {
     expect(document.documentElement).toHaveClass('light')
   })
 
+  it('导入和重置设置时立即应用模式与强调色', () => {
+    render(
+      <ThemeProvider>
+        <ThemeProbe />
+      </ThemeProvider>
+    )
+
+    act(() => {
+      importSettings({ theme: 'dark', accentColor: '#ff0000' })
+    })
+    expect(screen.getByTestId('theme-state')).toHaveTextContent('dark:dark:modern')
+    expect(mocks.applyThemePipeline).toHaveBeenLastCalledWith(
+      expect.objectContaining({ accentColor: '0 100% 50%' }),
+      true
+    )
+
+    act(resetAllSettings)
+    expect(screen.getByTestId('theme-state')).toHaveTextContent('system:light:modern')
+    expect(mocks.applyThemePipeline).toHaveBeenLastCalledWith(
+      expect.objectContaining({ accentColor: DEFAULT_SETTINGS.accentColor }),
+      false
+    )
+    expect(mocks.saveWebUIStyle).not.toHaveBeenCalled()
+  })
+
   it('系统配色变化时重新解析 system 模式', () => {
     render(
       <ThemeProvider>
@@ -278,6 +304,7 @@ describe('ThemeProvider', () => {
   })
 
   it('重置主题时清理自定义 CSS，并把默认风格同步到远端', async () => {
+    localStorage.setItem('maibot-theme-mode', 'dark')
     mocks.loadThemeConfig
       .mockReturnValueOnce(makeThemeConfig({ dashboardStyle: 'future-retro' }))
       .mockReturnValueOnce(makeThemeConfig({ dashboardStyle: 'modern' }))
@@ -289,6 +316,7 @@ describe('ThemeProvider', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '重置主题' }))
 
+    expect(screen.getByTestId('theme-state')).toHaveTextContent('system:light:modern')
     expect(mocks.resetThemeToDefault).toHaveBeenCalledOnce()
     expect(mocks.removeCustomCSS).toHaveBeenCalledOnce()
     await waitFor(() => expect(mocks.saveWebUIStyle).toHaveBeenCalledWith(0))

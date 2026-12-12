@@ -2,8 +2,10 @@
  * theme/storage 单元测试：验证主题配置在 localStorage 中的
  * 读取归一化、保存、部分更新、导入导出与重置。
  */
+import { runInNewContext } from 'node:vm'
 import { beforeEach, describe, expect, it } from 'vitest'
 
+import entryHtml from '../../../../index.html?raw'
 import { DEFAULT_ACCENT_COLOR_HSL } from '../palette'
 import {
   THEME_STORAGE_KEYS,
@@ -31,6 +33,35 @@ const buildConfig = (overrides: Partial<UserThemeConfig> = {}): UserThemeConfig 
 
 beforeEach(() => {
   localStorage.clear()
+})
+
+describe('首帧主题', () => {
+  function renderFirstFrame() {
+    const page = new DOMParser().parseFromString(entryHtml, 'text/html')
+    runInNewContext(page.head.querySelector('script')!.text, {
+      document: page,
+      localStorage,
+      window,
+    })
+    return page.documentElement.className
+  }
+
+  it.each(['ui-theme', 'maibot-ui-theme'])('首次沿用 %s，重置后跟随系统', (key) => {
+    localStorage.setItem(key, 'dark')
+    expect(renderFirstFrame()).toBe('dark')
+    expect(localStorage.getItem(THEME_STORAGE_KEYS.MODE)).toBe('dark')
+    resetThemeToDefault()
+    expect(renderFirstFrame()).toBe('light')
+  })
+
+  it('新旧键共存时以当前模式为准，重置后不会闪回旧模式', () => {
+    localStorage.setItem('ui-theme', 'dark')
+    localStorage.setItem('maibot-ui-theme', 'dark')
+    localStorage.setItem(THEME_STORAGE_KEYS.MODE, 'light')
+    expect(renderFirstFrame()).toBe('light')
+    resetThemeToDefault()
+    expect(renderFirstFrame()).toBe('light')
+  })
 })
 
 describe('loadThemeConfig', () => {
