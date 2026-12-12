@@ -116,6 +116,11 @@ async def _exclusive_plugin_operation(
         yield paths, installed
 
 
+def _operation_error_message(detail: object) -> str:
+    """进度只显示冲突说明，HTTP 响应保留完整的文件和版本信息。"""
+    return str(detail["message"]) if isinstance(detail, dict) else str(detail)
+
+
 async def _install_or_update_plugin(request: InstallPluginRequest | UpdatePluginRequest) -> Dict[str, Any]:
     """同一次解析决定互斥目录与安装版本，登记 ID 和 manifest ID 共用锁。"""
     from src.plugin_runtime.integration import get_plugin_runtime_manager
@@ -139,7 +144,7 @@ async def _install_or_update_plugin(request: InstallPluginRequest | UpdatePlugin
                         expected_commit=request.expected_commit if updating else None,
                     )
                 except Exception as exc:
-                    message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+                    message = _operation_error_message(exc.detail if isinstance(exc, HTTPException) else exc)
                     await update_progress(
                         stage="error", progress=0, message="插件版本安装失败", error=message,
                         operation=operation, plugin_id=request.plugin_id,
@@ -158,8 +163,7 @@ async def _install_or_update_plugin(request: InstallPluginRequest | UpdatePlugin
                 result = await _install_from_branch(request, paths)
                 message = f"成功安装插件: {result['plugin_name']} v{result['version']}"
         except Exception as exc:
-            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-            error = detail["message"] if isinstance(detail, dict) else str(detail)
+            error = _operation_error_message(exc.detail if isinstance(exc, HTTPException) else exc)
             action = _PLUGIN_OPERATION_LABELS[operation]
             logger.exception(f"{action}插件 {plugin_id} 失败: {error}")
             await update_progress(

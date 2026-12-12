@@ -1262,7 +1262,7 @@ def _vacuum_database_response() -> LocalCacheDatabaseVacuumResponse:
 
 
 def _cleanup_local_cache_response(request: LocalCacheCleanupRequest) -> LocalCacheCleanupResponse:
-    if request.target in {"images", "emoji"}:
+    if request.target in ("images", "emoji"):
         _, _, label = _get_cache_image_target(request.target)
         removed_files, removed_bytes, removed_records = _delete_cache_images(request.target)
         return LocalCacheCleanupResponse(

@@ -126,9 +126,10 @@ async def test_chat_websocket_send_accepts_image_payload(monkeypatch: pytest.Mon
     )
     await asyncio.gather(*unified_ws._background_tasks)
     process.assert_awaited_once()
-    assert process.await_args.args[0]["processed_plain_text"] == "带图消息\n[图片]"
+    delivered = process.await_args_list[0].args[0]
+    assert delivered["processed_plain_text"] == "带图消息\n[图片]"
     echoes = [call.args[0] for call in sender.await_args_list if call.args[0]["type"] == "user_message"]
     assert len(echoes) == 1
     assert echoes[0]["images"] == [image]
     assert echoes[0]["sender"]["name"] == "Alice"
-    assert echoes[0]["message_id"] == process.await_args.args[0]["message_info"]["message_id"]
+    assert echoes[0]["message_id"] == delivered["message_info"]["message_id"]

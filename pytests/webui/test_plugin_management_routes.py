@@ -1098,7 +1098,7 @@ def test_disconnect_after_update_starts_writing_reports_result(client: TestClien
         ready = asyncio.Event()
         progress = AsyncMock()
         manager = integration_module.get_plugin_runtime_manager()
-        worker = None
+        worker: Optional[asyncio.Task] = None
 
         async def clone(target_path, **kwargs):
             nonlocal worker
@@ -1114,6 +1114,7 @@ def test_disconnect_after_update_starts_writing_reports_result(client: TestClien
                 return {"type": "http.disconnect"}
 
         async def disconnect():
+            assert worker is not None
             ready.set()
             while not worker.cancelling():
                 await asyncio.sleep(0)
@@ -1135,9 +1136,9 @@ def test_disconnect_after_update_starts_writing_reports_result(client: TestClien
         monkeypatch.setattr(management_module, "commit_plugin_candidate", commit)
         monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: SimpleNamespace(clone_repository=clone))
         monkeypatch.setattr(manager, "refresh_plugin_catalog", refresh)
-        request = management_module.UpdatePluginRequest(
-            plugin_id="test.demo", repository_url="https://github.com/test/demo",
-        )
+        request = management_module.UpdatePluginRequest.model_validate({
+            "plugin_id": "test.demo", "repository_url": "https://github.com/test/demo",
+        })
         result = await management_module.update_plugin(request, cast(Request, DisconnectedRequest()))
         assert result["new_version"] == "2.0.0"
         assert manager._plugin_catalog.entries[0].manifest["version"] == "2.0.0"
@@ -1214,9 +1215,9 @@ def test_cancel_non_git_update_preserves_plugin_and_removes_candidate(tmp_path, 
 
         monkeypatch.setattr(mirror_service_module, "_run_git_process", clone)
         monkeypatch.setattr(management_module, "update_progress", progress)
-        request = management_module.UpdatePluginRequest(
-            plugin_id="test.demo", repository_url="https://example.com/test/demo",
-        )
+        request = management_module.UpdatePluginRequest.model_validate({
+            "plugin_id": "test.demo", "repository_url": "https://example.com/test/demo",
+        })
         task = asyncio.create_task(management_module._update_non_git_plugin(
             "test.demo", plugin_path, manifest, request,
         ))
