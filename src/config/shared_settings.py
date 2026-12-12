@@ -85,12 +85,13 @@ def read_shared_webui() -> Optional[Dict[str, Any]]:
         return validate_shared_webui(tomllib.load(stream)["webui"])
 
 
-def merge_shared_settings(local: Dict[str, Any]) -> Dict[str, Any]:
-    path = shared_settings_path()
-    if path is None:
-        return copy.deepcopy(local)
-    with path.open("rb") as stream:
-        shared = tomllib.load(stream)
+def merge_shared_settings(local: Dict[str, Any], shared: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if shared is None:
+        path = shared_settings_path()
+        if path is None:
+            return copy.deepcopy(local)
+        with path.open("rb") as stream:
+            shared = tomllib.load(stream)
     result = merge_retention(local, validate_retention(shared["retention"]))
     result.setdefault("webui", {}).update(validate_shared_webui(shared["webui"]))
     return result

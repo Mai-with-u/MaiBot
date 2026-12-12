@@ -26,10 +26,14 @@ def catalog_revision() -> str:
 
 def read_catalog(path: Optional[Path] = None) -> Dict[str, Any]:
     path = path if path is not None else shared_models_path()
-    if path is None or not path.exists():
+    return parse_catalog(path.read_bytes() if path is not None and path.exists() else None)
+
+
+def parse_catalog(content: Optional[bytes]) -> Dict[str, Any]:
+    """解析指定快照，宿主尚未创建公共目录时使用空目录。"""
+    if content is None:
         return {"api_providers": [], "models": []}
-    with path.open("rb") as stream:
-        data = tomllib.load(stream)
+    data = tomllib.loads(content.decode("utf-8"))
     if data.get("inner", {}).get("version") != CATALOG_VERSION:
         raise ValueError("共享模型目录版本不支持")
     return data

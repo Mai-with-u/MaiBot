@@ -1,129 +1,192 @@
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from watchfiles import Change
 
 import asyncio
 import pytest
+import tomlkit
 
-from src.config.config import ConfigManager
-from src.config.file_watcher import FileChange, FileWatcherStats
+from src.config.config import CONFIG_VERSION, MODEL_CONFIG_VERSION, ConfigManager
+from src.config.file_watcher import FileChange, FileWatcher, FileWatcherStats
+from src.config.shared_models import CATALOG_VERSION
+from src.config.shared_settings import RETENTION_DEFAULTS
+
+
+def _bot_config(style: int) -> str:
+    return f'[inner]\nversion = "{CONFIG_VERSION}"\n[webui]\nwebui_style = {style}\n'
+
+
+@pytest.fixture
+def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ConfigManager:
+    monkeypatch.delenv("MAIBOT_SHARED_MODEL_CATALOG", raising=False)
+    monkeypatch.setattr("src.config.config.should_apply_legacy_migration", lambda _: False)
+    monkeypatch.setattr("src.common.logger.apply_log_retention", Mock())
+    instance = ConfigManager()
+    instance.bot_config_path = tmp_path / "bot_config.toml"
+    instance.model_config_path = tmp_path / "model_config.toml"
+    instance.bot_config_path.write_text(_bot_config(1), encoding="utf-8")
+    instance.model_config_path.write_text(f'[inner]\nversion = "{MODEL_CONFIG_VERSION}"\n', encoding="utf-8")
+    instance.initialize()
+    return instance
 
 
 @pytest.mark.asyncio
-async def test_handle_file_changes_throttles_reload():
-    manager = ConfigManager()
-    manager._hot_reload_min_interval_s = 100.0
-
-    called = 0
-
-    async def reload_stub(changed_scopes=None, **kwargs) -> bool:
-        nonlocal called
-        called += 1
-        return True
-
-    manager.reload_config = reload_stub  # type: ignore[method-assign]
-    changes = [FileChange(change_type=Change.modified, path=Path("/tmp/bot_config.toml"))]
-
-    await manager._handle_file_changes(changes)
-    await manager._handle_file_changes(changes)
-
-    assert called == 1
-
-
-@pytest.mark.asyncio
-async def test_handle_file_changes_allows_first_reload_when_monotonic_below_interval(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    manager = ConfigManager()
-    manager._hot_reload_min_interval_s = 100.0
-
-    called = 0
-
-    async def reload_stub(changed_scopes=None, **kwargs) -> bool:
-        nonlocal called
-        called += 1
-        return True
-
-    manager.reload_config = reload_stub  # type: ignore[method-assign]
-    changes = [FileChange(change_type=Change.modified, path=Path("/tmp/bot_config.toml"))]
-    loop = asyncio.get_running_loop()
-
+async def test_file_changes_apply_every_new_snapshot_even_on_low_uptime(manager, monkeypatch):
+    notified = []
+    manager.register_reload_callback(notified.append)
+    bot_event = [FileChange(Change.modified, manager.bot_config_path)]
+    model_event = [FileChange(Change.modified, manager.model_config_path)]
     with monkeypatch.context() as mp:
-        mp.setattr(loop, "time", lambda: 5.0)
-        await manager._handle_file_changes(changes)
-        await manager._handle_file_changes(changes)
+        mp.setattr(asyncio.get_running_loop(), "time", lambda: 0.1)
+        await manager._handle_file_changes(bot_event)
+        manager.bot_config_path.write_text(_bot_config(2), encoding="utf-8")
+        await manager._handle_file_changes(bot_event)
+        await manager._handle_file_changes(bot_event)
+        manager.model_config_path.write_text(
+            f'[inner]\nversion = "{MODEL_CONFIG_VERSION}"\n[model_task_config.replyer]\nmodel_list = ["new"]\n',
+            encoding="utf-8",
+        )
+        await manager._handle_file_changes(model_event)
+        manager.bot_config_path.write_text(_bot_config(0), encoding="utf-8")
+        await manager._handle_file_changes(bot_event)
 
-    assert called == 1
-    assert manager._last_hot_reload_monotonic == 5.0
-
-
-@pytest.mark.asyncio
-async def test_handle_file_changes_timeout_logged(caplog):
-    manager = ConfigManager()
-    manager._hot_reload_min_interval_s = 0.0
-    manager._hot_reload_timeout_s = 0.01
-
-    async def reload_stub(changed_scopes=None, **kwargs) -> bool:
-        await asyncio.sleep(0.05)
-        return True
-
-    manager.reload_config = reload_stub  # type: ignore[method-assign]
-    changes = [FileChange(change_type=Change.modified, path=Path("/tmp/model_config.toml"))]
-
-    with caplog.at_level("ERROR"):
-        await manager._handle_file_changes(changes)
-
-    assert "配置热重载超时" in caplog.text
+    assert notified == [("bot",), ("model",), ("bot",)]
+    assert manager.get_global_config().webui.webui_style == 0
+    assert manager.get_model_config().model_task_config.replyer.model_list == ["new"]
 
 
 @pytest.mark.asyncio
-async def test_handle_file_changes_empty_skips_reload():
-    manager = ConfigManager()
+async def test_queued_file_reload_rechecks_loaded_content_inside_lock(manager):
+    manager.bot_config_path.write_text(_bot_config(2), encoding="utf-8")
+    changes = [FileChange(Change.modified, manager.bot_config_path)]
+    await asyncio.gather(manager._handle_file_changes(changes), manager._handle_file_changes(changes))
+    assert manager.reload_revision == 1
 
-    called = 0
 
-    async def reload_stub(changed_scopes=None, **kwargs) -> bool:
-        nonlocal called
-        called += 1
-        return True
+@pytest.mark.asyncio
+async def test_reload_uses_parsed_content_when_newer_file_arrives_before_publish(manager, monkeypatch):
+    manager.bot_config_path.write_text(_bot_config(2), encoding="utf-8")
 
-    manager.reload_config = reload_stub  # type: ignore[method-assign]
+    def edit_during_reload(_policy):
+        manager.bot_config_path.write_text(_bot_config(0), encoding="utf-8")
 
+    monkeypatch.setattr("src.common.logger.apply_log_retention", edit_during_reload)
+    assert await manager.reload_config(["bot"])
+    assert manager.get_global_config().webui.webui_style == 2
+    assert not manager._config_files_match_loaded_fingerprints(["bot"])
+    assert await manager.reload_config(["bot"], skip_if_unchanged=True)
+    assert manager.get_global_config().webui.webui_style == 0
+
+
+@pytest.mark.asyncio
+async def test_upgrade_fingerprints_rewritten_content(manager):
+    manager.model_config_path.write_text('models = []\n[inner]\nversion = "1.17.16"\n', encoding="utf-8")
+    assert await manager.reload_config(["model"])
+    assert manager._config_files_match_loaded_fingerprints(["model"])
+    assert (
+        tomlkit.loads(manager.model_config_path.read_text(encoding="utf-8"))["inner"]["version"] == MODEL_CONFIG_VERSION
+    )
+    assert await manager.reload_config(["model"], skip_if_unchanged=True)
+    assert manager.reload_revision == 1
+
+
+@pytest.mark.asyncio
+async def test_shared_file_fingerprints_follow_loaded_settings_and_catalog(manager, tmp_path, monkeypatch):
+    catalog = tmp_path / "model_catalog.toml"
+    settings = tmp_path / "config.toml"
+    monkeypatch.setenv("MAIBOT_SHARED_MODEL_CATALOG", str(catalog))
+
+    def write_shared(style: int):
+        policy = {"retention": RETENTION_DEFAULTS, "webui": {"webui_style": style, "enforce_public_outbound_url": True}}
+        settings.write_text(tomlkit.dumps(policy), encoding="utf-8")
+        catalog.write_text(f'[inner]\nversion = "{CATALOG_VERSION}"\n# revision {style}\n', encoding="utf-8")
+
+    write_shared(2)
+    monkeypatch.setattr("src.common.logger.apply_log_retention", lambda _: write_shared(0))
+    assert await manager.reload_config()
+    assert manager.get_global_config().webui.webui_style == 2
+    assert not manager._config_files_match_loaded_fingerprints(["bot"])
+    assert not manager._config_files_match_loaded_fingerprints(["model"])
+    assert await manager.reload_config(skip_if_unchanged=True)
+    assert manager.get_global_config().webui.webui_style == 0
+    assert manager._config_files_match_loaded_fingerprints(["bot", "model"])
+
+
+@pytest.mark.asyncio
+async def test_explicit_notification_includes_other_pending_saves(manager):
+    manager.bot_config_path.write_text(_bot_config(2), encoding="utf-8")
+    notified_webui = Mock()
+    notified_reply = Mock()
+    manager.register_reload_callback(notified_webui, sections=("webui",))
+    manager.register_reload_callback(notified_reply, sections=("chat.reply_style",))
+
+    assert await manager.reload_config(["bot"], changed_sections=["chat.reply_style"])
+    assert await manager.reload_config(["bot"], skip_if_unchanged=True)
+    notified_webui.assert_called_once_with(("bot",))
+    notified_reply.assert_called_once_with(("bot",))
+
+
+@pytest.mark.asyncio
+async def test_callback_failure_retries_only_pending_notifications(manager):
+    manager.bot_config_path.write_text(_bot_config(2), encoding="utf-8")
+    failed = AsyncMock(side_effect=[RuntimeError("injected"), False, None])
+    successful = Mock()
+    manager.register_reload_callback(failed, sections=("webui",))
+    manager.register_reload_callback(successful)
+
+    assert not await manager.reload_config(["bot"])
+    assert not await manager.reload_config(["bot"], skip_if_unchanged=True)
+    assert await manager.reload_config(["bot"], skip_if_unchanged=True)
+    assert await manager.reload_config(["bot"], skip_if_unchanged=True)
+    assert manager.reload_revision == 1
+    assert failed.await_count == 3
+    successful.assert_called_once_with(("bot",))
+
+
+@pytest.mark.asyncio
+async def test_watcher_timeout_preserves_unfinished_callbacks_and_next_edit(manager):
+    started = asyncio.Event()
+    completed = Mock()
+
+    async def interrupt_once():
+        if not started.is_set():
+            started.set()
+            await asyncio.Event().wait()
+
+    manager.register_reload_callback(interrupt_once)
+    manager.register_reload_callback(completed)
+    watcher = FileWatcher([manager.bot_config_path], callback_timeout_s=0.1, callback_cooldown_s=0)
+    watcher.subscribe(manager._handle_file_changes)
+    event = [FileChange(Change.modified, manager.bot_config_path)]
+    manager.bot_config_path.write_text(_bot_config(2), encoding="utf-8")
+    await watcher._dispatch_changes(event)
+    assert started.is_set() and watcher.stats.callbacks_timed_out == 1
+    completed.assert_not_called()
+    await watcher._dispatch_changes(event)
+    assert watcher.stats.callbacks_succeeded == 1
+    completed.assert_called_once_with(("bot",))
+
+
+@pytest.mark.asyncio
+async def test_file_change_failures_do_not_hide_next_valid_edit(manager):
+    watcher = FileWatcher([manager.bot_config_path], callback_cooldown_s=0)
+    watcher.subscribe(manager._handle_file_changes)
+    event = [FileChange(Change.modified, manager.bot_config_path)]
+    manager.bot_config_path.write_text("[broken", encoding="utf-8")
+    for _ in range(3):
+        await watcher._dispatch_changes(event)
+    assert watcher.stats.callbacks_failed == 3
+    assert manager.get_global_config().webui.webui_style == 1
+    manager.bot_config_path.write_text(_bot_config(2), encoding="utf-8")
+    await watcher._dispatch_changes(event)
+    assert manager.get_global_config().webui.webui_style == 2
+
+
+@pytest.mark.asyncio
+async def test_handle_file_changes_empty_skips_reload(manager):
     await manager._handle_file_changes([])
-
-    assert called == 0
-
-
-@pytest.mark.asyncio
-async def test_handle_file_changes_skips_already_loaded_content(monkeypatch: pytest.MonkeyPatch):
-    manager = ConfigManager()
-    manager._hot_reload_min_interval_s = 0.0
-    manager._config_file_fingerprints["model"] = "same-content"
-    monkeypatch.setattr(manager, "_get_config_file_fingerprint", lambda path: "same-content")
-
-    called = 0
-
-    async def reload_stub(changed_scopes=None, **kwargs) -> bool:
-        nonlocal called
-        called += 1
-        return True
-
-    manager.reload_config = reload_stub  # type: ignore[method-assign]
-    changes = [FileChange(change_type=Change.modified, path=Path("/tmp/model_config.toml"))]
-
-    await manager._handle_file_changes(changes)
-
-    assert called == 0
-    assert manager._last_hot_reload_monotonic is None
-
-
-@pytest.mark.asyncio
-async def test_queued_file_reload_rechecks_loaded_content_inside_lock(monkeypatch: pytest.MonkeyPatch):
-    manager = ConfigManager()
-    monkeypatch.setattr(manager, "_config_files_match_loaded_fingerprints", lambda scopes: True)
-
-    assert await manager.reload_config(changed_scopes=["model"], skip_if_unchanged=True) is True
     assert manager.reload_revision == 0
 
 
@@ -179,12 +242,11 @@ def _make_reload_test_manager(monkeypatch: pytest.MonkeyPatch, new_global_config
 
     manager = ConfigManager()
     manager.global_config = Config()
-    monkeypatch.setattr(manager, "_update_config_file_fingerprints", lambda scopes: None)
 
     def fake_load(config_class, path, new_ver, override_repr=False):
-        return (new_global_config, False) if config_class is Config else (SimpleNamespace(models=[], model_task_config=SimpleNamespace(replyer=SimpleNamespace(model_list=[]))), False)
+        return (new_global_config if config_class is Config else SimpleNamespace(), False, "test")
 
-    monkeypatch.setattr("src.config.config.load_config_from_file", fake_load)
+    monkeypatch.setattr("src.config.config._load_config_snapshot", fake_load)
     return manager
 
 

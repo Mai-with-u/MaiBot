@@ -1987,14 +1987,11 @@ async def cleanup_local_cache(request: LocalCacheCleanupRequest):
 
 
 @router.post("/reload-config")
-def reload_config():
-    """
-    热重载配置（不重启进程）
+async def reload_config():
+    """在主循环重载主程序和模型配置，等待各组件完成更新。"""
+    from src.common.runtime_loop import run_on_main_loop
+    from src.config.config import config_manager
 
-    仅重新加载配置文件，某些配置可能需要重启才能生效。
-    此功能需要在主程序中实现配置热重载逻辑。
-    """
-    # 这里需要调用主程序的配置重载函数
-    # 示例：await app_instance.reload_config()
-
-    return {"success": True, "message": "配置重载功能待实现"}
+    if not await run_on_main_loop(config_manager.reload_config()):
+        raise HTTPException(status_code=500, detail="配置重载失败，请检查主程序日志")
+    return {"success": True, "message": "配置已重载"}
