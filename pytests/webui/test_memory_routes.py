@@ -130,7 +130,7 @@ class _FakeMemoryMetadataStore:
             assert params is not None
             wanted_hash = params[0]
             return [row for row in self.paragraph_rows if row["hash"] == wanted_hash]
-        if "FROM paragraphs" in sql and "ORDER BY COALESCE(updated_at" in sql:
+        if "FROM paragraphs" in sql and "SELECT hash, content" in sql:
             return list(self.paragraph_rows)
         if "FROM episodes" in sql:
             return list(self.episode_rows)
@@ -276,6 +276,7 @@ def _patch_timeline(
 
     monkeypatch.setattr(memory_router_module, "_find_real_chat_session", find)
     monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+    monkeypatch.setattr(memory_router_module, "_TIMELINE_INDEXES_READY", isinstance(store, _FakeMemoryMetadataStore))
     monkeypatch.setattr(
         memory_router_module,
         "_prefetch_latest_messages_by_session",
@@ -1208,6 +1209,119 @@ def test_webui_memory_timeline_handles_json_bytes_zero_timestamp_and_batches_ite
     assert "p-pickle" not in paragraph_ids
     # 来源选择器已能直接确定归属时，无需读取删除明细。
     assert store.delete_item_query_count == 0
+
+
+def test_timeline_time_window_precedes_limit_and_skips_unrequested_tables(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, memory_records,
+) -> None:
+    store, _ = memory_records
+    _patch_timeline(monkeypatch, store)
+    with store.transaction() as conn:
+        conn.executemany(
+            """INSERT INTO episodes (episode_id, source, title, summary, created_at, updated_at)
+               VALUES (?, 'memory:chat-1', '摘要', '内容', ?, ?)""",
+            [(str(index), index, index + 2) for index in range(1, 702)],
+        )
+    queries = []
+    query = store.query
+
+    def track(sql: str, params: Sequence[Any]):
+        queries.append(sql)
+        return query(sql, params)
+
+    monkeypatch.setattr(store, "query", track)
+    response = client.get(
+        "/api/webui/memory/timeline",
+        params={"chat_id": "chat-1", "types": "episode_created", "time_start": 1, "time_end": 1, "limit": 200},
+    )
+    assert response.status_code == 200, response.text
+    assert [event["key_id"] for event in response.json()["items"]] == ["1"]
+    assert len(queries) == 1 and "FROM episodes" in queries[0]
+
+
+def test_timeline_delete_paginates_past_other_chats_and_batches_selectors(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, memory_records,
+) -> None:
+    store, _ = memory_records
+    _patch_timeline(monkeypatch, store)
+    with store.transaction() as conn:
+        conn.executemany(
+            """INSERT INTO delete_operations (operation_id, mode, selector, status, created_at, summary_json)
+               VALUES (?, 'source', ?, 'done', 100, '{}')""",
+            [(f"op-{index:04d}", "memory:chat-2") for index in range(800)] + [("first", "memory:chat-1")],
+        )
+    batches = []
+    query = store.query
+
+    def track(sql: str, params: Sequence[Any]):
+        if "SELECT operation_id, selector" in sql:
+            batches.append(len(params))
+        return query(sql, params)
+
+    monkeypatch.setattr(store, "query", track)
+    response = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "delete", "limit": 200})
+    assert response.status_code == 200, response.text
+    assert [event["key_id"] for event in response.json()["items"]] == ["first"]
+    assert batches == [300, 300, 201]
+
+
+def test_timeline_unscoped_delete_counts_each_item_once(client: TestClient, monkeypatch, memory_records) -> None:
+    store, _ = memory_records
+    _patch_timeline(monkeypatch, store)
+    with store.transaction() as conn:
+        conn.execute(
+            """INSERT INTO delete_operations (operation_id, mode, status, created_at)
+               VALUES ('op', 'source', 'done', 100)"""
+        )
+        conn.execute(
+            """INSERT INTO delete_operation_items (operation_id, item_type, item_key, created_at)
+               VALUES ('op', 'paragraph', 'memory:chat-1', 100)"""
+        )
+    response = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "delete"})
+    assert response.status_code == 200, response.text
+    assert [item["object_count"] for item in response.json()["items"]] == [1]
+
+
+def test_timeline_real_store_preserves_profile_feedback_and_relation_times(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, memory_records,
+) -> None:
+    store, ids = memory_records
+    _patch_timeline(monkeypatch, store)
+    with store.transaction() as conn:
+        conn.execute(
+            """INSERT INTO memory_feedback_tasks
+               (query_tool_id, session_id, query_timestamp, due_at, created_at, updated_at, decision_json)
+               VALUES ('tool', 'chat-1', 1, 2, 1, 2, ?)""",
+            (json.dumps({"profile_person_ids": ["feedback-person"]}),),
+        )
+        conn.execute(
+            "UPDATE relations SET created_at=10, last_reinforced=20, reinforcement_count=1 WHERE hash=?",
+            (ids["relation"],),
+        )
+        conn.executemany(
+            """INSERT INTO person_profile_overrides (person_id, override_text, updated_at, source)
+               VALUES (?, '覆写', 1, ?)""",
+            [("override-person", "memory:chat-1"), ("other", "memory:chat-10")],
+        )
+    response = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "profile"})
+    assert response.status_code == 200, response.text
+    assert {event["key_id"] for event in response.json()["items"]} == {"person-1", "feedback-person", "override-person"}
+    response = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "time_start": 10, "time_end": 10})
+    assert response.status_code == 200, response.text
+    assert [event["key_id"] for event in response.json()["items"]] == [ids["relation"]]
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_timeline_fails_when_metadata_query_is_unavailable(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, unavailable: bool,
+) -> None:
+    def failed_query(sql: str, params: Sequence[Any]) -> None:
+        raise RuntimeError("读取失败")
+
+    _patch_timeline(monkeypatch, None if unavailable else SimpleNamespace(query=failed_query))
+    response = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "episode"})
+    assert response.status_code == (503 if unavailable else 500)
+    assert "detail" in response.json()
 
 
 def test_compat_aggregate_route(client: TestClient, monkeypatch):

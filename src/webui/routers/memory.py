@@ -594,12 +594,8 @@ def _resolve_memory_correction_chat_id(chat_id: str) -> str:
 
 def _timeline_chat_from_session(chat_session: _ChatNameSource) -> MemoryTimelineChat:
     chat_id = str(chat_session.session_id or "").strip()
-    latest_messages: dict[str, dict[str, Any]] = {}
-    try:
-        with get_db_session() as session:
-            latest_messages = _prefetch_latest_messages_by_session(session, [chat_id])
-    except Exception:
-        latest_messages = {}
+    with get_db_session(auto_commit=False) as session:
+        latest_messages = _prefetch_latest_messages_by_session(session, [chat_id])
     return MemoryTimelineChat(
         chat_id=chat_id,
         chat_name=_get_chat_name(chat_session, latest_messages),
@@ -999,7 +995,7 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
     # 第一轮：item_hash 批量精确命中（走 idx_delete_operation_items_hash）
     for chunk in _iter_token_chunks(tokens):
         placeholders = ",".join("?" for _ in chunk)
-        rows = _query_memory_rows(
+        rows = _query_memory_records(
             f"""
             SELECT item_hash, item_key, operation_id, created_at, id
             FROM delete_operation_items
@@ -1009,7 +1005,7 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
         )
         for row in rows:
             token = str(row.get("item_hash") or "").strip().lower()
-            if token in unresolved:
+            if token in chunk:
                 unresolved.discard(token)
                 _record_match(
                     token,
@@ -1022,7 +1018,7 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
     if unresolved:
         for chunk in _iter_token_chunks(sorted(unresolved)):
             placeholders = ",".join("?" for _ in chunk)
-            rows = _query_memory_rows(
+            rows = _query_memory_records(
                 f"""
                 SELECT item_key, operation_id, created_at, id
                 FROM delete_operation_items
@@ -1032,7 +1028,7 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
             )
             for row in rows:
                 token = str(row.get("item_key") or "").strip().lower()
-                if token in unresolved:
+                if token in chunk:
                     unresolved.discard(token)
                     _record_match(
                         token,
@@ -1044,9 +1040,8 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
     # 第三轮：仍未命中的哈希按 payload_json 包含关系兜底；OR-LIKE 一条语句扫完整块
     if unresolved:
         for chunk in _iter_token_chunks(sorted(unresolved)):
-            placeholders = ",".join("?" for _ in chunk)
             like_clauses = " OR ".join("payload_json LIKE ? ESCAPE '\\'" for _ in chunk)
-            rows = _query_memory_rows(
+            rows = _query_memory_records(
                 f"""
                 SELECT payload_json, operation_id, created_at, id
                 FROM delete_operation_items
@@ -1058,7 +1053,7 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
                 payload = row.get("payload_json")
                 payload_text = payload if isinstance(payload, str) else str(payload or "")
                 for token in chunk:
-                    if token in unresolved and token in payload_text:
+                    if token in payload_text:
                         unresolved.discard(token)
                         _record_match(
                             token,
@@ -1737,12 +1732,6 @@ def _memory_record_context(record_type: str, record_id: str, limit: int) -> dict
     }
 
 
-def _timeline_query_limit(limit: int, multiplier: int, minimum: int) -> Optional[int]:
-    if limit <= 0:
-        return None
-    return max(limit * multiplier, minimum)
-
-
 def _timeline_time_clause(
     time_start: Optional[float],
     time_end: Optional[float],
@@ -1784,31 +1773,15 @@ ON person_profile_snapshots(updated_at, person_id, profile_version, source_note,
 
 
 def _ensure_timeline_indexes() -> None:
-    """确保画像快照覆盖索引存在（一次生效，失败可容忍）。
-
-    画像收集器按 updated_at 顺序扫描全部快照，覆盖索引让扫描只读索引页，
-    否则每次请求都会把整表行页（约 80MB）拖进页缓存。
-    """
-
+    """按更新时间扫描快照时只读覆盖索引，避免读取大体积的 vector_evidence_json。"""
     global _TIMELINE_INDEXES_READY
     if _TIMELINE_INDEXES_READY:
         return
-    metadata_store = _get_memory_metadata_store()
-    if metadata_store is None:
-        return
+    metadata_store = _require_memory_metadata_store()
+    # query 不负责提交，DDL 必须走显式事务边界。
+    with metadata_store.transaction() as connection:
+        connection.execute(_PERSON_PROFILE_SNAPSHOT_COVERING_INDEX)
     _TIMELINE_INDEXES_READY = True
-    try:
-        # query 不负责提交，DDL 必须走显式事务边界，否则索引可能留在未决事务里不生效
-        with metadata_store.transaction() as connection:
-            connection.execute(_PERSON_PROFILE_SNAPSHOT_COVERING_INDEX)
-    except Exception as exc:
-        logger.warning("创建审计时间线覆盖索引失败（不影响功能）: %s", exc)
-
-
-def _append_limit(sql: str, limit: Optional[int]) -> str:
-    if limit is None:
-        return sql
-    return f"{sql}\n        LIMIT ?"
 
 
 def _timeline_paragraph_events(
@@ -1817,66 +1790,24 @@ def _timeline_paragraph_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    query_limit = _timeline_query_limit(limit, 5, 200)
-    # WHERE 只做超集预筛（来源精确匹配 + metadata 模糊匹配），精确的聊天归属
-    # 仍由 _paragraph_matches_chat 在 Python 侧逐行校验，两者结论不会冲突。
-    # source IN 与 metadata LIKE 拆成两个子查询再 UNION ALL：OR 会同时废掉两个条件
-    # 的索引能力，拆开后 source 分支走 idx_paragraphs_source，LIKE 分支保留全扫描但
-    # 各自的 LIMIT 与时间下推都能收窄，最后在 Python 侧按段落哈希去重。
-    chat_sources = sorted(_timeline_sources_for_chat(chat.chat_id))
-    source_placeholders = ",".join("?" for _ in chat_sources)
-    time_clause, time_params = _timeline_time_clause(
-        time_start, time_end, ("created_at", "updated_at", "deleted_at")
-    )
-    order_clause = "ORDER BY COALESCE(updated_at, created_at, 0) DESC"
-    limit_clause = "\n            LIMIT ?" if query_limit is not None else ""
-    columns = "hash, content, created_at, updated_at, metadata, source, is_deleted, deleted_at"
-
-    def _branch_params(prefix: tuple[Any, ...]) -> tuple[Any, ...]:
-        branch_params: list[Any] = [*prefix, *time_params]
-        if query_limit is not None:
-            branch_params.append(query_limit)
-        return tuple(branch_params)
-
-    source_branch_params = _branch_params(tuple(chat_sources))
-    metadata_branch_params = _branch_params((f"%{chat.chat_id}%",))
-    rows = _query_memory_rows(
-        f"""
-        SELECT {columns} FROM (SELECT {columns} FROM paragraphs
-            WHERE source IN ({source_placeholders}){time_clause}
-            {order_clause}{limit_clause})
-        UNION ALL
-        SELECT {columns} FROM (SELECT {columns} FROM paragraphs
-            WHERE metadata LIKE ?{time_clause}
-            {order_clause}{limit_clause})
-        """,
-        (*source_branch_params, *metadata_branch_params),
-    )
-    # 两分支可能返回同一行（source 与 metadata 同时命中），按哈希去重避免重复事件
-    seen_hashes: set[str] = set()
-    unique_rows: list[dict[str, Any]] = []
+    # metadata 子串只用于预筛，精确核对聊天归属后再查询跳转目标。
+    matched_rows: List[Tuple[Dict[str, Any], str]] = []
     for row in rows:
-        paragraph_hash = str(row.get("hash") or "").strip()
-        if paragraph_hash in seen_hashes:
-            continue
-        seen_hashes.add(paragraph_hash)
-        unique_rows.append(row)
-    rows = unique_rows
+        matched, attribution = _paragraph_matches_chat(row, chat.chat_id)
+        if matched:
+            matched_rows.append((row, attribution))
     # 删除段落的跳转目标按批解析，避免逐哈希查询 delete_operation_items 的 N+1
     deleted_jump_targets = _delete_jump_targets_for_paragraphs(
         {
             str(row.get("hash") or "").strip()
-            for row in rows
+            for row, _ in matched_rows
             if bool(int(row.get("is_deleted") or 0))
         }
     )
     events: list[MemoryTimelineEvent] = []
-    for row in rows:
-        matched, attribution = _paragraph_matches_chat(row, chat.chat_id)
-        if not matched:
-            continue
+    for row, attribution in matched_rows:
         paragraph_hash = str(row.get("hash") or "").strip()
         source = str(row.get("source") or "").strip()
         content = str(row.get("content") or "").strip()
@@ -1957,25 +1888,8 @@ def _timeline_episode_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    sources = sorted(_timeline_sources_for_chat(chat.chat_id))
-    if not sources:
-        return []
-    placeholders = ",".join("?" for _ in sources)
-    query_limit = _timeline_query_limit(limit, 3, 100)
-    rows = _query_memory_rows(
-        _append_limit(
-            f"""
-        SELECT episode_id, source, title, summary, paragraph_count, created_at, updated_at, event_time_start, event_time_end
-        FROM episodes
-        WHERE source IN ({placeholders})
-        ORDER BY COALESCE(updated_at, created_at, event_time_start, 0) DESC
-        """,
-            query_limit,
-        ),
-        (*sources, *((query_limit,) if query_limit is not None else ())),
-    )
     events: list[MemoryTimelineEvent] = []
     for row in rows:
         episode_id = str(row.get("episode_id") or "").strip()
@@ -2053,28 +1967,11 @@ def _timeline_feedback_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    query_limit = _timeline_query_limit(limit, 3, 100)
-    rows = _query_memory_rows(
-        _append_limit(
-            """
-        SELECT *
-        FROM memory_feedback_tasks
-        WHERE session_id = ?
-        ORDER BY COALESCE(updated_at, query_timestamp, created_at, 0) DESC
-        """,
-            query_limit,
-        ),
-        (chat.chat_id, *((query_limit,) if query_limit is not None else ())),
-    )
     events: list[MemoryTimelineEvent] = []
-    for row in rows:
-        task = dict(row)
-        task["query_snapshot"] = _decode_json_payload(task.get("query_snapshot_json"), {})
-        task["decision_payload"] = _decode_json_payload(task.get("decision_json"), {})
-        task["rollback_plan"] = _decode_json_payload(task.get("rollback_plan_json"), {})
-        task["rollback_result"] = _decode_json_payload(task.get("rollback_result_json"), {})
+    include_profiles = not accepted_types or bool(accepted_types.intersection({"profile", "profile_updated"}))
+    for task in rows:
         task_id = str(task.get("id") or "").strip()
         query_tool_id = str(task.get("query_tool_id") or "").strip()
         status = str(task.get("status") or "").strip()
@@ -2114,8 +2011,12 @@ def _timeline_feedback_events(
                     jump_target={"tab": "feedback", "params": {"task_id": task_id}},
                 )
             )
-        for person_id in _feedback_person_ids(task):
-            if updated_at is not None and _event_in_range(updated_at, time_start, time_end):
+        if include_profiles and updated_at is not None and _event_in_range(updated_at, time_start, time_end):
+            task["query_snapshot"] = _decode_json_payload(task.get("query_snapshot_json"), {})
+            task["decision_payload"] = _decode_json_payload(task.get("decision_json"), {})
+            task["rollback_plan"] = _decode_json_payload(task.get("rollback_plan_json"), {})
+            task["rollback_result"] = _decode_json_payload(task.get("rollback_result_json"), {})
+            for person_id in _feedback_person_ids(task):
                 events.append(
                     _timeline_event(
                         event_type="profile_updated",
@@ -2196,7 +2097,7 @@ def _matching_paragraph_hashes(paragraph_hashes: set[str], chat_id: str) -> set[
     matched: set[str] = set()
     for chunk in _iter_token_chunks(tokens):
         placeholders = ",".join("?" for _ in chunk)
-        rows = _query_memory_rows(
+        rows = _query_memory_records(
             f"SELECT hash, metadata, source FROM paragraphs WHERE hash IN ({placeholders})",
             tuple(chunk),
         )
@@ -2224,7 +2125,7 @@ def _resolve_chat_hashes(candidate_hashes: set[str], chat_id: str) -> set[str]:
     for chunk in _iter_token_chunks(tokens):
         placeholders = ",".join("?" for _ in chunk)
         relation_rows.extend(
-            _query_memory_rows(
+            _query_memory_records(
                 f"""
                 SELECT hash, source_paragraph FROM relations WHERE hash IN ({placeholders})
                 UNION
@@ -2234,7 +2135,7 @@ def _resolve_chat_hashes(candidate_hashes: set[str], chat_id: str) -> set[str]:
             )
         )
         entity_rows.extend(
-            _query_memory_rows(
+            _query_memory_records(
                 f"""
                 SELECT pe.entity_hash, p.hash, p.metadata, p.source
                 FROM paragraph_entities pe
@@ -2274,7 +2175,7 @@ def _load_delete_operation_items(
             type_placeholders = ",".join("?" for _ in item_types)
             type_clause = f" AND item_type IN ({type_placeholders})"
             params.extend(item_types)
-        rows = _query_memory_rows(
+        rows = _query_memory_records(
             f"""
             SELECT operation_id, item_type, item_hash, item_key, payload_json, created_at
             FROM delete_operation_items
@@ -2336,50 +2237,13 @@ def _timeline_delete_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    query_limit = _timeline_query_limit(limit, 4, 200)
-    rows = _query_memory_rows(
-        _append_limit(
-            """
-        SELECT operation_id, mode, reason, requested_by, status, created_at, restored_at, summary_json
-        FROM delete_operations
-        ORDER BY COALESCE(restored_at, created_at, 0) DESC
-        """,
-            query_limit,
-        ),
-        (query_limit,) if query_limit is not None else (),
-    )
-    operation_ids = [str(row.get("operation_id") or "").strip() for row in rows]
-    operation_ids = [operation_id for operation_id in operation_ids if operation_id]
-    # selector 平均上百 KB（见 selector 超集体积），首轮不拉取不解码；
-    # 只有 summary 判定不了归属的操作才按需读取，明细兜底同理。
-    summaries_by_operation: dict[str, dict[str, Any]] = {}
-    selectors_by_operation: dict[str, Any] = {}
-    for row in rows:
-        operation_id = str(row.get("operation_id") or "").strip()
-        if not operation_id:
-            continue
-        summaries_by_operation[operation_id] = _decode_json_payload(row.get("summary_json"), {})
-        selectors_by_operation[operation_id] = None
-
-    def _selector_payload(operation_id: str) -> Any:
-        """按需解码选择器；None 表示无范围声明。"""
-
-        cached = selectors_by_operation.get(operation_id)
-        if cached is not None or operation_id not in selectors_by_operation:
-            return cached
-        selector_rows = _query_memory_rows(
-            "SELECT selector FROM delete_operations WHERE operation_id = ?",
-            (operation_id,),
-        )
-        raw_selector = selector_rows[0].get("selector") if selector_rows else None
-        decoded = _decode_json_payload(raw_selector, raw_selector)
-        selectors_by_operation[operation_id] = decoded if decoded is not None else None
-        return decoded
-
     # 第一轮只用 summary 判定归属（大多数操作在这里就能定），避免为全部操作解码 selector；
     # selector/明细动辄上百 KB、上万行，先解码会显著拖慢时间线。
+    summaries_by_operation = {
+        row["operation_id"]: _decode_json_payload(row.get("summary_json"), {}) for row in rows
+    }
     candidate_hashes: set[str] = set()
     for summary_payload in summaries_by_operation.values():
         _collect_payload_hashes(summary_payload, candidate_hashes)
@@ -2392,35 +2256,35 @@ def _timeline_delete_events(
 
     # 第二轮：summary 判定不了的操作再解码 selector 判定。
     summary_unmatched_ids = [
-        operation_id for operation_id in operation_ids if operation_id not in matched_operations
+        operation_id for operation_id in summaries_by_operation if operation_id not in matched_operations
     ]
     selector_hashes: set[str] = set()
-    for operation_id in summary_unmatched_ids:
-        selector_payload = _selector_payload(operation_id)
-        if selector_payload is not None:
-            _collect_payload_hashes(selector_payload, selector_hashes)
+    selectors_by_operation: Dict[str, Any] = {}
+    for chunk in _iter_token_chunks(summary_unmatched_ids):
+        placeholders = ",".join("?" for _ in chunk)
+        selector_rows = _query_memory_records(
+            f"SELECT operation_id, selector FROM delete_operations WHERE operation_id IN ({placeholders})",
+            tuple(chunk),
+        )
+        for row in selector_rows:
+            selector = _decode_json_payload(row["selector"], row["selector"])
+            selectors_by_operation[row["operation_id"]] = selector
+            _collect_payload_hashes(selector, selector_hashes)
     newly_seen_hashes = selector_hashes - candidate_hashes
     if newly_seen_hashes:
         chat_hashes |= _resolve_chat_hashes(newly_seen_hashes, chat.chat_id)
-    for operation_id in summary_unmatched_ids:
-        if operation_id in matched_operations:
-            continue
-        selector_payload = selectors_by_operation.get(operation_id)
+    for operation_id, selector_payload in selectors_by_operation.items():
         if _operation_payload_matches_chat(selector_payload, chat.chat_id, chat_hashes):
             matched_operations.add(operation_id)
 
     # 第三轮：选择器没判定归属的操作再查明细。关系/实体删除可由哈希反查归属，无需明细；
     # 段落删除后原行已不存在，只能靠明细里记录的对象元数据与外部引用判定，
     # 所以默认只取段落明细；选择器为空的操作没有任何范围声明，退回全部明细。
-    unmatched_ids = [operation_id for operation_id in operation_ids if operation_id not in matched_operations]
-    items_by_operation = _load_delete_operation_items(unmatched_ids, item_types=("paragraph",))
-    unscoped_ids = [
-        operation_id
-        for operation_id in unmatched_ids
-        if not selectors_by_operation.get(operation_id)
-    ]
-    for operation_id, items in _load_delete_operation_items(unscoped_ids).items():
-        items_by_operation.setdefault(operation_id, []).extend(items)
+    unmatched_ids = [operation_id for operation_id in summary_unmatched_ids if operation_id not in matched_operations]
+    scoped_ids = [operation_id for operation_id in unmatched_ids if selectors_by_operation.get(operation_id)]
+    unscoped_ids = [operation_id for operation_id in unmatched_ids if not selectors_by_operation.get(operation_id)]
+    items_by_operation = _load_delete_operation_items(scoped_ids, item_types=("paragraph",))
+    items_by_operation.update(_load_delete_operation_items(unscoped_ids))
 
     extra_hashes: set[str] = set()
     for items in items_by_operation.values():
@@ -2515,45 +2379,21 @@ def _timeline_profile_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    query_limit = _timeline_query_limit(limit, 3, 100)
-    # 画像快照的 evidence_ids_json 记录本次画像用到的证据段落哈希，是 person_id 与段落之间
-    # 唯一可靠的关联；person_id 是人物哈希、entity hash 是内容哈希，两者不能直接相等比较。
-    # 两步走：先取出该聊天流的候选段落（走 paragraphs 索引），再用这批哈希过滤快照的
-    # json_each 结果；直接 JOIN paragraphs 会让每行快照都做一次段落匹配，代价高很多。
-    chat_sources = sorted(_timeline_sources_for_chat(chat.chat_id))
-    source_placeholders = ",".join("?" for _ in chat_sources)
-    chat_filter = f"(source IN ({source_placeholders}) OR metadata LIKE ?)"
-    chat_params: tuple[Any, ...] = (*chat_sources, f"%{chat.chat_id}%")
-    candidate_paragraphs = _query_memory_rows(
-        f"SELECT hash, metadata, source FROM paragraphs WHERE {chat_filter}", chat_params
-    )
-    # 快照的证据哈希通过子查询物化匹配（SQLite 会为子查询建自动索引 + bloom filter），
-    # 避免把上千个哈希写成字面量 IN（会退化为逐值线性比对，实测慢一个数量级以上）
-    time_clause, time_params = _timeline_time_clause(
-        time_start, time_end, ("pps.updated_at",)
-    )
-    rows = _query_memory_rows(
-        _append_limit(
-            f"""
-        SELECT DISTINCT pps.person_id, pps.profile_version, pps.updated_at, pps.source_note,
-                        pps.evidence_ids_json
-        FROM person_profile_snapshots pps, json_each(pps.evidence_ids_json) je
-        JOIN (SELECT DISTINCT hash FROM paragraphs WHERE {chat_filter}) candidate
-            ON candidate.hash = je.value{time_clause}
-        ORDER BY pps.updated_at DESC
-        """,
-            query_limit,
-        ),
-        (*chat_params, *time_params, *((query_limit,) if query_limit is not None else ())),
-    )
+    # evidence_ids_json 是画像与证据段落的关联。按页精确核对归属后再读取画像正文。
+    evidence_by_version = {
+        (row["person_id"], row["profile_version"]): set(_decode_json_payload(row["evidence_ids_json"], []))
+        for row in rows
+    }
+    owned = _matching_paragraph_hashes(set().union(*evidence_by_version.values()), chat.chat_id)
+    rows = [row for row in rows if owned.intersection(evidence_by_version[(row["person_id"], row["profile_version"])])]
     person_names = _resolve_source_person_names([str(row["person_id"]) for row in rows])
     # 先用覆盖索引筛出有限数量的快照，再读取正文和前一版本，避免扫描全部大行。
     snapshot_details: Dict[Tuple[str, int], Dict[str, Any]] = {}
     if rows:
         wanted_values = ",".join("(?, ?)" for _ in rows)
-        detail_rows = _query_memory_rows(
+        detail_rows = _query_memory_records(
             f"""
             WITH wanted(person_id, profile_version) AS (VALUES {wanted_values})
             SELECT current.person_id, current.profile_version, current.profile_text,
@@ -2572,23 +2412,11 @@ def _timeline_profile_events(
             tuple(value for row in rows for value in (row["person_id"], row["profile_version"])),
         )
         snapshot_details = {(row["person_id"], row["profile_version"]): row for row in detail_rows}
-    # 复用候选段落，并按单个快照去重计数；精确归属校验还要核对 metadata.chat_id，
-    # 不能把同一人物所有历史版本的证据累加到每一条事件上。
-    paragraphs_by_evidence = {
-        str(item.get("hash") or "").strip(): dict(item) for item in candidate_paragraphs
-    }
+    # 按单个快照去重计数，避免累加同一人物所有历史版本的证据。
     events: list[MemoryTimelineEvent] = []
     for row in rows:
         person_id = str(row.get("person_id") or "").strip()
-        evidence_ids = set(_decode_json_payload(row.get("evidence_ids_json"), []))
-        paragraph_rows = [
-            paragraphs_by_evidence[evidence_id]
-            for evidence_id in evidence_ids
-            if evidence_id in paragraphs_by_evidence
-            and _paragraph_matches_chat(paragraphs_by_evidence[evidence_id], chat.chat_id)[0]
-        ]
-        if not paragraph_rows:
-            continue
+        evidence_ids = evidence_by_version[(row["person_id"], row["profile_version"])]
         updated_at = _safe_float(row.get("updated_at"))
         if updated_at is None or not _event_in_range(updated_at, time_start, time_end):
             continue
@@ -2628,7 +2456,7 @@ def _timeline_profile_events(
                 chat=chat,
                 title=title,
                 summary=summary,
-                object_count=len(paragraph_rows),
+                object_count=len(owned.intersection(evidence_ids)),
                 key_id=person_id,
                 source=str(row.get("source_note") or ""),
                 attribution="profile.evidence_paragraph",
@@ -2645,25 +2473,25 @@ def _timeline_profile_events(
                 jump_target={"tab": "profiles", "params": {"person_id": person_id}},
             )
         )
-    override_limit = _timeline_query_limit(limit, 1, 100)
-    override_rows = _query_memory_rows(
-        _append_limit(
-            """
-        SELECT person_id, updated_at, updated_by, source
-        FROM person_profile_overrides
-        ORDER BY updated_at DESC
-        """,
-            override_limit,
-        ),
-        (override_limit,) if override_limit is not None else (),
-    )
-    for row in override_rows:
+    return [event for event in events if _types_match(event, accepted_types)]
+
+
+def _timeline_override_events(
+    *,
+    chat: MemoryTimelineChat,
+    time_start: Optional[float],
+    time_end: Optional[float],
+    accepted_types: set[str],
+    rows: List[Dict[str, Any]],
+) -> List[MemoryTimelineEvent]:
+    events: List[MemoryTimelineEvent] = []
+    for row in rows:
         source = str(row.get("source") or "").strip()
         person_id = str(row.get("person_id") or "").strip()
         updated_at = _safe_float(row.get("updated_at"))
         if updated_at is None or not _event_in_range(updated_at, time_start, time_end):
             continue
-        if not _source_matches_chat(source, chat.chat_id) and chat.chat_id not in source:
+        if chat.chat_id not in source.split(":"):
             continue
         events.append(
             _timeline_event(
@@ -2689,48 +2517,26 @@ def _timeline_maintenance_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    query_limit = _timeline_query_limit(limit, 4, 200)
-    # 无来源段落的关系在 Python 侧本来就无法匹配聊天流，因此这里直接用
-    # 内连接 + 超集预筛收窄候选行，精确归属仍由 _paragraph_matches_chat 校验。
-    chat_sources = sorted(_timeline_sources_for_chat(chat.chat_id))
-    source_placeholders = ",".join("?" for _ in chat_sources)
-    rows = _query_memory_rows(
-        _append_limit(
-            f"""
-        SELECT r.hash, r.subject, r.predicate, r.object, r.source_paragraph, r.last_reinforced,
-               r.created_at, r.last_access_reinforced_at, r.reinforcement_count,
-               r.inactive_since, r.protected_until, r.metadata, p.source, p.metadata AS paragraph_metadata
-        FROM relations r
-        JOIN paragraphs p ON p.hash = r.source_paragraph
-        WHERE p.source IN ({source_placeholders}) OR p.metadata LIKE ?
-        ORDER BY MAX(COALESCE(r.last_reinforced, 0), COALESCE(r.last_access_reinforced_at, 0),
-                     COALESCE(r.inactive_since, 0), COALESCE(r.protected_until, 0), r.created_at) DESC
-        """,
-            query_limit,
-        ),
-        (
-            *chat_sources,
-            f"%{chat.chat_id}%",
-            *((query_limit,) if query_limit is not None else ()),
-        ),
-    )
     # 显式强化使用已有 V5 操作审计；没有审计的旧记录不推断为人工操作。
     manual_reinforcements: Dict[str, Dict[str, Any]] = {}
-    if rows:
-        operation_rows = _query_memory_rows(
-            _append_limit(
-                """
+    if not accepted_types or accepted_types.intersection({"maintenance", "relation_reinforced"}):
+        hashes = [row["hash"] for row in rows if row["last_reinforced"] is not None]
+        if hashes:
+            placeholders = ",".join("?" for _ in hashes)
+            operation_rows = _query_memory_records(
+                f"""
                 SELECT operation_id, reason, updated_by, resolved_hashes_json, result_json
                 FROM memory_v5_operations
                 WHERE action IN ('reinforce', 'remember_forever')
+                  AND EXISTS (SELECT 1 FROM json_each(resolved_hashes_json) WHERE value IN ({placeholders}))
                 ORDER BY created_at DESC
                 """,
-                query_limit,
-            ),
-            (query_limit,) if query_limit is not None else (),
-        )
+                tuple(hashes),
+            )
+        else:
+            operation_rows = []
         for operation in operation_rows:
             result = _decode_json_payload(operation.get("result_json"), {})
             if not isinstance(result, dict) or not result.get("success"):
@@ -2766,7 +2572,7 @@ def _timeline_maintenance_events(
             ("relation_protected", "protected_until", "关系保护"),
         ):
             occurred_at = _safe_float(row.get(timestamp_key))
-            if occurred_at is None or not _event_in_range(occurred_at, time_start, time_end):
+            if occurred_at is None:
                 continue
             event_metadata: Dict[str, Any] = {
                 "relation_hash": relation_hash, "source_paragraph": row.get("source_paragraph")
@@ -2780,7 +2586,7 @@ def _timeline_maintenance_events(
                 elif int(row.get("reinforcement_count") or 0) == 1:
                     # 新增事件使用真实创建时间；不能把后续的检查时间当成创建时间。
                     created_at = _safe_float(row.get("created_at"))
-                    if created_at is None or not _event_in_range(created_at, time_start, time_end):
+                    if created_at is None:
                         continue
                     occurred_at = created_at
                     title = "新增关系"
@@ -2794,6 +2600,8 @@ def _timeline_maintenance_events(
                         "reinforcement_kind": "unknown",
                         "reason": "这条历史记录未保存触发途径，无法区分新增证据与显式强化",
                     })
+            if not _event_in_range(occurred_at, time_start, time_end):
+                continue
             events.append(
                 _timeline_event(
                     event_type=event_type,
@@ -2865,14 +2673,6 @@ async def _memory_timeline(
         for token in str(types or "").split(",")
         if token.strip() and token.strip() != "all"
     }
-    collectors = (
-        _timeline_paragraph_events,
-        _timeline_episode_events,
-        _timeline_feedback_events,
-        _timeline_delete_events,
-        _timeline_profile_events,
-        _timeline_maintenance_events,
-    )
 
     def _resolve_timeline_chat() -> MemoryTimelineChat:
         """定位聊天流并解析展示名；同步查库放在工作线程，避免阻塞 WebUI 事件循环。"""
@@ -2881,24 +2681,142 @@ async def _memory_timeline(
             raise HTTPException(status_code=400, detail=f"聊天流不存在: {clean_chat_id}")
         return _timeline_chat_from_session(chat_session)
 
-    def _collect_timeline_events(chat: MemoryTimelineChat) -> list[MemoryTimelineEvent]:
-        _ensure_timeline_indexes()
-        collected: list[MemoryTimelineEvent] = []
-        for collector in collectors:
-            collected.extend(
-                collector(
-                    chat=chat,
-                    time_start=time_start,
-                    time_end=time_end,
-                    accepted_types=accepted_types,
-                    limit=safe_limit,
-                )
+    def _collect_timeline_events(chat: MemoryTimelineChat) -> List[MemoryTimelineEvent]:
+        """按请求的事件类型选择来源，在时间窗口内按时间上界和主键分批查询。"""
+        collected: List[MemoryTimelineEvent] = []
+
+        def collect(
+            build_events: Callable[..., List[MemoryTimelineEvent]],
+            sql: str,
+            params: Tuple[Any, ...],
+            key: str,
+            event_times: Dict[str, Tuple[str, ...]],
+        ) -> None:
+            columns = tuple(
+                column for column, kinds in event_times.items()
+                if not accepted_types or not accepted_types.isdisjoint(kinds)
             )
+            if not columns:
+                return
+            # 一行可能同时生成创建、更新、删除等事件。SQL 只按它能产生的最晚时间排序，
+            # 精确归属和事件类型在组装时核对，直到下一页不可能有更晚的入选事件。
+            time_clause, bounds = _timeline_time_clause(time_start, time_end, columns)
+            upper = columns[0] if len(columns) == 1 else (
+                "MAX(" + ", ".join(f"COALESCE({column}, 0)" for column in columns) + ")"
+            )
+            batch_size = min(max(32, safe_limit * 2), _QUERY_TOKEN_CHUNK_SIZE)
+            cursor: Tuple[Any, ...] = ()
+            selected: List[MemoryTimelineEvent] = []
+            while True:
+                seek = f" AND (page_time, {key}) < (?, ?)" if cursor else ""
+                rows = _query_memory_records(
+                    f"""
+                    SELECT *, {upper} AS page_time FROM ({sql})
+                    WHERE page_time IS NOT NULL{time_clause}{seek}
+                    ORDER BY page_time DESC, {key} DESC LIMIT ?
+                    """,
+                    (*params, *bounds, *cursor, batch_size),
+                )
+                if not rows:
+                    break
+                selected.extend(build_events(
+                    chat=chat, time_start=time_start, time_end=time_end, accepted_types=accepted_types, rows=rows,
+                ))
+                selected = sorted(
+                    _dedupe_timeline_events(selected), key=lambda event: event.occurred_at, reverse=True
+                )[:safe_limit]
+                if len(rows) < batch_size:
+                    break
+                cursor = (rows[-1]["page_time"], rows[-1][key])
+                if len(selected) == safe_limit and selected[-1].occurred_at >= cursor[0]:
+                    break
+            collected.extend(selected)
+
+        sources = tuple(sorted(_timeline_sources_for_chat(chat.chat_id)))
+        placeholders = ",".join("?" for _ in sources)
+        # 历史 metadata 可能是 UTF-8 字节。SQL 预筛后仍按解码出的真实聊天 ID 精确匹配。
+        paragraph_filter = f"source IN ({placeholders}) OR CAST(metadata AS TEXT) LIKE ?"
+        chat_params = (*sources, f"%{chat.chat_id}%")
+        collect(
+            _timeline_paragraph_events,
+            f"""SELECT hash, content, created_at, updated_at, metadata, source, is_deleted, deleted_at
+                FROM paragraphs WHERE {paragraph_filter}""",
+            chat_params, "hash",
+            {
+                "created_at": ("paragraph", "paragraph_created"),
+                "updated_at": ("paragraph", "paragraph_updated"),
+                "deleted_at": ("paragraph", "paragraph_deleted"),
+            },
+        )
+        collect(
+            _timeline_episode_events,
+            f"""SELECT episode_id, source, title, summary, paragraph_count, created_at, updated_at
+                FROM episodes WHERE source IN ({placeholders})""",
+            sources, "episode_id",
+            {"created_at": ("episode", "episode_created"), "updated_at": ("episode", "episode_updated")},
+        )
+        collect(
+            _timeline_feedback_events,
+            "SELECT * FROM memory_feedback_tasks WHERE session_id = ?",
+            (chat.chat_id,), "id",
+            {
+                "COALESCE(updated_at, query_timestamp, created_at)": (
+                    "feedback", "feedback_correction_applied", "profile", "profile_updated",
+                ),
+                "rolled_back_at": ("feedback", "feedback_correction_rollback"),
+            },
+        )
+        collect(
+            _timeline_delete_events,
+            """SELECT operation_id, mode, reason, requested_by, status, created_at, restored_at, summary_json
+               FROM delete_operations""",
+            (), "operation_id",
+            {"created_at": ("delete", "delete_executed"), "restored_at": ("delete", "delete_restored")},
+        )
+        if not accepted_types or accepted_types.intersection({"profile", "profile_updated"}):
+            _ensure_timeline_indexes()
+            # 用去重后的候选段落匹配画像证据，避免逐张快照反复扫描段落表。
+            collect(
+                _timeline_profile_events,
+                f"""SELECT DISTINCT pps.snapshot_id, pps.person_id, pps.profile_version, pps.updated_at,
+                           pps.source_note, pps.evidence_ids_json
+                    FROM person_profile_snapshots pps, json_each(pps.evidence_ids_json) je
+                    JOIN (SELECT DISTINCT hash FROM paragraphs WHERE {paragraph_filter}) candidate
+                      ON candidate.hash = je.value""",
+                chat_params, "snapshot_id",
+                {"updated_at": ("profile", "profile_updated")},
+            )
+        collect(
+            _timeline_override_events,
+            "SELECT person_id, updated_at, updated_by, source FROM person_profile_overrides WHERE instr(source, ?) > 0",
+            (chat.chat_id,), "person_id",
+            {"updated_at": ("profile", "profile_override_set")},
+        )
+        collect(
+            _timeline_maintenance_events,
+            f"""SELECT r.hash, r.subject, r.predicate, r.object, r.source_paragraph, r.last_reinforced,
+                       r.created_at, r.last_access_reinforced_at, r.reinforcement_count, r.inactive_since,
+                       r.protected_until, p.source, p.metadata AS paragraph_metadata
+                FROM relations r JOIN paragraphs p ON p.hash = r.source_paragraph
+                WHERE p.source IN ({placeholders}) OR CAST(p.metadata AS TEXT) LIKE ?""",
+            chat_params, "hash",
+            {
+                "last_reinforced": ("maintenance", "relation_reinforced"),
+                "created_at": ("maintenance", "relation_reinforced"),
+                "inactive_since": ("maintenance", "relation_frozen"),
+                "protected_until": ("maintenance", "relation_protected"),
+                "last_access_reinforced_at": ("maintenance", "relation_accessed"),
+            },
+        )
         return collected
 
     # 收集器内部是同步 SQLite 查询，放到工作线程执行，避免阻塞 WebUI 事件循环。
     chat = await asyncio.to_thread(_resolve_timeline_chat)
-    events = await asyncio.to_thread(_collect_timeline_events, chat)
+    try:
+        events = await asyncio.to_thread(_collect_timeline_events, chat)
+    except Exception:
+        logger.exception(f"查询记忆审计时间线失败: chat_id={chat.chat_id}, types={sorted(accepted_types)}")
+        raise
     events = _dedupe_timeline_events(events)
     events.sort(key=lambda item: item.occurred_at, reverse=True)
     items = events[:safe_limit]
