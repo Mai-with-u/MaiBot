@@ -155,15 +155,25 @@ async fn update(app: &AppHandle, method: &str, args: &[Value]) -> Reply {
                     .and_then(Value::as_bool)
                     .ok_or("游戏模式需要布尔值")?
             };
+            prefs.game_mode = enabled;
+            let value = serde_json::to_value(&prefs).map_err(error)?;
             let pet = app.state::<Shared>().lock().unwrap().pet.clone();
-            if let Some(controller) = &pet {
+            let previous = if let Some(controller) = &pet {
                 if enabled {
                     crate::finish_pet_drag(app, controller).await?;
                 }
-                controller.set_game_mode(enabled)?;
+                Some((controller, controller.set_game_mode(enabled)?))
+            } else {
+                None
+            };
+            if let Err(save) = write_settings(app, Some(value)).await {
+                if let Some((controller, mode)) = previous {
+                    controller
+                        .set_game_mode(mode)
+                        .map_err(|restore| format!("{save}；恢复游戏模式失败：{restore}"))?;
+                }
+                return Err(save);
             }
-            prefs.game_mode = enabled;
-            write_settings(app, Some(serde_json::to_value(&prefs).map_err(error)?)).await?;
             controls.menu.set_checked(enabled).map_err(error)?;
             if let Some(window) = app.get_webview_window("pet") {
                 notify(&window, "desktop-game-mode", &json!(enabled))?;

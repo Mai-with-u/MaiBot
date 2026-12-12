@@ -272,10 +272,15 @@ if ($GameDirectory) {
                     if ((Hit $rect) -notin $form.Handle,$pet) { throw 'Refusing to inject over unrelated window' }
                     if (![DesktopPetNativeSmoke]::SetCursorPos($x,$y)) { throw 'Could not position pointer' }
                     $result[$name].point="$($probe.point.X),$($probe.point.Y)"
-                    foreach ($flags in 2048,2,4,8,16) {
+                    [DesktopPetNativeSmoke]::mouse_event(2048,0,0,120,[UIntPtr]::Zero)
+                    foreach ($down in 2,8) {
                         if ((Hit $rect) -notin $form.Handle,$pet) { throw 'Probe point no longer owned by fixture' }
-                        [void][DesktopPetNativeSmoke]::SetCursorPos($x,$y)
-                        [DesktopPetNativeSmoke]::mouse_event($flags,0,0,$(if ($flags -eq 2048) {120} else {0}),[UIntPtr]::Zero)
+                        [DesktopPetNativeSmoke]::mouse_event($down,0,0,0,[UIntPtr]::Zero)
+                        try {
+                            if ((Hit $rect) -notin $form.Handle,$pet) { throw 'Probe point no longer owned by fixture' }
+                        } finally {
+                            [DesktopPetNativeSmoke]::mouse_event(($down -shl 1),0,0,0,[UIntPtr]::Zero)
+                        }
                     }
                     Pump 100
                     $result[$name].cursor=[Windows.Forms.Cursor]::Position.ToString()

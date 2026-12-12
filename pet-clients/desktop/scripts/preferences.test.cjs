@@ -149,6 +149,31 @@ test('packaged settings: snapshots, recording, errors, cancel, clear and reset',
     ['get', 'game_mode', 'begin_record', 'bind', 'cancel_record', 'begin_record', 'bind', 'bind', 'reset']);
 });
 
+test('packaged settings: keyboard review, confirmation and cancellation after a recording error', async t => {
+  const page = await pageFor(t);
+  await page.goto(url('settings/settings.html'));
+  await page.waitForFunction(() => !!window.resolveRead);
+  await page.evaluate(() => resolveRead(snapshot));
+  const row = page.locator('[data-action="gameMode"]');
+  const focused = () => page.evaluate(() => document.activeElement.dataset.op);
+  await row.locator('[data-op=edit]').press('Enter');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => calls.at(-1).method), 'begin_record');
+  await notify(page, 'desktop-keys', {keys: [{code:37, label:'K'}]});
+  assert.equal(await focused(), 'confirm');
+  await page.keyboard.press('Tab');
+  assert.equal(await focused(), 'cancel');
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await page.evaluate(() => calls.at(-1).args), ['gameMode', [37]]);
+  assert.equal(await focused(), 'edit');
+  await page.keyboard.press('Enter');
+  await notify(page, 'desktop-keys', {keys: [], error: '读取失败'});
+  assert.equal(await focused(), 'cancel');
+  await page.keyboard.press('Enter');
+  assert.equal(await page.evaluate(() => calls.at(-1).method), 'cancel_record');
+});
+
 async function panelPage(t, gameMode = false) {
   const page = await pageFor(t);
   await page.setViewportSize({width: 260, height: 600});

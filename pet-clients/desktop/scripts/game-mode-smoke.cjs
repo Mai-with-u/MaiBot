@@ -20,13 +20,25 @@ async function settingsSmoke(app, request, dir, body) {
   if (!settings) throw new Error('No settings page. Targets: ' + app.pages().map(p => p.url()).join(', ')
     + '; native: ' + JSON.stringify(await request({op:'windows'})) + '; ' + app.output().slice(-2000));
   const title = await settings.title(), keys = [0x4a,0x4b]; // J+K, no modifiers.
+  // Force the atomic settings write to fail in this isolated profile.
+  const blocked = path.join(dir, 'settings', 'settings.json.tmp');
+  const original = await request({op:'sample'});
+  await fs.mkdir(blocked);
+  try {
+    await settings.locator('#mode').click();
+    await settings.locator('#mode-error:not(:empty)').waitFor();
+    assert.equal(await settings.locator('#mode').isChecked(), true);
+    assert.equal((await request({op:'sample'})).exStyle, original.exStyle);
+    console.log('Failed settings write preserved game mode and native styles.');
+  } finally { await fs.rmdir(blocked); }
   const row = settings.locator('[data-action="visibility"]');
   await row.locator('[data-op="edit"]').click();
   await settings.waitForFunction(() => !document.querySelector('[data-action="visibility"] [data-op="cancel"]').disabled);
   await chord(keys, title);
   await row.locator('kbd').nth(1).waitFor();
   assert.deepEqual(await row.locator('kbd').allTextContents(), ['J','K']);
-  await row.locator('[data-op="confirm"]').click();
+  assert.equal(await settings.evaluate(() => document.activeElement.dataset.op), 'confirm');
+  await chord([0x0d], title);
   await row.locator('[data-op="edit"]').waitFor();
   const saved = JSON.parse(await fs.readFile(path.join(dir,'settings','settings.json'), 'utf8'));
   assert.deepEqual(saved.desktopPreferences.bindings.visibility, [0x24,0x25]);
@@ -116,20 +128,27 @@ async function run() {
       const seven = petInput => request({op:'chord', keys:[0x37], petInput});
       assert.equal((await seven(false)).petVisible, false);
       const panels = [[0x75, 'chat-input'], [0x76, 'todo-input'], [0x77, 'explore-goal'], [0x75, 'chat-input']];
+      let draft = '';
       for (const [index, [key, id]] of panels.entries()) {
         if (key === 0x76) { await chord(0x47); await mode(true); }
         const opened = await chord(key);
         assert.ok(opened.petVisible, id);
         await pet.waitForFunction(id => document.activeElement.id === id && document.hasFocus(), id, {timeout:3000});
-        assert.equal((await seven(true)).petVisible, true, 'typing 7 must not hide the pet');
-        assert.equal(await pet.locator('#' + id).inputValue(), index === 3 ? '77' : '7', id);
+        const field = pet.locator('#' + id);
+        const before = await field.inputValue();
+        if (id === 'chat-input') assert.equal(before, draft);
+        assert.equal((await seven(true)).petVisible, true, 'typing must not hide the pet');
+        const after = await field.inputValue();
+        assert.equal([...after].length, [...before].length + 1, id);
+        assert.ok(after.includes(before), id);
         if (index === 0) {
+          draft = after;
           const drag = await request({op:'dragPanel', body:await box('#builtin-pet')});
           console.log('Native horizontal position changes in 48 drag samples:', drag.moves);
           await pet.waitForFunction(() => document.querySelector('#stage').dataset.side === 'below', null, {timeout:3000});
           const input = await request({op:'sample', body:await box('#chat-input')});
           assert.equal(input.body.hit, input.pet, 'dragged chat must still accept clicks');
-          assert.equal(await pet.locator('#chat-input').inputValue(), '7');
+          assert.equal(await field.inputValue(), draft);
           console.log('Drag: chat flipped below, retained draft and native hit region.');
         }
         await request({op:'chord', keys:[0x1b], petInput:true});
@@ -163,6 +182,8 @@ async function run() {
         for (const visible of [false,true]) {
           const state = await request({op:'chord', keys, body});
           assert.equal(state.petVisible, visible, JSON.stringify({gameMode,visible,state}));
+          assert.ok(state.focused, 'visibility change stole game focus');
+          if (visible) assert.equal(state.body.hit, gameMode ? state.game : state.pet);
           assert.ok(visible ? state.body.pixels[0] > 100 : state.body.pixels[0] === 0, 'pet paint');
         }
         await pet.evaluate(() => window.delayedHideAck());
@@ -221,10 +242,13 @@ async function run() {
   } finally {
     try {
       if (game && game.exitCode === null) {
-        if (request) await request({op:'quit'});
-        await Promise.race([ended, delay(1000)]);
-        if (game.exitCode === null) game.kill();
-        await ended;
+        try {
+          if (request) await request({op:'quit'});
+          await Promise.race([ended, delay(1000)]);
+        } finally {
+          if (game.exitCode === null) game.kill();
+          await ended;
+        }
       }
     } finally {
       try { await app?.close(); } finally {

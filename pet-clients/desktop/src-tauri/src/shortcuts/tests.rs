@@ -111,6 +111,35 @@ fn unrelated_movement_key_does_not_block_default_chords() {
 }
 
 #[test]
+fn input_failure_discards_stale_edges_but_keeps_bindings_and_panel_protection() {
+    let mut m = Matcher::new(bindings(&[J], &[K], &[])).unwrap();
+    m.input(J, true);
+    assert_eq!(m.input_failed(), None);
+    assert_eq!(m.input(J, false), None);
+    assert_eq!(events(&mut m, &[36, -36]), [Event::Action(GAME_MODE)]);
+    m.set_panel_open(true);
+    m.begin_recording();
+    m.input(K, true);
+    assert!(matches!(m.input_failed(), Some(Event::Candidate(Err(_)))));
+    assert_eq!(m.input_failed(), None);
+    assert!(events(&mut m, &[37, -37]).is_empty());
+    m.cancel_recording();
+    assert!(events(&mut m, &[37, -37]).is_empty());
+    m.set_panel_open(false);
+    assert_eq!(events(&mut m, &[37, -37]), [Event::Action(VISIBILITY)]);
+}
+
+#[test]
+fn recording_review_survives_another_keyboard_disconnecting() {
+    let mut m = Matcher::new(default_bindings()).unwrap();
+    m.begin_recording();
+    assert_eq!(events(&mut m, &[36, -36]), [Event::Candidate(Ok(vec![J]))]);
+    m.input(W, true);
+    m.forget_keys(&[W]);
+    assert!(events(&mut m, &[37, -37]).is_empty());
+}
+
+#[test]
 fn recording_waits_for_release_and_stays_suspended_after_candidate() {
     let mut m = Matcher::new(bindings(&[J], &[], &[])).unwrap();
     events(&mut m, &[36]);

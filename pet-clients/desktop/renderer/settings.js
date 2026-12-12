@@ -7,7 +7,7 @@
   let revision = 0;
   let busy = false;
   let recording = null;
-  let candidate = [];
+  let candidate = null; // null while collecting; an empty array means a recording error.
 
   const actions = {
     gameMode: '切换游戏模式', visibility: '显示／隐藏桌宠', settings: '打开桌宠设置',
@@ -42,13 +42,13 @@
           return cap;
         }));
       } else {
-        display.textContent = editing ? '等待按键…' : snapshot ? '未绑定' : '';
+        display.textContent = editing ? (candidate === null ? '等待按键…' : '') : snapshot ? '未绑定' : '';
       }
       for (const button of row.querySelectorAll('button')) {
         const op = button.dataset.op;
         button.hidden = editing !== (op === 'confirm' || op === 'cancel');
         button.disabled = busy || !snapshot || (recording !== null && !editing)
-          || (op === 'confirm' && !candidate.length) || (op === 'clear' && !keys?.length);
+          || (op === 'confirm' && !candidate?.length) || (op === 'clear' && !keys?.length);
       }
     }
   }
@@ -72,11 +72,17 @@
     }
   }
 
+  function focusReview() {
+    if (busy || recording === null || candidate === null) return;
+    const op = candidate.length ? 'confirm' : 'cancel';
+    rows.get(recording).querySelector(`[data-op=${op}]`).focus();
+  }
+
   async function edit(action, op) {
     const error = rows.get(action).querySelector('.error');
     if (op === 'edit') {
       recording = action;
-      candidate = [];
+      candidate = null;
       if (!await call('begin_record', [], error)) recording = null;
     } else if (op === 'cancel') {
       if (await call('cancel_record', [], error)) recording = null;
@@ -85,6 +91,8 @@
       if (await call('bind', [action, codes], error)) recording = null;
     }
     render();
+    if (recording === null) rows.get(action).querySelector('[data-op=edit]').focus();
+    else focusReview();
   }
 
   window.addEventListener('desktop-preferences', ({detail}) => {
@@ -97,10 +105,13 @@
     candidate = error ? [] : keys;
     rows.get(recording).querySelector('.error').textContent = error || '';
     render();
+    focusReview();
   });
   // Raw Input owns the chord. Enter/Space/Tab must not also activate a focused control.
   for (const event of ['keydown', 'keyup']) {
-    window.addEventListener(event, e => { if (recording !== null) e.preventDefault(); }, true);
+    window.addEventListener(event, e => {
+      if (recording !== null && candidate === null) e.preventDefault();
+    }, true);
   }
   mode.addEventListener('click', () => call('game_mode', [!snapshot.gameMode], document.querySelector('#mode-error')));
   reset.addEventListener('click', () => call('reset', [], document.querySelector('#keys-error')));

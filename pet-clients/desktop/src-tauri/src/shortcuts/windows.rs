@@ -237,10 +237,9 @@ impl Listener {
         let (device, key, down) = match read_key(lp) {
             Ok(edge) => edge?,
             Err(error) => {
-                let recording = m.is_recording();
                 eprintln!("{error}");
-                *state = Err(error);
-                return recording.then_some(Event::Candidate(Err("Windows Raw Input failed")));
+                self.devices.borrow_mut().clear();
+                return m.input_failed();
             }
         };
         let mut devices = self.devices.borrow_mut();

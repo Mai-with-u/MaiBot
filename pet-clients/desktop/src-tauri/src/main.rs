@@ -951,8 +951,13 @@ async fn connect(app: &tauri::AppHandle, input: Value) -> Reply {
         let window = local_window(app, "pet", &format!("麦麦 · {name}"), 260.0, 900.0)?;
         let controller = PetWindowController::new(window.clone(), anchor)?;
         #[cfg(windows)]
-        if preferences::game_mode(app)? {
-            controller.set_game_mode(true)?;
+        {
+            // Tao's set_focus checks its own VISIBLE flag. Initialize it once,
+            // before applying native styles or publishing the controller.
+            window.show().map_err(error)?;
+            if preferences::game_mode(app)? {
+                controller.set_game_mode(true)?;
+            }
         }
         app.state::<Shared>().lock().unwrap().pet = Some(controller);
         let handle = app.clone();
@@ -969,6 +974,7 @@ async fn connect(app: &tauri::AppHandle, input: Value) -> Reply {
                 handle.exit(0);
             }
         });
+        #[cfg(not(windows))]
         show_pet(app)?;
         if let Some(login) = app.get_webview_window("login") {
             login.destroy().map_err(error)?;
@@ -1438,7 +1444,7 @@ async fn finish_pet_drag(
                 serde_json::to_value(end.anchor).map_err(error)?;
             session.generation
         };
-        save_settings(app).await?;
+        let saved = save_settings(app).await;
         if !app
             .state::<Shared>()
             .lock()
@@ -1447,9 +1453,16 @@ async fn finish_pet_drag(
             .as_ref()
             .is_some_and(|s| s.generation == generation)
         {
+            saved?;
             return Err("桌宠连接已变化，取消旧指令".into());
         }
-        send_event(app, end.event)?;
+        // Ending the gesture is independent of persisting the anchor.
+        let sent = send_event(app, end.event);
+        if let (Err(save), Err(send)) = (&saved, &sent) {
+            return Err(format!("{save}；发送拖动结束事件失败：{send}"));
+        }
+        saved?;
+        sent?;
     }
     Ok(())
 }

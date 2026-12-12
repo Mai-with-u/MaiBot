@@ -92,8 +92,13 @@ impl Area {
     }
 
     fn clamp(self, anchor: Anchor) -> Anchor {
-        let half_width = (PET_WIDTH * self.scale / 2.0).min(self.width / 2.0);
-        let visible_height = (180.0 * self.scale).min(self.height);
+        // Windows panels move independently. Reserve the built-in sprite and --pet-top.
+        #[cfg(windows)]
+        let (width, height) = (150.0, 136.0);
+        #[cfg(not(windows))]
+        let (width, height) = (PET_WIDTH, 180.0);
+        let half_width = (width * self.scale / 2.0).min(self.width / 2.0);
+        let visible_height = (height * self.scale).min(self.height);
         Anchor {
             x: anchor
                 .x
@@ -248,8 +253,6 @@ struct PetState {
     rects: Vec<HitRect>,
     monitors: Vec<Area>,
     drag: Option<Drag>,
-    #[cfg(windows)]
-    viewport: Option<panel_layout::Viewport>,
     #[cfg(not(windows))]
     ignored: Option<bool>,
 }
@@ -257,10 +260,10 @@ struct PetState {
 pub struct PetWindowController {
     window: WebviewWindow,
     state: Mutex<PetState>,
+    #[cfg(windows)]
+    viewport: Mutex<Option<panel_layout::Viewport>>,
     dirty: AtomicBool,
     stopped: AtomicBool,
-    #[cfg(windows)]
-    native_visibility: AtomicBool,
 }
 
 impl PetWindowController {
@@ -293,9 +296,6 @@ impl PetWindowController {
         let controller = Arc::new(Self {
             window: window.clone(),
             state: Mutex::new(PetState {
-                #[cfg(windows)]
-                anchor,
-                #[cfg(not(windows))]
                 anchor: area.clamp(anchor),
                 height,
                 scale: area.scale,
@@ -304,15 +304,13 @@ impl PetWindowController {
                 rects: vec![[47.0, height - 155.0, 166.0, 139.0, 42.0]],
                 monitors: areas,
                 drag: None,
-                #[cfg(windows)]
-                viewport: None,
                 #[cfg(not(windows))]
                 ignored: None,
             }),
+            #[cfg(windows)]
+            viewport: Mutex::new(None),
             dirty: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
-            #[cfg(windows)]
-            native_visibility: AtomicBool::new(false),
         });
         controller.place()?;
         #[cfg(windows)]
@@ -391,24 +389,17 @@ impl PetWindowController {
 
     #[cfg(windows)]
     fn place(&self) -> WindowResult<()> {
-        let (previous, next) = {
-            let mut state = lock(&self.state)?;
+        // Serialize the snapshot and its application without holding PetState across UI calls.
+        let mut applied = lock(&self.viewport)?;
+        let next = {
+            let state = lock(&self.state)?;
             let area = nearest_area(&state.monitors, state.anchor).ok_or("没有可用显示器")?;
-            let next = panel_layout::viewport(area, state.anchor, state.scale);
-            (state.viewport.replace(next), next)
+            panel_layout::viewport(area, state.anchor, state.scale)
         };
-        if previous.map(|v| v.position) != Some(next.position) {
-            native(self.window.set_position(next.position))?;
-        }
-        if previous.map(|v| v.size) != Some(next.size) {
-            native(self.window.set_size(next.size))?;
-        }
-        if previous.map(|v| v.local) != Some(next.local) {
-            native(self.window.eval(format!(
-                "window.dispatchEvent(new CustomEvent('desktop-anchor',{{detail:{}}}))",
-                json!(next.local)
-            )))?;
-        }
+        // A partial failure leaves no trustworthy cache for the next placement.
+        let previous = applied.take();
+        panel_layout::apply(&self.window, previous, next)?;
+        *applied = Some(next);
         Ok(())
     }
 
@@ -546,18 +537,17 @@ impl PetWindowController {
             // WebView2's DPR also includes Windows text size. Using only monitor DPI
             // would shrink a 260 CSS-pixel viewport (for example to 215 at 121% text size).
             state.renderer_zoom = scale / native_scale;
-            // The first placement can precede the page's desktop-anchor listener.
-            #[cfg(windows)]
-            {
-                state.viewport = None;
-            }
-            #[cfg(not(windows))]
             if state.drag.is_none() {
                 if let Some(mut area) = nearest_area(&state.monitors, state.anchor) {
                     area.scale *= state.renderer_zoom;
                     state.anchor = area.clamp(state.anchor);
                 }
             }
+        }
+        // The first placement can precede the page's desktop-anchor listener.
+        #[cfg(windows)]
+        {
+            *lock(&self.viewport)? = None;
         }
         // The page awaits fit before measuring hit rectangles. Queue native placement before
         // replying, otherwise its first region calculation can use the old viewport height.
@@ -595,23 +585,17 @@ impl PetWindowController {
     /// Apply or remove native mouse pass-through while preserving the current
     /// WebView2 rendering and ordinary-mode region.
     #[cfg(windows)]
-    pub fn set_game_mode(&self, enabled: bool) -> WindowResult<()> {
+    pub fn set_game_mode(&self, enabled: bool) -> WindowResult<bool> {
         self.active()?;
-        game_window::set_game_mode(&self.window, enabled)?;
-        if enabled {
-            self.native_visibility.store(true, Ordering::Release);
-        }
-        Ok(())
+        game_window::set_game_mode(&self.window, enabled)
     }
 
     pub fn set_visible(&self, visible: bool) -> WindowResult<()> {
         self.active()?;
-        // Tao caches visibility and rewrites extended styles on show/hide. Once
-        // this HWND uses game mode, keep one visibility owner until it closes.
+        // After initialization Tao must not rewrite the native extended styles.
         #[cfg(windows)]
-        if self.native_visibility.load(Ordering::Acquire) {
-            return game_window::set_visible(&self.window, visible);
-        }
+        return game_window::set_visible(&self.window, visible);
+        #[cfg(not(windows))]
         native(if visible {
             self.window.show()
         } else {
@@ -713,9 +697,7 @@ impl PetWindowController {
             return Ok(None);
         };
         let anchor = drag.anchor(cursor, scale);
-        let event = (!drag.moved).then(|| json!({ "type": "drag_started", "gesture_id": drag.id,
-            "offset_x": drag.offset.x * renderer_dpr, "offset_y": drag.offset.y * renderer_dpr, "scale": renderer_dpr }));
-        drag.moved = true;
+        let start = (!drag.moved).then(|| drag.clone());
         state.anchor = anchor;
         state.scale = scale;
         drop(state);
@@ -724,7 +706,14 @@ impl PetWindowController {
         self.place()?;
         #[cfg(not(windows))]
         self.dirty.store(true, Ordering::Release);
-        Ok(event)
+        let Some(start) = start else { return Ok(None) };
+        let mut state = lock(&self.state)?;
+        let Some(drag) = state.drag.as_mut().filter(|d| d.id == start.id && !d.moved) else {
+            return Ok(None);
+        };
+        drag.moved = true;
+        Ok(Some(json!({ "type": "drag_started", "gesture_id": drag.id,
+            "offset_x": drag.offset.x * renderer_dpr, "offset_y": drag.offset.y * renderer_dpr, "scale": renderer_dpr })))
     }
 
     pub fn drag_end(&self) -> WindowResult<Option<DragEnd>> {

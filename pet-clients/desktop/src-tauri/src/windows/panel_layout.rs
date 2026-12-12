@@ -1,4 +1,7 @@
-use super::{placement, Anchor, Area, PhysicalPosition, PhysicalSize};
+use super::{
+    game_window, native, placement, Anchor, Area, PhysicalPosition, PhysicalSize, WebviewWindow,
+    WindowResult,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Viewport {
@@ -32,9 +35,77 @@ pub(super) fn viewport(area: Area, anchor: Anchor, scale: f64) -> Viewport {
     }
 }
 
+pub(super) fn apply(
+    window: &WebviewWindow,
+    previous: Option<Viewport>,
+    next: Viewport,
+) -> WindowResult<()> {
+    use win32::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    let moved = previous.map(|v| v.position) != Some(next.position);
+    let resized = previous.map(|v| v.size) != Some(next.size);
+    if moved || resized {
+        game_window::run_on_main_thread(window, move |hwnd| {
+            let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+            if !moved {
+                flags |= SWP_NOMOVE;
+            }
+            if !resized {
+                flags |= SWP_NOSIZE;
+            }
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    next.position.x,
+                    next.position.y,
+                    next.size.width as i32,
+                    next.size.height as i32,
+                    flags,
+                )
+            }
+            .map_err(|e| e.to_string())
+        })?;
+    }
+    if previous.map(|v| v.local) != Some(next.local) {
+        native(window.eval(format!(
+            "window.dispatchEvent(new CustomEvent('desktop-anchor',{{detail:{}}}))",
+            serde_json::json!(next.local)
+        )))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_anchor_keeps_sprite_visible_without_moving_valid_edge_positions() {
+        for scale in [1., 1.25, 2.] {
+            let area = Area {
+                x: -1920.,
+                y: 0.,
+                width: 1920.,
+                height: 1040.,
+                scale,
+            };
+            let restored = area.clamp(Anchor { x: -10., y: 60. });
+            assert_eq!(
+                restored,
+                Anchor {
+                    x: -75. * scale,
+                    y: 136. * scale
+                }
+            );
+            let valid = Anchor {
+                x: area.x + 80. * scale,
+                y: 140. * scale,
+            };
+            assert_eq!(area.clamp(valid), valid);
+        }
+    }
 
     #[test]
     fn panel_viewport_keeps_anchor_on_scaled_and_negative_monitors() {

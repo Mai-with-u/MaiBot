@@ -161,8 +161,18 @@ impl Matcher {
         }
     }
 
-    pub(crate) fn is_recording(&self) -> bool {
-        !matches!(self.recording, Recording::Off)
+    fn collecting(&self) -> bool {
+        !matches!(self.recording, Recording::Off | Recording::Review)
+    }
+
+    pub(crate) fn input_failed(&mut self) -> Option<Event> {
+        self.held.clear();
+        self.reset_round();
+        if !self.collecting() {
+            return None;
+        }
+        self.recording = Recording::Review;
+        Some(Event::Candidate(Err("读取按键失败，请取消后重新录制")))
     }
 
     pub(crate) fn forget_keys(&mut self, keys: &[u16]) {
@@ -170,7 +180,7 @@ impl Matcher {
             return;
         }
         self.held.retain(|k| !keys.contains(k));
-        if self.is_recording() {
+        if self.collecting() {
             self.begin_recording();
         } else {
             self.reset_round();
