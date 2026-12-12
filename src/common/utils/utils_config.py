@@ -86,14 +86,20 @@ class ChatConfigUtils:
     @staticmethod
     def get_chat_prompts_for_chat(session_id: str, is_group_chat: Optional[bool]) -> List[str]:
         """根据聊天流 ID 获取匹配的额外 Prompt 列表，允许同一聊天流配置多条。"""
-        prompts = global_config.chat.reply_style.chat_prompts
-        if not session_id or not prompts:
+        if not session_id or not global_config.chat.reply_style.chat_prompts:
             return []
 
         chat = ChatConfigUtils._get_existing_chat_stream(session_id)
         if chat is None or (is_group_chat is not None and chat.is_group_session != is_group_chat):
             return []
+        return ChatConfigUtils.get_chat_prompts_for_stream(chat)
 
+    @staticmethod
+    def get_chat_prompts_for_stream(chat: "BotChatSession") -> List[str]:
+        """用已解析的聊天流匹配当前配置，按原顺序返回额外 Prompt。"""
+        prompts = global_config.chat.reply_style.chat_prompts
+        if not prompts:
+            return []
         platform = chat.platform.strip()
         target_id = chat.group_id if chat.is_group_session else chat.user_id
         if not target_id:
@@ -303,15 +309,19 @@ class ChatConfigUtils:
         return rule.paused if rule is not None else global_config.chat.reply_timing.private_reply_paused
 
     @staticmethod
-    def get_talk_value(session_id: Optional[str], is_group_chat: Optional[bool] = None) -> float:
+    def get_talk_value(
+        session_id: Optional[str], is_group_chat: Optional[bool] = None, *, chat_stream: Optional["BotChatSession"] = None
+    ) -> float:
+        """已持有聊天流的运行时直接匹配规则。仅按 ID 查询时可能访问数据库。"""
         reply_timing = global_config.chat.reply_timing
         result = reply_timing.talk_value
         rules = get_active_talk_rule_group(reply_timing.talk_rule_groups).rules
         if is_group_chat and not rules:
             return result
 
-        chat = ChatConfigUtils._get_existing_chat_stream(session_id) if session_id else None
-        if is_group_chat is False or (is_group_chat is None and chat is not None and not chat.is_group_session):
+        if chat_stream is None and session_id:
+            chat_stream = ChatConfigUtils._get_existing_chat_stream(session_id)
+        if is_group_chat is False or (is_group_chat is None and chat_stream is not None and not chat_stream.is_group_session):
             return 0.0 if ChatConfigUtils.is_private_reply_paused(session_id) else 1.0
         local_time = time.localtime()
         now_min = local_time.tm_hour * 60 + local_time.tm_min
@@ -320,7 +330,7 @@ class ChatConfigUtils:
         for rule in rules:
             if not rule.enabled:
                 continue
-            target_priority = ChatConfigUtils._talk_rule_target_priority(rule, session_id, chat)
+            target_priority = ChatConfigUtils._talk_rule_target_priority(rule, session_id, chat_stream)
             if target_priority is None:
                 continue
             matched_rules.append((rule, target_priority))

@@ -20,6 +20,9 @@ from src.common.utils import utils_config
 from src.common.utils.utils_config import ChatConfigUtils, ExpressionConfigUtils, JargonConfigUtils
 from src.common.utils.utils_message import MessageUtils
 from src.config.official_configs import ExtraPromptItem, LearningItem, TalkRuleGroup, TalkRuleGroups, TalkRulesItem
+from src.maisaka.focus.group_runtime import FocusGroupRuntime
+from src.maisaka.runtime import MaisakaHeartFlowChatting
+from src.maisaka.scenes.group.behavior import GroupChatScene
 
 
 @pytest.fixture
@@ -80,6 +83,35 @@ def test_talk_rules_resolve_session_once_and_preserve_zero(
     monkeypatch.setattr(utils_config.global_config.chat.reply_timing, "talk_rule_groups", groups)
     assert ChatConfigUtils.get_talk_value("stored", True) == 0.0
     assert db.call_count == 1
+
+
+def test_running_group_uses_its_stream_even_when_evicted_from_cache(
+    manager: ChatManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = BotChatSession("group", "qq", group_id="123")
+    runtime = object.__new__(MaisakaHeartFlowChatting)
+    runtime.session_id = stream.session_id
+    runtime.session_name = "测试群"
+    runtime.chat_stream = stream
+    runtime._talk_frequency_adjust = 0.5
+    monkeypatch.setattr(runtime, "_is_focus_mode_active_for_current_chat", lambda: False)
+    rules = [TalkRulesItem(platform="qq", item_id="123", value=0.8)]
+    timing = utils_config.global_config.chat.reply_timing
+    monkeypatch.setattr(timing, "talk_rule_groups", TalkRuleGroups(groups=[TalkRuleGroup(rules=rules)]))
+    style = utils_config.global_config.chat.reply_style
+    prompts = [
+        ExtraPromptItem(platform="qq", item_id="123", prompt="第一条"),
+        ExtraPromptItem(platform="qq", item_id="456", prompt="其他群"),
+        ExtraPromptItem(platform="qq", item_id="123", prompt="第二条"),
+    ]
+    monkeypatch.setattr(style, "chat_prompts", prompts)
+    focus = object.__new__(FocusGroupRuntime)
+    focus.members = {stream.session_id: runtime}
+    monkeypatch.setattr(focus, "is_member_valid", lambda member: True)
+
+    assert manager.get_session_by_session_id(stream.session_id) is None
+    assert GroupChatScene().effective_reply_frequency(runtime) == 0.4
+    assert focus._roster().endswith("第一条\n第二条")
 
 
 def test_reply_frequency_preserves_zero_and_surfaces_errors(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -689,10 +689,8 @@ async def test_manager_starts_watcher_only_after_runner_load_round(runtime, monk
     monkeypatch.setattr(integration_module.config_manager, "register_reload_callback", register_reload)
     monkeypatch.setattr(integration_module.config_manager, "unregister_reload_callback", Mock())
 
-    if load_result == "ready":
-        startup = asyncio.gather(manager.start(), manager.start())
-    else:
-        startup = asyncio.create_task(manager.start())
+    callers = 2 if load_result == "ready" else 1
+    startup = asyncio.gather(*(manager.start() for _ in range(callers)))
     try:
         await asyncio.wait_for(connected.wait(), timeout=1.0)
         watcher_start.assert_not_awaited()

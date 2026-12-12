@@ -743,18 +743,13 @@ def _resolve_source_person_names(person_ids: list[str]) -> dict[str, str]:
     tokens = sorted({str(item or "").strip() for item in person_ids if str(item or "").strip()})
     if not tokens:
         return {}
-    names: dict[str, str] = {}
     try:
         with get_db_session(auto_commit=False) as session:
-            rows = session.exec(select(PersonInfo).where(col(PersonInfo.person_id).in_(tokens))).all()
-    except Exception:
-        return {}
-    for person in rows:
-        clean_id = str(person.person_id or "").strip()
-        clean_name = str(person.person_name or "").strip()
-        if clean_id and clean_name:
-            names[clean_id] = clean_name
-    return names
+            statement = select(PersonInfo.person_id, PersonInfo.person_name).where(col(PersonInfo.person_id).in_(tokens))
+            return {pid.strip(): name.strip() for pid, name in session.exec(statement) if name and name.strip()}
+    except Exception as exc:
+        logger.exception("查询记忆来源人物姓名失败")
+        raise HTTPException(status_code=500, detail="查询记忆来源人物姓名失败") from exc
 
 
 def _decorate_memory_sources(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1055,16 +1050,6 @@ def _get_memory_metadata_store() -> Any:
     return getattr(kernel, "metadata_store", None) if kernel is not None else None
 
 
-def _query_memory_rows(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-    metadata_store = _get_memory_metadata_store()
-    if metadata_store is None or not hasattr(metadata_store, "query"):
-        return []
-    try:
-        return list(metadata_store.query(sql, params))
-    except Exception:
-        return []
-
-
 _MEMORY_RECORD_TYPES = {"paragraph", "entity", "relation", "fact", "episode"}
 
 
@@ -1082,6 +1067,7 @@ def _query_memory_records(sql: str, params: tuple[Any, ...] = ()) -> list[dict[s
     try:
         return [dict(row) for row in metadata_store.query(sql, params)]
     except Exception as exc:
+        logger.exception("查询长期记忆 metadata 失败")
         raise HTTPException(status_code=500, detail=f"查询长期记忆 metadata 失败: {exc}") from exc
 
 
@@ -2938,12 +2924,11 @@ def _format_graph_paragraph(row: dict[str, Any], entities: list[str], relations:
     }
 
 
-async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: int) -> dict:
+def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: int) -> dict:
     token = str(paragraph_hash or "").strip()
     if not token:
         raise HTTPException(status_code=400, detail="paragraph_hash 不能为空")
-    rows = await asyncio.to_thread(
-        _query_memory_rows,
+    rows = _query_memory_records(
         """
         SELECT hash, content, source, created_at, updated_at, metadata, is_deleted, deleted_at
         FROM paragraphs
@@ -2955,39 +2940,31 @@ async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: 
     if not rows:
         raise HTTPException(status_code=404, detail=f"未找到段落: {token}")
 
-    paragraph_row = dict(rows[0])
+    paragraph_row = rows[0]
     if bool(int(paragraph_row.get("is_deleted") or 0)) or paragraph_row.get("deleted_at") is not None:
         raise HTTPException(status_code=404, detail=f"段落已删除: {token}")
 
-    entity_rows = [
-        dict(row)
-        for row in await asyncio.to_thread(
-            _query_memory_rows,
-            """
-            SELECT e.hash, e.name, pe.mention_count
-            FROM paragraph_entities pe
-            LEFT JOIN entities e ON e.hash = pe.entity_hash
-            WHERE pe.paragraph_hash = ?
-            ORDER BY COALESCE(pe.mention_count, 1) DESC, e.name ASC
-            """,
-            (token,),
-        )
-    ]
-    relation_rows = [
-        dict(row)
-        for row in await asyncio.to_thread(
-            _query_memory_rows,
-            """
-            SELECT r.hash, r.subject, r.predicate, r.object, r.confidence
-            FROM paragraph_relations pr
-            JOIN relations r ON r.hash = pr.relation_hash
-            WHERE pr.paragraph_hash = ?
-              AND (r.is_inactive IS NULL OR r.is_inactive = 0)
-            ORDER BY r.confidence DESC, r.created_at DESC
-            """,
-            (token,),
-        )
-    ]
+    entity_rows = _query_memory_records(
+        """
+        SELECT e.hash, e.name, pe.mention_count
+        FROM paragraph_entities pe
+        LEFT JOIN entities e ON e.hash = pe.entity_hash
+        WHERE pe.paragraph_hash = ?
+        ORDER BY COALESCE(pe.mention_count, 1) DESC, e.name ASC
+        """,
+        (token,),
+    )
+    relation_rows = _query_memory_records(
+        """
+        SELECT r.hash, r.subject, r.predicate, r.object, r.confidence
+        FROM paragraph_relations pr
+        JOIN relations r ON r.hash = pr.relation_hash
+        WHERE pr.paragraph_hash = ?
+          AND (r.is_inactive IS NULL OR r.is_inactive = 0)
+        ORDER BY r.confidence DESC, r.created_at DESC
+        """,
+        (token,),
+    )
     entities = [str(row.get("name") or row.get("hash") or "").strip() for row in entity_rows]
     entities = [name for name in entities if name]
     paragraph = _format_graph_paragraph(paragraph_row, entities, relation_rows)
@@ -3150,7 +3127,9 @@ async def _episode_get(episode_id: str) -> dict:
     payload = await memory_service.episode_admin(action="get", episode_id=episode_id)
     if isinstance(payload, dict) and isinstance(payload.get("episode"), dict):
         payload = dict(payload)
-        payload["episode"] = await asyncio.to_thread(_enrich_episode_person_name, payload["episode"])
+        episode = payload["episode"]
+        identities = await asyncio.to_thread(_get_person_identities, [_episode_person_id(episode)])
+        payload["episode"] = _enrich_episode_person_name(episode, identities)
     return payload
 
 async def _profile_query(
@@ -3171,7 +3150,7 @@ async def _profile_query(
                 strict_known=False,
             )
         )
-    if not clean_person_id and str(person_keyword or "").strip() and _get_memory_metadata_store() is not None:
+    if not clean_person_id and person_keyword.strip():
         clean_person_id = await asyncio.to_thread(_resolve_exact_person_id_from_alias_overrides, person_keyword)
     return await memory_service.profile_admin(
         action="query",
@@ -3182,42 +3161,47 @@ async def _profile_query(
     )
 
 
-def _get_person_identities(person_ids: list[str]) -> dict[str, dict[str, Any]]:
-    """批量读取人物的可读身份字段：姓名、平台昵称与群名片。
+def _iter_person_identities(
+    person_ids: Optional[List[str]] = None, *, exclude_person_id: str = "",
+) -> Iterator[Tuple[str, str, str, List[str]]]:
+    """按需扫描人物身份，供画像展示、关键词检索和同名冲突核对共用。"""
+    statement = select(
+        PersonInfo.person_id,
+        PersonInfo.person_name,
+        PersonInfo.user_nickname,
+        PersonInfo.group_cardname,
+    )
+    if person_ids is not None:
+        clean_ids = list(dict.fromkeys(pid.strip() for pid in person_ids if pid.strip()))
+        if not clean_ids:
+            return
+        statement = statement.where(col(PersonInfo.person_id).in_(clean_ids))
 
-    画像快照只存不透明的 person_id（哈希），可读身份都在 PersonInfo 上。
-    这里一次性取回，避免逐条查库的 N+1；人物画像检索正是靠这些字段才能按
-    「群名片 / 昵称」这类用户实际会输入的内容命中。
-
-    Returns:
-        dict[str, dict[str, Any]]: person_id -> {person_name, user_nickname, group_cardname_list}；
-        查库失败时返回空字典（身份字段只用于展示与检索补充，缺失不应影响画像主体数据）。
-    """
-    clean_ids = [str(person_id or "").strip() for person_id in person_ids]
-    clean_ids = list(dict.fromkeys(person_id for person_id in clean_ids if person_id))
-    if not clean_ids:
-        return {}
-
-    identities: dict[str, dict[str, Any]] = {}
     try:
         with get_db_session(auto_commit=False) as session:
-            statement = select(
-                PersonInfo.person_id,
-                PersonInfo.person_name,
-                PersonInfo.user_nickname,
-                PersonInfo.group_cardname,
-            ).where(col(PersonInfo.person_id).in_(clean_ids))
             for person_id, person_name, user_nickname, group_cardname in session.exec(statement):
-                # 群名片以 JSON 列表存储，复用统一解析器保证与写入侧一致
-                cardnames = parse_group_cardname_json(group_cardname) or []
-                identities[str(person_id or "").strip()] = {
-                    "person_name": str(person_name or "").strip(),
-                    "user_nickname": str(user_nickname or "").strip(),
-                    "group_cardname_list": [item.group_cardname for item in cardnames],
-                }
-    except Exception:
-        return {}
-    return identities
+                pid = person_id.strip()
+                if not pid or pid == exclude_person_id:
+                    continue
+                # 复用写入侧的群名片格式校验，确保身份匹配不会漏掉损坏的记录。
+                try:
+                    cardnames = parse_group_cardname_json(group_cardname, strict=True) or []
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(f"人物 {pid} 的群名片解析失败") from exc
+                yield pid, (person_name or "").strip(), user_nickname.strip(), [
+                    item.group_cardname for item in cardnames
+                ]
+    except Exception as exc:
+        logger.exception("查询记忆关联的人物身份失败")
+        raise HTTPException(status_code=500, detail="查询记忆关联的人物身份失败") from exc
+
+
+def _get_person_identities(person_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    """按页批量读取人物姓名、平台昵称与群名片，供画像与 Episode 展示和检索。"""
+    return {
+        pid: {"person_name": name, "user_nickname": nickname, "group_cardname_list": cardnames}
+        for pid, name, nickname, cardnames in _iter_person_identities(person_ids)
+    }
 
 
 def _episode_person_id(item: dict) -> str:
@@ -3236,23 +3220,11 @@ def _episode_person_id(item: dict) -> str:
     return ""
 
 
-def _get_person_name_for_person_id(person_id: str) -> str:
-    clean_person_id = str(person_id or "").strip()
-    if not clean_person_id:
-        return ""
-    return _get_person_identities([clean_person_id]).get(clean_person_id, {}).get("person_name", "")
-
-
-def _enrich_episode_person_name(
-    item: dict, identities: Optional[dict[str, dict[str, Any]]] = None,
-) -> dict:
+def _enrich_episode_person_name(item: Dict[str, Any], identities: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     enriched = dict(item)
     item_person_id = _episode_person_id(enriched)
     enriched["person_id"] = item_person_id
-    if identities is not None and item_person_id in identities:
-        enriched["person_name"] = str(identities[item_person_id].get("person_name") or "")
-    else:
-        enriched["person_name"] = _get_person_name_for_person_id(item_person_id)
+    enriched["person_name"] = identities.get(item_person_id, {}).get("person_name", "")
     return enriched
 
 
@@ -3450,33 +3422,9 @@ def _resolve_exact_person_id_from_alias_overrides(keyword: str) -> str:
         if pid and pid != candidate and alias.casefold() == folded:
             return ""
 
-    try:
-        with get_db_session(auto_commit=False) as session:
-            statement = select(
-                PersonInfo.person_id,
-                PersonInfo.person_name,
-                PersonInfo.user_nickname,
-                PersonInfo.group_cardname,
-            )
-            for pid_raw, person_name, user_nickname, group_cardname in session.exec(statement):
-                pid = str(pid_raw or "").strip()
-                if not pid or pid == candidate:
-                    continue
-                try:
-                    cardnames = parse_group_cardname_json(group_cardname, strict=True) or []
-                except (ValueError, TypeError) as exc:
-                    raise ValueError(f"人物 {pid} 的群名片解析失败") from exc
-                tokens = [
-                    pid,
-                    str(person_name or "").strip(),
-                    str(user_nickname or "").strip(),
-                    *(str(item.group_cardname or "").strip() for item in cardnames),
-                ]
-                if any(token and token.casefold() == folded for token in tokens):
-                    return ""
-    except Exception as exc:
-        logger.exception("核对人物同名冲突失败")
-        raise HTTPException(status_code=500, detail="核对人物同名冲突失败") from exc
+    for pid, name, nickname, cardnames in _iter_person_identities(exclude_person_id=candidate):
+        if any(token.casefold() == folded for token in (pid, name, nickname, *cardnames)):
+            return ""
     return candidate
 
 
@@ -3491,7 +3439,7 @@ def _find_person_ids_by_identity_keyword(keyword: str, manual_aliases: Dict[str,
         if needle in pid.casefold() or any(needle in alias.casefold() for alias in aliases):
             matched.append(pid)
 
-    for row in _query_memory_rows(
+    for row in _query_memory_records(
         "SELECT DISTINCT person_id, alias FROM person_identity_aliases"
     ):
         pid = str(row.get("person_id") or "").strip()
@@ -3499,33 +3447,9 @@ def _find_person_ids_by_identity_keyword(keyword: str, manual_aliases: Dict[str,
         if pid and alias and needle in alias.casefold():
             matched.append(pid)
 
-    try:
-        with get_db_session(auto_commit=False) as session:
-            statement = select(
-                PersonInfo.person_id,
-                PersonInfo.person_name,
-                PersonInfo.user_nickname,
-                PersonInfo.group_cardname,
-            )
-            for person_id, person_name, user_nickname, group_cardname in session.exec(statement):
-                try:
-                    cardnames = parse_group_cardname_json(group_cardname) or []
-                except (json.JSONDecodeError, TypeError):
-                    cardnames = []
-                haystack = "\n".join(
-                    [
-                        str(person_name or ""),
-                        str(user_nickname or ""),
-                        "\n".join(item.group_cardname for item in cardnames),
-                    ]
-                ).casefold()
-                if needle not in haystack:
-                    continue
-                token = str(person_id or "").strip()
-                if token:
-                    matched.append(token)
-    except Exception:
-        pass
+    for pid, name, nickname, cardnames in _iter_person_identities():
+        if any(needle in token.casefold() for token in (name, nickname, *cardnames)):
+            matched.append(pid)
     return list(dict.fromkeys(matched))
 
 
@@ -3632,7 +3556,7 @@ async def _profile_search(
     keyword = str(person_keyword or "").strip().casefold()
     matched_id_set: set[str] = set()
     manual_aliases_by_person: dict[str, list[str]] = {}
-    if keyword and _get_memory_metadata_store() is not None:
+    if keyword:
         manual_aliases_by_person = await asyncio.to_thread(
             _get_person_profile_manual_aliases,
             [clean_person_id] if clean_person_id else None,
@@ -3651,7 +3575,7 @@ async def _profile_search(
             pre_matched=item_person_id in matched_id_set,
         )
 
-    if clean_person_id and _get_memory_metadata_store() is not None:
+    if clean_person_id:
         direct_items = await asyncio.to_thread(_load_profile_search_items, [clean_person_id])
         return _profile_search_result(
             [item for item in direct_items if _item_score(item) > 0],
@@ -3668,19 +3592,7 @@ async def _profile_search(
         matched_id_set = set(matched_ids)
         payload = await _profile_list_covering(max(limit, 200))
     else:
-        fetch_limit = max(limit, 200)
-        payload = await _profile_list(fetch_limit)
-        if (
-            clean_person_id
-            and isinstance(payload, dict)
-            and isinstance(payload.get("items"), list)
-            and len(payload["items"]) >= fetch_limit
-            and not any(
-                isinstance(item, dict) and str(item.get("person_id", "") or "").strip() == clean_person_id
-                for item in payload["items"]
-            )
-        ):
-            payload = await _profile_list(_PROFILE_SEARCH_LIST_CAP)
+        payload = await _profile_list(max(limit, 200))
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return payload
 
@@ -3693,12 +3605,8 @@ async def _profile_search(
             scored_items.append((score, item))
 
     present = {str(item.get("person_id") or "").strip() for _score, item in scored_items}
-    missing = [
-        candidate_id
-        for candidate_id in matched_ids
-        if candidate_id not in present and (not clean_person_id or candidate_id == clean_person_id)
-    ]
-    if missing and _get_memory_metadata_store() is not None:
+    missing = [candidate_id for candidate_id in matched_ids if candidate_id not in present]
+    if missing:
         for loaded_item in await asyncio.to_thread(_load_profile_search_items, missing):
             score = _item_score(loaded_item)
             if score > 0:
@@ -4097,11 +4005,11 @@ async def get_memory_graph_edge_detail(
     )
 
 @router.get("/graph/paragraph-detail")
-async def get_memory_graph_paragraph_detail(
+def get_memory_graph_paragraph_detail(
     paragraph_hash: str = Query(..., min_length=1),
     evidence_node_limit: int = Query(80, ge=12, le=200),
 ):
-    return await _graph_get_paragraph_detail(paragraph_hash, evidence_node_limit)
+    return _graph_get_paragraph_detail(paragraph_hash, evidence_node_limit)
 
 async def create_memory_node(payload: NodeRequest):
     return await memory_service.graph_admin(action='create_node', name=payload.name, reason=payload.reason, updated_by=payload.updated_by)

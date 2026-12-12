@@ -50,7 +50,7 @@ class GroupChatScene(ChatScene):
             return 1.0
         if runtime._talk_frequency_adjust <= 0:
             return 0.0
-        talk_value = float(ChatConfigUtils.get_talk_value(runtime.session_id, is_group_chat=True))
+        talk_value = ChatConfigUtils.get_talk_value(runtime.session_id, is_group_chat=True, chat_stream=runtime.chat_stream)
         if talk_value <= 0:
             return 0.0
         return max(0.0, talk_value * runtime._talk_frequency_adjust)

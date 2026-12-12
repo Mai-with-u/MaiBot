@@ -903,7 +903,8 @@ class RuntimeDataCapabilityMixin:
             return {"success": False, "error": "缺少必要参数 chat_id"}
 
         try:
-            value = self._get_frequency_adjust_value(chat_id) * ChatConfigUtils.get_talk_value(chat_id)
+            configured = await asyncio.to_thread(ChatConfigUtils.get_talk_value, chat_id)
+            value = self._get_frequency_adjust_value(chat_id) * configured
             return {"success": True, "value": value}
         except Exception as e:
             logger.error(f"[cap.frequency.get_current_talk_value] 执行失败: {e}", exc_info=True)

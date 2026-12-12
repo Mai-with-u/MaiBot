@@ -79,7 +79,7 @@ def _make_fake_member(session_id: str, initial_history: List[LLMContextMessage])
     member = SimpleNamespace(
         session_id=session_id,
         session_name="测试群",
-        chat_stream=SimpleNamespace(is_group_session=True),
+        chat_stream=SimpleNamespace(is_group_session=True, platform="qq", group_id="g1"),
         _running=True,
         _STATE_STOP="stop",
         _agent_state="stop",

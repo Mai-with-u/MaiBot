@@ -554,7 +554,7 @@ class FocusGroupRuntime:
         for sid, runtime in self.members.items():
             if not self.is_member_valid(runtime):
                 continue
-            instructions = ChatConfigUtils.get_chat_prompt_for_chat(sid, runtime.chat_stream.is_group_session)
+            instructions = "\n".join(ChatConfigUtils.get_chat_prompts_for_stream(runtime.chat_stream))
             chats.append(f"在 {runtime.session_name}({sid}) 中的注意信息：{instructions or '无额外注意信息'}")
         return "\n".join(chats)
 

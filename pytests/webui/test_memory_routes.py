@@ -532,6 +532,73 @@ def test_webui_memory_records_exposes_invalid_type_and_unavailable_database(
     assert unavailable_response.status_code == 503
 
 
+@pytest.mark.parametrize(
+    ("case", "status"),
+    [
+        ("unavailable", 503), ("paragraphs", 500), ("paragraph_entities", 500),
+        ("paragraph_relations", 500), ("missing", 404), ("deleted", 404), ("present", 200),
+    ],
+)
+def test_graph_paragraph_detail_distinguishes_read_errors(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, case: str, status: int,
+) -> None:
+    def query(sql: str, params: Sequence[Any]):
+        assert params == ("p1",)
+        if f"FROM {case}" in sql:
+            raise OSError("metadata read failed")
+        if "FROM paragraphs" in sql and case != "missing":
+            return [_paragraph_row("p1", "测试段落", 1.0, is_deleted=int(case == "deleted"))]
+        return []
+
+    store = None if case == "unavailable" else SimpleNamespace(query=query)
+    monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+    response = client.get("/api/webui/memory/graph/paragraph-detail", params={"paragraph_hash": "p1"})
+    assert response.status_code == status
+    if status == 500:
+        assert "metadata read failed" in response.json()["detail"]
+    elif status == 200:
+        assert response.json()["paragraph"]["content"] == "测试段落"
+
+
+@pytest.mark.parametrize("route", ["profiles/search?person_id=p", "profiles/search?person_keyword=A", "profiles/query?person_keyword=A"])
+def test_profile_lookup_reports_unavailable_metadata(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, route: str,
+) -> None:
+    monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: None)
+    assert client.get(f"/api/webui/memory/{route}").status_code == 503
+
+
+@pytest.mark.parametrize("case", ["aliases", "identity", "card", "profiles", "sources"])
+def test_memory_identity_read_errors_are_visible(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    def query(sql: str, params: Sequence[Any]):
+        if case == "aliases" and "person_identity_aliases" in sql:
+            raise OSError("alias read failed")
+        return []
+
+    def read_people(_statement):
+        if case == "card":
+            return [("p", "Alice", "A", "not-json")]
+        raise OSError("person read failed")
+
+    monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: SimpleNamespace(query=query))
+    monkeypatch.setattr(
+        memory_router_module, "get_db_session", lambda auto_commit: _FakeDbContext(SimpleNamespace(exec=read_people)),
+    )
+    route = "profiles/search?person_keyword=Alice"
+    if case == "profiles":
+        _patch_admin(monkeypatch, "profile_admin", [{"success": True, "items": [{"person_id": "p"}]}])
+        route = "profiles"
+    elif case == "sources":
+        _patch_admin(monkeypatch, "source_admin", [{"success": True, "items": [{"source": "person_fact:p"}]}])
+        route = "sources"
+    response = client.get(f"/api/webui/memory/{route}")
+    assert response.status_code == 500
+    if case == "aliases":
+        assert "alias read failed" in response.json()["detail"]
+
+
 def _fwd(case_id, method, path, service, calls, result, params=None, body=None):
     return pytest.param(method, path, params, body, service, calls, result, id=case_id)
 
@@ -882,6 +949,8 @@ def test_webui_memory_profile_search_matches_identity_fields(
             assert limit == expect_limit
         return {"success": True, "items": items}
 
+    monkeypatch.setattr(memory_router_module, "_get_person_profile_manual_aliases", lambda _ids: {})
+    monkeypatch.setattr(memory_router_module, "_find_person_ids_by_identity_keyword", lambda _kw, _aliases: [])
     monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
     response = client.get("/api/webui/memory/profiles/search", params=params)
 
@@ -897,18 +966,15 @@ def test_webui_memory_profile_search_resolves_platform_user_id(client: TestClien
         assert kwargs == _QQ_RESOLVE_KWARGS
         return "resolved-person-id"
 
-    async def fake_profile_list(limit: int):
-        assert limit == 200
-        return {
-            "success": True,
-            "items": [
-                {"person_id": "resolved-person-id", "person_name": "Alice", "profile_text": "喜欢咖啡"},
-                {"person_id": "other-person-id", "person_name": "Bob", "profile_text": "喜欢茶"},
-            ],
-        }
+    def load_profiles(person_ids: list[str]):
+        assert person_ids == ["resolved-person-id"]
+        return [
+            {"person_id": "resolved-person-id", "person_name": "Alice", "profile_text": "喜欢咖啡"},
+            {"person_id": "other-person-id", "person_name": "Bob", "profile_text": "喜欢茶"},
+        ]
 
     monkeypatch.setattr(memory_router_module, "resolve_person_id_for_memory", fake_resolve_person_id_for_memory)
-    monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
+    monkeypatch.setattr(memory_router_module, "_load_profile_search_items", load_profiles)
 
     response = client.get(
         "/api/webui/memory/profiles/search",
@@ -995,6 +1061,7 @@ def test_webui_memory_profile_list_covering_expands_without_exponential_loops(
         requested_limits.append(limit)
         return {"success": True, "items": all_items[:limit]}
 
+    monkeypatch.setattr(memory_router_module, "_get_person_profile_manual_aliases", lambda _ids: {})
     monkeypatch.setattr(memory_router_module, "_find_person_ids_by_identity_keyword", lambda _kw, _aliases: [])
     monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
 
@@ -1003,6 +1070,26 @@ def test_webui_memory_profile_list_covering_expands_without_exponential_loops(
     assert response.status_code == 200
     assert [item["person_id"] for item in response.json()["items"]] == ["person-850"]
     assert requested_limits == [200, memory_router_module._PROFILE_SEARCH_LIST_CAP]
+
+
+def test_episode_list_does_not_query_missing_people_again(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+
+    def read_people(_statement):
+        calls.append(1)
+        return [("known", "Alice", "A", None)]
+
+    monkeypatch.setattr(
+        memory_router_module, "get_db_session", lambda auto_commit: _FakeDbContext(SimpleNamespace(exec=read_people)),
+    )
+    items = [{"person_id": pid} for pid in ("known", "missing", "missing")]
+    _patch_admin(monkeypatch, "episode_admin", [{"success": True, "items": items}])
+    response = client.get("/api/webui/memory/episodes")
+    assert response.status_code == 200
+    assert [row["person_name"] for row in response.json()["items"]] == ["Alice", "", ""]
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -1032,7 +1119,7 @@ def test_webui_memory_episode_list_resolves_person(
     result_items = [] if expect_name is None else [{"episode_id": "ep-1", "person_id": resolve_id, "summary": "喝咖啡"}]
     monkeypatch.setattr(memory_router_module, "resolve_person_id_for_memory", fake_resolve)
     spy = _patch_admin(monkeypatch, "episode_admin", [{"success": True, "items": result_items, "count": len(result_items)}])
-    monkeypatch.setattr(memory_router_module, "_get_person_name_for_person_id", lambda person_id: "测试人物")
+    monkeypatch.setattr(memory_router_module, "_get_person_identities", lambda ids: {pid: {"person_name": "测试人物"} for pid in ids})
 
     response = client.get("/api/webui/memory/episodes", params=params)
 
