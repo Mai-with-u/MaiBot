@@ -407,7 +407,9 @@ describe('SetupPage 完成与跳过', () => {
   it('确认跳过向导后标记完成并跳转首页', async () => {
     render(<SetupPage />)
     await waitLoadingDone()
-    expect(sessionStorage.getItem('maibot-setup-draft-v1:standalone')).not.toBeNull()
+    await waitFor(() => {
+      expect(sessionStorage.getItem('maibot-setup-draft-v1:standalone')).not.toBeNull()
+    })
 
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.skipDialog.confirm' }))
 
