@@ -139,14 +139,22 @@ class ChatWsClient {
 
     const isResuming = this.cancelPendingRelease(sessionId)
     const previousPayload = this.sessionPayloads.get(sessionId)
-    this.sessionPayloads.set(sessionId, payload)
 
-    // 同一会话上一次打开请求还未完成 → 复用该 Promise，避免重复发送。
+    // 不同虚拟身份不能共享上一次打开的结果。
     const inflight = this.pendingOpens.get(sessionId)
     if (inflight) {
       await inflight
+      if (
+        previousPayload &&
+        (previousPayload.person_id !== payload.person_id ||
+          previousPayload.group_id !== payload.group_id ||
+          previousPayload.platform !== payload.platform)
+      ) {
+        return this.openSession(sessionId, payload)
+      }
       return
     }
+    this.sessionPayloads.set(sessionId, payload)
 
     // 页面返回时复用服务端逻辑会话，并通过 restore 重新同步离开期间的聊天状态。
     // 普通重复调用仍直接跳过，避免重复下发历史记录。
@@ -159,6 +167,8 @@ class ChatWsClient {
       return
     }
 
+    // 重新绑定失败后服务端会解除旧身份，下一次打开必须重新请求。
+    this.openedSessions.delete(sessionId)
     const requestPayload = isResuming ? { ...payload, restore: true } : payload
     const openPromise = unifiedWsClient
       .call({

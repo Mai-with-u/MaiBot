@@ -493,7 +493,7 @@ export function ChatPage() {
     const restoredTabs: ChatTab[] = savedVirtualTabs.map((saved) => {
       // 确保 virtualConfig 有 groupId（兼容旧数据）
       const config = saved.virtualConfig
-      if (!config.groupId && config.platform && config.userId) {
+      if (config && !config.groupId && config.platform && config.userId) {
         config.groupId = `webui_virtual_group_${config.platform}_${config.userId}`
       }
       return {
@@ -640,6 +640,7 @@ export function ChatPage() {
               }
               const nextTab: ChatTab = {
                 ...tab,
+                isConnected: true,
                 sessionInfo: {
                   session_id: data.session_id,
                   user_id: data.user_id,
@@ -922,7 +923,8 @@ export function ChatPage() {
       setIsLoadingHistory(true)
 
       try {
-        if (tabType === 'virtual' && config) {
+        if (tabType === 'virtual') {
+          if (!config) throw new Error(t('chat.toast.sessionUnavailable'))
           await chatWsClient.openSession(tabId, {
             client: { type: 'webui', name: 'MaiBot WebUI' },
             user_id: config.userId,
@@ -943,6 +945,7 @@ export function ChatPage() {
         updateTab(tabId, { isConnected: true })
       } catch (error) {
         console.error(`[Tab ${tabId}] 打开聊天会话失败:`, error)
+        updateTab(tabId, { isConnected: false })
         setIsLoadingHistory(false)
         toast({
           title: t('chat.toast.connectionFailed'),
@@ -966,14 +969,15 @@ export function ChatPage() {
     const tabsRefSnapshot = tabsRef
 
     const unsubscribeConnection = chatWsClient.onConnectionChange((connected) => {
-      if (isUnmountedRef.current) {
+      // WebSocket 重连后，每个标签都要等自己的 session_info 确认身份。
+      if (isUnmountedRef.current || connected) {
         return
       }
 
       setTabs((prev) =>
         prev.map((tab) => ({
           ...tab,
-          isConnected: connected,
+          isConnected: false,
         }))
       )
     })
