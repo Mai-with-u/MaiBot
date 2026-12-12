@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from math import ceil
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, AbstractSet, Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 import asyncio
 import json
 import time
@@ -316,8 +316,13 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._update_stage_status("空闲", "等待消息触发")
         logger.info(f"{self.log_prefix} Maisaka 运行时已启动")
 
-    async def build_reply_history(self, *, target_message_id: str = "") -> List[LLMContextMessage]:
-        """独立读取回复窗口，避免 Planner 裁切缩短回复器的聊天记录。"""
+    async def build_reply_history(
+        self, *, target_message_ids: Optional[AbstractSet[str]] = frozenset()
+    ) -> List[LLMContextMessage]:
+        """独立读取回复窗口，避免 Planner 裁切缩短回复器的聊天记录。
+
+        候选目标未知时传入 None，保留完整窗口。空集合表示没有需要保护的目标。
+        """
 
         if self._max_context_tokens is not None:
             self._reply_history_bounds = None
@@ -337,14 +342,15 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
         # 只记本会话上一轮的首尾 ID，正文始终重读。默认群聊保留 25～30 条，私聊保留 38～45 条。
         reserve = len(recent_messages) - ceil(context_size * REPLY_HISTORY_RETAIN_RATIO)
-        if self._reply_history_bounds is not None and reserve > 0:
+        if self._reply_history_bounds is not None and reserve > 0 and target_message_ids is not None:
             first_id, last_id = self._reply_history_bounds
             # 上轮末条已不在这段范围时，新增消息过多或历史已改变，直接保留完整窗口。
             if any(m.message_id == last_id for m in recent_messages[-(reserve + 1) :]):
                 # 起点滑出后分批裁切，让接下来的请求只在末尾追加。窗口内的回复目标必须保留。
                 start = reserve
                 for index in range(reserve):
-                    if recent_messages[index].message_id in (first_id, target_message_id):
+                    message_id = recent_messages[index].message_id
+                    if message_id == first_id or message_id in target_message_ids:
                         start = index
                         break
                 recent_messages = recent_messages[start:]

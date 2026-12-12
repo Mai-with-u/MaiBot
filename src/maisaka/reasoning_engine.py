@@ -677,9 +677,19 @@ class MaisakaReasoningEngine:
                             supplement_runner=supplement_runner if snapshot is not None else None,
                         )
                 else:
+                    # 只传本次 Planner 快照中补充器可选的消息 ID，不读取生成期间变化的会话历史。
+                    supplement_target_ids = None
+                    if snapshot is not None:
+                        supplement_target_ids = {
+                            message.original_message.message_id
+                            for message in snapshot.history
+                            if isinstance(message, SessionBackedMessage)
+                            and message.original_message.session_id == self._runtime.session_id
+                            and not message.original_message.is_notify
+                        }
                     result = await execute_reply(
                         tool_ctx, arguments, call_id=execution_id, target_message=target,
-                        supplement_runner=supplement_runner,
+                        supplement_runner=supplement_runner, supplement_target_ids=supplement_target_ids,
                     )
             except Exception as exc:
                 # 直接执行不再经过 ToolRegistry 的异常边界；记录完整异常并结束，不能重新发送。

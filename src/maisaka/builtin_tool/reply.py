@@ -1,7 +1,7 @@
 """reply 工具适配与共用回复执行服务。"""
 
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, AbstractSet, Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import asyncio
 import json
@@ -490,6 +490,7 @@ async def execute_reply(
     call_id: str,
     target_message: Optional[SessionMessage] = None,
     supplement_runner: Optional[Callable[[], Awaitable["ReplySupplement"]]] = None,
+    supplement_target_ids: Optional[AbstractSet[str]] = None,
 ) -> ToolExecutionResult:
     """持有本轮附件任务，失败或取消时回收，禁止任务越过本轮回复。"""
     stream = tool_ctx.runtime.chat_stream
@@ -521,6 +522,7 @@ async def execute_reply(
         return await _execute_reply(
             tool_ctx, arguments, call_id=call_id, bot_user_id=bot_user_id, target_message=target_message,
             supplement_runner=resolve_supplement if task is not None else None,
+            supplement_target_ids=supplement_target_ids,
             start_attachment_resolution=start_attachment_resolution,
         )
     finally:
@@ -546,6 +548,7 @@ async def _execute_reply(
     start_attachment_resolution: Callable[[Dict[str, Any]], asyncio.Task[ResolvedReplyAttachments]],
     target_message: Optional[SessionMessage] = None,
     supplement_runner: Optional[Callable[[], Awaitable["ReplySupplement"]]] = None,
+    supplement_target_ids: Optional[AbstractSet[str]] = None,
 ) -> ToolExecutionResult:
     """共用回复执行入口，保留附件、插件扩展、Hook 和发送统计。
 
@@ -662,6 +665,14 @@ async def _execute_reply(
         schedule["mode"] = "serial"
         return await collect_supplement()
 
+    async def build_reply_history() -> List[LLMContextMessage]:
+        # 并行生成正文时补充器还可能改选目标，同时保护初始目标和快照中的候选消息。
+        if supplement_runner is not None and "reply_supplement" not in preparation_metadata:
+            target_ids = None if supplement_target_ids is None else supplement_target_ids | {target_message_id}
+        else:
+            target_ids = {target_message_id}
+        return await tool_ctx.runtime.build_reply_history(target_message_ids=target_ids)
+
     async def prepare_extensions() -> None:
         await extension_execution.prepare(invocation_arguments.get("plugin_options", {}))
         if extension_execution.targets:
@@ -716,7 +727,7 @@ async def _execute_reply(
             reply_message=target_message if supplement_runner is None else None,
             resolve_reply_target=resolve_reply_target if supplement_runner is not None else None,
             chat_history=replyer_chat_history,
-            reply_history_builder=lambda: tool_ctx.runtime.build_reply_history(target_message_id=target_message_id),
+            reply_history_builder=build_reply_history,
             image_recognition_refresher=lambda history: (
                 tool_ctx.runtime._reasoning_engine._refresh_chat_history_visual_placeholders(
                     chat_history=history,
