@@ -279,11 +279,8 @@ class ChatBot:
         if not runtime_manager.has_hook_handlers(hook_name):
             return HookDispatchResult(hook_name=hook_name), message
 
-        received_at = message.received_at
         if hook_name == "chat.receive.after_process":
-            serialized_message = dict(
-                PluginMessageUtils._session_message_to_dict(message, include_binary_data=False)
-            )
+            serialized_message = dict(PluginMessageUtils._session_message_to_dict(message, include_binary_data=False))
         else:
             serialized_message = serialize_session_message(message)
         hook_result = await runtime_manager.invoke_hook(
@@ -291,15 +288,12 @@ class ChatBot:
             message=serialized_message,
             **kwargs,
         )
-        mutated_message = message
-        raw_message = hook_result.kwargs.get("message")
-        if hook_result.modified and raw_message is not None:
-            try:
-                mutated_message = deserialize_session_message(raw_message)
-            except Exception as exc:
-                logger.warning(f"Hook {hook_name} 返回的 message 无法反序列化，已忽略: {exc}")
+        raw_message = hook_result.kwargs.get("message", serialized_message)
+        if not hook_result.modified or hook_result.aborted or raw_message == serialized_message:
+            return hook_result, message
+        mutated_message = deserialize_session_message(raw_message)
         # Hook 可以修改消息内容，但主程序的接收时刻始终沿用入口记录。
-        mutated_message.received_at = received_at
+        mutated_message.received_at = message.received_at
         mutated_message.file_source = message.file_source
         return hook_result, mutated_message
 

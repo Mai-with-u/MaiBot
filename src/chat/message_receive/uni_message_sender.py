@@ -4,11 +4,9 @@ from typing import Any, Optional, Tuple
 import asyncio
 import traceback
 
-from src.chat.utils.utils import calculate_typing_time, truncate_message
-from src.common.data_models.message_component_data_model import ReplyComponent
+from src.chat.utils.utils import truncate_message
 from src.common.logger import get_logger
 from src.common.message_server.api import get_global_api
-from src.common.utils.utils_message import MessageUtils
 from src.webui.routers.chat.serializers import serialize_message_sequence
 
 from .message import SessionMessage
@@ -56,15 +54,15 @@ def is_webui_virtual_group(group_id: str) -> bool:
     return bool(group_id) and group_id.startswith(VIRTUAL_GROUP_ID_PREFIX)
 
 
-async def _send_message(message: SessionMessage, show_log: bool = True) -> bool:
-    """执行统一的消息发送流程。
+async def send_prepared_message_to_platform(message: SessionMessage, show_log: bool = True) -> bool:
+    """发送一条已完成预处理的消息到底层平台。
 
     发送顺序为：
     1. WebUI 特殊链路
     2. 旧版 ``maim_message`` / API Server 链路
 
     Args:
-        message: 待发送的内部会话消息。
+        message: 已经完成回复组件注入、文本处理等预处理的消息对象。
         show_log: 是否输出发送成功日志。
 
     Returns:
@@ -156,7 +154,7 @@ async def _send_message(message: SessionMessage, show_log: bool = True) -> bool:
                     return False
 
                 global_api = get_global_api()
-                extra_server = getattr(global_api, "extra_server", None)
+                extra_server = global_api.extra_server
 
                 if not extra_server:
                     logger.warning("[API Server Fallback] extra_server不存在")
@@ -172,9 +170,7 @@ async def _send_message(message: SessionMessage, show_log: bool = True) -> bool:
 
                 # Fallback: 使用极其简单的 Platform -> API Key 映射
                 # 只有收到过该平台的消息，我们才知道该平台的 API Key，才能回传消息
-                platform_map = getattr(global_api, "platform_map", {})
-                logger.debug(f"[API Server Fallback] platform_map: {platform_map}, 目标平台: '{platform}'")
-                target_api_key = platform_map.get(platform)
+                target_api_key = global_api.platform_map.get(platform)
 
                 if not target_api_key:
                     logger.warning(f"[API Server Fallback] 未找到平台'{platform}'的API Key映射")
@@ -202,9 +198,7 @@ async def _send_message(message: SessionMessage, show_log: bool = True) -> bool:
                 # 检查是否有任何连接发送成功
                 if any(results.values()):
                     if show_log:
-                        logger.info(
-                            f"已通过API Server Fallback将消息 '{message_preview}' 发往平台'{platform}' (key: {target_api_key})"
-                        )
+                        logger.info(f"已通过API Server Fallback将消息 '{message_preview}' 发往平台'{platform}'")
                     return True
                 else:
                     logger.warning(f"[API Server Fallback] 没有连接发送成功, results={results}")
@@ -228,11 +222,7 @@ async def _send_message(message: SessionMessage, show_log: bool = True) -> bool:
                 return True
             else:
                 # Legacy API 返回 False (发送失败但未报错)，尝试 Fallback
-                fallback_result = await send_with_new_api()
-                if fallback_result and show_log:
-                    # Fallback成功的日志已在send_with_new_api中打印
-                    pass
-                return fallback_result
+                return await send_with_new_api()
 
         except Exception as legacy_e:
             # Legacy API 抛出异常，尝试 Fallback
@@ -243,88 +233,3 @@ async def _send_message(message: SessionMessage, show_log: bool = True) -> bool:
         logger.error(f"发送消息   '{message_preview}'   发往平台'{message.platform}' 失败: {str(e)}")
         traceback.print_exc()
         raise e  # 重新抛出其他异常
-
-
-async def send_prepared_message_to_platform(message: SessionMessage, show_log: bool = True) -> bool:
-    """发送一条已完成预处理的消息到底层平台。
-
-    Args:
-        message: 已经完成回复组件注入、文本处理等预处理的消息对象。
-        show_log: 是否输出发送成功日志。
-
-    Returns:
-        bool: 发送成功时返回 ``True``。
-    """
-    return await _send_message(message, show_log=show_log)
-
-
-class UniversalMessageSender:
-    """旧链与 WebUI 的底层发送器。"""
-
-    def __init__(self) -> None:
-        """初始化统一消息发送器。"""
-        pass
-
-    async def send_message(
-        self,
-        message: "SessionMessage",
-        typing: bool = False,
-        set_reply: bool = False,
-        reply_message_id: Optional[str] = None,
-        storage_message: bool = True,
-        show_log: bool = True,
-    ) -> bool:
-        """通过旧链或 WebUI 发送并存储一条消息。
-
-        Args:
-            message: 待发送的内部消息对象。
-            typing: 是否模拟打字等待。
-            set_reply: 是否构建引用回复消息。
-            reply_message_id: 被引用消息的 ID。
-            storage_message: 是否在发送成功后写入数据库。
-            show_log: 是否输出发送日志。
-
-        Returns:
-            bool: 发送成功时返回 ``True``。
-        """
-        if not message.message_id:
-            logger.error("消息缺少 message_id，无法发送")
-            raise ValueError("消息缺少 message_id，无法发送")
-
-        chat_id = message.session_id
-        message_id = message.message_id
-
-        try:
-            if set_reply:
-                if not reply_message_id:
-                    raise ValueError("set_reply=True 时必须提供 reply_message_id")
-                message.raw_message.components.insert(0, ReplyComponent(reply_message_id))
-
-            await message.process()
-
-            if typing:
-                typing_time = calculate_typing_time(
-                    input_string=message.processed_plain_text,  # type: ignore
-                    is_emoji=message.is_emoji,
-                )
-                await asyncio.sleep(typing_time)
-
-            sent_msg = await send_prepared_message_to_platform(message, show_log=show_log)
-            if not sent_msg:
-                return False
-
-            if storage_message:
-                await MessageUtils.store_message_to_db_async(message)
-
-            try:
-                from src.services.memory_flow_service import memory_automation_service
-
-                await memory_automation_service.on_message_sent(message)
-            except Exception as exc:
-                logger.warning(f"[{chat_id}] 长期记忆人物事实写回注册失败: {exc}")
-
-            return sent_msg
-
-        except Exception as e:
-            logger.error(f"[{chat_id}] 处理或存储消息 {message_id} 时出错: {e}")
-            raise e

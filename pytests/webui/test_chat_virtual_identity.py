@@ -199,7 +199,7 @@ async def test_live_virtual_group_isolates_platform_for_echo_typing_and_bot(monk
     data = service.create_message_data("回复", "owner", "机器人", virtual_config=config)
     route = RouteKeyFactory.from_message_dict({**data, "platform": data["message_info"]["platform"]})
     reply = SessionMessage.from_maim_message(MessageBase.from_dict(data), route_key=route)
-    assert await uni_message_sender._send_message(reply, show_log=False)
+    assert await uni_message_sender.send_prepared_message_to_platform(reply, show_log=False)
     assert [call.args[0]["type"] for call in qq.await_args_list] == ["user_message", "typing", "typing", "bot_message"]
     webui.assert_not_awaited()
 

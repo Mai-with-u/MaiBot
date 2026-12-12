@@ -258,14 +258,10 @@ async def _invoke_send_hook(
         message=serialized_message,
         **kwargs,
     )
-    mutated_message = message
-    raw_message = hook_result.kwargs.get("message")
-    if hook_result.modified and hook_name != "send_service.after_send" and raw_message is not None:
-        try:
-            mutated_message = deserialize_session_message(raw_message)
-        except Exception as exc:
-            logger.warning(f"Hook {hook_name} 返回的 message 无法反序列化，已忽略: {exc}")
-    return hook_result, mutated_message
+    raw_message = hook_result.kwargs.get("message", serialized_message)
+    if hook_result.modified and not hook_result.aborted and raw_message != serialized_message:
+        message = deserialize_session_message(raw_message)
+    return hook_result, message
 
 
 def _inherit_platform_io_route_metadata(target_stream: BotChatSession) -> Dict[str, object]:

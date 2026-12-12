@@ -34,6 +34,7 @@ from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.host.rpc_server import RPCServer
 from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
 from src.plugin_runtime.transport.base import Connection, TransportServer
+from src.services import send_service
 
 
 def _session_with_image(
@@ -139,6 +140,44 @@ async def test_after_process_modified_message_is_returned_and_unmodified_is_not(
     _result, same = await ChatBot()._invoke_message_hook("chat.receive.after_process", message)
     assert same is message
     assert message.processed_plain_text == "[图片：猫]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [None, {"message_id": 1, "platform": "qq"}])
+async def test_invalid_hook_message_stops_delivery_and_inbound_processing(
+    monkeypatch: pytest.MonkeyPatch, invalid: Any
+) -> None:
+    message, _ = _session_with_image(b"image")
+    result = HookDispatchResult("send_service.before_send", kwargs={"message": invalid}, modified=True)
+    runtime = _runtime_manager(True, result)
+    monkeypatch.setattr(send_service, "_get_runtime_manager", lambda: runtime)
+    monkeypatch.setattr(send_service, "get_platform_io_manager", lambda: pytest.fail("不能继续投递原消息"))
+    with pytest.raises(ValueError):
+        await send_service._send_via_platform_io(
+            message, typing=False, set_reply=False, reply_message_id=None, storage_message=True, show_log=False
+        )
+
+    result.hook_name = "chat.receive.before_process"
+    monkeypatch.setattr(ChatBot, "_get_runtime_manager", staticmethod(lambda: runtime))
+    with pytest.raises(ValueError):
+        await ChatBot()._invoke_message_hook(result.hook_name, message)
+
+
+@pytest.mark.asyncio
+async def test_send_hook_keeps_message_for_option_changes_and_explicit_abort(monkeypatch: pytest.MonkeyPatch) -> None:
+    message, _ = _session_with_image(b"image")
+    result = HookDispatchResult("send_service.before_send", kwargs={"typing": True}, modified=True)
+    monkeypatch.setattr(send_service, "_get_runtime_manager", lambda: _runtime_manager(True, result))
+    options, same = await send_service._invoke_send_hook(result.hook_name, message)
+    assert same is message
+    assert options.kwargs == {"typing": True}
+
+    result.kwargs = {"message": None}
+    result.aborted = True
+    result.abort_reason = "取消投递"
+    aborted, same = await send_service._invoke_send_hook(result.hook_name, message)
+    assert same is message
+    assert aborted.aborted and aborted.abort_reason == "取消投递"
 
 
 @pytest.mark.asyncio

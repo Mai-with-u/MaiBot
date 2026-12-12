@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, Dict, Optional
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -20,6 +20,8 @@ from src.platform_io import (
 from src.platform_io import manager as platform_io_manager_module
 from src.platform_io.drivers.base import PlatformIODriver
 from src.platform_io.drivers.legacy_driver import LegacyPlatformDriver
+from src.platform_io.drivers.plugin_driver import PluginPlatformDriver
+from src.plugin_runtime.protocol.envelope import Envelope, InvokeResultPayload, MessageType
 from src.services import send_service
 
 
@@ -84,6 +86,37 @@ def _build_proactive_group_message(
     msg.raw_message = MessageSequence([TextComponent("早安")])
     msg.processed_plain_text = "早安"
     return msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result, status, external_id",
+    [
+        (False, DeliveryStatus.FAILED, None),
+        ({"success": False, "error": "发送被拒绝"}, DeliveryStatus.FAILED, None),
+        (True, DeliveryStatus.SENT, None),
+        (None, DeliveryStatus.SENT, None),
+        (" msg-1 ", DeliveryStatus.SENT, "msg-1"),
+        ({"success": True, "external_message_id": "msg-2", "metadata": {"echo": 1}}, DeliveryStatus.SENT, "msg-2"),
+    ],
+)
+async def test_gateway_delivery_uses_handler_result(
+    result: Any, status: DeliveryStatus, external_id: Optional[str]
+) -> None:
+    response = Envelope(
+        request_id=1,
+        message_type=MessageType.RESPONSE,
+        payload=InvokeResultPayload(success=True, result=result).model_dump(),
+    )
+    supervisor = Mock(invoke_message_gateway=AsyncMock(return_value=response))
+    driver = PluginPlatformDriver("gateway", "qq", supervisor, "send", supports_send=True, plugin_id="demo.adapter")
+    receipt = await driver.send_message(_build_proactive_group_message("msg"), driver.descriptor.route_key)
+    assert receipt.status == status
+    assert receipt.external_message_id == external_id
+    assert bool(receipt.error) == (status == DeliveryStatus.FAILED)
+    if isinstance(result, dict):
+        assert receipt.metadata == result.get("metadata", {})
+        assert receipt.error == result.get("error")
 
 
 @pytest.mark.asyncio
