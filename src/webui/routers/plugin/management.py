@@ -126,12 +126,21 @@ async def _install_or_update_plugin(request: InstallPluginRequest | UpdatePlugin
         entry, release = await resolve_release(plugin_id, request.version)
         plugin_id = validate_plugin_id(entry.manifest_id or entry.id)
         if release is not None:
-            async with _exclusive_plugin_operation(plugin_id, operation):
-                return await install_release(
-                    request.plugin_id, entry, release, updating=updating, automatic=request.version == "latest",
-                    mirror_id=request.mirror_id, force=request.force if updating else False,
-                    expected_commit=request.expected_commit if updating else None,
-                )
+            async with _exclusive_plugin_operation(plugin_id, operation) as installed:
+                try:
+                    return await install_release(
+                        request.plugin_id, entry, release, existing=installed, updating=updating,
+                        automatic=request.version == "latest", mirror_id=request.mirror_id,
+                        force=request.force if updating else False,
+                        expected_commit=request.expected_commit if updating else None,
+                    )
+                except Exception as exc:
+                    message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+                    await update_progress(
+                        stage="error", progress=0, message="插件版本安装失败", error=message,
+                        operation=operation, plugin_id=request.plugin_id,
+                    )
+                    raise
         request = request.model_copy(update={"plugin_id": plugin_id, "repository_url": entry.repositoryUrl})
 
     async with _exclusive_plugin_operation(plugin_id, operation) as installed:

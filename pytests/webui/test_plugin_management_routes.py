@@ -791,6 +791,8 @@ def test_release_operation_uses_single_index_snapshot(
     )
     resolve = AsyncMock(return_value=(entry, release))
     monkeypatch.setattr(management_module.market_service, "resolve_release", resolve)
+    find_path = Mock(wraps=support_module.find_plugin_path_by_id)
+    monkeypatch.setattr(support_module, "find_plugin_path_by_id", find_path)
 
     async def clone(target_path, branch, **kwargs):
         assert branch == release.tag
@@ -819,6 +821,7 @@ def test_release_operation_uses_single_index_snapshot(
     assert response.json()["plugin_id"] == canonical_id
     assert "test.consumer" in response.json()["warnings"][0]
     resolve.assert_awaited_once_with("market.demo", "latest")
+    assert [call.args[0] for call in find_path.call_args_list] == ["market.demo", canonical_id]
     scan.assert_called_once()
 
 

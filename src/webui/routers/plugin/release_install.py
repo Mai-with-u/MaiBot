@@ -26,7 +26,6 @@ from .support import (
     load_manifest_json,
     parse_repository_url,
     remove_tree,
-    resolve_mutable_plugin_path,
     resolve_plugin_file_path,
 )
 
@@ -201,11 +200,12 @@ async def _resume_runtime(plugin_ids: List[str]) -> None:
         raise HTTPException(status_code=409, detail="版本文件已替换，但插件重新加载失败，请检查插件运行日志")
 
 
-async def _install_release(
+async def install_release(
     plugin_id: str,
     entry: PluginReleaseEntry,
     release: PluginRelease,
     *,
+    existing: Optional[Path],
     updating: bool,
     automatic: bool,
     mirror_id: Optional[str],
@@ -218,8 +218,7 @@ async def _install_release(
     operation = "update" if updating else "install"
     if force and release.commit != expected_commit:
         raise HTTPException(status_code=409, detail="目标版本已变化，请重新发起更新并确认")
-    canonical_id = entry.manifest_id or plugin_id
-    existing = await asyncio.to_thread(resolve_mutable_plugin_path, canonical_id)
+    canonical_id = entry.manifest_id or entry.id
     if updating and existing is None:
         raise HTTPException(status_code=404, detail="插件未安装")
     if not updating and existing is not None:
@@ -229,10 +228,13 @@ async def _install_release(
         target = existing
     elif target.exists() or old_format.exists():
         raise HTTPException(status_code=409, detail="插件目标目录已存在，请先处理现有目录")
-    old_manifest = load_manifest_json(target / "_manifest.json") if existing else None
-    old_version = old_manifest["version"] if old_manifest else None
-    if existing:
-        read_release_receipt(target)  # 安装记录损坏时在动文件之前报错
+    old_version = None
+    if existing is not None:
+        old_manifest = await asyncio.to_thread(load_manifest_json, target / "_manifest.json")
+        if old_manifest is None:
+            raise HTTPException(409, "已安装插件的清单无法读取")
+        old_version = old_manifest["version"]
+        await asyncio.to_thread(read_release_receipt, target)  # 安装记录损坏时在动文件之前报错
     if automatic and old_version and (Version(release.version) < Version(old_version)
                                      or Version(release.version) == Version(old_version) and not force):
         raise HTTPException(status_code=409, detail="当前已是最新兼容版本，不会自动降级或重装")
@@ -349,28 +351,3 @@ async def _install_release(
         "update_mode": "release", "backup_path": str(backup) if existing else None,
         "warnings": warnings,
     }
-
-
-async def install_release(
-    plugin_id: str,
-    entry: PluginReleaseEntry,
-    release: PluginRelease,
-    *,
-    updating: bool,
-    automatic: bool,
-    mirror_id: Optional[str],
-    force: bool = False,
-    expected_commit: Optional[str] = None,
-) -> Dict[str, Any]:
-    try:
-        return await _install_release(
-            plugin_id, entry, release, updating=updating, automatic=automatic, mirror_id=mirror_id,
-            force=force, expected_commit=expected_commit,
-        )
-    except Exception as exc:
-        message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
-        await update_progress(
-            stage="error", progress=0, message="插件版本安装失败", error=message,
-            operation="update" if updating else "install", plugin_id=plugin_id,
-        )
-        raise
