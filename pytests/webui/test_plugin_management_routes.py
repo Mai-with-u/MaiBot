@@ -18,6 +18,7 @@ from src.plugin_runtime.protocol.envelope import (
     InspectPluginConfigPayload,
     InspectPluginConfigResultPayload,
     MessageType,
+    UnloadPluginsResultPayload,
     ValidatePluginConfigPayload,
     ValidatePluginConfigResultPayload,
 )
@@ -26,6 +27,7 @@ from src.webui.services import git_mirror_service as mirror_service_module
 from src.webui.routers.plugin import config_routes as config_routes_module
 from src.webui.routers.plugin import icon_routes as icon_routes_module
 from src.webui.routers.plugin import management as management_module
+from src.webui.routers.plugin import release_install as release_module
 from src.webui.routers.plugin import support as support_module
 
 
@@ -674,29 +676,108 @@ def test_clone_repository_cleans_partial_directory_on_git_failure(tmp_path, monk
     assert not target_path.exists()
 
 
-def test_uninstall_plugin_releases_runtime_before_delete(client: TestClient, monkeypatch):
-    from src.plugin_runtime import integration as integration_module
-
+@pytest.mark.parametrize("outcome", ["loaded", "inactive", "refused", "exception"])
+def test_uninstall_plugin_releases_runtime_before_delete(client: TestClient, monkeypatch, outcome: str):
     plugin_path = support_module.resolve_mutable_plugin_path("test.demo")
     assert plugin_path is not None
-    reload_calls = []
-
-    async def reload_plugins(plugin_ids, reason="manual"):
-        reload_calls.append((list(plugin_ids), reason))
-        config_text = (plugin_path / "config.toml").read_text(encoding="utf-8")
-        assert "enabled = false" in config_text
-        return True
-
+    config = plugin_path / "config.toml"
+    original = "[plugin]\nenabled = true\n"
+    config.write_text(original, encoding="utf-8")
     manager = integration_module.get_plugin_runtime_manager()
-    monkeypatch.setattr(manager, "reload_plugins_globally", reload_plugins)
+    registered = {} if outcome == "inactive" else {
+        "test.demo": SimpleNamespace(dependencies=[]),
+        "dependent": SimpleNamespace(dependencies=["test.demo"]),
+        "unrelated": SimpleNamespace(dependencies=[]),
+    }
+
+    async def unload(plugin_ids, reason):
+        assert manager._plugin_file_update_lock.locked()
+        assert config.read_text(encoding="utf-8") == original
+        assert set(plugin_ids) == {"test.demo", "dependent"}
+        assert reason == "uninstall"
+        if outcome == "exception":
+            raise RuntimeError("运行时失联")
+        if outcome == "refused":
+            return UnloadPluginsResultPayload(success=False, failed_plugins={"dependent": "停止失败"})
+        return UnloadPluginsResultPayload(success=True, unloaded_plugins=["dependent", "test.demo"])
+
+    stop = AsyncMock(side_effect=unload)
+    supervisor = SimpleNamespace(
+        _registered_plugins=registered, get_loaded_plugin_ids=lambda: list(registered), unload_plugins=stop
+    )
+    monkeypatch.setattr(manager, "_third_party_supervisor", supervisor)
+    progress = AsyncMock()
+    monkeypatch.setattr(management_module, "update_progress", progress)
 
     response = client.post("/api/webui/plugins/uninstall", json={"plugin_id": "test.demo"})
 
-    assert not manager._plugin_catalog.entries
+    assert stop.await_count == (0 if outcome == "inactive" else 1)
+    if outcome in {"refused", "exception"}:
+        assert response.status_code == (409 if outcome == "refused" else 500)
+        assert ("停止失败" if outcome == "refused" else "运行时失联") in response.json()["detail"]
+        assert progress.await_args_list[-1].kwargs["stage"] == "error"
+        assert config.read_text(encoding="utf-8") == original
+        assert (plugin_path / "_manifest.json").is_file()
+        return
 
     assert response.status_code == 200
-    assert reload_calls == [(["test.demo"], "uninstall")]
+    assert progress.await_args_list[-1].kwargs["stage"] == "success"
+    assert not manager._plugin_catalog.entries
     assert not plugin_path.exists()
+
+
+@pytest.mark.parametrize("operation", ["install", "update"])
+def test_release_operation_uses_single_index_snapshot(
+    client: TestClient, tmp_path: Path, monkeypatch, operation: str
+) -> None:
+    canonical_id = "test.demo" if operation == "update" else "test.new"
+    manifest = {
+        "manifest_version": 2, "id": canonical_id, "version": "1.1.0", "name": "Demo", "description": "demo",
+        "author": {"name": "test", "url": "https://github.com/test"}, "license": "MIT",
+        "urls": {"repository": "https://github.com/test/demo"},
+        "host_application": {"min_version": "1.0.0", "max_version": "9.99.99"},
+        "sdk": {"min_version": "2.0.0", "max_version": "9.99.99"},
+        "dependencies": [{"type": "plugin", "id": "test.base", "version_spec": ">=1"}],
+        "capabilities": [], "i18n": {"default_locale": "zh-CN", "supported_locales": ["zh-CN"]},
+    }
+    release = management_module.PluginRelease(
+        version="1.1.0", tag="v1.1.0", commit="a" * 40, prerelease=False, manifest=manifest,
+    )
+    entry = management_module.PluginReleaseEntry(
+        id="market.demo", manifest_id=canonical_id, mode="releases",
+        repositoryUrl="https://github.com/test/demo", versions=[release],
+    )
+    resolve = AsyncMock(return_value=(entry, release))
+    monkeypatch.setattr(management_module.market_service, "resolve_release", resolve)
+
+    async def clone(target_path, branch, **kwargs):
+        assert branch == release.tag
+        assert management_module._ACTIVE_PLUGIN_OPERATIONS[f"id:{canonical_id}"] == operation
+        target_path.mkdir()
+        (target_path / "plugin.py").touch()
+        (target_path / "_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return {"success": True}
+
+    directories = []
+    for plugin_id in ("test.base", "test.consumer"):
+        path = tmp_path / plugin_id
+        path.mkdir()
+        installed = {"manifest_version": 2, "name": plugin_id, "id": plugin_id, "version": "1.0.0"}
+        if plugin_id == "test.consumer":
+            installed["dependencies"] = [{"type": "plugin", "id": canonical_id, "version_spec": "<1.1"}]
+        (path / "_manifest.json").write_text(json.dumps(installed), encoding="utf-8")
+        directories.append(path)
+    scan = Mock(return_value=directories)
+    monkeypatch.setattr(release_module, "iter_plugin_directories", scan)
+    monkeypatch.setattr(release_module, "get_git_mirror_service", lambda: SimpleNamespace(clone_repository=clone))
+    monkeypatch.setattr(release_module, "_git", lambda *args: release.commit)
+    response = client.post(f"/api/webui/plugins/{operation}", json={"plugin_id": "market.demo", "version": "latest"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["plugin_id"] == canonical_id
+    assert "test.consumer" in response.json()["warnings"][0]
+    resolve.assert_awaited_once_with("market.demo", "latest")
+    scan.assert_called_once()
 
 
 def test_update_non_git_plugin_reinstalls_and_preserves_known_user_files(client: TestClient, monkeypatch):
@@ -859,7 +940,7 @@ def test_update_disconnect_cancels_worker_and_waits_for_cleanup(monkeypatch) -> 
         async def record_progress(**kwargs):
             progress.append(kwargs)
 
-        monkeypatch.setattr(management_module, "_perform_update_plugin", worker)
+        monkeypatch.setattr(management_module, "_install_or_update_plugin", worker)
         monkeypatch.setattr(management_module, "update_progress", record_progress)
         request = management_module.UpdatePluginRequest.model_validate({
             "plugin_id": "test.demo",

@@ -30,6 +30,7 @@ from .support import (
     resolve_plugin_file_path,
 )
 
+
 def _work_directory(plugin_root: Path, name: str) -> Path:
     directory = plugin_root / name
     if directory.is_symlink() or directory.is_junction() or not directory.resolve().is_relative_to(plugin_root.resolve()):
@@ -113,19 +114,21 @@ def _validate_candidate(candidate: Path, entry: PluginReleaseEntry, release: Plu
         raise HTTPException(status_code=400, detail="；".join(validator.errors))
     if parsed.id != entry.manifest_id:
         raise HTTPException(status_code=400, detail="下载的插件 ID 与索引不一致")
-    available: Dict[str, str] = {}
-    for directory in iter_plugin_directories():
-        installed = load_manifest_json(directory / "_manifest.json")
-        if installed and isinstance(installed.get("id"), str) and isinstance(installed.get("version"), str):
-            available[installed["id"]] = installed["version"]
+    manifests = [
+        installed for directory in iter_plugin_directories()
+        if (installed := load_manifest_json(directory / "_manifest.json")) is not None
+    ]
+    available = {
+        item["id"]: item["version"] for item in manifests
+        if isinstance(item.get("id"), str) and isinstance(item.get("version"), str)
+    }
     missing = validator.get_unsatisfied_plugin_dependencies(parsed, available)
     if missing:
         raise HTTPException(status_code=400, detail=f"插件依赖不满足：{'；'.join(missing)}")
     # 其他已安装插件的版本约束仅作提醒，不阻止用户切换基础插件的版本。
     warnings: List[str] = []
-    for directory in iter_plugin_directories():
-        installed = load_manifest_json(directory / "_manifest.json")
-        if not installed or installed.get("manifest_version") != 2 or installed.get("id") == parsed.id:
+    for installed in manifests:
+        if installed.get("manifest_version") != 2 or installed.get("id") == parsed.id:
             continue
         for declaration in installed.get("dependencies", []):
             if not isinstance(declaration, dict) or declaration.get("type") != "plugin" or declaration.get("id") != parsed.id:
@@ -163,22 +166,26 @@ def replace_existing_code(target: Path, candidate: Path, backup: Path) -> None:
         raise
 
 
-async def _stop_runtime(plugin_id: str) -> List[str]:
-    from src.common.runtime_loop import run_on_main_loop
+async def stop_plugin_runtime(plugin_id: str, *, reason: str) -> List[str]:
+    """在主循环的插件文件锁内停止已加载的插件，由 Runner 决定卸载顺序。"""
     from src.plugin_runtime.integration import get_plugin_runtime_manager
 
-    async def stop() -> List[str]:
-        manager = get_plugin_runtime_manager()
-        stopped: List[str] = []
-        for supervisor in manager.supervisors:
-            if plugin_id in supervisor.get_loaded_plugin_ids():
-                result = await supervisor.unload_plugins([plugin_id], reason="release_update")
-                if not result.success:
-                    raise HTTPException(status_code=409, detail=f"停止插件失败：{result.failed_plugins}")
-                stopped.extend(result.unloaded_plugins)
-        return stopped
-
-    return await run_on_main_loop(stop())
+    manager = get_plugin_runtime_manager()
+    stopped: List[str] = []
+    for supervisor in manager.supervisors:
+        loaded = supervisor.get_loaded_plugin_ids()
+        if plugin_id not in loaded:
+            continue
+        targets = {plugin_id}
+        if reason == "uninstall":
+            # 永久删除时沿用同一 Runner 的反向依赖联动，先停依赖方。
+            dependencies = manager._build_registered_dependency_map()
+            targets = manager._collect_reverse_dependents(targets, {key: dependencies[key] for key in loaded})
+        result = await supervisor.unload_plugins(sorted(targets), reason=reason)
+        if not result.success:
+            raise HTTPException(status_code=409, detail=f"停止插件失败：{result.failed_plugins}")
+        stopped.extend(result.unloaded_plugins)
+    return stopped
 
 
 async def _resume_runtime(plugin_ids: List[str]) -> None:
@@ -212,7 +219,7 @@ async def _install_release(
     if force and release.commit != expected_commit:
         raise HTTPException(status_code=409, detail="目标版本已变化，请重新发起更新并确认")
     canonical_id = entry.manifest_id or plugin_id
-    existing = resolve_mutable_plugin_path(canonical_id)
+    existing = await asyncio.to_thread(resolve_mutable_plugin_path, canonical_id)
     if updating and existing is None:
         raise HTTPException(status_code=404, detail="插件未安装")
     if not updating and existing is not None:
@@ -272,7 +279,7 @@ async def _install_release(
                 await report_step(88, "正在检查已安装插件目录...")
                 await asyncio.to_thread(_check_tree, target)
                 await report_step(90, "正在停止旧版本插件，等待插件退出...")
-                stopped = await _stop_runtime(canonical_id)
+                stopped = await stop_plugin_runtime(canonical_id, reason="release_update")
                 await report_step(92, "正在保留插件配置和本地数据...")
                 if not force:
                     await asyncio.to_thread(_preserve_user_files, target, candidate)
