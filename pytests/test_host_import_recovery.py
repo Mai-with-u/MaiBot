@@ -95,6 +95,41 @@ async def test_completed_export_survives_resume_failure(host) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume_fails", [False, True])
+async def test_cancelled_export_waits_for_cleanup_and_resume(host, monkeypatch, resume_fails: bool) -> None:
+    _, _, service, spawn = host
+    job = service._new_job("export")
+    write_file = service._write_archive_file
+    during_resume = []
+
+    def cancel_after_write(*args) -> int:
+        size = write_file(*args)
+        service.cancel_data_export(job.job_id)
+        return size
+
+    async def resume(runtime) -> None:
+        during_resume.append(service.get_data_transfer_job(job.job_id))
+        if resume_fails:
+            raise RuntimeError("worker unavailable")
+
+    monkeypatch.setattr(service, "_write_archive_file", cancel_after_write)
+    spawn.side_effect = resume
+    await service._execute(service._run_export_job, job.job_id, DataExportRequest())
+
+    assert during_resume[0].status == "running"
+    assert "正在恢复 Bot" in during_resume[0].message
+    assert not list(service._TRANSFER_TEMP_DIR.iterdir())
+    result = service.get_data_transfer_job(job.job_id)
+    assert result.download_url is None
+    if resume_fails:
+        assert result.status == "failed"
+        assert result.error and "恢复 Bot 失败" in result.error and "worker unavailable" in result.error
+    else:
+        assert result.status == "cancelled"
+        assert result.error is None
+
+
+@pytest.mark.asyncio
 async def test_committed_import_reports_resume_failure_separately(host) -> None:
     _, bot, service, spawn = host
     spawn.side_effect = RuntimeError("worker unavailable")

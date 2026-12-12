@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
 
-import type { HostBot } from './api'
+import type { HostBot, HostBotList } from './api'
 
 export interface HostMode {
   host: boolean
@@ -20,6 +20,9 @@ let state: HostRuntime = {
   selected_bot_running: false,
   bots: [],
 }
+// 轮询时间和错误只由管理页订阅，状态未变时保持业务页的运行时快照。
+const emptyListStatus = { workspace: '', lastUpdated: null as Date | null, readError: '' }
+let listStatus = emptyListStatus
 const listeners = new Set<() => void>()
 
 export function getHostRuntime(): HostRuntime {
@@ -68,32 +71,33 @@ function hostBotsEqual(current: readonly HostBot[], next: readonly HostBot[]): b
   return true
 }
 
-function hostRuntimeEqual(current: HostRuntime, next: HostRuntime): boolean {
-  return (
-    current.host === next.host &&
-    current.authenticated === next.authenticated &&
-    current.selected_bot_id === next.selected_bot_id &&
-    current.selected_bot_running === next.selected_bot_running &&
-    hostBotsEqual(current.bots, next.bots)
-  )
-}
-
 function notifyHostRuntime(): void {
   for (const listener of listeners) listener()
 }
 
 export function setHostRuntime(next: HostRuntime): void {
-  if (hostRuntimeEqual(state, next)) return
   state = next
+  listStatus = emptyListStatus
   notifyHostRuntime()
 }
 
-export function updateHostBots(bots: HostBot[]): void {
+export function updateHostBots({ bots, workspace }: HostBotList): void {
   if (!state.host) return
   const selected = bots.find((bot) => bot.bot_id === state.selected_bot_id)
   const selectedBotRunning = selected?.status === 'running'
-  if (selectedBotRunning === state.selected_bot_running && hostBotsEqual(state.bots, bots)) return
-  setHostRuntime({ ...state, bots, selected_bot_running: selectedBotRunning })
+  if (selectedBotRunning !== state.selected_bot_running || !hostBotsEqual(state.bots, bots)) {
+    state = { ...state, bots, selected_bot_running: selectedBotRunning }
+  }
+  listStatus = { workspace, lastUpdated: new Date(), readError: '' }
+  notifyHostRuntime()
+}
+
+export function reportHostListError(reason: unknown): void {
+  listStatus = {
+    ...listStatus,
+    readError: reason instanceof Error ? reason.message : String(reason),
+  }
+  notifyHostRuntime()
 }
 
 function subscribe(listener: () => void) {
@@ -105,6 +109,10 @@ function subscribe(listener: () => void) {
 
 export function useHostRuntime(): HostRuntime {
   return useSyncExternalStore(subscribe, getHostRuntime, getHostRuntime)
+}
+
+export function useHostListStatus() {
+  return useSyncExternalStore(subscribe, () => listStatus)
 }
 
 /** 不依赖任何 Bot 的页面：所有 Bot 都停止或还在加载时仍然可以打开。 */

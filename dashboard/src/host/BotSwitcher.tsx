@@ -19,7 +19,7 @@ import {
 import { useToast } from '@/hooks/use-toast'
 
 import { controlHostBot, listHostBots, selectHostBot, type BotAction } from './api'
-import { useHostRuntime } from './state'
+import { reportHostListError, useHostRuntime } from './state'
 
 const actionIcons = { start: Play, stop: Square, restart: RotateCw }
 
@@ -70,7 +70,8 @@ export function BotSwitcher({
     } finally {
       try {
         await listHostBots()
-      } catch {
+      } catch (reason) {
+        reportHostListError(reason)
         toast({ variant: 'destructive', description: t('hostManager.refreshFailed') })
       } finally {
         inFlight.current.delete(id)

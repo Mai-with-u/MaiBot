@@ -4,12 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getApiBaseUrl, getControlApiBaseUrl, getWsBaseUrl, resolveApiPath } from '@/lib/api-base'
 import { authApi, backendApi } from '@/lib/http/instances'
 
-import { bootstrapHostRuntime, type HostBot } from '../api'
+import { bootstrapHostRuntime, type HostBot, refreshHostBots } from '../api'
 import {
   getHostRuntime,
   scopeBotResourcePath,
   setHostRuntime,
   updateHostBots,
+  useHostListStatus,
   useHostRuntime,
 } from '../state'
 
@@ -138,7 +139,43 @@ describe('统一 WebUI 的 Bot 归属', () => {
     window.history.replaceState(null, '', '/')
   })
 
-  it('相同 bots 数组连续传入 updateHostBots 不触发订阅者二次通知', () => {
+  it('并发刷新共用一次请求，读取失败保留上次结果，恢复时清除错误并更新时间', async () => {
+    setHostRuntime({
+      host: true,
+      authenticated: true,
+      selected_bot_id: 'bot-a',
+      selected_bot_running: false,
+      bots: [],
+    })
+    const list = { workspace: '/host', bots: [{ bot_id: 'bot-a', status: 'running' }] }
+    const status = renderHook(useHostListStatus)
+    fetchMock.mockResolvedValueOnce(json(list))
+    await act(async () => {
+      await Promise.all([refreshHostBots(), refreshHostBots()])
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const first = status.result.current
+    expect(first.lastUpdated).toBeInstanceOf(Date)
+    expect(first.workspace).toBe('/host')
+    const runtime = getHostRuntime()
+    expect(runtime.selected_bot_running).toBe(true)
+
+    fetchMock.mockResolvedValueOnce(json({ detail: '宿主读取失败' }, 500))
+    await act(refreshHostBots)
+    expect(status.result.current).toEqual({
+      ...first,
+      readError: expect.stringContaining('宿主读取失败'),
+    })
+    expect(getHostRuntime()).toBe(runtime)
+
+    fetchMock.mockResolvedValueOnce(json(list))
+    await act(refreshHostBots)
+    expect(status.result.current.readError).toBe('')
+    expect(status.result.current.lastUpdated).not.toBe(first.lastUpdated)
+    expect(getHostRuntime()).toBe(runtime)
+  })
+
+  it('相同 bots 数组连续传入 updateHostBots 不触发运行时订阅组件重绘', () => {
     const bot: HostBot = {
       bot_id: 'bot-a',
       name: 'Alpha',
@@ -173,13 +210,13 @@ describe('统一 WebUI 的 Bot 归属', () => {
     })
     const baseline = notifications
     act(() => {
-      updateHostBots([bot])
+      updateHostBots({ bots: [bot], workspace: '/host' })
     })
     expect(notifications).toBeGreaterThan(baseline)
     const afterChange = notifications
     const snapshot = getHostRuntime()
     act(() => {
-      updateHostBots([{ ...bot }])
+      updateHostBots({ bots: [{ ...bot }], workspace: '/host' })
     })
     expect(notifications).toBe(afterChange)
     expect(getHostRuntime()).toBe(snapshot)

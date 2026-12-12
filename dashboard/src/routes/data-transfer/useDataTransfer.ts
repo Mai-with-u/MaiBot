@@ -45,7 +45,7 @@ export function isTransferJobRunning(
   return job?.status === 'pending' || job?.status === 'running'
 }
 
-/** 每个任务只保留一个请求；取消、换任务或离开页面后，旧请求不再写回状态。 */
+/** 每个任务只保留一个请求，换任务或离开页面后旧请求不再写回状态。 */
 function useTransferJobPolling(
   job: DataTransferJob | null,
   onUpdate: (job: DataTransferJob) => void,
@@ -145,9 +145,11 @@ export function useDataTransfer(): DataTransferViewModel {
   const updateExportJob = useCallback(
     (job: DataTransferJob) => {
       setExportJob(job)
+      if (!isTransferJobRunning(job)) setExportCancelling(false)
+      if (job.status === 'cancelled') toast({ title: job.message })
       reportJobFailure(job)
     },
-    [reportJobFailure]
+    [reportJobFailure, toast]
   )
   const updateImportJob = useCallback(
     (job: DataTransferJob) => {
@@ -166,7 +168,7 @@ export function useDataTransfer(): DataTransferViewModel {
     },
     [toast]
   )
-  useTransferJobPolling(exportJob, updateExportJob, reportPollingError, exportCancelling)
+  useTransferJobPolling(exportJob, updateExportJob, reportPollingError)
   useTransferJobPolling(importJob, updateImportJob, reportPollingError, importUploading)
 
   const createExport = async () => {
@@ -191,22 +193,18 @@ export function useDataTransfer(): DataTransferViewModel {
 
   const cancelExport = async () => {
     if (!isTransferJobRunning(exportJob) || exportCancelling) return
-    // 暂停轮询，使取消前发出的进度请求不能覆盖取消结果。
+    // 取消请求只登记意图，继续轮询直到宿主完成清理并尝试恢复 Bot。
     setExportCancelling(true)
     try {
-      const job = await cancelDataExportJob(exportJob.job_id)
-      if (!mounted.current) return
-      updateExportJob(job)
-      if (job.status === 'cancelled') toast({ title: job.message })
+      await cancelDataExportJob(exportJob.job_id)
     } catch (error) {
-      if (mounted.current)
-        toast({
-          title: '取消导出失败',
-          description: error instanceof Error ? error.message : '无法取消当前导出任务',
-          variant: 'destructive',
-        })
-    } finally {
-      if (mounted.current) setExportCancelling(false)
+      if (!mounted.current) return
+      setExportCancelling(false)
+      toast({
+        title: '取消导出失败',
+        description: error instanceof Error ? error.message : '无法取消当前导出任务',
+        variant: 'destructive',
+      })
     }
   }
 

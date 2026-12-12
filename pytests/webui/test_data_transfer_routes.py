@@ -1,10 +1,11 @@
-from pathlib import Path
-
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-import zipfile
-
 from functools import partial
+from pathlib import Path
+
+import os
+import pytest
+import zipfile
 
 from src.host.registry import Registry
 from src.host.transfer_service import TransferService
@@ -102,7 +103,33 @@ def test_export_excludes_a_memorix_runtime_writer_lock(monkeypatch, tmp_path) ->
         assert "data/.a_memorix_runtime_writer.lock" not in names
 
 
-def test_cancel_export_marks_job_cancelled_immediately(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("operation", ["scandir", "resolve", "open"])
+def test_export_reports_inaccessible_entries(monkeypatch, tmp_path: Path, operation: str) -> None:
+    client = _build_client(monkeypatch, tmp_path)
+    directory = data_transfer._PROJECT_ROOT / "data" / "nested"
+    directory.mkdir()
+    source = directory / "data.db"
+    source.write_bytes(b"data")
+    owner, blocked = (os, directory) if operation == "scandir" else (Path, source)
+    original = getattr(owner, operation)
+
+    def denied(path, *args, **kwargs):
+        if path == blocked or path == str(blocked):
+            raise PermissionError(13, "access denied", str(path))
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(owner, operation, denied)
+        job_id = client.post("/data-transfer/export", json={}).json()["job_id"]
+
+    job = client.get(f"/data-transfer/jobs/{job_id}").json()
+    assert job["status"] == "failed"
+    assert str(blocked) in job["error"]
+    assert job["download_url"] is None
+    assert not list(data_transfer._TRANSFER_TEMP_DIR.iterdir())
+
+
+def test_cancel_export_requests_worker_cleanup(monkeypatch, tmp_path) -> None:
     client = _build_client(monkeypatch, tmp_path)
     job = data_transfer._new_job("export")
     job.status = "running"
@@ -111,8 +138,8 @@ def test_cancel_export_marks_job_cancelled_immediately(monkeypatch, tmp_path) ->
     response = client.post(f"/data-transfer/export/{job.job_id}/cancel")
 
     assert response.status_code == 200
-    assert response.json()["status"] == "cancelled"
-    assert response.json()["message"] == "导出已取消"
+    assert response.json()["status"] == "running"
+    assert response.json()["message"] == "正在取消导出"
     assert data_transfer._jobs[job.job_id].cancel_requested is True
 
 

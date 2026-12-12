@@ -11,7 +11,7 @@ import {
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { AppShell } from '@/components/app-shell'
-import { createDataExportJob, getDataTransferJob } from '@/lib/data-transfer-api'
+import { cancelDataExportJob, createDataExportJob, getDataTransferJob } from '@/lib/data-transfer-api'
 import { DataTransferPage } from '@/routes/data-transfer'
 import type { HostBot } from '../api'
 import { setHostRuntime, updateHostBots } from '../state'
@@ -32,6 +32,7 @@ vi.mock('@/routes/data-transfer/ChatMigrationWorkspace', () => ({
 }))
 vi.mock('@/components/user-data-injection', () => ({ UserDataInjection: vi.fn() }))
 vi.mock('@/lib/data-transfer-api', () => ({
+  cancelDataExportJob: vi.fn(),
   createDataExportJob: vi.fn(),
   getDataTransferJob: vi.fn(),
   getDataExportHistory: async () => [],
@@ -103,17 +104,36 @@ it('传输暂停 Bot 后继续跟踪原任务，仅开放宿主传输功能', as
   const button = await screen.findByRole('button', { name: '开始导出' })
   act(() => button.click())
   await screen.findByText('等待处理')
-  act(() => updateHostBots([{ ...bot, status: 'stopped' }]))
+  act(() => updateHostBots({ bots: [{ ...bot, status: 'stopped' }], workspace: '/host' }))
   expect(screen.queryByText('缓存管理内容')).not.toBeInTheDocument()
   expect(screen.getByRole('tab', { name: '聊天迁移' })).toBeDisabled()
   expect(screen.getByRole('tab', { name: 'files.title' })).toBeDisabled()
   await screen.findByRole('button', { name: '下载压缩包' }, { timeout: 3000 })
   expect(screen.getByText('恢复 Bot 失败：启动失败')).toBeInTheDocument()
   expect(getDataTransferJob).toHaveBeenCalledWith('backup')
+
+  const nextJob = { ...job, job_id: 'cancel' }
+  vi.mocked(createDataExportJob).mockResolvedValueOnce(nextJob)
+  vi.mocked(cancelDataExportJob).mockResolvedValueOnce({ ...nextJob, status: 'running' })
+  vi.mocked(getDataTransferJob).mockResolvedValueOnce({
+    ...nextJob,
+    status: 'failed',
+    message: '导出已取消，恢复 Bot 失败',
+    error: '恢复 Bot 失败：进程不可用',
+  })
+  await act(async () => button.click())
+  const cancel = screen.getByRole('button', { name: '取消导出' })
+  await act(async () => cancel.click())
+  expect(cancelDataExportJob).toHaveBeenCalledWith('cancel')
+  expect(cancel).toBeDisabled()
+  await screen.findByText('恢复 Bot 失败：进程不可用', {}, { timeout: 3000 })
+  expect(getDataTransferJob).toHaveBeenCalledWith('cancel')
+  expect(button).toBeEnabled()
+
   await act(() => router.navigate({ to: '/data-transfer', search: { tab: 'files' } }))
   expect(screen.queryByText('文件管理内容')).not.toBeInTheDocument()
   await act(() => router.navigate({ to: '/data-transfer' }))
-  act(() => updateHostBots([]))
+  act(() => updateHostBots({ bots: [], workspace: '/host' }))
   expect(screen.queryByRole('button', { name: '开始导出' })).not.toBeInTheDocument()
 })
 
