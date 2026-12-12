@@ -1,7 +1,10 @@
 """独立于桌宠窗口的单次日程调度，向真实聊天流投递内部任务。"""
 
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, TypeVar
+from weakref import WeakValueDictionary
 
 import asyncio
 import json
@@ -13,6 +16,9 @@ from src.common.prompt_i18n import load_prompt
 from .repository import ScheduleRepository, schedules_directory
 
 logger = get_logger("schedule")
+T = TypeVar("T")
+# 限制一轮内同时唤醒的聊天数，写盘操作仍由唯一写入方串行执行。
+MAX_DISPATCH_SESSIONS = 8
 
 
 class ScheduleService:
@@ -21,6 +27,7 @@ class ScheduleService:
         self._legacy_path = legacy_path
         self._store: Optional[ScheduleRepository] = None
         self._lock = asyncio.Lock()
+        self._item_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._worker: Optional[asyncio.Task[None]] = None
         self._operations: Set[asyncio.Task[Any]] = set()
         # 回执已执行但写盘失败时按会话暂存；下轮先补回执，再投递同批尚未开始的后续项。
@@ -46,10 +53,13 @@ class ScheduleService:
         # 文件提交不可取消，关机前等待唯一写入方完成提交。
         await asyncio.gather(*self._operations, return_exceptions=True)
 
-    def _execute(self, command: Dict[str, Any], session_id: Optional[str]) -> Dict[str, Any]:
-        store = self._store
-        if store is None:
+    @property
+    def _repository(self) -> ScheduleRepository:
+        if self._store is None:
             raise RuntimeError("日程服务尚未启动")
+        return self._store
+
+    def _execute(self, command: Dict[str, Any], session_id: Optional[str]) -> Dict[str, Any]:
         if session_id is not None:
             from src.desktop_pet.chat_tools import is_owner_chat
 
@@ -58,12 +68,16 @@ class ScheduleService:
                 actions.update({"delete", "claim_condition", "finish"})
             if command["action"] not in actions:
                 raise ValueError("不支持的日程操作")
-        return store.execute(command, session_id)
+        return self._repository.execute(command, session_id)
 
-    async def command(self, command: Dict[str, Any], *, session_id: Optional[str] = None) -> Dict[str, Any]:
-        async def commit() -> Dict[str, Any]:
-            async with self._lock:
-                return await asyncio.to_thread(self._execute, command, session_id)
+    def _item_lock(self, todo_id: str) -> asyncio.Lock:
+        return self._item_locks.setdefault(todo_id, asyncio.Lock())
+
+    async def _commit(self, work: Callable[[], T], todo_id: Optional[str] = None) -> T:
+        async def commit() -> T:
+            async with self._item_lock(todo_id) if todo_id is not None else nullcontext():
+                async with self._lock:
+                    return await asyncio.to_thread(work)
 
         operation = asyncio.create_task(commit())
         self._operations.add(operation)
@@ -74,7 +88,10 @@ class ScheduleService:
                 task.exception()
 
         operation.add_done_callback(finished)
-        result = await asyncio.shield(operation)
+        return await asyncio.shield(operation)
+
+    async def command(self, command: Dict[str, Any], *, session_id: Optional[str] = None) -> Dict[str, Any]:
+        result = await self._commit(partial(self._execute, command, session_id), command.get("todo_id"))
         if command["action"] not in {"list", "image", "claim_due"}:
             self._refresh_desktop()
         return result
@@ -100,79 +117,94 @@ class ScheduleService:
         from src.desktop_pet.service import desktop_pet_service
 
         # 用户桌面提醒离线时保留 pending；Bot 日程始终可投递。
-        command: Dict[str, Any] = {"action": "claim_due"}
-        if not desktop_pet_service.status()["ready"]:
-            command["kind"] = "bot"
-        snapshot = await self.command({"action": "list"})
-        session_ids = sorted(
-            {item["session_id"] for item in snapshot["items"]}
-            | set(self._pending_receipts)
-            | set(self._pending_dispatches)
-        )
-        # 每个会话领取后立即投递，后续文件写入失败不会遗留前一个会话的已领取任务。
-        for session_id in session_ids:
-            if not await self._flush_pending_receipts(session_id):
-                continue
-            queue = self._pending_dispatches.pop(session_id, [])
-            try:
-                claimed = await self.command(command, session_id=session_id)
-            except Exception:
-                if queue:
-                    self._pending_dispatches[session_id] = queue
-                raise
-            queue.extend(claimed["items"])
-            for idx, item in enumerate(queue):
+        kind = None if desktop_pet_service.status()["ready"] else "bot"
+        async with self._lock:
+            due = await asyncio.to_thread(self._repository.due_sessions, kind)
+        sessions = set(due) | self._pending_receipts.keys() | self._pending_dispatches.keys()
+        if not sessions:
+            return
+        # 各会话独立领取、投递和确认。失败留给本轮汇总，不影响其他会话。
+        pending = iter(sorted(sessions))
+        failures: List[Exception] = []
+
+        async def worker() -> None:
+            for session_id in pending:
                 try:
-                    await self.dispatch(item)
-                except asyncio.CancelledError:
-                    # 取消可能发生于领取后，恢复 pending 由下一次启动重新投递。
-                    raise
+                    await self._tick_session(session_id, kind)
                 except Exception as exc:
-                    logger.exception("日程 %s 触发失败", item["id"])
-                    error_message = str(exc).strip() or type(exc).__name__
-                    receipt = {
-                        "todo_id": item["id"],
-                        "revision": item["revision"],
-                        "error": error_message,
-                        "failed": True,
-                    }
-                else:
-                    receipt = {"todo_id": item["id"], "revision": item["revision"], "error": "", "failed": False}
-                try:
-                    await self.command({"action": "finish", **receipt})
-                except Exception:
-                    self._pending_receipts.setdefault(session_id, []).append(receipt)
+                    exc.add_note(f"日程调度失败: session={session_id}")
+                    failures.append(exc)
+
+        await asyncio.gather(*(worker() for _ in range(min(len(sessions), MAX_DISPATCH_SESSIONS))))
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise ExceptionGroup("多个会话的日程调度失败", failures)
+
+    async def _tick_session(self, session_id: str, kind: Optional[str]) -> None:
+        pending = self._pending_receipts.get(session_id, [])
+        while pending:
+            await self._write_receipt(session_id, pending[0])
+            pending.pop(0)
+        self._pending_receipts.pop(session_id, None)
+
+        # 领取成功后再移出上轮队列，写入失败不会遗失已领取的事项。
+        claimed = await self.command({"action": "claim_due", "kind": kind}, session_id=session_id)
+        queue = self._pending_dispatches.pop(session_id, [])
+        queue.extend(claimed["items"])
+        for idx, item in enumerate(queue):
+            try:
+                await self.deliver(item)
+            except asyncio.CancelledError:
+                # 取消可能发生于领取后，恢复 pending 由下一次启动重新投递。
+                raise
+            except Exception:
+                logger.exception("日程投递或确认失败: session=%s id=%s", session_id, item["id"])
+                if session_id in self._pending_receipts:
                     remaining = queue[idx + 1 :]
                     if remaining:
                         self._pending_dispatches[session_id] = remaining
-                    logger.warning("日程 %s 回执写入失败，将在后续轮次补写", item["id"], exc_info=True)
                     break
 
-    async def _flush_pending_receipts(self, session_id: str) -> bool:
-        """补写已投递但回执落盘失败的事项。再次 OSError 时保留队列并返回 False。"""
-        pending = self._pending_receipts.get(session_id, [])
-        while pending:
-            try:
-                await self.command({"action": "finish", **pending[0]})
-            except OSError:
-                return False
-            pending.pop(0)
-        self._pending_receipts.pop(session_id, None)
-        return True
+    async def deliver(self, item: Dict[str, Any]) -> None:
+        """定时和条件日程共用投递结果，失败即使没有异常文本也须记为失败。"""
+        receipt = {"todo_id": item["id"], "revision": item["revision"], "error": "", "failed": False}
+        try:
+            await self.dispatch(item)
+        except Exception as exc:
+            receipt.update(failed=True, error=str(exc).strip() or type(exc).__name__)
+            await self._finish(item["session_id"], receipt)
+            raise
+        await self._finish(item["session_id"], receipt)
+
+    async def _finish(self, session_id: str, receipt: Dict[str, Any]) -> None:
+        try:
+            await self._write_receipt(session_id, receipt)
+        except Exception:
+            self._pending_receipts.setdefault(session_id, []).append(receipt)
+            logger.warning("日程回执将于下轮补写: session=%s id=%s", session_id, receipt["todo_id"], exc_info=True)
+            raise
+
+    async def _write_receipt(self, session_id: str, receipt: Dict[str, Any]) -> None:
+        saved = await self._commit(partial(self._repository.finish_dispatch, session_id, receipt), receipt["todo_id"])
+        if saved:
+            self._refresh_desktop()
+        else:
+            logger.info("日程已删除或版本已失效，结束确认: session=%s id=%s", session_id, receipt["todo_id"])
 
     async def dispatch(self, item: Dict[str, Any]) -> None:
         from src.chat.heart_flow.heartflow_manager import heartflow_manager
         from src.chat.message_receive.chat_manager import chat_manager
         from src.desktop_pet.service import desktop_pet_service
 
-        # 编辑、取消、完成和投递按同一把锁排序，旧版本不能覆盖新计划。
-        async with self._lock:
-            snapshot = await asyncio.to_thread(self._execute, {"action": "list"}, item["session_id"])
+        # 只串行化同一事项的编辑、取消、完成和投递。等待桌宠或聊天流时允许其他事项读写。
+        async with self._item_lock(item["id"]):
+            snapshot = await self.command({"action": "list"}, session_id=item["session_id"])
             if not any(
                 entry["id"] == item["id"] and entry["revision"] == item["revision"] and entry["status"] == "dispatching"
                 for entry in snapshot["items"]
             ):
-                return
+                raise ValueError("待办已修改或删除，本次触发取消")
             if item["kind"] == "user":
                 await desktop_pet_service.control("show")
                 await desktop_pet_service._command(

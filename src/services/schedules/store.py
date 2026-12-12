@@ -3,7 +3,7 @@
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 import base64
 import hashlib
 import json
@@ -241,18 +241,25 @@ class TodoStore:
             mime = Image.MIME[image_format]
         return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
 
+    def _due_items(self, now: float, kind: Optional[str]) -> Iterator[Dict[str, Any]]:
+        for item in self._items:
+            if (
+                item["status"] == "pending"
+                and not item["condition"]
+                and item["due_at"] is not None
+                and item["due_at"] <= now
+                and (kind is None or item["kind"] == kind)
+            ):
+                yield item
+
+    def has_due(self, now: float, kind: Optional[str]) -> bool:
+        with self._lock:
+            return next(self._due_items(now, kind), None) is not None
+
     def claim_due(self, kind: Optional[str] = None) -> List[Dict[str, Any]]:
         """持锁领取到期事项；重启时重新投递未获得回执的事项。"""
         with self._lock:
-            due = [
-                dict(item, status="dispatching")
-                for item in self._items
-                if item["status"] == "pending"
-                and not item["condition"]
-                and item["due_at"] is not None
-                and item["due_at"] <= time.time()
-                and (kind is None or item["kind"] == kind)
-            ]
+            due = [dict(item, status="dispatching") for item in self._due_items(time.time(), kind)]
             claimed = {item["id"]: item for item in due}
             if due:
                 self._save([claimed.get(item["id"], item) for item in self._items])
@@ -274,7 +281,8 @@ class TodoStore:
             self._save([claimed if entry["id"] == todo_id else entry for entry in self._items])
             return dict(claimed)
 
-    def finish(self, todo_id: str, revision: str, error: str = "", *, failed: bool = False) -> None:
+    def finish(self, todo_id: str, revision: str, error: str = "", *, failed: bool = False) -> bool:
+        """只确认正在投递的同一版本，已删除、被编辑或已确认的事项无需补写。"""
         is_failed = failed or bool(error)
         if is_failed:
             status = "failed"
@@ -283,14 +291,13 @@ class TodoStore:
             status = "triggered"
             error = ""
         with self._lock:
-            self._save(
-                [
-                    dict(item, status=status, error=error)
-                    if item["id"] == todo_id and item["revision"] == revision
-                    else item
-                    for item in self._items
-                ]
-            )
+            for index, item in enumerate(self._items):
+                if item["id"] == todo_id and item["revision"] == revision and item["status"] == "dispatching":
+                    items = self._items.copy()
+                    items[index] = dict(item, status=status, error=error)
+                    self._save(items)
+                    return True
+            return False
 
     def done(self, todo_id: str) -> None:
         with self._lock:

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import json
 import os
+import time
 
 from src.common.atomic_file import sync_directory
 from src.common.logger import get_logger
@@ -116,6 +117,14 @@ class ScheduleRepository:
     def list(self, include_completed: bool = False, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
         stores = [self._session_store(session_id)] if session_id is not None else list(self._stores.values())
         return [item for store in stores for item in store.list(include_completed)]
+
+    def due_sessions(self, kind: Optional[str]) -> List[str]:
+        """仅向调度器返回可领取的会话，不复制待办内容。"""
+        now = time.time()
+        return [sid for sid, store in self._stores.items() if store.has_due(now, kind)]
+
+    def finish_dispatch(self, session_id: str, receipt: Dict[str, Any]) -> bool:
+        return self._stores[session_id].finish(**receipt)
 
     def execute(self, command: Dict[str, Any], session_id: Optional[str]) -> Dict[str, Any]:
         action = command["action"]

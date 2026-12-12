@@ -797,20 +797,8 @@ class DesktopPetService:
         result = await command({"type": "todo", "action": "claim_condition", "todo_id": todo_id,
                                       "revision": revision, "evidence": evidence})
         item = result["item"]
-        current = await command({"type": "todo", "action": "list"})
-        if not any(entry["id"] == todo_id and entry["revision"] == revision for entry in current["items"]):
-            raise ValueError("待办已修改或删除，本次触发取消")
-        try:
-            await self._activate_todo(item)
-        except Exception as exc:
-            await command({"type": "todo", "action": "finish", "todo_id": todo_id,
-                                 "revision": revision, "error": str(exc)})
-            raise
-        await command({"type": "todo", "action": "finish", "todo_id": todo_id, "revision": revision})
+        await schedule_service.deliver(item)
         return {"id": todo_id, "status": "triggered", "evidence": item["evidence"]}
-
-    async def _activate_todo(self, item: Dict[str, Any]) -> None:
-        await schedule_service.dispatch(item)
 
     async def _running_applications(self) -> List[Dict[str, str]]:
         if self._active_mode != "remote":

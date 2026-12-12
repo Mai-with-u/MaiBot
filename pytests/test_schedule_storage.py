@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import AsyncMock, Mock
 
+import asyncio
 import base64
 import json
 
@@ -237,8 +238,9 @@ async def test_start_migrates_then_schedules_and_recovery_is_per_session(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_later_session_write_failure_does_not_strand_prior_delivery(
-    tmp_path: Path, monkeypatch, sessions
+@pytest.mark.parametrize("failing", ["group-a", "group-b"])
+async def test_session_write_failure_does_not_strand_other_delivery(
+    tmp_path: Path, monkeypatch, sessions, failing: str
 ) -> None:
     repository = ScheduleRepository(tmp_path)
     add(repository, "group-a", due_at="2035-01-01T00:00:00+00:00")
@@ -252,17 +254,18 @@ async def test_later_session_write_failure_does_not_strand_prior_delivery(
     monkeypatch.setattr(heartflow_manager, "get_or_create_heartflow_chat", AsyncMock(return_value=runtime))
     save = TodoStore._save
 
-    def fail_second(store: TodoStore, items):
-        if store._path.stem == "group-b":
-            raise OSError("第二个文件写入失败")
+    def fail_one(store: TodoStore, items):
+        if store._path.stem == failing:
+            raise OSError("单个文件写入失败")
         return save(store, items)
 
     with monkeypatch.context() as patch:
-        patch.setattr(TodoStore, "_save", fail_second)
-        with pytest.raises(OSError, match="第二个文件写入失败"):
+        patch.setattr(TodoStore, "_save", fail_one)
+        with pytest.raises(OSError, match="单个文件写入失败"):
             await service.tick()
-    assert repository.list(session_id="group-a")[0]["status"] == "triggered"
-    assert repository.list(session_id="group-b")[0]["status"] == "pending"
+    other = "group-b" if failing == "group-a" else "group-a"
+    assert repository.list(session_id=other)[0]["status"] == "triggered"
+    assert repository.list(session_id=failing)[0]["status"] == "pending"
     await service.tick()
     assert runtime.enqueue_internal_task.call_count == 2
 
@@ -384,3 +387,111 @@ async def test_pending_receipt_respects_cancel_revision_change(
     await service.tick()
     stored = next(item for item in ScheduleRepository(tmp_path).list(True, "group-a") if item["id"] == first["id"])
     assert stored["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_deleted_todo_does_not_block_pending_receipt_or_next_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions
+) -> None:
+    repository = ScheduleRepository(tmp_path)
+    first = add(repository, "owner", delay_seconds=10)
+    second = add(repository, "owner", delay_seconds=10)
+    third = add(repository, "z-group", delay_seconds=50)
+    service = _service(tmp_path, repository)
+    dispatch = AsyncMock()
+    monkeypatch.setattr(service, "dispatch", dispatch)
+    _fail_first_triggered_save(monkeypatch, first["id"])
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: first["due_at"] + 1)
+    await service.tick()
+    await service.command({"action": "delete", "todo_id": first["id"]})
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: third["due_at"] + 1)
+    await service.tick()
+    await service.tick()
+    assert sorted(call.args[0]["id"] for call in dispatch.await_args_list) == sorted(
+        [item["id"] for item in (first, second, third)]
+    )
+    assert not service._pending_receipts and not service._pending_dispatches
+    assert {item["id"]: item["status"] for item in repository.list()} == {
+        second["id"]: "triggered", third["id"]: "triggered",
+    }
+
+
+@pytest.mark.asyncio
+async def test_tick_only_claims_sessions_with_deliverable_timers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions
+) -> None:
+    repository = ScheduleRepository(tmp_path)
+    due = add(repository, "due", delay_seconds=1)
+    add(repository, "later", delay_seconds=90)
+    add(repository, "owner", delay_seconds=1, kind="user")
+    add(repository, "conditional", delay_seconds=1, condition="等候确认")
+    add(repository, "undated")
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: due["due_at"] + 2)
+    service = _service(tmp_path, repository)
+    monkeypatch.setattr(service, "dispatch", AsyncMock())
+    claims = []
+    claim_due = TodoStore.claim_due
+
+    def record_claim(store: TodoStore, kind=None):
+        claims.append(store._path.stem)
+        return claim_due(store, kind)
+
+    monkeypatch.setattr(TodoStore, "claim_due", record_claim)
+    await service.tick()
+    await service.tick()
+    assert claims == ["due"]
+    monkeypatch.setattr(desktop_pet_service, "status", lambda: {"ready": True})
+    await service.tick()
+    assert claims == ["due", "owner"]
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_desktop_only_blocks_changes_to_the_same_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions
+) -> None:
+    repository = ScheduleRepository(tmp_path)
+    owner = add(repository, "owner", kind="user", delay_seconds=1)
+    other = add(repository, "z-group", delay_seconds=1)
+    service = _service(tmp_path, repository)
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: other["due_at"] + 1)
+    entered, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def wait_for_desktop(command):
+        entered.set()
+        await release.wait()
+
+    runtime = SimpleNamespace(enqueue_internal_task=Mock(side_effect=lambda **_: delivered.set()))
+    monkeypatch.setattr(heartflow_manager, "_is_session_allowed", AsyncMock(return_value=True))
+    monkeypatch.setattr(heartflow_manager, "get_or_create_heartflow_chat", AsyncMock(return_value=runtime))
+    monkeypatch.setattr(desktop_pet_service, "status", lambda: {"ready": True})
+    monkeypatch.setattr(desktop_pet_service, "control", AsyncMock())
+    monkeypatch.setattr(desktop_pet_service, "_command", wait_for_desktop)
+    tick = asyncio.create_task(service.tick())
+    await asyncio.wait_for(entered.wait(), 2)
+    cancel = asyncio.create_task(service.command({"action": "cancel", "todo_id": owner["id"]}))
+    try:
+        async with asyncio.timeout(2):
+            await delivered.wait()
+            await service.command({"action": "list"}, session_id="z-group")
+            assert not cancel.done()
+    finally:
+        release.set()
+        await asyncio.gather(tick, cancel)
+    assert repository.list(True, "owner")[0]["status"] == "cancelled"
+    assert repository.list(True, "z-group")[0]["status"] == "triggered"
+
+
+@pytest.mark.asyncio
+async def test_condition_timeout_has_a_failed_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions
+) -> None:
+    repository = ScheduleRepository(tmp_path)
+    item = add(repository, "owner", condition="出发", kind="user")
+    service = _service(tmp_path, repository)
+    monkeypatch.setattr("src.desktop_pet.service.schedule_service", service)
+    monkeypatch.setattr(service, "dispatch", AsyncMock(side_effect=TimeoutError()))
+    with pytest.raises(TimeoutError):
+        await desktop_pet_service.trigger_condition_todo(item["id"], item["revision"], "已出发", session_id="owner")
+    stored = ScheduleRepository(tmp_path).list(True, "owner")[0]
+    assert stored["status"] == "failed"
+    assert stored["error"] == "TimeoutError"
