@@ -781,12 +781,10 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
         self,
         scope_key: str,
         batch: List[Dict[str, Any]],
-        *,
-        turn_token: Optional[str] = None,
     ) -> None:
-        current_token = self.current_turn_token(scope_key)
-        resolved_token = turn_token or current_token or uuid4().hex
-        if resolved_token != current_token:
+        resolved_token = self.current_turn_token(scope_key)
+        if resolved_token is None:
+            resolved_token = uuid4().hex
             self.register_scope_turn(scope_key, resolved_token)
         self._active_scopes.add(scope_key)
         task_ids: List[str] = []
