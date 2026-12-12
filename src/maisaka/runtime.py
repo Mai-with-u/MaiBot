@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from math import ceil
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, AbstractSet, Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 import asyncio
 import json
 import time
@@ -92,6 +92,8 @@ if TYPE_CHECKING:
 logger = get_logger("maisaka_runtime")
 
 MAX_RETAINED_MESSAGE_CACHE_SIZE = 200
+REPLY_HISTORY_LIMIT_RATIO = 0.6
+REPLY_HISTORY_RETAIN_RATIO = 0.5
 CONTEXT_RESTORE_FILL_RATIO = 0.5
 CONTEXT_RESTORE_SHORT_RESTART_SECONDS = 5 * 60
 CONTEXT_RESTORE_SHORT_OFFLINE_SECONDS = 30 * 60
@@ -163,6 +165,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             platform=self.chat_stream.platform,
         )
         self._chat_history: list[LLMContextMessage] = []
+        self._reply_history_bounds: Optional[Tuple[str, str]] = None
         self._quote_counter = ReplyQuoteCounter(session_id)
 
         # Keep all original messages for batching and later learning.
@@ -313,30 +316,54 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._update_stage_status("空闲", "等待消息触发")
         logger.info(f"{self.log_prefix} Maisaka 运行时已启动")
 
-    async def build_reply_history(self) -> List[LLMContextMessage]:
-        """独立读取回复窗口，避免 Planner 裁切缩短回复器的聊天记录。"""
+    async def build_reply_history(
+        self, *, target_message_ids: Optional[AbstractSet[str]] = frozenset()
+    ) -> List[LLMContextMessage]:
+        """独立读取回复窗口，避免 Planner 裁切缩短回复器的聊天记录。
+
+        候选目标未知时传入 None，保留完整窗口。空集合表示没有需要保护的目标。
+        """
 
         if self._max_context_tokens is not None:
+            self._reply_history_bounds = None
             return [message for message in self._chat_history if isinstance(message, SessionBackedMessage)]
 
-        context_limit = max(1, int(self._max_context_size * 0.6))
+        context_size = self._max_context_size
         recent_messages = await asyncio.to_thread(
             find_messages,
             session_id=self.session_id,
-            limit=context_limit,
+            limit=max(1, int(context_size * REPLY_HISTORY_LIMIT_RATIO)),
             limit_mode="latest",
         )
-        recent_messages = select_messages_after_latest_clear_marker(recent_messages)
+        recent_messages = [m for m in select_messages_after_latest_clear_marker(recent_messages) if not m.is_notify]
+        if not recent_messages:
+            self._reply_history_bounds = None
+            return []
+
+        # 只记本会话上一轮的首尾 ID，正文始终重读。默认群聊保留 25～30 条，私聊保留 38～45 条。
+        reserve = len(recent_messages) - ceil(context_size * REPLY_HISTORY_RETAIN_RATIO)
+        if self._reply_history_bounds is not None and reserve > 0 and target_message_ids is not None:
+            first_id, last_id = self._reply_history_bounds
+            # 上轮末条已不在这段范围时，新增消息过多或历史已改变，直接保留完整窗口。
+            if any(m.message_id == last_id for m in recent_messages[-(reserve + 1) :]):
+                # 起点滑出后分批裁切，让接下来的请求只在末尾追加。窗口内的回复目标必须保留。
+                start = reserve
+                for index in range(reserve):
+                    message_id = recent_messages[index].message_id
+                    if message_id == first_id or message_id in target_message_ids:
+                        start = index
+                        break
+                recent_messages = recent_messages[start:]
+
         history: List[LLMContextMessage] = []
         for message in recent_messages:
-            if message.is_notify:
-                continue
             history_message = await self._reasoning_engine._build_history_message(
                 message,
                 source_kind=self._resolve_restored_message_source_kind(message),
             )
             if history_message is not None:
                 history.append(history_message)
+        self._reply_history_bounds = (recent_messages[0].message_id, recent_messages[-1].message_id)
         return history
 
     async def _restore_recent_context_from_db(self) -> None:

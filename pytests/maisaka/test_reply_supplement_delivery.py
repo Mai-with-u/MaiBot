@@ -7,12 +7,12 @@ import pytest
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
-from src.common.data_models.message_component_data_model import ImageComponent
+from src.common.data_models.message_component_data_model import ImageComponent, MessageSequence, TextComponent
 from src.common.data_models.reply_generation_data_models import LLMCompletionResult, ReplyGenerationResult
 from src.maisaka import reasoning_engine, reply_supplement
 from src.maisaka.builtin_tool import reply
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
-from src.maisaka.context.messages import ReferenceMessage
+from src.maisaka.context.messages import ReferenceMessage, SessionBackedMessage
 
 
 def _sent_message(message_id: str) -> SessionMessage:
@@ -30,7 +30,7 @@ def delivery(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         log_prefix="[test]",
         _chat_history=[],
         _update_stage_status=Mock(),
-        build_reply_history=Mock(),
+        build_reply_history=AsyncMock(return_value=[]),
         record_planner_reply=Mock(),
     )
     generation = ReplyGenerationResult(success=True, completion=LLMCompletionResult(response_text="正文"))
@@ -61,11 +61,16 @@ async def test_retry_failure_sends_body_and_reports_it_to_next_planner(monkeypat
     async def generate_body(**kwargs):
         if wait_for_target:
             assert await kwargs["resolve_reply_target"]() is delivery.target
+        await kwargs["reply_history_builder"]()
         return True, delivery.generation
 
     delivery.generate.side_effect = generate_body
     runtime = delivery.runtime
-    runtime._chat_loop_service = SimpleNamespace(planner_request_snapshot=object())
+    older = _sent_message("older")
+    older.session_id = runtime.session_id
+    older.raw_message = MessageSequence([TextComponent("上一条")])
+    entry = SessionBackedMessage.from_session_message(older, raw_message=older.raw_message, visible_text="上一条")
+    runtime._chat_loop_service = SimpleNamespace(planner_request_snapshot=SimpleNamespace(history=(entry,)))
     runtime._message_turn_scheduler = Mock()
     runtime._max_internal_rounds = 2
     runtime._monitor_run_id = "run"
@@ -81,6 +86,8 @@ async def test_retry_failure_sends_body_and_reports_it_to_next_planner(monkeypat
     state = reasoning_engine.CycleRuntimeState(reply_target_message=delivery.target)
 
     await engine._reply_from_planner_content("发言指导", cycle, state)
+    expected = {"incoming"} if wait_for_target else {"incoming", "older"}
+    runtime.build_reply_history.assert_awaited_once_with(target_message_ids=expected)
     assert generate_once.await_count == 2
     assert generate_once.await_args_list[-1].kwargs["retry_error"] == "ValueError: invalid plan"
     delivery.send.assert_awaited_once()
@@ -96,6 +103,42 @@ async def test_retry_failure_sends_body_and_reports_it_to_next_planner(monkeypat
     notice, = runtime._chat_history
     assert isinstance(notice, ReferenceMessage)
     assert notice.content == "上一轮回复正文已发送，未发送的补充内容：补充编排。"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wait_for_target", "candidates", "expected"),
+    [(False, {"2", "3"}, {"2", "3", "30"}), (False, None, None), (True, {"2", "3"}, {"2"})],
+)
+async def test_supplement_can_retarget_after_body_history_is_built(delivery, wait_for_target, candidates, expected):
+    delivery.target.message_id = "30"
+    selected = _sent_message("2")
+    selected.message_info = delivery.target.message_info
+
+    async def supplement_runner():
+        plan = reply_supplement.ReplySupplementPlan.model_validate({"msg_id": "2", "parts": [{"type": "reply"}]})
+        resources = reply_supplement.SupplementResources(
+            messages={"2": selected}, pictures={}, allow_at=False, allow_quote=True,
+            context_emojis={}, session_id="session",
+        )
+        return reply_supplement.resolve_supplement(plan, resources, {})
+
+    async def generate_body(**kwargs):
+        if wait_for_target:
+            assert await kwargs["resolve_reply_target"]() is selected
+        await kwargs["reply_history_builder"]()
+        return True, delivery.generation
+
+    delivery.generate.side_effect = generate_body
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime), {"chat_anlyze": "发言指导", "msg_id": "30"},
+        call_id="reply", target_message=delivery.target, supplement_runner=supplement_runner,
+        supplement_target_ids=candidates,
+    )
+    assert result.success
+    delivery.runtime.build_reply_history.assert_awaited_once_with(target_message_ids=expected)
+    assert delivery.send.await_args.kwargs["reply_message"] is selected
+    assert result.metadata["reply_schedule"]["mode"] == ("serial" if wait_for_target else "parallel")
 
 
 @pytest.mark.asyncio
