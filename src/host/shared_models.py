@@ -105,14 +105,16 @@ def save_effective_config(
         if revision is not None and revision != current_revision:
             raise CatalogRevisionConflict("公共模型配置已改变，请重新加载后保存")
         previous = parse_catalog(content)
-        catalog = extract_catalog({**previous, **submitted})
-        removed_providers = {item["name"] for item in previous.get("api_providers", [])} - {
-            item["name"] for item in catalog["api_providers"]
-        }
-        catalog["models"] = [
-            item for item in catalog["models"] if item["api_provider"] not in removed_providers
-        ]
-        validate_catalog(catalog)
+        catalog = previous
+        if any(key in submitted for key in (*CATALOG_SECTIONS, "web")):
+            catalog = extract_catalog({**previous, **submitted})
+            removed_providers = {item["name"] for item in previous.get("api_providers", [])} - {
+                item["name"] for item in catalog["api_providers"]
+            }
+            catalog["models"] = [
+                item for item in catalog["models"] if item["api_provider"] not in removed_providers
+            ]
+            validate_catalog(catalog)
         changes = model_reference_changes(previous, catalog, renames or {})
         files, saved_tasks = _prepare_bot_configs(
             Registry(host.parent), previous, catalog, local_path, submitted, changes, expected_tasks

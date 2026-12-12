@@ -178,7 +178,7 @@ function ModelConfigPageContent() {
   const scrolledSearchFieldRef = useRef('')
   const modelConfigurationRef = useRef<HTMLDivElement>(null)
 
-  // 核心领域 hook：models / apiProviders / model_task_config 三份草稿及其全部编排
+  // 模型和任务草稿与已保存的提供商列表共用配置写入队列。
   const mc = useModelConfig()
   const [speechProviderDraft, setSpeechProviderDraft] = useState<APIProvider | null>(null)
   const [webSearchEditor, setWebSearchEditor] = useState<{ name: string | null } | null>(null)
@@ -191,6 +191,8 @@ function ModelConfigPageContent() {
     taskConfigSchema,
     // 加载 / 保存
     loading,
+    loadError,
+    loadConfig,
     saving,
     autoSaving,
     activeConfigVersion,
@@ -228,15 +230,11 @@ function ModelConfigPageContent() {
     editingProviderIndex,
     openProviderDialog: openProviderDialogBase,
     handleSaveProviderEdit: saveProviderEdit,
-    providerDeleteDialogOpen,
-    setProviderDeleteDialogOpen,
-    deletingProviderIndex,
+    providerDeletion,
+    affectedModels,
     openProviderDeleteDialog,
     handleConfirmProviderDelete,
-    // 级联删除确认
-    deleteConfirmState,
-    handleConfirmDeleteProviderImpact,
-    handleCancelDeleteProviderImpact,
+    cancelProviderDelete,
     // 连接测试
     testingProviders,
     testResults,
@@ -276,6 +274,11 @@ function ModelConfigPageContent() {
   const [visibleModelCount, setVisibleModelCount] = useState(20)
   // 模型列表上方的筛选键：全部 / 使用中 / 视觉 / 嵌入，只影响显示
   const [modelKindFilter, setModelKindFilter] = useState<ModelKindFilter>('all')
+  const changeModelKindFilter = (kind: ModelKindFilter) => {
+    if (kind === modelKindFilter) return
+    setModelKindFilter(kind)
+    mc.setSelectedModels(new Set())
+  }
   const shownModels = useMemo(
     () =>
       filteredModels.filter((model) => {
@@ -465,13 +468,13 @@ function ModelConfigPageContent() {
     return counts
   }, [models])
   const selectedProviderEntry = modelProviderFilter
-    ? providerSnapshot.apis.get(modelProviderFilter)
+    ? providerSnapshot.get(modelProviderFilter)
     : undefined
   const selectedProviderInfo = selectedProviderEntry?.provider
   const selectedProviderIndex = selectedProviderEntry?.index ?? -1
 
   useEffect(() => {
-    if (modelProviderFilter && !providerSnapshot.apis.has(modelProviderFilter)) {
+    if (modelProviderFilter && !providerSnapshot.has(modelProviderFilter)) {
       setModelProviderFilter('')
     }
   }, [modelProviderFilter, providerSnapshot, setModelProviderFilter])
@@ -712,6 +715,20 @@ function ModelConfigPageContent() {
     )
   }
 
+  if (loadError !== null) {
+    return (
+      <div className="space-y-3 p-4 sm:p-6">
+        <Alert variant="destructive">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertDescription>模型配置加载失败。{loadError}</AlertDescription>
+        </Alert>
+        <Button variant="outline" onClick={() => void loadConfig(true)}>
+          重新加载
+        </Button>
+      </div>
+    )
+  }
+
   return (
     <div
       className="h-full overflow-y-auto lg:overflow-hidden"
@@ -894,17 +911,14 @@ function ModelConfigPageContent() {
                         scrollable
                         ariaLabel="筛选模型"
                         value={modelKindFilter}
-                        onChange={setModelKindFilter}
+                        onChange={changeModelKindFilter}
                         options={MODEL_KIND_FILTERS}
                       />
                     </div>
                     <div data-model-library-filter-select="true">
                       <Select
                         value={modelKindFilter}
-                        onValueChange={(value) => {
-                          setModelKindFilter(value as ModelKindFilter)
-                          mc.setSelectedModels(new Set())
-                        }}
+                        onValueChange={(value) => changeModelKindFilter(value as ModelKindFilter)}
                       >
                         <SelectTrigger aria-label="筛选模型" className="h-8 w-24">
                           <SelectValue />
@@ -1431,72 +1445,56 @@ function ModelConfigPageContent() {
           tourState={{ isRunning: tourIsRunning }}
         />
 
-        {/* 删除提供商确认对话框 */}
-        <AlertDialog open={providerDeleteDialogOpen} onOpenChange={setProviderDeleteDialogOpen}>
+        {/* 先确认删除提供商，有关联模型时再列出影响范围。 */}
+        <AlertDialog
+          open={providerDeletion !== null}
+          onOpenChange={(open) => {
+            if (!open) cancelProviderDelete()
+          }}
+        >
           <AlertDialogContent>
             <AlertDialogHeader>
-              <AlertDialogTitle>确认删除提供商</AlertDialogTitle>
-              <AlertDialogDescription>
-                确定要删除提供商"
-                {deletingProviderIndex !== null ? apiProviders[deletingProviderIndex]?.name : ''}
-                "吗？ 如果该提供商下存在模型，确认时会提示一并处理关联模型。
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>取消</AlertDialogCancel>
-              <AlertDialogAction
-                onClick={handleConfirmProviderDelete}
-                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              >
-                删除
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
-
-        {/* 删除提供商影响确认对话框 */}
-        <AlertDialog open={deleteConfirmState.isOpen}>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle className="flex items-center gap-2">
-                <AlertTriangle className="h-5 w-5 text-amber-500" />
-                删除提供商会同时移除关联模型
-              </AlertDialogTitle>
-              <AlertDialogDescription asChild>
-                <div className="space-y-3 text-sm">
-                  <p>
-                    将删除 {deleteConfirmState.providersToDelete.length} 个提供商，并移除{' '}
-                    {deleteConfirmState.affectedModels.length} 个使用这些提供商的模型。
-                  </p>
-                  {deleteConfirmState.affectedModels.length > 0 && (
-                    <div className="bg-muted text-muted-foreground rounded-md p-3">
-                      {deleteConfirmState.affectedModels.slice(0, 8).map((model) => (
-                        <div key={model.name}>
-                          {model.name} ({model.api_provider})
-                        </div>
-                      ))}
-                      {deleteConfirmState.affectedModels.length > 8 && (
-                        <div>还有 {deleteConfirmState.affectedModels.length - 8} 个模型...</div>
-                      )}
+              {providerDeletion?.confirmImpact ? (
+                <>
+                  <AlertDialogTitle className="flex items-center gap-2">
+                    <AlertTriangle className="h-5 w-5 text-amber-500" />
+                    删除提供商会同时移除关联模型
+                  </AlertDialogTitle>
+                  <AlertDialogDescription asChild>
+                    <div className="space-y-3 text-sm">
+                      <p>
+                        将删除提供商「{providerDeletion.name}」及其 {affectedModels.length}{' '}
+                        个关联模型。
+                      </p>
+                      <div className="bg-muted text-muted-foreground rounded-md p-3">
+                        {affectedModels.slice(0, 8).map((model) => (
+                          <div key={model.name}>{model.name}</div>
+                        ))}
+                        {affectedModels.length > 8 && (
+                          <div>还有 {affectedModels.length - 8} 个模型...</div>
+                        )}
+                      </div>
+                      <p className="text-foreground font-medium">
+                        关联模型会从共享模型列表和所有实例的任务分配中移除，此操作无法撤销。
+                      </p>
                     </div>
-                  )}
-                  <p className="text-foreground font-medium">
-                    关联模型会从共享模型列表和所有实例的任务分配中移除，此操作无法撤销。
-                  </p>
-                </div>
-              </AlertDialogDescription>
+                  </AlertDialogDescription>
+                </>
+              ) : (
+                <>
+                  <AlertDialogTitle>确认删除提供商</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    确定要删除提供商「{providerDeletion?.name}
+                    」吗？如果该提供商下存在模型，确认时会提示一并处理关联模型。
+                  </AlertDialogDescription>
+                </>
+              )}
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel onClick={handleCancelDeleteProviderImpact} disabled={saving}>
-                取消
-              </AlertDialogCancel>
-              <AlertDialogAction
-                onClick={handleConfirmDeleteProviderImpact}
-                disabled={saving}
-                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              >
-                确认删除
-              </AlertDialogAction>
+              <AlertDialogCancel disabled={saving}>取消</AlertDialogCancel>
+              <Button variant="destructive" onClick={handleConfirmProviderDelete} disabled={saving}>
+                {providerDeletion?.confirmImpact ? '确认删除' : '删除'}
+              </Button>
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>

@@ -10,7 +10,6 @@ interface UseModelAutoSaveOptions {
   models: ModelInfo[]
   taskConfig: ModelTaskConfig | null
   enqueueWrite: (operation: () => Promise<void>) => Promise<void>
-  saveSection: (section: string, data: unknown) => Promise<unknown>
   saveChanges: (changes: Record<string, unknown>) => Promise<unknown>
   debounceMs?: number
   onSavingChange: (saving: boolean) => void
@@ -26,7 +25,9 @@ interface Snapshot {
 interface Checkpoint {
   source: Snapshot
   target: Snapshot
-  changes: Record<string, unknown>
+  saveModels: boolean
+  saveTasks: boolean
+  changes: () => Record<string, unknown>
 }
 
 function snapshot(models: ModelInfo[], taskConfig: ModelTaskConfig | null): Snapshot {
@@ -40,7 +41,6 @@ export function useModelAutoSave({
   models,
   taskConfig,
   enqueueWrite,
-  saveSection,
   saveChanges,
   debounceMs = 2000,
   onSavingChange,
@@ -79,26 +79,38 @@ export function useModelAutoSave({
         nextModels === models && nextTasks === taskConfig
           ? current
           : snapshot(nextModels, nextTasks)
-      const changes: Record<string, unknown> = {}
       // 已入队的旧修订仍会落盘。即使用户撤销到基线，也要把最新编辑排在其后。
-      if (target.models !== saved.current.models || pending.current.models) {
-        changes.models = nextModels.map(serializeModel)
+      const saveModels = target.models !== saved.current.models || pending.current.models > 0
+      const saveTasks =
+        nextTasks !== null && (target.tasks !== saved.current.tasks || pending.current.tasks > 0)
+      return {
+        source: latest.current,
+        target,
+        saveModels,
+        saveTasks,
+        // 编辑时确定涉及的小节，轮到写入时再与前一笔成功保存的内容比较。
+        changes() {
+          const changes: Record<string, unknown> = {}
+          if (saveModels && target.models !== saved.current.models) {
+            changes.models = nextModels.map(serializeModel)
+          }
+          if (saveTasks && target.tasks !== saved.current.tasks) {
+            changes.model_task_config = nextTasks
+          }
+          return changes
+        },
       }
-      if (nextTasks && (target.tasks !== saved.current.tasks || pending.current.tasks)) {
-        changes.model_task_config = nextTasks
-      }
-      return { source: latest.current, target, changes }
     },
     [cancelPendingTimers, current, models, taskConfig]
   )
 
   const commitSaveBarrier = useCallback(
-    ({ source, target, changes }: Checkpoint) => {
+    ({ source, target, saveModels, saveTasks }: Checkpoint) => {
       // 仅回填保存期间没有被继续编辑的小节。
       const applyModels = latest.current.models === source.models
       const applyTaskConfig = latest.current.tasks === source.tasks
-      if ('models' in changes) saved.current = { ...saved.current, models: target.models }
-      if ('model_task_config' in changes) saved.current = { ...saved.current, tasks: target.tasks }
+      if (saveModels) saved.current = { ...saved.current, models: target.models }
+      if (saveTasks) saved.current = { ...saved.current, tasks: target.tasks }
       latest.current = {
         models: applyModels ? target.models : latest.current.models,
         tasks: applyTaskConfig ? target.tasks : latest.current.tasks,
@@ -116,20 +128,17 @@ export function useModelAutoSave({
 
   const queueSave = useCallback(
     (checkpoint: Checkpoint) => {
-      const { changes } = checkpoint
-      const saveModels = 'models' in changes
-      const saveTasks = 'model_task_config' in changes
+      const { saveModels, saveTasks } = checkpoint
       if (saveModels) pending.current.models++
       if (saveTasks) pending.current.tasks++
       if (isMounted.current) onSavingChange(true)
       return enqueueWrite(async () => {
+        const changes = checkpoint.changes()
         try {
-          if (saveModels && saveTasks) await saveChanges(changes)
-          else if (saveModels) await saveSection('models', changes.models)
-          else await saveSection('model_task_config', changes.model_task_config)
+          if (Object.keys(changes).length) await saveChanges(changes)
           commitSaveBarrier(checkpoint)
         } catch (error) {
-          onSaveError(saveModels ? 'models' : 'taskConfig', error)
+          onSaveError('models' in changes ? 'models' : 'taskConfig', error)
           if (isMounted.current) onUnsavedChange(true)
         } finally {
           if (saveModels) pending.current.models--
@@ -139,15 +148,7 @@ export function useModelAutoSave({
         }
       })
     },
-    [
-      commitSaveBarrier,
-      enqueueWrite,
-      onSaveError,
-      onSavingChange,
-      onUnsavedChange,
-      saveChanges,
-      saveSection,
-    ]
+    [commitSaveBarrier, enqueueWrite, onSaveError, onSavingChange, onUnsavedChange, saveChanges]
   )
 
   // 先登记卸载状态，后面的定时器清理才能区分重新编辑与离开页面。
@@ -161,7 +162,7 @@ export function useModelAutoSave({
   useEffect(() => {
     if (initialLoadRef.current) return
     const checkpoint = prepareSaveBarrier(models, taskConfig)
-    const dirty = Object.keys(checkpoint.changes).length > 0
+    const dirty = checkpoint.saveModels || checkpoint.saveTasks
     onUnsavedChange(dirty)
     if (!dirty) return
 

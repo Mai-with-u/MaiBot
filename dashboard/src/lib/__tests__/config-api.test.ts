@@ -18,6 +18,13 @@ async function loadConfigApi() {
   return await import('../config-api')
 }
 
+const modelConfig = {
+  models: [],
+  api_providers: [],
+  _shared_catalog: { revision: 'catalog' },
+  _task_revision: 'tasks',
+}
+
 describe('config-api', () => {
   beforeEach(() => {
     // 模块内有 schema / 配置数据缓存，逐用例重置模块获得干净状态
@@ -40,10 +47,32 @@ describe('config-api', () => {
     })
 
     it('getModelConfig 解包模型配置', async () => {
-      backendApi.get.mockResolvedValue({ success: true, config: { providers: [] } })
+      backendApi.get.mockResolvedValue({ success: true, config: modelConfig })
       const api = await loadConfigApi()
 
-      await expect(api.getModelConfig()).resolves.toEqual({ providers: [] })
+      await expect(api.getModelConfig()).resolves.toEqual(modelConfig)
+    })
+
+    it('模型配置缺少版本或列表时释放缓存，重试可读取合法空目录', async () => {
+      const api = await loadConfigApi()
+      for (const key of Object.keys(modelConfig)) {
+        backendApi.get.mockResolvedValueOnce({
+          success: true,
+          config: { ...modelConfig, [key]: undefined },
+        })
+        await expect(api.getModelConfigCached()).rejects.toThrow(/版本|列表/)
+      }
+      backendApi.get.mockResolvedValueOnce({ success: true, config: modelConfig })
+      await expect(api.getModelConfigCached()).resolves.toEqual(modelConfig)
+    })
+
+    it('模型保存失败或缺失新版本时不确认保存', async () => {
+      const api = await loadConfigApi()
+      backendApi.post
+        .mockResolvedValueOnce({ success: false, message: '目录冲突' })
+        .mockResolvedValueOnce({ success: true, catalog_revision: 'c2' })
+      await expect(api.updateModelConfig({ models: [] }, 'c1')).rejects.toThrow('目录冲突')
+      await expect(api.updateModelConfig({ models: [] }, 'c1')).rejects.toThrow('版本')
     })
 
     it('缺少配置时抛错，避免页面用空数据覆盖现有配置', async () => {
@@ -191,15 +220,19 @@ describe('config-api', () => {
     })
 
     it('updateModelConfig 只失效 model 缓存，不影响 bot 缓存', async () => {
-      backendApi.get.mockResolvedValue({ success: true, config: {} })
-      backendApi.post.mockResolvedValue({ success: true })
+      backendApi.get.mockResolvedValue({ success: true, config: modelConfig })
+      backendApi.post.mockResolvedValue({
+        success: true,
+        catalog_revision: 'c2',
+        task_revision: 't2',
+      })
       const api = await loadConfigApi()
 
       await api.getBotConfigCached()
       await api.getModelConfigCached()
       expect(backendApi.get).toHaveBeenCalledTimes(2)
 
-      await api.updateModelConfig({ providers: [] })
+      await api.updateModelConfig({ api_providers: [] }, 'catalog')
 
       await api.getBotConfigCached()
       await api.getModelConfigCached()

@@ -66,6 +66,22 @@ def test_local_models_are_only_used_without_a_shared_catalog(model_config_worksp
     assert local["_shared_catalog"] != shared["_shared_catalog"]
 
 
+def test_first_provider_can_be_saved_to_an_empty_catalog(model_config_workspace, monkeypatch, tmp_path):
+    registry = Registry(tmp_path)
+    registry.create()
+    registry.add_bot("current", tmp_path, initialization="initialized", owned=True)
+    path = tmp_path / "host" / "model_catalog.toml"
+    path.write_text(f'[inner]\nversion = "{CATALOG_VERSION}"\n', encoding="utf-8")
+    monkeypatch.setenv(SHARED_MODELS_ENV, str(path))
+    config = config_routes.get_model_config()["config"]
+    assert config["api_providers"] == config["models"] == []
+    providers = [{"name": "first", "base_url": "https://first.test/v1"}]
+    config_routes._save_effective_model_config({"api_providers": providers}, config["_shared_catalog"]["revision"])
+    saved = config_routes.get_model_config()["config"]
+    assert saved["api_providers"] == providers
+    assert saved["models"] == []
+
+
 def test_model_content_and_revision_use_the_same_snapshot(model_config_workspace, monkeypatch):
     catalog = model_config_workspace.config_dir / "catalog.toml"
     monkeypatch.setenv(SHARED_MODELS_ENV, str(catalog))
@@ -120,6 +136,11 @@ async def test_model_edits_preserve_task_versions_and_migrate_references(
         encoding="utf-8",
     )
     before = config_routes.get_model_config()["config"]
+    for unversioned in ({"api_providers": []}, {"model_task_config": {"replyer": {"temperature": 0.2}}}):
+        with pytest.raises(config_routes.HTTPException) as missing:
+            await config_routes.update_model_config(unversioned)
+        assert missing.value.status_code == 400
+    assert config_routes.get_model_config()["config"] == before
     task_save = await config_routes.update_model_config_section(
         "model_task_config", {"replyer": {"temperature": 0.9}}, task_revision=before["_task_revision"]
     )
@@ -141,13 +162,27 @@ async def test_model_edits_preserve_task_versions_and_migrate_references(
             "model_task_config", {"replyer": {"temperature": 0.3}}, task_revision=before["_task_revision"]
         )
     assert error.value.status_code == 409
+    # 其他窗口修改价格后，分工独立保存，同时按现有模型目录检查引用。
+    await config_routes.update_model_config(
+        {"model_task_config": {"replyer": {"temperature": 0.5}}, "_task_revision": current["_task_revision"]},
+        catalog_revision=task_save["catalog_revision"],
+    )
+    after_task = config_routes.get_model_config()["config"]
+    assert after_task["model_task_config"]["replyer"]["temperature"] == 0.5
+    assert after_task["models"][0]["price_in"] == 1.25
+    assert after_task["_shared_catalog"] == current["_shared_catalog"]
+    with pytest.raises(config_routes.HTTPException, match="missing"):
+        await config_routes.update_model_config(
+            {"model_task_config": {"replyer": {"model_list": ["missing"]}}, "_task_revision": after_task["_task_revision"]},
+            catalog_revision=task_save["catalog_revision"],
+        )
     current["models"][0]["name"] = "new"
     await config_routes.update_model_config(
         {"models": current["models"], "_model_renames": {"chat": "new"}},
         catalog_revision=current["_shared_catalog"]["revision"],
     )
     saved = config_routes.get_model_config()["config"]
-    assert saved["model_task_config"]["replyer"] == {"model_list": ["new"], "temperature": 0.9}
+    assert saved["model_task_config"]["replyer"] == {"model_list": ["new"], "temperature": 0.5}
     assert "_model_renames" not in saved
 
 

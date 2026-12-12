@@ -1400,6 +1400,9 @@ def get_model_config():
         content = read_catalog_bytes(catalog_path)
         catalog = parse_catalog(content) if catalog_path is not None else None
         effective = merge_catalog(local, catalog)
+        # 空的 TOML 数组表可省略，接口始终返回完整列表。
+        for section in CATALOG_SECTIONS:
+            effective.setdefault(section, [])
         revision = catalog_revision(content) if catalog_path is not None else _local_catalog_revision(local)
         effective["_shared_catalog"] = {"revision": revision}
         effective["_task_revision"] = task_revision(local)
@@ -1413,13 +1416,21 @@ def _save_effective_model_config(data: Dict[str, Any], revision: str | None = No
         path = Path(CONFIG_DIR) / "model_config.toml"
         submitted = copy.deepcopy(data)
         shared = submitted.pop("_shared_catalog", {})
-        if revision is None:
-            revision = shared.get("revision")
         expected_tasks = submitted.pop("_task_revision", None)
         renames = submitted.pop("_model_renames", {})
         if not isinstance(renames, dict):
             raise ValueError("模型改名需要指定旧名称和新名称")
         submitted.pop("_warnings", None)
+        if "model_task_config" in submitted and not expected_tasks:
+            raise HTTPException(400, "缺少模型分工版本，请重新加载后保存")
+        if submitted.keys() == {"model_task_config"}:
+            # 分工按自身版本保存，模型引用由事务内的最新目录校验。
+            revision = None
+        else:
+            if revision is None and isinstance(shared, dict):
+                revision = shared.get("revision")
+            if not revision:
+                raise HTTPException(400, "缺少模型目录版本，请重新加载后保存")
         submitted = _coerce_config_numeric_values(submitted, ModelConfig)
         ModelConfig.from_dict(AttributeData(), copy.deepcopy(submitted))
         if catalog_path is not None:

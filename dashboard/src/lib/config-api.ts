@@ -22,6 +22,22 @@ const CONFIG_DATA_CACHE_TTL = 30_000
 export type BotConfigData = Record<string, unknown> & {
   _section_revisions?: Record<string, string>
 }
+export type ModelConfigData = Record<string, unknown> & {
+  api_providers: unknown[]
+  models: unknown[]
+  _shared_catalog: { revision: string }
+  _task_revision: string
+}
+export type ModelSaveResult = Record<string, unknown> &
+  SuccessEnvelope & {
+    catalog_revision: string
+    task_revision: string
+  }
+
+function hasRevision(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
 type BotSaveResult = Record<string, unknown> & {
   revision?: string
   revisions?: Record<string, string>
@@ -64,13 +80,16 @@ function getCachedSchema(key: string, url: string): Promise<ConfigSchema> {
   return request
 }
 
-function getCachedConfigData(key: string, url: string): Promise<Record<string, unknown>> {
+function getCachedConfigData<T extends Record<string, unknown>>(
+  key: 'bot' | 'model',
+  load: () => Promise<T>
+): Promise<T> {
   const cachedRequest = configDataCache.get(key)
   if (cachedRequest && Date.now() - cachedRequest.timestamp < CONFIG_DATA_CACHE_TTL) {
-    return cachedRequest.request
+    return cachedRequest.request as Promise<T>
   }
 
-  const request = fetchConfig(url).catch((error: unknown) => {
+  const request = load().catch((error: unknown) => {
     // 失败后释放缓存，但不能清除过期或失效后已经启动的新请求。
     if (configDataCache.get(key)?.request === request) {
       configDataCache.delete(key)
@@ -128,19 +147,28 @@ export async function getBotConfig(): Promise<BotConfigData> {
 /** Cached config data for lightweight status summaries. */
 export async function getBotConfigCached(refresh = false): Promise<BotConfigData> {
   if (refresh) invalidateConfigDataCache('bot')
-  return getCachedConfigData('bot', `${API_BASE}/bot`)
+  return getCachedConfigData('bot', getBotConfig)
 }
 
 /**
  * 获取模型配置数据
  */
-export async function getModelConfig(): Promise<Record<string, unknown>> {
-  return fetchConfig(`${API_BASE}/model`)
+export async function getModelConfig(): Promise<ModelConfigData> {
+  const config = await fetchConfig(`${API_BASE}/model`)
+  const shared = config._shared_catalog as { revision?: unknown } | undefined
+  if (!hasRevision(shared?.revision) || !hasRevision(config._task_revision)) {
+    throw new ApiError('模型配置缺少目录或分工版本，请重新加载')
+  }
+  if (!Array.isArray(config.models) || !Array.isArray(config.api_providers)) {
+    throw new ApiError('模型或供应商列表格式错误')
+  }
+  return config as ModelConfigData
 }
 
 /** Cached model config data for lightweight status summaries. */
-export async function getModelConfigCached(): Promise<Record<string, unknown>> {
-  return getCachedConfigData('model', `${API_BASE}/model`)
+export async function getModelConfigCached(refresh = false): Promise<ModelConfigData> {
+  if (refresh) invalidateConfigDataCache('model')
+  return getCachedConfigData('model', getModelConfig)
 }
 
 /**
@@ -199,14 +227,18 @@ export async function updateBotConfigRaw(
  */
 export async function updateModelConfig(
   config: Record<string, unknown>,
-  catalogRevision?: string
-): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(`${API_BASE}/model`, {
+  catalogRevision: string
+): Promise<ModelSaveResult> {
+  const result = await backendApi.post<ModelSaveResult>(`${API_BASE}/model`, {
     body: config,
     query: { catalog_revision: catalogRevision },
     errorMessage: '更新配置失败',
   })
+  requireSuccess(result, '更新配置失败')
   invalidateConfigDataCache('model')
+  if (!hasRevision(result.catalog_revision) || !hasRevision(result.task_revision)) {
+    throw new ApiError('保存响应缺少模型目录或分工版本，请重新加载')
+  }
   return result
 }
 
@@ -315,27 +347,6 @@ export async function updateBotConfigSection(
   })
   invalidateConfigDataCache('bot')
   notifyBotConfigUpdated()
-  return result
-}
-
-/**
- * 更新模型配置的指定节
- */
-export async function updateModelConfigSection(
-  sectionName: string,
-  sectionData: unknown,
-  catalogRevision?: string,
-  taskRevision?: string
-): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(
-    `${API_BASE}/model/section/${sectionName}`,
-    {
-      body: sectionData,
-      query: { catalog_revision: catalogRevision, task_revision: taskRevision },
-      errorMessage: '更新配置失败',
-    }
-  )
-  invalidateConfigDataCache('model')
   return result
 }
 

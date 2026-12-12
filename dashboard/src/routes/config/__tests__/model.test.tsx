@@ -57,7 +57,6 @@ vi.mock('@/lib/config-api', () => ({
   getModelConfigVersions: vi.fn(),
   switchModelConfigVersion: vi.fn(),
   updateModelConfig: vi.fn(),
-  updateModelConfigSection: vi.fn(),
   testProviderConnection: vi.fn(),
   testModelCapability: vi.fn(),
   previewSpeech: vi.fn(),
@@ -113,9 +112,9 @@ function makeMockModelConfig(
   }
 }
 
-function useLoadedModelConfig(config: unknown, schema?: unknown) {
-  vi.mocked(configApi.getModelConfigCached).mockResolvedValue(config as never)
-  vi.mocked(configApi.getModelConfig).mockResolvedValue(config as never)
+function useLoadedModelConfig(config: configApi.ModelConfigData, schema?: unknown) {
+  vi.mocked(configApi.getModelConfigCached).mockResolvedValue(config)
+  vi.mocked(configApi.getModelConfig).mockResolvedValue(config)
   if (schema !== undefined) {
     vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schema as never)
   }
@@ -389,8 +388,11 @@ beforeEach(() => {
     baseVersions().active_version as never
   )
   vi.mocked(configApi.deleteModelConfigVersion).mockResolvedValue(undefined as never)
-  vi.mocked(configApi.updateModelConfig).mockResolvedValue(baseConfig() as never)
-  vi.mocked(configApi.updateModelConfigSection).mockResolvedValue(baseConfig() as never)
+  vi.mocked(configApi.updateModelConfig).mockResolvedValue({
+    success: true,
+    catalog_revision: 'catalog-1',
+    task_revision: 'tasks-1',
+  })
   vi.mocked(configApi.testProviderConnection).mockResolvedValue({
     network_ok: true,
     api_key_valid: true,
@@ -788,6 +790,18 @@ describe('ModelConfigPage 特征化', () => {
     expect(window.location.search).toBe('?tab=configuration')
   })
 
+  it('加载失败只显示错误和重试，读取成功后开放编辑', async () => {
+    const user = userEvent.setup()
+    vi.mocked(configApi.getModelConfigCached).mockRejectedValueOnce(new Error('后端超时'))
+    render(<ModelConfigPage />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('后端超时')
+    expect(screen.queryByRole('tab', { name: /^模型库/ })).not.toBeInTheDocument()
+    expect(configApi.updateModelConfig).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '重新加载' }))
+    expect(await screen.findByRole('tab', { name: /^模型库/ })).toBeInTheDocument()
+    expect(configApi.getModelConfigCached).toHaveBeenLastCalledWith(true)
+  })
+
   it('加载未完成时展示加载状态', async () => {
     vi.mocked(configApi.getModelConfigCached).mockImplementation(() => new Promise(() => undefined))
     render(<ModelConfigPage />)
@@ -984,7 +998,6 @@ describe('ModelConfigPage 特征化', () => {
     expect(savedConfig.models[0].name).toBe('renamed-gpt-4')
     expect(savedConfig.model_task_config.replyer.model_list).toEqual(['renamed-gpt-4'])
     expect(savedConfig.model_task_config.embedding.model_list).toEqual(['old-embed-model'])
-    expect(configApi.updateModelConfigSection).not.toHaveBeenCalled()
   })
 
   it('分时价格保存零价、跨午夜和缓存价，回填后可删除所有时段', async () => {
@@ -1143,7 +1156,6 @@ describe('ModelConfigPage 特征化', () => {
     expect(within(reopened).getByLabelText('时段 1 缓存价格')).toHaveValue(0.3)
     expect(within(reopened).queryByLabelText('时段 2 开始时间')).not.toBeInTheDocument()
     expect(configApi.updateModelConfig).not.toHaveBeenCalled()
-    expect(configApi.updateModelConfigSection).not.toHaveBeenCalled()
   })
 
   it('选择左侧厂商后只显示该厂商的模型，选择全部后恢复', async () => {
@@ -1184,7 +1196,7 @@ describe('ModelConfigPage 特征化', () => {
     expect(await screen.findByText('删除提供商会同时移除关联模型')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '确认删除' }))
 
-    // saveProviders 以 manual 上下文整保存：models 已移除 gpt-4
+    // 级联删除一次写入提供商、模型和分工。
     await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalled())
     const savedConfig = vi.mocked(configApi.updateModelConfig).mock.calls.at(-1)?.[0] as {
       models?: { name: string }[]
@@ -1220,6 +1232,7 @@ describe('ModelConfigPage 特征化', () => {
   it('空厂商与空模型时展示侧栏全部入口和双视图空态', async () => {
     const user = userEvent.setup()
     const emptyConfig = {
+      ...baseConfig(),
       models: [],
       api_providers: [],
       model_task_config: {
@@ -1248,6 +1261,7 @@ describe('ModelConfigPage 特征化', () => {
   it('空厂商时禁用添加 LLM 模型入口，编辑缺失提供商的模型时校验必填项', async () => {
     const user = userEvent.setup()
     const incompleteConfig = {
+      ...baseConfig(),
       models: [
         {
           model_type: 'llm',
@@ -1406,11 +1420,12 @@ describe('ModelConfigPage 特征化', () => {
     )
     await waitFor(
       () => {
-        expect(configApi.updateModelConfigSection).toHaveBeenCalledWith(
-          'model_task_config',
-          expect.objectContaining({ replyer: { model_list: [] } }),
-          'catalog-1',
-          'tasks-1'
+        expect(configApi.updateModelConfig).toHaveBeenCalledWith(
+          {
+            model_task_config: expect.objectContaining({ replyer: { model_list: [] } }),
+            _task_revision: 'tasks-1',
+          },
+          'catalog-1'
         )
         expect(screen.queryByText('模型配置需要修正')).not.toBeInTheDocument()
       },
@@ -1558,6 +1573,19 @@ describe('ModelConfigPage 特征化', () => {
     const voiceEditor = await openTaskEditor(user, 'voice', '语音')
     expect(within(voiceEditor).queryByLabelText('最大 Token')).not.toBeInTheDocument()
     expect(within(voiceEditor).getByLabelText('超时')).toBeInTheDocument()
+  })
+
+  it('宽屏类型筛选会清空隐藏模型的勾选', async () => {
+    const user = userEvent.setup()
+    await renderModelPage()
+    await openConfigurationTab(user)
+    await user.click(within(getModelTable()).getAllByRole('checkbox')[0])
+    expect(await screen.findByRole('button', { name: /批量删除 \(1\)/ })).toBeInTheDocument()
+    const filters = within(screen.getByRole('group', { name: '筛选模型' }))
+    await user.click(filters.getByRole('button', { name: '嵌入' }))
+    expect(screen.queryByRole('button', { name: /批量删除 \(1\)/ })).not.toBeInTheDocument()
+    await user.click(filters.getByRole('button', { name: '全部' }))
+    expect(within(getModelTable()).getAllByRole('checkbox')[0]).not.toBeChecked()
   })
 
   it('全选后可批量删除当前页模型', async () => {
@@ -2062,8 +2090,8 @@ describe('ModelConfigPage 特征化', () => {
   it('分工面板可展开进阶任务，空模型列表显示安排入口', async () => {
     const user = userEvent.setup()
     const emptyModelsConfig = {
+      ...baseConfig(),
       models: [],
-      api_providers: baseConfig().api_providers,
       model_task_config: {
         replyer: { model_list: [] },
         embedding: { model_list: [] },

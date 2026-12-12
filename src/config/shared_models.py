@@ -87,6 +87,9 @@ def parse_catalog(content: Optional[bytes]) -> Dict[str, Any]:
     data = tomllib.loads(content.decode("utf-8"))
     if data.get("inner", {}).get("version") != CATALOG_VERSION:
         raise ValueError("共享模型目录版本不支持")
+    # 未添加第一项的 TOML 数组表没有对应的键，读取与分节保存共用同一目录。
+    for section in CATALOG_SECTIONS:
+        data.setdefault(section, [])
     return data
 
 
