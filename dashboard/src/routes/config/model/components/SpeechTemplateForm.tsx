@@ -35,6 +35,11 @@ const asrTemplates: SpeechTemplate[] = [
     label: '硅基流动 SenseVoiceSmall',
     providerId: 'siliconflow',
   },
+  {
+    id: 'mimo-v2.5-asr',
+    label: '小米 MiMo-V2.5-ASR',
+    providerId: 'xiaomi_mimo',
+  },
 ]
 
 const stepVoices = [

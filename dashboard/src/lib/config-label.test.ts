@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 
 import type { FieldSchema } from '@/types/config-schema'
@@ -29,6 +30,11 @@ describe('resolveLocalizedText', () => {
   it.each([
     ['zh', { zh_CN: '中文简体' }, '中文简体'],
     ['zh-CN', { zh: '中文' }, '中文'],
+    ['zh-TW', { zh_TW: '繁體中文', zh_CN: '简体中文' }, '繁體中文'],
+    ['zh-TW', { 'zh-Hant': '正體中文', zh: '简体中文' }, '正體中文'],
+    ['zh-TW', { en: 'English', zh_CN: '简体中文兜底' }, '简体中文兜底'],
+    ['zh-HK', { zh_TW: '繁體中文', zh_CN: '简体中文' }, '繁體中文'],
+    ['zh-Hant', { zh_Hant: '繁體標籤', zh: '简体标签' }, '繁體標籤'],
     ['en', { en_US: 'English US' }, 'English US'],
     ['en-US', { 'en-US': 'English hyphen' }, 'English hyphen'],
     ['ja', { ja_JP: '日本語' }, '日本語'],

@@ -605,4 +605,4 @@ async function run() {
   }
 }
 if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });
-module.exports = { HostFixture };
+module.exports = { HostFixture, launch, connectClient };

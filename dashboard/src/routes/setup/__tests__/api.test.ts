@@ -1,3 +1,4 @@
+// @vitest-environment node
 import i18n from '@/i18n'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 

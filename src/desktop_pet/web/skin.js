@@ -10,7 +10,8 @@
   const previousCtx = previousCanvas.getContext('2d');
   const hitCanvas = document.createElement('canvas');
   const hitCtx = hitCanvas.getContext('2d', {willReadFrequently: true});
-  let hitRects = [];
+  const regionIntervalMs = 100, regionCell = 4;
+  let paintedFrame = null, transitionRects = [];
   const regionCache = new Map();
   let paintedKey = '';
   const transitionDuration = 160;
@@ -109,7 +110,8 @@
     stage.style.setProperty('--pet-top', (24 + c.anchor[1] - c.bubble_anchor[1] + 8) + 'px');
     resizeCanvas();
     hitCanvas.width = c.width; hitCanvas.height = c.height;
-    hitRects = [];
+    paintedFrame = null;
+    transitionRects = [];
     paintedKey = '';
     regionCache.clear();
     canvas.style.width = c.width + 'px'; canvas.style.height = c.height + 'px';
@@ -165,6 +167,10 @@
     regionCache.set(key, rects);
     while (regionCache.size > 256) regionCache.delete(regionCache.keys().next().value);
   }
+  function sampleRegion() {
+    const {width, height} = hitCanvas;
+    return window.petAlphaRegion(hitCtx.getImageData(0, 0, width, height).data, width, height, regionCell);
+  }
   function opaqueRects(frame) {
     const key = `${skin.id}|${frame.file}|${frame.rect.join(',')}`;
     const cached = regionCache.get(key);
@@ -177,9 +183,30 @@
     hitCtx.clearRect(0, 0, c.width, c.height);
     const drawn = Math.min((c.width - 8) / w, (c.height - 12) / h);
     hitCtx.drawImage(images[frame.file], x, y, w, h, (c.width - w * drawn) / 2, c.height - 4 - h * drawn, w * drawn, h * drawn);
-    const rects = window.petAlphaRegion(hitCtx.getImageData(0, 0, c.width, c.height).data, c.width, c.height, 4);
+    const rects = sampleRegion();
     rememberRegion(key, rects);
     return rects;
+  }
+  function hitRegion() {
+    if (!skin || skin.id === 'builtin') return null;
+    if (!paintedFrame) return [];
+    const {frames, index, dx, dy} = paintedFrame;
+    const regions = [opaqueRects(frames[index])];
+    // 原生窗口也按命中区域裁剪。当前帧随时可能结束，从下一帧起覆盖一个完整的刷新间隔。
+    let ahead = 0;
+    for (let i = 1; i < frames.length && ahead <= regionIntervalMs; i++) {
+      const frame = frames[(index + i) % frames.length];
+      if (images[frame.file]) regions.push(opaqueRects(frame));
+      ahead += frame.duration_ms;
+    }
+    const {width, height} = skin.canvas;
+    if (dx || dy) {
+      for (let i = 0; i < regions.length; i++) {
+        regions[i] = regions[i].map(([x, y, w, h]) => [x + dx, y + dy, w, h, 0]);
+      }
+    }
+    if (transitionStarted !== null) regions.push(transitionRects);
+    return window.petAlphaRegion.union(regions, width, height, regionCell);
   }
   function render(now, firstAnimation) {
     if (!skin) return;
@@ -196,6 +223,10 @@
       if (hasFrame) {
         previousCtx.clearRect(0, 0, previousCanvas.width, previousCanvas.height);
         previousCtx.drawImage(canvas, 0, 0);
+        // 淡出画面也需要绘制空间；仅在切换时采样，连续切换不会累积旧轮廓。
+        hitCtx.clearRect(0, 0, hitCanvas.width, hitCanvas.height);
+        hitCtx.drawImage(previousCanvas, 0, 0, hitCanvas.width, hitCanvas.height);
+        transitionRects = sampleRegion();
         transitionStarted = now;
       }
       selected = selection; started = now;
@@ -245,9 +276,7 @@
     ctx.drawImage(images[frame.file], x,y,w,h, (c.width-w*scale)/2,c.height-4-h*scale,w*scale,h*scale);
     ctx.restore();
     hasFrame = true;
-    // 同一精灵帧的不透明区域只采样一次；位移只平移缓存矩形，不再每帧 getImageData。
-    const base = opaqueRects(frame);
-    hitRects = base.map(([left, top, width, height, radius]) => [left + dx, top + dy, width, height, radius]);
+    paintedFrame = {frames, index, dx, dy};
     paintedKey = paintKey;
     window.dispatchEvent(new Event('pet-skin-frame'));
   }
@@ -259,7 +288,8 @@
   window.petSkin = {
     install,
     setLoading,
-    hitRegion() { return skin && skin.id !== 'builtin' ? hitRects : null; },
+    regionIntervalMs,
+    hitRegion,
     cancelInstall() { switching++; setLoading(false); },
     event(event) {
       if (!skin || skin.id === 'builtin' || active) return;

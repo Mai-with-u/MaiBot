@@ -19,6 +19,12 @@ changelog:
     - title: "🤖 核心对话与调度"
       labels:
         - area:maisaka
+        - area:core
+    - title: "🛠️ Agent 与模型/平台接入"
+      labels:
+        - area:agent
+        - area:provider
+        - area:platform
     - title: "🖥️ WebUI 与前端"
       labels:
         - area:webui

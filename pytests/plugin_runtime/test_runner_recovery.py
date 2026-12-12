@@ -706,16 +706,18 @@ async def test_manager_starts_watcher_only_after_runner_load_round(runtime, monk
                 supervisor._runner_process.returncode = 1
             else:
                 await _ready(supervisor, RunnerReadyPayload(loaded_plugins=[_QQ]))
-        await asyncio.wait_for(startup, timeout=1.0)
-
         if load_result == "failed":
+            with pytest.raises(RuntimeError, match="所有插件运行时分组均启动失败"):
+                await asyncio.wait_for(startup, timeout=1.0)
             watcher_start.assert_not_awaited()
             assert not manager._started
+            platform_io.stop.assert_awaited_once()
             assert manager._builtin_supervisor is supervisor
             snapshot = await manager.get_plugin_state_snapshot()
             assert snapshot["statuses"][_QQ] == "failed"
             assert "退出码 1" in snapshot["failure_reasons"][_QQ]
         else:
+            await asyncio.wait_for(startup, timeout=1.0)
             watcher_start.assert_awaited_once()
             assert manager._started
     finally:
@@ -723,3 +725,49 @@ async def test_manager_starts_watcher_only_after_runner_load_round(runtime, monk
             startup.cancel()
         await asyncio.gather(startup, return_exceptions=True)
         await manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_runner_exit_blocks_replacement_until_retry(runtime, monkeypatch):
+    supervisor, boundary = runtime
+    manager = PluginRuntimeManager()
+    manager._builtin_supervisor = supervisor
+    manager._started = True
+    process = supervisor._runner_process
+    wait = AsyncMock(side_effect=TimeoutError())
+    monkeypatch.setattr(process, "wait", wait)
+    monkeypatch.setattr(process, "terminate", Mock())
+    kill = Mock()
+    monkeypatch.setattr(process, "kill", kill)
+    build, start = Mock(), AsyncMock()
+    monkeypatch.setattr(manager, "_resolve_runtime_plugin_dirs", lambda: ([], []))
+    monkeypatch.setattr(manager, "_build_supervisors", build)
+    monkeypatch.setattr(manager, "_start_supervisors", start)
+    monkeypatch.setattr(manager, "_refresh_plugin_config_watch_subscriptions", AsyncMock())
+
+    assert not await manager._restart_supervisors("file_watcher")
+    kill.assert_called_once()
+    assert not boundary.is_connected
+    assert manager._builtin_supervisor is supervisor
+    assert supervisor._runner_process is process
+    build.assert_not_called()
+    start.assert_not_awaited()
+
+    process.returncode = -9
+    assert await manager._restart_supervisors("file_watcher")
+    assert supervisor._runner_process is None
+    build.assert_called_once()
+    start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_stop_failure_still_stops_runner_and_rpc(runtime, monkeypatch):
+    supervisor, boundary = runtime
+    event_stop = AsyncMock(side_effect=[RuntimeError("event dispatcher failed"), None])
+    monkeypatch.setattr(supervisor._event_dispatcher, "stop", event_stop)
+    with pytest.raises(RuntimeError, match="event dispatcher failed"):
+        await supervisor.stop()
+    assert supervisor._runner_process is None
+    assert not boundary.is_connected
+    await supervisor.stop()
+    assert event_stop.await_count == 2

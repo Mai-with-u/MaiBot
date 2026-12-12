@@ -1,0 +1,45 @@
+title: "[问答] "
+body:
+  - type: dropdown
+    id: branch
+    attributes:
+      label: 使用分支
+      options: [main, dev]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 具体版本号或 Git commit
+      description: 源码部署可运行 git rev-parse --short HEAD 获取提交。
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: 部署方式
+      options: [源码与 uv, Docker, PyPI, 一键包, 其他（请在下文说明）]
+    validations:
+      required: true
+  - type: input
+    id: module
+    attributes:
+      label: 涉及模块
+      description: 例如消息适配器、模型配置、WebUI、桌宠或具体插件。
+    validations:
+      required: true
+  - type: textarea
+    id: symptoms
+    attributes:
+      label: 问题现象与已尝试的操作
+      description: 按顺序说明执行的操作、预期结果和实际表现。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 已脱敏的相关日志
+      description: 移除密钥、账号、聊天内容和个人路径。没有相关输出时请注明操作时间和所查日志。
+      render: text
+    validations:
+      required: true

@@ -742,3 +742,66 @@ def test_chat_summary_writeback_metadata_decodes_json_bytes_only():
 
     assert metadata == {"trigger_message_count": 7}
     assert invalid == {}
+
+
+def test_person_fact_parse_fact_items_allows_empty_list_and_surfaces_invalid_diagnostics():
+    assert memory_flow_module.PersonFactWritebackService._parse_fact_items("[]", model_name="m-test") == []
+
+    with pytest.raises(ValueError, match=r"model=m-test"):
+        memory_flow_module.PersonFactWritebackService._parse_fact_items("", model_name="m-test")
+
+    with pytest.raises(ValueError) as non_array_err:
+        memory_flow_module.PersonFactWritebackService._parse_fact_items('{"fact": "不是数组"}', model_name="m-test")
+    assert "model=m-test" in str(non_array_err.value)
+    assert "不是数组" in str(non_array_err.value)
+
+    with pytest.raises(ValueError) as filtered_empty_err:
+        memory_flow_module.PersonFactWritebackService._parse_fact_items(
+            '[{"wrong_key": "缺少fact字段"}, {"fact": "短"}]',
+            model_name="m-test",
+        )
+    assert "model=m-test" in str(filtered_empty_err.value)
+    assert "raw_count=2" in str(filtered_empty_err.value)
+    assert "缺少fact字段" in str(filtered_empty_err.value)
+
+
+@pytest.mark.asyncio
+async def test_person_fact_handle_message_does_not_cache_malformed_non_empty_output(monkeypatch):
+    class FakePerson:
+        person_id = "person-target"
+        person_name = "测试用户"
+        nickname = "测试用户"
+        is_known = True
+
+    class FakeExtractor:
+        async def generate_response(self, prompt: str):
+            del prompt
+            return SimpleNamespace(response='[{"unknown": "ignored"}]', model_name="no-think-flash")
+
+    user_message = SimpleNamespace(
+        message_id="user-1",
+        platform="qq",
+        user_id="10001",
+        processed_plain_text="我喜欢打羽毛球。",
+        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="10001")),
+    )
+
+    service = memory_flow_module.PersonFactWritebackService()
+    service._extractor = FakeExtractor()
+    monkeypatch.setattr(service, "_resolve_target_person", lambda message: FakePerson())
+    monkeypatch.setattr(memory_flow_module, "find_messages", lambda **kwargs: [user_message])
+    monkeypatch.setattr(memory_flow_module, "is_bot_self", lambda platform, user_id: False)
+    monkeypatch.setattr(memory_flow_module, "get_person_id", lambda platform, user_id: "person-target")
+
+    message = SimpleNamespace(
+        processed_plain_text="我记住你喜欢打羽毛球啦，周末可以一起去球馆。",
+        session_id="session-1",
+        reply_to="",
+        timestamp=20.0,
+        session=SimpleNamespace(platform="qq", user_id="bot-1", group_id="", session_id="session-1"),
+    )
+
+    with pytest.raises(ValueError, match=r"model=no-think-flash"):
+        await service._handle_message(message)
+
+    assert len(service._extraction_cache) == 0

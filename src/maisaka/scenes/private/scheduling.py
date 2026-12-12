@@ -10,8 +10,14 @@ logger = get_logger("maisaka_turn_scheduler")
 
 class PrivateTurnScheduler(MessageTurnScheduler):
     def _resume_wait_on_message(self) -> bool:
-        logger.info(f"{self._runtime.log_prefix} 私聊 wait 期间收到新消息，结束等待并进入 Planner")
-        self._runtime._enter_running_state()
+        runtime = self._runtime
+        result = self._evaluate_scene(
+            runtime._get_pending_message_count(),
+            runtime._get_effective_reply_frequency(),
+        )
+        if not result.should_trigger:
+            return False
+        logger.info(f"{runtime.log_prefix} 私聊 wait 期间收到新消息，结束等待并进入 Planner")
         return True
 
     def record_reply(self) -> None:

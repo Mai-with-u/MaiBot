@@ -35,6 +35,7 @@ export const desktopPetStatusQueryOptions = queryOptions({
   queryFn: ({ signal }) => getDesktopPetStatus(signal),
   // 开启时及时更新状态，关闭时降低轮询频率。
   refetchInterval: (query) => (query.state.data?.enabled ? 3_000 : 30_000),
+  refetchIntervalInBackground: false,
   retry: false,
 })
 

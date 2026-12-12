@@ -59,3 +59,41 @@ def test_prepare_still_rejects_prerelease_dashboard_for_stable_release(tmp_path:
     source = _make_source_repo(tmp_path, "1.5.0", "==1.11.0.dev20261206001", "# [1.5.0]\n\n- Stable\n")
     with pytest.raises(ValueError, match="Dashboard 正式版本"):
         release.prepare(source, tmp_path / "out", "1.5.0", allow_prerelease=True)
+
+
+def test_publish_recovery_skips_validation_runs_and_honors_explicit_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    import maibot_release as release
+
+    repo = "Mai-with-u/MaiBot"
+    monkeypatch.setattr(release, "pypi_files", lambda *args: {"wheel": "digest"})
+
+    def gh(args, *, text):
+        if "artifacts?" in args[-1]:
+            return json.dumps(
+                [
+                    {
+                        "artifacts": [
+                            {"name": "maibot-1.2.3", "created_at": str(i), "workflow_run": {"id": i, "head_sha": "abc"}}
+                            for i in (1, 2, 3)
+                        ]
+                    }
+                ]
+            )
+        run_id = args[-1].split("/")[-1]
+        return json.dumps(
+            {
+                "path": ".github/workflows/publish-maibot.yml",
+                "head_repository": {"full_name": repo if run_id != "3" else "fork/MaiBot"},
+                "event": "workflow_dispatch",
+                "display_title": "Publish MaiBot 1.2.3 (validate)"
+                if run_id == "2"
+                else "Publish MaiBot 1.2.3 (publish)",
+            }
+        )
+
+    monkeypatch.setattr(release.subprocess, "check_output", gh)
+    assert release.find_recoverable_run_id(repo, "1.2.3", expected_commit="abc") == "1"
+    assert release.find_recoverable_run_id(repo, "1.2.3", requested_run="1") == "1"
+    for run in ("2", "3"):
+        with pytest.raises(ValueError, match="not a MaiBot publishing run"):
+            release.find_recoverable_run_id(repo, "1.2.3", requested_run=run)

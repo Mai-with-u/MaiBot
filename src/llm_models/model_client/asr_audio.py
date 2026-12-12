@@ -74,3 +74,45 @@ def prepare_deepseek_audio(data: bytes) -> Tuple[str, bytes, str]:
         audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
         audio.writeframes(result.stdout)
     return "audio.wav", output.getvalue(), "audio/wav"
+
+
+def prepare_chat_completions_audio(data: bytes) -> Tuple[str, bytes, str]:
+    """准备 Chat Completions input_audio 协议接受的 WAV 或 MP3 音频。"""
+    extension, _ = detect_audio_format(data)
+    if extension == "wav":
+        return "audio.wav", data, "audio/wav"
+    if extension == "mp3":
+        return "audio.mp3", data, "audio/mp3"
+
+    result = subprocess.run(
+        [
+            get_ffmpeg_exe(),
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "pipe",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:a:0",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ],
+        input=data,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode or not result.stdout:
+        raise ValueError(f"语音解码失败：{result.stderr.decode(errors='replace').strip()}")
+    output = io.BytesIO()
+    with wave.open(output, "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(result.stdout)
+    return "audio.wav", output.getvalue(), "audio/wav"

@@ -2,7 +2,7 @@
 
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Sequence, TypedDict, cast
 
@@ -13,7 +13,7 @@ from rich.console import RenderableType
 
 from src.chat.message_receive.chat_manager import chat_manager
 
-from src.common.data_models.llm_service_data_models import LLMGenerationOptions
+from src.common.data_models.llm_service_data_models import LLMGenerationOptions, LLMResponseResult
 from src.common.data_models.message_component_data_model import AtComponent, ImageComponent
 from src.common.i18n import get_locale
 from src.common.logger import get_logger
@@ -22,8 +22,13 @@ from src.common.utils.utils_config import ChatConfigUtils
 from src.common.utils.system_utils import is_bot_self
 from src.config.config import global_config
 from src.core.tooling import ToolAvailabilityContext, ToolRegistry
-from src.llm_models.model_client.base_client import BaseClient, GenerationAttempt
+from src.llm_models.model_client.base_client import (
+    BaseClient,
+    GenerationAttempt,
+    client_supports_reasoning_continuation,
+)
 from src.llm_models.payload_content.context_item import (
+    AssistantMessageItem,
     CONTEXT_ITEM_SCHEMA_VERSION,
     ContextItem,
     ContextItemBuilder,
@@ -31,6 +36,7 @@ from src.llm_models.payload_content.context_item import (
     FunctionCallOutputItem,
     ModelOutputItem,
     ProviderActivityItem,
+    ReasoningItem,
     RoleType,
     UserMessageItem,
     bind_output_items_to_turn,
@@ -700,6 +706,7 @@ class MaisakaChatLoopService:
         session_id: Optional[str] = None,
         is_group_chat: Optional[bool] = None,
         model_task_name: str = "planner",
+        platform: str = "",
     ) -> None:
         """初始化 Maisaka 对话循环服务。
 
@@ -707,11 +714,13 @@ class MaisakaChatLoopService:
             chat_system_prompt: 可选的系统提示词。
             session_id: 当前会话 ID，用于匹配会话级额外提示。
             is_group_chat: 当前会话是否为群聊。
+            platform: 当前会话所属的平台。
         """
         self._model_task_name = model_task_name.strip() or "planner"
         self._is_group_chat = is_group_chat
         self._scene_prompts = get_prompt_profile(is_group_chat)
         self._session_id = session_id or ""
+        self._platform = platform
         self._bot_platform = ""
         self._bot_platform_nickname = ""
         self._bot_group_cardname = ""
@@ -1040,6 +1049,15 @@ class MaisakaChatLoopService:
             lines.append(notice)
         return (" " if get_locale() == "en-US" else "").join(lines)
 
+    def _should_strip_assistant_messages(self, *, request_kind: str) -> bool:
+        """判断是否在非被动回复 Planner 请求前移除历史纯文本助手分析消息。"""
+
+        return (
+            request_kind == "planner"
+            and global_config.capabilities.strip_assistant_messages
+            and self._get_chat_prompt_name() not in {"planner_passive_group", "planner_passive_private"}
+        )
+
     @defer_context_image_encoding(_select_built_request_items)
     def _build_request_messages(
         self,
@@ -1047,6 +1065,7 @@ class MaisakaChatLoopService:
         *,
         enable_visual_message: bool,
         include_day_boundary_time_messages: bool = False,
+        strip_assistant_messages: bool = False,
         history_sections: Optional[Dict[str, str]] = None,
         deferred_tools_reminder: str = "",
         injected_user_messages: Sequence[str] | None = None,
@@ -1113,6 +1132,19 @@ class MaisakaChatLoopService:
         previous_context_timestamp: datetime | None = None
         deferred_boundary_timestamps: List[datetime] = []
         history_context_items: List[ContextItem] = []
+        tool_turn_ids: set[str] = set()
+        stripped_turn_ids: set[str] = set()
+        if strip_assistant_messages:
+            for msg in selected_history:
+                if not isinstance(msg, ModelOutputContextMessage):
+                    continue
+                turn_id = msg.output_item.meta.logical_turn_id
+                if not turn_id:
+                    continue
+                if isinstance(msg.output_item, FunctionCallItem):
+                    tool_turn_ids.add(turn_id)
+                elif isinstance(msg.output_item, AssistantMessageItem):
+                    stripped_turn_ids.add(turn_id)
         for msg in selected_history:
             context_items = build_context_items_from_history_entry(
                 msg,
@@ -1120,6 +1152,17 @@ class MaisakaChatLoopService:
                 limit_emoji_size=True,
                 max_image_side=IMAGE_QUALITY_MAX_SIDE[global_config.visual.image_quality],
             )
+            if strip_assistant_messages:
+                context_items = [
+                    item
+                    for item in context_items
+                    if not isinstance(item, AssistantMessageItem)
+                    and not (
+                        isinstance(item, ReasoningItem)
+                        and item.meta.logical_turn_id in stripped_turn_ids
+                        and item.meta.logical_turn_id not in tool_turn_ids
+                    )
+                ]
             if not context_items:
                 continue
 
@@ -1207,6 +1250,107 @@ class MaisakaChatLoopService:
                     f"请求上下文中的 function call 缺少前置 user/function output 锚点: call_id={item.tool_call.call_id}"
                 )
 
+    @staticmethod
+    def _is_reasoning_only_planner_response(generation_result: LLMResponseResult) -> bool:
+        """判断 Planner 响应是否仅包含内部推理且未产出任何正文或工具调用。"""
+
+        has_reasoning = any(isinstance(item, ReasoningItem) for item in generation_result.output_items)
+        has_visible_text = bool(get_response_text(generation_result.output_items).strip())
+        has_tool_calls = bool(get_response_tool_calls(generation_result.output_items))
+        return has_reasoning and not has_visible_text and not has_tool_calls
+
+    async def _recover_reasoning_only_planner_response(
+        self,
+        *,
+        llm_chat: Any,
+        request_messages: List[ContextItem],
+        generation_result: LLMResponseResult,
+        generation_options: LLMGenerationOptions,
+        supports_reasoning_continuation: bool,
+    ) -> tuple[LLMResponseResult, List[ContextItem]]:
+        """当 Planner 仅返回推理内容时，执行至多一次同上下文续写或显式行动提示重试。"""
+
+        trace_status = (
+            generation_result.generation_trace.status
+            if generation_result.generation_trace is not None
+            else None
+        )
+        can_continue_in_place = supports_reasoning_continuation and (
+            trace_status is None or trace_status == "completed"
+        )
+        if can_continue_in_place:
+            followup_messages = [*request_messages, *generation_result.output_items]
+            mode = "continuation"
+            followup_purpose = "planner.reasoning_continuation"
+        else:
+            retry_prompt = (
+                "上一轮请求只返回了内部推理内容，未输出任何可用回复或工具调用。"
+                "请立即给出明确决策，并调用相应工具或返回明确动作结果，不要仅输出思考过程。"
+            )
+            followup_messages = [
+                *request_messages,
+                ContextItemBuilder().set_role(RoleType.User).add_text_content(retry_prompt).build(),
+            ]
+            mode = "retry"
+            followup_purpose = "planner.reasoning_retry"
+
+        reasoning_preview = " ".join(get_response_reasoning(generation_result.output_items).split())
+        if len(reasoning_preview) > 200:
+            reasoning_preview = f"{reasoning_preview[:199]}…"
+        model_name = generation_result.model_name.strip() or (generation_options.model_name or "").strip()
+        logger.warning(
+            "Planner 仅返回推理内容，将执行单次恢复: "
+            f"session={self._session_id} mode={mode} model={model_name or 'unknown'} "
+            f"reasoning={reasoning_preview!r}"
+        )
+
+        def followup_context_factory(_client: BaseClient) -> List[ContextItem]:
+            del _client
+            return followup_messages
+
+        followup_options = replace(
+            generation_options,
+            model_name=generation_result.model_name.strip() or generation_options.model_name,
+        )
+        followup_result = await llm_chat.generate_response_with_context(
+            context_factory=followup_context_factory,
+            options=followup_options,
+        )
+        followup_result.prompt_tokens += generation_result.prompt_tokens
+        followup_result.completion_tokens += generation_result.completion_tokens
+        followup_result.total_tokens += generation_result.total_tokens
+        followup_result.prompt_cache_hit_tokens += generation_result.prompt_cache_hit_tokens
+        followup_result.prompt_cache_miss_tokens += generation_result.prompt_cache_miss_tokens
+        followup_result.prompt_cache_reported = (
+            generation_result.prompt_cache_reported or followup_result.prompt_cache_reported
+        )
+        followup_result.generation_attempts = (
+            *(
+                replace(attempt, workflow_purpose="planner.reasoning_initial")
+                for attempt in generation_result.generation_attempts
+            ),
+            *(
+                replace(attempt, workflow_purpose=followup_purpose)
+                for attempt in followup_result.generation_attempts
+            ),
+        )
+
+        has_visible_text = bool(get_response_text(followup_result.output_items).strip())
+        has_tool_calls = bool(get_response_tool_calls(followup_result.output_items))
+        if self._is_reasoning_only_planner_response(followup_result) or (
+            not has_visible_text and not has_tool_calls
+        ):
+            logger.warning(
+                "Planner 单次恢复后仍无有效行动或可见输出: "
+                f"session={self._session_id} mode={mode} model={followup_result.model_name.strip() or model_name or 'unknown'}"
+            )
+        else:
+            logger.info(
+                "Planner 推理恢复成功: "
+                f"session={self._session_id} mode={mode} tool_calls={len(get_response_tool_calls(followup_result.output_items))}"
+            )
+        return followup_result, followup_messages
+
     async def chat_loop_step(
         self,
         chat_history: List[LLMContextMessage],
@@ -1251,6 +1395,7 @@ class MaisakaChatLoopService:
             selected_history,
             enable_visual_message=enable_visual_message,
             include_day_boundary_time_messages=request_kind == "planner",
+            strip_assistant_messages=self._should_strip_assistant_messages(request_kind=request_kind),
             history_sections=history_sections,
             deferred_tools_reminder=deferred_tools_reminder,
             injected_user_messages=injected_user_messages,
@@ -1266,19 +1411,28 @@ class MaisakaChatLoopService:
                 max_image_num=global_config.visual.max_image_num,
             )
 
-        def context_factory(_client: BaseClient) -> List[ContextItem]:
+        supports_reasoning_continuation = False
+
+        def context_factory(client: BaseClient) -> List[ContextItem]:
             """返回当前轮次已经构建好的请求 Context Items。
 
             Args:
-                _client: 当前模型客户端；此处不依赖客户端能力。
+                client: 当前模型客户端，用于判定是否支持同上下文推理续写。
 
             Returns:
                 List[ContextItem]: 已经构建好的 Context Items。
             """
 
-            del _client
+            nonlocal supports_reasoning_continuation
+            supports_reasoning_continuation = client_supports_reasoning_continuation(client)
             return built_messages
 
+        availability_context = ToolAvailabilityContext(
+            session_id=self._session_id,
+            stream_id=self._session_id,
+            is_group_chat=self._is_group_chat,
+            platform=self._platform,
+        )
         all_tools: List[ToolDefinitionInput]
         tool_provider_types: List[str]
         if tool_definitions is not None:
@@ -1286,11 +1440,6 @@ class MaisakaChatLoopService:
             # 由调用方直接给出的定义无法追溯工具来源
             tool_provider_types = [""] * len(all_tools)
         elif self._tool_registry is not None:
-            availability_context = ToolAvailabilityContext(
-                session_id=self._session_id,
-                stream_id=self._session_id,
-                is_group_chat=self._is_group_chat,
-            )
             tool_specs = await self._tool_registry.list_tools(availability_context)
             tool_specs = [
                 spec for spec in tool_specs if spec.provider_name != "maisaka_builtin"
@@ -1299,11 +1448,6 @@ class MaisakaChatLoopService:
             all_tools = [tool_spec.to_llm_definition() for tool_spec in tool_specs]
             tool_provider_types = [tool_spec.provider_type for tool_spec in tool_specs]
         else:
-            availability_context = ToolAvailabilityContext(
-                session_id=self._session_id,
-                stream_id=self._session_id,
-                is_group_chat=self._is_group_chat,
-            )
             builtin_definitions = get_builtin_tools(
                 availability_context, passive_replyer=self._get_chat_prompt_name() in {"planner_passive_group", "planner_passive_private"},
             )
@@ -1350,6 +1494,16 @@ class MaisakaChatLoopService:
                 tool_provider_types = [
                     tool_provider_by_name.get(resolve_tool_definition_name(definition), "")
                     for definition in all_tools
+                ]
+        if all_tools and self._tool_registry is not None:
+            blocked_names = await self._tool_registry.get_blocked_tool_names(availability_context)
+            if blocked_names:
+                all_tools = [
+                    definition for definition in all_tools
+                    if resolve_tool_definition_name(definition) not in blocked_names
+                ]
+                tool_provider_types = [
+                    tool_provider_by_name.get(resolve_tool_definition_name(definition), "") for definition in all_tools
                 ]
         if enable_visual_message:
             built_messages = limit_latest_images_in_messages(
@@ -1418,18 +1572,32 @@ class MaisakaChatLoopService:
             llm_chat = self._get_llm_chat_client(request_kind)
             if private_screen_items and on_private_screen is not None:
                 on_private_screen()
+            generation_options = LLMGenerationOptions(
+                tool_options=all_tools if all_tools else None,
+                response_format=response_format,
+                interrupt_flag=self._interrupt_flag,
+                force_stream_mode=request_kind == "planner" and (
+                    self._is_group_chat is False or global_config.chat.reply_timing.planner_message_steering
+                ),
+            )
             with suppress_request_snapshots() if private_screen_items else nullcontext():
                 generation_result = await llm_chat.generate_response_with_context(
                     context_factory=context_factory,
-                    options=LLMGenerationOptions(
-                        tool_options=all_tools if all_tools else None,
-                        response_format=response_format,
-                        interrupt_flag=self._interrupt_flag,
-                        force_stream_mode=request_kind == "planner" and (
-                            self._is_group_chat is False or global_config.chat.reply_timing.planner_message_steering
-                        ),
-                    ),
+                    options=generation_options,
                 )
+                is_interrupted = self._interrupt_flag is not None and self._interrupt_flag.is_set()
+                if (
+                    request_kind == "planner"
+                    and not is_interrupted
+                    and self._is_reasoning_only_planner_response(generation_result)
+                ):
+                    generation_result, built_messages = await self._recover_reasoning_only_planner_response(
+                        llm_chat=llm_chat,
+                        request_messages=built_messages,
+                        generation_result=generation_result,
+                        generation_options=generation_options,
+                        supports_reasoning_continuation=supports_reasoning_continuation,
+                    )
         private_reply_snapshot = None
         if private_screen_items and generation_result.request_snapshot is not None:
             screen_ids = {item.meta.item_id for item in private_screen_items}

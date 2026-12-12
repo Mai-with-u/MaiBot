@@ -59,6 +59,7 @@ from src.maisaka.utils.tool_record_payload import build_tool_record_payload, nor
 
 from src.maisaka.builtin_tool import (
     build_builtin_tool_handlers as build_split_builtin_tool_handlers,
+    get_blocked_builtin_tools,
     get_builtin_tool_visibility,
     is_builtin_tool_in_action_stage,
 )
@@ -535,7 +536,11 @@ class MaisakaReasoningEngine:
         # Planner 时间从防抖后的输入批次开始，包含上下文准备、模型请求，直到工具选定。
         # 这段时间内的新消息必须先穿过防抖；旧的等待/静默决策不能盖过已就绪的新输入。
         waiting_decision = not response.tool_calls and not (self.passive_replyer_enabled and self._get_planner_content(response))
-        waiting_decision = waiting_decision or any(call.func_name == "wait" for call in response.tool_calls or [])
+        wait_calls = [call for call in response.tool_calls or [] if call.func_name == "wait"]
+        wait_context = self._build_tool_availability_context() if wait_calls else None
+        if wait_calls and "wait" in get_blocked_builtin_tools(wait_context):
+            wait_calls = []
+        waiting_decision = waiting_decision or bool(wait_calls)
         if waiting_decision and self._runtime._has_pending_messages():
             await self._runtime._wait_for_message_quiet_period()
             if self._runtime._has_pending_messages():
@@ -553,7 +558,7 @@ class MaisakaReasoningEngine:
         # 无参数 wait 是终止信号，不是供下一轮参考的工具交互。
         # 在写入整段模型输出和执行同批工具前截断，避免留下孤立调用、
         # 参数错误或与终止意图冲突的正文；监控仍保留本轮 Planner 输出。
-        if any(tool_call.func_name == "wait" and not tool_call.args for tool_call in response.tool_calls or []):
+        if any(not call.args for call in wait_calls) and "wait" not in get_blocked_builtin_tools(wait_context):
             if response.private_screen:
                 state.private_screen_tool_names.append("wait")
             self._end_planner_no_tool_cycle(planner_extra_lines, status_line="状态：已结束本轮思考")
@@ -611,6 +616,14 @@ class MaisakaReasoningEngine:
 
         if self.passive_replyer_enabled:
             logger.warning(f"{self._runtime.log_prefix} Planner 未返回正文或工具调用，不启动回复")
+        else:
+            content_preview = " ".join(planner_content.split())
+            if len(content_preview) > 120:
+                content_preview = f"{content_preview[:119]}…"
+            logger.warning(
+                f"{self._runtime.log_prefix} 本轮 Planner 未返回工具调用: "
+                f"content_preview={content_preview!r}"
+            )
         self._end_planner_no_tool_cycle(
             planner_extra_lines,
             status_line="状态：已结束本轮思考",
@@ -2507,7 +2520,14 @@ class MaisakaReasoningEngine:
                 else:
                     result = await self._runtime._tool_registry.invoke(invocation, execution_context)
             tool_ended_at = time.time()
-            if invocation.tool_name != "wait":
+            is_timed_reply_wait = (
+                result.success
+                and invocation.tool_name == "reply"
+                and not self.passive_replyer_enabled
+                and result.metadata.get("after_reply", "continue") == "wait"
+                and result.metadata.get("wait_seconds") is not None
+            )
+            if not reply_pause and invocation.tool_name != "wait" and not is_timed_reply_wait:
                 self._runtime._reset_consecutive_wait_count(f"tool:{invocation.tool_name}")
             if result.success and invocation.tool_name == "reply" and not self.passive_replyer_enabled:
                 self._turn_has_visible_reply = True

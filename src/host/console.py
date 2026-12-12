@@ -19,6 +19,11 @@ from src.common.ipc import http_connector
 from .supervisor import BotSupervisor
 
 
+def _is_missing_windows_console_error(exc: BaseException) -> bool:
+    """判断异常是否为 Windows 缺少原生控制台屏幕缓冲区导致的终端不可用。"""
+    return any(cls.__name__ == "NoConsoleScreenBufferError" for cls in type(exc).__mro__)
+
+
 class HostConsole:
     def __init__(self, supervisor: BotSupervisor, stopping: asyncio.Event) -> None:
         self.supervisor = supervisor
@@ -111,37 +116,57 @@ class HostConsole:
                 print(f"无法读取 {bot['name']} 的终端输入配置，未启用其输入：{exc}", file=sys.stderr, flush=True)
         if not enabled:
             return
-        session: PromptSession[str] = PromptSession(history=InMemoryHistory())
-        with patch_stdout(raw=True):
-            selector = asyncio.create_task(self._select_default(enabled, session))
-            try:
-                await self.handle("/host-help")
-                while not self.stopping.is_set():
-                    try:
-                        # 补全失败不能把旧 Bot 的聊天名带到新目标；发送仍会报告具体错误。
-                        self._commands = []
-                        if self.bot_id is not None:
-                            try:
-                                self._commands = await asyncio.wait_for(self.request("GET", "/completions"), timeout=3)
-                            except (ClientError, TimeoutError, RuntimeError):
-                                pass
-                        bots = await self.supervisor.statuses()
-                        completer = WordCompleter(
-                            ["/bots", "/use", "/host-help", "exit()", *self._commands,
-                             *[f"/use {bot['name']}" for bot in bots]], sentence=True,
-                        )
-                        text = await session.prompt_async(lambda: self._prompt(session), completer=completer)
-                        if not await self.handle(text):
+        try:
+            session: PromptSession[str] = PromptSession(history=InMemoryHistory())
+        except Exception as exc:
+            if not _is_missing_windows_console_error(exc):
+                raise
+            print(
+                f"未检测到可用的 Windows 控制台缓冲区，已停用宿主交互式终端输入，Bot 继续运行：{exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        try:
+            with patch_stdout(raw=True):
+                selector = asyncio.create_task(self._select_default(enabled, session))
+                try:
+                    await self.handle("/host-help")
+                    while not self.stopping.is_set():
+                        try:
+                            # 补全失败不能把旧 Bot 的聊天名带到新目标；发送仍会报告具体错误。
+                            self._commands = []
+                            if self.bot_id is not None:
+                                try:
+                                    self._commands = await asyncio.wait_for(self.request("GET", "/completions"), timeout=3)
+                                except (ClientError, TimeoutError, RuntimeError):
+                                    pass
+                            bots = await self.supervisor.statuses()
+                            completer = WordCompleter(
+                                ["/bots", "/use", "/host-help", "exit()", *self._commands,
+                                 *[f"/use {bot['name']}" for bot in bots]], sentence=True,
+                            )
+                            text = await session.prompt_async(lambda: self._prompt(session), completer=completer)
+                            if not await self.handle(text):
+                                break
+                        except EOFError:
                             break
-                    except EOFError:
-                        break
-                    except KeyboardInterrupt:
-                        self.stopping.set()
-                        return
-                    except (ClientError, TimeoutError, ValueError, RuntimeError) as exc:
-                        print(f"终端输入失败：{exc}（未自动重发）", file=sys.stderr, flush=True)
-                print("终端输入已关闭，Bot 继续运行。", flush=True)
-            finally:
-                selector.cancel()
-                with suppress(asyncio.CancelledError):
-                    await selector
+                        except KeyboardInterrupt:
+                            self.stopping.set()
+                            return
+                        except (ClientError, TimeoutError, ValueError, RuntimeError) as exc:
+                            print(f"终端输入失败：{exc}（未自动重发）", file=sys.stderr, flush=True)
+                    print("终端输入已关闭，Bot 继续运行。", flush=True)
+                finally:
+                    selector.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await selector
+        except Exception as exc:
+            if not _is_missing_windows_console_error(exc):
+                raise
+            print(
+                f"未检测到可用的 Windows 控制台缓冲区，已停用宿主交互式终端输入，Bot 继续运行：{exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return

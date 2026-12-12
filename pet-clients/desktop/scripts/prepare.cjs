@@ -12,6 +12,7 @@ async function prepare() {
       'sounds/soft-bubbles.wav', 'sounds/wooden-pop.wav', 'sounds/warm-bell.wav', 'sounds/water-drop.wav']
       .map(name => [path.resolve(root, '../../src/desktop_pet/web', name), path.join('pet', name)]),
     ...['login.html', 'login.css', 'login.js'].map(name => [path.join(root, 'renderer', name), path.join('login', name)]),
+    ...['settings.html', 'settings.css', 'settings.js'].map(name => [path.join(root, 'renderer', name), path.join('settings', name)]),
   ];
   for (const [source, name] of files) {
     const target = path.join(output, name);

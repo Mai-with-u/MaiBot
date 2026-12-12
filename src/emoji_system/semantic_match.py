@@ -438,7 +438,15 @@ async def _index_emoji(emoji: MaiEmoji, config_key: Optional[str]) -> None:
             tags = await asyncio.to_thread(get_emoji_tags, emoji.file_hash)
             if tags is None:
                 raw = await emoji_manager.analyze_emoji_image(emoji, "emoji_grouped_tags")
-                tags = validate_llm_json(raw, RecognizedEmojiTags)
+                try:
+                    tags = validate_llm_json(raw, RecognizedEmojiTags)
+                except Exception as exc:
+                    collapsed = " ".join(str(raw or "").split())
+                    preview = f"{collapsed[:200]}..." if len(collapsed) > 200 else collapsed
+                    logger.warning(
+                        f"表情包标签 JSON 解析校验失败: hash={emoji.file_hash}, error={exc}, preview={preview!r}"
+                    )
+                    raise
                 await asyncio.to_thread(save_emoji_tags, emoji.file_hash, tags, overwrite=False)
     if config_key and tags is not None:
         for axis, label in tags.embedding_texts().items():

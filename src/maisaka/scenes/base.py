@@ -1,12 +1,11 @@
 """聊天场景的行为边界；共享引擎只依赖此接口。"""
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Literal, Optional, Sequence, Tuple
 
 from .prompting import ChatPromptProfile
 
 if TYPE_CHECKING:
-    from src.chat.message_receive.chat_manager import BotChatSession
     from src.chat.message_receive.message import SessionMessage
     from src.maisaka.runtime import MaisakaHeartFlowChatting
     from src.maisaka.memory.person_profile import PersonProfileCandidate
@@ -52,9 +51,6 @@ class ChatScene(ABC):
 
     @abstractmethod
     def finish_debounce(self, runtime: "MaisakaHeartFlowChatting", message: "SessionMessage", reason: str) -> str: ...
-
-    @abstractmethod
-    def history_target(self, session: "BotChatSession") -> Dict[str, str]: ...
 
     @abstractmethod
     def allows_focus(self, session_id: str) -> bool: ...

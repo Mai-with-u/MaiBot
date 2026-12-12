@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
@@ -70,7 +71,7 @@ class ExpressionEmbeddingProfile:
     embedding_fingerprint: Dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class IndexedExpression:
     """向量索引中的表达方式记录。"""
 
@@ -495,8 +496,9 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
     if not index_path.exists():
         return None
     try:
-        raw_content = index_path.read_text(encoding="utf-8")
-        payload = json.loads(raw_content)
+        # JSON 接受 CR 和 LF；大索引无需为换行符转换再分配一份文本。
+        with index_path.open(encoding="utf-8", newline="\n") as source:
+            payload = json.load(source)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         logger.error(
             "表达向量索引 JSON 已损坏，将忽略该生成文件并从数据库重建: "
@@ -515,6 +517,8 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
     valid_rows = []
     rejected = 0
     seen = set()
+    # 每份索引内共享重复的元数据；文本和指纹大多唯一，无需放入共享表。
+    shared_strings: Dict[str, str] = {}
     for position, row in enumerate(raw_rows):
         try:
             if not isinstance(row, dict):
@@ -530,6 +534,10 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
             seen.add(expression_id)
             # 旧版以记录位置关联向量；过滤坏记录前固定原位置，防止后续行错配。
             row.setdefault("vector_index", position)
+            for key in ("session_id", "modified_by", "embedding_profile_marker", "embedding_model"):
+                value = row.get(key)
+                if isinstance(value, str):
+                    row[key] = shared_strings.setdefault(value, value)
             valid_rows.append(row)
         except (ValueError, TypeError, OverflowError) as exc:
             rejected += 1
@@ -543,12 +551,38 @@ def _read_and_parse_index_payload(index_path: Path) -> dict[str, Any] | None:
 # 按「路径 + mtime」缓存解析结果。索引 JSON 有 11MB，解析一次约 110ms；而历史
 # 补建扫描、指纹比对等只读流程会反复读取同一份内容，每次重新解析会长时间占用 GIL，
 # 进而阻塞两个事件循环。缓存条目在文件变更时自动失效。
-_index_payload_cache: Dict[Path, tuple[float, dict[str, Any]]] = {}
+_INDEX_PAYLOAD_CACHE_MAX_ENTRIES = 2
+_INDEX_PAYLOAD_CACHE_TTL_SECONDS = 30.0
+_index_payload_cache: OrderedDict[Path, tuple[float, float, dict[str, Any]]] = OrderedDict()
 _index_payload_cache_lock = threading.Lock()
 
 
+def _prune_index_payload_cache_locked(now: float) -> None:
+    """清理过期的表达式索引载荷缓存并保持 LRU 容量上限。"""
+
+    expired_paths = [
+        path
+        for path, (_, cached_at, _) in _index_payload_cache.items()
+        if now - cached_at >= _INDEX_PAYLOAD_CACHE_TTL_SECONDS
+    ]
+    for path in expired_paths:
+        _index_payload_cache.pop(path, None)
+    while len(_index_payload_cache) > _INDEX_PAYLOAD_CACHE_MAX_ENTRIES:
+        _index_payload_cache.popitem(last=False)
+
+
+def clear_index_payload_cache(index_path: Optional[Path] = None) -> None:
+    """清空指定路径或全部表达式索引载荷缓存。"""
+
+    with _index_payload_cache_lock:
+        if index_path is None:
+            _index_payload_cache.clear()
+        else:
+            _index_payload_cache.pop(index_path, None)
+
+
 def _load_index_payload(index_path: Path) -> dict[str, Any] | None:
-    """读取生成索引（带 mtime 缓存）；损坏内容会被明确记录，并交由数据库重建。
+    """读取生成索引（带 mtime、TTL 与 LRU 缓存）；损坏内容会被明确记录，并交由数据库重建。
 
     返回的对象由缓存持有，调用方不得原地修改；需要改写的场景请使用
     ``_load_mutable_index_payload``。
@@ -557,20 +591,28 @@ def _load_index_payload(index_path: Path) -> dict[str, Any] | None:
     try:
         mtime = index_path.stat().st_mtime
     except OSError:
-        # 文件不存在或无法访问，交给非缓存路径给出明确日志。
+        # 文件不存在或无法访问，先清除旧缓存再交给非缓存路径给出明确日志。
+        clear_index_payload_cache(index_path)
         return _read_and_parse_index_payload(index_path)
 
+    now = time.monotonic()
     with _index_payload_cache_lock:
+        _prune_index_payload_cache_locked(now)
         cached = _index_payload_cache.get(index_path)
         if cached is not None and cached[0] == mtime:
-            return cached[1]
+            _index_payload_cache.move_to_end(index_path)
+            return cached[2]
 
     payload = _read_and_parse_index_payload(index_path)
     if payload is None:
+        clear_index_payload_cache(index_path)
         return None
 
+    cached_at = time.monotonic()
     with _index_payload_cache_lock:
-        _index_payload_cache[index_path] = (mtime, payload)
+        _index_payload_cache[index_path] = (mtime, cached_at, payload)
+        _index_payload_cache.move_to_end(index_path)
+        _prune_index_payload_cache_locked(cached_at)
     return payload
 
 

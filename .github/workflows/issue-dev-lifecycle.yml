@@ -1,0 +1,51 @@
+name: Track fixes merged into dev
+
+on:
+  # A merged fork PR may reference issues. Only the base revision supplies the script.
+  pull_request_target: # zizmor: ignore[dangerous-triggers] -- reads merged PR metadata only
+    branches: [dev]
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: issue-dev-fixes-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  track:
+    if: github.repository == 'Mai-with-u/MaiBot' && github.event.pull_request.merged
+    runs-on: ubuntu-24.04
+    env:
+      HAS_PROJECT_TOKEN: ${{ secrets.MAIBOT_PROJECT_TOKEN != '' }}
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/issue_dev_lifecycle.cjs
+          sparse-checkout-cone-mode: false
+      - name: Mark open issues waiting for a release
+        id: mark
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const {markDevFixes} = require('./.github/scripts/issue_dev_lifecycle.cjs');
+            return await markDevFixes({github, context, core});
+      - name: Sync the merged PR and open issues to Projects
+        if: vars.MAIBOT_PROJECT_URL != '' && env.HAS_PROJECT_TOKEN == 'true' && steps.mark.outputs.result != '[]'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PROJECT_URL: ${{ vars.MAIBOT_PROJECT_URL }}
+          ISSUE_STATUS: ${{ vars.MAIBOT_PROJECT_ISSUE_STATUS || 'In Progress' }}
+          PR_STATUS: ${{ vars.MAIBOT_PROJECT_PR_STATUS || 'Done' }}
+          CONTENT_IDS: ${{ steps.mark.outputs.result }}
+        with:
+          github-token: ${{ secrets.MAIBOT_PROJECT_TOKEN }}
+          script: |
+            const {syncProject} = require('./.github/scripts/issue_dev_lifecycle.cjs');
+            await syncProject({graphql: github.graphql, url: process.env.PROJECT_URL,
+              nodes: JSON.parse(process.env.CONTENT_IDS), issueStatus: process.env.ISSUE_STATUS, prStatus: process.env.PR_STATUS});

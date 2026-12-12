@@ -1,0 +1,262 @@
+from datetime import datetime
+from typing import Any, Dict, Optional
+from unittest.mock import Mock
+
+import pytest
+
+from src.chat.message_receive.chat_manager import BotChatSession, chat_manager
+from src.chat.message_receive.message import SessionMessage
+from src.common.data_models.mai_message_data_model import GroupInfo, MessageInfo, UserInfo
+from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
+from src.platform_io import (
+    DeliveryReceipt,
+    DeliveryStatus,
+    DriverDescriptor,
+    DriverKind,
+    PlatformIOManager,
+    RouteBinding,
+    RouteKey,
+)
+from src.platform_io import manager as platform_io_manager_module
+from src.platform_io.drivers.base import PlatformIODriver
+from src.platform_io.drivers.legacy_driver import LegacyPlatformDriver
+from src.services import send_service
+
+
+class _DummyPluginSendDriver(PlatformIODriver):
+    def __init__(
+        self,
+        driver_id: str,
+        *,
+        platform: str = "qq",
+        account_id: Optional[str] = None,
+        scope: Optional[str] = None,
+        plugin_id: str = "demo.adapter",
+    ) -> None:
+        super().__init__(
+            DriverDescriptor(
+                driver_id=driver_id,
+                kind=DriverKind.PLUGIN,
+                platform=platform,
+                account_id=account_id,
+                scope=scope,
+                plugin_id=plugin_id,
+            )
+        )
+        self.sent_messages: list[tuple[SessionMessage, RouteKey]] = []
+
+    async def send_message(
+        self,
+        message: SessionMessage,
+        route_key: RouteKey,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> DeliveryReceipt:
+        del metadata
+        self.sent_messages.append((message, route_key))
+        return DeliveryReceipt(
+            internal_message_id=message.message_id,
+            route_key=route_key,
+            status=DeliveryStatus.SENT,
+            driver_id=self.driver_id,
+            driver_kind=self.descriptor.kind,
+            external_message_id=f"ext-{message.message_id}",
+        )
+
+
+def _build_proactive_group_message(
+    message_id: str = "proactive-1",
+    *,
+    platform: str = "qq",
+    group_id: str = "10001",
+    account_id: Optional[str] = None,
+    scope: Optional[str] = None,
+    session_id: str = "",
+) -> SessionMessage:
+    msg = SessionMessage(message_id=message_id, timestamp=datetime.now(), platform=platform)
+    msg.account_id = account_id
+    msg.scope = scope
+    msg.session_id = session_id
+    msg.message_info = MessageInfo(
+        user_info=UserInfo(user_id="bot", user_nickname="Mai"),
+        group_info=GroupInfo(group_id=group_id, group_name="测试群"),
+        additional_config={},
+    )
+    msg.raw_message = MessageSequence([TextComponent("早安")])
+    msg.processed_plain_text = "早安"
+    return msg
+
+
+@pytest.mark.asyncio
+async def test_proactive_message_without_account_id_routes_to_unique_plugin_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = PlatformIOManager()
+    plugin_driver = _DummyPluginSendDriver(
+        "gateway:napcat:main",
+        platform="qq",
+        account_id="123456",
+        scope="napcat",
+        plugin_id="napcat_adapter",
+    )
+    broker.register_driver(plugin_driver)
+    broker.bind_send_route(
+        RouteBinding(
+            route_key=plugin_driver.descriptor.route_key,
+            driver_id=plugin_driver.driver_id,
+            driver_kind=plugin_driver.descriptor.kind,
+        )
+    )
+    # Even when a legacy fallback driver is present, outbound resolution prefers the unique active plugin gateway.
+    legacy = LegacyPlatformDriver(driver_id="legacy.send.qq", platform="qq", account_id="123456")
+    broker.register_driver(legacy)
+    broker._legacy_send_drivers["qq"] = legacy
+    await broker.start()
+
+    monkeypatch.setattr(chat_manager, "sessions", {})
+
+    msg = _build_proactive_group_message("proactive-single", platform="qq", group_id="90001", account_id=None)
+    resolved_key = broker.resolve_outbound_route_key(msg)
+    assert resolved_key == RouteKey(platform="qq", account_id="123456", scope="napcat")
+    assert msg.account_id == "123456"
+    assert msg.scope == "napcat"
+
+    batch = await broker.send_message(msg, resolved_key)
+    assert batch.has_success
+    assert len(plugin_driver.sent_messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_proactive_message_backfills_account_and_scope_from_existing_chat_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = PlatformIOManager()
+    driver_a = _DummyPluginSendDriver("gateway:qq:a", platform="qq", account_id="bot-a", scope="onebot")
+    driver_b = _DummyPluginSendDriver("gateway:qq:b", platform="qq", account_id="bot-b", scope="official")
+    for drv in (driver_a, driver_b):
+        broker.register_driver(drv)
+        broker.bind_send_route(
+            RouteBinding(
+                route_key=drv.descriptor.route_key,
+                driver_id=drv.driver_id,
+                driver_kind=drv.descriptor.kind,
+            )
+        )
+    await broker.start()
+
+    # Legacy session without account_id alongside real inbound session for the same group owned by bot-b.
+    legacy_session = BotChatSession(session_id="legacy-group", platform="qq", group_id="777888", account_id=None)
+    active_session = BotChatSession(
+        session_id="active-group",
+        platform="qq",
+        group_id="777888",
+        account_id="bot-b",
+        scope="official",
+    )
+    sessions_map: dict[str, Any] = {
+        legacy_session.session_id: legacy_session,
+        active_session.session_id: active_session,
+    }
+    monkeypatch.setattr(send_service._chat_manager, "sessions", sessions_map)
+    monkeypatch.setattr(send_service, "get_platform_io_manager", lambda: broker)
+    monkeypatch.setattr(send_service, "get_bot_account", lambda _platform, account_id: account_id or "")
+
+    built = send_service._build_outbound_session_message(
+        MessageSequence([TextComponent("主动提醒")]),
+        legacy_session.session_id,
+    )
+    assert built is not None
+    assert built.account_id == "bot-b"
+    assert built.scope == "official"
+
+    route_key = broker.resolve_outbound_route_key(built)
+    batch = await broker.send_message(built, route_key)
+    assert batch.has_success
+    assert len(driver_a.sent_messages) == 0
+    assert len(driver_b.sent_messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_proactive_message_refuses_ambiguous_multi_account_platform_with_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = PlatformIOManager()
+    driver_a = _DummyPluginSendDriver("gateway:qq:a", platform="qq", account_id="bot-a", scope="onebot")
+    driver_b = _DummyPluginSendDriver("gateway:qq:b", platform="qq", account_id="bot-b", scope="official")
+    for drv in (driver_a, driver_b):
+        broker.register_driver(drv)
+        broker.bind_send_route(
+            RouteBinding(
+                route_key=drv.descriptor.route_key,
+                driver_id=drv.driver_id,
+                driver_kind=drv.descriptor.kind,
+            )
+        )
+    await broker.start()
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        platform_io_manager_module.logger,
+        "warning",
+        Mock(side_effect=lambda text: warnings.append(str(text))),
+    )
+    monkeypatch.setattr(chat_manager, "sessions", {})
+
+    msg = _build_proactive_group_message("proactive-ambiguous", platform="qq", group_id="555666", account_id=None)
+    resolved_key = broker.resolve_outbound_route_key(msg)
+    assert resolved_key == RouteKey(platform="qq", account_id=None, scope=None)
+
+    batch = await broker.send_message(msg, resolved_key)
+    assert not batch.has_success
+    assert driver_a.sent_messages == []
+    assert driver_b.sent_messages == []
+    assert any("拒绝猜测" in item for item in warnings)
+    assert any("未找到可用发送驱动" in item for item in warnings)
+
+
+@pytest.mark.asyncio
+async def test_resolve_drivers_refuses_ambiguous_multi_route_even_when_legacy_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = PlatformIOManager()
+    driver_a = _DummyPluginSendDriver("gateway:qq:a", platform="qq", account_id="bot-a", scope="onebot")
+    broker.register_driver(driver_a)
+    broker.bind_send_route(
+        RouteBinding(
+            route_key=driver_a.descriptor.route_key,
+            driver_id=driver_a.driver_id,
+            driver_kind=driver_a.descriptor.kind,
+        )
+    )
+    single_route = RouteKey(platform="qq", account_id=None, scope=None)
+    assert broker.resolve_drivers(single_route) == [driver_a]
+
+    driver_b = _DummyPluginSendDriver("gateway:qq:b", platform="qq", account_id="bot-b", scope="official")
+    broker.register_driver(driver_b)
+    broker.bind_send_route(
+        RouteBinding(
+            route_key=driver_b.descriptor.route_key,
+            driver_id=driver_b.driver_id,
+            driver_kind=driver_b.descriptor.kind,
+        )
+    )
+    legacy = LegacyPlatformDriver(driver_id="legacy.send.qq", platform="qq")
+    broker.register_driver(legacy)
+    broker._legacy_send_drivers["qq"] = legacy
+    await broker.start()
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        platform_io_manager_module.logger,
+        "warning",
+        Mock(side_effect=lambda text: warnings.append(str(text))),
+    )
+    monkeypatch.setattr(chat_manager, "sessions", {})
+
+    assert broker.resolve_drivers(single_route) == []
+    msg = _build_proactive_group_message("proactive-multi-legacy", platform="qq", group_id="555666", account_id=None)
+    resolved_key = broker.resolve_outbound_route_key(msg)
+    batch = await broker.send_message(msg, resolved_key)
+    assert not batch.has_success
+    assert driver_a.sent_messages == []
+    assert driver_b.sent_messages == []
+    assert any("拒绝猜测" in item for item in warnings)

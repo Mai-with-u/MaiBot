@@ -8,10 +8,30 @@
 或已经失效的堆节点。
 """
 
-from typing import Dict, List, Tuple
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
 
 import heapq
 import time
+
+
+@dataclass(slots=True)
+class InboundDelivery:
+    """一次分发的提交状态，跨 Hook 重建消息和主循环切换保持不变。"""
+
+    key: Optional[str]
+    consumed: bool = False
+
+
+current_delivery: ContextVar[Optional[InboundDelivery]] = ContextVar("inbound_delivery", default=None)
+
+
+def mark_inbound_consumed() -> None:
+    """消息已入库或命令已交给执行器，之后的失败不能重放整条消息。"""
+    delivery = current_delivery.get()
+    if delivery is not None:
+        delivery.consumed = True
 
 
 class MessageDeduplicator:
@@ -57,6 +77,11 @@ class MessageDeduplicator:
         self._max_entries = max_entries
         self._expire_heap: List[Tuple[float, str]] = []
         self._seen: Dict[str, float] = {}
+
+    def has_seen(self, dedupe_key: str) -> bool:
+        """查询已完成的消息，不提前占用去重窗口。"""
+        self._purge_expired(time.monotonic())
+        return dedupe_key in self._seen
 
     def mark_seen(self, dedupe_key: str) -> bool:
         """标记一条去重键已经出现过。

@@ -39,9 +39,17 @@ class PlannerState:
 
     async def load(self) -> None:
         def read() -> Dict[str, Any]:
-            return read_json(self.path) if self.path.exists() else {
-                "chat_id": self.session_id, "seen": {}, "policy": "", "pending": None,
-            }
+            return (
+                read_json(self.path)
+                if self.path.exists()
+                else {
+                    "chat_id": self.session_id,
+                    "seen": {},
+                    "policy": "",
+                    "pending": None,
+                }
+            )
+
         self.data = await run_sync_work(read)
         if self.data["chat_id"] != self.session_id:
             raise ValueError("外接会话归属不匹配")
@@ -53,6 +61,7 @@ class PlannerState:
         def write() -> None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             write_json(self.path, self.data)
+
         # 取消时必须等原子提交结束，才能释放同一聊天的锁。
         await run_sync_work(write)
 
@@ -79,7 +88,9 @@ def content_keys(items: Sequence[ContextItem], history_item_ids: Sequence[str] =
 
 
 def select_delta(
-    items: Sequence[ContextItem], seen: Dict[str, int], previous_system: Sequence[str] = (),
+    items: Sequence[ContextItem],
+    seen: Dict[str, int],
+    previous_system: Sequence[str] = (),
     history_item_ids: Sequence[str] = (),
     previous_transient: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[ContextItem], Dict[str, int], List[str], Dict[str, int]]:
@@ -108,8 +119,9 @@ def select_delta(
     for item, key in zip(items, plain_keys, strict=True):
         if item.meta.item_id not in stable_ids:
             transient_counts[key] = transient_counts.get(key, 0) + 1
-    system_changed = [key for item, key in zip(items, keys, strict=True)
-                      if isinstance(item, SystemMessageItem)] != list(previous_system)
+    system_changed = [
+        key for item, key in zip(items, keys, strict=True) if isinstance(item, SystemMessageItem)
+    ] != list(previous_system)
     for item, key in zip(items, keys, strict=True):
         counts[key] += 1
         known = seen if item.meta.item_id in stable_ids or previous_transient is None else previous_transient

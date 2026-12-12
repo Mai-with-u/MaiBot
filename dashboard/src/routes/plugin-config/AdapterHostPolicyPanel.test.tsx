@@ -178,10 +178,16 @@ function makeQueryClient() {
   })
 }
 
-function renderPanel(pluginId = 'adapter.qq', queryClient = makeQueryClient()) {
+const TEST_AUTOSAVE_DELAY_MS = 50
+
+function renderPanel(
+  pluginId = 'adapter.qq',
+  queryClient = makeQueryClient(),
+  autosaveDelayMs = TEST_AUTOSAVE_DELAY_MS
+) {
   const view = render(
     <QueryClientProvider client={queryClient}>
-      <AdapterHostPolicyPanel pluginId={pluginId} />
+      <AdapterHostPolicyPanel pluginId={pluginId} autosaveDelayMs={autosaveDelayMs} />
     </QueryClientProvider>
   )
   return { ...view, queryClient }
@@ -190,10 +196,11 @@ function renderPanel(pluginId = 'adapter.qq', queryClient = makeQueryClient()) {
 async function renderReadyPanel(
   pluginId = 'adapter.qq',
   response = makeResponse(pluginId),
-  queryClient = makeQueryClient()
+  queryClient = makeQueryClient(),
+  autosaveDelayMs = TEST_AUTOSAVE_DELAY_MS
 ) {
   vi.mocked(getAdapterHostPolicy).mockResolvedValue(response as never)
-  const view = renderPanel(pluginId, queryClient)
+  const view = renderPanel(pluginId, queryClient, autosaveDelayMs)
   expect(await screen.findByText('群聊规则')).toBeInTheDocument()
   return { ...view, response }
 }
@@ -213,7 +220,12 @@ describe('AdapterHostPolicyPanel', () => {
     vi.mocked(updateAdapterHostPolicy).mockImplementation(async (pluginId, policy) =>
       makeResponse(pluginId, { policy })
     )
-    await renderReadyPanel()
+    await renderReadyPanel(
+      'adapter.qq',
+      makeResponse('adapter.qq'),
+      makeQueryClient(),
+      AUTOSAVE_DELAY_MS
+    )
 
     await user.click(screen.getByRole('button', { name: '添加:输入接收消息的用户 ID' }))
     await user.click(screen.getByRole('button', { name: '分组操作' }))
@@ -327,8 +339,9 @@ describe('AdapterHostPolicyPanel', () => {
   })
 
   it('未做修改时不会触发自动保存，且无手动保存按钮', async () => {
+    expect(AUTOSAVE_DELAY_MS).toBe(2000)
     await renderReadyPanel()
-    await new Promise((resolve) => setTimeout(resolve, AUTOSAVE_DELAY_MS + 200))
+    await new Promise((resolve) => setTimeout(resolve, TEST_AUTOSAVE_DELAY_MS + 50))
     expect(updateAdapterHostPolicy).not.toHaveBeenCalled()
     expect(screen.queryByTestId('host-policy-save-status')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '保存' })).not.toBeInTheDocument()
@@ -336,7 +349,12 @@ describe('AdapterHostPolicyPanel', () => {
 
   it('卸载面板时绕过防抖立即提交未保存更改', async () => {
     const user = userEvent.setup()
-    const { unmount } = await renderReadyPanel()
+    const { unmount } = await renderReadyPanel(
+      'adapter.qq',
+      makeResponse('adapter.qq'),
+      makeQueryClient(),
+      AUTOSAVE_DELAY_MS
+    )
 
     await user.click(screen.getAllByRole('button', { name: '接收所有消息' })[0])
     expect(updateAdapterHostPolicy).not.toHaveBeenCalled()
@@ -518,7 +536,10 @@ describe('AdapterHostPolicyPanel', () => {
 
     rerender(
       <QueryClientProvider client={queryClient}>
-        <AdapterHostPolicyPanel pluginId="adapter.telegram" />
+        <AdapterHostPolicyPanel
+          pluginId="adapter.telegram"
+          autosaveDelayMs={TEST_AUTOSAVE_DELAY_MS}
+        />
       </QueryClientProvider>
     )
 

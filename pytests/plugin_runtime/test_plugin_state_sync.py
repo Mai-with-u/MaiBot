@@ -126,8 +126,10 @@ async def test_explicit_toggle_does_not_depend_on_a_file_event(monkeypatch):
         assert manager._plugin_file_update_lock.locked()
         calls.append("save")
 
-    supervisor = SimpleNamespace(inspect_plugin_config=inspect, get_loaded_plugin_ids=lambda: loaded,
-                                 get_plugin_config_error=lambda plugin_id: "")
+    supervisor = SimpleNamespace(
+        _plugin_dirs=[], inspect_plugin_config=inspect, get_loaded_plugin_ids=lambda: loaded,
+        get_plugin_config_error=lambda plugin_id: "",
+    )
     monkeypatch.setattr(manager, "_get_supervisor_for_plugin", lambda plugin_id: supervisor)
     monkeypatch.setattr(manager, "load_plugin_globally", load)
     async def refresh():

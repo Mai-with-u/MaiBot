@@ -210,12 +210,18 @@ async def graceful_shutdown(main_system: MainSystem | None = None) -> bool:
         from src.common.logger import stop_ws_broadcasts
         from src.chat.heart_flow.heartflow_manager import heartflow_manager
         from src.desktop_pet.service import desktop_pet_service
+        from src.services.expression_vector_service import expression_vector_service
+        from src.services.schedules.service import schedule_service
 
         # 先关闭广播入口，后续关停日志只写文件/终端，不再派生 WebSocket 任务。
         success = (
             await _await_shutdown_step(stop_ws_broadcasts(), timeout=2.0, step_name="停止日志广播") and success
         )
 
+        # 在收发和聊天仍可用时停止领取到期日程，并等待在途文件提交。
+        success = (
+            await _await_shutdown_step(schedule_service.stop(), timeout=5.0, step_name="停止日程调度") and success
+        )
         if main_system is not None and main_system.app is not None:
             success = (
                 await _await_shutdown_step(main_system.app.stop(), timeout=5.0, step_name="停止消息入口") and success
@@ -249,6 +255,10 @@ async def graceful_shutdown(main_system: MainSystem | None = None) -> bool:
 
         success = (
             await _await_shutdown_step(config_manager.stop_file_watcher(), timeout=5.0, step_name="停止配置监听")
+            and success
+        )
+        success = (
+            await _await_shutdown_step(expression_vector_service.stop(), timeout=5.0, step_name="停止表达向量回填")
             and success
         )
         from src.core.event_bus import event_bus

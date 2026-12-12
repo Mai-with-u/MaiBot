@@ -17,7 +17,7 @@ from sqlmodel import col, delete, select
 from src.chat.message_receive.chat_manager import chat_manager as _chat_manager
 from src.chat.replyer.expression_vector_index import expression_vector_index, normalize_text, resolve_project_path
 from src.common.database.database import get_db_session
-from src.common.database.database_model import ChatSession, Expression, Messages, ModifiedBy
+from src.common.database.database_model import ChatSession, Expression, ModifiedBy
 from src.common.logger import get_logger
 from src.common.utils.utils_config import ExpressionConfigUtils
 from src.config.config import global_config
@@ -29,6 +29,19 @@ from src.learners.expression_review_store import (
 )
 from src.services.bot_account_service import get_all_bot_account_pairs
 from src.services.expression_vector_service import expression_vector_service
+from src.webui.services.chat_display_resolver import (
+    batch_latest_message_display_names,
+    batch_latest_message_times,
+    count_rows,
+    latest_message_display_name,
+    load_chat_sessions,
+    nulls_last_order,
+    page_offset,
+    require_known_chat_id,
+    session_route_fields,
+    sharing_group_is_global,
+    unique_session_ids,
+)
 
 logger = get_logger("webui.expression")
 EXCLUDE_IDS_QUERY = Query(None, description="需要排除的表达方式 ID")
@@ -139,7 +152,7 @@ def get_visible_expression_chat_ids(db_session: Any, include_legacy: bool) -> se
 
     visible_ids: set[str] = set()
     accounts = get_configured_platform_accounts()
-    for chat_session in db_session.exec(select(ChatSession).where(col(ChatSession.session_id).in_(chat_ids))).all():
+    for chat_session in load_chat_sessions(list(chat_ids), db_session).values():
         if is_current_account_session(chat_session, accounts):
             visible_ids.add(chat_session.session_id)
     return visible_ids
@@ -325,12 +338,7 @@ class ExpressionReviewLogApproveResponse(BaseModel):
 def require_existing_chat_id(chat_id: Optional[str]) -> str:
     """校验资源归属的聊天流 ID 必须是真实存在的会话。"""
 
-    normalized_chat_id = str(chat_id or "").strip()
-    if not normalized_chat_id:
-        raise HTTPException(status_code=400, detail="缺少聊天流 ID")
-    if _chat_manager.get_existing_session_by_session_id(normalized_chat_id) is None:
-        raise HTTPException(status_code=400, detail=f"聊天流不存在: {normalized_chat_id}")
-    return normalized_chat_id
+    return require_known_chat_id(chat_id, _chat_manager)
 
 
 def require_non_empty_chat_id(chat_id: Optional[str]) -> str:
@@ -345,16 +353,7 @@ def require_non_empty_chat_id(chat_id: Optional[str]) -> str:
 def get_chat_name_from_latest_message(chat_id: str, db_session: Any) -> Optional[str]:
     """从最近消息中解析聊天显示名称。"""
 
-    statement = (
-        select(Messages).where(col(Messages.session_id) == chat_id).order_by(col(Messages.timestamp).desc()).limit(1)
-    )
-    message = db_session.exec(statement).first()
-    if not message:
-        return None
-    if message.group_id:
-        return message.group_name or f"群聊{message.group_id}"
-    private_name = message.user_cardname or message.user_nickname or (f"用户{message.user_id}" if message.user_id else None)
-    return f"{private_name}的私聊" if private_name else None
+    return latest_message_display_name(chat_id, db_session)
 
 
 def get_chat_name_from_session_record(chat_session: ChatSession) -> str:
@@ -397,7 +396,7 @@ def get_chat_name(chat_id: str, db_session: Optional[Any] = None) -> str:
 def resolve_chat_display_names(chat_ids: List[str], db_session: Optional[Any] = None) -> Dict[str, str]:
     """一次解析一批聊天流显示名，避免逐条查最近消息。"""
 
-    unique_ids = list(dict.fromkeys(chat_id for chat_id in chat_ids if chat_id))
+    unique_ids = unique_session_ids(chat_ids)
     resolved: Dict[str, str] = {}
     pending: List[str] = []
     for chat_id in unique_ids:
@@ -412,35 +411,9 @@ def resolve_chat_display_names(chat_ids: List[str], db_session: Optional[Any] = 
             pending.append(chat_id)
 
     if pending and db_session is not None:
-        latest = (
-            select(Messages.session_id, func.max(Messages.timestamp).label("latest_timestamp"))
-            .where(col(Messages.session_id).in_(pending))
-            .group_by(Messages.session_id)
-            .subquery()
-        )
-        statement = select(Messages).join(
-            latest,
-            (col(Messages.session_id) == latest.c.session_id) & (col(Messages.timestamp) == latest.c.latest_timestamp),
-        )
-        still_pending: List[str] = []
-        named: set[str] = set()
-        for message in db_session.exec(statement).all():
-            if message.session_id in named:
-                continue
-            if message.group_id:
-                resolved[message.session_id] = message.group_name or f"群聊{message.group_id}"
-                named.add(message.session_id)
-            else:
-                private_name = message.user_cardname or message.user_nickname or (
-                    f"用户{message.user_id}" if message.user_id else None
-                )
-                if private_name:
-                    resolved[message.session_id] = f"{private_name}的私聊"
-                    named.add(message.session_id)
-        for chat_id in pending:
-            if chat_id not in named:
-                still_pending.append(chat_id)
-        pending = still_pending
+        named = batch_latest_message_display_names(pending, db_session)
+        resolved.update(named)
+        pending = [chat_id for chat_id in pending if chat_id not in named]
 
     for chat_id in pending:
         try:
@@ -605,6 +578,39 @@ def apply_expression_list_review_filter(statement: Any, review_filter: str) -> A
     raise HTTPException(status_code=400, detail=f"不支持的表达方式筛选: {review_filter}")
 
 
+def apply_expression_keyword(statement: Any, search: Optional[str]) -> Any:
+    """按情景或风格做包含匹配。SQLAlchemy contains 已转义 LIKE 通配符。"""
+
+    if not search:
+        return statement
+    return statement.where((col(Expression.situation).contains(search)) | (col(Expression.style).contains(search)))
+
+
+def apply_expression_list_query(
+    statement: Any,
+    *,
+    search: Optional[str],
+    chat_id: Optional[str],
+    chat_ids: Optional[List[str]],
+    include_legacy: bool,
+    visible_chat_ids: set[str],
+    valid_expression_chat_ids: set[str],
+    review_filter: str,
+) -> Any:
+    """表达方式列表与计数共用的搜索、聊天范围和审核筛选。"""
+
+    statement = apply_expression_keyword(statement, search)
+    if chat_id:
+        statement = statement.where(col(Expression.session_id) == chat_id)
+    elif chat_ids:
+        statement = statement.where(col(Expression.session_id).in_(chat_ids))
+    elif not include_legacy:
+        statement = apply_valid_expression_session_scope(statement, visible_chat_ids)
+    else:
+        statement = apply_valid_expression_session_scope(statement, valid_expression_chat_ids)
+    return apply_expression_list_review_filter(statement, review_filter)
+
+
 def get_chat_names_batch(chat_ids: List[str]) -> Dict[str, str]:
     """批量获取聊天名称。
 
@@ -656,13 +662,14 @@ def build_chat_info(
         if chat_names is not None and chat_id in chat_names
         else get_chat_name(chat_id, db_session)
     )
+    platform, account_id, target_id, is_group = session_route_fields(chat_session)
     return ChatInfo(
         chat_id=chat_id,
         chat_name=chat_name,
-        platform=chat_session.platform if chat_session else None,
-        account_id=chat_session.account_id if chat_session else None,
-        target_id=(chat_session.group_id or chat_session.user_id) if chat_session else None,
-        is_group=bool(chat_session and chat_session.group_id),
+        platform=platform,
+        account_id=account_id,
+        target_id=target_id,
+        is_group=is_group,
         is_legacy=is_legacy,
         is_other_account=not is_legacy and not is_current_account_session(chat_session, configured_accounts),
         use_expression=use_expression,
@@ -765,12 +772,7 @@ def get_chat_list(
                         .group_by(col(Expression.session_id))
                     ).all()
                 )
-                chat_sessions_by_id = {
-                    chat_session.session_id: chat_session
-                    for chat_session in session.exec(
-                        select(ChatSession).where(col(ChatSession.session_id).in_(expression_chat_ids))
-                    ).all()
-                }
+                chat_sessions_by_id = load_chat_sessions(list(expression_chat_ids), session)
                 chat_names = resolve_chat_display_names(list(expression_chat_ids), session)
                 for session_id in expression_chat_ids:
                     chat_by_id[session_id] = build_chat_info(
@@ -783,13 +785,7 @@ def get_chat_list(
                     )
 
                 # 聚合每个聊天的最新消息时间，避免逐聊天查询消息历史。
-                latest_message_times = dict(
-                    session.exec(
-                        select(Messages.session_id, func.max(Messages.timestamp))
-                        .where(col(Messages.session_id).in_(chat_by_id))
-                        .group_by(col(Messages.session_id))
-                    ).all()
-                )
+                latest_message_times = batch_latest_message_times(list(chat_by_id), session)
 
         # 有消息的聊天按时间倒序；无消息的聊天排在最后，同一时间按名称稳定排序。
         chat_list = sorted(chat_by_id.values(), key=lambda item: (item.chat_name, item.chat_id))
@@ -858,24 +854,13 @@ def get_expression_groups(
         with get_db_session() as session:
             all_expression_chat_ids = get_visible_expression_chat_ids(session, include_legacy)
             accounts = get_configured_platform_accounts()
-            chat_sessions_by_id = (
-                {
-                    chat_session.session_id: chat_session
-                    for chat_session in session.exec(
-                        select(ChatSession).where(col(ChatSession.session_id).in_(all_expression_chat_ids))
-                    ).all()
-                }
-                if all_expression_chat_ids
-                else {}
-            )
+            chat_sessions_by_id = load_chat_sessions(list(all_expression_chat_ids), session)
             chat_names = resolve_chat_display_names(list(all_expression_chat_ids), session)
             for index, expression_group in enumerate(
                 group for group in list_groups() if group["enabled"] and group["capabilities"].get("expression")
             ):
                 chat_ids = resolved_members(expression_group)
-                is_global = any(
-                    rule == {"platform": "*", "item_id": "*", "rule_type": "all"} for rule in expression_group["rules"]
-                )
+                is_global = sharing_group_is_global(expression_group["rules"])
                 resolved_chat_ids = sorted(all_expression_chat_ids if is_global else chat_ids & all_expression_chat_ids)
                 members = [
                     build_chat_info(
@@ -1278,55 +1263,29 @@ def get_expression_list(
                 if not chat_ids:
                     return ExpressionListResponse(success=True, total=0, page=page, page_size=page_size, data=[])
 
-        statement = select(Expression)
-
-        # 搜索过滤
-        if search:
-            statement = statement.where(
-                (col(Expression.situation).contains(search)) | (col(Expression.style).contains(search))
+        def apply_list_filters(statement: Any) -> Any:
+            return apply_expression_list_query(
+                statement,
+                search=search,
+                chat_id=chat_id,
+                chat_ids=chat_ids,
+                include_legacy=include_legacy,
+                visible_chat_ids=visible_chat_ids,
+                valid_expression_chat_ids=valid_expression_chat_ids,
+                review_filter=review_filter,
             )
 
-        # 聊天ID过滤
-        if chat_id:
-            statement = statement.where(col(Expression.session_id) == chat_id)
-        elif chat_ids:
-            statement = statement.where(col(Expression.session_id).in_(chat_ids))
-        elif not include_legacy:
-            statement = apply_valid_expression_session_scope(statement, visible_chat_ids)
-        else:
-            statement = apply_valid_expression_session_scope(statement, valid_expression_chat_ids)
-
-        statement = apply_expression_list_review_filter(statement, review_filter)
+        statement = apply_list_filters(select(Expression))
 
         # 在分页前按所选时间排序，空时间统一放在最后，并用 ID 保证分页稳定。
         sort_column = col(Expression.create_time) if sort_by.startswith("created") else col(Expression.last_active_time)
         ascending = sort_by.endswith("_asc")
-        statement = statement.order_by(
-            case((sort_column.is_(None), 1), else_=0),
-            sort_column.asc() if ascending else sort_column.desc(),
-            col(Expression.id).asc() if ascending else col(Expression.id).desc(),
-        )
-
-        offset = (page - 1) * page_size
-        statement = statement.offset(offset).limit(page_size)
+        statement = statement.order_by(*nulls_last_order(sort_column, col(Expression.id), ascending=ascending))
+        statement = statement.offset(page_offset(page, page_size)).limit(page_size)
 
         with get_db_session() as session:
             expressions = session.exec(statement).all()
-
-            count_statement = select(Expression.id)
-            if search:
-                count_statement = count_statement.where(
-                    (col(Expression.situation).contains(search)) | (col(Expression.style).contains(search))
-                )
-            if chat_id:
-                count_statement = count_statement.where(col(Expression.session_id) == chat_id)
-            elif chat_ids:
-                count_statement = count_statement.where(col(Expression.session_id).in_(chat_ids))
-            elif not include_legacy:
-                count_statement = apply_valid_expression_session_scope(count_statement, visible_chat_ids)
-            else:
-                count_statement = apply_valid_expression_session_scope(count_statement, valid_expression_chat_ids)
-            count_statement = apply_expression_list_review_filter(count_statement, review_filter)
+            count_statement = apply_list_filters(select(Expression.id))
             total = count_expressions(session, count_statement)
             chat_names = resolve_chat_display_names([expr.session_id or "" for expr in expressions], session)
             data = [expression_to_response(expr, session, chat_names) for expr in expressions]
@@ -1792,7 +1751,26 @@ def apply_review_filter(statement: Any, filter_type: str) -> Any:
 
 def count_expressions(session: Any, statement: Any) -> int:
     """统计表达方式查询结果数量。"""
-    return int(session.exec(select(func.count()).select_from(statement.subquery())).one() or 0)
+    return count_rows(session, statement)
+
+
+def apply_review_list_query(
+    statement: Any,
+    *,
+    filter_type: str,
+    search: Optional[str],
+    chat_id: Optional[str],
+    exclude_ids: Optional[List[int]],
+) -> Any:
+    """审核列表与计数共用的状态、关键词、聊天和排除条件。"""
+
+    statement = apply_review_filter(statement, filter_type)
+    statement = apply_expression_keyword(statement, search)
+    if chat_id:
+        statement = statement.where(col(Expression.session_id) == chat_id)
+    if exclude_ids:
+        statement = statement.where(~col(Expression.id).in_(exclude_ids))
+    return statement
 
 
 @router.get("/review/stats", response_model=ReviewStatsResponse)
@@ -1872,21 +1850,16 @@ def get_review_list(
         ReviewListResponse: 审核列表响应。
     """
     try:
-        statement = apply_review_filter(select(Expression), filter_type)
-        # all 不需要额外过滤
-
-        # 搜索过滤
-        if search:
-            statement = statement.where(
-                (col(Expression.situation).contains(search)) | (col(Expression.style).contains(search))
+        def apply_review_filters(statement: Any) -> Any:
+            return apply_review_list_query(
+                statement,
+                filter_type=filter_type,
+                search=search,
+                chat_id=chat_id,
+                exclude_ids=exclude_ids,
             )
 
-        # 聊天ID过滤
-        if chat_id:
-            statement = statement.where(col(Expression.session_id) == chat_id)
-
-        if exclude_ids:
-            statement = statement.where(~col(Expression.id).in_(exclude_ids))
+        statement = apply_review_filters(select(Expression))
 
         if order != "random":
             # 排序：创建时间倒序
@@ -1896,21 +1869,13 @@ def get_review_list(
             )
 
         with get_db_session() as session:
-            count_statement = apply_review_filter(select(Expression.id), filter_type)
-            if search:
-                count_statement = count_statement.where(
-                    (col(Expression.situation).contains(search)) | (col(Expression.style).contains(search))
-                )
-            if chat_id:
-                count_statement = count_statement.where(col(Expression.session_id) == chat_id)
-            if exclude_ids:
-                count_statement = count_statement.where(~col(Expression.id).in_(exclude_ids))
+            count_statement = apply_review_filters(select(Expression.id))
             total = count_expressions(session, count_statement)
 
             offset = (
                 random.randint(0, max(total - page_size, 0))
                 if order == "random" and total > 0
-                else (page - 1) * page_size
+                else page_offset(page, page_size)
             )
             if order == "random":
                 statement = statement.order_by(col(Expression.id))

@@ -5,9 +5,13 @@ inputs:
   bun-version:
     description: Bun version to install
     required: false
-    default: "1.2.1"
+    default: "1.3.14"
   skip-electron-download:
     description: Set ELECTRON_SKIP_BINARY_DOWNLOAD=1 to skip downloading Electron binaries during web-only checks/builds
+    required: false
+    default: "true"
+  cache:
+    description: Restore dependency caches for development and pull request checks
     required: false
     default: "true"
   install:
@@ -19,29 +23,13 @@ runs:
   using: composite
   steps:
     - name: Setup Bun
-      uses: oven-sh/setup-bun@v2
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       with:
         bun-version: ${{ inputs.bun-version }}
 
-    - name: Configure Bun and Electron cache directories
-      shell: bash
-      env:
-        SKIP_ELECTRON: ${{ inputs.skip-electron-download }}
-      run: |
-        set -euo pipefail
-        BUN_CACHE_DIR="${RUNNER_TEMP}/bun-cache"
-        mkdir -p "$BUN_CACHE_DIR"
-        echo "BUN_INSTALL_CACHE_DIR=${BUN_CACHE_DIR}" >> "$GITHUB_ENV"
-        if [ "$SKIP_ELECTRON" = "true" ]; then
-          echo "ELECTRON_SKIP_BINARY_DOWNLOAD=1" >> "$GITHUB_ENV"
-        else
-          ELECTRON_BUILDER_CACHE_DIR="${RUNNER_TEMP}/electron-builder-cache"
-          mkdir -p "$ELECTRON_BUILDER_CACHE_DIR"
-          echo "ELECTRON_BUILDER_CACHE=${ELECTRON_BUILDER_CACHE_DIR}" >> "$GITHUB_ENV"
-        fi
-
     - name: Cache Bun packages
-      uses: actions/cache@v4
+      if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bun-cache
         key: bun-${{ runner.os }}-${{ inputs.bun-version }}-${{ hashFiles('dashboard/bun.lock') }}
@@ -50,8 +38,8 @@ runs:
           bun-${{ runner.os }}-
 
     - name: Cache Electron and electron-builder binaries
-      if: inputs.skip-electron-download != 'true'
-      uses: actions/cache@v4
+      if: inputs.cache == 'true' && inputs.skip-electron-download != 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         # @electron/get 默认使用各系统标准缓存目录（electron/install.js 与 electron-builder 共用）
         path: |
@@ -66,5 +54,8 @@ runs:
     - name: Install dashboard dependencies
       if: inputs.install == 'true'
       shell: bash
+      env:
+        BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-cache
+        ELECTRON_SKIP_BINARY_DOWNLOAD: ${{ inputs.skip-electron-download == 'true' && '1' || '' }}
       working-directory: dashboard
       run: bash ../.github/scripts/install_dashboard_dependencies.sh

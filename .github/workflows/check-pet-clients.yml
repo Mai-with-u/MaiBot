@@ -1,12 +1,15 @@
 name: Check Pet Clients
 
 on:
+  merge_group:
+    types: [checks_requested]
   pull_request:
     branches:
       - dev
       - main
     paths:
       - "pet-clients/**"
+      - ".github/scripts/ci_summary.py"
       - "src/desktop_pet/web/**"
       - ".github/workflows/check-pet-clients.yml"
   push:
@@ -15,12 +18,13 @@ on:
       - main
     paths:
       - "pet-clients/**"
+      - ".github/scripts/ci_summary.py"
       - "src/desktop_pet/web/**"
       - ".github/workflows/check-pet-clients.yml"
   workflow_dispatch:
 
 concurrency:
-  group: check-pet-clients-${{ github.event.pull_request.number || github.ref }}
+  group: check-pet-clients-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -32,24 +36,25 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: pet-clients/desktop/package-lock.json
 
       - name: Install Rust stable
+        id: rust
         run: |
           rustup toolchain install stable --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup default stable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -61,6 +66,7 @@ jobs:
             pet-desktop-check-${{ runner.os }}-
 
       - name: Install desktop dependencies and prepare web assets
+        id: install
         working-directory: pet-clients/desktop
         run: |
           npm ci
@@ -69,6 +75,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check and test Rust backend
+        id: cargo
         working-directory: pet-clients/desktop/src-tauri
         run: |
           cargo check --locked
@@ -76,16 +83,25 @@ jobs:
           cargo test --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Summarize Desktop pet
+        if: always()
+        env:
+          CI_STEPS: |
+            Rust toolchain|${{ steps.rust.outcome }}
+            Desktop dependencies and web assets|${{ steps.install.outcome }}
+            Cargo check and tests|${{ steps.cargo.outcome }}
+        run: python .github/scripts/ci_summary.py "Desktop pet"
+
   android:
     name: Android Pet (Gradle Debug & Lint)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
@@ -94,12 +110,28 @@ jobs:
             pet-clients/android/**/*.gradle
             pet-clients/android/gradle/wrapper/gradle-wrapper.properties
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: "platforms;android-35 build-tools;35.0.0"
 
-      - name: Run Android debug unit tests, lint, and assembleDebug
+      - name: Test Android
+        id: tests
         working-directory: pet-clients/android
-        run: |
-          chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --console=plain
+        run: bash gradlew :app:testDebugUnitTest --console=plain
+      - name: Lint Android
+        id: lint
+        working-directory: pet-clients/android
+        run: bash gradlew :app:lintDebug --console=plain
+      - name: Assemble debug APK
+        id: build
+        working-directory: pet-clients/android
+        run: bash gradlew :app:assembleDebug --console=plain
+
+      - name: Summarize Android pet
+        if: always()
+        env:
+          CI_STEPS: |
+            Unit tests|${{ steps.tests.outcome }}
+            Android lint|${{ steps.lint.outcome }}
+            Assemble APK|${{ steps.build.outcome }}
+        run: python .github/scripts/ci_summary.py "Android pet" --allow-no-tests --junit "pet-clients/android/app/build/test-results/testDebugUnitTest/*.xml"

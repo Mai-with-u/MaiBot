@@ -20,3 +20,4 @@ files:
     languages_mapping:
       two_letters_code:
         en-US: en
+        zh-TW: zh-TW

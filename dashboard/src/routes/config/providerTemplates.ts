@@ -233,6 +233,14 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
       budgetParam: 'thinking_budget',
     },
   },
+  {
+    id: 'xiaomi_mimo',
+    name: 'Xiaomi MiMo',
+    base_url: 'https://api.xiaomimimo.com/v1',
+    client_type: 'openai',
+    display_name: '小米 MiMo (Xiaomi MiMo)',
+    modelFetcher: { endpoint: '/models', parser: 'openai' },
+  },
 
   // 国际提供商
   {

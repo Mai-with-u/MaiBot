@@ -5,6 +5,7 @@ import pytest
 
 from src.chat.message_receive.bot import chat_bot
 from src.core.local_operator import has_command_permission, has_plugin_management_permission
+from src.platform_io.dedupe import InboundDelivery, current_delivery, mark_inbound_consumed
 from src.plugin_runtime.capabilities import internal_chat
 from src.plugin_runtime.host.authorization import AuthorizationManager
 from src.plugin_runtime.host.capability_service import CapabilityService
@@ -69,6 +70,48 @@ async def test_send_relays_as_owner_marks_plugin_and_syncs_web_chat(monkeypatch)
     assert broadcast_call.kwargs["user_id"] == "owner"
     assert echo["type"] == "user_message" and echo["origin"] == "plugin:author.pet"
     assert echo["message_id"] == info["message_id"] and echo["content"] == "你好"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consumed", [False, True])
+async def test_relay_reports_processing_failure_with_commit_state(monkeypatch, consumed: bool) -> None:
+    async def receive(message: Any) -> None:
+        if consumed:
+            mark_inbound_consumed()
+        raise OSError("模拟接收失败")
+
+    monkeypatch.setattr(chat_bot, "_ensure_started", AsyncMock())
+    monkeypatch.setattr(chat_bot, "receive_message", receive)
+    monkeypatch.setattr(chat_service.chat_manager, "broadcast_to_group", AsyncMock())
+    outer = InboundDelivery("outer")
+    token = current_delivery.set(outer)
+    try:
+        response = await _capabilities(["internal_chat.send"]).handle_capability_request(
+            _request("internal_chat.send", {"text": "你好"})
+        )
+        assert response.error is not None
+        assert response.error["code"] == "E_CAPABILITY_FAILED"
+        assert "模拟接收失败" in response.error["message"]
+        assert ("请勿重复发送" in response.error["message"]) is consumed
+        assert current_delivery.get() is outer and not outer.consumed
+    finally:
+        current_delivery.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_web_chat_reports_processing_failure_and_stops_typing(monkeypatch) -> None:
+    broadcast = AsyncMock()
+    error = AsyncMock()
+    monkeypatch.setattr(chat_bot, "_ensure_started", AsyncMock())
+    monkeypatch.setattr(chat_bot, "receive_message", AsyncMock(side_effect=OSError("写入失败")))
+    monkeypatch.setattr(chat_service.chat_manager, "broadcast_to_group", broadcast)
+    monkeypatch.setattr(chat_service, "send_chat_error", error)
+
+    await chat_service.handle_chat_message("tab", {"content": "测试"}, "人类", "owner", None)
+
+    error.assert_awaited_once()
+    assert "写入失败" in _awaited(error).args[1]
+    assert _awaited(broadcast).args[1] == {"type": "typing", "is_typing": False}
 
 
 @pytest.mark.asyncio

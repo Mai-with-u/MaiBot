@@ -157,6 +157,13 @@ def test_runtime_registers_both_web_capabilities():
 
     capabilities = CapabilityService(AuthorizationManager())
     register_capability_impls(
-        MagicMock(), cast(PluginSupervisor, SimpleNamespace(capability_service=capabilities)),
+        MagicMock(),
+        cast(
+            PluginSupervisor,
+            SimpleNamespace(
+                capability_service=capabilities,
+                manage_builtin_tool_blocks=MagicMock(),
+            ),
+        ),
     )
     assert {"web.search", "web.fetch"} <= set(capabilities.list_capabilities())

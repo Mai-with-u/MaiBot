@@ -385,7 +385,13 @@ export function GenerationAttemptTimeline({
                     </div>
                   )}
 
-                  {requestItemDiff && requestItemDiffCount > 0 && (
+                  {attempt.content_missing && (
+                    <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                      历史多轮调用记录未保存当轮独立的请求与输出快照，以下对比基准已回退为最终结果。
+                    </div>
+                  )}
+
+                  {!attempt.content_missing && requestItemDiff && requestItemDiffCount > 0 && (
                     <Collapsible>
                       <div className="overflow-hidden rounded-md border">
                         <CollapsibleTrigger asChild>

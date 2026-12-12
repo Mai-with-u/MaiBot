@@ -1,10 +1,20 @@
-from typing import Any, Iterator, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import time
 
 from src.common.logger import get_logger
 from src.config.config import global_config
-from src.config.official_configs import PrivateReplyPauseRule, get_active_talk_rule_group
+from src.config.official_configs import (
+    LearningItem,
+    PrivateReplyPauseRule,
+    TalkRulesItem,
+    TargetItem,
+    get_active_talk_rule_group,
+)
+
+if TYPE_CHECKING:
+    from src.chat.message_receive.chat_manager import BotChatSession
+    from src.common.database.database_model import ChatSession
 
 logger = get_logger("config_utils")
 
@@ -35,17 +45,6 @@ class ExpressionConfigUtils:
             config_item.learn,
         )
 
-    @staticmethod
-    def _get_stream_id(platform: str, id_str: str, is_group: bool = False) -> Optional[str]:
-        """
-        根据平台、ID 字符串和是否为群聊解析已存在的聊天流 ID。
-
-        注意：业务模块不应自行计算 session_id，这里只返回已存在的真实聊天流。
-        """
-        chat_type = "group" if is_group else "private"
-        session_ids = ChatConfigUtils.resolve_existing_session_ids(platform, id_str, chat_type)
-        return next(iter(session_ids), None)
-
 
 class JargonConfigUtils:
     @staticmethod
@@ -75,60 +74,6 @@ class JargonConfigUtils:
 
 class ChatConfigUtils:
     @staticmethod
-    def _iter_matching_chat_prompts(session_id: str, is_group_chat: Optional[bool]) -> Iterator[str]:
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
-
-            chat_stream = chat_manager.get_session_by_session_id(session_id)
-        except Exception as e:
-            logger.debug(f"解析额外 Prompt 聊天流失败: session_id={session_id} error={e}")
-            chat_stream = None
-
-        for chat_prompt_item in global_config.chat.reply_style.chat_prompts:
-            if hasattr(chat_prompt_item, "platform"):
-                platform = str(chat_prompt_item.platform or "").strip()
-                item_id = str(chat_prompt_item.item_id or "").strip()
-                rule_type = str(chat_prompt_item.rule_type or "").strip()
-                prompt_content = str(chat_prompt_item.prompt or "").strip()
-            elif isinstance(chat_prompt_item, str):
-                parts = chat_prompt_item.split(":", 3)
-                if len(parts) != 4:
-                    continue
-
-                platform, item_id, rule_type, prompt_content = parts
-                platform = platform.strip()
-                item_id = item_id.strip()
-                rule_type = rule_type.strip()
-                prompt_content = prompt_content.strip()
-            else:
-                continue
-
-            if not platform or not item_id or not prompt_content:
-                continue
-
-            if rule_type == "group":
-                config_is_group = True
-                target_attr = "group_id"
-            elif rule_type == "private":
-                config_is_group = False
-                target_attr = "user_id"
-            else:
-                continue
-
-            if is_group_chat is not None and config_is_group != is_group_chat:
-                continue
-
-            if chat_stream is not None:
-                chat_stream_platform = str(chat_stream.platform or "").strip()
-                chat_stream_target_id = str(getattr(chat_stream, target_attr) or "").strip()
-                if chat_stream_platform == platform and chat_stream_target_id == item_id:
-                    yield prompt_content
-                    continue
-
-            if session_id in ChatConfigUtils.resolve_existing_session_ids(platform, item_id, rule_type):
-                yield prompt_content
-
-    @staticmethod
     def get_chat_prompt_for_chat(session_id: str, is_group_chat: Optional[bool]) -> str:
         """根据聊天流 ID 获取匹配的额外 Prompt，允许同一聊天流配置多条。"""
         prompt_contents = ChatConfigUtils.get_chat_prompts_for_chat(session_id, is_group_chat)
@@ -139,25 +84,43 @@ class ChatConfigUtils:
         return "\n".join(prompt_contents)
 
     @staticmethod
-    def get_chat_prompts_for_chat(session_id: str, is_group_chat: Optional[bool]) -> list[str]:
+    def get_chat_prompts_for_chat(session_id: str, is_group_chat: Optional[bool]) -> List[str]:
         """根据聊天流 ID 获取匹配的额外 Prompt 列表，允许同一聊天流配置多条。"""
-        if not session_id or not global_config.chat.reply_style.chat_prompts:
+        prompts = global_config.chat.reply_style.chat_prompts
+        if not session_id or not prompts:
             return []
 
-        return list(ChatConfigUtils._iter_matching_chat_prompts(session_id, is_group_chat))
+        chat = ChatConfigUtils._get_existing_chat_stream(session_id)
+        if chat is None or (is_group_chat is not None and chat.is_group_session != is_group_chat):
+            return []
+
+        platform = chat.platform.strip()
+        target_id = chat.group_id if chat.is_group_session else chat.user_id
+        if not target_id:
+            return []
+        target_id = target_id.strip()
+        chat_type = "group" if chat.is_group_session else "private"
+        return [
+            content
+            for item in prompts
+            if item.rule_type == chat_type
+            and item.platform.strip() == platform
+            and item.item_id.strip() == target_id
+            and (content := item.prompt.strip())
+        ]
 
     @staticmethod
-    def _target_values(target_item) -> tuple[str, str, str]:
+    def _target_values(
+        target_item: Union[LearningItem, TargetItem, TalkRulesItem, Dict[str, Any]],
+    ) -> Tuple[str, str, str]:
         if isinstance(target_item, dict):
             platform = str(target_item.get("platform") or "").strip()
             item_id = str(target_item.get("item_id") or "").strip()
             rule_type = str(target_item.get("type") or target_item.get("rule_type") or "").strip()
             return platform, item_id, rule_type
 
-        platform = str(target_item.platform or "").strip()
-        item_id = str(target_item.item_id or "").strip()
-        rule_type = str(getattr(target_item, "type", "") or getattr(target_item, "rule_type", "") or "").strip()
-        return platform, item_id, rule_type
+        rule_type = target_item.type if isinstance(target_item, LearningItem) else target_item.rule_type
+        return target_item.platform.strip(), target_item.item_id.strip(), rule_type
 
     @staticmethod
     def _learning_target_values(target_item) -> tuple[str, str, str]:
@@ -193,10 +156,10 @@ class ChatConfigUtils:
         chat_type = ""
         chat_stream = ChatConfigUtils._get_existing_chat_stream(session_id) if session_id else None
         if chat_stream is not None:
-            is_group_chat = bool(chat_stream.is_group_session)
+            is_group_chat = chat_stream.is_group_session
             chat_type = "group" if is_group_chat else "private"
-            chat_platform = str(chat_stream.platform or "").strip()
-            chat_target_id = str((chat_stream.group_id if is_group_chat else chat_stream.user_id) or "").strip()
+            chat_platform = chat_stream.platform.strip()
+            chat_target_id = ((chat_stream.group_id if is_group_chat else chat_stream.user_id) or "").strip()
 
             any_platform_item = None
             platform_default_item = None
@@ -240,179 +203,72 @@ class ChatConfigUtils:
         return platform == "*" or item_id == "*"
 
     @staticmethod
-    def _get_chat_stream(session_id: str):
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
+    def _get_chat_stream(session_id: str) -> Optional["BotChatSession"]:
+        from src.chat.message_receive.chat_manager import chat_manager
 
-            return chat_manager.get_session_by_session_id(session_id)
-        except Exception as e:
-            logger.debug(f"获取聊天流失败: session_id={session_id} error={e}")
-            return None
+        return chat_manager.get_session_by_session_id(session_id)
 
     @staticmethod
-    def _get_existing_chat_stream(session_id: str):
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
+    def _get_existing_chat_stream(session_id: str) -> Optional["BotChatSession"]:
+        from src.chat.message_receive.chat_manager import chat_manager
 
-            return chat_manager.get_existing_session_by_session_id(session_id)
-        except Exception as e:
-            logger.debug(f"获取已存在聊天流失败: session_id={session_id} error={e}")
-            return None
-
-    @staticmethod
-    def _get_stream_id(platform: str, id_str: str, is_group: bool = False) -> Optional[str]:
-        """解析已存在的真实聊天流 ID。
-
-        保留该方法仅为旧调用兼容；不要在新代码中用它生成资源归属 ID。
-        """
-
-        chat_type = "group" if is_group else "private"
-        session_ids = ChatConfigUtils.resolve_existing_session_ids(platform, id_str, chat_type)
-        return next(iter(session_ids), None)
+        return chat_manager.get_existing_session_by_session_id(session_id)
 
     @staticmethod
     def resolve_existing_session_ids(platform: str, item_id: str, rule_type: str) -> set[str]:
         """按配置目标解析系统已知的真实聊天流 ID。"""
 
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
+        from src.chat.message_receive.chat_manager import chat_manager
 
-            return chat_manager.resolve_session_ids_by_target(
-                platform=str(platform or "").strip(),
-                target_id=str(item_id or "").strip(),
-                chat_type=str(rule_type or "").strip(),
-            )
-        except Exception as e:
-            logger.debug(
-                f"解析配置目标真实聊天流失败: platform={platform} item_id={item_id} rule_type={rule_type} error={e}"
-            )
-            return set()
+        return chat_manager.resolve_session_ids_by_target(
+            platform=platform,
+            target_id=item_id,
+            chat_type=rule_type,
+        )
 
     @staticmethod
     def get_target_session_ids_with_wildcards(target_item) -> set[str]:
         """获取配置目标对应的已知真实聊天流 ID，允许 platform/item_id 使用 * 通配。"""
+        from src.chat.message_receive.chat_manager import chat_manager
+
         platform, item_id, rule_type = ChatConfigUtils._target_values(target_item)
-        if not platform or not item_id:
-            return set()
-
-        if not ChatConfigUtils.is_wildcard_target(target_item):
-            return ChatConfigUtils.get_target_session_ids(target_item)
-
-        if rule_type == "group":
-            target_attr = "group_id"
-        elif rule_type == "private":
-            target_attr = "user_id"
-        else:
-            return set()
-
-        matched_session_ids: set[str] = set()
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
-
-            for chat_stream in chat_manager.sessions.values():
-                chat_stream_platform = str(chat_stream.platform or "").strip()
-                chat_stream_target_id = str(getattr(chat_stream, target_attr) or "").strip()
-                if not chat_stream_target_id:
-                    continue
-                if (platform == "*" or chat_stream_platform == platform) and (
-                    item_id == "*" or chat_stream_target_id == item_id
-                ):
-                    matched_session_ids.add(chat_stream.session_id)
-        except Exception as e:
-            logger.debug(f"解析通配配置内存聊天流失败: platform={platform} item_id={item_id} error={e}")
-
-        try:
-            from sqlmodel import select
-
-            from src.common.database.database import get_db_session
-            from src.common.database.database_model import ChatSession
-
-            with get_db_session() as session:
-                statement = select(ChatSession)
-                if platform != "*":
-                    statement = statement.where(ChatSession.platform == platform)
-                if item_id != "*":
-                    statement = statement.where(getattr(ChatSession, target_attr) == item_id)
-                for chat_session in session.exec(statement).all():
-                    target_id = str(getattr(chat_session, target_attr) or "").strip()
-                    if not target_id:
-                        continue
-                    matched_session_ids.add(chat_session.session_id)
-        except Exception as e:
-            logger.debug(f"解析通配配置数据库聊天流失败: platform={platform} item_id={item_id} error={e}")
-
-        return matched_session_ids
+        return chat_manager.resolve_session_ids_by_rule(platform=platform, target_id=item_id, chat_type=rule_type)
 
     @staticmethod
-    def target_matches_session(target_item, session_id: str, is_group_chat: Optional[bool] = None) -> bool:
-        """判断 platform/item_id/rule_type 配置目标是否命中当前聊天流。"""
-        if not session_id:
-            return False
-
+    def target_matches_session(
+        target_item: TargetItem, session_id: str, is_group_chat: Optional[bool] = None, *, allow_wildcards: bool = False
+    ) -> bool:
+        """判断配置目标是否命中当前聊天流，通配规则只匹配已加载的会话。"""
         platform, item_id, rule_type = ChatConfigUtils._target_values(target_item)
-        if not platform or not item_id:
+        if not session_id or not platform or not item_id or rule_type not in {"group", "private"}:
             return False
 
-        if rule_type == "group":
-            config_is_group = True
-            target_attr = "group_id"
-        elif rule_type == "private":
-            config_is_group = False
-            target_attr = "user_id"
-        else:
+        is_group = rule_type == "group"
+        if is_group_chat is not None and is_group_chat != is_group:
             return False
 
-        if is_group_chat is not None and config_is_group != is_group_chat:
+        wildcard = allow_wildcards and (platform == "*" or item_id == "*")
+        chat = (
+            ChatConfigUtils._get_chat_stream(session_id)
+            if wildcard
+            else ChatConfigUtils._get_existing_chat_stream(session_id)
+        )
+        if chat is None or chat.is_group_session != is_group:
             return False
 
-        chat_stream = ChatConfigUtils._get_chat_stream(session_id)
-        if chat_stream is not None:
-            chat_stream_platform = str(chat_stream.platform or "").strip()
-            chat_stream_target_id = str(getattr(chat_stream, target_attr) or "").strip()
-            return chat_stream_platform == platform and chat_stream_target_id == item_id
-
-        return session_id in ChatConfigUtils.resolve_existing_session_ids(platform, item_id, rule_type)
+        target_id = chat.group_id if is_group else chat.user_id
+        if not target_id:
+            return False
+        return (platform == chat.platform.strip() or (allow_wildcards and platform == "*")) and (
+            item_id == target_id.strip() or (allow_wildcards and item_id == "*")
+        )
 
     @staticmethod
     def target_matches_session_with_wildcards(
-        target_item,
-        session_id: str,
-        is_group_chat: Optional[bool] = None,
+        target_item: TargetItem, session_id: str, is_group_chat: Optional[bool] = None
     ) -> bool:
         """判断配置目标是否命中当前聊天流，允许 platform/item_id 使用 * 通配。"""
-        if not session_id:
-            return False
-
-        platform, item_id, rule_type = ChatConfigUtils._target_values(target_item)
-        if not platform or not item_id:
-            return False
-
-        if rule_type == "group":
-            config_is_group = True
-            target_attr = "group_id"
-        elif rule_type == "private":
-            config_is_group = False
-            target_attr = "user_id"
-        else:
-            return False
-
-        if is_group_chat is not None and config_is_group != is_group_chat:
-            return False
-
-        chat_stream = ChatConfigUtils._get_chat_stream(session_id)
-        if chat_stream is None:
-            if ChatConfigUtils.is_wildcard_target(target_item):
-                return False
-            return ChatConfigUtils.target_matches_session(target_item, session_id, is_group_chat)
-
-        chat_stream_platform = str(chat_stream.platform or "").strip()
-        chat_stream_target_id = str(getattr(chat_stream, target_attr) or "").strip()
-        if not chat_stream_target_id:
-            return False
-
-        platform_matches = platform == "*" or chat_stream_platform == platform
-        item_matches = item_id == "*" or chat_stream_target_id == item_id
-        return platform_matches and item_matches
+        return ChatConfigUtils.target_matches_session(target_item, session_id, is_group_chat, allow_wildcards=True)
 
     @staticmethod
     def get_target_session_ids(target_item) -> set[str]:
@@ -422,22 +278,6 @@ class ChatConfigUtils:
             return set()
 
         return ChatConfigUtils.resolve_existing_session_ids(platform, item_id, rule_type)
-
-    @staticmethod
-    def _resolve_is_group_chat(session_id: Optional[str]) -> Optional[bool]:
-        if not session_id:
-            return None
-
-        try:
-            from src.chat.message_receive.chat_manager import chat_manager
-
-            chat_stream = chat_manager.get_session_by_session_id(session_id)
-        except Exception as e:
-            logger.debug(f"解析聊天流类型失败: session_id={session_id} error={e}")
-            return None
-        if chat_stream is None:
-            return None
-        return bool(chat_stream.is_group_session)
 
     @staticmethod
     def find_private_reply_pause_rule(session_id: Optional[str]) -> Optional[PrivateReplyPauseRule]:
@@ -464,25 +304,23 @@ class ChatConfigUtils:
 
     @staticmethod
     def get_talk_value(session_id: Optional[str], is_group_chat: Optional[bool] = None) -> float:
-        if is_group_chat is None:
-            is_group_chat = ChatConfigUtils._resolve_is_group_chat(session_id)
-
-        if is_group_chat is False:
-            return 0.0 if ChatConfigUtils.is_private_reply_paused(session_id) else 1.0
-
         reply_timing = global_config.chat.reply_timing
         result = reply_timing.talk_value
         rules = get_active_talk_rule_group(reply_timing.talk_rule_groups).rules
-        if not rules:
+        if is_group_chat and not rules:
             return result
+
+        chat = ChatConfigUtils._get_existing_chat_stream(session_id) if session_id else None
+        if is_group_chat is False or (is_group_chat is None and chat is not None and not chat.is_group_session):
+            return 0.0 if ChatConfigUtils.is_private_reply_paused(session_id) else 1.0
         local_time = time.localtime()
         now_min = local_time.tm_hour * 60 + local_time.tm_min
 
         matched_rules = []
         for rule in rules:
-            if not rule.enabled or rule.rule_type != "group":
+            if not rule.enabled:
                 continue
-            target_priority = ChatConfigUtils._talk_rule_target_priority(rule, session_id, is_group_chat)
+            target_priority = ChatConfigUtils._talk_rule_target_priority(rule, session_id, chat)
             if target_priority is None:
                 continue
             matched_rules.append((rule, target_priority))
@@ -493,40 +331,26 @@ class ChatConfigUtils:
         return result  # 如果没有任何规则生效，返回默认值
 
     @staticmethod
-    def _talk_rule_target_priority(rule, session_id: Optional[str], is_group_chat: Optional[bool]) -> Optional[int]:
-        platform, item_id, rule_type = ChatConfigUtils._target_values(rule)
-        if rule_type == "group":
-            config_is_group = True
-            target_attr = "group_id"
-        elif rule_type == "private":
-            config_is_group = False
-            target_attr = "user_id"
-        else:
+    def _talk_rule_target_priority(
+        rule: TalkRulesItem, session_id: Optional[str], chat: Optional[Union["BotChatSession", "ChatSession"]]
+    ) -> Optional[int]:
+        if rule.rule_type != "group":
             return None
-
-        if is_group_chat is not None and config_is_group != is_group_chat:
-            return None
-
+        platform = rule.platform.strip()
+        item_id = rule.item_id.strip()
         if not platform and not item_id:
             return 1
 
         has_wildcard = platform == "*" or item_id == "*"
         if not session_id:
-            if has_wildcard and (platform in {"", "*"} and item_id in {"", "*"}):
+            if has_wildcard and platform in {"", "*"} and item_id in {"", "*"}:
                 return 4
             return None
-
-        chat_stream = ChatConfigUtils._get_chat_stream(session_id)
-        if chat_stream is None:
-            if platform and item_id and not has_wildcard:
-                return 5 if ChatConfigUtils.target_matches_session(rule, session_id, is_group_chat) else None
+        if chat is None or not chat.group_id:
             return None
 
-        chat_stream_platform = str(chat_stream.platform or "").strip()
-        chat_stream_target_id = str(getattr(chat_stream, target_attr) or "").strip()
-        if not chat_stream_target_id:
-            return None
-
+        chat_stream_platform = chat.platform.strip()
+        chat_stream_target_id = chat.group_id.strip()
         platform_matches = not platform or platform == "*" or chat_stream_platform == platform
         item_matches = not item_id or item_id == "*" or chat_stream_target_id == item_id
         if not platform_matches or not item_matches:
@@ -537,20 +361,6 @@ class ChatConfigUtils:
         if has_wildcard:
             return 4
         return 3
-
-    @staticmethod
-    def _get_rule_time(rule) -> str:
-        if isinstance(rule, dict):
-            return str(rule.get("time") or "").strip()
-        return str(rule.time or "").strip()
-
-    @staticmethod
-    def _get_rule_value(rule) -> float:
-        value = rule.get("value") if isinstance(rule, dict) else rule.value
-        try:
-            return float(cast(Any, value))
-        except (TypeError, ValueError):
-            return 0.0
 
     @staticmethod
     def _talk_rule_time_priority(rule_time: str, now_min: int) -> Optional[int]:
@@ -568,19 +378,19 @@ class ChatConfigUtils:
         return 2 if now_min >= start_min or now_min <= end_min else None
 
     @staticmethod
-    def _select_talk_rule_value(rules: list[tuple[Any, int]], now_min: int) -> Optional[float]:
+    def _select_talk_rule_value(rules: List[Tuple[TalkRulesItem, int]], now_min: int) -> Optional[float]:
         selected_priority = (0, 0)
         selected_value: Optional[float] = None
 
         for rule, target_priority in rules:
-            time_priority = ChatConfigUtils._talk_rule_time_priority(ChatConfigUtils._get_rule_time(rule), now_min)
+            time_priority = ChatConfigUtils._talk_rule_time_priority(rule.time.strip(), now_min)
             if time_priority is None:
                 continue
             priority = (target_priority, time_priority)
             if priority <= selected_priority:
                 continue
             selected_priority = priority
-            selected_value = ChatConfigUtils._get_rule_value(rule)
+            selected_value = rule.value
 
         return selected_value
 
@@ -592,7 +402,7 @@ class ChatConfigUtils:
             sh, sm = [int(x) for x in start_str.split(":")]
             eh, em = [int(x) for x in end_str.split(":")]
             return sh * 60 + sm, eh * 60 + em
-        except Exception:
+        except ValueError:
             return None
 
 

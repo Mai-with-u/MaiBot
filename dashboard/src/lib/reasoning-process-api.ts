@@ -153,6 +153,7 @@ export type GenerationAttemptSnapshot = {
   wire_request: unknown
   wire_response: unknown
   output_items: ContextItemSnapshot[]
+  content_missing?: boolean
   trace?: GenerationTraceSnapshot | null
   error?: {
     type?: string

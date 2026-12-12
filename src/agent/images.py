@@ -15,7 +15,9 @@ if TYPE_CHECKING:
 
 
 async def resolve_images(
-    service: "AgentService", caller: str, references: Sequence[str],
+    service: "AgentService",
+    caller: str,
+    references: Sequence[str],
 ) -> Tuple[List[ImageComponent], List[Dict[str, str]]]:
     if isinstance(references, str) or not all(isinstance(ref, str) and ref for ref in references):
         raise ValueError("images 必须是非空图片引用组成的列表")
@@ -55,7 +57,9 @@ async def resolve_images(
                 attachments.append(attachment)
             continue
         elif caller == service.agent_id and re.fullmatch(r"[a-f0-9]{64}", reference):
-            matches = await asyncio.to_thread(lambda reference=reference: list((workspace / "relay_images").glob(reference + ".*")))
+            matches = await asyncio.to_thread(
+                lambda reference=reference: list((workspace / "relay_images").glob(reference + ".*"))
+            )
             if len(matches) != 1:
                 raise ValueError(f"没有唯一的工作区图片：{reference}")
             data = await asyncio.to_thread(matches[0].read_bytes)

@@ -1,7 +1,8 @@
 name: Sync Releases to CNB
 
 on:
-  workflow_run:
+  # The completion event wakes the mirror. Both scripts come from main and read published refs/releases.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: ['Build Pet Clients (Manual)', 'Publish MaiBot']
     types: [completed]
   release:
@@ -22,13 +23,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
+          package-manager-cache: false
       - name: Verify release synchronization
         run: node --test .github/scripts/sync_cnb_releases.test.cjs
       - name: Synchronize source refs first
@@ -46,7 +48,7 @@ jobs:
         run: node .github/scripts/sync_cnb_releases.cjs
       - name: Upload synchronization report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cnb-release-sync-status
           path: cnb-sync-output/releases.json

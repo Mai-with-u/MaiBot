@@ -27,7 +27,9 @@ from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
 from src.plugin_runtime.transport.base import Connection, TransportServer
 
 
-def _session_with_image(binary_data: bytes, binary_hash: str = "cleared-image-hash") -> tuple[SessionMessage, ImageComponent]:
+def _session_with_image(
+    binary_data: bytes, binary_hash: str = "cleared-image-hash"
+) -> tuple[SessionMessage, ImageComponent]:
     component = ImageComponent(binary_hash=binary_hash, content="[图片：猫]", binary_data=binary_data)
     message = SessionMessage(message_id="msg-1", timestamp=datetime(2026, 1, 1), platform="qq")
     message.message_info = MessageInfo(user_info=UserInfo(user_id="user-1", user_nickname="用户"))
@@ -137,7 +139,8 @@ async def test_send_request_cancellation_clears_pending() -> None:
     server = RPCServer(transport=cast(TransportServer, SimpleNamespace()), host_version="1.0.0")
     server._connection = cast(Optional[Connection], SimpleNamespace(is_closed=False))
 
-    async def _enqueue(_conn: object, _data: bytes) -> None:
+    async def _enqueue(_conn: object, _data: bytes, *, deadline: Optional[float] = None) -> None:
+        _ = deadline
         return None
 
     server._enqueue_send = _enqueue  # type: ignore[method-assign]
