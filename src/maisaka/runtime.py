@@ -345,16 +345,12 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         if self._chat_history or self.message_cache:
             return
 
-        try:
-            recent_messages = await asyncio.to_thread(
-                find_messages,
-                session_id=self.session_id,
-                limit=self._get_context_restore_limit(),
-                limit_mode="latest",
-            )
-        except Exception as exc:
-            logger.warning(f"{self.log_prefix} 恢复最近上下文失败: {exc}", exc_info=True)
-            return
+        recent_messages = await asyncio.to_thread(
+            find_messages,
+            session_id=self.session_id,
+            limit=self._get_context_restore_limit(),
+            limit_mode="latest",
+        )
 
         recent_messages = select_messages_after_latest_clear_marker(recent_messages)
         restored_user_messages: list[SessionMessage] = []
@@ -402,10 +398,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     async def restore_proactive_user_context(self) -> int:
         """主动回合前确保上下文含有可回复的真实用户消息。
 
-        主动任务触发于长期静默的聊天流，运行时历史中可能没有任何带
-        msg_id 的用户消息，回复执行链路会因缺少引用
-        目标而无法发言。此处复用启动恢复的取数与转换链路，从消息库
-        回填最近的用户消息作为可引用目标。返回本次回填的消息条数。
+        长期静默的聊天流可能缺少带消息 ID 的用户消息，导致回复时没有引用目标。
+        只按当前会话 ID 恢复历史，迁移后的消息归属以消息库为准。返回本次回填的条数。
         """
 
         if any(
@@ -414,30 +408,13 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         ):
             return 0
 
-        try:
-            recent_messages = await asyncio.to_thread(
-                find_messages,
-                session_id=self.session_id,
-                limit=self._get_context_restore_limit(),
-                limit_mode="latest",
-                filter_bot=True,
-            )
-            # 会话流发生分裂迁移时，历史消息仍挂在旧 session_id 下，
-            # 此时按平台目标（群号或用户号）回退查询，保证仍能取到历史。
-            if not recent_messages:
-                history_target = self.scene.history_target(self.chat_stream)
-                recent_messages = await asyncio.to_thread(
-                    find_messages,
-                    platform=history_target.get("platform"),
-                    group_id=history_target.get("group_id"),
-                    user_id=history_target.get("user_id"),
-                    limit=self._get_context_restore_limit(),
-                    limit_mode="latest",
-                    filter_bot=True,
-                )
-        except Exception as exc:
-            logger.warning(f"{self.log_prefix} 主动回合回填用户消息失败: {exc}", exc_info=True)
-            return 0
+        recent_messages = await asyncio.to_thread(
+            find_messages,
+            session_id=self.session_id,
+            limit=self._get_context_restore_limit(),
+            limit_mode="latest",
+            filter_bot=True,
+        )
 
         recent_messages = select_messages_after_latest_clear_marker(recent_messages)
         existing_message_ids = {
