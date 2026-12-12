@@ -6,6 +6,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { DraftNumberInput } from '@/components/ui/draft-number-input'
 import { Input } from '@/components/ui/input'
 import { KeyValueEditor } from '@/components/ui/key-value-editor'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -60,29 +61,34 @@ interface MCPAuthorization {
 }
 
 interface MCPServerConfig {
-  [key: string]: unknown
   name: string
   enabled: boolean
   transport: MCPTransport
   command: string
   args: string[]
-  env: Record<string, string>
+  env: Record<string, unknown>
   url: string
-  headers: Record<string, string>
+  headers: Record<string, unknown>
   http_timeout_seconds: number
   read_timeout_seconds: number
   authorization: MCPAuthorization
 }
 
-type MCPServerDraft = MCPServerConfig & { _uuid: string }
-type MCPSection = ConfigSectionData & { servers: MCPServerDraft[] }
+type MCPServerDraft = Partial<Omit<MCPServerConfig, 'authorization'>> & {
+  _uuid: string
+  authorization?: Partial<MCPAuthorization>
+}
+type MCPSection = ConfigSectionData & {
+  servers: MCPServerDraft[]
+  client?: { roots?: { items?: MCPRootConfig[] } }
+}
 type MCPSnapshot = { mcp: MCPSection; revision: string }
 type MCPDraft = { base: MCPSnapshot; mcp: MCPSection }
 
 interface MCPRootConfig {
-  enabled: boolean
-  uri: string
-  name: string
+  enabled?: boolean
+  uri?: string
+  name?: string
 }
 
 const DEFAULT_MCP_SERVER: MCPServerConfig = {
@@ -102,60 +108,51 @@ const DEFAULT_MCP_SERVER: MCPServerConfig = {
   },
 }
 
-function asStringMap(value: unknown): Record<string, string> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return {}
-  }
-
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>).map(([key, itemValue]) => [
-      key,
-      String(itemValue ?? ''),
-    ])
-  )
+function isRecord(value: unknown): value is ConfigSectionData {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function normalizeMCPServer(value: unknown, index: number): MCPServerDraft {
-  const source =
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : {}
-  const auth =
-    source.authorization &&
-    typeof source.authorization === 'object' &&
-    !Array.isArray(source.authorization)
-      ? (source.authorization as Record<string, unknown>)
-      : {}
-  const transport: MCPTransport =
-    source.transport === 'streamable_http' || source.transport === 'sse'
-      ? source.transport
-      : 'stdio'
-
+// TOML 允许省略有默认值的字段。只在展示和校验时补齐，保留原始草稿。
+function serverFields(server: MCPServerDraft) {
   return {
     ...DEFAULT_MCP_SERVER,
-    ...source,
-    _uuid: generateId(),
-    name: typeof source.name === 'string' ? source.name : `mcp-server-${index + 1}`,
-    enabled: typeof source.enabled === 'boolean' ? source.enabled : DEFAULT_MCP_SERVER.enabled,
-    transport,
-    command: typeof source.command === 'string' ? source.command : '',
-    args: Array.isArray(source.args) ? source.args.map((item) => String(item ?? '')) : [],
-    env: asStringMap(source.env),
-    url: typeof source.url === 'string' ? source.url : '',
-    headers: asStringMap(source.headers),
-    http_timeout_seconds:
-      typeof source.http_timeout_seconds === 'number'
-        ? source.http_timeout_seconds
-        : DEFAULT_MCP_SERVER.http_timeout_seconds,
-    read_timeout_seconds:
-      typeof source.read_timeout_seconds === 'number'
-        ? source.read_timeout_seconds
-        : DEFAULT_MCP_SERVER.read_timeout_seconds,
-    authorization: {
-      mode: auth.mode === 'bearer' ? 'bearer' : 'none',
-      bearer_token: typeof auth.bearer_token === 'string' ? auth.bearer_token : '',
-    },
+    ...server,
+    authorization: { ...DEFAULT_MCP_SERVER.authorization, ...server.authorization },
   }
+}
+
+function readMCPServer(value: unknown, index: number): MCPServerDraft {
+  const path = `mcp.servers[${index}]`
+  if (!isRecord(value)) throw new Error(`${path} 必须是对象`)
+  if (value.authorization !== undefined && !isRecord(value.authorization)) {
+    throw new Error(`${path}.authorization 必须是对象`)
+  }
+  const draft = { ...value, _uuid: generateId() }
+  const server = serverFields(draft)
+  if (!['stdio', 'streamable_http', 'sse'].includes(server.transport)) {
+    throw new Error(`${path}.transport 不支持该传输方式`)
+  }
+  if (!['none', 'bearer'].includes(server.authorization.mode)) {
+    throw new Error(`${path}.authorization.mode 不支持该认证方式`)
+  }
+  if (
+    typeof server.name !== 'string' ||
+    typeof server.enabled !== 'boolean' ||
+    typeof server.command !== 'string' ||
+    typeof server.url !== 'string' ||
+    typeof server.authorization.bearer_token !== 'string' ||
+    typeof server.http_timeout_seconds !== 'number' ||
+    typeof server.read_timeout_seconds !== 'number'
+  ) {
+    throw new Error(`${path} 字段类型错误，请检查 MCP 服务配置`)
+  }
+  if (!Array.isArray(server.args) || server.args.some((arg) => typeof arg !== 'string')) {
+    throw new Error(`${path}.args 必须是字符串数组`)
+  }
+  if (!isRecord(server.env) || !isRecord(server.headers)) {
+    throw new Error(`${path} 的 env 和 headers 必须是对象`)
+  }
+  return draft
 }
 
 const MCP_CONFIG_KEY = ['mcp-settings', 'config'] as const
@@ -163,48 +160,76 @@ const MCP_CONFIG_KEY = ['mcp-settings', 'config'] as const
 async function loadMCPConfig(): Promise<MCPSnapshot> {
   const { mcp, _section_revisions } = await getBotConfig()
   const revision = _section_revisions?.mcp
-  if (!mcp || typeof mcp !== 'object' || Array.isArray(mcp) || !revision) {
+  if (!isRecord(mcp) || !revision) {
     throw new Error('缺少 MCP 配置或版本，请重新加载')
   }
-  const section = mcp as ConfigSectionData
-  const servers = Array.isArray(section.servers) ? section.servers.map(normalizeMCPServer) : []
-  return { mcp: { ...section, servers }, revision }
-}
-
-function normalizeMCPRoots(value: unknown): MCPRootConfig[] {
-  if (!Array.isArray(value)) {
-    return []
+  const { servers = [], client = {} } = mcp
+  if (mcp.enable !== undefined && typeof mcp.enable !== 'boolean') {
+    throw new Error('mcp.enable 必须是布尔值')
   }
-  return value.map((item) => {
-    const source =
-      item && typeof item === 'object' && !Array.isArray(item)
-        ? (item as Record<string, unknown>)
-        : {}
-    return {
-      enabled: typeof source.enabled === 'boolean' ? source.enabled : true,
-      uri: typeof source.uri === 'string' ? source.uri : '',
-      name: typeof source.name === 'string' ? source.name : '',
+  if (!Array.isArray(servers)) throw new Error('mcp.servers 必须是数组')
+  if (!isRecord(client)) throw new Error('mcp.client 必须是对象')
+  const { roots = {} } = client
+  if (!isRecord(roots)) throw new Error('mcp.client.roots 必须是对象')
+  const { items = [] } = roots
+  if (!Array.isArray(items)) throw new Error('mcp.client.roots.items 必须是数组')
+  items.forEach((root, index) => {
+    if (
+      !isRecord(root) ||
+      (root.enabled !== undefined && typeof root.enabled !== 'boolean') ||
+      (root.uri !== undefined && typeof root.uri !== 'string') ||
+      (root.name !== undefined && typeof root.name !== 'string')
+    ) {
+      throw new Error(`mcp.client.roots.items[${index}] 格式错误`)
     }
   })
+  return { mcp: { ...mcp, servers: servers.map(readMCPServer) }, revision }
+}
+
+// 分节接口递归合并对象，数组仅在内容变化时整项替换。
+function changedFields(before: ConfigSectionData, after: ConfigSectionData): ConfigSectionData {
+  const changes: ConfigSectionData = {}
+  for (const [key, value] of Object.entries(after)) {
+    const previous = before[key]
+    if (previous === value) continue
+    if (isRecord(value) && isRecord(previous)) {
+      const nested = changedFields(previous, value)
+      if (Object.keys(nested).length) changes[key] = nested
+    } else if (!Array.isArray(value) || JSON.stringify(value) !== JSON.stringify(previous)) {
+      changes[key] = value
+    }
+  }
+  return changes
 }
 
 function validateMCPServer(
   server: MCPServerConfig,
-  servers: MCPServerConfig[],
+  servers: MCPServerDraft[],
   index: number,
   includeDisabled = false
 ): string[] {
-  if (!server.enabled && !includeDisabled) {
-    return []
-  }
-
   const errors: string[] = []
+  if (server.http_timeout_seconds <= 0 || server.read_timeout_seconds <= 0) {
+    errors.push('超时时间必须大于 0')
+  }
+  for (const [label, map] of [
+    ['环境变量', server.env],
+    ['请求 Headers', server.headers],
+  ] as const) {
+    if (
+      Object.values(map).some((value) => typeof value !== 'string' && typeof value !== 'number')
+    ) {
+      errors.push(`${label}必须使用字符串或数字作为值`)
+    }
+  }
+  if (!server.enabled && !includeDisabled) return errors
   const name = server.name.trim()
   if (!name) {
     errors.push('请填写服务名称')
   } else if (
     servers.some(
-      (item, itemIndex) => itemIndex !== index && item.enabled && item.name.trim() === name
+      (item, itemIndex) =>
+        itemIndex !== index && item.enabled !== false && item.name?.trim() === name
     )
   ) {
     errors.push('服务名称必须唯一')
@@ -234,7 +259,7 @@ function validateMCPServer(
 }
 
 const MCPRootItemsEditor: FieldHookComponent = ({ value, onChange }) => {
-  const roots = normalizeMCPRoots(value)
+  const roots = (value ?? []) as MCPRootConfig[]
 
   const updateRoot = (index: number, patch: Partial<MCPRootConfig>) => {
     onChange?.(roots.map((root, rootIndex) => (rootIndex === index ? { ...root, ...patch } : root)))
@@ -262,26 +287,26 @@ const MCPRootItemsEditor: FieldHookComponent = ({ value, onChange }) => {
           尚未暴露任何 Root。
         </div>
       ) : (
-        roots.map((root, index) => (
+        roots.map(({ enabled = true, name = '', uri = '' }, index) => (
           <div
-            key={`${root.uri}-${index}`}
+            key={`${uri}-${index}`}
             className="bg-muted/20 grid gap-2 rounded-md border p-3 md:grid-cols-[auto_1fr_1fr_auto]"
           >
             <Switch
-              checked={root.enabled}
+              checked={enabled}
               onCheckedChange={(enabled) => updateRoot(index, { enabled })}
               aria-label={`启用 Root ${index + 1}`}
             />
             <Input
-              value={root.name}
+              value={name}
               onChange={(event) => updateRoot(index, { name: event.target.value })}
               placeholder="显示名称，例如 project"
             />
             <Input
-              value={root.uri}
+              value={uri}
               onChange={(event) => updateRoot(index, { uri: event.target.value })}
               placeholder="file:///path/to/project"
-              aria-invalid={root.enabled && !root.uri.trim()}
+              aria-invalid={enabled && !uri.trim()}
             />
             <Button
               type="button"
@@ -293,7 +318,7 @@ const MCPRootItemsEditor: FieldHookComponent = ({ value, onChange }) => {
             >
               <Trash2 className="h-4 w-4" />
             </Button>
-            {root.enabled && !root.uri.trim() && (
+            {enabled && !uri.trim() && (
               <p className="text-destructive text-xs md:col-start-3">启用的 Root 必须填写 URI</p>
             )}
           </div>
@@ -304,31 +329,13 @@ const MCPRootItemsEditor: FieldHookComponent = ({ value, onChange }) => {
 }
 
 function updateNestedValue(
-  target: ConfigSectionData | null | undefined,
-  pathSegments: string[],
+  target: ConfigSectionData = {},
+  [key, ...rest]: string[],
   value: unknown
 ): ConfigSectionData {
-  const currentTarget = target && typeof target === 'object' && !Array.isArray(target) ? target : {}
-  const [currentPath, ...restPath] = pathSegments
-
-  if (!currentPath) {
-    return currentTarget
-  }
-
-  if (restPath.length === 0) {
-    return {
-      ...currentTarget,
-      [currentPath]: value,
-    }
-  }
-
   return {
-    ...currentTarget,
-    [currentPath]: updateNestedValue(
-      currentTarget[currentPath] as ConfigSectionData | undefined,
-      restPath,
-      value
-    ),
+    ...target,
+    [key]: rest.length ? updateNestedValue(target[key] as ConfigSectionData, rest, value) : value,
   }
 }
 
@@ -350,7 +357,7 @@ function MCPServersBlockEditor({
     }
   }
 
-  const updateServer = (index: number, patch: Partial<MCPServerConfig>) => {
+  const updateServer = (index: number, patch: Partial<MCPServerDraft>) => {
     clearTest(servers[index]._uuid)
     onChange(
       servers.map((server, serverIndex) =>
@@ -360,16 +367,7 @@ function MCPServersBlockEditor({
   }
 
   const updateAuthorization = (index: number, patch: Partial<MCPAuthorization>) => {
-    const server = servers[index]
-    if (!server) {
-      return
-    }
-    updateServer(index, {
-      authorization: {
-        ...server.authorization,
-        ...patch,
-      },
-    })
+    updateServer(index, { authorization: { ...servers[index].authorization, ...patch } })
   }
 
   const addServer = () => {
@@ -385,17 +383,10 @@ function MCPServersBlockEditor({
 
   const duplicateServer = (index: number) => {
     const server = servers[index]
-    if (!server) {
-      return
-    }
     const nextServer = {
       ...server,
       _uuid: generateId(),
       name: `${server.name || 'mcp-server'}-copy`,
-      args: [...server.args],
-      env: { ...server.env },
-      headers: { ...server.headers },
-      authorization: { ...server.authorization },
     }
     onChange([...servers.slice(0, index + 1), nextServer, ...servers.slice(index + 1)])
   }
@@ -405,11 +396,17 @@ function MCPServersBlockEditor({
     onChange(servers.filter((_, serverIndex) => serverIndex !== index))
   }
 
-  const testServer = async ({ _uuid: key, ...payload }: MCPServerDraft) => {
+  const testServer = async ({ _uuid: key, ...payload }: ReturnType<typeof serverFields>) => {
     const pending = { testing: true }
     setTestStates((current) => ({ ...current, [key]: pending }))
     let outcome: TestState
     try {
+      // 连接测试直接接收字符串映射，配置分节接口会自行转换数字。
+      for (const field of ['env', 'headers'] as const) {
+        payload[field] = Object.fromEntries(
+          Object.entries(payload[field]).map(([name, value]) => [name, String(value)])
+        )
+      }
       outcome = { testing: false, result: await testMCPConnection(payload) }
     } catch (error) {
       outcome = { testing: false, error: error instanceof Error ? error.message : '连接测试失败' }
@@ -446,10 +443,13 @@ function MCPServersBlockEditor({
             尚未配置 MCP 服务。添加一个服务后，MaiSaka 可以调用它暴露的工具。
           </div>
         ) : (
-          servers.map((server, index) => {
+          servers.map((draft, index) => {
+            const server = serverFields(draft)
             const key = server._uuid
             const errors = validateMCPServer(server, servers, index)
-            const testErrors = validateMCPServer(server, servers, index, true)
+            const testErrors = server.enabled
+              ? errors
+              : validateMCPServer(server, servers, index, true)
             const testState = testStates[key]
             const currentStatus = runtimeStatus?.servers.find((item) => item.name === server.name)
 
@@ -593,7 +593,7 @@ function MCPServersBlockEditor({
                         <span className="text-muted-foreground text-xs font-medium">环境变量</span>
                         <KeyValueEditor
                           value={server.env}
-                          onChange={(env) => updateServer(index, { env: asStringMap(env) })}
+                          onChange={(env) => updateServer(index, { env })}
                         />
                       </div>
                     </div>
@@ -641,9 +641,7 @@ function MCPServersBlockEditor({
                         </span>
                         <KeyValueEditor
                           value={server.headers}
-                          onChange={(headers) =>
-                            updateServer(index, { headers: asStringMap(headers) })
-                          }
+                          onChange={(headers) => updateServer(index, { headers })}
                         />
                       </div>
                     </div>
@@ -657,15 +655,12 @@ function MCPServersBlockEditor({
                         <span className="text-muted-foreground text-xs font-medium">
                           HTTP 请求超时（秒）
                         </span>
-                        <Input
-                          type="number"
+                        <DraftNumberInput
                           min={0.1}
                           step={0.1}
                           value={server.http_timeout_seconds}
-                          onChange={(event) =>
-                            updateServer(index, {
-                              http_timeout_seconds: Number.parseFloat(event.target.value) || 0.1,
-                            })
+                          onValueChange={(http_timeout_seconds) =>
+                            updateServer(index, { http_timeout_seconds })
                           }
                         />
                       </div>
@@ -674,15 +669,12 @@ function MCPServersBlockEditor({
                       <span className="text-muted-foreground text-xs font-medium">
                         会话读取超时（秒）
                       </span>
-                      <Input
-                        type="number"
+                      <DraftNumberInput
                         min={0.1}
                         step={0.1}
                         value={server.read_timeout_seconds}
-                        onChange={(event) =>
-                          updateServer(index, {
-                            read_timeout_seconds: Number.parseFloat(event.target.value) || 0.1,
-                          })
+                        onValueChange={(read_timeout_seconds) =>
+                          updateServer(index, { read_timeout_seconds })
                         }
                       />
                     </div>
@@ -753,7 +745,7 @@ export function MCPExtensionList({
     refetchIntervalInBackground: false,
   })
   const mcp = config.data?.mcp
-  const servers = mcp?.servers ?? []
+  const servers = mcp?.servers.map(serverFields) ?? []
   const query = searchQuery.trim().toLowerCase()
   const visible = servers.filter((server) =>
     `${server.name} MCP ${server.transport}`.toLowerCase().includes(query)
@@ -791,7 +783,7 @@ export function MCPExtensionList({
         <div className="divide-border/80 divide-y">
           {visible.map((server) => {
             const runtime = status.data?.servers.find((item) => item.name === server.name)
-            const enabled = Boolean(mcp?.enable) && server.enabled
+            const enabled = mcp?.enable !== false && server.enabled
             const statusLabel = !enabled
               ? '已禁用'
               : status.isError
@@ -898,19 +890,26 @@ export function MCPSettingsPage({ onBack }: { onBack?: () => void }) {
   const [draft, setDraft] = useState<MCPDraft>()
   const base = draft?.base ?? config.data
   const mcpConfig = draft?.mcp ?? base?.mcp
-  const savedContent = useMemo(() => JSON.stringify(base?.mcp), [base])
-  const hasUnsavedChanges = useMemo(
-    () => !!draft && JSON.stringify(draft.mcp) !== savedContent,
-    [draft, savedContent]
-  )
+  const changes = useMemo(() => {
+    if (!draft) return {}
+    const patch = changedFields(draft.base.mcp, draft.mcp)
+    if (patch.servers) {
+      // 仅编辑器使用 _uuid 追踪连接测试。
+      patch.servers = draft.mcp.servers.map(({ _uuid, ...server }) => server)
+    }
+    return patch
+  }, [draft])
+  const hasUnsavedChanges = Object.keys(changes).length > 0
 
   const saveMutation = useMutation({
-    mutationFn: async ({ base, mcp }: MCPDraft): Promise<MCPSnapshot> => {
-      // 解构剔除前端专用的 _uuid，保存时不写入配置文件
-      const servers = mcp.servers.map(({ _uuid, ...server }) => server)
+    mutationFn: async ({
+      base,
+      mcp,
+      patch,
+    }: MCPDraft & { patch: ConfigSectionData }): Promise<MCPSnapshot> => {
       const { revision } = await updateBotConfigSection(
         'mcp',
-        { ...mcp, servers },
+        patch,
         '保存 MCP 配置失败',
         base.revision
       )
@@ -956,20 +955,11 @@ export function MCPSettingsPage({ onBack }: { onBack?: () => void }) {
   }, [mcpSchema])
 
   const mcpServers = mcpConfig?.servers ?? []
-  const clientConfig =
-    mcpConfig?.client && typeof mcpConfig.client === 'object' && !Array.isArray(mcpConfig.client)
-      ? (mcpConfig.client as ConfigSectionData)
-      : {}
-  const rootsConfig =
-    clientConfig.roots &&
-    typeof clientConfig.roots === 'object' &&
-    !Array.isArray(clientConfig.roots)
-      ? (clientConfig.roots as ConfigSectionData)
-      : {}
-  const mcpRoots = normalizeMCPRoots(rootsConfig.items)
+  const mcpRoots = mcpConfig?.client?.roots?.items ?? []
   const hasValidationErrors =
-    mcpServers.some((server, index) => validateMCPServer(server, mcpServers, index).length > 0) ||
-    mcpRoots.some((root) => root.enabled && !root.uri.trim())
+    mcpServers.some(
+      (server, index) => validateMCPServer(serverFields(server), mcpServers, index).length > 0
+    ) || mcpRoots.some((root) => root.enabled !== false && !root.uri?.trim())
 
   return (
     <ScrollArea className="h-full">
@@ -1002,7 +992,7 @@ export function MCPSettingsPage({ onBack }: { onBack?: () => void }) {
               {advancedVisible ? '收起高级设置' : '高级设置'}
             </Button>
             <Button
-              onClick={() => draft && saveMutation.mutate(draft)}
+              onClick={() => draft && saveMutation.mutate({ ...draft, patch: changes })}
               disabled={saving || !!conflict || !hasUnsavedChanges || hasValidationErrors}
               size="sm"
               className="w-28"
@@ -1076,11 +1066,7 @@ export function MCPSettingsPage({ onBack }: { onBack?: () => void }) {
             values={{ mcp: mcpConfig }}
             onChange={(fieldPath, value) => {
               const [, ...restPath] = fieldPath.split('.')
-              const nextConfig =
-                restPath.length === 0
-                  ? (value as ConfigSectionData)
-                  : updateNestedValue(mcpConfig, restPath, value)
-
+              const nextConfig = updateNestedValue(mcpConfig, restPath, value)
               setDraft({ base, mcp: nextConfig as MCPSection })
             }}
             hooks={fieldHooks}

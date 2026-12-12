@@ -54,7 +54,7 @@ vi.mock('@/components/dynamic-form', async () => {
 
       return (
         <div>
-          <button type="button" onClick={() => onChange('mcp.enabled', true)}>
+          <button type="button" onClick={() => onChange('mcp.enable', true)}>
             edit-field
           </button>
           {Hook ? (
@@ -140,7 +140,7 @@ function renderPage() {
 }
 
 beforeEach(() => {
-  mockMcpConfig({ enabled: false, servers: [] })
+  mockMcpConfig({ enable: false, servers: [] })
   vi.mocked(configApi.getBotConfigSchema).mockResolvedValue({
     nested: { mcp: { className: 'MCP', classDoc: 'MCP 设置', fields: [], nested: {} } },
   } as never)
@@ -237,7 +237,7 @@ describe('MCPSettingsPage 特征化', () => {
 
   it('编辑旧版 SSE 服务时保留 transport，不会静默改写为 stdio', async () => {
     mockMcpConfig({
-      enabled: true,
+      enable: true,
       servers: [
         {
           name: 'legacy-sse',
@@ -619,7 +619,7 @@ describe('MCPSettingsPage 服务编辑与校验', () => {
     expect(screen.getByText('0 个')).toBeInTheDocument()
   })
 
-  it('加载对象型 env/headers 时按字符串映射展示', async () => {
+  it('兼容已有数字环境变量，连接测试按字符串映射提交', async () => {
     mockMcpConfig({
       servers: [
         makeServer({
@@ -637,6 +637,17 @@ describe('MCPSettingsPage 服务编辑与校验', () => {
     expect(screen.getByDisplayValue('bar')).toBeInTheDocument()
     expect(screen.getByDisplayValue('COUNT')).toBeInTheDocument()
     expect(screen.getByDisplayValue('2')).toBeInTheDocument()
+    vi.mocked(mcpApi.testMCPConnection).mockResolvedValueOnce({
+      success: true,
+      error: '',
+      protocol_version: '',
+      tools: [],
+    })
+    fireEvent.click(screen.getByRole('button', { name: '测试' }))
+    expect(await screen.findByText(/连接成功/)).toBeInTheDocument()
+    expect(mcpApi.testMCPConnection).toHaveBeenCalledWith(
+      expect.objectContaining({ env: { FOO: 'bar', COUNT: '2' } })
+    )
   })
 })
 
@@ -667,24 +678,23 @@ describe('MCPSettingsPage Roots 编辑器', () => {
     expect(screen.getByText('尚未暴露任何 Root。')).toBeInTheDocument()
   })
 
-  it('规范化已有 Roots，非对象项回退为空 URI 并标红', async () => {
+  it('修改 Root 只发送 items 并保留已有字段和缺省写法', async () => {
+    const root = { uri: 'file:///ok', name: 'ok', extra: 'keep' }
     mockMcpConfig({
-      client: {
-        roots: {
-          items: [{ enabled: true, uri: 'file:///ok', name: 'ok' }, 'invalid', { name: 1 }],
-        },
-      },
-      servers: [],
+      client: { roots: { enable: true, items: [root] }, client_name: 'example' },
+      servers: [makeServer()],
     })
-
     renderPage()
-
-    expect(await screen.findByDisplayValue('ok')).toBeInTheDocument()
-    expect(screen.getByDisplayValue('file:///ok')).toBeInTheDocument()
-    expect(screen.getAllByText('启用的 Root 必须填写 URI')).toHaveLength(2)
-    expect(screen.getByRole('switch', { name: '启用 Root 1' })).toBeChecked()
-    expect(screen.getByRole('switch', { name: '启用 Root 2' })).toBeChecked()
-    expect(screen.getByRole('switch', { name: '启用 Root 3' })).toBeChecked()
+    fireEvent.change(await screen.findByDisplayValue('ok'), { target: { value: 'next' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
+    await waitFor(() =>
+      expect(configApi.updateBotConfigSection).toHaveBeenCalledWith(
+        'mcp',
+        { client: { roots: { items: [{ ...root, name: 'next' }] } } },
+        '保存 MCP 配置失败',
+        'v1'
+      )
+    )
   })
 })
 
@@ -770,49 +780,59 @@ function schemaNode(overrides: Record<string, unknown> = {}) {
 }
 
 describe('MCPSettingsPage 规范化与表单编辑', () => {
-  it('非对象服务、非数组 env/headers 与 args 映射会按缺省规则落地', async () => {
-    mockMcpConfig({
-      client: { roots: ['not-object'] },
-      servers: [
-        null,
-        {
-          name: 1,
-          enabled: 'yes',
-          transport: 'nope',
-          command: 1,
-          args: ['--foo', null, 3],
-          env: ['not-map'],
-          url: 1,
-          headers: 'nope',
-          http_timeout_seconds: '30',
-          read_timeout_seconds: '300',
-          authorization: ['x'],
-        },
-        {
-          name: 'ok',
-          args: 'not-array',
-          env: { A: null, B: undefined },
-          headers: { H: undefined },
-          authorization: { mode: 'bearer', bearer_token: 1 },
-        },
-      ],
-    })
-
+  it.each([
+    [{ servers: {} }, 'mcp.servers 必须是数组'],
+    [{ servers: [null] }, 'mcp.servers[0] 必须是对象'],
+    [{ servers: [{ transport: 'invalid' }] }, 'mcp.servers[0].transport'],
+    [{ servers: [{ authorization: { mode: 'invalid' } }] }, 'mcp.servers[0].authorization.mode'],
+    [{ servers: [{ args: [null] }] }, 'mcp.servers[0].args'],
+    [{ servers: [{ env: [] }] }, 'env 和 headers'],
+    [{ client: { roots: { items: ['invalid'] } } }, 'mcp.client.roots.items[0]'],
+  ] as const)('现有配置错误时提示字段并停止编辑 %s', async (mcp, field) => {
+    mockMcpConfig(mcp)
     renderPage()
-
-    expect(await screen.findByDisplayValue('mcp-server-1')).toBeInTheDocument()
-    expect(screen.getByDisplayValue('mcp-server-2')).toBeInTheDocument()
-    expect(screen.getByDisplayValue('ok')).toBeInTheDocument()
-
-    const argsAreas = screen.getAllByPlaceholderText('每行一个参数') as HTMLTextAreaElement[]
-    expect(argsAreas[1].value).toBe('--foo\n\n3')
-    expect(screen.getByDisplayValue('A')).toBeInTheDocument()
-    expect(screen.getByDisplayValue('B')).toBeInTheDocument()
-    expect(screen.getAllByText('stdio 模式必须填写启动命令').length).toBeGreaterThan(0)
-    expect(screen.getByText(/Bearer 认证必须填写 Token/)).toBeInTheDocument()
+    expect(await screen.findByText(field, { exact: false })).toBeInTheDocument()
+    expect(screen.queryByText('edit-field')).not.toBeInTheDocument()
+    expect(screen.queryByText('添加服务')).not.toBeInTheDocument()
   })
 
-  it('可编辑启动命令、参数、环境变量和读取超时，空超时回退为 0.1', async () => {
+  it('服务修改后还原，仅提交开关，不写入服务列表', async () => {
+    mockMcpConfig({ enable: false, servers: [{ name: 'first', command: 'cmd' }] })
+    renderPage()
+    const input = await screen.findByDisplayValue('cmd')
+    fireEvent.change(input, { target: { value: 'edited' } })
+    fireEvent.change(input, { target: { value: 'cmd' } })
+    expect(screen.getByRole('button', { name: '已应用' })).toBeDisabled()
+    fireEvent.click(screen.getByText('edit-field'))
+    fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
+    await waitFor(() =>
+      expect(configApi.updateBotConfigSection).toHaveBeenCalledWith(
+        'mcp',
+        { enable: true },
+        '保存 MCP 配置失败',
+        'v1'
+      )
+    )
+  })
+
+  it('编辑服务时保留其他服务的原始字段和缺省写法', async () => {
+    const first = { name: 'first', command: 'cmd' }
+    const second = { name: 'second', command: 'uvx', authorization: { extra: 'keep' } }
+    mockMcpConfig({ enable: true, servers: [first, second] })
+    renderPage()
+    fireEvent.change(await screen.findByDisplayValue('cmd'), { target: { value: 'edited' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
+    await waitFor(() =>
+      expect(configApi.updateBotConfigSection).toHaveBeenCalledWith(
+        'mcp',
+        { servers: [{ ...first, command: 'edited' }, second] },
+        '保存 MCP 配置失败',
+        'v1'
+      )
+    )
+  })
+
+  it('可编辑启动命令、参数、环境变量和读取超时，清空后失焦保留原值', async () => {
     mockMcpConfig({
       servers: [
         makeServer({
@@ -839,7 +859,8 @@ describe('MCPSettingsPage 规范化与表单编辑', () => {
 
     const timeoutInput = screen.getByDisplayValue('300')
     fireEvent.change(timeoutInput, { target: { value: '' } })
-    expect(screen.getByDisplayValue('0.1')).toBeInTheDocument()
+    fireEvent.blur(timeoutInput)
+    expect(timeoutInput).toHaveValue(300)
 
     expect(await screen.findByRole('button', { name: '保存并应用' })).toBeEnabled()
   })
@@ -865,8 +886,11 @@ describe('MCPSettingsPage 规范化与表单编辑', () => {
     fireEvent.change(screen.getByDisplayValue('1'), { target: { value: '2' } })
     expect(screen.getByDisplayValue('2')).toBeInTheDocument()
 
-    fireEvent.change(screen.getByDisplayValue('30'), { target: { value: '' } })
-    expect(screen.getByDisplayValue('0.1')).toBeInTheDocument()
+    const timeout = screen.getByDisplayValue('30')
+    fireEvent.change(timeout, { target: { value: '0' } })
+    expect(screen.getByText('超时时间必须大于 0')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '保存并应用' })).toBeDisabled()
+    fireEvent.change(timeout, { target: { value: '10' } })
 
     fireEvent.change(screen.getByDisplayValue('300'), { target: { value: '12' } })
     expect(screen.getByDisplayValue('12')).toBeInTheDocument()
@@ -908,7 +932,7 @@ describe('MCPSettingsPage 规范化与表单编辑', () => {
         mcp: schemaNode({
           className: 'MCP',
           classDoc: 'MCP 设置',
-          fields: [schemaField('enabled'), schemaField('servers')],
+          fields: [schemaField('enable'), schemaField('servers')],
           nested: {
             servers: schemaNode({ className: 'Servers' }),
             other: schemaNode({ className: 'Other' }),
