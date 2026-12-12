@@ -111,7 +111,7 @@ describe('reasoning process schema v6 migration', () => {
       'first',
       'second',
     ])
-    expect(parseStructuredPrompt('{invalid json')).toBeNull()
+    expect(() => parseStructuredPrompt('{invalid json')).toThrow(SyntaxError)
   })
 })
 
@@ -554,8 +554,8 @@ describe('schema helpers and remaining payload branches', () => {
     expect(migrated?.jargon_learning_calls?.[0].inference_stage).toBe('learn')
     expect(migrated?.jargon_learning_calls?.[1].inference_stage).toBe('stage_3')
 
-    expect(parseStructuredPrompt('   ')).toBeNull()
-    expect(parseStructuredPrompt('[]')).toBeNull()
+    expect(() => parseStructuredPrompt('   ')).toThrow(SyntaxError)
+    expect(() => parseStructuredPrompt('[]')).toThrow('推理过程 JSON 必须是对象')
     expect(
       parseStructuredPrompt(
         JSON.stringify({

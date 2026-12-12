@@ -879,26 +879,36 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     })
   })
 
-  it('无 text_path 时用结构化文本复制', async () => {
-    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
-    vi.mocked(reasoningApi.listReasoningPromptFiles).mockResolvedValue(
-      makeListResponse({
-        items: [makeItem({ text_path: null, display_title: '无文本晚饭', stem: 'stem-notxt' })],
+  it.each([null, '/data/planner/missing.txt'])(
+    '文本路径为 %s 时用结构化正文复制',
+    async (textPath) => {
+      const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+      vi.mocked(reasoningApi.listReasoningPromptFiles).mockResolvedValue(
+        makeListResponse({
+          items: [
+            makeItem({ text_path: textPath, display_title: '无文本晚饭', stem: 'stem-notxt' }),
+          ],
+        })
+      )
+      vi.mocked(reasoningApi.getReasoningPromptFile).mockImplementation(async (path) => {
+        if (path === textPath) throw new Error('文本文件已清理')
+        return makeFileContent(path, defaultStructuredJson)
       })
-    )
-    const user = userEvent.setup()
-    renderPage()
-    await enterStage(user, 'planner')
-    await selectRecord('无文本晚饭')
+      const user = userEvent.setup()
+      renderPage()
+      await enterStage(user, 'planner')
+      await selectRecord('无文本晚饭')
+      if (textPath) expect(await screen.findByRole('alert')).toHaveTextContent('文本文件已清理')
 
-    await user.click(screen.getByRole('button', { name: '复制' }))
-    await waitFor(() => {
-      expect(writeText).toHaveBeenCalled()
-    })
-    const copied = writeText.mock.calls[0][0]
-    expect(copied).toContain('[请求 Items]')
-    expect(copied).toContain('UserMessageItem')
-  })
+      await user.click(screen.getByRole('button', { name: '复制' }))
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalled()
+      })
+      const copied = writeText.mock.calls[0][0]
+      expect(copied).toContain('[请求 Items]')
+      expect(copied).toContain('UserMessageItem')
+    }
+  )
 
   it('默认抹去昵称导出 JSON，并清洗文件名', async () => {
     const createObjectUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:reasoning')
@@ -949,7 +959,7 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     })
   })
 
-  it('关闭抹去昵称后保留原名；无效 JSON 导出失败', async () => {
+  it('关闭抹去昵称后保留原名', async () => {
     const createObjectUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:raw')
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     const user = userEvent.setup()
@@ -967,27 +977,21 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
       title: '已导出推理过程',
       description: '已保留原始昵称',
     })
-    cleanup()
-    toastMock.mockClear()
+  })
 
+  it('JSON 损坏时展示读取错误，禁用复制、导出和重放', async () => {
+    const user = userEvent.setup()
     vi.mocked(reasoningApi.listReasoningPromptFiles).mockResolvedValue(
       makeListResponse({ items: [invalidJsonItem] })
     )
     renderPage()
     await enterStage(user, 'planner')
     await selectRecord('坏 JSON')
-    expect(await screen.findByText('没有结构化内容')).toBeInTheDocument()
-
-    await user.click(await screen.findByRole('button', { name: '导出' }))
-    await user.click(await screen.findByRole('button', { name: '下载 JSON' }))
-    await waitFor(() => {
-      expect(toastMock).toHaveBeenCalledWith({
-        title: '导出失败',
-        description: expect.any(String),
-        variant: 'destructive',
-      })
-    })
-  }, 30_000)
+    expect(await screen.findByRole('alert')).toHaveTextContent('读取结构化内容失败')
+    expect(screen.getByRole('button', { name: '复制' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '导出' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '重放' })).toBeDisabled()
+  })
 
   it('纯文本 / 纯 HTML / HTML 预览分支，以及文本读取失败', async () => {
     const user = userEvent.setup()
@@ -1004,7 +1008,8 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     await enterStage(user, 'planner')
 
     await user.click(await screen.findByRole('button', { name: /纯文本记录/ }))
-    expect(await screen.findByText('文本损坏')).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('文本损坏')
+    expect(screen.getByRole('button', { name: '复制' })).toBeDisabled()
     expect(screen.getByRole('tab', { name: /文本/ })).toBeInTheDocument()
     expect(screen.queryByRole('tab', { name: /结构化/ })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '导出' })).toBeDisabled()
@@ -1018,7 +1023,7 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     expect(screen.getByRole('tab', { name: /HTML/ })).toBeInTheDocument()
   })
 
-  it('开启头像拉取时解析 avatar_url；结构化读取失败回写到文本区', async () => {
+  it('开启头像拉取时解析 avatar_url', async () => {
     useAvatarFetchEnabledMock.mockReturnValue(true)
     const user = userEvent.setup()
     renderPage()
@@ -1028,24 +1033,24 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     await waitFor(() => {
       expect(resolveApiPath).toHaveBeenCalledWith('/avatar/zhang.png')
     })
-    cleanup()
+  })
 
+  it('结构化读取失败时显示接口错误，复制按钮不可用', async () => {
+    const user = userEvent.setup()
     vi.mocked(reasoningApi.listReasoningPromptFiles).mockResolvedValue(
       makeListResponse({
         items: [makeItem({ text_path: null, display_title: 'JSON 失败' })],
       })
     )
-    vi.mocked(reasoningApi.getReasoningPromptFile).mockRejectedValue('broken')
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockRejectedValue(new Error('快照事件文件损坏'))
     renderPage()
     await enterStage(user, 'planner')
     await user.click(await screen.findByRole('button', { name: /JSON 失败/ }))
-    // json 失败时结构化页显示空态；错误文案写入 textContent，复制时会用到
-    expect(await screen.findByText('没有结构化内容')).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('快照事件文件损坏')
+    expect(screen.getByRole('button', { name: '复制' })).toBeDisabled()
     const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
     await user.click(screen.getByRole('button', { name: '复制' }))
-    await waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith('读取结构化内容失败')
-    })
+    expect(writeText).not.toHaveBeenCalled()
   })
 })
 
@@ -1213,6 +1218,20 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     expect(screen.getByText('这是什么梗')).toBeInTheDocument()
     expect(screen.getByText('再推断一次')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '重放' })).toBeDisabled()
+  })
+
+  it('黑话记录中一个文件损坏时，禁止将其余片段当完整记录导出', async () => {
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockImplementation(async (path) =>
+      makeFileContent(path, path.endsWith('jargon-a.json') ? JSON.stringify(jargonPayloadA) : '{')
+    )
+    const user = userEvent.setup()
+    renderPage()
+    await enterStage(user, 'jargon_learning_update')
+    await selectRecord('离谱黑话')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('读取结构化内容失败')
+    expect(screen.getByRole('button', { name: '导出' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '复制' })).toBeDisabled()
   })
 })
 

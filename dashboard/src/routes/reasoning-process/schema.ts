@@ -580,12 +580,8 @@ export function normalizeStructuredPromptPayload(value: unknown): StructuredProm
   }
 }
 
-export function parseStructuredPrompt(content: string): StructuredPromptPayload | null {
-  if (!content.trim()) return null
-  try {
-    const payload = JSON.parse(content) as unknown
-    return normalizeStructuredPromptPayload(payload)
-  } catch {
-    return null
-  }
+export function parseStructuredPrompt(content: string): StructuredPromptPayload {
+  const payload = normalizeStructuredPromptPayload(JSON.parse(content))
+  if (!payload) throw new Error('推理过程 JSON 必须是对象')
+  return payload
 }

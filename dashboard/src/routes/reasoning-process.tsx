@@ -524,6 +524,43 @@ function combineJargonLearningUpdatePayloads(
   }
 }
 
+async function loadStructuredContent(record: ReasoningPromptFile, avatarFetchEnabled: boolean) {
+  const paths = record.related_json_paths.length
+    ? record.related_json_paths
+    : record.json_path
+      ? [record.json_path]
+      : []
+  if (!paths.length) return null
+
+  const files = await Promise.all(paths.map((path) => getReasoningPromptFile(path)))
+  const payloads = files.map((file) => parseStructuredPrompt(file.content))
+  const prompt =
+    record.stage === 'jargon_learning_update' && payloads.length > 1
+      ? combineJargonLearningUpdatePayloads(
+          payloads,
+          record.display_title || record.action_preview || ''
+        )
+      : payloads[0]
+  const avatarEntries = avatarFetchEnabled
+    ? await Promise.all(
+        files.flatMap((file) =>
+          Object.entries(file.message_avatars).map(async ([messageId, avatar]) => {
+            const avatar_url = avatar.avatar_url ? await resolveApiPath(avatar.avatar_url) : null
+            return [messageId, { ...avatar, avatar_url }] as const
+          })
+        )
+      )
+    : []
+  return { prompt, avatars: Object.fromEntries(avatarEntries) }
+}
+
+type PromptContent = {
+  text: string
+  prompt: StructuredPromptPayload | null
+  avatars: ReasoningPromptMessageAvatarMap
+  error: string
+}
+
 interface ReasoningProcessPageProps {
   embedded?: boolean
   toolbarContainerId?: string
@@ -565,13 +602,10 @@ export function ReasoningProcessPage({
   const [refreshKey, setRefreshKey] = useState(0)
   const [total, setTotal] = useState(0)
   const [selected, setSelected] = useState<ReasoningPromptFile | null>(null)
-  const [textContent, setTextContent] = useState('')
-  const [jsonContent, setJsonContent] = useState('')
-  const [messageAvatarMap, setMessageAvatarMap] = useState<ReasoningPromptMessageAvatarMap>({})
+  const [content, setContent] = useState<PromptContent | null>(null)
   const [activePreview, setActivePreview] = useState<'structured' | 'text' | 'html'>('structured')
   const [htmlPreviewUrl, setHtmlPreviewUrl] = useState('')
   const [loading, setLoading] = useState(false)
-  const [contentLoading, setContentLoading] = useState(false)
   const [clearingStage, setClearingStage] = useState<string | null>(null)
   const [pendingClearStage, setPendingClearStage] = useState<ReasoningPromptStageInfo | null>(null)
   const [collapsedStageRows, setCollapsedStageRows] = useState<Set<string>>(
@@ -605,7 +639,14 @@ export function ReasoningProcessPage({
   const sessionInfoByName = useMemo(() => {
     return new Map(sessionInfos.map((item) => [item.name, item]))
   }, [sessionInfos])
-  const structuredPrompt = useMemo(() => parseStructuredPrompt(jsonContent), [jsonContent])
+  const contentLoading = selected !== null && content === null
+  const structuredPrompt = content?.prompt ?? null
+  const textContent = content?.text ?? ''
+  const messageAvatarMap = content?.avatars ?? {}
+  const copyContent = useMemo(
+    () => textContent || buildStructuredPromptCopyText(structuredPrompt),
+    [textContent, structuredPrompt]
+  )
   const avatarFetchEnabled = useAvatarFetchEnabled()
   // 类型总览和会话浏览都有工具行（搜索、筛选、导入、刷新），始终占用日志页的工具位
   const hasToolbarContent = true
@@ -784,91 +825,32 @@ export function ReasoningProcessPage({
   useEffect(() => {
     let ignore = false
 
-    async function loadContent() {
-      setMessageAvatarMap({})
-      if (!selected?.text_path) {
-        setTextContent('')
-      } else {
-        setContentLoading(true)
-        try {
-          const data = await getReasoningPromptFile(selected.text_path)
-          if (!ignore) setTextContent(data.content)
-        } catch (err) {
-          if (!ignore) {
-            setTextContent(err instanceof Error ? err.message : '读取文本失败')
-          }
-        } finally {
-          if (!ignore) setContentLoading(false)
-        }
-      }
+    async function loadContent(record: ReasoningPromptFile) {
+      // 旧记录可以同时带 TXT 与 JSON，任一份读取失败时仍展示另一份正文。
+      const [text, json] = await Promise.allSettled([
+        record.text_path ? getReasoningPromptFile(record.text_path) : null,
+        loadStructuredContent(record, avatarFetchEnabled),
+      ])
+      if (ignore) return
 
-      const jsonPaths = selected?.related_json_paths?.length
-        ? selected.related_json_paths
-        : selected?.json_path
-          ? [selected.json_path]
-          : []
-
-      if (jsonPaths.length === 0) {
-        setJsonContent('')
-        setMessageAvatarMap({})
-        return
-      }
-
-      setJsonContent('')
-      setMessageAvatarMap({})
-      setContentLoading(true)
-      try {
-        const loadedJsonFiles = await Promise.all(
-          jsonPaths.map((path) => getReasoningPromptFile(path))
+      const errors: string[] = []
+      if (text.status === 'rejected') {
+        errors.push(
+          `读取文本失败：${text.reason instanceof Error ? text.reason.message : text.reason}`
         )
-        const data = loadedJsonFiles[0]
-        const avatarEntries = avatarFetchEnabled
-          ? await Promise.all(
-              loadedJsonFiles.flatMap((file) =>
-                Object.entries(file.message_avatars ?? {}).map(
-                  async ([messageId, avatar]) =>
-                    [
-                      messageId,
-                      {
-                        ...avatar,
-                        avatar_url: avatar.avatar_url
-                          ? await resolveApiPath(avatar.avatar_url)
-                          : null,
-                      },
-                    ] as const
-                )
-              )
-            )
-          : []
-        const loadedPayloads = loadedJsonFiles
-          .map((file) => parseStructuredPrompt(file.content))
-          .filter((payload): payload is StructuredPromptPayload => Boolean(payload))
-        const combinedContent =
-          selected?.stage === 'jargon_learning_update' && loadedPayloads.length > 1
-            ? JSON.stringify(
-                combineJargonLearningUpdatePayloads(
-                  loadedPayloads,
-                  selected?.display_title || selected?.action_preview || ''
-                ),
-                null,
-                2
-              )
-            : data.content
-        if (!ignore) {
-          setJsonContent(combinedContent)
-          setMessageAvatarMap(Object.fromEntries(avatarEntries))
-        }
-      } catch (err) {
-        if (!ignore) {
-          setJsonContent('')
-          setMessageAvatarMap({})
-          setTextContent(
-            (current) => current || (err instanceof Error ? err.message : '读取结构化内容失败')
-          )
-        }
-      } finally {
-        if (!ignore) setContentLoading(false)
       }
+      if (json.status === 'rejected') {
+        errors.push(
+          `读取结构化内容失败：${json.reason instanceof Error ? json.reason.message : json.reason}`
+        )
+      }
+      const structured = json.status === 'fulfilled' ? json.value : null
+      setContent({
+        text: text.status === 'fulfilled' && text.value ? text.value.content : '',
+        prompt: structured?.prompt ?? null,
+        avatars: structured?.avatars ?? {},
+        error: errors.join('\n'),
+      })
     }
 
     async function loadHtmlPreviewUrl() {
@@ -887,12 +869,13 @@ export function ReasoningProcessPage({
     } else {
       setActivePreview('text')
     }
-    loadContent()
+    setContent(null)
+    if (selected) void loadContent(selected)
     loadHtmlPreviewUrl()
     return () => {
       ignore = true
     }
-  }, [avatarFetchEnabled, selected])
+  }, [avatarFetchEnabled, selected, refreshKey])
 
   function resetToFirstPage(nextAction: () => void) {
     nextAction()
@@ -964,8 +947,6 @@ export function ReasoningProcessPage({
   }
 
   async function handleCopyPrompt(): Promise<boolean> {
-    const copyContent =
-      textContent || buildStructuredPromptCopyText(structuredPrompt) || jsonContent
     if (!copyContent || contentLoading) {
       toast({
         title: '暂无可复制内容',
@@ -993,7 +974,7 @@ export function ReasoningProcessPage({
   }
 
   function handleDownloadReasoningJson() {
-    if (!jsonContent.trim() || contentLoading) {
+    if (!structuredPrompt) {
       toast({
         title: '暂无可导出内容',
         description: '请先选择一条包含 JSON 的推理过程记录',
@@ -1003,10 +984,9 @@ export function ReasoningProcessPage({
     }
 
     try {
-      const parsedContent = structuredPrompt ?? (JSON.parse(jsonContent) as unknown)
       const exportContent = eraseNicknameOnExport
-        ? eraseReasoningNicknames(parsedContent)
-        : parsedContent
+        ? eraseReasoningNicknames(structuredPrompt)
+        : structuredPrompt
       const filenameParts = [
         'reasoning',
         selected?.stage,
@@ -1815,14 +1795,7 @@ export function ReasoningProcessPage({
                               onCopy={handleCopyPrompt}
                               label="复制"
                               copiedLabel="已复制"
-                              disabled={
-                                contentLoading ||
-                                !(
-                                  textContent ||
-                                  buildStructuredPromptCopyText(structuredPrompt) ||
-                                  jsonContent
-                                )
-                              }
+                              disabled={!copyContent}
                               title="复制完整 Prompt"
                             />
                             <Popover>
@@ -1831,7 +1804,7 @@ export function ReasoningProcessPage({
                                   variant="outline"
                                   size="sm"
                                   className="h-8 gap-1.5"
-                                  disabled={contentLoading || !jsonContent.trim()}
+                                  disabled={!structuredPrompt}
                                   title="导出当前 JSON"
                                 >
                                   <Download className="h-3.5 w-3.5" />
@@ -1863,7 +1836,7 @@ export function ReasoningProcessPage({
                                     className="h-8 w-full gap-1.5"
                                     size="sm"
                                     onClick={handleDownloadReasoningJson}
-                                    disabled={contentLoading || !jsonContent.trim()}
+                                    disabled={!structuredPrompt}
                                   >
                                     <Download className="h-3.5 w-3.5" />
                                     下载 JSON
@@ -1901,6 +1874,14 @@ export function ReasoningProcessPage({
                         )}
                       </div>
 
+                      {content?.error && (
+                        <p
+                          role="alert"
+                          className="text-destructive px-3 py-2 text-sm whitespace-pre-wrap"
+                        >
+                          {content.error}
+                        </p>
+                      )}
                       {selected?.json_path && (
                         <RelatedStepsCard
                           records={relatedRecords}
@@ -2028,7 +2009,7 @@ export function ReasoningProcessPage({
                                 />
                               )}
                           </div>
-                        ) : (
+                        ) : content?.error ? null : (
                           <div className="text-muted-foreground flex min-h-[360px] items-center justify-center text-sm">
                             没有结构化内容
                           </div>
@@ -2040,7 +2021,7 @@ export function ReasoningProcessPage({
                           <div className="flex min-h-[360px] items-center justify-center p-4">
                             <ThinkingIllustration />
                           </div>
-                        ) : (
+                        ) : content?.error && !textContent ? null : (
                           <pre className="text-foreground min-h-[280px] p-3 font-mono text-xs leading-5 break-words whitespace-pre-wrap sm:min-h-[360px] sm:p-4">
                             {textContent || '没有文本内容'}
                           </pre>

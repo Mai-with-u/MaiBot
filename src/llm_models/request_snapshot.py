@@ -2,7 +2,7 @@ from dataclasses import replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Mapping, Protocol, Sequence, cast
+from typing import Any, Dict, Mapping, Protocol, Sequence, Tuple, cast
 
 import base64
 import binascii
@@ -709,8 +709,12 @@ def _build_display_path(file_path: Path) -> str:
         return resolved_path.as_posix()
 
 
-def _read_snapshot(snapshot_path: Path) -> Dict[str, Any]:
-    return json.loads(snapshot_path.read_text(encoding="utf-8"))
+def _read_snapshot(snapshot_path: Path) -> Tuple[Dict[str, Any], str]:
+    content = snapshot_path.read_text(encoding="utf-8")
+    payload = json.loads(content)
+    if not isinstance(payload, dict):
+        raise ValueError("请求快照必须是 JSON 对象")
+    return payload, content
 
 
 def _append_snapshot_event(
@@ -722,7 +726,8 @@ def _append_snapshot_event(
     with PromptPreviewLogger._timed_storage_lock("snapshot.append_event"):
         if not snapshot_path.is_file():
             return
-        event["request_id"] = _read_snapshot(snapshot_path)["metadata"]["request_id"]
+        payload, _ = _read_snapshot(snapshot_path)
+        event["request_id"] = payload["metadata"]["request_id"]
         event["recorded_at"] = datetime.now().isoformat(timespec="seconds")
         PromptPreviewLogger.append_record_event(
             snapshot_path.with_suffix(".events.jsonl"),
@@ -733,19 +738,28 @@ def _append_snapshot_event(
 
 def read_request_snapshot(snapshot_path: Path) -> Dict[str, Any]:
     """读取原始快照并在内存汇总事件；兼容没有事件流的旧快照。"""
+    payload, _ = read_request_snapshot_with_source(snapshot_path)
+    return payload
+
+
+def read_request_snapshot_with_source(snapshot_path: Path) -> Tuple[Dict[str, Any], str | None]:
+    """返回快照及其原文。合并事件后原文已过期，仅返回合并结果。"""
     from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
 
     with log_operation(logger, "snapshot.read", quiet=True, path=str(snapshot_path)):
-        payload = _read_snapshot(snapshot_path)
+        payload, content = _read_snapshot(snapshot_path)
         # 普通预览与不可变快照无需存储锁；只有实际存在事件流时才与追加互斥。
-        if not snapshot_path.with_suffix(".events.jsonl").exists():
-            return payload
+        event_path = snapshot_path.with_suffix(".events.jsonl")
+        if not event_path.exists():
+            return payload, content
         with PromptPreviewLogger._timed_storage_lock("snapshot.read_events", quiet=True):
-            return _read_request_snapshot_events(snapshot_path, payload)
+            try:
+                return _read_request_snapshot_events(event_path, payload), None
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"无法合并 {event_path.name} 中的事件，{exc}") from exc
 
 
-def _read_request_snapshot_events(snapshot_path: Path, payload: Dict[str, Any]) -> Dict[str, Any]:
-    event_path = snapshot_path.with_suffix(".events.jsonl")
+def _read_request_snapshot_events(event_path: Path, payload: Dict[str, Any]) -> Dict[str, Any]:
     if not event_path.exists():
         return payload
     with event_path.open(encoding="utf-8") as stream:
