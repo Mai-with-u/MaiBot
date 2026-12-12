@@ -148,13 +148,10 @@ class ChatManager:
             self.sessions.pop(session_id, None)
             self.evict_last_message(session_id)
 
-    async def initialize(self):
+    async def initialize(self) -> None:
         """初始化聊天管理器"""
-        try:
-            await self.load_all_sessions_from_db()
-            logger.debug(f"已加载 {len(self.sessions)} 个会话记录到内存中")
-        except Exception as e:
-            logger.error(f"初始化聊天管理器出现错误: {e}")
+        await self.load_all_sessions_from_db()
+        logger.debug(f"已加载 {len(self.sessions)} 个会话记录到内存中")
 
     async def get_or_create_session(
         self,
@@ -384,15 +381,9 @@ class ChatManager:
             changed = True
         return changed
 
-    async def load_all_sessions_from_db(self):
+    async def load_all_sessions_from_db(self) -> None:
         """从数据库加载全部会话记录到内存中"""
-        self.sessions.clear()
-        try:
-            await asyncio.to_thread(self._load_sessions_from_db)
-        except Exception as e:
-            logger.error(f"从数据库加载会话记录时发生错误: {e}")
-            self.sessions.clear()
-            raise e
+        await run_sync_work(self._load_sessions_from_db)
 
     async def regularly_save_sessions(self, interval_seconds: int = 300):
         """定期将会话记录保存到数据库中
@@ -726,12 +717,30 @@ class ChatManager:
             return session
 
     def _load_sessions_from_db(self) -> None:
-        """从数据库加载全部会话记录"""
+        """整批解析成功后再发布，保留并行启动期间已注册或更新的会话。"""
         read_revision = self._revision_seq
-        with get_db_session() as session:
+        with get_db_session(auto_commit=False) as session:
             rows = session.exec(select(ChatSession)).all()
+        loaded: Dict[str, BotChatSession] = {}
         for row in rows:
-            self._register_loaded_session(row, read_revision)
+            try:
+                loaded[row.session_id] = BotChatSession.from_db_instance(row)
+            except Exception as exc:
+                exc.add_note(f"启动时加载会话失败: session_id={row.session_id}")
+                raise
+
+        with self._session_creation_lock, self._db_save_lock:
+            # 读取快照后被删除的会话不能重新登记。
+            for session_id in self.sessions:
+                loaded.pop(session_id, None)
+            for session_id, revision in self._persisted_revisions.items():
+                if revision > read_revision:
+                    loaded.pop(session_id, None)
+            with self._last_message_lock:
+                for session_id, message in self.last_messages.items():
+                    if chat := loaded.get(session_id):
+                        chat.set_context(message)
+            self.sessions.update(loaded)
 
     def _remember_last_message(self, session_id: str, message: "SessionMessage") -> None:
         with self._last_message_lock:

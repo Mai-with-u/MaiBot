@@ -226,6 +226,7 @@ class PluginRunnerSupervisor:
         self._stderr_drain_task: Optional[asyncio.Task[None]] = None
         self._restart_count: int = 0
         self._running: bool = False
+        self._stop_pending = False
 
         self._register_internal_methods()
 
@@ -692,6 +693,8 @@ class PluginRunnerSupervisor:
         if self._running:
             self._logger.warning("运行环境已在运行，跳过重复启动")
             return
+        if self._stop_pending:
+            await self.stop()
 
         self._running = True
         self._restart_count = 0
@@ -707,10 +710,7 @@ class PluginRunnerSupervisor:
             await self._wait_for_runner_connection(timeout_sec=self._runner_spawn_timeout)
             await self._wait_for_runner_ready()
         except (Exception, asyncio.CancelledError) as exc:
-            self._running = False
-            await self._shutdown_runner(reason="startup_failed")
-            await self._rpc_server.stop()
-            self._clear_runner_state()
+            await self.stop(reason="startup_failed")
             if not isinstance(exc, asyncio.CancelledError):
                 self._startup_failure_reason = f"{type(exc).__name__}: {exc}"
                 self._notify_status_changed()
@@ -719,30 +719,32 @@ class PluginRunnerSupervisor:
         self._health_task = asyncio.create_task(self._health_check_loop(), name="PluginRunnerSupervisor.health")
         self._log_startup_summary()
 
-    async def stop(self) -> None:
+    async def stop(self, *, reason: str = "host_stop") -> None:
         """停止 Supervisor。"""
-        if not self._running:
+        if not self._running and not self._stop_pending:
             return
 
         self._running = False
-        self._usage_loaded_plugin_ids.clear()
-        self._notify_status_changed()
-        self._plugin_recovery_targets.clear()
-        self._plugin_recovery_attempts.clear()
-        self._rpc_server.abort_pending_requests("PluginRunnerSupervisor 正在停止")
+        self._stop_pending = True
+        # 依次停止分发、Runner、RPC。前一步失败时仍清理其余资源，并保留重试状态。
+        async with contextlib.AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(self._rpc_server.stop)
+            cleanup.push_async_callback(self._shutdown_runner, reason=reason)
+            cleanup.push_async_callback(self._hook_dispatcher.stop)
+            cleanup.push_async_callback(self._event_dispatcher.stop)
+            self._usage_loaded_plugin_ids.clear()
+            self._notify_status_changed()
+            self._plugin_recovery_targets.clear()
+            self._plugin_recovery_attempts.clear()
+            self._rpc_server.abort_pending_requests("PluginRunnerSupervisor 正在停止")
 
-        if self._health_task is not None:
-            self._health_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._health_task
-            self._health_task = None
-
-        await self._event_dispatcher.stop()
-        await self._hook_dispatcher.stop()
-        await self._shutdown_runner(reason="host_stop")
-        await self._rpc_server.stop()
+            if self._health_task is not None:
+                health_task, self._health_task = self._health_task, None
+                health_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await health_task
         self._clear_runner_state()
-
+        self._stop_pending = False
         self._logger.info("已停止")
 
     async def invoke_plugin(
@@ -2173,28 +2175,26 @@ class PluginRunnerSupervisor:
                 except asyncio.TimeoutError:
                     self._logger.warning("Runner terminate 超时，尝试 kill")
                     process.kill()
-                    with contextlib.suppress(Exception):
+                    try:
                         await asyncio.wait_for(process.wait(), timeout=kill_timeout_sec)
+                    except asyncio.TimeoutError as exc:
+                        raise RuntimeError(f"Runner 退出未确认: pid={process.pid} reason={reason}") from exc
 
         self._logger.info(f"Runner 退出: pid={process.pid} returncode={process.returncode} reason={reason}")
-        self._runner_process = None
 
         if self._stderr_drain_task is not None:
-            if process.returncode is not None:
-                # 已退出进程的 stderr 可能仍有缓冲；立即 cancel 会丢失最关键的异常堆栈。
-                try:
-                    await asyncio.wait_for(self._stderr_drain_task, timeout=1.0)
-                except asyncio.TimeoutError:
-                    self._logger.warning("Runner 已退出，但等待 stderr 排空超时")
-            else:
-                self._stderr_drain_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._stderr_drain_task
-            self._stderr_drain_task = None
+            # 已退出进程的 stderr 可能仍有缓冲；立即 cancel 会丢失最关键的异常堆栈。
+            try:
+                await asyncio.wait_for(self._stderr_drain_task, timeout=1.0)
+            except asyncio.TimeoutError:
+                self._logger.warning("Runner 已退出，但等待 stderr 排空超时")
+            finally:
+                self._stderr_drain_task = None
 
         for plugin_id in list(self._message_gateway_states.keys()):
             await self._unregister_all_message_gateway_drivers_for_plugin(plugin_id)
         self._clear_runner_state()
+        self._runner_process = None
 
     async def _health_check_loop(self) -> None:
         """周期性检查 Runner 健康状态，并在必要时重启。"""

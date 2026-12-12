@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Iterator
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from sqlmodel import SQLModel, Session, create_engine
 import pytest
@@ -27,6 +27,38 @@ def manager(monkeypatch: pytest.MonkeyPatch) -> ChatManager:
     monkeypatch.setattr(module, "get_db_session", fail)
     monkeypatch.setattr(database, "get_db_session", fail)
     return manager
+
+
+@pytest.mark.asyncio
+async def test_chat_startup_reports_load_failure_without_losing_active_sessions(manager: ChatManager) -> None:
+    active = BotChatSession("active", "qq", user_id="123")
+    manager.sessions["active"] = active
+    with pytest.raises(OSError, match="会话查询失败"):
+        await manager.initialize()
+    assert manager.sessions == {"active": active}
+
+
+@pytest.mark.asyncio
+async def test_chat_startup_publishes_only_complete_loads(manager: ChatManager, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = MagicMock()
+    monkeypatch.setattr(sys.modules[ChatManager.__module__], "get_db_session", db)
+    stored = ChatSession(session_id="stored", platform="qq", user_id=None, group_id="456")
+    active = BotChatSession("active", "qq", user_id="123")
+    rows = [
+        stored,
+        ChatSession(session_id="active", platform="qq", user_id="123"),
+        ChatSession(session_id="broken", platform="qq", user_id=None),
+    ]
+    db.return_value.__enter__.return_value.exec.return_value.all.return_value = rows
+    manager.sessions["active"] = active
+    with pytest.raises(AssertionError, match="UserID"):
+        await manager.initialize()
+    assert manager.sessions == {"active": active}
+
+    rows.pop()
+    await manager.initialize()
+    assert manager.sessions["active"] is active
+    assert manager.sessions["stored"].group_id == "456"
 
 
 def test_session_failure_does_not_enable_learning(manager: ChatManager, monkeypatch: pytest.MonkeyPatch) -> None:

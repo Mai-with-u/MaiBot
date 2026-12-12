@@ -8,6 +8,7 @@
 5. 提供统一的能力实现注册接口，使插件可以调用主程序功能
 """
 
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +17,6 @@ from typing import (
     Any,
     Awaitable,
     Callable,
-    Coroutine,
     Dict,
     Iterable,
     List,
@@ -133,6 +133,7 @@ class PluginRuntimeManager(
         self._builtin_supervisor: Optional[PluginSupervisor] = None
         self._third_party_supervisor: Optional[PluginSupervisor] = None
         self._started: bool = False
+        self._stop_pending = False
         self._plugin_file_watcher: Optional[FileWatcher] = None
         self._plugin_source_watcher_subscription_id: Optional[str] = None
         self._plugin_config_watcher_subscriptions: Dict[str, Tuple[Path, str]] = {}
@@ -254,10 +255,7 @@ class PluginRuntimeManager(
             except asyncio.CancelledError:
                 pass
         if self._plugin_usage_tracker is not None:
-            try:
-                await self._plugin_usage_tracker.save()
-            except Exception:
-                logger.exception("停止插件运行时保存累计使用时长失败")
+            await self._plugin_usage_tracker.save()
 
     async def get_plugin_state_snapshot(self) -> Dict[str, Any]:
         """在主循环读取索引与运行状态的同一份内存快照，不扫描目录。"""
@@ -848,21 +846,35 @@ class PluginRuntimeManager(
             if not started_supervisors:
                 raise RuntimeError("所有插件运行时分组均启动失败")
         except (Exception, asyncio.CancelledError):
-            await asyncio.gather(*(supervisor.stop() for supervisor in self.supervisors), return_exceptions=True)
+            await self._stop_supervisors(keep_status=True)
             raise
 
         return started_supervisors
 
-    async def _stop_supervisors(self) -> None:
-        """停止当前全部 Supervisor。"""
+    async def _stop_supervisors(self, *, keep_status: bool = False) -> None:
+        """并行停止各组，保留停止失败的分组供重试。启动失败时还需保留分组诊断。"""
 
         supervisors = self.supervisors
         if not supervisors:
             return
 
-        await asyncio.gather(*(supervisor.stop() for supervisor in supervisors), return_exceptions=True)
-        self._builtin_supervisor = None
-        self._third_party_supervisor = None
+        results = await asyncio.gather(*(supervisor.stop() for supervisor in supervisors), return_exceptions=True)
+        failures: Dict[str, Exception] = {}
+        for supervisor, result in zip(supervisors, results, strict=True):
+            if isinstance(result, asyncio.CancelledError):
+                error = RuntimeError(f"插件运行时分组 {supervisor.group_name} 停止被取消")
+                error.__cause__ = result
+                failures[supervisor.group_name] = error
+            elif isinstance(result, Exception):
+                result.add_note(f"插件运行时分组 {supervisor.group_name} 停止失败")
+                failures[supervisor.group_name] = result
+            elif not keep_status:
+                if supervisor is self._builtin_supervisor:
+                    self._builtin_supervisor = None
+                elif supervisor is self._third_party_supervisor:
+                    self._third_party_supervisor = None
+        if failures:
+            raise ExceptionGroup(f"插件运行时分组停止失败: {', '.join(failures)}", list(failures.values()))
 
     async def _restart_supervisors(self, reason: str) -> bool:
         """重启当前全部 Supervisor。
@@ -875,18 +887,20 @@ class PluginRuntimeManager(
         """
 
         builtin_dirs, third_party_dirs = self._resolve_runtime_plugin_dirs()
-        self._applied_plugin_configs.clear()
-        self._cleanup_plugin_load_residue_dirs(third_party_dirs)
         logger.info(f"开始重启插件运行时 Supervisor: {reason}")
-        await self._stop_supervisors()
-        self._build_supervisors(builtin_dirs, third_party_dirs)
 
         try:
+            await self._stop_supervisors()
+            if not self._started:
+                logger.info(f"插件运行时正在关停，取消重建分组: {reason}")
+                return False
+            self._applied_plugin_configs.clear()
+            self._cleanup_plugin_load_residue_dirs(third_party_dirs)
+            self._build_supervisors(builtin_dirs, third_party_dirs)
             await self._start_supervisors(builtin_dirs, third_party_dirs)
         except Exception as exc:
             logger.error(f"重启插件运行时 Supervisor 失败: {exc}", exc_info=True)
-            # 失败状态保留给 WebUI；下一次重启会重建分组。
-            await asyncio.gather(*(supervisor.stop() for supervisor in self.supervisors), return_exceptions=True)
+            self._notify_status_changed()
             return False
 
         await self._refresh_plugin_config_watch_subscriptions()
@@ -900,6 +914,8 @@ class PluginRuntimeManager(
         if self._started:
             logger.warning("PluginRuntimeManager 已在运行中，跳过重复启动")
             return
+        if self._stop_pending or self.supervisors:
+            await self.stop()
 
         # 元数据索引独立于插件激活；运行时禁用或仍在加载时也能查看已安装插件。
         plugin_root = third_party_plugin_root()
@@ -939,7 +955,6 @@ class PluginRuntimeManager(
         with diagnostic_stage("plugin_runtime.build_supervisors"):
             self._build_supervisors(builtin_dirs, third_party_dirs)
 
-        started_supervisors: List["PluginSupervisor"] = []
         try:
             await self._start_plugin_usage_tracking()
             platform_io_manager.set_inbound_dispatcher(self._dispatch_platform_inbound)
@@ -962,37 +977,51 @@ class PluginRuntimeManager(
             logger.info(
                 f"已启动 {len(started_supervisors)} 个独立插件运行时：{'；'.join(runtime_descriptions)}"
             )
-        except asyncio.CancelledError:
-            await self._stop_plugin_usage_tracking()
+        except (Exception, asyncio.CancelledError):
+            await self._stop_runtime(keep_status=True)
             raise
-        except Exception as e:
-            await self._stop_plugin_usage_tracking()
-            logger.error(f"插件运行时启动失败: {e}", exc_info=True)
-            await self._stop_plugin_file_watcher()
-            if self._config_reload_callback_registered:
-                config_manager.unregister_reload_callback(self._config_reload_callback)
-                self._config_reload_callback_registered = False
-            await asyncio.gather(*(sv.stop() for sv in started_supervisors), return_exceptions=True)
-            platform_io_manager.clear_inbound_dispatcher()
-            try:
-                await platform_io_manager.stop()
-            except Exception as platform_io_exc:
-                logger.warning(f"Platform IO 停止失败: {platform_io_exc}")
-            await self._hook_dispatcher.stop()
-            self._started = False
-            self._notify_status_changed()
-            # 保留失败分组的状态供 WebUI 展示，显式 stop 或下一次 start 再清理。
 
     async def stop(self) -> None:
         """停止所有插件运行时"""
-        await self._plugin_catalog.stop()
-        if not self._started and not self.supervisors:
+        if not self._started and not self.supervisors and not self._stop_pending:
+            await self._plugin_catalog.stop()
             return
+        await self._stop_runtime(keep_status=False)
+        logger.info("插件运行时已停止")
 
-        # 进入关停即结算；后续 watcher / 插件清理异常也不会遗留周期保存任务。
-        await self._stop_plugin_usage_tracking()
+    async def _stop_runtime(self, *, keep_status: bool) -> None:
+        """停止接收变更，再按依赖顺序释放资源，将清理错误交给宿主。"""
+        self._started = False
+        self._stop_pending = True
         platform_io_manager = get_platform_io_manager()
-        await self._stop_plugin_file_watcher()
+
+        async def stop_after_updates() -> None:
+            # 安装和配置变更可能正在重建分组，等更新事务结束后再接管剩余分组。
+            async with self._plugin_file_update_lock:
+                await self._stop_supervisors(keep_status=keep_status)
+
+        shutting_down = is_shutdown_requested()
+        try:
+            async with AsyncExitStack() as cleanup:
+                # 宿主退出时先取消观察任务，运行中重启时保留插件停止阶段的 Hook。
+                if not shutting_down:
+                    cleanup.push_async_callback(self._hook_dispatcher.stop)
+                cleanup.push_async_callback(platform_io_manager.stop)
+                cleanup.callback(platform_io_manager.clear_inbound_dispatcher)
+                cleanup.push_async_callback(stop_after_updates)
+                if shutting_down:
+                    cleanup.push_async_callback(self._hook_dispatcher.stop)
+                cleanup.push_async_callback(self._stop_plugin_updates)
+                cleanup.push_async_callback(self._stop_plugin_file_watcher)
+                cleanup.push_async_callback(self._stop_plugin_usage_tracking)
+                await self._plugin_catalog.stop()
+            self._stop_pending = False
+        finally:
+            self._offline_adapter_plugin_ids.clear()
+            self._plugin_path_cache.clear()
+            self._notify_status_changed()
+
+    async def _stop_plugin_updates(self) -> None:
         if self._config_reload_callback_registered:
             config_manager.unregister_reload_callback(self._config_reload_callback)
             self._config_reload_callback_registered = False
@@ -1016,40 +1045,6 @@ class PluginRuntimeManager(
                 pass
         self._config_broadcast_task = None
         self._pending_config_broadcast_scopes.clear()
-        if is_shutdown_requested():
-            await self._hook_dispatcher.stop()
-
-        coroutines: List[Coroutine[Any, Any, None]] = []
-        if self._builtin_supervisor:
-            coroutines.append(self._builtin_supervisor.stop())
-        if self._third_party_supervisor:
-            coroutines.append(self._third_party_supervisor.stop())
-
-        stop_errors: List[str] = []
-        try:
-            results = await asyncio.gather(*coroutines, return_exceptions=True)
-            for result in results:
-                if isinstance(result, Exception):
-                    stop_errors.append(str(result))
-
-            platform_io_manager.clear_inbound_dispatcher()
-            try:
-                await platform_io_manager.stop()
-            except Exception as exc:
-                stop_errors.append(f"Platform IO: {exc}")
-
-            if stop_errors:
-                logger.error(f"插件运行时停止过程中存在错误: {'; '.join(stop_errors)}")
-            else:
-                logger.info("插件运行时已停止")
-        finally:
-            await self._hook_dispatcher.stop()
-            self._started = False
-            self._notify_status_changed()
-            self._offline_adapter_plugin_ids.clear()
-            self._builtin_supervisor = None
-            self._third_party_supervisor = None
-            self._plugin_path_cache.clear()
 
     @property
     def is_running(self) -> bool:
