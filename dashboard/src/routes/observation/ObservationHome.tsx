@@ -27,7 +27,7 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { RestartOverlay } from '@/components/restart-overlay'
-import { SearchSuggestions } from '@/components/search-suggestions'
+import { SearchIndexError, SearchSuggestions } from '@/components/search-suggestions'
 import { ActionBar } from '@/components/ui/action-bar'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Board, BoardGrid, BoardModule, BoardRule, BoardScreen } from '@/components/ui/board'
@@ -168,7 +168,13 @@ function ObservationHomeContent() {
     setTimeRange,
     fetchDashboardData,
   } = useDashboardData()
-  const { featureStatus, fetchFeatureStatus } = useFeatureStatus()
+  const featureStatus = useFeatureStatus()
+  const featureLabels = {
+    mixed: t('home.botStatus.loading'),
+    error: t('common.error'),
+    on: t('home.botStatus.enabled'),
+    off: t('home.botStatus.disabled'),
+  }
   const { localCacheStats, isLocalCacheStatsLoading, fetchLocalCacheStats } = useLocalCacheMetrics()
   const { uncheckedCount, fetchReviewStats } = useReviewStats()
   const { hitokoto, hitokotoSettings, fetchHitokoto, saveHitokotoSettings } = useMaibotVersion()
@@ -208,11 +214,10 @@ function ObservationHomeContent() {
 
   useEffect(() => {
     void fetchBotStatus()
-    fetchFeatureStatus()
     fetchLocalCacheStats()
     fetchReviewStats()
     fetchHitokoto()
-  }, [fetchBotStatus, fetchFeatureStatus, fetchHitokoto, fetchLocalCacheStats, fetchReviewStats])
+  }, [fetchBotStatus, fetchHitokoto, fetchLocalCacheStats, fetchReviewStats])
 
   // 时间范围只重拉仪表盘统计；状态、缓存、审核和一言不跟着刷新。
   useEffect(() => {
@@ -374,14 +379,16 @@ function ObservationHomeContent() {
             )}
           </div>
           <div data-board-divider="true" className="flex gap-6 pt-3 text-sm">
-            <span className="inline-flex items-center gap-2">
-              <StatusLight status={featureStatus.visualEnabled ? 'on' : 'off'} decorative />
-              {t('home.botStatus.visualEnabled')}
-            </span>
-            <span className="inline-flex items-center gap-2">
-              <StatusLight status={featureStatus.memoryEnabled ? 'on' : 'off'} decorative />
-              {t('home.botStatus.memoryEnabled')}
-            </span>
+            {(['visual', 'memory'] as const).map((key) => {
+              const status = featureStatus[key]
+              const label = featureLabels[status]
+              return (
+                <span key={key} className="inline-flex items-center gap-2" title={label}>
+                  <StatusLight status={status} label={label} />
+                  {t(`home.botStatus.${key}Enabled`)}
+                </span>
+              )
+            })}
             {petEnabled && (
               <span className="inline-flex items-center gap-2">
                 <StatusLight status={petStatus?.ready ? 'on' : 'mixed'} decorative />
@@ -1288,7 +1295,9 @@ function HomeQuickComposer({ botName }: { botName: string }) {
   const [draft, setDraft] = useState('')
   const [composerMode, setComposerMode] = useState<ComposerMode>(loadComposerMode)
   const helpQuery = composerMode === 'ask' ? draft.trim().toLowerCase() : ''
-  const { searchItems, configSearchItems } = useSearchIndex(Boolean(helpQuery))
+  const { searchItems, configSearchItems, configIndexError, retryConfigIndex } = useSearchIndex(
+    Boolean(helpQuery)
+  )
   const helpMatches = helpQuery
     ? matchSearchItems([...searchItems, ...configSearchItems], helpQuery, 6)
     : []
@@ -1324,7 +1333,11 @@ function HomeQuickComposer({ botName }: { botName: string }) {
       onSubmit={submitDraft}
       aria-label={t(composerMode === 'ask' ? 'observation.askTitle' : 'observation.quickChat')}
     >
-      <SearchSuggestions items={helpMatches} />
+      <SearchSuggestions items={helpMatches}>
+        {configIndexError && (
+          <SearchIndexError message={configIndexError} onRetry={retryConfigIndex} />
+        )}
+      </SearchSuggestions>
       {composerMode === 'ask' ? (
         <Button asChild variant="outline" size="sm" className="shrink-0 whitespace-nowrap">
           <Link to="/help-history">{t('observation.helpHistory')}</Link>

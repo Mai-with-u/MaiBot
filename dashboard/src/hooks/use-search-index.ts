@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useReducer, useState } from 'react'
 import { FileText, SlidersHorizontal } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
@@ -139,14 +139,19 @@ export function useSearchIndex(open: boolean) {
     t,
   } = useTranslation()
   const menuSections = useMenuSections()
-  const [configIndex, setConfigIndex] = useState<{ language: string; items: SearchItem[] }>()
+  const [configIndex, setConfigIndex] = useState<{
+    language: string
+    items: SearchItem[]
+    error: string
+  }>()
   const [configIndexLoading, setConfigIndexLoading] = useState(false)
-  const configIndexReady = configIndex?.language === language
-  const configSearchItems = configIndexReady ? configIndex.items : emptyIndex
-  const configItemCount = configSearchItems.length
+  const [retryCount, retryConfigIndex] = useReducer((count: number) => count + 1, 0)
+  const current = configIndex?.language === language ? configIndex : undefined
+  const configIndexReady = current?.error === ''
+  const configSearchItems = current?.items ?? emptyIndex
 
   useEffect(() => {
-    if (!open || configItemCount > 0) {
+    if (!open || configIndexReady) {
       return
     }
 
@@ -154,7 +159,7 @@ export function useSearchIndex(open: boolean) {
 
     const loadConfigSearchItems = async () => {
       setConfigIndexLoading(true)
-      // 两个 schema 独立加载，一个失败仍可索引另一个的字段。
+      // 两个 schema 独立加载。重试和再次打开时，API 缓存会复用已成功的请求。
       const results = await Promise.allSettled(
         configSources.map(async (source) =>
           collectConfigFields(await source.load(), source, language)
@@ -162,8 +167,20 @@ export function useSearchIndex(open: boolean) {
       )
       if (cancelled) return
 
-      const items = results.flatMap((result) => (result.status === 'fulfilled' ? result.value : []))
-      setConfigIndex({ language, items })
+      const items: SearchItem[] = []
+      const errors: string[] = []
+      results.forEach((result, index) => {
+        if (result.status === 'fulfilled') {
+          items.push(...result.value)
+        } else {
+          const source = configSources[index].label
+          console.error(`加载${source}搜索索引失败`, result.reason)
+          errors.push(
+            `${source} · ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`
+          )
+        }
+      })
+      setConfigIndex({ language, items, error: errors.join(' / ') })
       setConfigIndexLoading(false)
     }
 
@@ -172,7 +189,7 @@ export function useSearchIndex(open: boolean) {
     return () => {
       cancelled = true
     }
-  }, [configItemCount, language, open])
+  }, [configIndexReady, language, open, retryCount])
 
   const searchItems: SearchItem[] = useMemo(
     () =>
@@ -197,5 +214,13 @@ export function useSearchIndex(open: boolean) {
     [menuSections, t]
   )
 
-  return { searchItems, configSearchItems, configIndexLoading, configIndexReady }
+  const configIndexError = open && !configIndexLoading ? current?.error : undefined
+  return {
+    searchItems,
+    configSearchItems,
+    configIndexLoading,
+    configIndexReady,
+    configIndexError,
+    retryConfigIndex,
+  }
 }
