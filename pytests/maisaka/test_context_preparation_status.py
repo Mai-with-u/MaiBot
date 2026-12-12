@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import asyncio
 
@@ -37,10 +37,15 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
     monkeypatch.setattr(reasoning_engine.logger, "info", logs.append)
     engine = object.__new__(reasoning_engine.MaisakaReasoningEngine)
     engine._force_reply_without_tools = False
+    history = []
+    select_history = Mock(return_value=(history, "test"))
     engine._runtime = cast(MaisakaHeartFlowChatting, SimpleNamespace(
         session_id="session",
         log_prefix="[测试]",
         _chat_history=[],
+        _max_context_size=100,
+        chat_stream=SimpleNamespace(is_group_session=False),
+        _chat_loop_service=SimpleNamespace(select_llm_context_messages=select_history),
         _cycle_counter=1,
         _consecutive_wait_count=0,
         _update_stage_status=lambda *args, **kwargs: statuses.append(args),
@@ -65,6 +70,12 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
     assert not any("上下文准备" in entry for entry in logs)
     release_profile.set()
     await task
+    select_history.assert_called_once_with([], request_kind="planner", max_context_size=100, is_group_chat=False)
+    assert engine._build_action_tool_definitions.call_args.kwargs["selected_history"] is history
+    assert engine._refresh_jargon_reference_message.call_args.kwargs["selected_history"] is history
+    planner_history, reason = engine._run_interruptible_planner.call_args.kwargs["preselected_history"]
+    assert planner_history is history
+    assert reason == "test"
     assert engine._run_interruptible_planner.call_args.kwargs["injected_user_messages"] == ["记忆", "画像", "图片"]
     assert engine._run_interruptible_planner.call_args.kwargs["deferred_tools_reminder"] == "工具目录"
     (summary,) = [entry for entry in logs if "上下文准备" in entry]

@@ -276,8 +276,7 @@ class MaisakaReasoningEngine:
         injected_user_messages: Optional[list[str]] = None,
         tail_user_messages: Optional[list[str]] = None,
         tool_definitions: Optional[Sequence[ToolDefinitionInput]] = None,
-        selected_history: Optional[list[LLMContextMessage]] = None,
-        selection_reason: Optional[str] = None,
+        preselected_history: Tuple[List[LLMContextMessage], str],
         on_private_screen: Callable[[], None] | None = None,
     ) -> Any:
         """运行一轮可被新消息打断的主 planner 请求。"""
@@ -303,9 +302,7 @@ class MaisakaReasoningEngine:
                     tool_definitions=tool_definitions,
                     max_context_size=self._runtime._max_context_size,
                     logical_turn_id=self._active_logical_turn_id,
-                    preselected_history=None
-                    if selected_history is None
-                    else (selected_history, selection_reason or ""),
+                    preselected_history=preselected_history,
                 )
             )
             # 在完整请求期间监听中断，流暂时没有数据时也能取消，不采用迟到的输出。
@@ -317,7 +314,7 @@ class MaisakaReasoningEngine:
     async def _build_action_tool_definitions(
         self,
         state: CycleRuntimeState,
-        selected_history: Optional[list[LLMContextMessage]] = None,
+        selected_history: List[LLMContextMessage],
     ) -> tuple[list[ToolDefinitionInput], str]:
         """构造 Action Loop 阶段可见的工具定义与 deferred tools 提示。"""
 
@@ -354,13 +351,6 @@ class MaisakaReasoningEngine:
             self._runtime.set_current_action_tool_names([spec.name for spec in active_specs])
             return [spec.to_llm_definition() for spec in active_specs], ""
 
-        if selected_history is None:
-            selected_history, _ = self._runtime._chat_loop_service.select_llm_context_messages(
-                self._runtime._chat_history,
-                request_kind="planner",
-                max_context_size=self._runtime._max_context_size,
-                is_group_chat=self._runtime.chat_stream.is_group_session,
-            )
         self._runtime.sync_discovered_deferred_tools_with_context(selected_history)
         discovered_deferred_tool_specs = self._runtime.get_discovered_deferred_tool_specs()
         active_specs = [*visible_builtin_tool_specs, *discovered_deferred_tool_specs]
@@ -497,12 +487,7 @@ class MaisakaReasoningEngine:
 
         existing_jargon_contents = extract_jargon_reference_contents(self._runtime._chat_history)
         if selected_history is None:
-            selected_history, _ = self._runtime._chat_loop_service.select_llm_context_messages(
-                self._runtime._chat_history,
-                request_kind="planner",
-                max_context_size=self._runtime._max_context_size,
-                is_group_chat=self._runtime.chat_stream.is_group_session,
-            )
+            selected_history, _ = self._select_shared_planner_history()
         reference_message = await asyncio.to_thread(
             build_jargon_reference_message,
             session_id=str(self._runtime.session_id or ""),
@@ -799,24 +784,15 @@ class MaisakaReasoningEngine:
             detail=detail,
         )
 
-    def _select_shared_planner_history(self) -> tuple[Optional[list[LLMContextMessage]], Optional[str]]:
-        """本轮只选择一次上下文；测试用的未初始化运行时保持原路径。"""
+    def _select_shared_planner_history(self) -> Tuple[List[LLMContextMessage], str]:
+        """工具目录、黑话参考和主 Planner 共用本轮上下文。"""
 
         runtime = self._runtime
-        if not hasattr(runtime, "_chat_loop_service") or not hasattr(runtime, "_chat_history"):
-            return None, None
-        chat_loop_service = runtime._chat_loop_service
-        if not hasattr(chat_loop_service, "select_llm_context_messages"):
-            return None, None
-        is_group_chat = False
-        if hasattr(runtime, "chat_stream"):
-            is_group_chat = bool(runtime.chat_stream.is_group_session)
-        max_context_size = runtime._max_context_size if hasattr(runtime, "_max_context_size") else None
-        return chat_loop_service.select_llm_context_messages(
+        return runtime._chat_loop_service.select_llm_context_messages(
             runtime._chat_history,
             request_kind="planner",
-            max_context_size=max_context_size,
-            is_group_chat=is_group_chat,
+            max_context_size=runtime._max_context_size,
+            is_group_chat=runtime.chat_stream.is_group_session,
         )
 
     async def _run_planner_request(
@@ -863,7 +839,7 @@ class MaisakaReasoningEngine:
             prepare_jargon(),
         )
         action_tool_definitions = self._limit_tools_for_forced_reply(action_tool_definitions)
-        if jargon_reference_message is not None and selected_history is not None:
+        if jargon_reference_message is not None:
             selected_history = [*selected_history, jargon_reference_message]
         injected_user_messages = await self._build_planner_injected_user_messages(
             profile_message=trigger_message,
@@ -914,8 +890,7 @@ class MaisakaReasoningEngine:
                 injected_user_messages=injected_user_messages or None,
                 tail_user_messages=build_consecutive_wait_reminders(self._runtime._consecutive_wait_count),
                 tool_definitions=action_tool_definitions,
-                selected_history=selected_history,
-                selection_reason=selection_reason,
+                preselected_history=(selected_history, selection_reason),
             )
         finally:
             state.planner_ended_at = time.time()

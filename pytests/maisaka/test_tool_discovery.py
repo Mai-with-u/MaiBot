@@ -35,7 +35,6 @@ from src.llm_models.payload_content.tool_option import ToolCall, normalize_tool_
 from src.maisaka.builtin_tool import subagent
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.tool_search import get_tool_spec, handle_tool
-from src.maisaka.chat_loop_service import MaisakaChatLoopService
 from src.maisaka.context.messages import LLMContextMessage, ModelOutputContextMessage, ToolResultMessage
 from src.maisaka.focus.group_runtime import FocusGroupRuntime
 from src.maisaka.focus.tools import FocusToolRouter
@@ -83,9 +82,6 @@ def runtime(spec=None) -> MaisakaHeartFlowChatting:
     search.metadata.update(builtin_stage="action", visibility="visible")
     definitions = [search, spec or plugin_spec()]
     chat._tool_registry = cast(ToolRegistry, SimpleNamespace(list_tools=AsyncMock(return_value=definitions)))
-    chat._chat_loop_service = cast(
-        MaisakaChatLoopService, SimpleNamespace(select_llm_context_messages=lambda history, **kwargs: (history, "test")),
-    )
     return chat
 
 
@@ -239,13 +235,13 @@ async def test_search_keeps_top_level_tools_and_directory_stable_across_rounds(m
     chat = runtime()
     engine = MaisakaReasoningEngine(chat)
     engine._turn_passive_replyer = False
-    before, directory = await engine._build_action_tool_definitions(CycleRuntimeState())
+    before, directory = await engine._build_action_tool_definitions(CycleRuntimeState(), chat._chat_history)
     assert [_tool_definition_name(tool) for tool in before] == (["tool_search", "plugin_query"] if load_all else ["tool_search"])
     assert ("plugin_query" in directory) is not load_all
     assert chat.is_action_tool_currently_available("plugin_query") is load_all
     result = await handle_tool(_tool_context(chat, engine), ToolInvocation(tool_name="tool_search", arguments={"query": "plugin_query"}))
     append_search(chat, result)
-    after, next_directory = await engine._build_action_tool_definitions(CycleRuntimeState())
+    after, next_directory = await engine._build_action_tool_definitions(CycleRuntimeState(), chat._chat_history)
     assert before == after
     assert directory == next_directory
     assert chat.is_action_tool_currently_available("plugin_query")
@@ -256,7 +252,7 @@ async def test_search_keeps_top_level_tools_and_directory_stable_across_rounds(m
     assert "next_action" not in payload
     # 按需加载时，删除加载历史会清除执行状态；全量加载时工具依然可执行。
     chat._chat_history.clear()
-    trimmed, trimmed_directory = await engine._build_action_tool_definitions(CycleRuntimeState())
+    trimmed, trimmed_directory = await engine._build_action_tool_definitions(CycleRuntimeState(), chat._chat_history)
     assert trimmed == before
     assert trimmed_directory == directory
     assert chat.is_action_tool_currently_available("plugin_query") is load_all
@@ -375,7 +371,7 @@ async def test_tool_search_inject_top_level_includes_discovered_tools_in_definit
     chat = runtime()
     engine = MaisakaReasoningEngine(chat)
     engine._turn_passive_replyer = False
-    before, _ = await engine._build_action_tool_definitions(CycleRuntimeState())
+    before, _ = await engine._build_action_tool_definitions(CycleRuntimeState(), chat._chat_history)
     assert "plugin_query" not in [_tool_definition_name(tool) for tool in before]
 
     result = await handle_tool(
@@ -386,11 +382,11 @@ async def test_tool_search_inject_top_level_includes_discovered_tools_in_definit
     assert payload["instruction"] == "已将工具定义加入下一轮可用工具列表，请直接发起调用。"
     assert "无需等待顶层" not in payload["instruction"]
     append_search(chat, result)
-    after, _ = await engine._build_action_tool_definitions(CycleRuntimeState())
+    after, _ = await engine._build_action_tool_definitions(CycleRuntimeState(), chat._chat_history)
     assert "plugin_query" in [_tool_definition_name(tool) for tool in after]
 
     monkeypatch.setattr(global_config.capabilities, "tool_search_inject_top_level", False)
-    hidden, _ = await engine._build_action_tool_definitions(CycleRuntimeState())
+    hidden, _ = await engine._build_action_tool_definitions(CycleRuntimeState(), chat._chat_history)
     assert "plugin_query" not in [_tool_definition_name(tool) for tool in hidden]
 
 

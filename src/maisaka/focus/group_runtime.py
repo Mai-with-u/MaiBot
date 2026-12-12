@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from copy import deepcopy
 from datetime import datetime
 from html import escape
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set, Tuple
@@ -27,6 +28,7 @@ from src.llm_models.exceptions import (
     RespParseException,
 )
 from src.llm_models.payload_content.context_item import FunctionCallItem
+from src.llm_models.payload_content.tool_option import ToolCall
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.compaction import ContextSummaryMessage, build_context_summary
 from src.maisaka.context.history import build_prefixed_message_sequence, build_session_message_visible_text
@@ -730,15 +732,17 @@ class FocusGroupRuntime:
             batch = FocusContextEntry(list(response.raw_messages), related)
             self.entries.append(batch)
             await self.checkpoint()
+            tool_calls = response.tool_calls
             await self._emit_response(
                 response,
+                tool_calls,
                 [],
                 started,
                 False,
                 event_type="planner.progress",
-                active_tool_call_id=response.tool_calls[0].call_id if response.tool_calls else "",
+                active_tool_call_id=tool_calls[0].call_id if tool_calls else "",
             )
-            if not response.tool_calls:
+            if not tool_calls:
                 content_preview = " ".join((response.content or "").split())
                 if len(content_preview) > 120:
                     content_preview = f"{content_preview[:119]}…"
@@ -746,13 +750,13 @@ class FocusGroupRuntime:
                     f"Focus Planner 本轮未返回工具调用: scope={self.scope_id} "
                     f"content_preview={content_preview!r}"
                 )
-            monitor_tools, paused = await self._execute_tools(response, batch, generation)
+            monitor_tools, paused = await self._execute_tools(response, tool_calls, batch, generation)
             if self._sent:
                 self.entries.extend(self._sent)
                 self._sent.clear()
-            await self._emit_response(response, monitor_tools, started, paused)
+            await self._emit_response(response, tool_calls, monitor_tools, started, paused)
             await self.checkpoint()
-            if paused or not response.tool_calls:
+            if paused or not tool_calls:
                 if self._wait_until is None:
                     self._consecutive_waits = 0
                 return
@@ -789,6 +793,7 @@ class FocusGroupRuntime:
     async def _execute_tools(
         self,
         response: ChatResponse,
+        tool_calls: List[ToolCall],
         batch: FocusContextEntry,
         generation: int,
     ) -> Tuple[List[Dict[str, Any]], bool]:
@@ -801,14 +806,13 @@ class FocusGroupRuntime:
             for item in response.output_items
             if isinstance(item, FunctionCallItem)
         }
-        for index, call in enumerate(response.tool_calls):
+        for index, call in enumerate(tool_calls):
             tool_started = time.time()
             runtime = None
             spec = None
             condensed = None
             invocation = None
-            raw_args = call.args
-            call_args: Dict[str, Any] = raw_args if raw_args is not None else {}
+            call_args: Dict[str, Any] = call.args if call.args is not None else {}
             if paused or generation != self._generation or self._closed:
                 result = ToolExecutionResult(
                     tool_name=call.func_name,
@@ -819,7 +823,7 @@ class FocusGroupRuntime:
                 self._set_stage("工具执行", f"{call.func_name} → {call_args.get('session_id', '')}")
                 invocation, result, runtime, spec = await self.tools.invoke(
                     call.func_name,
-                    dict(call_args),
+                    deepcopy(call_args),
                     call.call_id,
                     response.content or "",
                 )
@@ -878,7 +882,6 @@ class FocusGroupRuntime:
             item = {
                 "tool_call_id": call.call_id,
                 "tool_name": call.func_name,
-                "tool_args": dict(call_args),
                 "session_id": call_args.get("session_id", ""),
                 "session_name": runtime.session_name if runtime is not None else "",
                 "success": result.success,
@@ -905,16 +908,15 @@ class FocusGroupRuntime:
                         condensed,
                     )
                 )
-                # 监控仍展示模型实际填写的路由参数，底层 Provider 使用的是剥离后的业务参数。
-                item["tool_args"] = dict(call_args)
+            # 监控仍展示模型实际填写的路由参数，底层 Provider 使用的是剥离后的业务参数。
+            item["tool_args"] = call_args
             monitor.append(item)
             if result.success and (result.metadata.get("pause_execution") or result.stop_after_execution):
                 paused = True
-            next_call = (
-                response.tool_calls[index + 1].call_id if index + 1 < len(response.tool_calls) and not paused else ""
-            )
+            next_call = tool_calls[index + 1].call_id if not paused and index + 1 < len(tool_calls) else ""
             await self._emit_response(
                 response,
+                tool_calls,
                 monitor,
                 self._planner_started_at,
                 paused,
@@ -930,6 +932,7 @@ class FocusGroupRuntime:
     async def _emit_response(
         self,
         response: ChatResponse,
+        tool_calls: List[ToolCall],
         tools: List[Dict[str, Any]],
         started: float,
         paused: bool,
@@ -941,7 +944,7 @@ class FocusGroupRuntime:
             return
         session_id = next(iter(self.members))
         owner = self.members[session_id]
-        finished = paused or not response.tool_calls
+        finished = paused or not tool_calls
         if event_type == "planner.finalized":
             self._state = "stop" if finished else "running"
             panels = {}
@@ -957,7 +960,7 @@ class FocusGroupRuntime:
                 planner_prompt_tokens=response.prompt_tokens,
                 planner_model_name=response.model_name,
                 planner_response=response.content or "",
-                planner_tool_calls=list(response.tool_calls),
+                planner_tool_calls=tool_calls,
                 planner_tool_results=[tool.get("summary", "") for tool in tools],
                 planner_tool_detail_results=tools,
                 planner_prompt_section=response.prompt_section,
@@ -977,8 +980,8 @@ class FocusGroupRuntime:
             planner_tool_count=response.tool_count,
             planner_content=response.content or "",
             planner_reasoning=response.reasoning,
-            planner_tool_calls=list(response.tool_calls),
-            planner_native_tool_calls=list(response.native_tool_calls),
+            planner_tool_calls=tool_calls,
+            planner_native_tool_calls=response.native_tool_calls,
             planner_prompt_tokens=response.prompt_tokens,
             planner_completion_tokens=response.completion_tokens,
             planner_total_tokens=response.total_tokens,
