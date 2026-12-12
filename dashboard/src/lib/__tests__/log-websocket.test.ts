@@ -64,7 +64,7 @@ async function flushMicrotasks(): Promise<void> {
 describe('LogWebSocketManager', () => {
   let connectionListener: ((connected: boolean) => void) | null
   let eventListener: ((message: TestWsEvent) => void) | null
-  let reconnectListener: (() => void) | null
+  let reconnectListener: ((failed: { domain: string; topic: string }[]) => void) | null
 
   beforeEach(() => {
     vi.useFakeTimers()
@@ -83,7 +83,7 @@ describe('LogWebSocketManager', () => {
       listener(true)
       return vi.fn()
     })
-    wsMocks.onReconnect.mockImplementation((listener: () => void) => {
+    wsMocks.onReconnect.mockImplementation((listener: typeof reconnectListener) => {
       reconnectListener = listener
       return vi.fn()
     })
@@ -171,16 +171,34 @@ describe('LogWebSocketManager', () => {
     stopListening()
   })
 
-  it('底层重连后显式确认日志订阅', async () => {
+  it('底层已确认的日志订阅不再重复读取快照', async () => {
     const manager = new LogWebSocketManager()
     const stopListening = manager.onLog(vi.fn())
     await manager.connect()
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
 
-    reconnectListener?.()
+    connectionListener?.(false)
+    connectionListener?.(true)
+    expect(manager.getConnectionStatus()).toBe(false)
+    reconnectListener?.([{ domain: 'plugin_runtime', topic: 'main' }])
+    await flushMicrotasks()
+    expect(manager.getConnectionStatus()).toBe(true)
+    expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
+    expect(authMocks.checkAuthStatus).toHaveBeenCalledTimes(1)
+
+    stopListening()
+  })
+
+  it('只有日志订阅恢复失败时才补订', async () => {
+    const manager = new LogWebSocketManager()
+    const stopListening = manager.onLog(vi.fn())
+    await manager.connect()
+    connectionListener?.(false)
+    connectionListener?.(true)
+    reconnectListener?.([{ domain: 'logs', topic: 'main' }])
     await flushMicrotasks()
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(2)
-
+    expect(manager.getConnectionStatus()).toBe(true)
     stopListening()
   })
 
@@ -318,7 +336,7 @@ describe('LogWebSocketManager', () => {
     stopListening()
     wsMocks.subscribe.mockClear()
 
-    reconnectListener?.()
+    reconnectListener?.([])
     await flushMicrotasks()
     expect(wsMocks.subscribe).not.toHaveBeenCalled()
   })

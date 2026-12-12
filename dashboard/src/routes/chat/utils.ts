@@ -1,13 +1,45 @@
 import { getHostRuntime } from '@/host/state'
 
 import { VIRTUAL_TABS_STORAGE_KEY } from './types'
-import type { ChatMessage, ChatTab, SavedVirtualTab } from './types'
+import type {
+  ChatMessage,
+  ChatTab,
+  MessageSegment,
+  SavedVirtualTab,
+  UserMessageEvent,
+} from './types'
 
 const USER_AVATAR_VERSION_STORAGE_KEY = 'maibot_webui_user_avatar_version'
 const CHAT_CLEARED_AT_STORAGE_PREFIX = 'maibot_webui_chat_cleared_at'
 
 // Bot 内部统一聊天中主人的固定用户 ID，与主程序 INTERNAL_CHAT_USER_ID 一致；所有网页聊天室共用这一身份
 export const INTERNAL_CHAT_USER_ID = 'owner'
+
+/** 本人和其他客户端的消息均取自服务端 user_message，使用与历史记录一致的 ID。 */
+export function userMessageFromEvent(event: UserMessageEvent): ChatMessage {
+  const segments: MessageSegment[] = []
+  for (const [type, items] of [
+    ['image', event.images],
+    ['emoji', event.emojis],
+    ['voice', event.voices],
+  ] as const) {
+    for (const item of items) {
+      segments.push({ type, data: `data:${item.mime_type};base64,${item.base64}` })
+    }
+  }
+  for (const file of event.files) segments.push({ type: 'file', data: file })
+  const rich = segments.length > 0
+  if (rich && event.raw_content) segments.unshift({ type: 'text', data: event.raw_content })
+  return {
+    id: event.message_id,
+    type: 'user',
+    content: event.content,
+    timestamp: event.timestamp,
+    sender: event.sender,
+    message_type: rich ? 'rich' : 'text',
+    segments: rich ? segments : undefined,
+  }
+}
 
 export function isChatRuntimeEventCurrent(
   messages: ChatMessage[],

@@ -16,6 +16,8 @@ vi.mock('@/lib/api-base', () => ({
   },
 }))
 
+vi.mock('../auth', () => ({ checkAuthStatus: async () => true }))
+
 vi.mock('../settings-manager', () => ({
   getSetting: (key: string) => {
     const value = apiState.settings[key]
@@ -178,6 +180,68 @@ describe('unifiedWsClient', () => {
     expect(FakeWebSocket.instances).toHaveLength(0)
   })
 
+  it('首次握手失败后补开聊天会话，后续重连不重发消息', async () => {
+    const { chatWsClient } = await import('../chat-ws-client')
+    const initial = chatWsClient.openSession('tab', { user_name: 'Alice' })
+    await flushMicrotasks()
+    FakeWebSocket.instances[0].serverClose(1006)
+    await expect(initial).rejects.toThrow('已关闭')
+
+    await vi.advanceTimersByTimeAsync(1000)
+    const socket = FakeWebSocket.instances[1]
+    socket.serverOpen()
+    await flushMicrotasks()
+    expect(socket.sent).toHaveLength(1)
+    expect(socket.lastSent()).toMatchObject({
+      method: 'session.open',
+      session: 'tab',
+      data: { user_name: 'Alice', restore: true },
+    })
+    socket.serverMessage({ op: 'response', id: socket.lastSent().id, ok: true })
+    await flushMicrotasks()
+    const send = chatWsClient.sendMessage('tab', '只发一次', 'Alice')
+    await flushMicrotasks()
+    expect(socket.lastSent().method).toBe('message.send')
+    socket.serverClose(1006)
+    await expect(send).rejects.toThrow('已关闭')
+
+    await vi.advanceTimersByTimeAsync(1000)
+    const next = FakeWebSocket.instances[2]
+    next.serverOpen()
+    await flushMicrotasks()
+    expect(next.sent).toHaveLength(1)
+    expect(next.lastSent().method).toBe('session.open')
+    next.serverMessage({ op: 'response', id: next.lastSent().id, ok: true })
+  })
+
+  it('正常握手和重连均只打开一次聊天会话、订阅一次日志', async () => {
+    apiState.settings.logCacheSize = 50
+    const { chatWsClient } = await import('../chat-ws-client')
+    const { logWebSocket } = await import('../log-websocket')
+    const opening = chatWsClient.openSession('tab', { user_name: 'Alice' })
+    const stop = logWebSocket.onLog(vi.fn())
+    await flushMicrotasks()
+    for (const index of [0, 1]) {
+      const socket = FakeWebSocket.instances[index]
+      socket.serverOpen()
+      await flushMicrotasks()
+      const requests = socket.sent.map((raw) => JSON.parse(raw) as SentEnvelope)
+      expect(requests.map((req) => req.method ?? req.op).sort()).toEqual([
+        'session.open',
+        'subscribe',
+      ])
+      expect(logWebSocket.getConnectionStatus()).toBe(false)
+      for (const req of requests) socket.serverMessage({ op: 'response', id: req.id, ok: true })
+      await flushMicrotasks()
+      expect(logWebSocket.getConnectionStatus()).toBe(true)
+      expect(socket.sent).toHaveLength(2)
+      socket.serverClose(1006)
+      await vi.advanceTimersByTimeAsync(1000)
+    }
+    await opening
+    stop()
+  })
+
   it('call 发送 call 信封并用响应 data 解析，未知请求 ID 的响应被忽略', async () => {
     const { client, socket } = await connectAndOpen()
 
@@ -296,7 +360,7 @@ describe('unifiedWsClient', () => {
     expect(onReconnect).not.toHaveBeenCalled()
     nextSocket.serverMessage({ op: 'response', id: restorePayload.id, ok: true, data: {} })
     await flushMicrotasks()
-    expect(onReconnect).toHaveBeenCalledTimes(1)
+    expect(onReconnect).toHaveBeenCalledExactlyOnceWith([])
   })
 
   it('达到最大重连次数后停止重连', async () => {
@@ -659,7 +723,7 @@ describe('unifiedWsClient', () => {
     )
   })
 
-  it('恢复订阅失败只记日志仍通知重连；心跳在 socket 非 OPEN 时不发 ping', async () => {
+  it('重连监听器接收未恢复的订阅，心跳在 socket 非 OPEN 时不发 ping', async () => {
     const { client, socket } = await connectAndOpen()
     const subscribePromise = client.subscribe('logs', 'main', { replay: 1 })
     await flushMicrotasks()
@@ -681,7 +745,9 @@ describe('unifiedWsClient', () => {
       error: { message: '恢复失败' },
     })
     await flushMicrotasks()
-    expect(onReconnect).toHaveBeenCalledTimes(1)
+    expect(onReconnect).toHaveBeenCalledExactlyOnceWith([
+      { domain: 'logs', topic: 'main', data: { replay: 1 } },
+    ])
     expect(console.error).toHaveBeenCalledWith('恢复统一 WebSocket 订阅失败:', expect.any(Error))
 
     nextSocket.readyState = FakeWebSocket.CLOSED

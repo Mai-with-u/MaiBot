@@ -84,27 +84,21 @@ export class LogWebSocketManager {
 
     unifiedWsClient.onConnectionChange((connected) => {
       this.transportConnected = connected
-      this.updateConnectionState()
-      if (
-        connected &&
-        this.logCallbacks.size > 0 &&
-        !this.subscriptionActive &&
-        !this.subscribePromise
-      ) {
+      if (!connected) {
+        this.updateConnectionState()
+      } else if (this.logCallbacks.size > 0 && !this.subscriptionActive && !this.subscribePromise) {
         void this.connect()
       }
     })
 
-    unifiedWsClient.onReconnect(() => {
-      if (this.logCallbacks.size === 0) {
-        return
+    unifiedWsClient.onReconnect((failed) => {
+      // 已有订阅由统一连接恢复。每次重新订阅都会触发服务端读取整份日志快照。
+      if (!this.subscriptionActive) return
+      if (failed.some(({ domain, topic }) => domain === 'logs' && topic === 'main')) {
+        this.subscriptionActive = false
+        void this.connect()
       }
-
-      // 底层会尝试恢复订阅，但恢复失败只记录日志。这里再做一次带 ACK 的
-      // 显式确认，让失败进入本管理器的清理与重试流程。
-      this.subscriptionActive = false
       this.updateConnectionState()
-      void this.connect()
     })
 
     this.initialized = true

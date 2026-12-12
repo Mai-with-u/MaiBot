@@ -57,7 +57,7 @@ class ChatWsClient {
   // 记录当前 WS 连接上已打开的会话，避免 React StrictMode 双挂载重复发送 ``session.open``。
   private openedSessions: Set<string> = new Set()
   // 记录正在进行中的打开请求，使同一会话的重复调用复用同一个 Promise。
-  private pendingOpens: Map<string, Promise<void>> = new Map()
+  private pendingOpens = new Map<string, Promise<Record<string, unknown>>>()
   // 页面切换时暂时保留逻辑会话，避免路由卸载立即触发关闭和重建。
   private pendingReleases: Map<string, ReturnType<typeof setTimeout>> = new Map()
 
@@ -96,42 +96,23 @@ class ChatWsClient {
       })
     })
 
-    unifiedWsClient.onReconnect(() => {
-      // 重连后需要重新订阅，清空本地“已打开”标记。
-      this.openedSessions.clear()
-      this.pendingOpens.clear()
-      void this.reopenSessions()
-    })
-
     unifiedWsClient.onConnectionChange((connected) => {
       if (!connected) {
         // 连接断开后，下次重新连上需要重新发送 session.open。
         this.openedSessions.clear()
         this.pendingOpens.clear()
+        return
+      }
+      // 首次握手失败后也会走到这里。仍在等待连接的打开请求会自行发送。
+      for (const [sessionId, payload] of this.sessionPayloads) {
+        if (this.pendingOpens.has(sessionId) || this.openedSessions.has(sessionId)) continue
+        void this.requestOpen(sessionId, payload, true).catch((error) => {
+          console.error(`恢复聊天会话失败 (${sessionId}):`, error)
+        })
       }
     })
 
     this.initialized = true
-  }
-
-  private async reopenSessions(): Promise<void> {
-    const reopenTargets = Array.from(this.sessionPayloads.entries())
-    for (const [sessionId, payload] of reopenTargets) {
-      try {
-        await unifiedWsClient.call({
-          domain: 'chat',
-          method: 'session.open',
-          session: sessionId,
-          data: {
-            ...payload,
-            restore: true,
-          } as Record<string, unknown>,
-        })
-        this.openedSessions.add(sessionId)
-      } catch (error) {
-        console.error(`恢复聊天会话失败 (${sessionId}):`, error)
-      }
-    }
   }
 
   async openSession(sessionId: string, payload: ChatSessionOpenPayload): Promise<void> {
@@ -167,25 +148,29 @@ class ChatWsClient {
       return
     }
 
+    await this.requestOpen(sessionId, payload, isResuming)
+  }
+
+  private async requestOpen(
+    sessionId: string,
+    payload: ChatSessionOpenPayload,
+    restore: boolean
+  ): Promise<void> {
     // 重新绑定失败后服务端会解除旧身份，下一次打开必须重新请求。
     this.openedSessions.delete(sessionId)
-    const requestPayload = isResuming ? { ...payload, restore: true } : payload
-    const openPromise = unifiedWsClient
-      .call({
-        domain: 'chat',
-        method: 'session.open',
-        session: sessionId,
-        data: requestPayload as Record<string, unknown>,
-      })
-      .then(() => {
-        this.openedSessions.add(sessionId)
-      })
+    const openPromise = unifiedWsClient.call({
+      domain: 'chat',
+      method: 'session.open',
+      session: sessionId,
+      data: restore ? { ...payload, restore: true } : { ...payload },
+    })
 
     this.pendingOpens.set(sessionId, openPromise)
     try {
       await openPromise
+      if (this.pendingOpens.get(sessionId) === openPromise) this.openedSessions.add(sessionId)
     } finally {
-      this.pendingOpens.delete(sessionId)
+      if (this.pendingOpens.get(sessionId) === openPromise) this.pendingOpens.delete(sessionId)
     }
   }
 

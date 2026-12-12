@@ -53,11 +53,9 @@ import {
 } from './MobileChat'
 import type {
   ChatImageAttachment,
-  ChatIncomingImage,
   ChatTab,
   ChatMessage,
   ChatRuntimeStatus,
-  MessageSegment,
   ObservedMessagePreview,
   SavedVirtualTab,
   VirtualIdentityConfig,
@@ -77,6 +75,7 @@ import {
   saveUserName,
   saveVirtualTabs,
   setChatClearedAt,
+  userMessageFromEvent,
 } from './utils'
 
 const MAX_CHAT_IMAGES = 8
@@ -113,43 +112,6 @@ function mergeRestoredMessages(
     if (!byId.has(message.id)) byId.set(message.id, message)
   }
   return Array.from(byId.values()).sort((left, right) => left.timestamp - right.timestamp)
-}
-
-function buildImageDataUrl(image: ChatImageAttachment | ChatIncomingImage): string {
-  const dataUrl = image.data_url || ('dataUrl' in image ? image.dataUrl : undefined)
-  if (dataUrl) {
-    return dataUrl
-  }
-
-  const mimeType =
-    image.mime_type || ('mimeType' in image ? image.mimeType : undefined) || 'image/png'
-  return image.base64 ? `data:${mimeType};base64,${image.base64}` : ''
-}
-
-function buildMessageSegments(
-  content: string,
-  images: Array<ChatImageAttachment | ChatIncomingImage>,
-  emojis: Array<ChatImageAttachment | ChatIncomingImage> = []
-): MessageSegment[] {
-  const segments: MessageSegment[] = []
-  if (content) {
-    segments.push({ type: 'text', data: content })
-  }
-
-  for (const image of images) {
-    const dataUrl = buildImageDataUrl(image)
-    if (dataUrl) {
-      segments.push({ type: 'image', data: dataUrl })
-    }
-  }
-  for (const emoji of emojis) {
-    const dataUrl = buildImageDataUrl(emoji)
-    if (dataUrl) {
-      segments.push({ type: 'emoji', data: dataUrl })
-    }
-  }
-
-  return segments
 }
 
 function readImageFile(file: File, id: string): Promise<ChatImageAttachment> {
@@ -627,6 +589,21 @@ export function ChatPage() {
 
   const handleSessionMessage = useCallback(
     (tabId: string, tabType: 'webui' | 'virtual', data: WsMessage) => {
+      if (data.type === 'user_message' || data.type === 'bot_message') {
+        const seen = processedMessagesMapRef.current.get(tabId) ?? new Set<string>()
+        const key =
+          data.type === 'user_message'
+            ? data.message_id
+            : `bot-${data.content}-${Math.floor((data.timestamp || 0) * 1000)}`
+        if (seen.has(key)) return
+        seen.add(key)
+        processedMessagesMapRef.current.set(tabId, seen)
+        if (seen.size > MAX_PROCESSED_MESSAGE_KEYS) {
+          const oldest = seen.values().next().value
+          if (oldest !== undefined) seen.delete(oldest)
+        }
+      }
+
       switch (data.type) {
         case 'session_info':
           if (tabType === 'webui' && data.user_name) {
@@ -696,57 +673,10 @@ export function ChatPage() {
           })
           break
 
-        case 'user_message': {
+        case 'user_message':
           updateTab(tabId, { runtimeStatus: null })
-          // 同一身份可能有多个网页和桌宠等插件界面同时在线，只跳过本标签页自己发出的回显
-          const ownSessionId = tabsRef.current.find((tab) => tab.id === tabId)?.sessionInfo
-            .session_id
-          if (data.origin && data.origin === ownSessionId) {
-            break
-          }
-
-          const processedSet = processedMessagesMapRef.current.get(tabId) || new Set()
-          const contentHash = `user-${data.content}-${Math.floor((data.timestamp || 0) * 1000)}`
-          if (processedSet.has(contentHash)) {
-            break
-          }
-
-          processedSet.add(contentHash)
-          processedMessagesMapRef.current.set(tabId, processedSet)
-          while (processedSet.size > MAX_PROCESSED_MESSAGE_KEYS) {
-            const firstKey = processedSet.values().next().value
-            if (!firstKey) break
-            processedSet.delete(firstKey)
-          }
-
-          addMessageToTab(tabId, {
-            id: data.message_id || generateMessageId('user'),
-            type: 'user',
-            content: data.content || '',
-            message_type:
-              (data.images && data.images.length > 0) ||
-              (data.emojis && data.emojis.length > 0) ||
-              (data.files && data.files.length > 0)
-                ? 'rich'
-                : 'text',
-            segments:
-              (data.images && data.images.length > 0) ||
-              (data.emojis && data.emojis.length > 0) ||
-              (data.files && data.files.length > 0)
-                ? [
-                    ...buildMessageSegments(
-                      data.raw_content || '',
-                      data.images || [],
-                      data.emojis || []
-                    ),
-                    ...(data.files || []).map((file) => ({ type: 'file' as const, data: file })),
-                  ]
-                : undefined,
-            timestamp: data.timestamp || Date.now() / 1000,
-            sender: data.sender,
-          })
+          addMessageToTab(tabId, userMessageFromEvent(data))
           break
-        }
 
         case 'bot_message': {
           // Only a live reply after this trial's own message completes the trial, not loaded history.
@@ -761,19 +691,6 @@ export function ChatPage() {
             setTrialReplied(true)
           }
           updateTab(tabId, { isTyping: false, runtimeStatus: null })
-          const processedSet = processedMessagesMapRef.current.get(tabId) || new Set()
-          const contentHash = `bot-${data.content}-${Math.floor((data.timestamp || 0) * 1000)}`
-          if (processedSet.has(contentHash)) {
-            break
-          }
-
-          processedSet.add(contentHash)
-          processedMessagesMapRef.current.set(tabId, processedSet)
-          if (processedSet.size > 100) {
-            const firstKey = processedSet.values().next().value
-            if (firstKey) processedSet.delete(firstKey)
-          }
-
           setTabs((prev) =>
             prev.map((tab) => {
               if (tab.id !== tabId) return tab
@@ -853,8 +770,9 @@ export function ChatPage() {
           const formattedMessages: ChatMessage[] = recentHistoryMessages.map((msg) => {
             const isBot = msg.is_bot || false
             const msgId = msg.id || generateMessageId(isBot ? 'bot' : 'user')
-            const contentHash = `${isBot ? 'bot' : 'user'}-${msg.content}-${Math.floor(msg.timestamp * 1000)}`
-            processedSet.add(contentHash)
+            processedSet.add(
+              isBot ? `bot-${msg.content}-${Math.floor(msg.timestamp * 1000)}` : msgId
+            )
             const isRich =
               msg.message_type === 'rich' && Array.isArray(msg.segments) && msg.segments.length > 0
             return {
@@ -943,8 +861,6 @@ export function ChatPage() {
             user_name: userName,
           })
         }
-
-        updateTab(tabId, { isConnected: true })
       } catch (error) {
         console.error(`[Tab ${tabId}] 打开聊天会话失败:`, error)
         updateTab(tabId, { isConnected: false })
@@ -1042,37 +958,7 @@ export function ChatPage() {
 
     const messageContent = inputValue.current.trim()
     const imagesToSend = selectedImages
-    const currentTimestamp = Date.now() / 1000
-
-    // 添加到去重缓存，防止服务器广播回来的消息重复显示
-    const processedSet = processedMessagesMapRef.current.get(activeTabId) || new Set()
-    const contentHash = `user-${messageContent}-${imagesToSend.length}-${Math.floor(currentTimestamp * 1000)}`
-    processedSet.add(contentHash)
-    processedMessagesMapRef.current.set(activeTabId, processedSet)
-
-    if (processedSet.size > 100) {
-      const firstKey = processedSet.values().next().value
-      if (firstKey) processedSet.delete(firstKey)
-    }
-
-    // 先添加用户消息（立即显示）
-    const userMessage: ChatMessage = {
-      id: generateMessageId('user'),
-      type: 'user',
-      content: messageContent,
-      message_type: imagesToSend.length > 0 || filesToSend.length > 0 ? 'rich' : 'text',
-      segments: [
-        ...buildMessageSegments(messageContent, imagesToSend),
-        ...filesToSend.map((file) => ({ type: 'file' as const, data: file })),
-      ],
-      timestamp: currentTimestamp,
-      sender: {
-        name: displayName,
-        is_bot: false,
-      },
-    }
-    addMessageToTab(activeTabId, userMessage)
-
+    // 由服务端在历史同步完成后广播 user_message，快速聊天也只插入一次。
     inputValue.current = ''
     setSelectedImages([])
     setFilesByTab((previous) => ({ ...previous, [activeTabId]: [] }))
@@ -1117,7 +1003,6 @@ export function ChatPage() {
   }, [
     activeTab,
     activeTabId,
-    addMessageToTab,
     selectedImages,
     filesByTab,
     filesEnabled,
@@ -1186,7 +1071,6 @@ export function ChatPage() {
       const emoji = await loadUserEmojiPayload(item)
       const displayName =
         activeTab.type === 'virtual' ? activeTab.virtualConfig?.userName || userName : userName
-      const timestamp = Date.now() / 1000
 
       await chatWsClient.sendMessage(activeTabId, '', displayName, {
         emojis: [
@@ -1197,21 +1081,8 @@ export function ChatPage() {
           },
         ],
       })
-
-      addMessageToTab(activeTabId, {
-        id: generateMessageId('user-emoji'),
-        type: 'user',
-        content: `[${t('chat.media.emoji')}]`,
-        message_type: 'rich',
-        segments: [{ type: 'emoji', data: emoji.data_url }],
-        timestamp,
-        sender: {
-          name: displayName,
-          is_bot: false,
-        },
-      })
     },
-    [activeTab, activeTabId, addMessageToTab, t, userName]
+    [activeTab, activeTabId, t, userName]
   )
 
   // 处理输入区的图片附件

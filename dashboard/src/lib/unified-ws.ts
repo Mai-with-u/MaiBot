@@ -48,7 +48,7 @@ interface SubscriptionDefinition {
 type EventListener = (message: WsEventEnvelope) => void
 type ConnectionListener = (connected: boolean) => void
 type StatusListener = (status: ConnectionStatus) => void
-type ReconnectListener = () => void
+type ReconnectListener = (failedSubscriptions: readonly SubscriptionDefinition[]) => void
 
 function isResponseEnvelope(message: WsServerEnvelope): message is WsResponseEnvelope {
   return message.op === 'response'
@@ -249,7 +249,9 @@ class UnifiedWebSocketClient {
   }
 
   private async restoreState(shouldNotifyReconnect: boolean): Promise<void> {
+    const socket = this.ws
     const subscriptions = Array.from(this.subscriptions.values())
+    const failed: SubscriptionDefinition[] = []
     for (const subscription of subscriptions) {
       try {
         await this.sendRequest({
@@ -260,14 +262,16 @@ class UnifiedWebSocketClient {
           data: subscription.data ?? {},
         })
       } catch (error) {
+        failed.push(subscription)
         console.error('恢复统一 WebSocket 订阅失败:', error)
       }
+      if (this.ws !== socket) return
     }
 
     if (shouldNotifyReconnect) {
       this.reconnectListeners.forEach((listener) => {
         try {
-          listener()
+          listener(failed)
         } catch (error) {
           console.error('统一 WebSocket 重连监听器执行失败:', error)
         }

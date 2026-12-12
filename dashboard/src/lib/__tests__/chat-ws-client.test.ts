@@ -16,7 +16,6 @@ const wsMocks = vi.hoisted(() => ({
   call: vi.fn(),
   getStatus: vi.fn(() => 'connected' as ConnectionStatus),
   onConnectionChange: vi.fn(),
-  onReconnect: vi.fn(),
   onStatusChange: vi.fn(),
   restart: vi.fn(),
 }))
@@ -54,20 +53,14 @@ const defaultPayload = {
 
 describe('chatWsClient', () => {
   let eventListener: ((message: TestWsEvent) => void) | null
-  let reconnectListener: (() => void) | null
   let connectionListener: ((connected: boolean) => void) | null
 
   beforeEach(() => {
     vi.resetModules()
     eventListener = null
-    reconnectListener = null
     connectionListener = null
     wsMocks.addEventListener.mockImplementation((listener: (message: TestWsEvent) => void) => {
       eventListener = listener
-      return vi.fn()
-    })
-    wsMocks.onReconnect.mockImplementation((listener: () => void) => {
-      reconnectListener = listener
       return vi.fn()
     })
     wsMocks.onConnectionChange.mockImplementation((listener: (connected: boolean) => void) => {
@@ -365,10 +358,10 @@ describe('chatWsClient', () => {
       return {}
     })
 
-    reconnectListener?.()
-    await vi.waitFor(() => {
-      expect(wsMocks.call).toHaveBeenCalledTimes(2)
-    })
+    connectionListener?.(false)
+    connectionListener?.(true)
+    await flushMicrotasks()
+    expect(wsMocks.call).toHaveBeenCalledTimes(2)
     expect(wsMocks.call).toHaveBeenCalledWith({
       domain: 'chat',
       method: 'session.open',
