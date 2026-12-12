@@ -32,7 +32,6 @@ export class LogWebSocketManager {
   private logCache: Map<string, LogEntry> = new Map()
   private logCallbacks: Set<LogCallback> = new Set()
   private logNotificationTimer: ReturnType<typeof setTimeout> | null = null
-  private resubscribeAfterPending = false
   private subscriptionRetryTimer: ReturnType<typeof setTimeout> | null = null
   private subscribePromise: Promise<void> | null = null
   private subscriptionActive = false
@@ -85,8 +84,9 @@ export class LogWebSocketManager {
     unifiedWsClient.onConnectionChange((connected) => {
       this.transportConnected = connected
       if (!connected) {
+        this.cancelSubscriptionRetry()
         this.updateConnectionState()
-      } else if (this.logCallbacks.size > 0 && !this.subscriptionActive && !this.subscribePromise) {
+      } else {
         void this.connect()
       }
     })
@@ -95,7 +95,7 @@ export class LogWebSocketManager {
       // 已有订阅由统一连接恢复。每次重新订阅都会触发服务端读取整份日志快照。
       if (!this.subscriptionActive) return
       if (failed.some(({ domain, topic }) => domain === 'logs' && topic === 'main')) {
-        this.subscriptionActive = false
+        this.unsubscribe()
         void this.connect()
       }
       this.updateConnectionState()
@@ -142,9 +142,10 @@ export class LogWebSocketManager {
   }
 
   private scheduleSubscriptionRetry(): void {
+    // 连接失败由统一客户端按设置退避。这里只重试在线时未获确认的日志订阅。
     if (
-      this.logCallbacks.size === 0 ||
-      this.subscriptionActive ||
+      !this.transportConnected ||
+      !this.logCallbacks.size ||
       this.subscriptionRetryTimer !== null
     ) {
       return
@@ -197,35 +198,25 @@ export class LogWebSocketManager {
     this.notifyConnection(connected)
   }
 
+  private unsubscribe(): void {
+    this.subscriptionActive = false
+    void unifiedWsClient.unsubscribe('logs', 'main').catch((error) => {
+      console.error('取消日志流订阅失败:', error)
+    })
+  }
+
   private async startSubscription(): Promise<void> {
+    if (!(await checkAuthStatus()) || !this.logCallbacks.size) return
+    this.initialize()
     try {
-      const isAuthenticated = await checkAuthStatus()
-      if (!isAuthenticated || this.logCallbacks.size === 0) {
-        return
-      }
-
-      this.initialize()
-      if (this.subscriptionActive) {
-        return
-      }
-
       await unifiedWsClient.subscribe('logs', 'main', { replay: this.getMaxCacheSize() })
-      if (this.logCallbacks.size === 0) {
-        await unifiedWsClient.unsubscribe('logs', 'main')
-        return
-      }
-
       this.cancelSubscriptionRetry()
       this.subscriptionActive = true
-      this.updateConnectionState()
     } catch (error) {
-      // subscribe 会在等待服务端 ACK 前登记期望订阅。失败时必须主动删除，
-      // 否则底层重连可能恢复一个上层并不知情的幽灵订阅。
-      void unifiedWsClient.unsubscribe('logs', 'main').catch((unsubscribeError) => {
-        console.error('清理失败的日志流订阅时出错:', unsubscribeError)
-      })
+      // subscribe 在 ACK 前登记期望订阅，失败时同步撤销。
+      this.unsubscribe()
       this.scheduleSubscriptionRetry()
-      console.error('订阅日志流失败:', error)
+      throw error
     }
   }
 
@@ -238,38 +229,22 @@ export class LogWebSocketManager {
       return
     }
 
-    if (this.subscribePromise) {
-      this.resubscribeAfterPending = true
-      return await this.subscribePromise
-    }
-
-    const subscribePromise = this.startSubscription()
-    this.subscribePromise = subscribePromise
-    try {
-      await subscribePromise
-    } finally {
-      if (this.subscribePromise === subscribePromise) {
+    this.subscribePromise ??= this.startSubscription()
+      .catch((error) => console.error('订阅日志流失败:', error))
+      .finally(() => {
         this.subscribePromise = null
-      }
-      const shouldResubscribe =
-        this.resubscribeAfterPending && this.logCallbacks.size > 0 && !this.subscriptionActive
-      this.resubscribeAfterPending = false
-      if (shouldResubscribe) {
-        void this.connect()
-      }
-    }
+        // 快速切回日志页时复用在途订阅。收到 ACK 后仍无人监听才退订一次。
+        if (!this.logCallbacks.size) this.disconnect()
+        else this.updateConnectionState()
+      })
+    return this.subscribePromise
   }
 
   disconnect(): void {
     this.cancelLogNotification()
     this.cancelSubscriptionRetry()
-    this.resubscribeAfterPending = false
-    this.subscriptionActive = false
+    if (this.subscriptionActive) this.unsubscribe()
     this.updateConnectionState()
-    // 即使 ACK 尚未返回，底层也可能已经登记了期望订阅，因此始终清理。
-    void unifiedWsClient.unsubscribe('logs', 'main').catch((error) => {
-      console.error('取消日志流订阅失败:', error)
-    })
   }
 
   onLog(callback: LogCallback): () => void {

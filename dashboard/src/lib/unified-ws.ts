@@ -250,9 +250,11 @@ class UnifiedWebSocketClient {
 
   private async restoreState(shouldNotifyReconnect: boolean): Promise<void> {
     const socket = this.ws
-    const subscriptions = Array.from(this.subscriptions.values())
+    const subscriptions = Array.from(this.subscriptions)
     const failed: SubscriptionDefinition[] = []
-    for (const subscription of subscriptions) {
+    for (const [key, subscription] of subscriptions) {
+      // 前一个主题等待 ACK 期间，页面可能已退订或重新订阅后面的主题。
+      if (this.subscriptions.get(key) !== subscription) continue
       try {
         await this.sendRequest({
           op: 'subscribe',
@@ -269,9 +271,12 @@ class UnifiedWebSocketClient {
     }
 
     if (shouldNotifyReconnect) {
+      const pending = failed.filter(
+        (item) => this.subscriptions.get(this.getSubscriptionKey(item.domain, item.topic)) === item
+      )
       this.reconnectListeners.forEach((listener) => {
         try {
-          listener(failed)
+          listener(pending)
         } catch (error) {
           console.error('统一 WebSocket 重连监听器执行失败:', error)
         }
@@ -526,10 +531,7 @@ class UnifiedWebSocketClient {
     if (!subscription) {
       return
     }
-    this.subscriptions.set(subscriptionKey, {
-      ...subscription,
-      data,
-    })
+    subscription.data = data
   }
 
   addEventListener(listener: EventListener): () => void {

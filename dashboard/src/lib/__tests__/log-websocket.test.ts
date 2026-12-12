@@ -124,7 +124,7 @@ describe('LogWebSocketManager', () => {
     expect(wsMocks.unsubscribe).toHaveBeenCalledWith('logs', 'main')
   })
 
-  it('订阅收尾期间重新出现消费者时会重新订阅', async () => {
+  it('订阅确认后仍无人监听时只退订一次，退订期间可重新订阅', async () => {
     const firstSubscribe = createDeferred<Record<string, unknown>>()
     const firstUnsubscribe = createDeferred<Record<string, unknown>>()
     wsMocks.subscribe.mockImplementationOnce(() => firstSubscribe.promise).mockResolvedValue({})
@@ -137,28 +137,29 @@ describe('LogWebSocketManager', () => {
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
 
     stopFirstListener()
+    expect(wsMocks.unsubscribe).not.toHaveBeenCalled()
     firstSubscribe.resolve({})
-    await flushMicrotasks()
-    // disconnect 先撤销底层期望订阅；迟到的 subscribe ACK 到达后再确认撤销一次。
-    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(2)
+    await firstConnect
+    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(1)
+    expect(manager.getConnectionStatus()).toBe(false)
 
     const stopSecondListener = manager.onLog(vi.fn())
     firstUnsubscribe.resolve({})
-    await firstConnect
-    await flushMicrotasks()
+    await manager.connect()
 
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(2)
+    expect(manager.getConnectionStatus()).toBe(true)
     stopSecondListener()
   })
 
-  it('订阅 ACK 失败时清理底层登记并重试', async () => {
+  it('在线时订阅 ACK 失败会清理底层登记并重试', async () => {
     const failedSubscribe = createDeferred<Record<string, unknown>>()
     wsMocks.subscribe.mockImplementationOnce(() => failedSubscribe.promise).mockResolvedValue({})
 
     const manager = new LogWebSocketManager()
     const stopListening = manager.onLog(vi.fn())
     await flushMicrotasks()
-    failedSubscribe.reject(new Error('连接中断'))
+    failedSubscribe.reject(new Error('订阅超时'))
     await flushMicrotasks()
 
     expect(wsMocks.unsubscribe).toHaveBeenCalledWith('logs', 'main')
