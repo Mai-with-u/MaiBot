@@ -1,14 +1,15 @@
 from asyncio import Task
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from rich.traceback import install
-from sqlmodel import select
+from sqlmodel import col, select
 
 import asyncio
 
 from src.common.logger import get_logger
 from src.common.database.database import get_db_session
-from src.common.database.database_model import Messages
+from src.common.database.database_model import Messages, PersonInfo
+from src.common.data_models.person_info_data_model import parse_group_cardname_json
 from src.common.data_models.mai_message_data_model import MaiMessage, UserInfo
 from src.common.data_models.message_component_data_model import (
     AtComponent,
@@ -54,12 +55,62 @@ def get_command_text(message: "SessionMessage") -> str:
     return text
 
 
+class _MentionName(NamedTuple):
+    nickname: str
+    cardname: Optional[str]
+    configured_bot: bool = False
+
+
+def _missing_mention_ids(components: Sequence[StandardMessageComponents]) -> Iterator[str]:
+    """合并转发中的 @ 与正文共享一次人物查询。"""
+    for component in components:
+        if isinstance(component, AtComponent):
+            if not component.target_user_cardname and not component.target_user_nickname:
+                yield component.target_user_id
+        elif isinstance(component, ForwardNodeComponent):
+            for node in component.forward_components:
+                yield from _missing_mention_ids(node.content)
+
+
+def _load_mention_names(platform: str, group_id: Optional[str], user_ids: List[str]) -> Dict[str, _MentionName]:
+    """在工作线程中解析机器人身份和本群名片，只返回展示所需字段。"""
+    from src.common.utils.system_utils import is_bot_self
+    from src.config.config import global_config
+
+    names: Dict[str, _MentionName] = {}
+    pending: List[str] = []
+    bot_nickname = global_config.bot.nickname.strip()
+    for user_id in user_ids:
+        if bot_nickname and is_bot_self(platform, user_id):
+            names[user_id] = _MentionName(bot_nickname, bot_nickname, configured_bot=True)
+        else:
+            pending.append(user_id)
+    if not pending:
+        return names
+
+    normalized_platform = platform.split("-", 1)[-1]
+    with get_db_session(auto_commit=False) as session:
+        for start in range(0, len(pending), 500):
+            statement = select(PersonInfo.user_id, PersonInfo.user_nickname, PersonInfo.group_cardname).where(
+                col(PersonInfo.platform) == normalized_platform,
+                col(PersonInfo.user_id).in_(pending[start : start + 500]),
+            )
+            for user_id, nickname, raw_cards in session.exec(statement):
+                cards = parse_group_cardname_json(raw_cards) if group_id is not None else None
+                cardname = None
+                if cards:
+                    cardname = next((card.group_cardname for card in cards if card.group_id == group_id), None)
+                names.setdefault(user_id, _MentionName(nickname, cardname))
+    return names
+
+
 class MsgIDMapping:
-    """回复消息内容缓存。"""
+    """单条消息及其转发节点共享的引用内容和 @ 名称缓存。"""
 
     def __init__(self) -> None:
         """初始化消息 ID 到内容的映射缓存。"""
         self.mapping: Dict[str, Tuple[str | Task[str], UserInfo]] = {}
+        self.mention_names: Optional[Dict[str, _MentionName]] = None
 
 
 class SessionMessage(MaiMessage):
@@ -184,6 +235,9 @@ class SessionMessage(MaiMessage):
         """
         self._remove_voice_placeholder_text_components()
         id_content_map = MsgIDMapping()
+        missing_ids = list(dict.fromkeys(_missing_mention_ids(self.raw_message.components)))
+        if missing_ids:
+            id_content_map.mention_names = await self._resolve_mention_names(missing_ids)
         tasks = [
             self.process_single_component(
                 component,
@@ -249,7 +303,7 @@ class SessionMessage(MaiMessage):
                 enable_heavy_media_analysis=enable_heavy_media_analysis,
             )
         elif isinstance(component, AtComponent):
-            return await self.process_at_component(component)
+            return await self.process_at_component(component, id_content_map.mention_names)
         elif isinstance(component, VoiceComponent):
             return await self.process_voice_component(
                 component,
@@ -389,33 +443,26 @@ class SessionMessage(MaiMessage):
         component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
         return content
 
-    async def process_at_component(self, component: AtComponent) -> str:
+    async def _resolve_mention_names(self, user_ids: List[str]) -> Dict[str, _MentionName]:
+        group_info = self.message_info.group_info
+        return await asyncio.to_thread(
+            _load_mention_names, self.platform, group_info.group_id if group_info else None, user_ids
+        )
+
+    async def process_at_component(
+        self, component: AtComponent, names: Optional[Dict[str, _MentionName]] = None
+    ) -> str:
         # 如果已经有昵称或备注了，直接使用
         if component.target_user_cardname:
             return f"@{component.target_user_cardname}"
         elif component.target_user_nickname:
             return f"@{component.target_user_nickname}"
-        from src.common.utils.system_utils import is_bot_self
-        from src.config.config import global_config
-
-        if is_bot_self(self.platform, component.target_user_id):
-            bot_nickname = global_config.bot.nickname.strip()
-            if bot_nickname:
-                component.target_user_nickname = bot_nickname
-                component.target_user_cardname = bot_nickname
-                component.uses_configured_bot_nickname = True
-                return f"@{bot_nickname}"
-
-        from src.common.utils.utils_person import PersonUtils
-
-        # 查询用户信息
-        if person_info := PersonUtils.get_person_info_by_user_id_and_platform(component.target_user_id, self.platform):
-            component.target_user_nickname = component.target_user_nickname or person_info.user_nickname
-            if self.message_info.group_info and person_info.group_cardname_list:
-                for group_card in person_info.group_cardname_list:
-                    if group_card.group_id == self.message_info.group_info.group_id:
-                        component.target_user_cardname = group_card.group_cardname
-                        break
+        if names is None:
+            names = await self._resolve_mention_names([component.target_user_id])
+        if name := names.get(component.target_user_id):
+            component.target_user_nickname = name.nickname
+            component.target_user_cardname = name.cardname
+            component.uses_configured_bot_nickname = name.configured_bot
         if component.target_user_cardname:  # 优先使用群备注
             return f"@{component.target_user_cardname}"
         elif component.target_user_nickname:  # 其次使用昵称
