@@ -105,6 +105,8 @@ class ChatWsClient {
       }
       // 首次握手失败后也会走到这里。仍在等待连接的打开请求会自行发送。
       for (const [sessionId, payload] of this.sessionPayloads) {
+        // 已离开页面的会话等重新挂载时再同步历史。
+        if (this.pendingReleases.has(sessionId)) continue
         if (this.pendingOpens.has(sessionId) || this.openedSessions.has(sessionId)) continue
         void this.requestOpen(sessionId, payload, true).catch((error) => {
           console.error(`恢复聊天会话失败 (${sessionId}):`, error)
@@ -175,17 +177,11 @@ class ChatWsClient {
   }
 
   releaseSession(sessionId: string): void {
-    if (
-      this.pendingReleases.has(sessionId) ||
-      (!this.sessionPayloads.has(sessionId) &&
-        !this.openedSessions.has(sessionId) &&
-        !this.pendingOpens.has(sessionId))
-    ) {
+    if (this.pendingReleases.has(sessionId) || !this.sessionPayloads.has(sessionId)) {
       return
     }
 
     const releaseTimer = setTimeout(() => {
-      this.pendingReleases.delete(sessionId)
       void this.closeSession(sessionId)
     }, SESSION_RELEASE_DELAY_MS)
     this.pendingReleases.set(sessionId, releaseTimer)
@@ -194,9 +190,10 @@ class ChatWsClient {
   async closeSession(sessionId: string): Promise<void> {
     this.cancelPendingRelease(sessionId)
     this.sessionPayloads.delete(sessionId)
-    this.openedSessions.delete(sessionId)
-    this.pendingOpens.delete(sessionId)
-    if (unifiedWsClient.getStatus() !== 'connected') {
+    const opened = this.openedSessions.delete(sessionId)
+    const opening = this.pendingOpens.delete(sessionId)
+    // 断线会释放旧连接上的全部会话，新连接只关闭实际打开过的标签。
+    if ((!opened && !opening) || unifiedWsClient.getStatus() !== 'connected') {
       return
     }
 

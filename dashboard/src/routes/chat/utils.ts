@@ -15,6 +15,24 @@ const CHAT_CLEARED_AT_STORAGE_PREFIX = 'maibot_webui_chat_cleared_at'
 // Bot 内部统一聊天中主人的固定用户 ID，与主程序 INTERNAL_CHAT_USER_ID 一致；所有网页聊天室共用这一身份
 export const INTERNAL_CHAT_USER_ID = 'owner'
 
+// 每个聊天页保留一份按标签区分的草稿。只有输入区订阅文字变化，输入时无需重绘消息列表。
+export function createChatDrafts() {
+  const texts = new Map<string, string>()
+  const listeners = new Set<() => void>()
+  return {
+    read: (id: string) => texts.get(id) ?? '',
+    write(id: string, value: string) {
+      if (value) texts.set(id, value)
+      else texts.delete(id)
+      listeners.forEach((notify) => notify())
+    },
+    subscribe(notify: () => void) {
+      listeners.add(notify)
+      return () => listeners.delete(notify)
+    },
+  }
+}
+
 /** 本人和其他客户端的消息均取自服务端 user_message，使用与历史记录一致的 ID。 */
 export function userMessageFromEvent(event: UserMessageEvent): ChatMessage {
   const segments: MessageSegment[] = []

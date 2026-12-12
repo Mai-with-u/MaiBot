@@ -1,16 +1,11 @@
 from base64 import b64encode
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import asyncio
-
 import pytest
 
-from src.webui.routers.chat.service import (
-    ChatConnectionManager,
-    ChatSessionConnection,
-    create_message_data,
-    normalize_chat_images,
-)
+from src.webui.routers.chat import service
+from src.webui.routers.chat.service import ChatConnectionManager, create_message_data, normalize_chat_images
 from src.webui.routers.websocket import unified as unified_ws
 
 
@@ -47,24 +42,17 @@ def test_normalize_chat_images_accepts_base64_and_data_url() -> None:
     ]
 
 
-def test_normalize_chat_images_rejects_invalid_payloads_and_limits_count() -> None:
-    raw_images = [
-        {"name": "not-image.txt", "mime_type": "text/plain", "base64": PNG_BASE64},
-        {"name": "broken.png", "mime_type": "image/png", "base64": "not-base64"},
-    ]
-    raw_images.extend(
-        {
-            "name": f"{index}.png",
-            "mime_type": "image/png",
-            "base64": PNG_BASE64,
-        }
-        for index in range(10)
-    )
-
-    images = normalize_chat_images(raw_images)
-
-    assert len(images) == 6
-    assert all(image["base64"] == PNG_BASE64 for image in images)
+@pytest.mark.parametrize(
+    "images",
+    [
+        [{"base64": PNG_BASE64}, {"mime_type": "text/plain", "base64": PNG_BASE64}],
+        [{"base64": "not-base64"}],
+        [{"base64": PNG_BASE64}] * 9,
+    ],
+)
+def test_normalize_chat_images_rejects_invalid_payloads_and_limits_count(images) -> None:
+    with pytest.raises(ValueError):
+        normalize_chat_images(images)
 
 
 def test_create_message_data_preserves_text_and_image_segments() -> None:
@@ -99,99 +87,48 @@ def test_create_message_data_preserves_text_and_image_segments() -> None:
 
 @pytest.mark.asyncio
 async def test_chat_websocket_send_accepts_image_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    responses: list[dict[str, object]] = []
-    processed_payloads: list[dict[str, object]] = []
-
-    class FakeWebSocketManager:
-        def get_chat_session_id(self, connection_id: str, client_session_id: str) -> str:
-            assert connection_id == "connection-1"
-            assert client_session_id == "tab-1"
-            return "internal-session-1"
-
-        async def send_response(
-            self,
-            connection_id: str,
-            request_id: str | None,
-            ok: bool,
-            data: dict[str, object] | None = None,
-            error: dict[str, object] | None = None,
-        ) -> None:
-            responses.append(
-                {
-                    "connection_id": connection_id,
-                    "request_id": request_id,
-                    "ok": ok,
-                    "data": data or {},
-                    "error": error or {},
-                }
-            )
-
-    async def fake_process_chat_message(
-        sender: ChatSessionConnection,
-        data: dict[str, object],
-    ) -> None:
-        processed_payloads.append(
-            {
-                "connection_id": sender.connection_id,
-                "client_session_id": sender.client_session_id,
-                **data,
-            }
-        )
-
+    manager = Mock()
+    manager.get_chat_session_id.return_value = "internal-session-1"
+    manager.send_response = AsyncMock()
     chats = ChatConnectionManager()
+    sender = AsyncMock()
     await chats.connect(
         session_id="internal-session-1", connection_id="connection-1", client_session_id="tab-1",
-        user_id="owner", user_name="Alice", virtual_config=None, client_info=None, sender=AsyncMock(),
+        user_id="owner", user_name="Alice", virtual_config=None, client_info=None, sender=sender,
     )
     monkeypatch.setattr(unified_ws, "chat_manager", chats)
-    monkeypatch.setattr(unified_ws, "websocket_manager", FakeWebSocketManager())
-    monkeypatch.setattr(unified_ws, "_process_chat_message", fake_process_chat_message)
+    monkeypatch.setattr(unified_ws, "websocket_manager", manager)
+    monkeypatch.setattr(unified_ws, "_background_tasks", set())
+    monkeypatch.setattr(service, "chat_manager", chats)
+    monkeypatch.setattr(service, "get_internal_chat_user_name", lambda: "Alice")
+    process = AsyncMock()
+    monkeypatch.setattr(service.chat_bot, "message_process", process)
 
+    for field, bad_media in (("files", [{}]), ("images", [{"base64": "not-base64"}])):
+        await unified_ws._handle_chat_message_send(
+            "connection-1", {"id": "bad", "session": "tab-1", "data": {"content": "带附件", field: bad_media}}
+        )
+        manager.send_response.assert_awaited_once()
+        assert manager.send_response.await_args.kwargs["request_id"] == "bad"
+        assert not manager.send_response.await_args.kwargs["ok"]
+        assert manager.send_response.await_args.kwargs["error"]["code"] == "message_rejected"
+        assert not unified_ws._background_tasks
+        sender.assert_not_awaited()
+        manager.send_response.reset_mock()
+
+    image = {"name": "cat.png", "mime_type": "image/png", "base64": PNG_BASE64}
     await unified_ws._handle_chat_message_send(
         "connection-1",
-        {
-            "id": "request-1",
-            "session": "tab-1",
-            "data": {
-                "content": "带图消息",
-                "images": [
-                    {
-                        "name": "cat.png",
-                        "mime_type": "image/png",
-                        "base64": PNG_BASE64,
-                    }
-                ],
-                "user_name": "Alice",
-            },
-        },
+        {"id": "request-1", "session": "tab-1", "data": {"content": "带图消息", "images": [image]}},
     )
-    await asyncio.sleep(0)
-
-    assert responses == [
-        {
-            "connection_id": "connection-1",
-            "request_id": "request-1",
-            "ok": True,
-            "data": {"accepted": True, "session": "tab-1"},
-            "error": {},
-        }
-    ]
-    assert processed_payloads == [
-        {
-            "connection_id": "connection-1",
-            "client_session_id": "tab-1",
-            "type": "message",
-            "content": "带图消息",
-            "images": [
-                {
-                    "name": "cat.png",
-                    "mime_type": "image/png",
-                    "base64": PNG_BASE64,
-                }
-            ],
-            "emojis": [],
-            "files": [],
-            "voices": [],
-            "user_name": "Alice",
-        }
-    ]
+    manager.send_response.assert_awaited_once_with(
+        "connection-1", request_id="request-1", ok=True, data={"accepted": True, "session": "tab-1"}
+    )
+    await asyncio.gather(*unified_ws._background_tasks)
+    process.assert_awaited_once()
+    assert process.await_args.args[0]["processed_plain_text"] == "带图消息\n[图片]"
+    echoes = [call.args[0] for call in sender.await_args_list if call.args[0]["type"] == "user_message"]
+    assert len(echoes) == 1
+    assert echoes[0]["images"] == [image]
+    assert echoes[0]["sender"]["name"] == "Alice"
+    assert echoes[0]["message_id"] == process.await_args.args[0]["message_info"]["message_id"]

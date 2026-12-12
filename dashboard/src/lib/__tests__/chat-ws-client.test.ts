@@ -183,6 +183,33 @@ describe('chatWsClient', () => {
     })
   })
 
+  it('重连时跳过待释放会话，返回页面后才同步一次历史', async () => {
+    vi.useFakeTimers()
+    const client = await loadClient()
+    const unsubscribe = client.onSessionMessage('away', vi.fn())
+    await client.openSession('away', defaultPayload)
+    await client.openSession('expired', defaultPayload)
+    unsubscribe()
+    client.releaseSession('away')
+    client.releaseSession('expired')
+    wsMocks.call.mockClear()
+
+    connectionListener?.(false)
+    connectionListener?.(true)
+    expect(wsMocks.call).not.toHaveBeenCalled()
+
+    client.onSessionMessage('away', vi.fn())
+    await client.openSession('away', defaultPayload)
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(wsMocks.call).toHaveBeenCalledTimes(1)
+    expect(wsMocks.call).toHaveBeenCalledWith({
+      domain: 'chat',
+      method: 'session.open',
+      session: 'away',
+      data: { ...defaultPayload, restore: true },
+    })
+  })
+
   it('同一会话进行中的打开请求会复用 inflight Promise', async () => {
     const client = await loadClient()
     const deferred = createDeferred<Record<string, unknown>>()
@@ -258,6 +285,7 @@ describe('chatWsClient', () => {
     expect(wsMocks.call).not.toHaveBeenCalled()
 
     wsMocks.getStatus.mockReturnValue('connected')
+    await client.openSession('online-tab', defaultPayload)
     wsMocks.call.mockRejectedValueOnce(new Error('关闭失败'))
     await client.closeSession('online-tab')
     expect(consoleWarnSpy).toHaveBeenCalledWith('关闭聊天会话失败 (online-tab):', expect.any(Error))

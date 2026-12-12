@@ -14,11 +14,13 @@ from src.services.internal_chat_profile import get_internal_chat_user_name
 from src.webui.logs_ws import load_recent_logs
 from src.webui.routers.chat.service import (
     INTERNAL_CHAT_USER_ID,
-    ChatSessionConnection,
     chat_manager,
+    deliver_chat_message,
     dispatch_chat_event,
     normalize_chat_client_info,
+    prepare_chat_message,
     resolve_initial_virtual_identity,
+    send_chat_error,
     send_initial_chat_state,
 )
 from src.webui.routers.plugin.progress import get_current_progress
@@ -491,18 +493,6 @@ async def _close_chat_session(connection_id: str, message: Dict[str, Any]) -> No
     )
 
 
-async def _process_chat_message(sender: ChatSessionConnection, data: Dict[str, Any]) -> None:
-    """按接收请求时的身份处理消息。发送完成时，标签可能已经切换身份或关闭。"""
-    await dispatch_chat_event(
-        session_id=sender.session_id,
-        session_id_prefix=sender.session_id[:8],
-        data=data,
-        current_user_name=sender.user_name,
-        normalized_user_id=sender.user_id,
-        current_virtual_config=sender.virtual_config,
-    )
-
-
 async def _handle_chat_message_send(connection_id: str, message: Dict[str, Any]) -> None:
     """处理聊天消息发送请求。
 
@@ -523,25 +513,31 @@ async def _handle_chat_message_send(connection_id: str, message: Dict[str, Any])
         )
         return
 
-    # session.open 可复用同一连接并替换身份。在应答前固定这条消息的收发上下文。
+    # session.open 可复用同一连接并替换身份。按接收请求时的身份校验附件和投递消息。
     sender = replace(session_state)
-    data = _get_request_data(message)
-    payload = {
-        "type": "message",
-        "content": data.get("content", ""),
-        "images": data.get("images", []),
-        "emojis": data.get("emojis", []),
-        "files": data.get("files", []),
-        "voices": data.get("voices", []),
-        "user_name": data.get("user_name", ""),
-    }
+    try:
+        payload = await prepare_chat_message(
+            _get_request_data(message), sender.user_name, sender.user_id, sender.virtual_config,
+        )
+    except Exception as exc:
+        logger.exception(f"接收聊天消息失败: session_id={sender.session_id} request_id={request_id}")
+        if request_id is None:
+            await send_chat_error(sender.session_id, f"接收消息失败: {exc}")
+        else:
+            await websocket_manager.send_response(
+                connection_id, request_id=request_id, ok=False, error=_build_error("message_rejected", str(exc)),
+            )
+        return
+
+    _track_background_task(asyncio.create_task(
+        deliver_chat_message(sender.session_id, payload, sender.user_id, sender.virtual_config)
+    ))
     await websocket_manager.send_response(
         connection_id,
         request_id=request_id,
         ok=True,
         data={"accepted": True, "session": client_session_id},
     )
-    _track_background_task(asyncio.create_task(_process_chat_message(sender, payload)))
 
 
 async def _handle_chat_nickname_update(connection_id: str, message: Dict[str, Any]) -> None:

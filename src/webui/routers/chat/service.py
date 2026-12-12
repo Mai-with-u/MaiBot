@@ -956,41 +956,41 @@ def resolve_sender_identity(
     return current_user_name, normalized_user_id
 
 
-def normalize_chat_images(raw_images: Any) -> List[Dict[str, str]]:
-    if not isinstance(raw_images, list):
+def _normalize_chat_media(raw_media: Any, label: str, default_mime: str, limit: int) -> List[Dict[str, str]]:
+    """完整校验一条消息的媒体内容，避免部分附件丢失后仍确认发送成功。"""
+    if raw_media is None:
         return []
+    if not isinstance(raw_media, list):
+        raise ValueError(f"{label}必须是列表")
+    if len(raw_media) > limit:
+        raise ValueError(f"每条消息最多包含 {limit} 个{label}")
 
-    images: List[Dict[str, str]] = []
-    for raw_image in raw_images[:8]:
-        if not isinstance(raw_image, dict):
-            continue
+    media: List[Dict[str, str]] = []
+    prefix = default_mime.split("/", 1)[0] + "/"
+    for item in raw_media:
+        if not isinstance(item, dict):
+            raise ValueError(f"{label}格式无效")
+        mime_type = str(item.get("mime_type") or item.get("mimeType") or default_mime).strip()
+        if not mime_type.startswith(prefix):
+            raise ValueError(f"{label}媒体类型无效")
 
-        mime_type = str(raw_image.get("mime_type") or raw_image.get("mimeType") or "image/png").strip()
-        if not mime_type.startswith("image/"):
-            continue
-
-        raw_base64 = str(raw_image.get("base64") or "").strip()
-        data_url = str(raw_image.get("data_url") or raw_image.get("dataUrl") or "").strip()
-        if not raw_base64 and data_url.startswith("data:image/") and "," in data_url:
-            raw_base64 = data_url.split(",", maxsplit=1)[1].strip()
+        raw_base64 = str(item.get("base64") or "").strip()
+        data_url = str(item.get("data_url") or item.get("dataUrl") or "").strip()
+        if not raw_base64 and data_url.startswith(f"data:{prefix}"):
+            raw_base64 = data_url.partition(",")[2].strip()
         if not raw_base64:
-            continue
-
+            raise ValueError(f"{label}缺少内容")
         try:
             base64.b64decode(raw_base64, validate=True)
-        except (binascii.Error, ValueError):
-            logger.warning("WebUI chat image ignored: invalid base64 payload")
-            continue
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"{label} Base64 内容无效") from exc
 
-        images.append(
-            {
-                "name": str(raw_image.get("name") or "").strip(),
-                "mime_type": mime_type,
-                "base64": raw_base64,
-            }
-        )
+        media.append({"name": str(item.get("name") or "").strip(), "mime_type": mime_type, "base64": raw_base64})
+    return media
 
-    return images
+
+def normalize_chat_images(raw_images: Any) -> List[Dict[str, str]]:
+    return _normalize_chat_media(raw_images, "图片", "image/png", 8)
 
 
 def normalize_chat_files(raw_files: Any) -> List[Dict[str, Any]]:
@@ -1002,9 +1002,9 @@ def normalize_chat_files(raw_files: Any) -> List[Dict[str, Any]]:
         raise ValueError("每条消息最多包含 6 个附件")
 
     files: List[Dict[str, Any]] = []
-    for raw_file in raw_files[:6]:
+    for raw_file in raw_files:
         if not isinstance(raw_file, dict):
-            continue
+            raise ValueError("附件格式无效")
 
         if raw_file.get("file_ref"):
             files.append({"file_ref": str(raw_file["file_ref"]), "name": str(raw_file.get("name", ""))})
@@ -1018,7 +1018,7 @@ def normalize_chat_files(raw_files: Any) -> List[Dict[str, Any]]:
             raise ValueError("附件缺少文件名或内容")
 
         try:
-            base64.b64decode(raw_base64, validate=True)
+            content = base64.b64decode(raw_base64, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise ValueError("附件 Base64 内容无效") from exc
 
@@ -1026,49 +1026,25 @@ def normalize_chat_files(raw_files: Any) -> List[Dict[str, Any]]:
             {
                 "name": name,
                 "mime_type": str(raw_file.get("mime_type") or raw_file.get("mimeType") or "application/octet-stream").strip(),
-                "base64": raw_base64,
-                "size": int(raw_file.get("size") or 0),
+                "content": content,
             }
         )
 
     return files
 
 
-def normalize_chat_voices(raw_voices: Any) -> List[Dict[str, str]]:
-    if not isinstance(raw_voices, list):
-        return []
-
-    voices: List[Dict[str, str]] = []
-    for raw_voice in raw_voices[:4]:
-        if not isinstance(raw_voice, dict):
-            continue
-
-        mime_type = str(raw_voice.get("mime_type") or raw_voice.get("mimeType") or "audio/mpeg").strip()
-        if not mime_type.startswith("audio/"):
-            continue
-
-        raw_base64 = str(raw_voice.get("base64") or "").strip()
-        data_url = str(raw_voice.get("data_url") or raw_voice.get("dataUrl") or "").strip()
-        if not raw_base64 and data_url.startswith("data:audio/") and "," in data_url:
-            raw_base64 = data_url.split(",", maxsplit=1)[1].strip()
-        if not raw_base64:
-            continue
-
-        try:
-            base64.b64decode(raw_base64, validate=True)
-        except (binascii.Error, ValueError):
-            logger.warning("WebUI chat voice ignored: invalid base64 payload")
-            continue
-
-        voices.append(
-            {
-                "name": str(raw_voice.get("name") or "").strip(),
-                "mime_type": mime_type,
-                "base64": raw_base64,
-            }
-        )
-
-    return voices
+def _normalize_chat_payload(data: Dict[str, Any]) -> Dict[str, Any]:
+    """在工作线程中完成媒体内容校验和 Base64 解码。"""
+    payload = {
+        "content": str(data.get("content", "")).strip(),
+        "images": normalize_chat_images(data.get("images")),
+        "emojis": _normalize_chat_media(data.get("emojis"), "表情", "image/png", 8),
+        "voices": _normalize_chat_media(data.get("voices"), "语音", "audio/mpeg", 4),
+        "files": normalize_chat_files(data.get("files")),
+    }
+    if not any(payload.values()):
+        raise ValueError("消息内容不能为空")
+    return payload
 
 
 def build_display_content(
@@ -1250,35 +1226,26 @@ async def handle_chat_message(
     Returns:
         str: 处理后的最新昵称。
     """
-    message_id = str(uuid.uuid4())
-    try:
-        return await _deliver_chat_message(
-            session_id, message_id, data, current_user_name, normalized_user_id, current_virtual_config,
-        )
-    except Exception as exc:
-        logger.exception(f"处理聊天消息失败: session_id={session_id} message_id={message_id}")
-        # 同一标签可以复用会话 ID，旧身份的发送错误不能投递给新身份。
-        current = chat_manager.get_session(session_id)
-        if current is None or current.virtual_config == current_virtual_config:
-            await send_chat_error(session_id, f"处理消息时出错: {exc}")
-        return current_user_name
+    payload = await prepare_chat_message(data, current_user_name, normalized_user_id, current_virtual_config)
+    await deliver_chat_message(session_id, payload, normalized_user_id, current_virtual_config)
+    return payload["user_name"]
 
 
-async def _deliver_chat_message(
-    session_id: str,
-    message_id: str,
+async def prepare_chat_message(
     data: Dict[str, Any],
     current_user_name: str,
     normalized_user_id: str,
     current_virtual_config: Optional[VirtualIdentityConfig],
-) -> str:
+) -> Dict[str, Any]:
+    """在确认接收前校验消息及附件归属，固定此次发言使用的昵称。"""
+    payload = await asyncio.to_thread(_normalize_chat_payload, data)
     # 普通聊天的称呼由主程序统一管理，旧标签页或插件不能在发送时覆盖它。
-    if not is_virtual_mode_enabled(current_virtual_config):
+    if is_virtual_mode_enabled(current_virtual_config):
+        current_user_name = str(data.get("user_name", current_user_name))
+    else:
         current_user_name = await asyncio.to_thread(get_internal_chat_user_name)
-    content = str(data.get("content", "")).strip()
-    images = normalize_chat_images(data.get("images"))
-    emojis = normalize_chat_images(data.get("emojis"))
-    files = await asyncio.to_thread(normalize_chat_files, data.get("files"))
+    payload["user_name"] = current_user_name
+    files = payload["files"]
     if files:
         from src.files.service import disk_call, get_file_service
 
@@ -1290,84 +1257,76 @@ async def _deliver_chat_message(
             if file.get("file_ref"):
                 asset = await disk_call(file_service.store.get, file["file_ref"], file_session.session_id)
             else:
-                content_bytes = await disk_call(base64.b64decode, file["base64"], validate=True)
-                asset = await file_service.create(file_session.session_id, file["name"], content_bytes, file["mime_type"])
+                asset = await file_service.create(file_session.session_id, file["name"], file["content"], file["mime_type"])
             normalized_files.append(file_service.store.public(asset))
-        files = normalized_files
-    voices = normalize_chat_voices(data.get("voices"))
-    if not content and not images and not emojis and not files and not voices:
-        return current_user_name
-    display_content = build_display_content(content, images, emojis, files, voices)
+        payload["files"] = normalized_files
+    return payload
 
-    next_user_name = (
-        str(data.get("user_name", current_user_name))
-        if is_virtual_mode_enabled(current_virtual_config) else current_user_name
-    )
-    timestamp = time.time()
-    sender_name, sender_user_id = resolve_sender_identity(
-        current_user_name=next_user_name,
-        normalized_user_id=normalized_user_id,
-        virtual_config=current_virtual_config,
-    )
-    target_group_id = get_current_group_id(current_virtual_config)
-    target_platform = current_virtual_config.platform if current_virtual_config else None
 
-    await chat_manager.broadcast_to_group(
-        target_group_id,
-        {
+async def deliver_chat_message(
+    session_id: str,
+    payload: Dict[str, Any],
+    normalized_user_id: str,
+    current_virtual_config: Optional[VirtualIdentityConfig],
+) -> None:
+    """在接收确认后广播用户消息并交给聊天核心处理。"""
+    message_id = str(uuid.uuid4())
+    try:
+        sender_name, sender_user_id = resolve_sender_identity(
+            current_user_name=payload["user_name"],
+            normalized_user_id=normalized_user_id,
+            virtual_config=current_virtual_config,
+        )
+        target_group_id = get_current_group_id(current_virtual_config)
+        target_platform = current_virtual_config.platform if current_virtual_config else None
+
+        message_data = create_message_data(
+            user_id=normalized_user_id,
+            message_id=message_id,
+            is_at_bot=True,
+            virtual_config=current_virtual_config,
+            **payload,
+        )
+        event = {
             "type": "user_message",
-            "content": display_content,
-            "raw_content": content,
-            "images": images,
-            "emojis": emojis,
-            "files": files,
-            "voices": voices,
+            "images": payload["images"],
+            "emojis": payload["emojis"],
+            "files": payload["files"],
+            "voices": payload["voices"],
+            "content": message_data["processed_plain_text"],
+            "raw_content": payload["content"],
             "group_id": target_group_id,
             "message_id": message_id,
-            "timestamp": timestamp,
-            "sender": {
-                "name": sender_name,
-                "user_id": sender_user_id,
-                "is_bot": False,
-            },
+            "timestamp": message_data["message_info"]["time"],
+            "sender": {"name": sender_name, "user_id": sender_user_id, "is_bot": False},
             "virtual_mode": is_virtual_mode_enabled(current_virtual_config),
             # 同一身份可能有多个网页和插件界面同时在线，发送方凭 origin 识别自己的回显。
             "origin": session_id,
-        },
-        user_id=normalized_user_id,
-        platform=target_platform,
-    )
-
-    message_data = create_message_data(
-        content=content,
-        user_id=normalized_user_id,
-        user_name=next_user_name,
-        message_id=message_id,
-        is_at_bot=True,
-        virtual_config=current_virtual_config,
-        images=images,
-        emojis=emojis,
-        files=files,
-        voices=voices,
-    )
-
-    try:
+        }
+        await chat_manager.broadcast_to_group(
+            target_group_id, event, user_id=normalized_user_id, platform=target_platform,
+        )
         await chat_manager.broadcast_to_group(
             target_group_id,
             {"type": "typing", "is_typing": True},
             user_id=normalized_user_id,
             platform=target_platform,
         )
-        await chat_bot.message_process(message_data)
-    finally:
-        await chat_manager.broadcast_to_group(
-            target_group_id,
-            {"type": "typing", "is_typing": False},
-            user_id=normalized_user_id,
-            platform=target_platform,
-        )
-
-    return next_user_name
+        try:
+            await chat_bot.message_process(message_data)
+        finally:
+            await chat_manager.broadcast_to_group(
+                target_group_id,
+                {"type": "typing", "is_typing": False},
+                user_id=normalized_user_id,
+                platform=target_platform,
+            )
+    except Exception as exc:
+        logger.exception(f"处理聊天消息失败: session_id={session_id} message_id={message_id}")
+        # 同一标签可以复用会话 ID，旧身份的发送错误不能投递给新身份。
+        current = chat_manager.get_session(session_id)
+        if current is None or current.virtual_config == current_virtual_config:
+            await send_chat_error(session_id, f"处理消息时出错: {exc}")
 
 
 async def relay_plugin_chat_message(

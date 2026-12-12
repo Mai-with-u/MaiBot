@@ -22,7 +22,7 @@ import { useToast } from '@/hooks/use-toast'
 import { Button } from '@/components/ui/button'
 import { uploadWebuiUserAvatar } from '@/lib/avatar-url'
 import { chatWsClient } from '@/lib/chat-ws-client'
-import { uploadFile, type StoredFile } from '@/lib/files-api'
+import { uploadFile } from '@/lib/files-api'
 import { getAllChatStreams } from '@/lib/chat-management-api'
 import {
   type LlmRetryEvent,
@@ -64,6 +64,7 @@ import type {
 import {
   INTERNAL_CHAT_USER_ID,
   clearChatClearedAt,
+  createChatDrafts,
   filterMessagesAfterClear,
   getChatClearedAt,
   getChatTabDisplayName,
@@ -529,15 +530,12 @@ export function ChatPage() {
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0]
 
   // 通用状态
-  // 草稿由输入区渲染，这里仅保留发送和切换视图时需要的最新内容。
-  const inputValue = useRef('')
-  const [selectedImages, setSelectedImages] = useState<ChatImageAttachment[]>([])
+  const [drafts] = useState(createChatDrafts)
+  const { draftImages = [], draftFiles = [], uploadingFiles, sending } = activeTab
   const { flags: featureFlags } = useFeatureFlags()
   const agentEnabled = featureFlags?.agent === true
   const agentActive = agentEnabled && agentSelected
   const filesEnabled = featureFlags?.files === true
-  const [filesByTab, setFilesByTab] = useState<Record<string, StoredFile[]>>({})
-  const [uploadingFiles, setUploadingFiles] = useState(false)
   const [isLoadingHistory, setIsLoadingHistory] = useState(true)
   const [userName, setUserName] = useState(getStoredUserName())
   const [userAvatarVersion, setUserAvatarVersion] = useState(getStoredUserAvatarVersion)
@@ -574,9 +572,18 @@ export function ChatPage() {
   }
 
   // 更新指定标签页
-  const updateTab = useCallback((tabId: string, updates: Partial<ChatTab>) => {
-    setTabs((prev) => prev.map((tab) => (tab.id === tabId ? { ...tab, ...updates } : tab)))
-  }, [])
+  const updateTab = useCallback(
+    (tabId: string, updates: Partial<ChatTab> | ((tab: ChatTab) => Partial<ChatTab>)) => {
+      setTabs((prev) =>
+        prev.map((tab) =>
+          tab.id === tabId
+            ? { ...tab, ...(typeof updates === 'function' ? updates(tab) : updates) }
+            : tab
+        )
+      )
+    },
+    []
+  )
 
   // 向指定标签页添加消息
   const addMessageToTab = useCallback((tabId: string, message: ChatMessage) => {
@@ -944,10 +951,12 @@ export function ChatPage() {
 
   // 发送消息到当前活动标签页
   const sendMessage = useCallback(async () => {
-    const filesToSend = filesEnabled ? filesByTab[activeTabId] || [] : []
+    const input = drafts.read(activeTabId)
+    const filesToSend = filesEnabled ? draftFiles : []
     if (
+      sending ||
       uploadingFiles ||
-      (!inputValue.current.trim() && selectedImages.length === 0 && filesToSend.length === 0) ||
+      (!input.trim() && draftImages.length === 0 && filesToSend.length === 0) ||
       !activeTab?.isConnected
     ) {
       return
@@ -956,12 +965,8 @@ export function ChatPage() {
     const displayName =
       activeTab?.type === 'virtual' ? activeTab.virtualConfig?.userName || userName : userName
 
-    const messageContent = inputValue.current.trim()
-    const imagesToSend = selectedImages
     // 由服务端在历史同步完成后广播 user_message，快速聊天也只插入一次。
-    inputValue.current = ''
-    setSelectedImages([])
-    setFilesByTab((previous) => ({ ...previous, [activeTabId]: [] }))
+    updateTab(activeTabId, { sending: true })
 
     try {
       if (setupTrial && activeTabId === 'webui-default') {
@@ -969,14 +974,21 @@ export function ChatPage() {
         setTrialFailed(false)
         startTrialTimeout()
       }
-      await chatWsClient.sendMessage(activeTabId, messageContent, displayName, {
+      await chatWsClient.sendMessage(activeTabId, input.trim(), displayName, {
         files: filesToSend.map((file) => ({ file_ref: file.file_ref, name: file.name })),
-        images: imagesToSend.map((image) => ({
+        images: draftImages.map((image) => ({
           name: image.name,
           mime_type: image.mime_type,
           base64: image.base64,
         })),
       })
+      // 服务端确认后，只清理本次提交的内容，保留等待期间的新输入和附件。
+      if (drafts.read(activeTabId) === input) drafts.write(activeTabId, '')
+      updateTab(activeTabId, (tab) => ({
+        sending: false,
+        draftImages: tab.draftImages?.filter((image) => !draftImages.includes(image)),
+        draftFiles: tab.draftFiles?.filter((file) => !filesToSend.includes(file)),
+      }))
     } catch (error) {
       if (activeTabId === 'webui-default') {
         if (setupTrial && trialMessagePending.current) setTrialFailed(true)
@@ -984,27 +996,22 @@ export function ChatPage() {
         clearTrialTimeout()
       }
       console.error('发送聊天消息失败:', error)
-      setTabs((prev) =>
-        prev.map((tab) => {
-          if (tab.id !== activeTabId) return tab
-          return {
-            ...tab,
-            isTyping: false,
-            runtimeStatus: null,
-          }
-        })
-      )
+      updateTab(activeTabId, { sending: false, isTyping: false, runtimeStatus: null })
       toast({
         title: t('chat.toast.sendFailed'),
-        description: t('chat.toast.currentSessionUnavailable'),
+        description:
+          error instanceof Error ? error.message : t('chat.toast.currentSessionUnavailable'),
         variant: 'destructive',
       })
     }
   }, [
     activeTab,
     activeTabId,
-    selectedImages,
-    filesByTab,
+    drafts,
+    draftImages,
+    draftFiles,
+    sending,
+    updateTab,
     filesEnabled,
     uploadingFiles,
     setupTrial,
@@ -1016,25 +1023,29 @@ export function ChatPage() {
   ])
 
   // 首页快速聊天：带着首页写下的消息进来，连上本地聊天室后自动发出
-  const [quickChatPending, setQuickChatPending] = useState(false)
+  const quickChatPending = useRef(false)
   useEffect(() => {
     const message = takeQuickChatMessage()
     if (!message) return
-    inputValue.current = message
-    setQuickChatPending(true)
-  }, [])
+    drafts.write('webui-default', message)
+    quickChatPending.current = true
+  }, [drafts])
   useEffect(() => {
-    if (!quickChatPending || activeObservedSessionId || agentActive) return
-    if (activeTabId !== 'webui-default' || !activeTab?.isConnected || !inputValue.current.trim())
+    if (!quickChatPending.current || activeObservedSessionId || agentActive) return
+    if (
+      activeTabId !== 'webui-default' ||
+      !activeTab?.isConnected ||
+      !drafts.read(activeTabId).trim()
+    )
       return
-    setQuickChatPending(false)
+    quickChatPending.current = false
     void sendMessage()
   }, [
     activeObservedSessionId,
+    drafts,
     activeTab?.isConnected,
     activeTabId,
     agentActive,
-    quickChatPending,
     sendMessage,
   ])
 
@@ -1043,22 +1054,18 @@ export function ChatPage() {
     const sessionId = activeTab?.sessionInfo.session_id
     if (!sessionId || uploadingFiles) return
     const tabId = activeTabId
-    setUploadingFiles(true)
+    updateTab(tabId, { uploadingFiles: true })
     try {
-      for (const file of Array.from(files).slice(
-        0,
-        Math.max(0, 6 - (filesByTab[tabId]?.length || 0))
-      )) {
+      for (const file of Array.from(files).slice(0, Math.max(0, 6 - draftFiles.length))) {
         const stored = await uploadFile(file, sessionId, true)
-        setFilesByTab((previous) => ({
-          ...previous,
-          [tabId]: [...(previous[tabId] || []), stored],
+        updateTab(tabId, (tab) => ({
+          draftFiles: [...(tab.draftFiles ?? []), stored],
         }))
       }
     } catch (e) {
       toast({ title: t('files.uploadFailed'), description: String(e), variant: 'destructive' })
     } finally {
-      setUploadingFiles(false)
+      updateTab(tabId, { uploadingFiles: false })
     }
   }
 
@@ -1098,7 +1105,7 @@ export function ChatPage() {
         return
       }
 
-      const remainingSlots = MAX_CHAT_IMAGES - selectedImages.length
+      const remainingSlots = MAX_CHAT_IMAGES - draftImages.length
       if (remainingSlots <= 0) {
         toast({
           title: t('chat.toast.imageLimit'),
@@ -1120,7 +1127,9 @@ export function ChatPage() {
         const attachments = await Promise.all(
           filesToRead.map((file) => readImageFile(file, generateMessageId('img')))
         )
-        setSelectedImages((prev) => [...prev, ...attachments])
+        updateTab(activeTabId, (tab) => ({
+          draftImages: [...(tab.draftImages ?? []), ...attachments],
+        }))
       } catch (error) {
         console.error('读取聊天图片失败', error)
         toast({
@@ -1130,12 +1139,8 @@ export function ChatPage() {
         })
       }
     },
-    [selectedImages.length, t, toast]
+    [activeTabId, draftImages.length, t, toast, updateTab]
   )
-
-  const handleRemoveImage = useCallback((id: string) => {
-    setSelectedImages((prev) => prev.filter((image) => image.id !== id))
-  }, [])
 
   // 处理输入框左侧设置中的昵称变更
   const handleUpdateUserName = useCallback(
@@ -1188,51 +1193,55 @@ export function ChatPage() {
   )
 
   // 关闭标签页
-  const closeTab = useCallback((tabId: string, e?: React.MouseEvent | React.KeyboardEvent) => {
-    e?.stopPropagation()
+  const closeTab = useCallback(
+    (tabId: string, e?: React.MouseEvent | React.KeyboardEvent) => {
+      e?.stopPropagation()
 
-    // 不能关闭默认本地聊天标签页
-    if (tabId === 'webui-default') {
-      return
-    }
+      // 不能关闭默认本地聊天标签页
+      if (tabId === 'webui-default') {
+        return
+      }
 
-    const unsubscribe = sessionUnsubscribeMapRef.current.get(tabId)
-    if (unsubscribe) {
-      unsubscribe()
-      sessionUnsubscribeMapRef.current.delete(tabId)
-    }
+      const unsubscribe = sessionUnsubscribeMapRef.current.get(tabId)
+      if (unsubscribe) {
+        unsubscribe()
+        sessionUnsubscribeMapRef.current.delete(tabId)
+      }
 
-    void chatWsClient.closeSession(tabId)
+      void chatWsClient.closeSession(tabId)
 
-    // 清理去重缓存与该虚拟会话的清空标记，避免关掉后再打开仍隐藏历史。
-    processedMessagesMapRef.current.delete(tabId)
-    rawHistoryMessagesRef.current.delete(tabId)
-    clearChatClearedAt(tabId)
-    setClearedAtMap((current) => {
-      if (!(tabId in current)) return current
-      const next = { ...current }
-      delete next[tabId]
-      return next
-    })
-    setClearedVersion((version) => version + 1)
+      drafts.write(tabId, '')
+      // 清理去重缓存与该虚拟会话的清空标记，避免关掉后再打开仍隐藏历史。
+      processedMessagesMapRef.current.delete(tabId)
+      rawHistoryMessagesRef.current.delete(tabId)
+      clearChatClearedAt(tabId)
+      setClearedAtMap((current) => {
+        if (!(tabId in current)) return current
+        const next = { ...current }
+        delete next[tabId]
+        return next
+      })
+      setClearedVersion((version) => version + 1)
 
-    // 移除标签页并更新存储；历史虚拟身份会话仍保留，只有用户主动关闭时才移除。
-    setTabs((prev) => {
-      const newTabs = prev.filter((t) => t.id !== tabId)
-      const virtualTabsToSave: SavedVirtualTab[] = newTabs
-        .filter((t) => t.type === 'virtual' && t.virtualConfig)
-        .map((t) => ({
-          id: t.id,
-          label: t.label,
-          virtualConfig: t.virtualConfig!,
-          createdAt: Date.now(),
-        }))
-      saveVirtualTabs(virtualTabsToSave)
-      return newTabs
-    })
+      // 移除标签页并更新存储；历史虚拟身份会话仍保留，只有用户主动关闭时才移除。
+      setTabs((prev) => {
+        const newTabs = prev.filter((t) => t.id !== tabId)
+        const virtualTabsToSave: SavedVirtualTab[] = newTabs
+          .filter((t) => t.type === 'virtual' && t.virtualConfig)
+          .map((t) => ({
+            id: t.id,
+            label: t.label,
+            virtualConfig: t.virtualConfig!,
+            createdAt: Date.now(),
+          }))
+        saveVirtualTabs(virtualTabsToSave)
+        return newTabs
+      })
 
-    setActiveTabId((current) => (current === tabId ? 'webui-default' : current))
-  }, [])
+      setActiveTabId((current) => (current === tabId ? 'webui-default' : current))
+    },
+    [drafts]
+  )
 
   // 切换标签页
   const switchTab = useCallback((tabId: string) => {
@@ -1563,26 +1572,26 @@ export function ChatPage() {
                   />
 
                   <ChatComposer
-                    files={filesEnabled ? filesByTab[activeTabId] || [] : []}
+                    key={activeTabId}
+                    files={filesEnabled ? draftFiles : []}
                     onAddFiles={filesEnabled ? handleAddFiles : undefined}
                     onRemoveFile={(ref) =>
-                      setFilesByTab((previous) => ({
-                        ...previous,
-                        [activeTabId]: (previous[activeTabId] || []).filter(
-                          (file) => file.file_ref !== ref
-                        ),
+                      updateTab(activeTabId, (tab) => ({
+                        draftFiles: tab.draftFiles?.filter((file) => file.file_ref !== ref),
                       }))
                     }
-                    value={inputValue.current}
-                    onChange={(value) => {
-                      inputValue.current = value
-                    }}
+                    tabId={activeTabId}
+                    drafts={drafts}
                     onAddImages={handleAddImages}
-                    onRemoveImage={handleRemoveImage}
+                    onRemoveImage={(id) =>
+                      updateTab(activeTabId, (tab) => ({
+                        draftImages: tab.draftImages?.filter((image) => image.id !== id),
+                      }))
+                    }
                     onSendEmoji={sendUserEmoji}
                     onSend={() => void sendMessage()}
-                    disabled={!activeTab?.isConnected || uploadingFiles}
-                    images={selectedImages}
+                    disabled={!activeTab.isConnected || !!uploadingFiles || !!sending}
+                    images={draftImages}
                     isConnected={!!activeTab?.isConnected}
                     userId={userId}
                     userName={userName}
