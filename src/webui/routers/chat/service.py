@@ -290,18 +290,12 @@ class ChatHistoryManager:
         session_ids = self._resolve_session_ids(group_id=group_id, user_id=user_id)
         if not session_ids:
             return 0
-        try:
-            with get_db_session() as session:
-                statement = delete(Messages).where(col(Messages.session_id).in_(session_ids))
-                result = session.exec(statement)
-                deleted = result.rowcount or 0
-            logger.info(
-                f"已清空 {deleted} 条聊天记录 (group_id={group_id}, user_id={user_id})"
-            )
-            return deleted
-        except Exception as exc:
-            logger.error(f"清空聊天记录失败: {exc}")
-            return 0
+        with get_db_session() as session:
+            statement = delete(Messages).where(col(Messages.session_id).in_(session_ids))
+            result = session.exec(statement)
+            deleted = result.rowcount
+        logger.info(f"已清空 {deleted} 条聊天记录 (group_id={group_id}, user_id={user_id})")
+        return deleted
 
 
 class ChatConnectionManager:
@@ -668,12 +662,23 @@ def build_virtual_identity_config(person: PersonInfo, group_id: str, group_name:
     )
 
 
+def _resolve_virtual_person(platform: Optional[str], person_id: Optional[str]) -> PersonInfo:
+    if not isinstance(platform, str) or not platform.strip() or not isinstance(person_id, str) or not person_id.strip():
+        raise ValueError("虚拟身份需要指定平台和人物 ID")
+    person = get_person_by_person_id(person_id.strip())
+    if person is None:
+        raise ValueError("虚拟身份对应的人物不存在")
+    if person.platform != platform.strip():
+        raise ValueError("虚拟身份与人物所属平台不一致")
+    return person
+
+
 def resolve_initial_virtual_identity(
     platform: Optional[str],
     person_id: Optional[str],
     group_name: Optional[str],
     group_id: Optional[str],
-) -> Optional[VirtualIdentityConfig]:
+) -> VirtualIdentityConfig:
     """根据初始参数解析虚拟身份配置。
 
     Args:
@@ -683,30 +688,19 @@ def resolve_initial_virtual_identity(
         group_id: 群组 ID。
 
     Returns:
-        Optional[VirtualIdentityConfig]: 解析成功时返回虚拟身份配置。
+        VirtualIdentityConfig: 经过人物和平台校验的虚拟身份配置。
     """
-    if not (platform and person_id):
-        return None
-
-    try:
-        person = get_person_by_person_id(person_id)
-        if person is None:
-            return None
-
-        virtual_group_id = group_id or f"{VIRTUAL_GROUP_ID_PREFIX}{platform}_{person.user_id}"
-        virtual_config = build_virtual_identity_config(
-            person=person,
-            group_id=virtual_group_id,
-            group_name=group_name or "WebUI虚拟群聊",
-        )
-        logger.info(
-            f"虚拟身份模式已通过参数激活: {virtual_config.user_nickname} @ "
-            f"{virtual_config.platform}, group_id={virtual_group_id}",
-        )
-        return virtual_config
-    except Exception as exc:
-        logger.warning(f"通过参数配置虚拟身份失败: {exc}")
-        return None
+    person = _resolve_virtual_person(platform, person_id)
+    virtual_config = build_virtual_identity_config(
+        person=person,
+        group_id=group_id or f"{VIRTUAL_GROUP_ID_PREFIX}{person.platform}_{person.user_id}",
+        group_name=group_name or "WebUI虚拟群聊",
+    )
+    logger.info(
+        f"虚拟身份模式已通过参数激活: {virtual_config.user_nickname} @ "
+        f"{virtual_config.platform}, group_id={virtual_config.group_id}",
+    )
+    return virtual_config
 
 
 def get_chat_bot_qq() -> Optional[str]:
@@ -1415,16 +1409,8 @@ async def enable_virtual_identity(
     Returns:
         Optional[VirtualIdentityConfig]: 启用成功时返回新的虚拟身份配置。
     """
-    if not virtual_data.get("platform") or not virtual_data.get("person_id"):
-        await send_chat_error(session_id, "虚拟身份配置缺少必要字段: platform 和 person_id")
-        return None
-
-    person_id_value = str(virtual_data.get("person_id"))
     try:
-        person = get_person_by_person_id(person_id_value)
-        if person is None:
-            await send_chat_error(session_id, f"找不到用户: {person_id_value}")
-            return None
+        person = await asyncio.to_thread(_resolve_virtual_person, virtual_data.get("platform"), virtual_data.get("person_id"))
 
         custom_group_id = str(virtual_data.get("group_id") or "").strip()
         if custom_group_id:
@@ -1482,7 +1468,7 @@ async def enable_virtual_identity(
         )
         return current_virtual_config
     except Exception as exc:
-        logger.error(f"设置虚拟身份失败: {exc}")
+        logger.exception(f"设置虚拟身份失败: session={session_id}")
         await send_chat_error(session_id, f"设置虚拟身份失败: {str(exc)}")
         return None
 
