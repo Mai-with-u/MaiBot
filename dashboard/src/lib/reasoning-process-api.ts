@@ -80,6 +80,8 @@ export type ReasoningPromptContentResponse = {
   completion_tokens: number | null
   total_tokens: number | null
   message_avatars: Record<string, ReasoningPromptMessageAvatar>
+  related_records: ReasoningToolCallRecord[]
+  related_error: string | null
 }
 
 export type ReasoningPromptMessageAvatar = {
@@ -259,10 +261,11 @@ export async function clearReasoningPromptStage(
 }
 
 export async function getReasoningPromptFile(
-  path: string
+  path: string,
+  includeRelated = false
 ): Promise<ReasoningPromptContentResponse> {
   return backendApi.get<ReasoningPromptContentResponse>(`${API_BASE}/file`, {
-    query: { path },
+    query: includeRelated ? { path, include_related: true } : { path },
     cache: 'no-store',
     errorMessage: '读取推理过程文件失败',
   })
@@ -294,18 +297,6 @@ export interface ReasoningToolCallRecord {
 
 export interface ReasoningToolCallRecordsResponse {
   records: ReasoningToolCallRecord[]
-}
-
-export async function listRelatedReasoningRecords(params: {
-  session: string
-  stage: string
-  stem: string
-}): Promise<ReasoningToolCallRecordsResponse> {
-  return backendApi.get<ReasoningToolCallRecordsResponse>(`${API_BASE}/related-records`, {
-    query: params,
-    cache: 'no-store',
-    errorMessage: '加载关联步骤失败',
-  })
 }
 
 /** 查找一次请求输出的工具调用里，哪些工具（如 reply）留有自己的推理过程记录。 */

@@ -14,6 +14,7 @@ import json
 import mimetypes
 import os
 import re
+import sqlite3
 import time
 
 from fastapi import APIRouter, HTTPException, Query
@@ -370,6 +371,8 @@ class ReasoningPromptContentResponse(BaseModel):
     completion_tokens: int | None = None
     total_tokens: int | None = None
     message_avatars: dict[str, ReasoningPromptMessageAvatar] = Field(default_factory=dict)
+    related_records: List[ReasoningToolCallRecord] = Field(default_factory=list)
+    related_error: str | None = None
 
 
 class ChatActiveJargonEntry(BaseModel):
@@ -1000,13 +1003,21 @@ def _extract_prompt_metadata_from_html(content: str) -> Dict[str, Any]:
 
 
 def _load_prompt_json(file_path: Path) -> dict[str, Any]:
-    """列表和关联搜索允许跳过无法读取的记录。"""
+    """批量扫描时只跳过无法读取的候选记录。"""
     try:
         payload, _ = _read_prompt_snapshot(file_path)
         return payload
     except (OSError, ValueError) as exc:
         logger.warning(f"无法读取推理记录 {file_path}，{exc}")
         return {}
+
+
+def _read_selected_snapshot(file_path: Path) -> Tuple[Dict[str, Any], str | None]:
+    """用户指定的记录读取失败时，在详情和关联接口中报告同一错误。"""
+    try:
+        return _read_prompt_snapshot(file_path)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=500, detail=f"无法读取推理记录 {_relative_posix_path(file_path)}，{exc}") from exc
 
 
 def _parse_message_tag_attrs(text: str) -> list[dict[str, str]]:
@@ -2511,27 +2522,35 @@ def find_reasoning_tool_call_source(
     if not normalized_call_id or not stem.isdigit():
         return ReasoningToolCallSourceResponse()
 
-    # 普通聊天回复不产生工具调用输出，直接使用保存时记录的真实 Planner 来源。
     tool_file = PROMPT_LOG_ROOT / tool_stage / session / f"{stem}.json"
+    metadata = None
     if tool_file.is_file():
-        metadata = _load_prompt_json(tool_file).get("metadata")
-        source_uri = metadata.get("source_planner_uri") if isinstance(metadata, dict) else None
-        if isinstance(source_uri, str):
-            source_paths = parse_qs(urlparse(source_uri).query).get("path", [])
-            if len(source_paths) == 1:
-                source_path = _to_safe_relative_path(source_paths[0])
-                if (
-                    len(source_path.parts) == 3
-                    and source_path.parts[:2] == ("planner", session)
-                    and source_path.suffix == ".json"
-                    and source_path.stem.isdigit()
-                    and (PROMPT_LOG_ROOT / source_path).is_file()
-                ):
-                    return ReasoningToolCallSourceResponse(
-                        record=ReasoningToolCallRecord(
-                            call_id=normalized_call_id, stage="planner", session=session, stem=source_path.stem,
-                        )
-                    )
+        payload, _ = _read_selected_snapshot(tool_file)
+        metadata = payload.get("metadata")
+    return ReasoningToolCallSourceResponse(
+        record=_tool_call_source(session, tool_stage, stem, normalized_call_id, metadata)
+    )
+
+
+def _tool_call_source(
+    session: str, tool_stage: str, stem: str, call_id: str, metadata: Any,
+) -> ReasoningToolCallRecord | None:
+    # 普通聊天回复不产生工具调用输出，直接使用保存时记录的真实 Planner 来源。
+    source_uri = metadata.get("source_planner_uri") if isinstance(metadata, dict) else None
+    if isinstance(source_uri, str):
+        source_paths = parse_qs(urlparse(source_uri).query).get("path", [])
+        if len(source_paths) == 1:
+            source_path = _to_safe_relative_path(source_paths[0])
+            if (
+                len(source_path.parts) == 3
+                and source_path.parts[:2] == ("planner", session)
+                and source_path.suffix == ".json"
+                and source_path.stem.isdigit()
+                and (PROMPT_LOG_ROOT / source_path).is_file()
+            ):
+                return ReasoningToolCallRecord(
+                    call_id=call_id, stage="planner", session=session, stem=source_path.stem,
+                )
 
     # 绝大多数工具调用由规划器发起，优先查它
     stage_names = sorted(_list_stage_names(), key=lambda name: name != "planner")
@@ -2541,18 +2560,12 @@ def find_reasoning_tool_call_source(
         session_dir = PROMPT_LOG_ROOT / stage_name / session
         if not session_dir.is_dir():
             continue
-        source_stem = _find_tool_call_source_stem(session_dir, int(stem), normalized_call_id)
+        source_stem = _find_tool_call_source_stem(session_dir, int(stem), call_id)
         if source_stem:
-            return ReasoningToolCallSourceResponse(
-                record=ReasoningToolCallRecord(
-                    call_id=normalized_call_id,
-                    stage=stage_name,
-                    session=session,
-                    stem=source_stem,
-                )
+            return ReasoningToolCallRecord(
+                call_id=call_id, stage=stage_name, session=session, stem=source_stem,
             )
-
-    return ReasoningToolCallSourceResponse()
+    return None
 
 
 @router.get("/related-records", response_model=ReasoningToolCallRecordsResponse)
@@ -2560,7 +2573,13 @@ def list_related_reasoning_records(session: str, stage: str, stem: str):
     """读取同轮次的小型关联索引；旧记录沿用精确的工具调用关联，不按时间猜配。"""
     if not _is_safe_name(session) or not _is_safe_name(stage) or not stem.isdigit():
         raise HTTPException(status_code=400, detail="推理记录标识不合法")
-    payload = _load_prompt_json(_resolve_prompt_log_path(f"{stage}/{session}/{stem}.json", {".json"}))
+    payload, _ = _read_selected_snapshot(_resolve_prompt_log_path(f"{stage}/{session}/{stem}.json", {".json"}))
+    return ReasoningToolCallRecordsResponse(records=_related_records(session, stage, stem, payload))
+
+
+def _related_records(
+    session: str, stage: str, stem: str, payload: Dict[str, Any],
+) -> List[ReasoningToolCallRecord]:
     records = [ReasoningToolCallRecord(call_id="", stage=stage, session=session, stem=stem)]
     metadata = payload.get("metadata")
     trace_id = metadata.get("reasoning_trace_id") if isinstance(metadata, dict) else None
@@ -2578,9 +2597,7 @@ def list_related_reasoning_records(session: str, stage: str, stem: str):
         selection_reason = request.get("selection_reason", "") if isinstance(request, dict) else ""
         call_match = re.search(r"调用\s*ID[:：]\s*([\w-]+)", str(selection_reason))
         if call_match:
-            source = find_reasoning_tool_call_source(
-                session=session, stage=stage, stem=stem, call_id=call_match.group(1),
-            ).record
+            source = _tool_call_source(session, stage, stem, call_match.group(1), metadata)
             if source:
                 records.append(source)
         call_ids = tuple(
@@ -2594,24 +2611,32 @@ def list_related_reasoning_records(session: str, stage: str, stem: str):
                 session=session, source_stage=stage, source_stem=stem, call_id=call_ids,
             ).records)
     unique = {(record.stage, record.session, record.stem): record for record in records}
-    return ReasoningToolCallRecordsResponse(records=sorted(unique.values(), key=lambda record: (int(record.stem), record.stage)))
+    return sorted(unique.values(), key=lambda record: (int(record.stem), record.stage))
 
 
 @router.get("/file", response_model=ReasoningPromptContentResponse)
-def get_reasoning_prompt_file(path: str = Query(...)):
+def get_reasoning_prompt_file(path: str = Query(...), include_related: bool = False):
     """读取推理过程 txt/json 日志内容。"""
 
     file_path = _resolve_prompt_log_path(path, {".txt", ".json"})
     stat = file_path.stat()
+    related_records: List[ReasoningToolCallRecord] = []
+    related_error = None
     if file_path.suffix.lower() == ".json":
-        try:
-            payload, content = _read_prompt_snapshot(file_path)
-        except ValueError as exc:
-            raise HTTPException(status_code=500, detail=f"无法解析推理记录 {path}，{exc}") from exc
+        payload, content = _read_selected_snapshot(file_path)
         metadata = _extract_prompt_metadata_from_json_payload(payload)
         if content is None:
             content = json.dumps(payload, ensure_ascii=False, indent=2)
         message_avatars = _load_prompt_message_avatar_map(path, payload)
+        if include_related:
+            parts = file_path.relative_to(PROMPT_LOG_ROOT).parts
+            if len(parts) == 3 and file_path.stem.isdigit():
+                stage, session, _ = parts
+                try:
+                    related_records = _related_records(session, stage, file_path.stem, payload)
+                except (OSError, sqlite3.Error, ValueError, HTTPException) as exc:
+                    related_error = f"加载关联步骤失败，{exc}"
+                    logger.warning(f"{related_error}，记录={path}")
     else:
         content = file_path.read_text(encoding="utf-8", errors="replace")
         metadata = _extract_prompt_metadata_from_text(content)
@@ -2623,6 +2648,8 @@ def get_reasoning_prompt_file(path: str = Query(...)):
         size=stat.st_size,
         modified_at=stat.st_mtime,
         message_avatars=message_avatars,
+        related_records=related_records,
+        related_error=related_error,
         **metadata,
     )
 

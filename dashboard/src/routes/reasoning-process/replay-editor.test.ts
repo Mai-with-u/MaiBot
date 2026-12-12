@@ -11,7 +11,6 @@ import {
   normalizeReplayModelOptions,
   normalizeReplayResult,
   parseEditableReplayItems,
-  unwrapModelConfigPayload,
   updateReplayTextPart,
 } from './replay-editor'
 import type { StructuredPromptPayload } from './schema'
@@ -84,42 +83,17 @@ describe('重放 Item 正文编辑', () => {
   })
 })
 
-describe('unwrapModelConfigPayload', () => {
-  it('非对象返回空对象，有 config 对象则解包，否则原样返回', () => {
-    expect(unwrapModelConfigPayload(null)).toEqual({})
-    expect(unwrapModelConfigPayload(undefined)).toEqual({})
-    expect(unwrapModelConfigPayload('toml')).toEqual({})
-    expect(unwrapModelConfigPayload(0)).toEqual({})
-    expect(unwrapModelConfigPayload({ config: { models: [{ name: 'a' }] } })).toEqual({
-      models: [{ name: 'a' }],
-    })
-    expect(unwrapModelConfigPayload({ models: [{ name: 'b' }] })).toEqual({
-      models: [{ name: 'b' }],
-    })
-    expect(unwrapModelConfigPayload({ config: 'not-object', models: [] })).toEqual({
-      config: 'not-object',
-      models: [],
-    })
-  })
-})
-
 describe('normalizeReplayModelOptions', () => {
-  it('从解包后的 models 提取非空名称，忽略无效项', () => {
-    expect(normalizeReplayModelOptions(null)).toEqual([])
-    expect(normalizeReplayModelOptions({ models: 'nope' })).toEqual([])
+  it('从 models 提取非空名称，忽略无效项', () => {
     expect(
-      normalizeReplayModelOptions({
-        config: {
-          models: [
-            null,
-            'skip',
-            {},
-            { name: '   ' },
-            { name: 'gpt-test' },
-            { name: ' other-model ' },
-          ],
-        },
-      })
+      normalizeReplayModelOptions([
+        null,
+        'skip',
+        {},
+        { name: '   ' },
+        { name: 'gpt-test' },
+        { name: ' other-model ' },
+      ])
     ).toEqual([{ name: 'gpt-test' }, { name: 'other-model' }])
   })
 })

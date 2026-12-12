@@ -48,9 +48,6 @@ vi.mock('@/lib/config-api', () => ({
 }))
 
 vi.mock('@/lib/reasoning-process-api', () => ({
-  listRelatedReasoningRecords: vi.fn(),
-  findReasoningToolCallRecords: vi.fn(),
-  findReasoningToolCallSource: vi.fn(),
   listReasoningPromptFiles: vi.fn(),
   listReasoningPromptStages: vi.fn(),
   clearReasoningPromptStage: vi.fn(),
@@ -408,6 +405,8 @@ function makeFileContent(
     completion_tokens: 5,
     total_tokens: 15,
     message_avatars: {},
+    related_records: [],
+    related_error: null,
     ...extra,
   }
 }
@@ -423,9 +422,6 @@ function lastFilesQuery() {
 }
 
 function installDefaultApiMocks() {
-  vi.mocked(reasoningApi.findReasoningToolCallRecords).mockResolvedValue({ records: [] })
-  vi.mocked(reasoningApi.listRelatedReasoningRecords).mockResolvedValue({ records: [] })
-  vi.mocked(reasoningApi.findReasoningToolCallSource).mockResolvedValue({ record: null })
   vi.mocked(reasoningApi.listReasoningPromptStages).mockResolvedValue({
     stages: defaultStages,
     stage_infos: defaultStageInfos,
@@ -517,7 +513,10 @@ function installDefaultApiMocks() {
   })
   vi.mocked(configApi.getModelConfig).mockResolvedValue({
     models: [{ name: 'gpt-test' }, { name: 'other-model' }],
-  } as never)
+    api_providers: [],
+    _shared_catalog: { revision: 'catalog' },
+    _task_revision: 'tasks',
+  })
   vi.mocked(resolveApiPath).mockImplementation(async (path: string) => `resolved:${path}`)
   useAvatarFetchEnabledMock.mockReturnValue(false)
 }
@@ -641,18 +640,23 @@ describe('ReasoningProcessPage 类型列表', () => {
 
 describe('ReasoningProcessPage 浏览筛选与分页', () => {
   it('关联步骤标记当前记录，并能跳到同轮次回复器', async () => {
-    vi.mocked(reasoningApi.listRelatedReasoningRecords).mockResolvedValue({
-      records: [
-        { call_id: '', stage: 'planner', session: plannerItem.session_id, stem: plannerItem.stem },
-        { call_id: '', stage: 'replyer', session: replyerItem.session_id, stem: replyerItem.stem },
-        { call_id: '', stage: 'memory_heuristic', session: plannerItem.session_id, stem: '100' },
-      ],
-    })
+    const records = [
+      { call_id: '', stage: 'planner', session: plannerItem.session_id, stem: plannerItem.stem },
+      { call_id: '', stage: 'replyer', session: replyerItem.session_id, stem: replyerItem.stem },
+      { call_id: '', stage: 'memory_heuristic', session: plannerItem.session_id, stem: '100' },
+    ]
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockImplementation(
+      async (path, includeRelated) =>
+        makeFileContent(path, defaultStructuredJson, {
+          related_records: includeRelated ? records : [],
+        })
+    )
     const user = userEvent.setup()
     renderPage()
     await enterStage(user, 'planner')
     await selectRecord('晚饭计划')
     const card = await screen.findByRole('region', { name: '关联步骤' })
+    expect(reasoningApi.getReasoningPromptFile).toHaveBeenCalledWith(plannerItem.json_path, true)
     expect(await within(card).findByRole('button', { name: /规划器 · 当前/ })).toBeDisabled()
     expect(within(card).getByRole('button', { name: /记忆拉取/ })).toBeInTheDocument()
     await user.click(within(card).getByRole('button', { name: /回复器/ }))
@@ -665,6 +669,19 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
         })
       )
     })
+  })
+
+  it('关联索引读取失败时仍可查看和重放主记录', async () => {
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockImplementation(async (path) =>
+      makeFileContent(path, defaultStructuredJson, { related_error: '关联索引读取失败' })
+    )
+    const user = userEvent.setup()
+    renderPage()
+    await enterStage(user, 'planner')
+    await selectRecord('晚饭计划')
+    expect(await screen.findByText('关联索引读取失败')).toBeInTheDocument()
+    expect(screen.queryByText('尚无其他关联记录')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重放' })).toBeEnabled()
   })
 
   it('进入阶段后渲染记录元数据、行为点与回复器预览', async () => {
@@ -1047,6 +1064,7 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     await enterStage(user, 'planner')
     await user.click(await screen.findByRole('button', { name: /JSON 失败/ }))
     expect(await screen.findByRole('alert')).toHaveTextContent('快照事件文件损坏')
+    expect(screen.queryByText('尚无其他关联记录')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '复制' })).toBeDisabled()
     const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
     await user.click(screen.getByRole('button', { name: '复制' }))
@@ -1151,6 +1169,8 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     renderPage()
     await enterStage(user, 'planner')
     await selectRecord('晚饭计划')
+    expect(screen.queryByText('重放推理请求')).not.toBeInTheDocument()
+    expect(configApi.getModelConfig).not.toHaveBeenCalled()
 
     await user.click(screen.getByRole('button', { name: '重放' }))
     expect(await screen.findByText('编辑重放 Items')).toBeInTheDocument()
@@ -1176,6 +1196,34 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
       expect(screen.queryByText('编辑重放 Items')).not.toBeInTheDocument()
     })
     expect(screen.getByRole('button', { name: '重放' })).toBeInTheDocument()
+  })
+
+  it('刷新同一记录保留重放编辑、参数与结果，切换记录后重新初始化', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    await enterStage(user, 'planner')
+    await selectRecord('晚饭计划')
+    await user.click(screen.getByRole('button', { name: '重放' }))
+    fireEvent.change(await screen.findByDisplayValue('系统提示'), { target: { value: '保留草稿' } })
+    fireEvent.change(screen.getByLabelText('温度'), { target: { value: '0.9' } })
+    await user.click(screen.getByRole('button', { name: '执行重放' }))
+    await screen.findByText('#1 完成')
+
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockClear()
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(reasoningApi.getReasoningPromptFile).toHaveBeenCalledWith(plannerItem.json_path, true)
+    })
+    expect(screen.getByDisplayValue('保留草稿')).toBeInTheDocument()
+    expect(screen.getByLabelText('温度')).toHaveValue(0.9)
+    expect(screen.getByText('#1 完成')).toBeInTheDocument()
+    expect(configApi.getModelConfig).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: /午饭计划/ }))
+    expect(await screen.findByDisplayValue('系统提示')).toBeInTheDocument()
+    expect(screen.getByLabelText('温度')).toHaveValue(null)
+    expect(screen.queryByText('#1 完成')).not.toBeInTheDocument()
+    expect(configApi.getModelConfig).toHaveBeenCalledTimes(2)
   })
 
   it('离开浏览会关闭重放面板', async () => {
@@ -1214,6 +1262,11 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     await selectRecord('离谱黑话')
 
     expect(await screen.findByText('#1 初轮推断')).toBeInTheDocument()
+    expect(reasoningApi.getReasoningPromptFile).toHaveBeenCalledWith(jargonItem.json_path, true)
+    expect(reasoningApi.getReasoningPromptFile).toHaveBeenCalledWith(
+      '/data/jargon/jargon-b.json',
+      false
+    )
     expect(screen.getByText('#2 stage_2')).toBeInTheDocument()
     expect(screen.getByText('这是什么梗')).toBeInTheDocument()
     expect(screen.getByText('再推断一次')).toBeInTheDocument()

@@ -54,7 +54,6 @@ import { useToast } from '@/hooks/use-toast'
 import { resolveApiPath } from '@/lib/api-base'
 import { useAvatarFetchEnabled, useResolvedAvatarUrl } from '@/lib/avatar-url'
 import {
-  listRelatedReasoningRecords,
   getReasoningPromptFile,
   getReasoningPromptHtmlUrl,
   importReasoningPrompt,
@@ -525,14 +524,14 @@ function combineJargonLearningUpdatePayloads(
 }
 
 async function loadStructuredContent(record: ReasoningPromptFile, avatarFetchEnabled: boolean) {
-  const paths = record.related_json_paths.length
-    ? record.related_json_paths
-    : record.json_path
-      ? [record.json_path]
-      : []
-  if (!paths.length) return null
+  if (!record.json_path) return null
+  const paths = record.related_json_paths.length ? record.related_json_paths : [record.json_path]
 
-  const files = await Promise.all(paths.map((path) => getReasoningPromptFile(path)))
+  // 合并展示的黑话记录只需要主文件的关联步骤。
+  const files = await Promise.all(
+    paths.map((path) => getReasoningPromptFile(path, path === record.json_path))
+  )
+  const primary = files[paths.indexOf(record.json_path)]
   const payloads = files.map((file) => parseStructuredPrompt(file.content))
   const prompt =
     record.stage === 'jargon_learning_update' && payloads.length > 1
@@ -551,14 +550,28 @@ async function loadStructuredContent(record: ReasoningPromptFile, avatarFetchEna
         )
       )
     : []
-  return { prompt, avatars: Object.fromEntries(avatarEntries) }
+  return {
+    prompt,
+    avatars: Object.fromEntries(avatarEntries),
+    relatedRecords: primary.related_records,
+    relatedError: primary.related_error,
+  }
 }
 
 type PromptContent = {
   text: string
-  prompt: StructuredPromptPayload | null
-  avatars: ReasoningPromptMessageAvatarMap
+  structured: {
+    prompt: StructuredPromptPayload
+    avatars: ReasoningPromptMessageAvatarMap
+    relatedRecords: ReasoningToolCallRecord[]
+    relatedError: string | null
+  } | null
   error: string
+}
+
+function createReplayDraft(path: string | null, prompt: StructuredPromptPayload | null) {
+  if (!path || !prompt?.request_items.length) return null
+  return { path, prompt, items: createEditableReplayItems(prompt) }
 }
 
 interface ReasoningProcessPageProps {
@@ -621,12 +634,9 @@ export function ReasoningProcessPage({
   const [statusRoot, setStatusRoot] = useState<HTMLElement | null>(null)
   const [stageSearch, setStageSearch] = useState('')
   const [stageGroupsOpen, setStageGroupsOpen] = useState(false)
-  const [replayPanelOpen, setReplayPanelOpen] = useState(false)
-  const [replayItems, setReplayItems] = useState<EditableReplayItem[]>([])
+  const [replay, setReplay] = useState<ReturnType<typeof createReplayDraft>>(null)
+  const draft = replay?.path === selected?.json_path ? replay : null
   const [eraseNicknameOnExport, setEraseNicknameOnExport] = useState(true)
-  const [relatedRecords, setRelatedRecords] = useState<ReasoningToolCallRecord[]>([])
-  const [relatedLoading, setRelatedLoading] = useState(false)
-  const [relatedError, setRelatedError] = useState<string | null>(null)
   const importInputRef = useRef<HTMLInputElement>(null)
   const [importing, setImporting] = useState(false)
 
@@ -640,9 +650,9 @@ export function ReasoningProcessPage({
     return new Map(sessionInfos.map((item) => [item.name, item]))
   }, [sessionInfos])
   const contentLoading = selected !== null && content === null
-  const structuredPrompt = content?.prompt ?? null
+  const structuredPrompt = content?.structured?.prompt ?? null
   const textContent = content?.text ?? ''
-  const messageAvatarMap = content?.avatars ?? {}
+  const messageAvatarMap = content?.structured?.avatars ?? {}
   const copyContent = useMemo(
     () => textContent || buildStructuredPromptCopyText(structuredPrompt),
     [textContent, structuredPrompt]
@@ -658,48 +668,8 @@ export function ReasoningProcessPage({
   }, [stageCards])
 
   useEffect(() => {
-    if (!replayPanelOpen) {
-      setReplayItems([])
-      return
-    }
-
-    setReplayItems(createEditableReplayItems(structuredPrompt))
-  }, [replayPanelOpen, selected?.session_id, selected?.stage, selected?.stem, structuredPrompt])
-
-  useEffect(() => {
     setToolbarRoot(toolbarContainerId ? document.getElementById(toolbarContainerId) : null)
   }, [toolbarContainerId])
-
-  // 同轮次关联走索引；旧记录仍按已有的精确调用关系定位。
-  const selectedSessionId = selected?.session_id
-  const selectedStage = selected?.stage
-  const selectedStem = selected?.stem
-  const selectedJsonPath = selected?.json_path
-  useEffect(() => {
-    let ignore = false
-    setRelatedRecords([])
-    setRelatedError(null)
-    setRelatedLoading(false)
-    if (!selectedSessionId || !selectedStage || !selectedStem || !selectedJsonPath) return
-    setRelatedLoading(true)
-    listRelatedReasoningRecords({
-      session: selectedSessionId,
-      stage: selectedStage,
-      stem: selectedStem,
-    })
-      .then((data) => {
-        if (!ignore) setRelatedRecords(data.records)
-      })
-      .catch((err) => {
-        if (!ignore) setRelatedError(err instanceof Error ? err.message : '加载关联步骤失败')
-      })
-      .finally(() => {
-        if (!ignore) setRelatedLoading(false)
-      })
-    return () => {
-      ignore = true
-    }
-  }, [selectedSessionId, selectedStage, selectedStem, selectedJsonPath, refreshKey])
 
   useEffect(() => {
     setStatusRoot(statusContainerId ? document.getElementById(statusContainerId) : null)
@@ -711,7 +681,7 @@ export function ReasoningProcessPage({
 
   useEffect(() => {
     if (!browsingStage || !selected) {
-      setReplayPanelOpen(false)
+      setReplay(null)
     }
   }, [browsingStage, selected])
 
@@ -847,10 +817,15 @@ export function ReasoningProcessPage({
       const structured = json.status === 'fulfilled' ? json.value : null
       setContent({
         text: text.status === 'fulfilled' && text.value ? text.value.content : '',
-        prompt: structured?.prompt ?? null,
-        avatars: structured?.avatars ?? {},
+        structured,
         error: errors.join('\n'),
       })
+      // 刷新同一条记录只更新预览，切换到新记录才重新生成重放草稿。
+      setReplay((current) =>
+        current && current.path !== record.json_path
+          ? createReplayDraft(record.json_path, structured?.prompt ?? null)
+          : current
+      )
     }
 
     async function loadHtmlPreviewUrl() {
@@ -1052,18 +1027,8 @@ export function ReasoningProcessPage({
     </Button>
   )
 
-  const updateReplayItem = (id: string, patch: Partial<EditableReplayItem>) => {
-    setReplayItems((current) =>
-      current.map((item) => (item.id === id ? { ...item, ...patch } : item))
-    )
-  }
-
-  const addReplayItem = () => {
-    setReplayItems((current) => [...current, createBlankReplayItem()])
-  }
-
-  const deleteReplayItem = (id: string) => {
-    setReplayItems((current) => current.filter((item) => item.id !== id))
+  const editReplayItems = (edit: (items: EditableReplayItem[]) => EditableReplayItem[]) => {
+    setReplay((current) => current && { ...current, items: edit(current.items) })
   }
 
   const selectedSessionInfo = selected ? sessionInfoByName.get(selected.session_id) : undefined
@@ -1539,7 +1504,7 @@ export function ReasoningProcessPage({
           className={cn(
             // 移动端各面板按内容高度排列且不收缩，避免列表溢出后与详情重叠；桌面端各栏各自滚动
             'flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto transition-[gap,grid-template-columns] duration-300 ease-out lg:grid lg:overflow-visible max-lg:[&>div]:shrink-0',
-            replayPanelOpen
+            draft
               ? 'lg:grid-cols-[320px_minmax(0,1fr)_420px] xl:grid-cols-[360px_minmax(0,1fr)_460px]'
               : 'lg:grid-cols-[340px_minmax(0,1fr)] xl:grid-cols-[380px_minmax(0,1fr)]'
           )}
@@ -1710,14 +1675,21 @@ export function ReasoningProcessPage({
               !selected && 'max-lg:hidden'
             )}
           >
-            {replayPanelOpen ? (
+            {draft ? (
               <ReplayItemEditorColumn
+                key={draft.path}
                 selectedTitle={selectedTitle}
-                items={replayItems}
-                updateItem={updateReplayItem}
-                addItem={addReplayItem}
-                deleteItem={deleteReplayItem}
-                onClose={() => setReplayPanelOpen(false)}
+                items={draft.items}
+                updateItem={(id, patch) =>
+                  editReplayItems((items) =>
+                    items.map((item) => (item.id === id ? { ...item, ...patch } : item))
+                  )
+                }
+                addItem={() => editReplayItems((items) => [...items, createBlankReplayItem()])}
+                deleteItem={(id) =>
+                  editReplayItems((items) => items.filter((item) => item.id !== id))
+                }
+                onClose={() => setReplay(null)}
               />
             ) : (
               <Tabs
@@ -1848,7 +1820,9 @@ export function ReasoningProcessPage({
                               variant="outline"
                               size="sm"
                               className="h-8 gap-1.5"
-                              onClick={() => setReplayPanelOpen(true)}
+                              onClick={() =>
+                                setReplay(createReplayDraft(selected.json_path, structuredPrompt))
+                              }
                               disabled={
                                 contentLoading ||
                                 (structuredPrompt?.request_items.length ?? 0) === 0
@@ -1882,12 +1856,11 @@ export function ReasoningProcessPage({
                           {content.error}
                         </p>
                       )}
-                      {selected?.json_path && (
+                      {selected?.json_path && content?.structured && (
                         <RelatedStepsCard
-                          records={relatedRecords}
+                          records={content.structured.relatedRecords}
                           current={selected}
-                          loading={relatedLoading}
-                          error={relatedError}
+                          error={content.structured.relatedError}
                           onSelect={openReasoningRecord}
                         />
                       )}
@@ -2048,14 +2021,16 @@ export function ReasoningProcessPage({
               </Tabs>
             )}
           </div>
-          <ReasoningReplayPanel
-            open={replayPanelOpen}
-            onClose={() => setReplayPanelOpen(false)}
-            selected={selected}
-            selectedTitle={selectedTitle}
-            structuredPrompt={structuredPrompt}
-            items={replayItems}
-          />
+          {draft && (
+            <ReasoningReplayPanel
+              key={draft.path}
+              onClose={() => setReplay(null)}
+              selected={selected}
+              selectedTitle={selectedTitle}
+              structuredPrompt={draft.prompt}
+              items={draft.items}
+            />
+          )}
         </div>
       )}
     </div>
