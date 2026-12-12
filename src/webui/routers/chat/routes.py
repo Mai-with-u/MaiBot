@@ -39,7 +39,13 @@ from src.common.utils.utils_config import (
 )
 from src.config.config import BOT_CONFIG_PATH, config_manager, global_config
 from src.config.config_utils import recursive_parse_item_to_table
-from src.config.official_configs import TalkRuleGroups, TalkRulesItem, get_active_talk_rule_group
+from src.config.official_configs import (
+    ExtraPromptItem,
+    LearningItem,
+    TalkRuleGroups,
+    TalkRulesItem,
+    get_active_talk_rule_group,
+)
 from src.core.chat_pause import chat_pause_state
 from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 from src.platform_io import (
@@ -438,7 +444,7 @@ def _resolve_chat_targets(targets: List[ChatTargetResolveItem]) -> List[Dict[str
     return results
 
 
-def _target_config_to_dict(config_item: Any) -> Optional[Dict[str, Any]]:
+def _target_config_to_dict(config_item: Optional[LearningItem]) -> Optional[Dict[str, Any]]:
     """序列化学习配置项，方便前端展示命中的规则来源。"""
 
     if config_item is None:
@@ -449,26 +455,24 @@ def _target_config_to_dict(config_item: Any) -> Optional[Dict[str, Any]]:
         "platform": platform,
         "item_id": item_id,
         "type": rule_type,
-        "use": bool(getattr(config_item, "use", True)),
-        "learn": bool(getattr(config_item, "learn", True)),
+        "use": config_item.use,
+        "learn": config_item.learn,
         "is_default": ChatConfigUtils.is_default_target(config_item),
         "is_platform_default": ChatConfigUtils.is_platform_default_target(config_item),
         "is_wildcard": ChatConfigUtils.is_wildcard_target(config_item),
     }
 
 
-def _learning_item_to_config_dict(config_item: Any) -> Dict[str, Any]:
-    """把学习配置项转换为可保存的普通字典。"""
+def _learning_item_to_config_dict(config_item: Dict[str, Any]) -> Dict[str, Any]:
+    """把配置文件中的学习规则转换为可保存的普通字典。"""
 
     platform, item_id, rule_type = ChatConfigUtils._target_values(config_item)
     return {
         "platform": platform,
         "item_id": item_id,
         "type": rule_type or "group",
-        "use": bool(getattr(config_item, "use", True) if not isinstance(config_item, dict) else config_item.get("use", True)),
-        "learn": bool(
-            getattr(config_item, "learn", True) if not isinstance(config_item, dict) else config_item.get("learn", True)
-        ),
+        "use": bool(config_item.get("use", True)),
+        "learn": bool(config_item.get("learn", True)),
     }
 
 
@@ -489,18 +493,18 @@ def _format_frequency(value: float) -> str:
 
 
 def _talk_rule_to_dict(
-    rule: TalkRulesItem, session_id: str, is_group_chat: bool, now_min: int
+    rule: TalkRulesItem, chat_session: ChatSession, now_min: int
 ) -> Optional[Dict[str, Any]]:
     """序列化一条匹配当前聊天流的查看频率规则。"""
 
-    target_priority = ChatConfigUtils._talk_rule_target_priority(rule, session_id, is_group_chat)
+    target_priority = ChatConfigUtils._talk_rule_target_priority(rule, chat_session.session_id, chat_session)
     if target_priority is None:
         return None
 
     platform, item_id, rule_type = ChatConfigUtils._target_values(rule)
-    rule_time = ChatConfigUtils._get_rule_time(rule)
+    rule_time = rule.time.strip()
     time_priority = ChatConfigUtils._talk_rule_time_priority(rule_time, now_min)
-    value = ChatConfigUtils._get_rule_value(rule)
+    value = rule.value
     return {
         "platform": platform,
         "item_id": item_id,
@@ -544,7 +548,7 @@ def _get_talk_rule_details(chat_session: ChatSession) -> Dict[str, Any]:
     rules = [
         rule_detail
         for rule in active_group.rules
-        if (rule_detail := _talk_rule_to_dict(rule, session_id, is_group_chat, now_min)) is not None
+        if (rule_detail := _talk_rule_to_dict(rule, chat_session, now_min)) is not None
     ]
     selected_index: Optional[int] = None
     selected_priority = (0, 0)
@@ -635,11 +639,11 @@ def _write_private_reply_pause(chat_session: ChatSession, paused: Optional[bool]
 def _chat_prompt_item_values(chat_prompt_item: Any) -> Optional[Dict[str, Any]]:
     """解析一条聊天 Prompt 配置，兼容旧字符串格式。"""
 
-    if hasattr(chat_prompt_item, "platform"):
-        platform = str(chat_prompt_item.platform or "").strip()
-        item_id = str(chat_prompt_item.item_id or "").strip()
-        rule_type = str(chat_prompt_item.rule_type or "").strip()
-        prompt = str(chat_prompt_item.prompt or "").strip()
+    if isinstance(chat_prompt_item, ExtraPromptItem):
+        platform = chat_prompt_item.platform.strip()
+        item_id = chat_prompt_item.item_id.strip()
+        rule_type = chat_prompt_item.rule_type
+        prompt = chat_prompt_item.prompt.strip()
     elif isinstance(chat_prompt_item, dict):
         platform = str(chat_prompt_item.get("platform") or "").strip()
         item_id = str(chat_prompt_item.get("item_id") or "").strip()
@@ -660,20 +664,6 @@ def _chat_prompt_item_values(chat_prompt_item: Any) -> Optional[Dict[str, Any]]:
         "item_id": item_id,
         "rule_type": rule_type,
         "prompt": prompt,
-    }
-
-
-def _chat_prompt_to_config_dict(chat_prompt_item: Any) -> Optional[Dict[str, Any]]:
-    """把聊天 Prompt 配置转换为可保存的普通字典。"""
-
-    values = _chat_prompt_item_values(chat_prompt_item)
-    if values is None:
-        return None
-    return {
-        "platform": values["platform"],
-        "item_id": values["item_id"],
-        "rule_type": values["rule_type"],
-        "prompt": values["prompt"],
     }
 
 
@@ -954,7 +944,7 @@ def _write_chat_prompt_rule(
         [
             prompt_config
             for item in raw_prompts
-            if (prompt_config := _chat_prompt_to_config_dict(item)) is not None
+            if (prompt_config := _chat_prompt_item_values(item)) is not None
         ]
         if raw_prompts is not None and not isinstance(raw_prompts, (str, bytes, dict))
         else []
@@ -1003,7 +993,7 @@ def _remove_chat_prompt_rule(chat_session: ChatSession, prompt_index: int) -> No
         [
             prompt_config
             for item in raw_prompts
-            if (prompt_config := _chat_prompt_to_config_dict(item)) is not None
+            if (prompt_config := _chat_prompt_item_values(item)) is not None
         ]
         if raw_prompts is not None and not isinstance(raw_prompts, (str, bytes, dict))
         else []

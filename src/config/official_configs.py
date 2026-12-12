@@ -5877,7 +5877,9 @@ class PluginRuntimeConfig(ConfigBase):
     """等待插件 Runner 启动完成的最长时间。"""
 
     hook_blocking_timeout_sec: float = Field(
-        default=60,
+        default=60.0,
+        gt=0,
+        allow_inf_nan=False,
         json_schema_extra={
             "label": {
                 "zh_CN": "阻塞 Hook 超时秒数",
@@ -5887,7 +5889,7 @@ class PluginRuntimeConfig(ConfigBase):
             "x-widget": "number",
         },
     )
-    """单个阻塞 Hook 最多允许运行多久。"""
+    """单个阻塞 Hook 的超时秒数，须为有限正数，调度精度为 1 毫秒。"""
 
     ipc_socket_path: str = Field(
         default="",

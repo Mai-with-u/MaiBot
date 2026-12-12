@@ -1,6 +1,7 @@
-"""会话查询失败不得改用默认学习配置或发布不完整的相通组成员。"""
+"""聊天规则按真实会话匹配，查询失败时保留原始错误。"""
 
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Iterator
@@ -11,11 +12,14 @@ import pytest
 import sys
 
 from src.chat.message_receive.chat_manager import BotChatSession, ChatManager
+from src.chat.message_receive.message import SessionMessage
+from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
 from src.common.database import database
 from src.common.database.database_model import ChatSession
 from src.common.utils import utils_config
 from src.common.utils.utils_config import ChatConfigUtils, ExpressionConfigUtils, JargonConfigUtils
-from src.config.official_configs import LearningItem
+from src.common.utils.utils_message import MessageUtils
+from src.config.official_configs import ExtraPromptItem, LearningItem, TalkRuleGroup, TalkRuleGroups, TalkRulesItem
 
 
 @pytest.fixture
@@ -29,6 +33,69 @@ def manager(monkeypatch: pytest.MonkeyPatch) -> ChatManager:
     return manager
 
 
+def test_prompt_rules_match_in_memory_without_database_queries(
+    manager: ChatManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager.sessions["session"] = BotChatSession("session", "qq", group_id="0")
+    prompts = [ExtraPromptItem(platform="qq", item_id=str(i), prompt=f"规则{i}") for i in range(100)]
+    monkeypatch.setattr(utils_config.global_config.chat.reply_style, "chat_prompts", prompts)
+    assert ChatConfigUtils.get_chat_prompts_for_chat("session", True) == ["规则0"]
+
+
+def test_prompt_rules_resolve_session_once_and_keep_order(
+    manager: ChatManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = MagicMock()
+    monkeypatch.setattr(sys.modules[ChatManager.__module__], "get_db_session", db)
+    first = db.return_value.__enter__.return_value.exec.return_value.first
+    first.side_effect = [ChatSession(session_id="stored", platform="qq", user_id="123"), None]
+    prompts = [
+        ExtraPromptItem(platform="qq", item_id="123", prompt="群聊"),
+        ExtraPromptItem(platform="qq", item_id="123", rule_type="private", prompt=" 第一条 "),
+        ExtraPromptItem(platform="other", item_id="123", rule_type="private", prompt="其他平台"),
+        ExtraPromptItem(platform="qq", item_id="123", rule_type="private", prompt="第二条"),
+    ]
+    monkeypatch.setattr(utils_config.global_config.chat.reply_style, "chat_prompts", prompts)
+    assert ChatConfigUtils.get_chat_prompt_for_chat("stored", None) == "第一条\n第二条"
+    assert ChatConfigUtils.get_chat_prompts_for_chat("stored", True) == []
+    assert db.call_count == 1
+    assert ChatConfigUtils.get_chat_prompts_for_chat("missing", None) == []
+    assert db.call_count == 2
+
+
+def test_talk_rules_resolve_session_once_and_preserve_zero(
+    manager: ChatManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = MagicMock()
+    monkeypatch.setattr(sys.modules[ChatManager.__module__], "get_db_session", db)
+    db.return_value.__enter__.return_value.exec.return_value.first.return_value = ChatSession(
+        session_id="stored", platform="qq", group_id="1", user_id=None
+    )
+    rules = [
+        TalkRulesItem(platform="qq", item_id="*", value=0.6),
+        TalkRulesItem(platform="qq", item_id="1", value=0.0),
+        TalkRulesItem(platform="qq", item_id="1", value=0.8),
+    ]
+    groups = TalkRuleGroups(groups=[TalkRuleGroup(rules=rules)])
+    monkeypatch.setattr(utils_config.global_config.chat.reply_timing, "talk_rule_groups", groups)
+    assert ChatConfigUtils.get_talk_value("stored", True) == 0.0
+    assert db.call_count == 1
+
+
+def test_reply_frequency_preserves_zero_and_surfaces_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    message = SessionMessage("msg", datetime.now(), "qq")
+    message.session_id = "session"
+    message.message_info = MessageInfo(user_info=UserInfo("123", "测试"))
+    resolve = Mock(side_effect=ValueError("频率规则错误"))
+    monkeypatch.setattr(ChatConfigUtils, "get_talk_value", resolve)
+    message.reply_frequency = 0.0
+    MessageUtils.fill_reply_frequency_if_available(message)
+    resolve.assert_not_called()
+    message.reply_frequency = None
+    with pytest.raises(ValueError, match="频率规则错误"):
+        MessageUtils.fill_reply_frequency_if_available(message)
+
+
 @pytest.mark.asyncio
 async def test_chat_startup_reports_load_failure_without_losing_active_sessions(manager: ChatManager) -> None:
     active = BotChatSession("active", "qq", user_id="123")
@@ -39,7 +106,9 @@ async def test_chat_startup_reports_load_failure_without_losing_active_sessions(
 
 
 @pytest.mark.asyncio
-async def test_chat_startup_publishes_only_complete_loads(manager: ChatManager, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_chat_startup_publishes_only_complete_loads(
+    manager: ChatManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
     db = MagicMock()
     monkeypatch.setattr(sys.modules[ChatManager.__module__], "get_db_session", db)
     stored = ChatSession(session_id="stored", platform="qq", user_id=None, group_id="456")
