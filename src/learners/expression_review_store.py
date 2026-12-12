@@ -1,6 +1,6 @@
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import json
 import uuid
@@ -129,81 +129,65 @@ def append_manual_rescue_log(
     return entry
 
 
-def _read_legacy_review_entries() -> List[Dict[str, Any]]:
-    """读取旧版整文件 JSON；损坏时删除重建，不阻断当前学习。"""
+def parse_review_log_datetime(value: str) -> float:
+    """按 Unix 时间排序和展示审核记录，无时区的旧记录沿用本地时间。"""
 
-    if not REVIEW_LOG_PATH.exists():
-        return []
+    return datetime.fromisoformat(value).timestamp()
 
+
+def _decode_review_json(raw: bytes, location: str) -> Any:
     try:
-        with REVIEW_LOG_PATH.open("r", encoding="utf-8") as log_file:
-            parsed = json.load(log_file)
-        if not isinstance(parsed, list):
-            raise ValueError("表达方式审核日志格式异常，应为 JSON 数组")
-    except ValueError as exc:
-        # 审核历史损坏不应阻断当前表达入库，清空后由调用方继续记录本次审核。
-        REVIEW_LOG_PATH.unlink(missing_ok=True)
-        REVIEW_LOG_PATH.write_text("[]", encoding="utf-8")
-        logger.warning(f"表达方式审核日志损坏，已删除并重建 {REVIEW_LOG_PATH.as_posix()}: {exc}")
-        return []
-
-    return [entry for entry in parsed if isinstance(entry, dict)]
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{location} 审核日志解析失败，{exc}") from exc
 
 
-def _read_jsonl_review_entries() -> List[Dict[str, Any]]:
-    """流式读取追加日志；损坏时删除 JSONL，保留仍可读的旧 JSON。"""
-
-    if not REVIEW_LOG_JSONL_PATH.exists():
-        return []
-
-    entries: List[Dict[str, Any]] = []
+def _review_entry(value: Any, location: str) -> Tuple[float, Dict[str, Any]]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{location} 应为 JSON 对象")
     try:
-        with REVIEW_LOG_JSONL_PATH.open("r", encoding="utf-8") as log_file:
-            for line_number, line in enumerate(log_file, start=1):
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    parsed = json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(f"表达方式审核日志第 {line_number} 行不是 JSON") from exc
-                if not isinstance(parsed, dict):
-                    raise ValueError(f"表达方式审核日志第 {line_number} 行应为 JSON 对象")
-                entries.append(parsed)
-    except ValueError as exc:
-        REVIEW_LOG_JSONL_PATH.unlink(missing_ok=True)
-        logger.warning(f"表达方式审核日志损坏，已删除 {REVIEW_LOG_JSONL_PATH.as_posix()}: {exc}")
-        return []
-    return entries
+        timestamp = parse_review_log_datetime(value["created_at"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"{location} 的 created_at 缺失或格式错误") from exc
+    return timestamp, value
+
+
+def _iter_review_entries() -> Iterator[Tuple[float, Dict[str, Any]]]:
+    """先读取旧版 JSON 数组，再逐行读取追加的 JSONL。"""
+
+    if REVIEW_LOG_PATH.exists():
+        legacy = _decode_review_json(REVIEW_LOG_PATH.read_bytes(), str(REVIEW_LOG_PATH))
+        if not isinstance(legacy, list):
+            raise ValueError(f"{REVIEW_LOG_PATH} 应为 JSON 数组")
+        for index, entry in enumerate(legacy, start=1):
+            yield _review_entry(entry, f"{REVIEW_LOG_PATH} 第 {index} 项")
+
+    if REVIEW_LOG_JSONL_PATH.exists():
+        with REVIEW_LOG_JSONL_PATH.open("rb") as log_file:
+            for number, line in enumerate(log_file, start=1):
+                if line.strip():
+                    location = f"{REVIEW_LOG_JSONL_PATH} 第 {number} 行"
+                    yield _review_entry(_decode_review_json(line, location), location)
 
 
 def read_review_log_entries() -> List[Dict[str, Any]]:
-    """读取全部表达方式审核日志，兼容旧 review_logs.json 与追加 JSONL。"""
+    """按原始写入顺序读取全部表达方式审核日志。"""
 
-    return [*_read_legacy_review_entries(), *_read_jsonl_review_entries()]
-
-
-def _parse_created_at(value: Any) -> datetime:
-    if isinstance(value, str):
-        try:
-            return datetime.fromisoformat(value)
-        except ValueError:
-            return datetime.fromtimestamp(0)
-    return datetime.fromtimestamp(0)
+    return [entry for _, entry in _iter_review_entries()]
 
 
-def _rescue_by_review_id(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    rescue_entries = [
-        entry
-        for entry in entries
-        if entry.get("event") == MANUAL_RESCUE_EVENT and str(entry.get("review_log_id") or "").strip()
-    ]
-    rescue_entries.sort(key=lambda entry: _parse_created_at(entry.get("created_at")), reverse=True)
+def _review_history() -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """按时间倒序列出审核记录，每条审核只关联最近一次人工救回。"""
+
+    reviews: List[Dict[str, Any]] = []
     rescues: Dict[str, Dict[str, Any]] = {}
-    for rescue_entry in rescue_entries:
-        review_log_id = str(rescue_entry.get("review_log_id") or "").strip()
-        rescues.setdefault(review_log_id, rescue_entry)
-    return rescues
+    for _, entry in sorted(_iter_review_entries(), key=lambda row: row[0], reverse=True):
+        event = entry.get("event", AI_REVIEW_EVENT)
+        if event == MANUAL_RESCUE_EVENT and (review_id := str(entry.get("review_log_id") or "").strip()):
+            rescues.setdefault(review_id, entry)
+        elif event == AI_REVIEW_EVENT and str(entry.get("id") or "").strip():
+            reviews.append(entry)
+    return reviews, rescues
 
 
 def _with_rescue_state(entry: Dict[str, Any], rescue_entry: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -222,30 +206,19 @@ def get_recent_ai_review_logs(
 ) -> List[Dict[str, Any]]:
     """返回最近的表达方式 AI 审核记录。"""
 
-    entries = read_review_log_entries()
-    rescues = _rescue_by_review_id(entries)
+    review_entries, rescues = _review_history()
     normalized_session_id = str(session_id or "").strip()
-    review_entries = [
-        entry
-        for entry in entries
-        if entry.get("event", AI_REVIEW_EVENT) == AI_REVIEW_EVENT and str(entry.get("id") or "").strip()
-    ]
-
     if passed is not None:
         review_entries = [entry for entry in review_entries if bool(entry.get("passed")) is passed]
 
     if normalized_session_id:
         review_entries = [
-            entry
-            for entry in review_entries
-            if str(entry.get("session_id") or "").strip() == normalized_session_id
+            entry for entry in review_entries if str(entry.get("session_id") or "").strip() == normalized_session_id
         ]
 
-    review_entries.sort(key=lambda entry: _parse_created_at(entry.get("created_at")), reverse=True)
     normalized_limit = max(1, int(limit))
     return [
-        _with_rescue_state(entry, rescues.get(str(entry.get("id"))))
-        for entry in review_entries[:normalized_limit]
+        _with_rescue_state(entry, rescues.get(str(entry["id"]).strip())) for entry in review_entries[:normalized_limit]
     ]
 
 
@@ -256,11 +229,8 @@ def get_ai_review_log(review_log_id: str) -> Optional[Dict[str, Any]]:
     if not normalized_id:
         return None
 
-    entries = read_review_log_entries()
-    rescues = _rescue_by_review_id(entries)
-    for entry in entries:
-        if entry.get("event", AI_REVIEW_EVENT) != AI_REVIEW_EVENT:
-            continue
-        if str(entry.get("id") or "").strip() == normalized_id:
+    reviews, rescues = _review_history()
+    for entry in reviews:
+        if str(entry["id"]).strip() == normalized_id:
             return _with_rescue_state(entry, rescues.get(normalized_id))
     return None

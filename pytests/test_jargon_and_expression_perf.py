@@ -180,6 +180,59 @@ def test_review_log_appends_jsonl_and_reads_legacy_json(tmp_path: Path, monkeypa
     assert legacy is not None and legacy["reason"] == "旧记录"
 
 
+@pytest.mark.parametrize(
+    ("filename", "content", "location"),
+    [
+        ("review_logs.json", b"[\n{", "line 2"),
+        ("review_logs.json", b"{}", "JSON 数组"),
+        ("review_logs.json", b"[null]", "第 1 项"),
+        ("review_logs.json", b'[{"id":"old","created_at":"bad"}]', "第 1 项"),
+        ("review_logs.jsonl", b'{"id":"good","created_at":"2024-06-01T12:00:00Z"}\n{"cut"', "第 2 行"),
+        ("review_logs.jsonl", b"\n[]", "第 2 行"),
+        ("review_logs.jsonl", b"\n\xff", "第 2 行"),
+        ("review_logs.jsonl", b'{"id":"new"}', "第 1 行"),
+        ("review_logs.jsonl", b'{"id":"new","created_at":0}', "第 1 行"),
+    ],
+)
+def test_review_log_error_preserves_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str, content: bytes, location: str
+) -> None:
+    monkeypatch.setattr(expression_review_store, "REVIEW_LOG_PATH", tmp_path / "review_logs.json")
+    monkeypatch.setattr(expression_review_store, "REVIEW_LOG_JSONL_PATH", tmp_path / "review_logs.jsonl")
+    path = tmp_path / filename
+    path.write_bytes(content)
+
+    with pytest.raises(ValueError) as error:
+        expression_review_store.get_recent_ai_review_logs()
+    assert filename in str(error.value)
+    assert location in str(error.value)
+    assert path.read_bytes() == content
+
+
+def test_review_log_orders_local_and_offset_times_with_latest_rescue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    legacy_path = tmp_path / "review_logs.json"
+    jsonl_path = tmp_path / "review_logs.jsonl"
+    monkeypatch.setattr(expression_review_store, "REVIEW_LOG_PATH", legacy_path)
+    monkeypatch.setattr(expression_review_store, "REVIEW_LOG_JSONL_PATH", jsonl_path)
+    legacy_path.write_text(
+        '[{"created_at":"2019-01-01T00:00:00"},{"id":"old","created_at":"2020-01-01T00:00:00"}]',
+        encoding="utf-8",
+    )
+    jsonl_path.write_text(
+        '{"id":"new","created_at":"2024-01-01T00:00:00Z"}\n'
+        '{"event":"manual_rescue","review_log_id":"old","created_at":"2024-01-01T10:00:00+08:00","expression_id":1}\n'
+        '{"event":"manual_rescue","review_log_id":"old","created_at":"2024-01-01T03:00:00Z","expression_id":2}\n',
+        encoding="utf-8",
+    )
+
+    recent = expression_review_store.get_recent_ai_review_logs()
+    assert [entry["id"] for entry in recent] == ["new", "old"]
+    assert recent[1]["rescued_expression_id"] == 2
+    assert expression_review_store.get_ai_review_log("old") == recent[1]
+
+
 def test_review_log_trims_jsonl_without_touching_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     legacy_path = tmp_path / "review_logs.json"
     jsonl_path = tmp_path / "review_logs.jsonl"

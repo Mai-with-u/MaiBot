@@ -26,6 +26,7 @@ from src.learners.expression_review_store import (
     append_manual_rescue_log,
     get_ai_review_log,
     get_recent_ai_review_logs,
+    parse_review_log_datetime,
 )
 from src.services.bot_account_service import get_all_bot_account_pairs
 from src.services.expression_vector_service import expression_vector_service
@@ -466,17 +467,6 @@ def expression_to_response(
     )
 
 
-def parse_review_log_datetime(value: Any) -> float:
-    """将审核日志中的 ISO 时间转换为前端使用的 Unix 时间戳。"""
-
-    if not value:
-        return 0.0
-    try:
-        return datetime.fromisoformat(str(value)).timestamp()
-    except ValueError:
-        return 0.0
-
-
 def parse_optional_int(value: Any) -> Optional[int]:
     """宽松解析日志中的整数 ID。"""
 
@@ -504,7 +494,7 @@ def review_log_to_response(
         chat_name = get_chat_name(session_id, db_session)
     return ExpressionReviewLogResponse(
         id=str(entry.get("id") or ""),
-        created_at=parse_review_log_datetime(entry.get("created_at")),
+        created_at=parse_review_log_datetime(entry["created_at"]),
         expression_id=parse_optional_int(entry.get("expression_id")),
         session_id=session_id,
         chat_name=chat_name,
@@ -516,7 +506,7 @@ def review_log_to_response(
         error=str(entry.get("error")) if entry.get("error") else None,
         rescued=bool(entry.get("rescued", False)),
         rescued_expression_id=parse_optional_int(entry.get("rescued_expression_id")),
-        rescued_at=parse_review_log_datetime(entry.get("rescued_at")) if entry.get("rescued_at") else None,
+        rescued_at=parse_review_log_datetime(entry["rescued_at"]) if entry.get("rescued_at") is not None else None,
     )
 
 
