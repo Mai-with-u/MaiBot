@@ -6,15 +6,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Tuple
 
+from fastapi import HTTPException
+from sqlalchemy import event
+from sqlmodel import SQLModel, Session, create_engine, select
+
 import asyncio
 import json
 import os
+import pytest
 import random
 import threading
-
-import pytest
-from sqlalchemy import event
-from sqlmodel import Session, SQLModel, create_engine, select
 
 from src.common import runtime_loop
 from src.common.data_models.image_data_model import MaiEmoji
@@ -33,6 +34,7 @@ from src.emoji_system.emoji_manager import EmojiManager, _normalize_emoji_tag_te
 from src.webui.routers import expression as expression_routes
 from src.webui.routers import person as person_routes
 from src.webui.routers import reasoning_process as reasoning_routes
+from src.webui.routers import system as system_routes
 from src.webui.routers.emoji import routes as emoji_routes
 
 
@@ -390,6 +392,69 @@ def test_person_batch_delete_and_detail_eager_load_pbt(monkeypatch: pytest.Monke
         with Session(engine) as verify_session:
             db_remaining = {p.person_id for p in verify_session.exec(select(PersonInfo)).all()}
         assert db_remaining == oracle_remaining
+
+
+@pytest.mark.parametrize("whole_cache", [False, True])
+def test_emoji_cleanup_preserves_failed_files_and_their_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, whole_cache: bool
+) -> None:
+    """删除部分失败时，已清理的原件、缩略图、数据库和内存索引仍保持一致。"""
+    engine, metrics, db = _make_sqlite_harness()
+    monkeypatch.setattr(system_routes, "get_db_session", db)
+    monkeypatch.setattr("src.common.utils.image_path.PROJECT_ROOT", tmp_path)
+    root = tmp_path / "emoji"
+    thumbs = tmp_path / "thumbnails"
+    root.mkdir()
+    thumbs.mkdir()
+    monkeypatch.setattr(system_routes, "_EMOJI_DIR", root)
+    monkeypatch.setattr(system_routes, "_EMOJI_THUMBNAIL_DIR", thumbs)
+    manager = emoji_manager_module.emoji_manager
+    monkeypatch.setattr(manager, "emojis", [])
+    monkeypatch.setattr(manager, "_emoji_by_hash", {})
+    monkeypatch.setattr(manager, "_emoji_num", 0)
+
+    with Session(engine) as session:
+        for name in ("removed", "locked", "missing", "outside", "unselected"):
+            path = (tmp_path if name == "outside" else root) / f"{name}.png"
+            if name != "missing":
+                path.write_bytes(b"img")
+                item = MaiEmoji(full_path=path)
+                item.file_hash = name
+                manager.publish_registered_emoji(item)
+            (thumbs / f"{name}.webp").write_bytes(b"thumb")
+            session.add(Images(image_hash=name, description=name, full_path=path.relative_to(tmp_path).as_posix()))
+        session.commit()
+
+    unlink = Path.unlink
+
+    def unlink_unlocked(path: Path, **kwargs: Any) -> None:
+        if path == root / "locked.png":
+            raise PermissionError("文件占用")
+        unlink(path, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink_unlocked)
+    selected = None if whole_cache else {root / "removed.png", root / "locked.png"}
+    metrics["queries"] = 0
+    with pytest.raises(HTTPException, match="文件占用") as error:
+        system_routes._delete_cache_images("emoji", selected)
+    assert error.value.status_code == 500
+    assert f"已删除 {5 if whole_cache else 2} 个文件、{3 if whole_cache else 1} 条记录" in error.value.detail
+    assert metrics["sessions"] == 1
+    assert metrics["queries"] == 2  # 一次读取、一次批量删除
+    remaining = {"locked", "outside"} if whole_cache else {"locked", "outside", "missing", "unselected"}
+    with Session(engine) as session:
+        assert set(session.exec(select(Images.image_hash))) == remaining
+    assert {path.stem for path in thumbs.iterdir()} == remaining
+    assert {path.stem for path in root.iterdir()} == remaining - {"outside", "missing"}
+    assert set(manager._emoji_by_hash) == remaining - {"missing"}
+    assert manager._emoji_num == len(manager._emoji_by_hash) == len(manager.emojis)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    result = system_routes._cleanup_local_cache_response(system_routes.LocalCacheCleanupRequest(target="emoji"))
+    assert result.success and result.removed_records == len(remaining) - 1
+    assert not list(root.iterdir())
+    assert set(manager._emoji_by_hash) == {"outside"}
+    engine.dispose()
 
 
 def test_emoji_stats_single_pass_counts_and_catalog_sync_pbt(
