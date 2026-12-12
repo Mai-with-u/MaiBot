@@ -36,14 +36,18 @@ from src.config.config_base import AttributeData, ConfigBase
 from src.config.config_utils import BOT_CONFIG_WRITE_LOCK
 from src.config.shared_settings import shared_settings_path, strip_shared_settings
 from src.config.shared_models import (
+    CATALOG_SECTIONS,
     catalog_revision,
     merge_catalog,
     missing_references,
     model_config_warnings,
+    model_reference_changes,
     parse_catalog,
     read_catalog,
     read_catalog_bytes,
     shared_models_path,
+    task_revision,
+    update_task_references,
 )
 from src.config.config_upgrade_hooks import apply_config_upgrade_hooks
 from src.config.model_configs import (
@@ -1244,7 +1248,7 @@ def get_bot_config_schema():
     """获取麦麦主程序配置架构"""
     try:
         # Config 类包含所有子配置
-        schema = copy.deepcopy(_get_cached_schema("bot", Config))
+        schema = _get_cached_schema("bot", Config)
         return {"success": True, "schema": schema}
     except Exception as e:
         logger.error(f"获取配置架构失败: {e}")
@@ -1338,7 +1342,7 @@ def get_config_section_schema(section_name: str):
 
     try:
         config_class = section_map[section_name]
-        schema = copy.deepcopy(_get_cached_schema(f"section:{section_name}", config_class, include_nested=False))
+        schema = _get_cached_schema(f"section:{section_name}", config_class, include_nested=False)
         return {"success": True, "schema": schema}
     except Exception as e:
         logger.error(f"获取配置节架构失败: {e}")
@@ -1378,6 +1382,11 @@ def get_bot_config():
         raise HTTPException(status_code=500, detail=f"读取配置文件失败: {str(e)}") from e
 
 
+def _local_catalog_revision(local: Dict[str, Any]) -> str:
+    """独立运行时，模型和分工存放在同一文件，按各自内容比较版本。"""
+    return config_revision({name: local.get(name) for name in (*CATALOG_SECTIONS, "web")})
+
+
 @router.get("/model")
 def get_model_config():
     """模型定义来自公共目录，任务选择来自当前 Bot。"""
@@ -1391,17 +1400,25 @@ def get_model_config():
         content = read_catalog_bytes(catalog_path)
         catalog = parse_catalog(content) if catalog_path is not None else None
         effective = merge_catalog(local, catalog)
-        effective["_shared_catalog"] = {"revision": catalog_revision(content)}
+        revision = catalog_revision(content) if catalog_path is not None else _local_catalog_revision(local)
+        effective["_shared_catalog"] = {"revision": revision}
+        effective["_task_revision"] = task_revision(local)
         effective["_warnings"] = model_config_warnings(effective)
         return {"success": True, "config": effective}
 
 
-def _save_effective_model_config(data: Dict[str, Any], revision: str | None = None) -> str:
+def _save_effective_model_config(data: Dict[str, Any], revision: str | None = None) -> Tuple[str, str]:
     with _MODEL_CONFIG_LOCK:
         catalog_path = shared_models_path()
         path = Path(CONFIG_DIR) / "model_config.toml"
         submitted = copy.deepcopy(data)
-        submitted.pop("_shared_catalog", None)
+        shared = submitted.pop("_shared_catalog", {})
+        if revision is None:
+            revision = shared.get("revision")
+        expected_tasks = submitted.pop("_task_revision", None)
+        renames = submitted.pop("_model_renames", {})
+        if not isinstance(renames, dict):
+            raise ValueError("模型改名需要指定旧名称和新名称")
         submitted.pop("_warnings", None)
         submitted = _coerce_config_numeric_values(submitted, ModelConfig)
         ModelConfig.from_dict(AttributeData(), copy.deepcopy(submitted))
@@ -1409,22 +1426,27 @@ def _save_effective_model_config(data: Dict[str, Any], revision: str | None = No
             from src.host.shared_models import CatalogRevisionConflict, save_effective_config
 
             try:
-                return save_effective_config(catalog_path, path, submitted, revision)
+                return save_effective_config(
+                    catalog_path, path, submitted, revision, renames=renames, expected_tasks=expected_tasks
+                )
             except CatalogRevisionConflict as exc:
                 raise HTTPException(409, str(exc)) from exc
-        if revision is not None and revision != catalog_revision(None):
-            raise HTTPException(409, "公共模型配置已改变，请重新加载后再保存")
         document = tomlkit.parse(path.read_text(encoding="utf-8"))
         previous = document.unwrap()
-        new_errors = missing_references(submitted) - missing_references(previous)
-        if new_errors:
-            raise ValueError("；".join(sorted(new_errors)))
+        if revision is not None and revision != _local_catalog_revision(previous):
+            raise HTTPException(409, "模型配置已改变，请重新加载后再保存")
+        if expected_tasks is not None and expected_tasks != task_revision(previous):
+            raise HTTPException(409, "当前 Bot 的模型分工已改变，请重新加载后保存")
         _update_toml_doc(document, submitted)
         # 联网服务整节替换，使删除或重命名的服务及时退出配置。
         if "web" in submitted:
             document["web"] = submitted["web"]
+        update_task_references(document, model_reference_changes(previous, document, renames))
+        new_errors = missing_references(document) - missing_references(previous)
+        if new_errors:
+            raise ValueError("；".join(sorted(new_errors)))
         save_toml_with_format(document, str(path))
-        return catalog_revision(None)
+        return _local_catalog_revision(document), task_revision(document)
 
 
 @router.get("/model/versions", response_model=ModelConfigVersionListResponse)
@@ -1574,7 +1596,7 @@ def update_bot_config(config_data: ConfigBody):
 async def update_model_config(config_data: ConfigBody, catalog_revision: str | None = None):
     """保存公共模型定义与当前 Bot 的任务配置。"""
     try:
-        revision = await asyncio.to_thread(_save_effective_model_config, config_data, catalog_revision)
+        revision, saved_tasks = await asyncio.to_thread(_save_effective_model_config, config_data, catalog_revision)
     except ValidationError as exc:
         detail = "; ".join(item["msg"] for item in exc.errors(include_input=False, include_context=False, include_url=False))
         raise HTTPException(400, f"模型配置无效：{detail}") from exc
@@ -1584,7 +1606,7 @@ async def update_model_config(config_data: ConfigBody, catalog_revision: str | N
     saved = await asyncio.to_thread(get_model_config)
     return {
         "success": True, "message": "配置已保存", "catalog_revision": revision,
-        "warnings": saved["config"]["_warnings"],
+        "task_revision": saved_tasks, "warnings": saved["config"]["_warnings"],
     }
 
 
@@ -1704,18 +1726,14 @@ def update_compat_bot_config_raw(raw_content: RawContentBody, revision: str | No
 @router.post("/model/section/{section_name}")
 async def update_model_config_section(
     section_name: str, section_data: SectionBody, catalog_revision: str | None = None,
+    task_revision: str | None = None,
 ):
     """小节编辑与整份保存共用校验、写入和重载流程。"""
-    result = await asyncio.to_thread(get_model_config)
-    config = result["config"]
     if section_name not in ModelConfig.model_fields or section_name in {"field_docs", "suppress_any_warning"}:
         raise HTTPException(404, f"配置节 '{section_name}' 不存在")
-    if isinstance(section_data, dict) and isinstance(config.get(section_name), dict) and section_name != "web":
-        _update_toml_doc(config[section_name], section_data)
-    else:
-        config[section_name] = section_data
-    if catalog_revision is None:
-        catalog_revision = config["_shared_catalog"]["revision"]
+    config: Dict[str, Any] = {section_name: section_data}
+    if section_name == "model_task_config":
+        config["_task_revision"] = task_revision
     return await update_model_config(config, catalog_revision)
 
 

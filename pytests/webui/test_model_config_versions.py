@@ -9,6 +9,7 @@ import hashlib
 import pytest
 
 from src.config.shared_models import CATALOG_VERSION, SHARED_MODELS_ENV
+from src.host.registry import Registry
 from src.webui.routers import config as config_routes
 
 
@@ -61,7 +62,8 @@ def test_local_models_are_only_used_without_a_shared_catalog(model_config_worksp
     shared = config_routes.get_model_config()["config"]
     assert local["models"][0]["name"] == "active-model"
     assert shared["models"] == shared["api_providers"] == []
-    assert local["_shared_catalog"] == shared["_shared_catalog"] == {"revision": hashlib.sha256(b"").hexdigest()}
+    assert shared["_shared_catalog"] == {"revision": hashlib.sha256(b"").hexdigest()}
+    assert local["_shared_catalog"] != shared["_shared_catalog"]
 
 
 def test_model_content_and_revision_use_the_same_snapshot(model_config_workspace, monkeypatch):
@@ -92,6 +94,61 @@ def test_model_content_and_revision_use_the_same_snapshot(model_config_workspace
         config_routes._save_effective_model_config(config, revision)
     assert stale.value.status_code == 409
     assert reads == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+async def test_model_edits_preserve_task_versions_and_migrate_references(
+    shared: bool, model_config_workspace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    active = model_config_workspace.active_path
+    catalog = (
+        '[[api_providers]]\nname = "Fake"\nbase_url = "https://saved.test/v1"\n'
+        '[[models]]\nname = "chat"\nmodel_type = "llm"\nmodel_identifier = "remote"\napi_provider = "Fake"\n'
+    )
+    if shared:
+        registry = Registry(tmp_path)
+        registry.create()
+        registry.add_bot("current", tmp_path, initialization="initialized", owned=True)
+        path = tmp_path / "host" / "model_catalog.toml"
+        path.write_text(f'[inner]\nversion = "{CATALOG_VERSION}"\n' + catalog, encoding="utf-8")
+        monkeypatch.setenv(SHARED_MODELS_ENV, str(path))
+    active.write_text(
+        '[inner]\nversion = "1.17.6"\n'
+        + ("" if shared else catalog)
+        + '[model_task_config.replyer]\nmodel_list = ["chat"]\ntemperature = 0.4\n',
+        encoding="utf-8",
+    )
+    before = config_routes.get_model_config()["config"]
+    task_save = await config_routes.update_model_config_section(
+        "model_task_config", {"replyer": {"temperature": 0.9}}, task_revision=before["_task_revision"]
+    )
+    before["models"][0]["price_in"] = 1.25
+    price_save = await config_routes.update_model_config(
+        {"models": before["models"]}, catalog_revision=task_save["catalog_revision"]
+    )
+    current = config_routes.get_model_config()["config"]
+    assert current["_shared_catalog"]["revision"] == price_save["catalog_revision"]
+    with pytest.raises(config_routes.HTTPException) as stale_models:
+        await config_routes.update_model_config_section(
+            "models", before["models"], catalog_revision=task_save["catalog_revision"]
+        )
+    assert stale_models.value.status_code == 409
+    assert current["model_task_config"]["replyer"] == {"model_list": ["chat"], "temperature": 0.9}
+    assert current["_task_revision"] == task_save["task_revision"]
+    with pytest.raises(config_routes.HTTPException) as error:
+        await config_routes.update_model_config_section(
+            "model_task_config", {"replyer": {"temperature": 0.3}}, task_revision=before["_task_revision"]
+        )
+    assert error.value.status_code == 409
+    current["models"][0]["name"] = "new"
+    await config_routes.update_model_config(
+        {"models": current["models"], "_model_renames": {"chat": "new"}},
+        catalog_revision=current["_shared_catalog"]["revision"],
+    )
+    saved = config_routes.get_model_config()["config"]
+    assert saved["model_task_config"]["replyer"] == {"model_list": ["new"], "temperature": 0.9}
+    assert "_model_renames" not in saved
 
 
 def test_model_versions_read_each_file_once(model_config_workspace, monkeypatch):

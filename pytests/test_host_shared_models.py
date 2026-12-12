@@ -10,7 +10,7 @@ import pytest
 import tomlkit
 
 from src.common import atomic_file
-from src.config.shared_models import CATALOG_VERSION, merge_catalog, read_catalog
+from src.config.shared_models import CATALOG_VERSION, merge_catalog, read_catalog, task_revision
 from src.host import shared_models
 from src.host.registry import Registry
 from src.host.shared_models import save_effective_config
@@ -85,7 +85,7 @@ def test_deletion_cleans_all_instances_in_one_commit(workspace, monkeypatch, del
         commit(host, files)
 
     monkeypatch.setattr(shared_models, "commit_config_files", record_commit)
-    revision = save_effective_config(catalog_path, paths[0], submitted, None)
+    revision, _ = save_effective_config(catalog_path, paths[0], submitted, None)
 
     assert commits == [{catalog_path, paths[0], paths[1]}]
     assert revision == hashlib.sha256(catalog_path.read_bytes()).hexdigest()
@@ -107,6 +107,47 @@ def test_deletion_cleans_all_instances_in_one_commit(workspace, monkeypatch, del
     assert {item["name"] for item in catalog["models"]} == (
         {"kept-model", "removed-model-2"} if deletion == "model" else {"kept-model"}
     )
+
+
+def test_rename_preserves_all_model_assignments_including_stopped_bots(workspace):
+    catalog_path, paths, submitted = workspace
+    original = read_catalog(catalog_path)
+    for model in submitted["models"]:
+        if model["name"] == "removed-model":
+            model["name"] = "renamed"
+
+    _, saved_tasks = save_effective_config(
+        catalog_path, paths[0], {"models": submitted["models"]}, None, renames={"removed-model": "renamed"}
+    )
+
+    for index, path in enumerate(paths):
+        local = tomllib.loads(path.read_text(encoding="utf-8"))
+        if index == 0:
+            assert saved_tasks == task_revision(local)
+        tasks = local["model_task_config"]
+        expected = ["kept-model"] if index == 2 else ["renamed", "kept-model", "removed-model-2", "renamed"]
+        assert tasks["replyer"]["model_list"] == expected
+        assert tasks["planner"]["nested"]["model_list"] == ["renamed", "already-missing"]
+        assert tasks["web_search"]["model_list"] == ["removed-model"]
+    assert read_catalog(catalog_path)["web"] == original["web"]
+
+
+def test_partial_model_save_preserves_newer_tasks_and_rejects_stale_task_writes(workspace):
+    catalog_path, paths, submitted = workspace
+    old = task_revision(submitted)
+    revision, saved_tasks = save_effective_config(
+        catalog_path, paths[0], {"model_task_config": {"replyer": {"temperature": 0.91}}}, None, expected_tasks=old
+    )
+    assert saved_tasks != old
+    current = paths[0].read_bytes()
+    submitted["models"][0]["price_in"] = 1.5
+    revision, _ = save_effective_config(catalog_path, paths[0], {"models": submitted["models"]}, revision)
+    assert paths[0].read_bytes() == current
+    assert tomllib.loads(current.decode())["model_task_config"]["replyer"]["temperature"] == 0.91
+    with pytest.raises(shared_models.CatalogRevisionConflict, match="模型分工"):
+        save_effective_config(catalog_path, paths[0], submitted, revision, expected_tasks=old)
+    assert paths[0].read_bytes() == current
+    assert read_catalog(catalog_path)["models"][0]["price_in"] == 1.5
 
 
 @pytest.mark.parametrize("failed_file", ["catalog", "current", "other"])

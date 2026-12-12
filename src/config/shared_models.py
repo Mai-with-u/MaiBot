@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Set
 
 import copy
 import hashlib
+import json
 import os
 import tomllib
 
@@ -31,6 +32,47 @@ def read_catalog_bytes(path: Optional[Path]) -> Optional[bytes]:
 
 def catalog_revision(content: Optional[bytes]) -> str:
     return hashlib.sha256(content if content is not None else b"").hexdigest()
+
+
+def task_revision(local: Dict[str, Any]) -> str:
+    """模型目录可跨实例共享，任务分工的版本只取当前实例。"""
+    content = json.dumps(local.get("model_task_config", {}), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(content).hexdigest()
+
+
+def model_reference_changes(
+    previous: Dict[str, Any], updated: Dict[str, Any], renames: Dict[str, str]
+) -> Dict[str, Optional[str]]:
+    """旧名称消失时，仅显式改名的模型迁移引用，其余按删除处理。"""
+    before = {item["name"] for item in previous.get("models", [])}
+    after = {item["name"] for item in updated.get("models", [])}
+    removed = before - after
+    if not renames.keys() <= removed or not set(renames.values()) <= after - before:
+        raise ValueError("模型改名前后的名称与目录变更不一致")
+    return {name: renames.get(name) for name in removed}
+
+
+def update_task_references(data: Dict[str, Any], changes: Dict[str, Optional[str]]) -> None:
+    """保持任务中的模型顺序和重复次数，联网任务引用的是服务名称。"""
+    if not changes:
+        return
+
+    def update(node: Dict[str, Any]) -> None:
+        for key, value in node.items():
+            if key == "model_list" and isinstance(value, list):
+                for index in range(len(value) - 1, -1, -1):
+                    name = value[index]
+                    if name in changes:
+                        if changes[name] is None:
+                            del value[index]
+                        else:
+                            value[index] = changes[name]
+            elif isinstance(value, dict):
+                update(value)
+
+    for task_name, task in data.get("model_task_config", {}).items():
+        if task_name != "web_search":
+            update(task)
 
 
 def read_catalog(path: Optional[Path] = None) -> Dict[str, Any]:
