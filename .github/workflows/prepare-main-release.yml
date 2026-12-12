@@ -176,8 +176,49 @@ jobs:
           fi
           BRANCH="release/$VERSION"
           DEV_SHA=$(git rev-parse HEAD)
+          MAIN_SHA=$(git rev-parse origin/main)
+          DEV_TREE=$(git rev-parse "${DEV_SHA}^{tree}")
+          MAIN_IS_ANCESTOR="false"
+          if git merge-base --is-ancestor "$MAIN_SHA" "$DEV_SHA"; then
+            MAIN_IS_ANCESTOR="true"
+          fi
           FORCE_PUSH="false"
           OLD_REMOTE_SHA=""
+
+          has_single_parent() {
+            local candidate="$1"
+            local expected_parent="$2"
+            local parents_line
+            local -a parts=()
+            parents_line=$(git rev-list --parents -n 1 "$candidate" 2>/dev/null) || return 1
+            read -r -a parts <<< "$parents_line" || true
+            [ "${#parts[@]}" -eq 2 ] && [ "${parts[1]}" = "$expected_parent" ]
+          }
+
+          matches_dev_base() {
+            local candidate="$1"
+            if [ "$MAIN_IS_ANCESTOR" = "true" ]; then
+              [ "$candidate" = "$DEV_SHA" ]
+              return
+            fi
+            has_single_parent "$candidate" "$MAIN_SHA" || return 1
+            git log -1 --format=%B "$candidate" | grep -Fxq "Source-Commit: ${DEV_SHA}" || return 1
+            [ "$(git rev-parse "${candidate}^{tree}")" = "$DEV_TREE" ]
+          }
+
+          checkout_dev_release_base() {
+            if [ "$MAIN_IS_ANCESTOR" = "true" ]; then
+              git checkout -B "$BRANCH" "$DEV_SHA"
+              return
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            local snapshot_sha
+            snapshot_sha=$(git commit-tree "$DEV_TREE" -p "$MAIN_SHA" \
+              -m "chore(release): 同步 dev (${DEV_SHA:0:10}) 发布内容至 v${VERSION}" \
+              -m "Source-Commit: ${DEV_SHA}")
+            git checkout -B "$BRANCH" "$snapshot_sha"
+          }
 
           if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null 2>&1; then
             MERGED_PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --state merged --json number --jq '.[0].number // empty')
@@ -188,13 +229,18 @@ jobs:
             git fetch origin "$BRANCH"
             OLD_REMOTE_SHA=$(git rev-parse FETCH_HEAD)
             SAME_BASE="false"
-            if [ "$OLD_REMOTE_SHA" = "$DEV_SHA" ]; then
+            if matches_dev_base "$OLD_REMOTE_SHA"; then
               SAME_BASE="true"
-            elif PARENT_SHA=$(git rev-parse "${OLD_REMOTE_SHA}^1" 2>/dev/null) && [ "$PARENT_SHA" = "$DEV_SHA" ]; then
-              CHANGED_FILES=$(git diff --name-only "$DEV_SHA" "$OLD_REMOTE_SHA" | sort)
-              EXTRA_FILES=$(printf '%s\n' "$CHANGED_FILES" | grep -Ev '^(pyproject\.toml|requirements\.txt)$' || true)
-              if [ -z "$EXTRA_FILES" ]; then
-                SAME_BASE="true"
+            else
+              PARENT_LINE=$(git rev-list --parents -n 1 "$OLD_REMOTE_SHA" 2>/dev/null || true)
+              PARENT_PARTS=()
+              read -r -a PARENT_PARTS <<< "$PARENT_LINE" || true
+              if [ "${#PARENT_PARTS[@]}" -eq 2 ] && matches_dev_base "${PARENT_PARTS[1]}"; then
+                CHANGED_FILES=$(git diff --name-only "$DEV_SHA" "$OLD_REMOTE_SHA" | sort)
+                EXTRA_FILES=$(printf '%s\n' "$CHANGED_FILES" | grep -Ev '^(pyproject\.toml|requirements\.txt)$' || true)
+                if [ -z "$EXTRA_FILES" ]; then
+                  SAME_BASE="true"
+                fi
               fi
             fi
 
@@ -202,17 +248,17 @@ jobs:
               # 同一 dev 提交上的纯粹重试：沿用原发布分支，保证完全幂等不产生新 SHA。
               git checkout -B "$BRANCH" "$OLD_REMOTE_SHA"
             else
-              # dev 已推入新修复（如 lint/测试/缺陷修复）：基于最新 dev 重建未合并的发布分支。
-              git checkout -B "$BRANCH" "$DEV_SHA"
+              # dev 已推入新修复（如 lint/测试/缺陷修复）或 main 已推进：基于最新基准重建未合并的发布分支。
+              checkout_dev_release_base
               FORCE_PUSH="true"
             fi
           else
-            git checkout -B "$BRANCH" "$DEV_SHA"
+            checkout_dev_release_base
           fi
 
           {
             echo "branch=$BRANCH"
-            echo "source_commit=$(git rev-parse HEAD)"
+            echo "source_commit=$DEV_SHA"
             echo "version=$VERSION"
             echo "force_push=$FORCE_PUSH"
             echo "old_remote_sha=$OLD_REMOTE_SHA"

@@ -649,15 +649,52 @@ def _stage_prepare_dev(ctx: ReleaseContext, options: ReleaseOptions) -> str:
     return _git(ctx.repo_root, "rev-parse", "HEAD").stdout.strip()
 
 
-def _release_pr_matches_dev(repo_root: Path, pr_head_sha: str, dev_head: str) -> bool:
-    """判断发布分支 HEAD 是否直接基于当前 dev HEAD（允许仅含锁定依赖的单个提交）。"""
-    if pr_head_sha == dev_head:
-        return True
-    _git(repo_root, "fetch", "origin", pr_head_sha, check=False)
-    parent = _git(repo_root, "rev-parse", f"{pr_head_sha}^1", check=False)
-    if parent.returncode != 0 or parent.stdout.strip() != dev_head:
+def _commit_parents(repo_root: Path, sha: str) -> List[str]:
+    """读取提交的父提交列表，用于校验线性历史与基准提交。"""
+    res = _git(repo_root, "rev-list", "--parents", "-n", "1", sha, check=False)
+    if res.returncode != 0:
+        return []
+    parts = res.stdout.strip().split()
+    return parts[1:] if len(parts) > 1 else []
+
+
+def _release_pr_matches_dev(repo_root: Path, pr_head_sha: str, dev_head: str, main_head: str) -> bool:
+    """判断发布分支 HEAD 是否与当前 dev HEAD 严格一致（支持线性直切与基于 main 的线性快照提交）。"""
+    if _git(repo_root, "cat-file", "-e", f"{pr_head_sha}^{{commit}}", check=False).returncode != 0:
+        _git(repo_root, "fetch", "origin", pr_head_sha, check=False)
+        if _git(repo_root, "cat-file", "-e", f"{pr_head_sha}^{{commit}}", check=False).returncode != 0:
+            return False
+
+    dev_tree_res = _git(repo_root, "rev-parse", f"{dev_head}^{{tree}}", check=False)
+    if dev_tree_res.returncode != 0:
         return False
-    changed = _git(repo_root, "diff", "--name-only", dev_head, pr_head_sha, check=False).stdout.splitlines()
+    dev_tree = dev_tree_res.stdout.strip()
+    main_is_ancestor = _git(repo_root, "merge-base", "--is-ancestor", main_head, dev_head, check=False).returncode == 0
+
+    def _matches_dev_base(candidate_sha: str) -> bool:
+        if main_is_ancestor:
+            return candidate_sha == dev_head
+        if _commit_parents(repo_root, candidate_sha) != [main_head]:
+            return False
+        body_res = _git(repo_root, "log", "-1", "--format=%B", candidate_sha, check=False)
+        if body_res.returncode != 0:
+            return False
+        if f"Source-Commit: {dev_head}" not in {line.strip() for line in body_res.stdout.splitlines()}:
+            return False
+        cand_tree_res = _git(repo_root, "rev-parse", f"{candidate_sha}^{{tree}}", check=False)
+        return cand_tree_res.returncode == 0 and cand_tree_res.stdout.strip() == dev_tree
+
+    if _matches_dev_base(pr_head_sha):
+        return True
+
+    parents = _commit_parents(repo_root, pr_head_sha)
+    if len(parents) != 1 or not _matches_dev_base(parents[0]):
+        return False
+
+    diff_res = _git(repo_root, "diff", "--name-only", dev_head, pr_head_sha, check=False)
+    if diff_res.returncode != 0:
+        return False
+    changed = diff_res.stdout.splitlines()
     return all(line.strip() in ("pyproject.toml", "requirements.txt") for line in changed if line.strip())
 
 
@@ -668,7 +705,7 @@ def _stage_prepare_release_pr(ctx: ReleaseContext, options: ReleaseOptions, dev_
     if open_prs:
         pr = open_prs[0]
         pr_sha = str(pr.get("headRefOid", ""))
-        if _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head):
+        if _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head, ctx.main_head):
             if not _unmet_release_checks(ctx.repo_root, ctx.repo_slug, pr_sha):
                 print(
                     f"[跳过] Release PR #{pr['number']} 已匹配当前 dev 且两项发布检查均已通过: {pr['url']}",
@@ -722,7 +759,7 @@ def _stage_prepare_release_pr(ctx: ReleaseContext, options: ReleaseOptions, dev_
         raise RuntimeError(f"Prepare Main Release 已完成，但未找到 open 的 release/{version} -> main PR")
     pr = open_prs[0]
     pr_sha = str(pr["headRefOid"])
-    if not _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head):
+    if not _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head, ctx.main_head):
         raise RuntimeError(
             f"Release PR #{pr['number']} 的提交 ({pr_sha[:10]}) 与当前 dev ({dev_head[:10]}) 不匹配，拒绝自动合并"
         )
