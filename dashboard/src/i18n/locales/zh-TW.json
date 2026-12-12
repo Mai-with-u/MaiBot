@@ -151,6 +151,7 @@
       "sendFailed": "傳送失敗",
       "todos": "待辦",
       "todosLabel": "待辦，{{count}} 條未完成",
+      "todosLoadFailed": "讀取待辦事項失敗，請檢查行程檔案。",
       "todosEmpty": "沒有未完成的待辦",
       "todosMore": "還有 {{count}} 條，在桌寵裡檢視全部"
     },
@@ -981,6 +982,7 @@
       "retroPanelDepthDesc": "控制凹陷區域與陰影的可見程度。"
     },
     "security": {
+      "logoutFailed": "登出失敗",
       "tokenManagement": "Access Token 管理",
       "currentToken": "當前 Access Token",
       "yourToken": "您的訪問令牌",
@@ -1141,8 +1143,6 @@
       "exportFailedDesc": "無法匯出設定",
       "importSuccessDesc": "成功匯入 {{imported}} 項設定",
       "importSkippedSuffix": "，跳過 {{skipped}} 項",
-      "importRefreshHint": "提示",
-      "importRefreshHintDesc": "部分設定需要重新整理頁面才能完全生效",
       "importNoDataDesc": "沒有有效的設定項可匯入",
       "importInvalidDesc": "檔案格式無效",
       "resetDone": "已重置",

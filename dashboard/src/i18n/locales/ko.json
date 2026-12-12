@@ -150,6 +150,7 @@
       "sendFailed": "보내지 못했습니다",
       "todos": "할 일",
       "todosLabel": "할 일, 미완료 {{count}}개",
+      "todosLoadFailed": "할 일을 불러오지 못했습니다. 일정 파일을 확인해 주세요.",
       "todosEmpty": "미완료 할 일이 없습니다",
       "todosMore": "나머지 {{count}}개는 펫에서 확인하세요"
     },
@@ -962,6 +963,7 @@
       "retroPanelDepthDesc": "오목한 표면과 그림자의 가시성을 조절합니다."
     },
     "security": {
+      "logoutFailed": "로그아웃 실패",
       "tokenManagement": "액세스 토큰 관리",
       "currentToken": "현재 액세스 토큰",
       "yourToken": "액세스 토큰",
@@ -1122,8 +1124,6 @@
       "exportFailedDesc": "설정을 내보낼 수 없습니다",
       "importSuccessDesc": "{{imported}}개 설정을 가져왔습니다",
       "importSkippedSuffix": ", {{skipped}}개 건너뜀",
-      "importRefreshHint": "참고",
-      "importRefreshHintDesc": "일부 설정은 페이지를 새로고침해야 완전히 적용됩니다",
       "importNoDataDesc": "가져올 유효한 설정이 없습니다",
       "importInvalidDesc": "유효하지 않은 파일 형식",
       "resetDone": "재설정 완료",
