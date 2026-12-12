@@ -262,21 +262,29 @@ class AgentService:
 
         return await asyncio.to_thread(render)
 
+    def _start_scope_turn(
+        self,
+        agent: AcpAgent,
+        scope_key: str,
+        batch: List[Dict[str, Any]],
+    ) -> None:
+        # 先登记再调度，确保任务尚未启动时也能按回合取消。
+        turn_token = uuid4().hex
+        self._active_turn_tokens[scope_key] = turn_token
+        self._active_turn_batches[scope_key] = [str(rec.get("id") or "") for rec in batch if rec.get("id")]
+        self._active_turn_chats[scope_key] = {str(rec.get("reply_to") or "") for rec in batch}
+        agent.register_scope_turn(scope_key, turn_token)
+        self._active_turns[scope_key] = asyncio.create_task(
+            self._execute_scope_turn(agent, scope_key, batch),
+            name=f"agent.turn.{scope_key[:12]}",
+        )
+
     async def _execute_scope_turn(
         self,
         agent: AcpAgent,
         scope_key: str,
         batch: List[Dict[str, Any]],
-        *,
-        turn_token: Optional[str] = None,
     ) -> None:
-        resolved_token = turn_token or self._active_turn_tokens.get(scope_key) or uuid4().hex
-        self._active_turn_tokens[scope_key] = resolved_token
-        if scope_key not in self._active_turn_batches:
-            self._active_turn_batches[scope_key] = [str(rec.get("id") or "") for rec in batch if rec.get("id")]
-            self._active_turn_chats[scope_key] = {str(rec.get("reply_to") or "") for rec in batch}
-        if hasattr(agent, "register_scope_turn"):
-            agent.register_scope_turn(scope_key, resolved_token)
         try:
             await agent.run_batch(scope_key, batch)
             if not self.paused:
@@ -337,16 +345,7 @@ class AgentService:
                     if selected is None:
                         break
                     scope_key, batch = selected
-                    turn_token = uuid4().hex
-                    self._active_turn_tokens[scope_key] = turn_token
-                    self._active_turn_batches[scope_key] = [str(rec.get("id") or "") for rec in batch if rec.get("id")]
-                    self._active_turn_chats[scope_key] = {str(rec.get("reply_to") or "") for rec in batch}
-                    agent.register_scope_turn(scope_key, turn_token)
-                    turn_task = asyncio.create_task(
-                        self._execute_scope_turn(agent, scope_key, batch, turn_token=turn_token),
-                        name=f"agent.turn.{scope_key[:12]}",
-                    )
-                    self._active_turns[scope_key] = turn_task
+                    self._start_scope_turn(agent, scope_key, batch)
 
                 await self._wake.wait()
             except asyncio.CancelledError:

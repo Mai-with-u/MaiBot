@@ -310,17 +310,12 @@ if TYPE_CHECKING:
         _session_evicted_path_calls: Dict[str, Set[str]]
         _session_security_evicted: Set[str]
         _raw_session_mode_meta: Dict[str, Dict[str, Any]]
-        _mode_rev_counter: int
-        _scope_channel_revs: Dict[str, Dict[Tuple[str, str], int]]
         _scope_channel_wire_seqs: Dict[str, Dict[Tuple[str, str], int]]
-        _scope_channel_direct_revs: Dict[str, Dict[Tuple[str, str], int]]
         _save_write_seq: int
         _permission_waiters: Dict[str, Tuple[str, asyncio.Future[Tuple[PermissionDecision, str]], List[Dict[str, Any]]]]
 
         @property
         def uses_per_chat_sessions(self) -> bool: ...
-
-        def _acp_connection_cls(self) -> Any: ...
 
         def _mcp_server_cls(self) -> Any: ...
 
@@ -377,8 +372,8 @@ if TYPE_CHECKING:
             scope_key: str,
             channels: Sequence[Tuple[str, str]],
             *,
-            wire_seq: int = 0,
-        ) -> int: ...
+            wire_seq: int,
+        ) -> None: ...
 
         def _apply_full_config_options_with_freshness(
             self,

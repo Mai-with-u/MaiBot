@@ -13,6 +13,7 @@ import pytest
 from pytests.agent_test_helpers import (
     _FakeMCPServer,
     _GovernanceFakeACPConnection,
+    _SequencedFakeACPConnection,
     _make_service,
 )
 from src.agent.acp import ACPConnection
@@ -72,7 +73,7 @@ async def test_dynamic_modes_config_options_dedup_and_webui_routes(
         created.append(conn)
         return conn
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
 
     agent = AcpAgent(service)
@@ -204,7 +205,7 @@ async def test_prompt_write_timeout_and_router_connection_timeout_504(
     class _TimeoutConn:
         failure = None
 
-        async def request(self, *_args: Any, **_kwargs: Any) -> Any:
+        async def request_with_seq(self, *_args: Any, **_kwargs: Any) -> Tuple[Any, int]:
             from src.agent.acp import ACPWriteTimeoutError
 
             raise ACPWriteTimeoutError("ACP stdin 写入超时，对端可能已停止读取管道")
@@ -212,7 +213,7 @@ async def test_prompt_write_timeout_and_router_connection_timeout_504(
     class _EofWithChineseWordConn:
         failure = None
 
-        async def request(self, *_args: Any, **_kwargs: Any) -> Any:
+        async def request_with_seq(self, *_args: Any, **_kwargs: Any) -> Tuple[Any, int]:
             raise ConnectionError("ACP 连接已关闭\nstderr: 外部工具提示 超时 重试")
 
     agent.connection = _TimeoutConn()  # type: ignore[assignment]
@@ -263,7 +264,7 @@ async def test_set_mode_stale_session_guard_and_router_timeout_504(
         conns.append(c)
         return c
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
 
     agent = AcpAgent(service)
@@ -1439,7 +1440,7 @@ async def test_pr2627_maintainer_review_points_and_r4_fixes(
     # ------------------------------------------------------------------
     sent_methods: List[str] = []
 
-    class _NoAutoConn:
+    class _NoAutoConn(_SequencedFakeACPConnection):
         def __init__(self, *_a: Any, **_kw: Any) -> None:
             self.failure: Optional[Exception] = None
             self.capabilities: Dict[str, Any] = {
@@ -1475,7 +1476,7 @@ async def test_pr2627_maintainer_review_points_and_r4_fixes(
         AgentConfig.model_validate({"enabled": True, "session_scope": "per_chat", "acp_permission_policy": "auto"}),
     )
     assert svc4.config.acp_permission_policy == "auto_accept_edits"
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", _NoAutoConn)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", _NoAutoConn)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
     ag4 = AcpAgent(svc4)
     await ag4.load()
@@ -2072,7 +2073,7 @@ async def test_acp_followup_wire_seq_opening_buffer_rollback_wake_and_stop_retry
     assert not ag1._opening_control_updates
 
     # 3. Minor #3: connect() 保存失败回滚必须恢复 tracker 原 SID（原为空时清空）
-    class _OneShotFailConn:
+    class _OneShotFailConn(_SequencedFakeACPConnection):
         failure: Optional[Exception] = None
 
         async def open_session(self, *_a: Any, **_kw: Any) -> Dict[str, Any]:

@@ -61,7 +61,6 @@ if TYPE_CHECKING:
 logger = get_logger("agent.acp")
 
 _LEGACY_PENDING_KEY = "__legacy__"
-_REAL_ACP_CONNECTION = ACPConnection
 
 __all__ = [
     "ACP_PROMPT_ACTIVITY_UPDATES",
@@ -72,7 +71,6 @@ __all__ = [
     "ToolMCPServer",
     "_ACP_METHOD_NOT_FOUND_CODE",
     "_MAX_PERSISTED_TOOL_OUTPUT_BYTES",
-    "_REAL_ACP_CONNECTION",
     "_bound_tool_output",
     "evaluate_permission_policy",
     "select_next_runnable_batch",
@@ -127,17 +125,11 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
         self._session_evicted_path_calls: Dict[str, Set[str]] = {}
         self._session_security_evicted: Set[str] = set()
         self._raw_session_mode_meta: Dict[str, Dict[str, Any]] = {}
-        self._mode_rev_counter: int = 0
-        self._scope_channel_revs: Dict[str, Dict[Tuple[str, str], int]] = {}
         self._scope_channel_wire_seqs: Dict[str, Dict[Tuple[str, str], int]] = {}
-        self._scope_channel_direct_revs: Dict[str, Dict[Tuple[str, str], int]] = {}
         self._save_write_seq: int = 0
         self._permission_waiters: Dict[
             str, Tuple[str, asyncio.Future[Tuple[PermissionDecision, str]], List[Dict[str, Any]]]
         ] = {}
-
-    def _acp_connection_cls(self) -> Any:
-        return ACPConnection
 
     def _mcp_server_cls(self) -> Any:
         return ToolMCPServer
@@ -667,14 +659,7 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
         grace = min(self.config.acp_timeout, 2) if self.service._closing else self.config.acp_timeout
         try:
             cancel_send_timeout = min(max(grace, 0.2), 2.0)
-            conn_cls = self._acp_connection_cls()
-            if isinstance(conn_cls, type) and isinstance(connection, conn_cls):
-                await connection.notify("session/cancel", {"sessionId": session_id}, timeout=cancel_send_timeout)
-            else:
-                await asyncio.wait_for(
-                    connection.notify("session/cancel", {"sessionId": session_id}),
-                    cancel_send_timeout,
-                )
+            await connection.notify("session/cancel", {"sessionId": session_id}, timeout=cancel_send_timeout)
             prompt_result = await asyncio.wait_for(asyncio.shield(prompt), grace)
             # 依据 ACP v1，仅当对端明确返回 stopReason == 'cancelled' 时计作取消已确认。
             acknowledged = isinstance(prompt_result, dict) and prompt_result.get("stopReason") == "cancelled"
@@ -799,9 +784,11 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
         *,
         turn_token: Optional[str] = None,
     ) -> None:
-        resolved_token = turn_token or self._scope_turn_tokens.get(scope_key) or uuid4().hex
+        current_token = self.current_turn_token(scope_key)
+        resolved_token = turn_token or current_token or uuid4().hex
+        if resolved_token != current_token:
+            self.register_scope_turn(scope_key, resolved_token)
         self._active_scopes.add(scope_key)
-        self.register_scope_turn(scope_key, resolved_token)
         task_ids: List[str] = []
         finished_recorded = False
         try:
@@ -1091,9 +1078,7 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
             self._turn_approval_notified.clear()
             self._cancelling_turn_tokens.clear()
             self._raw_session_mode_meta.clear()
-            self._scope_channel_revs.clear()
             self._scope_channel_wire_seqs.clear()
-            self._scope_channel_direct_revs.clear()
             self._clear_session_tool_state()
             self._connected_session_id = None
             self._mount = None
@@ -1108,7 +1093,7 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
             async def _close_connection_owned() -> None:
                 assert connection is not None
                 await connection.close(1)
-                proc = getattr(connection, "process", None)
+                proc = connection.process
                 if proc is not None and proc.returncode is None:
                     raise RuntimeError("ACP 旧进程退出未确认，暂不释放连接")
                 if self.connection is connection:

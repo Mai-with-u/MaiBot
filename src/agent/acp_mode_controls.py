@@ -3,8 +3,6 @@
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from .acp import ACPConnection as _REAL_ACP_CONNECTION
-
 if TYPE_CHECKING:
     from .acp_helpers import _AcpAgentTypingBase as _MixinBase
 else:
@@ -17,64 +15,24 @@ class _AcpModeControlMixin(_MixinBase):
     def _session_mode_snapshot(self, scope_key: str) -> Dict[str, Any]:
         return deepcopy(self._raw_session_mode_meta.get(scope_key, {}))
 
-    def _next_mode_rev(self) -> int:
-        self._mode_rev_counter += 1
-        return self._mode_rev_counter
-
     def _active_wire_update_seq(self) -> int:
-        conn = self.connection
-        seq = getattr(conn, "_active_update_seq", 0) if conn is not None else 0
-        return seq if isinstance(seq, int) and seq > 0 else 0
+        return self.connection._active_update_seq if self.connection is not None else 0
 
     def _bump_scope_channel_rev(
         self,
         scope_key: str,
         channels: Sequence[Tuple[str, str]],
         *,
-        wire_seq: int = 0,
-    ) -> int:
-        rev = self._next_mode_rev()
-        ch_map = self._scope_channel_revs.setdefault(scope_key, {})
+        wire_seq: int,
+    ) -> None:
         wire_map = self._scope_channel_wire_seqs.setdefault(scope_key, {})
-        direct_map = self._scope_channel_direct_revs.setdefault(scope_key, {})
         for ch in channels:
-            ch_map[ch] = rev
-            if wire_seq > 0:
-                if wire_seq > wire_map.get(ch, 0):
-                    wire_map[ch] = wire_seq
-            else:
-                direct_map[ch] = rev
-        return rev
-
-    def _scope_channel_ver(self, scope_key: str, channel: Tuple[str, str]) -> Tuple[int, int, int]:
-        return (
-            self._scope_channel_wire_seqs.get(scope_key, {}).get(channel, 0),
-            self._scope_channel_direct_revs.get(scope_key, {}).get(channel, 0),
-            self._scope_channel_revs.get(scope_key, {}).get(channel, 0),
-        )
-
-    async def _request_mode_switch_with_seq(
-        self,
-        connection: Any,
-        method: str,
-        params: Dict[str, Any],
-        timeout: float,
-    ) -> Tuple[Any, Optional[int]]:
-        """优先通过带传输层接收序的 request_with_seq 发送显式模式/配置切换请求。"""
-        if (
-            isinstance(connection, _REAL_ACP_CONNECTION)
-            and type(connection).request is _REAL_ACP_CONNECTION.request
-            and getattr(connection.request, "__func__", None) is _REAL_ACP_CONNECTION.request
-        ):
-            resp, resp_seq = await connection.request_with_seq(method, params, timeout)
-            return resp, (resp_seq if isinstance(resp_seq, int) and resp_seq > 0 else None)
-        return await connection.request(method, params, timeout), None
+            if wire_seq > wire_map.get(ch, 0):
+                wire_map[ch] = wire_seq
 
     def _clear_scope_mode_state(self, scope_key: str) -> None:
         self._raw_session_mode_meta.pop(scope_key, None)
-        self._scope_channel_revs.pop(scope_key, None)
         self._scope_channel_wire_seqs.pop(scope_key, None)
-        self._scope_channel_direct_revs.pop(scope_key, None)
         self.tracker.clear_session_controls(scope_key)
 
     def _record_raw_mode_state(
@@ -207,9 +165,7 @@ class _AcpModeControlMixin(_MixinBase):
         session_id = self._open_sessions.get(scope_key)
         if connection is None or connection.failure is not None or not session_id:
             raise ValueError("目标聊天尚未建立活动的外部 ACP 会话。")
-        pre_direct_revs = dict(self._scope_channel_direct_revs.get(scope_key, {}))
-        resp, resp_wire_seq = await self._request_mode_switch_with_seq(
-            connection,
+        resp, resp_wire_seq = await connection.request_with_seq(
             "session/set_mode",
             {"sessionId": session_id, "modeId": mode_id},
             self.config.acp_timeout,
@@ -218,10 +174,7 @@ class _AcpModeControlMixin(_MixinBase):
             raise ValueError("目标 ACP 会话在切换期间已变更或重置，请刷新后重试。")
 
         def _is_channel_fresh(ch_key: Tuple[str, str]) -> bool:
-            if resp_wire_seq is None:
-                return True
-            live_wire, live_direct, _live_total = self._scope_channel_ver(scope_key, ch_key)
-            return live_wire <= resp_wire_seq and live_direct == pre_direct_revs.get(ch_key, 0)
+            return self._scope_channel_wire_seqs.get(scope_key, {}).get(ch_key, 0) <= resp_wire_seq
 
         mode_fresh = _is_channel_fresh(("mode", ""))
         actual_mode = mode_id
@@ -259,7 +212,7 @@ class _AcpModeControlMixin(_MixinBase):
             )
             mode_touched.extend(cfg_touched_from_mode)
         if mode_touched:
-            self._bump_scope_channel_rev(scope_key, mode_touched, wire_seq=resp_wire_seq or 0)
+            self._bump_scope_channel_rev(scope_key, mode_touched, wire_seq=resp_wire_seq)
 
         mode_result: Dict[str, Any] = {
             "updated": True,
@@ -297,9 +250,7 @@ class _AcpModeControlMixin(_MixinBase):
         }
         if isinstance(value, bool):
             payload["type"] = "boolean"
-        pre_direct_revs = dict(self._scope_channel_direct_revs.get(scope_key, {}))
-        resp, resp_wire_seq = await self._request_mode_switch_with_seq(
-            connection,
+        resp, resp_wire_seq = await connection.request_with_seq(
             "session/set_config_option",
             payload,
             self.config.acp_timeout,
@@ -308,10 +259,7 @@ class _AcpModeControlMixin(_MixinBase):
             raise ValueError("目标 ACP 会话在切换期间已变更或重置，请刷新后重试。")
 
         def _is_channel_fresh(ch_key: Tuple[str, str]) -> bool:
-            if resp_wire_seq is None:
-                return True
-            live_wire, live_direct, _live_total = self._scope_channel_ver(scope_key, ch_key)
-            return live_wire <= resp_wire_seq and live_direct == pre_direct_revs.get(ch_key, 0)
+            return self._scope_channel_wire_seqs.get(scope_key, {}).get(ch_key, 0) <= resp_wire_seq
 
         target_fresh = _is_channel_fresh(("config", cfg_id_clean))
         mode_fresh = _is_channel_fresh(("mode", ""))
@@ -348,7 +296,7 @@ class _AcpModeControlMixin(_MixinBase):
                 actual_value = eff_val
                 cfg_touched.append(("config", cfg_id_clean))
         if cfg_touched:
-            self._bump_scope_channel_rev(scope_key, cfg_touched, wire_seq=resp_wire_seq or 0)
+            self._bump_scope_channel_rev(scope_key, cfg_touched, wire_seq=resp_wire_seq)
 
         live_mode_id: Optional[str] = None
         if self._open_sessions.get(scope_key) == session_id:

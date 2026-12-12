@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+from unittest.mock import Mock
 
 import asyncio
 import json
@@ -404,7 +405,7 @@ async def test_interactive_permission_enrichment_allow_always_and_idle_watchdog_
         created.append(conn)
         return conn
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
 
     agent = AcpAgent(service)
@@ -415,6 +416,7 @@ async def test_interactive_permission_enrichment_allow_always_and_idle_watchdog_
 
     run_task = asyncio.create_task(agent.run_batch("chat_a", batch))
     await asyncio.wait_for(perm_requested.wait(), 2.0)
+    assert agent.current_turn_token("chat_a") is not None
 
     # 审批卡片应补全 tool_kind / changed_paths / within_workspace，并对其他聊天隔离
     full_status = service.status()
@@ -439,6 +441,7 @@ async def test_interactive_permission_enrichment_allow_always_and_idle_watchdog_
     assert second_cards[0]["changed_paths"] == ["notes2.md"]
     await service.respond_permission(second_cards[0]["request_id"], "allow_once")
     await asyncio.wait_for(run_task, 2.0)
+    assert agent.current_turn_token("chat_a") is None
     assert service.status()["pending_permissions"] == []
     await agent.close()
 
@@ -477,7 +480,7 @@ async def test_cancel_unblocks_pending_permission_waiter(
         return {"stopReason": "cancelled"}
 
     monkeypatch.setattr(
-        "src.agent.acp_agent.ACPConnection",
+        "src.agent.acp_session_pool.ACPConnection",
         lambda update: _GovernanceFakeACPConnection(update, prompt_handler=prompt_handler),
     )
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
@@ -623,7 +626,7 @@ async def test_r3_sticky_exec_kind_inf_timeout_rejection_and_recycled_session_pe
             cwd: str,
             mount: Dict[str, Any],
             session_id: Optional[str],
-            timeout: float,
+            timeout: Optional[float],
             *,
             resume_method: str = "resume",
         ) -> Dict[str, Any]:
@@ -647,7 +650,7 @@ async def test_r3_sticky_exec_kind_inf_timeout_rejection_and_recycled_session_pe
         conns.append(conn)
         return conn
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
     ag2 = AcpAgent(svc2)
     await ag2.load()
@@ -739,7 +742,7 @@ async def test_r4_turn_scoped_cancel_write_lock_token_lru_evidence_json_stderr_a
     # 3. P1-1a: prompt 前取消（例如 context 准备期取消）后，同会话的下一轮审批必须正常工作。
     cfg_prep = AgentConfig(enabled=True, session_scope="per_chat", acp_permission_policy="full_access")
     svc_prep = _make_service(tmp_path / "prep_cancel", monkeypatch, cfg_prep)
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", _GovernanceFakeACPConnection)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", _GovernanceFakeACPConnection)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
     ag_prep = AcpAgent(svc_prep)
     await ag_prep.load()
@@ -755,10 +758,15 @@ async def test_r4_turn_scoped_cancel_write_lock_token_lru_evidence_json_stderr_a
     svc_prep.context = slow_context  # type: ignore[method-assign]
     await ag_prep.enqueue("prep cancel test", reply_to="chat_p")
     batch = list(ag_prep.inbox)
-    turn_task = asyncio.create_task(svc_prep._execute_scope_turn(ag_prep, "chat_p", batch))
-    svc_prep._active_turns["chat_p"] = turn_task
+    register = Mock(wraps=ag_prep.register_scope_turn)
+    monkeypatch.setattr(ag_prep, "register_scope_turn", register)
+    svc_prep._start_scope_turn(ag_prep, "chat_p", batch)
+    token = svc_prep._active_turn_tokens["chat_p"]
+    assert ag_prep.current_turn_token("chat_p") == token
     await asyncio.wait_for(ctx_entered.wait(), timeout=2.0)
+    register.assert_called_once_with("chat_p", token)
     await svc_prep.cancel_task(scope_key="chat_p")
+    assert ag_prep.current_turn_token("chat_p") is None
 
     # 下一轮同 SID 的权限请求必须放行，不能被残留的 session 级取消标记误杀。
     ag_prep.register_scope_turn("chat_p", "turn-next")

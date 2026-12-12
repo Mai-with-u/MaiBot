@@ -13,7 +13,6 @@ from src.files.provider import FileToolProvider
 
 from .acp import (
     ACPConnection,
-    ACPConnection as _REAL_ACP_CONNECTION,
     ACPRequestError,
     build_mcp_server_mount,
     resolve_resume_method,
@@ -51,8 +50,6 @@ class _AcpSessionPoolMixin(_MixinBase):
         self._opening_control_updates.clear()
         self._scope_channel_wire_seqs.clear()
         self._raw_session_mode_meta.clear()
-        self._scope_channel_revs.clear()
-        self._scope_channel_direct_revs.clear()
         self._clear_session_tool_state()
         self._connected_session_id = None
         self._mount = None
@@ -87,7 +84,7 @@ class _AcpSessionPoolMixin(_MixinBase):
                         close_error = exc
                         logger.warning("关闭旧 ACP 底层连接时出现异常", exc_info=True)
                     else:
-                        proc = getattr(connection, "process", None)
+                        proc = connection.process
                         if proc is not None and proc.returncode is None:
                             close_error = RuntimeError("ACP 旧进程退出未确认，暂不释放连接")
                             logger.warning("%s", close_error)
@@ -140,20 +137,14 @@ class _AcpSessionPoolMixin(_MixinBase):
             self.config.acp_timeout,
             port=self.config.mcp_port,
         )
-        conn_cls = self._acp_connection_cls()
-        connection = conn_cls(self._update)
-        if hasattr(connection, "permission_handler"):
-            connection.permission_handler = self._handle_permission_request
-        if hasattr(connection, "permission_guard"):
-            connection.permission_guard = self._make_permission_write_guard
-        if hasattr(connection, "permission_can_send"):
-            connection.permission_can_send = self._can_send_permission_outcome
-        if hasattr(connection, "permission_delivery_failure_factory"):
-            connection.permission_delivery_failure_factory = lambda params, conn=connection: (
-                self._make_permission_delivery_failure_handler(conn, params)
-            )
-        if hasattr(connection, "permission_delivery_failed"):
-            connection.permission_delivery_failed = self._handle_permission_delivery_failed
+        connection = ACPConnection(self._update)
+        connection.permission_handler = self._handle_permission_request
+        connection.permission_guard = self._make_permission_write_guard
+        connection.permission_can_send = self._can_send_permission_outcome
+        connection.permission_delivery_failure_factory = lambda params: self._make_permission_delivery_failure_handler(
+            connection, params
+        )
+        connection.permission_delivery_failed = self._handle_permission_delivery_failed
         self.connection = connection
         try:
             assert self.mcp is not None
@@ -275,7 +266,7 @@ class _AcpSessionPoolMixin(_MixinBase):
     def _schedule_aborted_open_cleanup(
         self,
         connection: ACPConnection,
-        open_task: asyncio.Task[Dict[str, Any]],
+        open_task: asyncio.Task[Tuple[Dict[str, Any], int]],
         slot_id: str,
         *,
         saved_sid: Optional[str],
@@ -295,7 +286,7 @@ class _AcpSessionPoolMixin(_MixinBase):
         async def _reap_late_open() -> None:
             try:
                 try:
-                    session = await asyncio.wait_for(open_task, reap_grace)
+                    session, _ = await asyncio.wait_for(open_task, reap_grace)
                 except ACPRequestError:
                     # 对端明确拒绝了开会话请求，未占用远端名额。
                     async with self._connect_lock:
@@ -365,7 +356,7 @@ class _AcpSessionPoolMixin(_MixinBase):
 
     async def _close_uncommitted_session_locked(
         self,
-        connection: Any,
+        connection: ACPConnection,
         resolved_scope: str,
         session_id: str,
         *,
@@ -381,7 +372,7 @@ class _AcpSessionPoolMixin(_MixinBase):
                 self._abandoned_sessions.add(session_id)
             self._unclosed_remote_sessions.add(session_id)
         supports_close = "close" in self.capabilities.get("sessionCapabilities", {})
-        if supports_close and connection is not None and getattr(connection, "failure", None) is None:
+        if supports_close and connection.failure is None:
             try:
                 await connection.request(
                     "session/close",
@@ -497,31 +488,12 @@ class _AcpSessionPoolMixin(_MixinBase):
                     mount,
                     remote_cwd=self.config.acp_remote_cwd,
                 )
-                conn_cls = self._acp_connection_cls()
-                is_real_acp = isinstance(conn_cls, type) and isinstance(connection, conn_cls)
-                use_native_open_seq = (
-                    isinstance(connection, _REAL_ACP_CONNECTION)
-                    and type(connection).open_session is _REAL_ACP_CONNECTION.open_session
-                    and getattr(connection.open_session, "__func__", None) is _REAL_ACP_CONNECTION.open_session
-                    and type(connection).request is _REAL_ACP_CONNECTION.request
-                    and getattr(connection.request, "__func__", None) is _REAL_ACP_CONNECTION.request
-                )
-                use_native_select_model_seq = (
-                    isinstance(connection, _REAL_ACP_CONNECTION)
-                    and type(connection).select_model is _REAL_ACP_CONNECTION.select_model
-                    and getattr(connection.select_model, "__func__", None) is _REAL_ACP_CONNECTION.select_model
-                    and type(connection).request is _REAL_ACP_CONNECTION.request
-                    and getattr(connection.request, "__func__", None) is _REAL_ACP_CONNECTION.request
-                )
-                rpc_timeout: Optional[float] = None if is_real_acp else self.config.acp_timeout
                 staged_opening_sids: Set[str] = set()
-                open_resp_seq_box = [0]
                 open_attempt_active = True
 
-                def _stage_opening_controls(resp_seq: int, resp_result: Any) -> None:
+                def _stage_opening_controls(_resp_seq: int, resp_result: Any) -> None:
                     if not open_attempt_active:
                         return
-                    open_resp_seq_box[0] = resp_seq
                     candidate_sid = saved_sid
                     if not candidate_sid and isinstance(resp_result, dict):
                         raw_sid = resp_result.get("sessionId")
@@ -538,34 +510,19 @@ class _AcpSessionPoolMixin(_MixinBase):
                     self._opening_control_updates[candidate_sid] = {}
                     staged_opening_sids.add(candidate_sid)
 
-                async def _call_open(target_sid: Optional[str], *, method_arg: str = "resume") -> Dict[str, Any]:
-                    if use_native_open_seq:
-                        res, seq = await connection.open_session_with_seq(
-                            self._remote_cwd,
-                            effective_mount,
-                            target_sid,
-                            rpc_timeout,
-                            resume_method=method_arg,
-                            on_response=_stage_opening_controls,
-                        )
-                        open_resp_seq_box[0] = seq
-                        return res
-                    if method_arg == "load":
-                        return await connection.open_session(
-                            self._remote_cwd,
-                            effective_mount,
-                            target_sid,
-                            rpc_timeout,
-                            resume_method="load",
-                        )
-                    return await connection.open_session(
+                async def _call_open(
+                    target_sid: Optional[str], *, method_arg: str = "resume"
+                ) -> Tuple[Dict[str, Any], int]:
+                    return await connection.open_session_with_seq(
                         self._remote_cwd,
                         effective_mount,
                         target_sid,
-                        rpc_timeout,
+                        None,
+                        resume_method=method_arg,
+                        on_response=_stage_opening_controls,
                     )
 
-                async def _open_with_load(target_sid: str) -> Dict[str, Any]:
+                async def _open_with_load(target_sid: str) -> Tuple[Dict[str, Any], int]:
                     # session/load 会先回放历史 session/update；通过 _replaying_sessions 屏蔽回放避免污染历史。
                     self._replaying_sessions[target_sid] = resolved_scope
                     try:
@@ -573,7 +530,7 @@ class _AcpSessionPoolMixin(_MixinBase):
                     finally:
                         self._replaying_sessions.pop(target_sid, None)
 
-                async def _perform_open() -> Dict[str, Any]:
+                async def _perform_open() -> Tuple[Dict[str, Any], int]:
                     if saved_sid is None:
                         return await _call_open(None)
                     if resume_method == "load":
@@ -590,15 +547,13 @@ class _AcpSessionPoolMixin(_MixinBase):
 
                 try:
                     open_slot_id = f"open:{uuid4().hex}"
-                    open_task: asyncio.Task[Dict[str, Any]] = asyncio.create_task(
+                    open_task: asyncio.Task[Tuple[Dict[str, Any], int]] = asyncio.create_task(
                         _perform_open(),
                         name=f"agent.acp.open.{resolved_scope[:12]}",
                     )
                     try:
-                        if is_real_acp:
-                            session = await asyncio.wait_for(asyncio.shield(open_task), self.config.acp_timeout)
-                        else:
-                            session = await asyncio.shield(open_task)
+                        # 超时后仍要接收迟到的 sessionId，交给回收任务关闭远程会话。
+                        session, open_seq = await asyncio.wait_for(asyncio.shield(open_task), self.config.acp_timeout)
                     except ACPRequestError:
                         raise
                     except BaseException:
@@ -636,14 +591,9 @@ class _AcpSessionPoolMixin(_MixinBase):
                                     "configOptions": buffered_cfg[1]["configOptions"],
                                 }
                         try:
-                            if use_native_select_model_seq:
-                                model_result, model_resp_seq = await connection.select_model_with_seq(
-                                    self.config, effective_session_for_model, connected_session_id
-                                )
-                            else:
-                                model_result = await connection.select_model(
-                                    self.config, effective_session_for_model, connected_session_id
-                                )
+                            model_result, model_resp_seq = await connection.select_model_with_seq(
+                                self.config, effective_session_for_model, connected_session_id
+                            )
                         except BaseException:
                             await self._close_uncommitted_session_locked(
                                 connection, resolved_scope, connected_session_id, was_saved=bool(saved_sid)
@@ -658,9 +608,7 @@ class _AcpSessionPoolMixin(_MixinBase):
                     prev_connected_sid = self._connected_session_id
                     prev_tracked_sid = self.tracker.bound_session_id(resolved_scope)
                     prev_raw_mode = deepcopy(self._raw_session_mode_meta.get(resolved_scope))
-                    prev_ch_revs = deepcopy(self._scope_channel_revs.get(resolved_scope))
                     prev_ch_wires = deepcopy(self._scope_channel_wire_seqs.get(resolved_scope))
-                    prev_ch_directs = deepcopy(self._scope_channel_direct_revs.get(resolved_scope))
                     pre_save_write_seq = self._save_write_seq
                     save_attempted = False
                     saved_once = False
@@ -692,7 +640,6 @@ class _AcpSessionPoolMixin(_MixinBase):
                             chat_id=self.chat_id_for_scope(resolved_scope),
                         )
                         # 同步外部 Agent 声明的原生 modes 与 configOptions（仅展示与供用户在 WebUI 手动切换，绝不自动篡改）。
-                        open_seq = open_resp_seq_box[0]
                         session_top_mode = (
                             session["currentModeId"].strip()
                             if isinstance(session.get("currentModeId"), str) and session["currentModeId"].strip()
@@ -702,24 +649,21 @@ class _AcpSessionPoolMixin(_MixinBase):
                             self._record_and_sync_modes(
                                 resolved_scope, session["modes"], top_current_mode_id=session_top_mode
                             )
-                            if open_seq > 0:
-                                self._bump_scope_channel_rev(resolved_scope, [("mode", "")], wire_seq=open_seq)
+                            self._bump_scope_channel_rev(resolved_scope, [("mode", "")], wire_seq=open_seq)
                         elif session_top_mode is not None:
                             self.tracker.update_current_mode(resolved_scope, session_top_mode)
                             self._record_raw_mode_state(resolved_scope, top_current_mode_id=session_top_mode)
-                            if open_seq > 0:
-                                self._bump_scope_channel_rev(resolved_scope, [("mode", "")], wire_seq=open_seq)
+                            self._bump_scope_channel_rev(resolved_scope, [("mode", "")], wire_seq=open_seq)
                         if isinstance(session.get("configOptions"), list):
                             _s_opts, s_chans = self._apply_full_config_options_with_freshness(
                                 resolved_scope, session["configOptions"]
                             )
-                            if open_seq > 0:
-                                self._bump_scope_channel_rev(resolved_scope, s_chans, wire_seq=open_seq)
+                            self._bump_scope_channel_rev(resolved_scope, s_chans, wire_seq=open_seq)
 
                         # 按接收序回放紧随 session/new 响应到达、且早于 select_model 响应的控件通知。
                         later_updates: List[Tuple[int, Dict[str, Any]]] = []
                         for buf_seq, buf_upd in buffered_updates:
-                            if model_result is not None and model_resp_seq > 0 and buf_seq > model_resp_seq:
+                            if model_result is not None and buf_seq > model_resp_seq:
                                 later_updates.append((buf_seq, buf_upd))
                             else:
                                 _apply_buffered_control_update(buf_seq, buf_upd)
@@ -735,23 +679,16 @@ class _AcpSessionPoolMixin(_MixinBase):
                                 self._record_and_sync_modes(
                                     resolved_scope, model_result["modes"], top_current_mode_id=m_top_mode
                                 )
-                                if model_resp_seq > 0:
-                                    self._bump_scope_channel_rev(
-                                        resolved_scope, [("mode", "")], wire_seq=model_resp_seq
-                                    )
+                                self._bump_scope_channel_rev(resolved_scope, [("mode", "")], wire_seq=model_resp_seq)
                             elif m_top_mode is not None:
                                 self.tracker.update_current_mode(resolved_scope, m_top_mode)
                                 self._record_raw_mode_state(resolved_scope, top_current_mode_id=m_top_mode)
-                                if model_resp_seq > 0:
-                                    self._bump_scope_channel_rev(
-                                        resolved_scope, [("mode", "")], wire_seq=model_resp_seq
-                                    )
+                                self._bump_scope_channel_rev(resolved_scope, [("mode", "")], wire_seq=model_resp_seq)
                             if isinstance(model_result.get("configOptions"), list):
                                 _m_opts, m_chans = self._apply_full_config_options_with_freshness(
                                     resolved_scope, model_result["configOptions"]
                                 )
-                                if model_resp_seq > 0:
-                                    self._bump_scope_channel_rev(resolved_scope, m_chans, wire_seq=model_resp_seq)
+                                self._bump_scope_channel_rev(resolved_scope, m_chans, wire_seq=model_resp_seq)
 
                         for buf_seq, buf_upd in later_updates:
                             _apply_buffered_control_update(buf_seq, buf_upd)
@@ -789,18 +726,10 @@ class _AcpSessionPoolMixin(_MixinBase):
                             self._raw_session_mode_meta[resolved_scope] = prev_raw_mode
                         else:
                             self._raw_session_mode_meta.pop(resolved_scope, None)
-                        if prev_ch_revs is not None:
-                            self._scope_channel_revs[resolved_scope] = prev_ch_revs
-                        else:
-                            self._scope_channel_revs.pop(resolved_scope, None)
                         if prev_ch_wires is not None:
                             self._scope_channel_wire_seqs[resolved_scope] = prev_ch_wires
                         else:
                             self._scope_channel_wire_seqs.pop(resolved_scope, None)
-                        if prev_ch_directs is not None:
-                            self._scope_channel_direct_revs[resolved_scope] = prev_ch_directs
-                        else:
-                            self._scope_channel_direct_revs.pop(resolved_scope, None)
                         self.tracker.clear_session_controls(resolved_scope)
                         self.tracker.bind_session(resolved_scope, prev_tracked_sid)
                         need_disk_rollback = saved_once or (

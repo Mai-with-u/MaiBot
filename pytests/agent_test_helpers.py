@@ -36,7 +36,36 @@ class _FakeMCPServer:
         return None
 
 
-class _GovernanceFakeACPConnection:
+class _SequencedFakeACPConnection:
+    """按模拟响应的到达次序分配接收序，开会话回调在返回响应之前执行。"""
+
+    process = None
+    _active_update_seq = 0
+    _inbound_seq = 0
+
+    def _received(self, result: Any, on_response: Optional[Callable[[int, Any], None]]) -> Tuple[Any, int]:
+        self._inbound_seq += 1
+        if on_response is not None:
+            on_response(self._inbound_seq, result)
+        return result, self._inbound_seq
+
+    async def open_session_with_seq(
+        self: Any, *args: Any, on_response: Optional[Callable[[int, Any], None]] = None, **kwargs: Any
+    ) -> Tuple[Dict[str, Any], int]:
+        return self._received(await self.open_session(*args, **kwargs), on_response)
+
+    async def select_model_with_seq(
+        self: Any, *args: Any, on_response: Optional[Callable[[int, Any], None]] = None, **kwargs: Any
+    ) -> Tuple[Optional[Dict[str, Any]], int]:
+        return self._received(await self.select_model(*args, **kwargs), on_response)
+
+    async def request_with_seq(
+        self: Any, *args: Any, on_response: Optional[Callable[[int, Any], None]] = None, **kwargs: Any
+    ) -> Tuple[Any, int]:
+        return self._received(await self.request(*args, **kwargs), on_response)
+
+
+class _GovernanceFakeACPConnection(_SequencedFakeACPConnection):
     """支持权限回调、modes/configOptions 与挂载记录的假 ACP 连接。"""
 
     def __init__(
@@ -77,7 +106,7 @@ class _GovernanceFakeACPConnection:
         cwd: str,
         mount: Dict[str, Any],
         session_id: Optional[str],
-        timeout: float,
+        timeout: Optional[float],
         *,
         resume_method: str = "resume",
     ) -> Dict[str, Any]:
@@ -91,7 +120,7 @@ class _GovernanceFakeACPConnection:
     async def select_model(self, *args: Any, **kwargs: Any) -> Optional[Dict[str, Any]]:
         return None
 
-    async def notify(self, method: str, params: Dict[str, Any]) -> None:
+    async def notify(self, method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
         if method == "session/cancel":
             ev = self._cancel_events.get(str(params["sessionId"]))
             if ev is not None:

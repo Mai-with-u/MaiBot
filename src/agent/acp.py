@@ -1092,7 +1092,7 @@ class ACPConnection:
         self._stderr: Optional[asyncio.Task[None]] = None
         self._server_tasks: Set[asyncio.Task[None]] = set()
         self._errors = deque(maxlen=20)
-        self._pending: Dict[int, asyncio.Future[Any]] = {}
+        self._pending: Dict[int, asyncio.Future[Tuple[Any, int]]] = {}
         self._sequence = 0
         self._write_lock = asyncio.Lock()
         self.failure: Optional[Exception] = None
@@ -1106,7 +1106,6 @@ class ACPConnection:
         self._write_timeout: float = 30.0
         self._inbound_seq: int = 0
         self._active_update_seq: int = 0
-        self._pending_response_seq: Dict[int, int] = {}
         self._pending_response_hooks: Dict[int, Callable[[int, Any], None]] = {}
 
     async def initialize(
@@ -1183,12 +1182,7 @@ class ACPConnection:
             method = "session/load" if resume_method == "load" else "session/resume"
         else:
             method = "session/new"
-        if (
-            type(self).request is ACPConnection.request
-            and getattr(self.request, "__func__", None) is ACPConnection.request
-        ):
-            return await self.request_with_seq(method, params, timeout, on_response=on_response)
-        return await self.request(method, params, timeout), 0
+        return await self.request_with_seq(method, params, timeout, on_response=on_response)
 
     async def open_session(
         self,
@@ -1234,19 +1228,13 @@ class ACPConnection:
             "configId": model_option["id"],
             "value": config.acp_model,
         }
-        if (
-            type(self).request is ACPConnection.request
-            and getattr(self.request, "__func__", None) is ACPConnection.request
-        ):
-            result, resp_seq = await self.request_with_seq(
-                "session/set_config_option",
-                req_params,
-                config.acp_timeout,
-                on_response=on_response,
-            )
-            return (result if isinstance(result, dict) else None), resp_seq
-        result = await self.request("session/set_config_option", req_params, config.acp_timeout)
-        return (result if isinstance(result, dict) else None), 0
+        result, resp_seq = await self.request_with_seq(
+            "session/set_config_option",
+            req_params,
+            config.acp_timeout,
+            on_response=on_response,
+        )
+        return (result if isinstance(result, dict) else None), resp_seq
 
     async def select_model(
         self,
@@ -1450,7 +1438,7 @@ class ACPConnection:
     ) -> Tuple[Any, int]:
         self._sequence += 1
         request_id = self._sequence
-        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[Tuple[Any, int]] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         if on_response is not None:
             self._pending_response_hooks[request_id] = on_response
@@ -1469,14 +1457,11 @@ class ACPConnection:
                 timeout=send_timeout,
             )
             if deadline is None:
-                result = await future
-            else:
-                remaining = max(0.0, deadline - loop.time())
-                result = await asyncio.wait_for(future, remaining)
-            return result, self._pending_response_seq.pop(request_id, 0)
+                return await future
+            remaining = max(0.0, deadline - loop.time())
+            return await asyncio.wait_for(future, remaining)
         finally:
             self._pending.pop(request_id, None)
-            self._pending_response_seq.pop(request_id, None)
             self._pending_response_hooks.pop(request_id, None)
             if future.done() and not future.cancelled():
                 _ = future.exception()
@@ -1598,7 +1583,6 @@ class ACPConnection:
                     future = self._pending[req_id]
                     hook = self._pending_response_hooks.pop(req_id, None)
                     if not future.done():
-                        self._pending_response_seq[req_id] = msg_seq
                         if "error" in message:
                             future.set_exception(ACPRequestError(message["error"], auth_methods=self.auth_methods))
                         else:
@@ -1607,7 +1591,7 @@ class ACPConnection:
                                     hook(msg_seq, message["result"])
                                 except Exception:
                                     logger.warning("ACP 响应同步回调执行异常: req_id=%s", req_id, exc_info=True)
-                            future.set_result(message["result"])
+                            future.set_result((message["result"], msg_seq))
             raise ConnectionError("ACP 连接已关闭\n" + "\n".join(self._errors))
         except asyncio.CancelledError:
             raise
@@ -1631,9 +1615,6 @@ class ACPConnection:
         before_write: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
         is_permission = message["method"] == "session/request_permission"
         perm_session_id = ""
-        use_native_send = (
-            type(self).send is ACPConnection.send and getattr(self.send, "__func__", None) is ACPConnection.send
-        )
         if is_permission:
             params = message.get("params") or {}
             if isinstance(params, dict):
@@ -1653,10 +1634,7 @@ class ACPConnection:
                     if not self._closing and self.failure is None:
                         response["result"] = {"outcome": {"outcome": "cancelled"}}
                         with contextlib.suppress(Exception):
-                            if use_native_send:
-                                await self.send(response, timeout=1.0, drain_timeout=1.0)
-                            else:
-                                await self.send(response, timeout=1.0)
+                            await self.send(response, timeout=1.0, drain_timeout=1.0)
                     return
                 except Exception:
                     logger.warning("ACP 权限审批处理异常，已按取消返回", exc_info=True)
@@ -1705,24 +1683,17 @@ class ACPConnection:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
-            if use_native_send and (not math.isfinite(drain_budget) or drain_budget <= 0):
+            if not math.isfinite(drain_budget) or drain_budget <= 0:
                 last_timeout_err = ACPWriteTimeoutError("ACP 审批回执写后排空预算不足")
                 break
             attempt_timeout = min(slice_budget, remaining)
             try:
-                if use_native_send:
-                    await self.send(
-                        response,
-                        timeout=attempt_timeout,
-                        drain_timeout=drain_budget,
-                        before_write=before_write,
-                    )
-                else:
-                    payload_to_send = before_write() if before_write is not None else response
-                    if payload_to_send is None:
-                        delivered = True
-                        break
-                    await self.send(payload_to_send, timeout=attempt_timeout)
+                await self.send(
+                    response,
+                    timeout=attempt_timeout,
+                    drain_timeout=drain_budget,
+                    before_write=before_write,
+                )
                 delivered = True
                 break
             except ACPWriteTimeoutError as exc:

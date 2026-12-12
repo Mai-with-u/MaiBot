@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
+from pytests.agent_test_helpers import _SequencedFakeACPConnection
 from src.agent import messaging
 from src.agent.acp_agent import AcpAgent, select_next_runnable_batch
 from src.agent.config import AgentConfig
@@ -34,7 +35,7 @@ class _FakeMCPServer:
         return None
 
 
-class _FakeACPConnection:
+class _FakeACPConnection(_SequencedFakeACPConnection):
     """可控的假 ACP 连接，支持多会话并发 prompt、原生 plan 通知、超时与取消验证。"""
 
     def __init__(
@@ -70,10 +71,12 @@ class _FakeACPConnection:
         cwd: str,
         mount: Optional[Dict[str, Any]],
         session_id: Optional[str],
-        timeout: float,
+        timeout: Optional[float],
+        *,
+        resume_method: str = "resume",
     ) -> Dict[str, Any]:
         if session_id:
-            self.opened.append(("resume", session_id))
+            self.opened.append((resume_method, session_id))
             return {"sessionId": session_id}
         self._seq += 1
         sid = f"ext-sess-{self._seq}"
@@ -83,7 +86,7 @@ class _FakeACPConnection:
     async def select_model(self, *args: Any, **kwargs: Any) -> None:
         return None
 
-    async def notify(self, method: str, params: Dict[str, Any]) -> None:
+    async def notify(self, method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
         if method == "session/cancel":
             sid = str(params["sessionId"])
             self.cancelled_sessions.append(sid)
@@ -158,7 +161,7 @@ def _install_fake_transport(
         created.append(conn)
         return conn
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
     return created
 
@@ -762,7 +765,7 @@ async def test_session_load_replays_silently_without_duplicating_history(
 
     opened_methods: List[str] = []
 
-    class _LoadOnlyConn:
+    class _LoadOnlyConn(_SequencedFakeACPConnection):
         failure: Optional[Exception] = None
 
         async def open_session(
@@ -770,7 +773,7 @@ async def test_session_load_replays_silently_without_duplicating_history(
             cwd: str,
             mount: Dict[str, Any],
             session_id: Optional[str],
-            timeout: float,
+            timeout: Optional[float],
             *,
             resume_method: str = "resume",
         ) -> Dict[str, Any]:
@@ -834,18 +837,18 @@ async def test_idle_watchdog_resets_on_activity_and_ignores_metadata(
 
     cancelled_sids: List[str] = []
 
-    class _SilentMetaConn:
+    class _SilentMetaConn(_SequencedFakeACPConnection):
         failure: Optional[Exception] = None
 
         async def open_session(
-            self, cwd: str, mount: Any, session_id: Optional[str], timeout: float, **kw: Any
+            self, cwd: str, mount: Any, session_id: Optional[str], timeout: Optional[float], **kw: Any
         ) -> Dict[str, Any]:
             return {"sessionId": "sess-idle-1"}
 
         async def select_model(self, cfg: Any, session: Any, sid: str) -> None:
             return None
 
-        async def notify(self, method: str, params: Dict[str, Any]) -> None:
+        async def notify(self, method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
             if method == "session/cancel":
                 cancelled_sids.append(params["sessionId"])
 
@@ -1084,11 +1087,13 @@ async def test_cancel_queued_during_connect_prevents_prompt_execution(
             cwd: str,
             mount: Optional[Dict[str, Any]],
             session_id: Optional[str],
-            timeout: float,
+            timeout: Optional[float],
+            *,
+            resume_method: str = "resume",
         ) -> Dict[str, Any]:
             connect_entered.set()
             await asyncio.wait_for(allow_connect.wait(), timeout=3.0)
-            return await super().open_session(cwd, mount, session_id, timeout)
+            return await super().open_session(cwd, mount, session_id, timeout, resume_method=resume_method)
 
     conns: List[_SlowOpenConn] = []
 
@@ -1097,7 +1102,7 @@ async def test_cancel_queued_during_connect_prevents_prompt_execution(
         conns.append(conn)
         return conn
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
 
     agent = AcpAgent(service)
@@ -1254,7 +1259,7 @@ async def test_select_model_failure_does_not_commit_session_for_retry(
         conns.append(conn)
         return conn
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
 
     agent = AcpAgent(service)
@@ -1300,7 +1305,7 @@ async def test_session_load_timeout_drops_late_replay_and_resume_fallback(
             cwd: str,
             mount: Optional[Dict[str, Any]],
             session_id: Optional[str],
-            timeout: float,
+            timeout: Optional[float],
             *,
             resume_method: str = "resume",
         ) -> Dict[str, Any]:
@@ -1330,7 +1335,7 @@ async def test_session_load_timeout_drops_late_replay_and_resume_fallback(
         conns.append(c)
         return c
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
 
     agent = AcpAgent(service)
@@ -1805,7 +1810,7 @@ async def test_r4_interrupted_recycle_capacity_reservation_starvation_and_cancel
         created_conns.append(conn)
         return conn
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
 
     agent = AcpAgent(service)
@@ -1987,7 +1992,7 @@ async def test_r5_preclaim_cancel_task_id_duplicate_cancel_uncertain_open_rebind
             cwd: str,
             mount: Optional[Dict[str, Any]],
             session_id: Optional[str],
-            timeout: float,
+            timeout: Optional[float],
             *,
             resume_method: str = "resume",
         ) -> Dict[str, Any]:
@@ -2022,7 +2027,7 @@ async def test_r5_preclaim_cancel_task_id_duplicate_cancel_uncertain_open_rebind
             },
         )
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory3)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory3)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
     ag3 = AcpAgent(svc3)
     await ag3.load()
@@ -2186,7 +2191,7 @@ async def test_r6_prestart_cancel_wakes_scheduler_queued_retry_keeps_sibling_and
             cwd: str,
             mount: Optional[Dict[str, Any]],
             session_id: Optional[str],
-            timeout: float,
+            timeout: Optional[float],
             *,
             resume_method: str = "resume",
         ) -> Dict[str, Any]:
@@ -2219,7 +2224,7 @@ async def test_r6_prestart_cancel_wakes_scheduler_queued_retry_keeps_sibling_and
             capabilities={"mcpCapabilities": {"http": True}, "sessionCapabilities": {"close": {}, "resume": {}}},
         )
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory3)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory3)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
     ag3 = AcpAgent(svc3)
     await ag3.load()
@@ -2330,7 +2335,7 @@ async def test_r7_queued_cancel_save_race_keeps_sibling_and_close_timeout_blocks
             cwd: str,
             mount: Optional[Dict[str, Any]],
             session_id: Optional[str],
-            timeout: float,
+            timeout: Optional[float],
             *,
             resume_method: str = "resume",
         ) -> Dict[str, Any]:
@@ -2355,7 +2360,7 @@ async def test_r7_queued_cancel_save_race_keeps_sibling_and_close_timeout_blocks
         created_conns.append(conn)
         return conn
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory2)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory2)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
     ag2 = AcpAgent(svc2)
     await ag2.load()
@@ -2414,7 +2419,7 @@ async def test_r7_queued_cancel_save_race_keeps_sibling_and_close_timeout_blocks
         conns3.append(c)
         return c
 
-    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory3)
+    monkeypatch.setattr("src.agent.acp_session_pool.ACPConnection", factory3)
     monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
     ag3 = AcpAgent(svc3)
     await ag3.load()

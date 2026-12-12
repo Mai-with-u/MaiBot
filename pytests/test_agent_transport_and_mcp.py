@@ -24,6 +24,23 @@ from src.agent.mcp_server import ToolMCPServer
 from src.llm_models.payload_content.context_item import ContextItemBuilder
 
 
+class _CaptureWriter:
+    def __init__(self, sent: List[Dict[str, Any]]) -> None:
+        self.sent = sent
+
+    def write(self, data: bytes) -> None:
+        self.sent.append(json.loads(data))
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    async def wait_closed(self) -> None:
+        pass
+
+
 @pytest.mark.asyncio
 async def test_mcp_transport_auto_adaptation_and_live_stdio_http_bridge(tmp_path: Path) -> None:
     http_mount = {
@@ -195,11 +212,7 @@ async def test_acp_connection_dispatches_permission_without_blocking_read_loop()
     reader = asyncio.StreamReader()
     conn.stdout = reader
 
-    async def fake_send(payload: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
-        _ = timeout
-        sent_payloads.append(payload)
-
-    conn.send = fake_send  # type: ignore[method-assign]
+    conn.stdin = _CaptureWriter(sent_payloads)  # type: ignore[assignment]
     conn._reader = asyncio.create_task(conn._read_loop())
 
     try:
@@ -261,11 +274,7 @@ async def test_planner_default_permission_and_minimal_v1_handshake_and_grant_val
     # 1. 无 permission_handler（Planner 路径）严格使用 allow_once，面对仅 allow_always 时返回 cancelled。
     conn = ACPConnection(noop_update)
 
-    async def capture_send(payload: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
-        _ = timeout
-        sent.append(payload)
-
-    conn.send = capture_send  # type: ignore[method-assign]
+    conn.stdin = _CaptureWriter(sent)  # type: ignore[assignment]
     await conn._server_request(
         {
             "jsonrpc": "2.0",
@@ -297,15 +306,21 @@ async def test_planner_default_permission_and_minimal_v1_handshake_and_grant_val
     async def fake_start(*_args: Any, **_kwargs: Any) -> None:
         return None
 
-    async def fake_request(method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Dict[str, Any]:
-        _ = timeout
+    async def fake_request_with_seq(
+        method: str,
+        params: Dict[str, Any],
+        timeout: Optional[float] = None,
+        *,
+        on_response: Optional[Callable[[int, Any], None]] = None,
+    ) -> Tuple[Any, int]:
         recorded_reqs.append((method, params))
-        if method == "initialize":
-            return {"protocolVersion": 1}
-        return {"sessionId": "min-sess-1"}
+        result = {"protocolVersion": 1} if method == "initialize" else {"sessionId": "min-sess-1"}
+        if on_response is not None:
+            on_response(len(recorded_reqs), result)
+        return result, len(recorded_reqs)
 
     min_conn.start = fake_start  # type: ignore[method-assign]
-    min_conn.request = fake_request  # type: ignore[method-assign]
+    min_conn.request_with_seq = fake_request_with_seq  # type: ignore[method-assign]
     caps = await min_conn.initialize(AgentConfig(enabled=True), tmp_path, "test-client")
     assert caps == {}
     await min_conn.open_session(
