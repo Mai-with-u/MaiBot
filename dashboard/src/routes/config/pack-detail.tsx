@@ -80,6 +80,7 @@ import {
   type ModelPack,
   type ApplyPackOptions,
   type ApplyPackConflicts,
+  type PackPreview,
 } from '@/lib/pack-api'
 
 // 任务类型名称映射
@@ -108,7 +109,7 @@ export default function PackDetailPage() {
   // 应用向导状态
   const [showApplyDialog, setShowApplyDialog] = useState(false)
   const [applyStep, setApplyStep] = useState(1)
-  const [conflicts, setConflicts] = useState<ApplyPackConflicts | null>(null)
+  const [preview, setPreview] = useState<PackPreview | null>(null)
   const [detectingConflicts, setDetectingConflicts] = useState(false)
   const [applying, setApplying] = useState(false)
 
@@ -160,15 +161,19 @@ export default function PackDetailPage() {
     try {
       const result = await togglePackLike(packId, userId)
       setLiked(result.liked)
-      if (pack) {
-        setPack({ ...pack, likes: result.likes })
-      }
+      setPack((current) => (current?.id === packId ? { ...current, likes: result.likes } : current))
     } catch (error) {
       console.error('点赞失败:', error)
       toast({ title: '点赞失败', variant: 'destructive' })
     } finally {
       setLiking(false)
     }
+  }
+
+  const closeApplyDialog = () => {
+    setShowApplyDialog(false)
+    setPreview(null)
+    setNewProviderApiKeys({})
   }
 
   // 开始应用流程
@@ -181,25 +186,18 @@ export default function PackDetailPage() {
 
     try {
       const detected = await detectPackConflicts(pack)
-      setConflicts(detected)
+      setPreview(detected)
 
       // 初始化提供商映射（已存在的提供商默认使用第一个匹配的本地提供商）
       const mapping: Record<string, string> = {}
-      for (const c of detected.existing_providers) {
+      for (const c of detected.conflicts.existing_providers) {
         mapping[c.pack_provider.name] = c.local_providers[0].name
       }
       setProviderMapping(mapping)
-
-      // 初始化新提供商的 API Key
-      const keys: Record<string, string> = {}
-      for (const p of detected.new_providers) {
-        keys[p.name] = ''
-      }
-      setNewProviderApiKeys(keys)
     } catch (error) {
       console.error('检测冲突失败:', error)
       toast({ title: '检测配置冲突失败', variant: 'destructive' })
-      setShowApplyDialog(false)
+      closeApplyDialog()
     } finally {
       setDetectingConflicts(false)
     }
@@ -207,28 +205,32 @@ export default function PackDetailPage() {
 
   // 执行应用
   const executeApply = async () => {
-    if (!pack) return
+    if (!pack || !preview) return
 
     setApplying(true)
     try {
-      await applyPack(pack, applyOptions, providerMapping, newProviderApiKeys)
-
-      // 记录下载
-      await recordPackDownload(pack.id, userId)
-
-      // 更新下载数
-      setPack({ ...pack, downloads: pack.downloads + 1 })
-
+      await applyPack(pack, preview.config, applyOptions, providerMapping, newProviderApiKeys)
       toast({ title: '配置模板应用成功！' })
-      setShowApplyDialog(false)
+      closeApplyDialog()
     } catch (error) {
       console.error('应用 Pack 失败:', error)
       toast({
         title: error instanceof Error ? error.message : '应用配置失败',
         variant: 'destructive',
       })
+      return
     } finally {
       setApplying(false)
+    }
+
+    // 下载统计由独立服务确认，应用结果以本地配置保存为准。
+    try {
+      await recordPackDownload(pack.id, userId)
+      setPack((current) =>
+        current?.id === pack.id ? { ...current, downloads: current.downloads + 1 } : current
+      )
+    } catch (error) {
+      console.error('记录 Pack 下载失败', pack.id, error)
     }
   }
 
@@ -524,11 +526,11 @@ export default function PackDetailPage() {
           {/* 应用向导对话框 */}
           <ApplyDialog
             open={showApplyDialog}
-            onOpenChange={setShowApplyDialog}
+            onOpenChange={closeApplyDialog}
             pack={pack}
             step={applyStep}
             setStep={setApplyStep}
-            conflicts={conflicts}
+            conflicts={preview?.conflicts ?? null}
             detectingConflicts={detectingConflicts}
             applying={applying}
             options={applyOptions}
@@ -580,6 +582,24 @@ function ApplyDialog({
   onApply: () => void
 }) {
   const totalSteps = 3
+  const providerSelected = (name: string) =>
+    options.apply_providers &&
+    (!options.selected_providers || options.selected_providers.includes(name))
+  const reused =
+    conflicts?.existing_providers.filter(({ pack_provider }) =>
+      providerSelected(pack_provider.name)
+    ) ?? []
+  const writing =
+    conflicts?.providers_to_write.filter(({ provider }) => providerSelected(provider.name)) ?? []
+  const addedProviders = writing.filter((p) => p.previous_url === undefined)
+  const replacedProviders = writing.filter((p) => p.previous_url !== undefined)
+  const models = options.apply_models
+    ? pack.models.filter(
+        (m) => !options.selected_models || options.selected_models.includes(m.name)
+      )
+    : []
+  const replacedModels = new Set(conflicts?.conflicting_models)
+  const overwrites = models.filter((m) => replacedModels.has(m.name))
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -682,7 +702,7 @@ function ApplyDialog({
               {step === 2 && conflicts && (
                 <div className="space-y-4">
                   {/* 已存在的提供商 */}
-                  {options.apply_providers && conflicts.existing_providers.length > 0 && (
+                  {reused.length > 0 && (
                     <div className="space-y-3">
                       <Alert>
                         <Info className="h-4 w-4" />
@@ -693,7 +713,7 @@ function ApplyDialog({
                       </Alert>
 
                       <div className="space-y-2">
-                        {conflicts.existing_providers.map(({ pack_provider, local_providers }) => (
+                        {reused.map(({ pack_provider, local_providers }) => (
                           <div
                             key={pack_provider.name}
                             className="bg-muted flex items-center gap-2 rounded-lg p-3"
@@ -746,25 +766,31 @@ function ApplyDialog({
                     </div>
                   )}
 
-                  {/* 新提供商 */}
-                  {options.apply_providers && conflicts.new_providers.length > 0 && (
+                  {/* 新增或覆盖的提供商 */}
+                  {writing.length > 0 && (
                     <div className="space-y-3">
-                      <Alert variant="destructive">
-                        <AlertTriangle className="h-4 w-4" />
+                      <Alert>
+                        <Info className="h-4 w-4" />
                         <AlertTitle>提供商 API Key</AlertTitle>
                         <AlertDescription>
-                          以下提供商尚未配置，请填写 API Key；无鉴权服务可留空：
+                          请为以下提供商填写 API Key。无鉴权服务可留空。
                         </AlertDescription>
                       </Alert>
 
                       <div className="space-y-4">
-                        {conflicts.new_providers.map((provider) => (
+                        {writing.map(({ provider, previous_url }) => (
                           <div key={provider.name} className="space-y-2">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <Key className="h-4 w-4 text-amber-500" />
                               <span className="font-medium">{provider.name}</span>
-                              <span className="text-muted-foreground text-xs">
-                                ({provider.base_url})
+                              {previous_url === undefined ? (
+                                <Badge variant="outline">新增</Badge>
+                              ) : (
+                                <Badge variant="destructive">覆盖同名提供商</Badge>
+                              )}
+                              <span className="text-muted-foreground text-xs break-all">
+                                {previous_url !== undefined && <>{previous_url} → </>}
+                                {provider.base_url}
                               </span>
                             </div>
                             <Input
@@ -784,9 +810,7 @@ function ApplyDialog({
                     </div>
                   )}
 
-                  {(!options.apply_providers ||
-                    (conflicts.existing_providers.length === 0 &&
-                      conflicts.new_providers.length === 0)) && (
+                  {reused.length === 0 && writing.length === 0 && (
                     <Alert>
                       <Check className="h-4 w-4" />
                       <AlertTitle>无需配置</AlertTitle>
@@ -802,18 +826,30 @@ function ApplyDialog({
               {step === 3 && (
                 <div className="space-y-4">
                   <div className="space-y-2">
-                    {options.apply_providers && (
+                    {reused.length > 0 && (
                       <div className="flex items-center gap-2 text-sm">
-                        <Check className="h-4 w-4 text-green-500" />
                         <Server className="h-4 w-4" />
-                        <span>应用 {pack.providers.length} 个提供商配置</span>
+                        <span>
+                          复用提供商{' '}
+                          {reused
+                            .map(({ pack_provider }) => _providerMapping[pack_provider.name])
+                            .join('、')}
+                        </span>
                       </div>
                     )}
-                    {options.apply_models && (
+                    {addedProviders.length > 0 && (
                       <div className="flex items-center gap-2 text-sm">
-                        <Check className="h-4 w-4 text-green-500" />
+                        <Server className="h-4 w-4" />
+                        <span>
+                          新增提供商{' '}
+                          {addedProviders.map(({ provider }) => provider.name).join('、')}
+                        </span>
+                      </div>
+                    )}
+                    {models.length > overwrites.length && (
+                      <div className="flex items-center gap-2 text-sm">
                         <Layers className="h-4 w-4" />
-                        <span>应用 {pack.models.length} 个模型配置</span>
+                        <span>新增 {models.length - overwrites.length} 个模型配置</span>
                       </div>
                     )}
                     {options.apply_task_config && (
@@ -828,12 +864,21 @@ function ApplyDialog({
                     )}
                   </div>
 
-                  {conflicts && conflicts.new_providers.length > 0 && (
+                  {(replacedProviders.length > 0 || overwrites.length > 0) && (
                     <Alert variant="destructive">
                       <AlertTriangle className="h-4 w-4" />
-                      <AlertDescription>
-                        将添加 {conflicts.new_providers.length} 个新提供商，请确保已填写正确的 API
-                        Key。
+                      <AlertTitle>将覆盖同名配置</AlertTitle>
+                      <AlertDescription className="break-words">
+                        {replacedProviders.length > 0 && (
+                          <p>
+                            覆盖提供商{' '}
+                            {replacedProviders.map(({ provider }) => provider.name).join('、')}{' '}
+                            的配置和 API Key。
+                          </p>
+                        )}
+                        {overwrites.length > 0 && (
+                          <p>覆盖模型 {overwrites.map((m) => m.name).join('、')} 的配置。</p>
+                        )}
                       </AlertDescription>
                     </Alert>
                   )}
