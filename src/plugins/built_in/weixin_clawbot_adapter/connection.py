@@ -10,6 +10,8 @@ import secrets
 import aiohttp
 import qrcode
 
+from src.plugin_runtime.protocol.errors import RPCError
+
 from .client import APIError, Client, trusted_url
 from .codec import PLATFORM, inbound, message_id, outbound
 from .storage import Store
@@ -161,6 +163,12 @@ class AccountConnection:
                     await self.set_ready(True)
                     self.status = "已连接：微信私聊"
                     await self.process_batch(data, client)
+                except RPCError as exc:
+                    if not exc.retryable_inbound:
+                        raise
+                    self.status = "麦麦尚未确认接收，等待重试"
+                    self.ctx.logger.warning("微信入站消息尚未确认，保留接收进度并重试: %s", exc)
+                    await asyncio.sleep(self.config.weixin.retry_seconds)
                 except APIError as exc:
                     await self.set_ready(False)
                     if exc.code in {-14, 401}:
@@ -182,7 +190,7 @@ class AccountConnection:
         except Exception as exc:
             self.qr = None
             self.status = str(exc) if isinstance(exc, ValueError) else "连接启动失败，请重新扫码"
-            self.ctx.logger.error("微信启动失败，类型=%s", type(exc).__name__)
+            self.ctx.logger.exception("微信接收任务停止，类型=%s", type(exc).__name__)
         finally:
             try:
                 await self.set_ready(False)
@@ -261,8 +269,7 @@ class AccountConnection:
                         dedupe_key=key,
                     )
                     if not accepted:
-                        # Host uses False for policy filtering AND duplicates, not just
-                        # errors. Replaying False forever would block the whole account.
+                        # False 表示策略过滤或已确认的重复消息，均可推进游标。
                         self.ctx.logger.info("麦麦过滤或去重了微信入站消息：%s", key)
                 store.mark_seen(key)
                 dirty = True

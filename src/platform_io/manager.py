@@ -2,7 +2,7 @@
 
 from contextvars import copy_context
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, List, Optional
 
 import asyncio
 
@@ -35,7 +35,7 @@ InboundDispatcher = Callable[[InboundMessageEnvelope], Coroutine[Any, Any, None]
 
 
 class InboundBusyError(RuntimeError):
-    """入站容量已满，驱动可以稍后重新投递。"""
+    """入站消息尚未完成接收，驱动应保留进度并稍后重投。"""
 
 
 class PlatformIOManager:
@@ -62,7 +62,7 @@ class PlatformIOManager:
         self._inbound_dispatcher: Optional[InboundDispatcher] = None
         self._max_inbound_tasks = max_inbound_tasks
         self._inbound_dispatch_tasks: Dict[asyncio.Task[None], InboundDelivery] = {}
-        self._inbound_pending_keys: Set[str] = set()
+        self._inbound_pending_keys: Dict[str, InboundDelivery] = {}
         self._stopping = False
         self._started = False
 
@@ -625,11 +625,11 @@ class PlatformIOManager:
             envelope: 由传输驱动产出的入站封装。
 
         Returns:
-            bool: 若消息被接受并继续转发给入站分发器，则返回 ``True``，
-            否则返回 ``False``。
+            bool: 消息已入库、已交给命令执行器或已正常处理时返回 ``True``，
+            重复投递已确认的消息时返回 ``False``。两种结果均可推进接收进度。
 
         Raises:
-            InboundBusyError: 在途任务已达上限，消息未被接收。
+            InboundBusyError: 暂时无法接收或在确认前分发失败，需保留进度。
         """
 
         # 在后台分发和媒体处理之前记录；RPC 入口已计时的消息沿用同一时刻。
@@ -638,26 +638,22 @@ class PlatformIOManager:
         if envelope.session_message is not None:
             envelope.session_message.received_at = envelope.received_at
 
-        if not self._receive_route_table.has_binding_for_driver(envelope.route_key, envelope.driver_id):
-            logger.info(
-                f"忽略未登记到接收路由表的入站消息: route={envelope.route_key} "
-                f"driver={envelope.driver_id}"
-            )
-            return False
-
         if self._stopping:
-            logger.debug("Platform IO 已停止接收新消息")
-            return False
+            raise InboundBusyError("Platform IO 正在停止")
         if self._inbound_dispatcher is None:
-            logger.debug("PlatformIOManager 尚未配置 inbound dispatcher，暂不继续分发")
-            return False
+            raise InboundBusyError("入站分发器尚未就绪")
+        if not self._receive_route_table.has_binding_for_driver(envelope.route_key, envelope.driver_id):
+            raise InboundBusyError(f"接收路由尚未就绪: route={envelope.route_key} driver={envelope.driver_id}")
 
         dedupe_key = self._build_inbound_dedupe_key(envelope)
-        if dedupe_key is not None and (
-            dedupe_key in self._inbound_pending_keys or self._deduplicator.has_seen(dedupe_key)
-        ):
-            logger.info(f"忽略重复入站消息: dedupe_key={dedupe_key}")
-            return False
+        if dedupe_key is not None:
+            pending = self._inbound_pending_keys.get(dedupe_key)
+            if pending is not None:
+                # RPC 超时后重投可能与旧事务重叠。旧事务失败时两次投递都不能确认。
+                await self._wait_for_inbound(pending)
+                return False
+            if self._deduplicator.has_seen(dedupe_key):
+                return False
         if len(self._inbound_dispatch_tasks) >= self._max_inbound_tasks:
             raise InboundBusyError(f"入站任务已达到上限 {self._max_inbound_tasks}，请稍后重投")
 
@@ -668,9 +664,17 @@ class PlatformIOManager:
         task = asyncio.create_task(self._inbound_dispatcher(envelope), context=context)
         self._inbound_dispatch_tasks[task] = delivery
         if dedupe_key is not None:
-            self._inbound_pending_keys.add(dedupe_key)
+            self._inbound_pending_keys[dedupe_key] = delivery
         task.add_done_callback(self._handle_inbound_dispatch_done)
+        await self._wait_for_inbound(delivery)
         return True
+
+    @staticmethod
+    async def _wait_for_inbound(delivery: InboundDelivery) -> None:
+        """RPC 调用方取消等待不影响正在提交的事务或其他等待者。"""
+        await delivery.settled.wait()
+        if not delivery.consumed:
+            raise InboundBusyError(f"入站消息在确认前处理失败，请稍后重投: dedupe_key={delivery.key}")
 
     def _handle_inbound_dispatch_done(self, task: asyncio.Task[None]) -> None:
         """回收入站后台任务，并记录业务处理异常。
@@ -679,9 +683,14 @@ class PlatformIOManager:
             task: 已结束的入站分发任务。
         """
         delivery = self._inbound_dispatch_tasks.pop(task)
+        if not task.cancelled() and task.exception() is None:
+            # 过滤、Hook 拦截等无写库路径以正常返回为终点。
+            delivery.confirm()
+        else:
+            delivery.settled.set()
         if delivery.key is not None:
-            self._inbound_pending_keys.remove(delivery.key)
-            if delivery.consumed or (not task.cancelled() and task.exception() is None):
+            del self._inbound_pending_keys[delivery.key]
+            if delivery.consumed:
                 self._deduplicator.mark_seen(delivery.key)
         if task.cancelled():
             return

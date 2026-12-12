@@ -9,6 +9,8 @@ import hashlib
 import msgpack
 import traceback
 
+from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
+
 from .api import TelegramAPIError, TelegramClient, TelegramTransportError
 from .avatar import AVATAR_TTL, AvatarRelay, avatar_mime
 from .codec import (
@@ -193,6 +195,11 @@ class TelegramAdapterPlugin(MaiBotPlugin):
                                 continue
                             await self._process_update(update, client)
                             offset = update["update_id"] + 1
+                except RPCError as exc:
+                    if not exc.retryable_inbound:
+                        raise
+                    self.ctx.logger.warning("Telegram 入站消息尚未确认，保留接收进度并重试: %s", exc)
+                    await asyncio.sleep(settings.reconnect_delay_sec)
                 except TelegramAPIError as exc:
                     if exc.code < 500 and exc.code != 429:
                         raise
@@ -224,6 +231,9 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         try:
             await self._receive_update(update, client)
         except Exception as exc:
+            # 只有明确拒绝的坏载荷可以进入失败表。未确认的 RPC 不得推进游标。
+            if isinstance(exc, RPCError) and exc.code != ErrorCode.E_BAD_PAYLOAD:
+                raise
             # 暂时性连接错误继续重连重试；鉴权/轮询冲突属于整个连接，不能确认为坏消息。
             if isinstance(exc, TelegramTransportError) or (
                 isinstance(exc, TelegramAPIError) and (exc.code >= 500 or exc.code in {401, 409, 429})

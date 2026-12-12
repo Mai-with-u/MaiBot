@@ -5,6 +5,7 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from hashlib import md5, sha1, sha256
 from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Mapping, Optional, Set, Tuple, Type, cast
@@ -23,6 +24,7 @@ from maibot_sdk import API, Command, ConfigWidget, ConfigWidgetState, MaiBotPlug
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
 
 from src.common.paths import get_instance_root, resolve_plugin_config_path
+from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
 
 from .binding_store import JOURNAL, commit_binding_delete, recover_binding_delete
 from .codec import (
@@ -53,6 +55,7 @@ MAX_REF_IDX_ENTRIES = 4096
 MAX_REPLY_CACHE = 10000
 MAX_USER_AVATARS = 4096
 MAX_PENDING_DISPATCHES = 32
+DISPATCH_WAIT_SEC = 1.0
 MAX_INBOUND_ATTACHMENTS = 10
 MAX_INBOUND_MEDIA_BYTES = 20 * 1024 * 1024
 # 官方预上传要求的 md5_10m：文件前 10002432 字节的 MD5。
@@ -73,6 +76,20 @@ BOT_PROFILE_TTL_SEC = 3600
 GROUP_NAME_TTL_SEC = 3600.0
 # OpenID 头像路由（实测最多返回 100×100，其他尺寸回落到 40×40）。
 OPENID_AVATAR_URL_TEMPLATE = "https://q.qlogo.cn/qqapp/{app_id}/{openid}/100"
+
+
+MessageScope = Tuple[str, str, str]
+MessageKey = Tuple[MessageScope, str]
+
+
+def _inbound_key(account_id: str, event: str, data: Mapping[str, Any]) -> MessageKey:
+    """按官方账号和会话区分消息，使用映射前的 OpenID，重投不受绑定变化影响。"""
+    if event in GROUP_EVENTS:
+        scene, target = "group", str(data.get("group_openid") or "").strip()
+    else:
+        scene, target = "private", extract_user_openid(event, data)
+    message_id = str(data.get("id") or "").strip()
+    return (account_id, scene, target), message_id
 
 
 class QQOfficialAdapterPlugin(MaiBotPlugin):
@@ -177,9 +194,9 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         self._proactive_msg_seq = random.randrange(10000)
         # 平台消息 id（ROBOT1.0_...）→ 官方引用索引（REFIDX），入站取 message_scene.ext.msg_idx，
         # 自发消息取发送响应 ext_info.ref_idx；用于出站引用，也供入站按账号、场景、目标反查。
-        self._ref_idx: OrderedDict[str, Tuple[float, str, Optional[Tuple[str, str, str]]]] = OrderedDict()
+        self._ref_idx: OrderedDict[MessageKey, Tuple[float, str]] = OrderedDict()
         self._reply_lock = asyncio.Lock()
-        self._dispatch_tasks: Set[asyncio.Task[None]] = set()
+        self._dispatch_tasks: Dict[MessageKey, asyncio.Task[None]] = {}
         self._id_map: Dict[str, Dict[str, str]] = {"group": {}, "user": {}}
         self._id_map_lock = asyncio.Lock()
         self._union_identities = UnionIdentities()
@@ -312,8 +329,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         if worker is not None:
             worker.cancel()
         # 只有主动停止（卸载、禁用、切换配置）才取消已接收任务，普通断线保留它们。
-        # 先取消投递任务释放状态锁，再等待网关的离线清理。
-        tasks = tuple(self._dispatch_tasks)
+        tasks = tuple(self._dispatch_tasks.values())
         for task in tasks:
             task.cancel()
         if tasks:
@@ -990,8 +1006,6 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                     }
                 )
         elif op == 0:
-            if isinstance(payload.get("s"), int):
-                self._seq = payload["s"]
             event = str(payload.get("t") or "")
             if event == "READY":
                 if not isinstance(data, Mapping) or not isinstance(data.get("user"), Mapping):
@@ -1015,16 +1029,13 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                         raise ValueError("QQ 网关补发消息时缺少账号身份")
                     await self._set_ready(True)
                     self._resuming = False
-                if isinstance(data, Mapping) and self._ready:
-                    if len(self._dispatch_tasks) >= MAX_PENDING_DISPATCHES:
-                        self.ctx.logger.warning("QQ 官方消息处理队列已满，丢弃事件: %s", data.get("id"))
-                    else:
-                        task = asyncio.create_task(
-                            self._receive_message(event, data, account_id=self._account_id, bot_name=self._bot_name),
-                            name="qq-official-event",
-                        )
-                        self._dispatch_tasks.add(task)
-                        task.add_done_callback(self._on_dispatch_done)
+                if not self._ready:
+                    raise RuntimeError("QQ 官方网关尚未就绪，保留恢复游标")
+                if isinstance(data, Mapping):
+                    await self._enqueue_message(event, data)
+            # 已接管的任务会跨 WebSocket 重连保留。容量不足时用上一次的游标恢复。
+            if isinstance(payload.get("s"), int):
+                self._seq = payload["s"]
         elif op == 1:
             await self._send_ws({"op": 1, "d": self._seq})
         elif op == 11:
@@ -1037,10 +1048,34 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             if self._ws is not None:
                 await self._ws.close()
 
-    def _on_dispatch_done(self, task: asyncio.Task[None]) -> None:
-        self._dispatch_tasks.discard(task)
+    async def _enqueue_message(self, event: str, data: Mapping[str, Any]) -> None:
+        try:
+            key = _inbound_key(self._account_id, event, data)
+        except ValueError as exc:
+            self.ctx.logger.warning("QQ 官方消息身份错误，未投递: %s | payload=%s", exc, summarize_payload(data))
+            return
+        if key in self._dispatch_tasks:
+            return
+        if len(self._dispatch_tasks) >= MAX_PENDING_DISPATCHES:
+            # 长时间占住读帧循环会阻塞心跳确认，届时交给连接循环重连并 Resume。
+            done, _ = await asyncio.wait(
+                self._dispatch_tasks.values(), timeout=DISPATCH_WAIT_SEC, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                raise TimeoutError(f"QQ 官方消息处理队列已满，保留恢复游标: dedupe_key={key}")
+        task = asyncio.create_task(
+            self._receive_message(event, data, account_id=self._account_id, bot_name=self._bot_name),
+            name="qq-official-event",
+        )
+        self._dispatch_tasks[key] = task
+        task.add_done_callback(partial(self._on_dispatch_done, key))
+
+    def _on_dispatch_done(self, key: MessageKey, task: asyncio.Task[None]) -> None:
+        del self._dispatch_tasks[key]
         if not task.cancelled() and (error := task.exception()) is not None:
-            self.ctx.logger.error("QQ 官方消息路由失败", exc_info=(type(error), error, error.__traceback__))
+            self.ctx.logger.error(
+                "QQ 官方消息路由失败: dedupe_key=%s", key, exc_info=(type(error), error, error.__traceback__)
+            )
 
     async def _heartbeat(self, interval: float) -> None:
         try:
@@ -1120,12 +1155,12 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             else:
                 self.ctx.logger.info("忽略 QQ 官方消息: %s | payload=%s", exc, summarize_payload(data))
             return
-        message_id = message["message_id"]
+        reference_scope, message_id = _inbound_key(account_id, event, data)
+        dedupe_key = json.dumps([*reference_scope, message_id], separators=(",", ":"))
         key = (scene, group_openid if scene == "group" else target, message_id)
         inbound_config = message.get("message_info", {}).get("additional_config", {})
         inbound_msg_idx = str(inbound_config.get("qq_official_msg_idx") or "").strip() if isinstance(inbound_config, Mapping) else ""
         inbound_ref_idx = str(inbound_config.get("qq_official_ref_msg_idx") or "").strip() if isinstance(inbound_config, Mapping) else ""
-        reference_scope = (account_id, scene, target)
         # 在保存本条消息索引前解析引用，避免异常的自引用覆盖原消息映射。
         if inbound_ref_idx:
             quoted_id = self._lookup_message_id(inbound_ref_idx, reference_scope)
@@ -1152,28 +1187,37 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 self._store_ref_idx(
                     message_id, inbound_msg_idx, received_at=float(message["timestamp"]), scope=reference_scope
                 )
+        accepted = False
+        uncertain = False
+        delay = 0.25
         try:
-            # Host 拒收未就绪网关的消息。等待恢复，并与离线声明互斥，避免检查后断线的竞态。
+            # WebSocket 已把进度交给这个有界任务。临时故障保留原任务和去重键，主动停用时由 _stop 取消。
             while True:
                 await self._inbound_ready.wait()
-                async with self._gateway_state_lock:
-                    if not self._ready:
-                        continue
+                if not self._ready:
+                    continue
+                if self._account_id != account_id:
+                    raise RuntimeError("QQ 官方网关账号已变更，终止投递旧账号消息")
+                try:
                     accepted = await self.ctx.gateway.route_message(
                         gateway_name=GATEWAY_NAME,
                         message=message,
                         external_message_id=message_id,
-                        dedupe_key=message_id,
+                        dedupe_key=dedupe_key,
                     )
                     break
-        except BaseException:
-            if inserted:
+                except RPCError as exc:
+                    if not exc.retryable_inbound:
+                        raise
+                    # 超时的请求可能已提交，此时重投会被去重，仍需保留原消息的被动回复凭证。
+                    uncertain = uncertain or exc.code == ErrorCode.E_TIMEOUT
+                    self.ctx.logger.warning("QQ 官方消息等待重投: dedupe_key=%s error=%s", dedupe_key, exc)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, self.config.advanced.reconnect_delay_sec)
+        finally:
+            if inserted and not accepted and not uncertain:
                 async with self._reply_lock:
                     self._replies.pop(key, None)
-            raise
-        if not accepted and inserted:
-            async with self._reply_lock:
-                self._replies.pop(key, None)
 
     async def _build_attachments(
         self, payload: Mapping[str, Any], *, include_quoted: bool = True
@@ -1973,10 +2017,9 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             scene, target, parts, reply_target_id = await asyncio.to_thread(
                 encode_message, message, reverse_map=reverse_map
             )
-            # 引用索引按入站会话目标匹配。群消息的被动凭证按原始群 OpenID 共享。
-            route_target = (self._active_group_map().get(target, target) if scene == "group"
-                            else self._group_user_map("").get(target, target))
-            reference_scope = (self._account_id, scene, route_target)
+            # 官方引用索引按原始 OpenID 匹配。私聊的被动凭证沿用入站时映射后的用户 ID。
+            reference_scope = (self._account_id, scene, target)
+            passive_target = target if scene == "group" else self._group_user_map("").get(target, target)
             reply_to = str(message.get("reply_to") or "").strip()
             # 只有标准 reply 段代表宿主决定显示引用；reply_to 是回复上下文及被动发送凭证，
             # 未选中引用时也可能存在，不能据此绕过主程序的引用频率控制。
@@ -2000,7 +2043,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 # 重复渲染正文（卡片 + 纯文本），因此 markdown 不挂引用，文本/图片照常。
                 supports_reference = body.get("msg_type") != 2
                 if index == 0 and supports_reference:
-                    reference_fields = self._build_message_reference(quote_target)
+                    reference_fields = self._build_message_reference(quote_target, reference_scope)
                 else:
                     reference_fields = {}
                 if index == 0 and quote_target and not supports_reference:
@@ -2011,7 +2054,6 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                     self.ctx.logger.debug(
                         "QQ 官方出站缺少引用索引，消息不携带 message_reference: target=%s", quote_target
                     )
-                passive_target = target if scene == "group" else route_target
                 passive_fields = await self._claim_passive_fields(scene, passive_target, reply_to)
                 if not passive_fields:
                     passive_fields = self._proactive_fields()
@@ -2040,7 +2082,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         ref_idx: str,
         received_at: Optional[float] = None,
         *,
-        scope: Optional[Tuple[str, str, str]] = None,
+        scope: MessageScope,
     ) -> None:
         """保存平台消息 id 与官方引用索引（REFIDX）的映射，单事件循环内同步调用。"""
         message_id = str(message_id or "").strip()
@@ -2052,27 +2094,14 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         expired = [mid for mid, item in self._ref_idx.items() if now - item[0] >= REF_IDX_TTL_SEC]
         for mid in expired:
             self._ref_idx.pop(mid, None)
-        self._ref_idx[message_id] = (stored_at, ref_idx, scope)
-        self._ref_idx.move_to_end(message_id)
+        key = (scope, message_id)
+        self._ref_idx[key] = (stored_at, ref_idx)
+        self._ref_idx.move_to_end(key)
         while len(self._ref_idx) > MAX_REF_IDX_ENTRIES:
             self._ref_idx.popitem(last=False)
 
-    def _lookup_ref_idx(self, message_id: str) -> str:
-        """按平台消息 id 查官方引用索引；过期或不存在时返回空串（调用方按无引用降级）。"""
-        message_id = str(message_id or "").strip()
-        if not message_id:
-            return ""
-        item = self._ref_idx.get(message_id)
-        if item is None:
-            return ""
-        stored_at, ref_idx, _ = item
-        if time.time() - stored_at >= REF_IDX_TTL_SEC:
-            self._ref_idx.pop(message_id, None)
-            return ""
-        return ref_idx
-
-    def _lookup_message_id(self, ref_idx: str, scope: Tuple[str, str, str]) -> str:
-        """在同一账号和会话内反查消息 ID；复用最多 2000 条的缓存，不另建反向表。"""
+    def _lookup_message_id(self, ref_idx: str, scope: MessageScope) -> str:
+        """在同一账号和会话内反查消息 ID，与出站引用复用同一份有界缓存。"""
         now = time.time()
         # 反查时也清理过期条目；容量淘汰、停用清空直接沿用同一份缓存的生命周期。
         expired = [mid for mid, item in self._ref_idx.items() if now - item[0] >= REF_IDX_TTL_SEC]
@@ -2081,21 +2110,26 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         return next(
             (
                 mid
-                for mid, (_, cached_idx, cached_scope) in self._ref_idx.items()
+                for (cached_scope, mid), (_, cached_idx) in self._ref_idx.items()
                 if cached_idx == ref_idx and cached_scope == scope
             ),
             "",
         )
 
-    def _build_message_reference(self, target_message_id: str) -> Dict[str, Any]:
+    def _build_message_reference(self, target_message_id: str, scope: MessageScope) -> Dict[str, Any]:
         """把被回复消息 id 转成官方 message_reference；没有可用 REFIDX 时返回空字典。"""
-        ref_idx = self._lookup_ref_idx(str(target_message_id or "").strip())
-        if not ref_idx:
+        key = (scope, target_message_id)
+        item = self._ref_idx.get(key)
+        if item is None:
+            return {}
+        stored_at, ref_idx = item
+        if time.time() - stored_at >= REF_IDX_TTL_SEC:
+            del self._ref_idx[key]
             return {}
         return {"message_reference": {"message_id": ref_idx}}
 
     def _store_send_ref_idx(
-        self, result: Mapping[str, Any], *, scope: Optional[Tuple[str, str, str]] = None
+        self, result: Mapping[str, Any], *, scope: MessageScope
     ) -> None:
         """保存自发消息回执 ext_info.ref_idx，使后续引用机器人消息也能渲染引用。"""
         message_id = str(result.get("id") or "").strip()

@@ -51,6 +51,17 @@ class RPCError(Exception):
         self.details = details or {}
         super().__init__(f"[{code.value}] {self.message}")
 
+    @property
+    def retryable_inbound(self) -> bool:
+        """带去重键的入站投递遇到这些错误时应保留进度，使用原键重投。"""
+        return self.code in {
+            ErrorCode.E_BACK_PRESSURE,
+            ErrorCode.E_HOST_OVERLOADED,
+            ErrorCode.E_RELOAD_IN_PROGRESS,
+            ErrorCode.E_SHUTTING_DOWN,
+            ErrorCode.E_TIMEOUT,
+        }
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "code": self.code.value,

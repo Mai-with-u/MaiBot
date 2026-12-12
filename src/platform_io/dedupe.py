@@ -9,9 +9,10 @@
 """
 
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+import asyncio
 import heapq
 import time
 
@@ -22,6 +23,18 @@ class InboundDelivery:
 
     key: Optional[str]
     consumed: bool = False
+    settled: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    loop: asyncio.AbstractEventLoop = field(default_factory=asyncio.get_running_loop, init=False)
+
+    def confirm(self) -> None:
+        """唤醒等待同一条消息的投递方，通知始终发回接收循环。"""
+        if self.consumed:
+            return
+        self.consumed = True
+        if asyncio.get_running_loop() is self.loop:
+            self.settled.set()
+        else:
+            self.loop.call_soon_threadsafe(self.settled.set)
 
 
 current_delivery: ContextVar[Optional[InboundDelivery]] = ContextVar("inbound_delivery", default=None)
@@ -31,7 +44,7 @@ def mark_inbound_consumed() -> None:
     """消息已入库或命令已交给执行器，之后的失败不能重放整条消息。"""
     delivery = current_delivery.get()
     if delivery is not None:
-        delivery.consumed = True
+        delivery.confirm()
 
 
 class MessageDeduplicator:
