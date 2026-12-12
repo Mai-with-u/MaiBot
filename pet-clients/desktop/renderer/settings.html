@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>桌宠设置</title>
+  <link rel="stylesheet" href="settings.css">
+  <script src="settings.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="edit" viewBox="0 0 24 24"><path d="m16 3 5 5M3 21l5-1L21 7a2.1 2.1 0 0 0-4-4L4 16z"/></symbol>
+    <symbol id="clear" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/></symbol>
+    <symbol id="confirm" viewBox="0 0 24 24"><path d="m20 6-11 11-5-5"/></symbol>
+    <symbol id="cancel" viewBox="0 0 24 24"><path d="m18 6-12 12M6 6l12 12"/></symbol>
+    <symbol id="reset-icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 1 2.64 6.36M3 4v8h8"/></symbol>
+  </svg>
+  <main>
+    <h1>桌宠设置</h1>
+    <section aria-labelledby="mode-title">
+      <div class="heading">
+        <h2 id="mode-title">游戏模式</h2>
+        <button id="mode" role="switch" aria-labelledby="mode-title" aria-checked="false" disabled></button>
+      </div>
+      <p class="error" id="mode-error" role="alert"></p>
+    </section>
+    <section aria-labelledby="keys-title">
+      <div class="heading">
+        <h2 id="keys-title">快捷键</h2>
+        <button id="reset" disabled><svg aria-hidden="true"><use href="#reset-icon"/></svg>恢复默认键位</button>
+      </div>
+      <p class="error" id="keys-error" role="alert"></p>
+      <div id="bindings"></div>
+    </section>
+    <p class="error" id="load-error" role="alert"></p>
+  </main>
+  <template id="binding">
+    <div class="binding">
+      <span class="action"></span>
+      <span class="keys" aria-live="polite"></span>
+      <div class="controls">
+        <button data-op="edit"><svg aria-hidden="true"><use href="#edit"/></svg></button>
+        <button data-op="clear"><svg aria-hidden="true"><use href="#clear"/></svg></button>
+        <button data-op="confirm" hidden><svg aria-hidden="true"><use href="#confirm"/></svg></button>
+        <button data-op="cancel" hidden><svg aria-hidden="true"><use href="#cancel"/></svg></button>
+      </div>
+      <p class="error" role="alert"></p>
+    </div>
+  </template>
+</body>
+</html>
