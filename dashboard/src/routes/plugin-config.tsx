@@ -30,7 +30,7 @@ import { ChatStreamSelect } from '@/components/ChatStreamSelect'
 import { MultiSelect } from '@/components/ui/multi-select'
 import { PillNav } from '@/components/ui/pill-nav'
 import { StatefulButton, type StatefulButtonStatus } from '@/components/ui/stateful-button'
-import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert'
 import { CodeEditor } from '@/components/CodeEditor'
 import { useTheme } from '@/components/use-theme'
 import { useMediaQuery } from '@/hooks/use-media-query'
@@ -470,7 +470,9 @@ function resolveSectionBinding(
   const resolvedSectionName = section.name || sectionName
   // SDK 把顶层标量配置归入 general 展示，实际值仍保存在配置根部。
   const configPath =
-    resolvedSectionName === 'general' && !getNestedRecord(config, 'general') ? '' : resolvedSectionName
+    resolvedSectionName === 'general' && !getNestedRecord(config, 'general')
+      ? ''
+      : resolvedSectionName
   const sectionConfig = configPath ? getNestedRecord(config, configPath) : config
   return { configPath, resolvedSectionName, sectionConfig }
 }
@@ -2026,6 +2028,8 @@ function PluginConfigPageContent() {
     setActingPluginId,
     performTogglePlugin,
     checkingUpdates,
+    updateCheckError,
+    checkPluginUpdates,
     marketPluginsById,
     getPluginUpdateState,
     getPluginRepositoryUrl,
@@ -2209,6 +2213,17 @@ function PluginConfigPageContent() {
             </div>
           )}
 
+          {updateCheckError && (
+            <Alert variant="destructive">
+              <AlertDescription>检查插件更新失败：{updateCheckError}</AlertDescription>
+              <AlertAction>
+                <Button variant="outline" size="sm" onClick={checkPluginUpdates}>
+                  重试
+                </Button>
+              </AlertAction>
+            </Alert>
+          )}
+
           {adapterManagement ? (
             <AdapterManagementView
               onInstalled={() => void loadPlugins()}
@@ -2327,11 +2342,11 @@ function PluginConfigPageContent() {
               )}
 
               {/* 插件列表 */}
-              {loading ? (
+              {loading || (showUpdateOnly && checkingUpdates) ? (
                 <div className="flex items-center justify-center py-12">
                   <Loader2 className="text-muted-foreground h-8 w-8 animate-spin" />
                 </div>
-              ) : extensionGroups.length === 0 ? (
+              ) : showUpdateOnly && updateCheckError ? null : extensionGroups.length === 0 ? (
                 <div className="flex flex-col items-center justify-center space-y-4 py-12">
                   <Package className="text-muted-foreground/50 h-16 w-16" />
                   <div className="space-y-2 text-center">
@@ -2703,7 +2718,6 @@ function PluginConfigPageContent() {
             </DialogContent>
           </Dialog>
 
-
           <PluginActionDialog
             open={updateDialogOpen}
             onOpenChange={(open) => {
@@ -2761,7 +2775,6 @@ function PluginConfigPageContent() {
             onClose={closeDeletePluginDialog}
             onConfirm={handleConfirmDeletePlugin}
           />
-
         </div>
       </ScrollArea>
       <RestartOverlay />

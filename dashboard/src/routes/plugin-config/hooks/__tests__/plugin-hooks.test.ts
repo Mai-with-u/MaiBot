@@ -485,14 +485,9 @@ describe('usePluginList', () => {
           repository_url: 'https://example.com/weather.git',
         }),
       ])
-      vi.mocked(getMaimaiVersion).mockResolvedValue({
-        ...defaultMaimaiVersion,
-        version: '0.0.0',
-      })
       const { result } = await renderPluginList()
       await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
 
-      // 版本被置空后不再做兼容性拦截，只要市场版本更新即可升级
       expect(result.current.getPluginUpdateState(plugin)).toMatchObject({
         canUpdate: true,
         hasUpdate: true,
@@ -503,48 +498,33 @@ describe('usePluginList', () => {
     }
   )
 
-  it('获取麦麦版本失败时仍写入市场信息，并打出警告', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const plugin = makePlugin('test.emoji', {
-      manifest: { repository_url: 'https://example.com/emoji.git' },
-    })
-    vi.mocked(getInstalledPlugins).mockResolvedValue([plugin])
-    vi.mocked(fetchPluginList).mockResolvedValue([
-      makeMarketPlugin('test.emoji', { version: '1.2.0' }),
-    ])
-    vi.mocked(getMaimaiVersion).mockRejectedValue(new Error('version api down'))
-    const { result } = await renderPluginList()
-    await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
+  it.each(['market', 'version'])(
+    '%s 请求失败时保留已安装插件，重试更新检查后恢复筛选',
+    async (source) => {
+      if (source === 'market') {
+        vi.mocked(fetchPluginList).mockRejectedValueOnce(new Error('market down'))
+      } else {
+        vi.mocked(getMaimaiVersion).mockRejectedValueOnce(new Error('version down'))
+      }
+      vi.mocked(fetchPluginList).mockResolvedValue([
+        makeMarketPlugin('test.emoji', { version: '1.4.0' }),
+      ])
+      const { result } = await renderPluginList()
+      await waitFor(() => expect(result.current.updateCheckError).toBe(`${source} down`))
 
-    expect(warn).toHaveBeenCalledWith(
-      '获取麦麦版本信息失败，跳过插件更新兼容性检查:',
-      expect.any(Error)
-    )
-    expect(result.current.getPluginUpdateState(plugin).hasUpdate).toBe(true)
-    warn.mockRestore()
-  })
+      expect(result.current.visiblePlugins.map((plugin) => plugin.id)).toEqual(['test.emoji'])
+      expect(result.current.getPluginUpdateState(result.current.plugins[0])).toMatchObject({
+        canUpdate: false,
+        title: `检查更新失败：${source} down`,
+      })
 
-  it('市场列表拉取失败时清空版本信息，并允许之后重试', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    vi.mocked(fetchPluginList).mockRejectedValueOnce(new Error('market down'))
-    const { result } = await renderPluginList()
-    await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
-    expect(warn).toHaveBeenCalledWith('加载插件市场版本信息失败:', expect.any(Error))
-
-    const plugin = result.current.plugins[0]
-    expect(result.current.getPluginUpdateState(plugin).title).toBe(
-      '插件市场中没有找到该插件，无法判断新版本'
-    )
-
-    vi.mocked(fetchPluginList).mockResolvedValueOnce([
-      makeMarketPlugin('test.emoji', { version: '1.4.0' }),
-    ])
-    act(() => result.current.setShowUpdateOnly(true))
-    await waitFor(() => expect(fetchPluginList).toHaveBeenCalledTimes(2))
-    await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
-    expect(result.current.visiblePlugins.map((item) => item.id)).toEqual(['test.emoji'])
-    warn.mockRestore()
-  })
+      await act(() => result.current.checkPluginUpdates())
+      expect(result.current.updateCheckError).toBeNull()
+      act(() => result.current.setShowUpdateOnly(true))
+      expect(fetchPluginList).toHaveBeenCalledTimes(2)
+      expect(result.current.visiblePlugins.map((item) => item.id)).toEqual(['test.emoji'])
+    }
+  )
 
   it('更新检查启动后再次触发会直接返回，检查中不会重复请求', async () => {
     const deferred = createDeferred<PluginInfo[]>()

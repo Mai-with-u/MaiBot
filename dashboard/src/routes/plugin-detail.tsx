@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -37,8 +37,6 @@ import { pluginProgressClient } from '@/lib/plugin-progress-client'
 import { buildLocalPluginInfo } from '@/lib/plugin-info'
 import type { PluginInfo } from '@/types/plugin'
 import {
-  checkGitStatus,
-  getMaimaiVersion,
   isPluginCompatible,
   isPluginCompatibilityMode,
   installPlugin,
@@ -51,9 +49,6 @@ import {
   fetchPluginDocument,
   getInstalledPluginVersion,
   getInstalledPlugins,
-  type InstalledPlugin,
-  type GitStatus,
-  type MaimaiVersion,
   type PluginLoadProgress,
 } from '@/lib/plugin-api'
 import {
@@ -64,6 +59,8 @@ import { MarkdownRenderer } from '@/components/markdown-renderer'
 import { PluginStats } from '@/components/plugin-stats'
 import { recordPluginDownload } from '@/lib/plugin-stats'
 import { PluginIcon } from './plugins/PluginIcon'
+import { PluginRuntimeErrors } from './plugins/PluginRuntimeErrors'
+import { usePluginRuntime } from './plugins/usePluginRuntime'
 import { getPluginTypeLabel } from './plugins/types'
 
 function formatPluginUpdateDate(timestamp?: string): string {
@@ -76,33 +73,24 @@ interface PluginDetailPageProps {
   embedded?: boolean
   mode?: 'page' | 'dialog' | 'panel'
   onClose?: () => void
-  onInstalledPluginsChange?: (installed: InstalledPlugin[]) => void
   pluginId?: string
   /** 进入动画期间推迟文档请求与渲染，避免 Markdown 解析抢占滑动帧。 */
   deferContent?: boolean
   initialPlugin?: PluginInfo
-  initialRuntime?: {
-    gitStatus: GitStatus
-    maimaiVersion: MaimaiVersion
-    installedPlugins: InstalledPlugin[]
-  }
 }
 
 export function PluginDetailPage({
   embedded = false,
   mode = 'page',
   onClose,
-  onInstalledPluginsChange,
   pluginId: pluginIdProp,
   deferContent = false,
   initialPlugin,
-  initialRuntime,
 }: PluginDetailPageProps) {
   const navigate = useNavigate()
   const pluginsRoute: '/plugins' | '/plugins/embed' = embedded ? '/plugins/embed' : '/plugins'
   const search = useSearch({ strict: false }) as { pluginId?: string }
   const { toast } = useToast()
-  const queryClient = useQueryClient()
   const pluginId = pluginIdProp ?? search.pluginId
   const [selection, setSelection] = useState<{ pluginId?: string; version: string } | null>(null)
   const [operationProgress, setOperationProgress] = useState<PluginLoadProgress | null>(null)
@@ -258,41 +246,13 @@ export function PluginDetailPage({
         : '加载失败'
       : null
 
-  // 运行时信息（Git 状态、麦麦版本、已安装列表）并行加载；
-  // 安装状态必须加载成功才展示操作入口，避免查询失败被误判为未安装。
-  const [gitStatusQuery, maimaiVersionQuery, installedPluginsQuery] = useQueries({
-    queries: [
-      {
-        queryKey: ['plugin-git-status'],
-        queryFn: () => checkGitStatus(),
-        initialData: initialRuntime?.gitStatus,
-        initialDataUpdatedAt: 0,
-        staleTime: 30_000,
-      },
-      {
-        queryKey: ['plugin-maimai-version'],
-        queryFn: () => getMaimaiVersion(),
-        initialData: initialRuntime?.maimaiVersion,
-        initialDataUpdatedAt: 0,
-        staleTime: 30_000,
-      },
-      {
-        queryKey: ['plugin-installed-list'],
-        queryFn: () => getInstalledPlugins({ forceRefresh: true }),
-        initialData: initialRuntime?.installedPlugins,
-        initialDataUpdatedAt: 0,
-        staleTime: 30_000,
-      },
-    ],
-  })
-
-  const gitStatus: GitStatus | null = gitStatusQuery.data ?? null
-  const maimaiVersion: MaimaiVersion | null = maimaiVersionQuery.data ?? null
-  const installedPlugins = installedPluginsQuery.data ?? []
+  // 安装状态加载失败时继续展示详情，只在读到安装状态后提供操作。
+  const runtime = usePluginRuntime()
+  const gitStatus = runtime.git.data
+  const maimaiVersion = runtime.version.data
+  const installedPlugins = runtime.installed.data ?? []
   const loading =
-    !!pluginId && !pluginError && (pluginQuery.isPending || installedPluginsQuery.isPending)
-  const error =
-    pluginError || (installedPluginsQuery.isError ? installedPluginsQuery.error.message : null)
+    !!pluginId && !pluginError && (pluginQuery.isPending || runtime.installed.isPending)
 
   // 由已安装列表派生安装状态与已安装版本（纯函数，不再用本地 state）
   const isBuiltin = installedPlugins.some(
@@ -312,10 +272,7 @@ export function PluginDetailPage({
   const readmeQuery = useQuery({
     queryKey: ['plugin-readme', plugin?.id, isInstalled, selectedRelease?.commit],
     enabled:
-      !!plugin &&
-      !deferContent &&
-      !pluginQuery.isPlaceholderData &&
-      installedPluginsQuery.isSuccess,
+      !!plugin && !deferContent && !pluginQuery.isPlaceholderData && !runtime.installed.isPending,
     staleTime: 5 * 60 * 1000,
     queryFn: ({ signal }) =>
       fetchPluginDocument(plugin!.id, 'readme', {
@@ -337,10 +294,7 @@ export function PluginDetailPage({
       plugin?.changelog,
     ],
     enabled:
-      !!plugin &&
-      !deferContent &&
-      !pluginQuery.isPlaceholderData &&
-      installedPluginsQuery.isSuccess,
+      !!plugin && !deferContent && !pluginQuery.isPlaceholderData && !runtime.installed.isPending,
     staleTime: 5 * 60 * 1000,
     queryFn: ({ signal }) =>
       fetchPluginDocument(plugin!.id, 'changelog', { preferLocal: isInstalled, signal }),
@@ -352,12 +306,8 @@ export function PluginDetailPage({
       : (changelogQuery.data ?? '')
   const changelogLoading = deferContent || (!selectedRelease && changelogQuery.isPending)
 
-  // 任一写操作成功后，重新拉取已安装列表，并同步详情与外层市场的安装状态。
-  const refreshInstalledPlugins = async () => {
-    const installed = await getInstalledPlugins({ forceRefresh: true })
-    queryClient.setQueryData(['plugin-installed-list'], installed)
-    onInstalledPluginsChange?.(installed)
-  }
+  // 查询失败由安装状态提示单独处理，操作进度保留服务端确认的结果。
+  const refreshInstalledPlugins = runtime.installed.refetch
 
   // 检查是否需要更新
   const needsUpdate = () => {
@@ -381,7 +331,8 @@ export function PluginDetailPage({
     if (isBuiltin) return true
     if (releaseCatalog?.sync_error) return false
     if (releaseCatalog?.mode === 'releases') return selectedRelease?.compatible ?? false
-    if (!plugin || !maimaiVersion) return true
+    if (releaseCatalog?.branch_compatible !== undefined) return releaseCatalog.branch_compatible
+    if (!plugin || !maimaiVersion) return false
     return isPluginCompatible(
       plugin.manifest.host_application.min_version,
       plugin.manifest.host_application.max_version,
@@ -515,7 +466,7 @@ export function PluginDetailPage({
     )
   }
 
-  if (error || !plugin) {
+  if (pluginError || !plugin) {
     return (
       <div className={containerClassName}>
         <div className="flex min-w-0 items-center gap-2">
@@ -541,7 +492,7 @@ export function PluginDetailPage({
           <div className="flex flex-col items-center justify-center py-8 text-center">
             <AlertCircle className="text-destructive mb-4 h-12 w-12" />
             <h3 className="mb-2 text-lg font-semibold">加载失败</h3>
-            <p className="text-muted-foreground mb-4 text-sm">{error}</p>
+            <p className="text-muted-foreground mb-4 text-sm">{pluginError}</p>
             <Button onClick={handleBack}>返回插件列表</Button>
           </div>
         </Card>
@@ -613,9 +564,11 @@ export function PluginDetailPage({
           title={
             !gitStatus?.installed
               ? 'Git 未安装'
-              : !isCompatible
-                ? `不兼容当前版本 (需要 ${plugin.manifest.host_application.min_version}${plugin.manifest.host_application.max_version ? ` - ${plugin.manifest.host_application.max_version}` : '+'}，当前 ${maimaiVersion?.version})`
-                : undefined
+              : !maimaiVersion && !isCompatible
+                ? '尚未取得麦麦版本，无法判断兼容性'
+                : !isCompatible
+                  ? `不兼容当前版本 (需要 ${plugin.manifest.host_application.min_version}${plugin.manifest.host_application.max_version ? ` - ${plugin.manifest.host_application.max_version}` : '+'}，当前 ${maimaiVersion?.version})`
+                  : undefined
           }
         >
           {installMutation.isPending ? (
@@ -724,7 +677,7 @@ export function PluginDetailPage({
                             可更新
                           </Badge>
                         )}
-                        {!isCompatible ? (
+                        {!isCompatible && maimaiVersion ? (
                           <Badge variant="destructive" className="text-xs">
                             <AlertCircle className="mr-1 size-3" />
                             不兼容
@@ -838,7 +791,8 @@ export function PluginDetailPage({
                   </Select>
                 </div>
               )}
-              {isBuiltin ? (
+              <PluginRuntimeErrors {...runtime} />
+              {!runtime.installed.isSuccess ? null : isBuiltin ? (
                 <p className="text-muted-foreground text-sm">
                   内置插件随本体更新，可在管理页启用或停用。
                 </p>

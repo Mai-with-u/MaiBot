@@ -206,7 +206,7 @@ describe('plugin-api/marketplace', () => {
   })
 
   describe('getMaimaiVersion', () => {
-    it('成功时透传版本信息，HTTP 错误回退 0.0.0', async () => {
+    it('成功时透传版本信息，HTTP 错误保留失败原因', async () => {
       const version: MaimaiVersion = {
         version: '0.10.5',
         version_major: 0,
@@ -220,12 +220,7 @@ describe('plugin-api/marketplace', () => {
       httpMocks.backendApi.get.mockRejectedValueOnce(
         new httpMocks.ApiError('服务器错误', { status: 500 })
       )
-      await expect(marketplace.getMaimaiVersion()).resolves.toEqual({
-        version: '0.0.0',
-        version_major: 0,
-        version_minor: 0,
-        version_patch: 0,
-      })
+      await expect(marketplace.getMaimaiVersion()).rejects.toThrow('服务器错误')
     })
 
     it('401 与网络层失败向上抛出', async () => {

@@ -372,6 +372,30 @@ describe('PluginDetailPage 安装/更新/卸载', () => {
     expect(pluginStatsLib.recordPluginDownload).toHaveBeenCalledWith('plug-1')
   })
 
+  it('安装成功但列表刷新失败时保留详情，重试只刷新安装状态', async () => {
+    vi.mocked(pluginApi.getInstalledPlugins)
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('获取列表超时'))
+      .mockResolvedValueOnce([makeInstalledPlugin()])
+    vi.mocked(pluginApi.checkPluginInstalled).mockImplementation(
+      (_, installed) => installed.length > 0
+    )
+    renderPage()
+    await waitDetailReady()
+
+    fireEvent.click(screen.getByRole('button', { name: '安装' }))
+    expect(await screen.findByText(/刷新已安装插件列表失败.*获取列表超时/)).toBeInTheDocument()
+    expect(screen.getByText('插件描述文本')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '安装' })).not.toBeInTheDocument()
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '安装成功' }))
+    expect(screen.queryByText('安装失败')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    expect(await screen.findByRole('button', { name: '卸载' })).toBeEnabled()
+    expect(pluginApi.installPlugin).toHaveBeenCalledTimes(1)
+    expect(pluginApi.getInstalledPlugins).toHaveBeenCalledTimes(3)
+  })
+
   it('已安装且版本落后时提供更新按钮，成功后提示新旧版本', async () => {
     vi.mocked(pluginApi.checkPluginInstalled).mockReturnValue(true)
     vi.mocked(pluginApi.getInstalledPluginVersion).mockReturnValue('1.0.0')
@@ -507,14 +531,14 @@ describe('PluginDetailPage 配置信息卡与交互', () => {
     expect(installButton).toHaveAttribute('title', expect.stringContaining('需要 0.10.0 - 0.12.0'))
   })
 
-  it('麦麦版本未就绪时不展示不兼容徽标', async () => {
+  it('麦麦版本未就绪时暂停需要版本检查的安装，不展示不兼容徽标', async () => {
     vi.mocked(pluginApi.getMaimaiVersion).mockReturnValue(new Promise(() => {}))
     vi.mocked(pluginApi.isPluginCompatible).mockReturnValue(false)
     renderPage()
     await waitDetailReady()
 
     expect(screen.queryByText('不兼容')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '安装' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '安装' })).toBeDisabled()
   })
 
   it('无 manifest.id 时不渲染统计组件，安装成功也不记录下载', async () => {

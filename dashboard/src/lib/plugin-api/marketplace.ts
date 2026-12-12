@@ -330,22 +330,9 @@ export async function checkGitStatus(): Promise<GitStatus> {
  * 获取麦麦版本信息
  */
 export async function getMaimaiVersion(): Promise<MaimaiVersion> {
-  try {
-    return await backendApi.get<MaimaiVersion>('/api/webui/plugins/version', {
-      errorMessage: '获取麦麦版本信息失败',
-    })
-  } catch (error) {
-    // 保持原有行为：HTTP 错误 / 响应解析失败时回退为 0.0.0；网络层失败与认证失效（401）仍向上抛出
-    if (error instanceof ApiError && error.status !== undefined && error.status !== 401) {
-      return {
-        version: '0.0.0',
-        version_major: 0,
-        version_minor: 0,
-        version_patch: 0,
-      }
-    }
-    throw error
-  }
+  return backendApi.get<MaimaiVersion>('/api/webui/plugins/version', {
+    errorMessage: '获取麦麦版本信息失败',
+  })
 }
 
 type VersionTuple = [number, number, number]

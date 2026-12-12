@@ -137,6 +137,7 @@ export function usePluginList() {
   const [marketPluginsById, setMarketPluginsById] = useState<Record<string, PluginInfo>>({})
   const [maimaiVersion, setMaimaiVersion] = useState<MaimaiVersion | null>(null)
   const [checkingUpdates, setCheckingUpdates] = useState(!initialTarget.pluginId)
+  const [updateCheckError, setUpdateCheckError] = useState<string | null>(null)
   const updateCheckStartedRef = useRef(false)
   const initialTargetHandledRef = useRef(false)
   const refreshGenerationRef = useRef(0)
@@ -173,13 +174,11 @@ export function usePluginList() {
     }
     updateCheckStartedRef.current = true
     setCheckingUpdates(true)
+    setUpdateCheckError(null)
     try {
       const [marketPlugins, currentMaimaiVersion] = await Promise.all([
         fetchPluginList(),
-        getMaimaiVersion().catch((error) => {
-          console.warn('获取麦麦版本信息失败，跳过插件更新兼容性检查:', error)
-          return null
-        }),
+        getMaimaiVersion(),
       ])
       const nextMarketPluginsById: Record<string, PluginInfo> = {}
       for (const marketPlugin of marketPlugins) {
@@ -189,12 +188,10 @@ export function usePluginList() {
         }
       }
       setMarketPluginsById(nextMarketPluginsById)
-      setMaimaiVersion(currentMaimaiVersion?.version === '0.0.0' ? null : currentMaimaiVersion)
+      setMaimaiVersion(currentMaimaiVersion)
     } catch (error) {
       updateCheckStartedRef.current = false
-      console.warn('加载插件市场版本信息失败:', error)
-      setMarketPluginsById({})
-      setMaimaiVersion(null)
+      setUpdateCheckError(error instanceof Error ? error.message : String(error))
     } finally {
       setCheckingUpdates(false)
     }
@@ -225,6 +222,9 @@ export function usePluginList() {
               const targetPlugin = installed.find((plugin) => plugin.id === initialTarget.pluginId)
               if (targetPlugin) {
                 openPluginConfig(targetPlugin, initialTarget.tabId)
+              } else {
+                initialTargetHandledRef.current = true
+                void checkPluginUpdates()
               }
             }
           } catch (error) {
@@ -287,9 +287,7 @@ export function usePluginList() {
 
   const handleShowUpdateOnlyChange = (enabled: boolean) => {
     setShowUpdateOnly(enabled)
-    if (enabled && !checkingUpdates && Object.keys(marketPluginsById).length === 0) {
-      void checkPluginUpdates()
-    }
+    if (enabled) void checkPluginUpdates()
   }
 
   // 过滤插件
@@ -461,6 +459,9 @@ export function usePluginList() {
     if (checkingUpdates) {
       return { canUpdate: false, hasUpdate: false, title: '正在检查更新' }
     }
+    if (updateCheckError) {
+      return { canUpdate: false, hasUpdate: false, title: `检查更新失败：${updateCheckError}` }
+    }
 
     const marketPlugin =
       marketPluginsById[plugin.id] ||
@@ -590,6 +591,8 @@ export function usePluginList() {
     performTogglePlugin,
     // 市场版本 / 更新派生
     checkingUpdates,
+    updateCheckError,
+    checkPluginUpdates,
     marketPluginsById,
     getPluginUpdateState,
     getPluginRepositoryUrl,

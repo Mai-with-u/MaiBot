@@ -9,7 +9,6 @@ import {
   useState,
 } from 'react'
 import { useNavigate, useSearch } from '@tanstack/react-router'
-import { useQueryClient } from '@tanstack/react-query'
 import { useMotion } from '@/lib/motion'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -41,18 +40,14 @@ import { RestartOverlay } from '@/components/restart-overlay'
 import { useToast } from '@/hooks/use-toast'
 import { RestartProvider } from '@/lib/restart-context'
 import {
-  checkGitStatus,
   connectPluginProgressWebSocket,
   fetchPluginList,
   getCachedPluginList,
-  getInstalledPlugins,
-  getMaimaiVersion,
   installPlugin,
   isPluginCompatible,
   isPluginCompatibilityMode,
   uninstallPlugin,
   updatePlugin,
-  type InstalledPlugin,
 } from '@/lib/plugin-api'
 import {
   getPluginStatsSummary,
@@ -73,10 +68,11 @@ import {
 
 import { PluginInstallDialog, type PluginInstallDialogHandle } from './PluginInstallDialog'
 import { MarketplaceTab } from './MarketplaceTab'
+import { PluginRuntimeErrors } from './PluginRuntimeErrors'
+import { usePluginRuntime } from './usePluginRuntime'
 import { filterMarketplacePlugins } from './marketplace-filter'
 import { PluginSettingsDialog } from './PluginSettingsDialog'
 import type {
-  GitStatus,
   MaimaiVersion,
   MarketplaceSortKey,
   PluginInfo,
@@ -199,7 +195,6 @@ export function PluginMarketplacePage({ embedded = false }: PluginMarketplacePag
 // 内部组件：实际内容
 function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePageProps>) {
   const navigate = useNavigate()
-  const queryClient = useQueryClient()
   const scrollViewportRef = useRef<HTMLDivElement | null>(null)
   const toolbarAnchorRef = useRef<HTMLDivElement | null>(null)
   const toolbarRef = useRef<HTMLDivElement | null>(null)
@@ -220,28 +215,21 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
   const [showCompatibleOnly, setShowCompatibleOnly] = useState(
     () => localStorage.getItem(PLUGIN_MARKET_COMPATIBLE_ONLY_KEY) !== 'false'
   )
-  const [plugins, setPlugins] = useState<PluginInfo[]>([])
+  const [marketPlugins, setMarketPlugins] = useState<PluginInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [gitStatus, setGitStatus] = useState<GitStatus | null>(null)
   const [marketplaceProgress, setMarketplaceProgress] = useState<PluginLoadProgress | null>(null)
   const [pluginProgressById, setPluginProgressById] = useState<PluginProgressById>({})
-  const [maimaiVersion, setMaimaiVersion] = useState<MaimaiVersion | null>(null)
-  const [installedPlugins, setInstalledPlugins] = useState<InstalledPlugin[]>([])
-  const syncInstalledPlugins = useCallback(
-    (installed: InstalledPlugin[]) => {
-      // 详情面板关闭后仍然挂载，刷新市场列表时也要同步它订阅的安装状态缓存。
-      queryClient.setQueryData(['plugin-installed-list'], installed)
-      setInstalledPlugins(installed)
-    },
-    [queryClient]
+  const runtime = usePluginRuntime()
+  const gitStatus = runtime.git.data ?? null
+  const maimaiVersion = runtime.version.data ?? null
+  const { data: installedPlugins, refetch: refreshInstalledPlugins } = runtime.installed
+  // 市场与详情订阅同一份安装状态，刷新失败时保留上一次成功的列表。
+  const plugins = useMemo(
+    () =>
+      installedPlugins ? mergeInstalledPluginInfo(marketPlugins, installedPlugins) : marketPlugins,
+    [marketPlugins, installedPlugins]
   )
-  // 安装、更新、卸载统一刷新，避免各自维护一份状态合并逻辑。
-  const refreshInstalledPlugins = useCallback(async () => {
-    const installed = await getInstalledPlugins({ forceRefresh: true })
-    syncInstalledPlugins(installed)
-    setPlugins((current) => mergeInstalledPluginInfo(current, installed))
-  }, [syncInstalledPlugins])
   const [pluginStats, setPluginStats] = useState<Record<string, PluginStatsData>>({})
   const [statsStatus, setStatsStatus] = useState<PluginStatsStatus>('loading')
   const [statsError, setStatsError] = useState('')
@@ -359,21 +347,9 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
     [setDetailPluginId]
   )
   const handleCloseDetail = useCallback(() => setDetailPluginId(null), [setDetailPluginId])
-  const handleDetailInstalledPluginsChange = useCallback(
-    (installed: InstalledPlugin[]) => {
-      syncInstalledPlugins(installed)
-      setPlugins((currentPlugins) => mergeInstalledPluginInfo(currentPlugins, installed))
-    },
-    [syncInstalledPlugins]
-  )
-  const detailInitialRuntime = useMemo(
-    () => (gitStatus && maimaiVersion ? { gitStatus, maimaiVersion, installedPlugins } : undefined),
-    [gitStatus, maimaiVersion, installedPlugins]
-  )
-
   const { toast } = useToast()
   useEffect(() => {
-    if (loading || error || !maimaiVersion || !gitStatus) return
+    if (loading || error || !runtime.installed.isSuccess || !maimaiVersion || !gitStatus) return
     const intent = readMarketInstall()
     if (!intent) return
     clearMarketInstall()
@@ -442,6 +418,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
   }, [
     loading,
     error,
+    runtime.installed.isSuccess,
     maimaiVersion,
     gitStatus,
     plugins,
@@ -569,13 +546,13 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         }
       })
       if (cachedPluginList?.length && !isUnmounted) {
-        setPlugins(cachedPluginList)
+        setMarketPlugins(cachedPluginList)
         setPluginStats(buildPluginStatsMap(cachedPluginList))
         setStatsStatus('loading')
         setLoading(false)
         console.info('加载插件市场中：展示缓存')
       } else {
-        setPlugins([])
+        setMarketPlugins([])
         setPluginStats({})
         setStatsStatus('loading')
         setLoading(true)
@@ -639,59 +616,19 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
           return null
         })
 
-      // 并发加载互不依赖的数据，避免 Git 检查、版本读取、市场清单和本地扫描串行拖慢页面。
-      if (!isUnmounted) {
-        try {
-          if (!cachedPluginList?.length) {
-            setLoading(true)
-          }
-          setError(null)
-          // 清单与统计分开呈现；统计的读取和失败都不阻塞插件列表。
-          const [gitStatus, maimaiVersion, marketPlugins, installed] = await Promise.all([
-            checkGitStatus(),
-            getMaimaiVersion().then((version) => {
-              if (!isUnmounted) setMaimaiVersion(version)
-              return version
-            }),
-            // 获取完整清单，由列表按本机兼容窗口筛选。查询失败时统一交给外层错误处理。
-            fetchPluginList().then((marketPlugins) => {
-              if (!isUnmounted) void refreshStats(marketPlugins)
-              return marketPlugins
-            }),
-            getInstalledPlugins(),
-          ])
-          if (isUnmounted) {
-            return
-          }
-
-          setGitStatus(gitStatus)
-          if (!gitStatus.installed) {
-            toast({
-              title: 'Git 未安装',
-              description: gitStatus.error || '请先安装 Git 才能使用插件安装功能',
-              variant: 'destructive',
-            })
-          }
-
-          setMaimaiVersion(maimaiVersion)
-
-          console.info('插件市场已获取')
-          syncInstalledPlugins(installed)
-          const mergedData = mergeInstalledPluginInfo(marketPlugins, installed)
-
-          setPlugins(mergedData)
-          setLoading(false)
-        } catch (error) {
-          if (!isUnmounted) {
-            const message = error instanceof Error ? error.message : '加载插件失败'
-            setError(message)
-            toast({ title: '加载失败', description: message, variant: 'destructive' })
-          }
-        } finally {
-          if (!isUnmounted) {
-            setLoading(false)
-          }
+      // 运行状态与市场并行加载，统计请求独立呈现。
+      setError(null)
+      try {
+        const marketPlugins = await fetchPluginList()
+        if (isUnmounted) return
+        setMarketPlugins(marketPlugins)
+        void refreshStats(marketPlugins)
+      } catch (error) {
+        if (!isUnmounted) {
+          setError(error instanceof Error ? error.message : '加载插件失败')
         }
+      } finally {
+        if (!isUnmounted) setLoading(false)
       }
 
       void progressSubscription
@@ -706,7 +643,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         void unsubscribeProgress()
       }
     }
-  }, [toast, sourceRevision, syncInstalledPlugins, refreshStats])
+  }, [toast, sourceRevision, refreshStats])
 
   // 检查插件兼容性
   // 规则：
@@ -721,7 +658,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         return Boolean(plugin.releases.recommended_version)
       }
       if (plugin.releases?.branch_compatible !== undefined) return plugin.releases.branch_compatible
-      if (!maimaiVersion) return true
+      if (!maimaiVersion) return false
 
       // manifest v1 在 1.0.0+ 麦麦上不再兼容
       const manifestVersion = plugin.manifest?.manifest_version ?? 1
@@ -750,7 +687,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
       }
       if (plugin.releases?.branch_compatible === false)
         return plugin.releases.branch_reasons?.join('；') || null
-      if (!maimaiVersion) return null
+      if (!maimaiVersion) return '尚未取得麦麦版本，无法判断兼容性'
       const manifestVersion = plugin.manifest?.manifest_version ?? 1
       if (manifestVersion <= 1 && maimaiVersion.version_major >= 1) {
         return `该插件使用旧版 manifest (v${manifestVersion})，已不被麦麦 ${maimaiVersion.version} 支持`
@@ -846,7 +783,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
       }
 
       // 检查插件兼容性
-      if (maimaiVersion && !checkPluginCompatibility(plugin)) {
+      if (!checkPluginCompatibility(plugin)) {
         toast({
           title: '无法安装',
           description: getIncompatibleReason(plugin) ?? '插件与当前麦麦版本不兼容',
@@ -857,7 +794,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
 
       installDialogRef.current?.open(plugin)
     },
-    [gitStatus, maimaiVersion, checkPluginCompatibility, getIncompatibleReason, toast]
+    [gitStatus, checkPluginCompatibility, getIncompatibleReason, toast]
   )
 
   const handleLike = useCallback(
@@ -997,8 +934,6 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         total_plugins: 1,
         loaded_plugins: 1,
       })
-
-      await refreshInstalledPlugins()
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : '未知错误'
       setPluginProgress({
@@ -1016,7 +951,9 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         description: errorMessage,
         variant: 'destructive',
       })
+      return
     }
+    await refreshInstalledPlugins()
   }
 
   // 卸载插件处理
@@ -1033,15 +970,15 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
           title: '卸载成功',
           description: `${plugin.manifest.name} 已成功卸载`,
         })
-
-        await refreshInstalledPlugins()
       } catch (error) {
         toast({
           title: '卸载失败',
           description: error instanceof Error ? error.message : '未知错误',
           variant: 'destructive',
         })
+        return
       }
+      await refreshInstalledPlugins()
     },
     [refreshInstalledPlugins, toast]
   )
@@ -1063,7 +1000,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
       }
 
       // 不兼容的插件不允许更新
-      if (maimaiVersion && !checkPluginCompatibility(plugin)) {
+      if (!checkPluginCompatibility(plugin)) {
         toast({
           title: '无法更新',
           description: getIncompatibleReason(plugin) ?? '插件与当前麦麦版本不兼容',
@@ -1101,8 +1038,6 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
           total_plugins: 1,
           loaded_plugins: 1,
         })
-
-        await refreshInstalledPlugins()
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : '未知错误'
         setPluginProgress({
@@ -1120,11 +1055,12 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
           description: errorMessage,
           variant: 'destructive',
         })
+        return
       }
+      await refreshInstalledPlugins()
     },
     [
       gitStatus,
-      maimaiVersion,
       checkPluginCompatibility,
       getIncompatibleReason,
       toast,
@@ -1136,7 +1072,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
 
   // 筛选只做一次，计数与列表使用同一数组；点赞和进度更新不触发重新筛选。
   // 兼容性依赖宿主版本；缓存也必须通过同一筛选，不能先展示全部再删掉不兼容项。
-  const waitingForCompatibility = showCompatibleOnly && maimaiVersion === null
+  const waitingForCompatibility = showCompatibleOnly && runtime.version.isPending
   const visiblePlugins = useMemo(
     () =>
       waitingForCompatibility
@@ -1458,6 +1394,8 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
             </Card>
           )}
 
+        <PluginRuntimeErrors {...runtime} />
+
         {/* 插件卡片网格 */}
         {statsStatus === 'error' && !error && (
           <div
@@ -1486,9 +1424,9 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         ) : (
           <MarketplaceTab
             plugins={visiblePlugins}
+            installedListReady={runtime.installed.isSuccess}
             sortBy={marketplaceSortBy}
             gitStatus={gitStatus}
-            maimaiVersion={maimaiVersion}
             pluginStats={displayPluginStats}
             statsStatus={statsStatus}
             sortPluginStats={pluginStats}
@@ -1557,9 +1495,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
               mode="panel"
               deferContent={deferDetailContent}
               onClose={handleCloseDetail}
-              onInstalledPluginsChange={handleDetailInstalledPluginsChange}
               initialPlugin={plugins.find((plugin) => plugin.id === displayedDetailPluginId)}
-              initialRuntime={detailInitialRuntime}
               pluginId={displayedDetailPluginId}
             />
           ) : null}
