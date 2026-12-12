@@ -1327,6 +1327,11 @@ async fn pet_call(window: WebviewWindow, method: String, args: Vec<Value>) -> Re
             controller.fit(number(&args, 0)?, number(&args, 1)?)?;
             Ok(Value::Null)
         }
+        #[cfg(windows)]
+        "skin_bounds" => {
+            controller.skin_bounds(number(&args, 0)?, number(&args, 1)?, number(&args, 2)?)?;
+            Ok(Value::Null)
+        }
         "region" => {
             controller.region(
                 serde_json::from_value(args.first().ok_or("缺少窗口区域")?.clone())
@@ -1340,9 +1345,7 @@ async fn pet_call(window: WebviewWindow, method: String, args: Vec<Value>) -> Re
             Ok(Value::Null)
         }
         "drag_move" => {
-            if let Some(event) = controller.drag_move()? {
-                send_event(app, event)?;
-            }
+            controller.drag_move(|event| send_event(app, event).map(|_| ()))?;
             Ok(Value::Null)
         }
         "drag_end" => {
@@ -1457,7 +1460,7 @@ async fn finish_pet_drag(
             return Err("桌宠连接已变化，取消旧指令".into());
         }
         // Ending the gesture is independent of persisting the anchor.
-        let sent = send_event(app, end.event);
+        let sent = end.event.map(|event| send_event(app, event)).transpose();
         if let (Err(save), Err(send)) = (&saved, &sent) {
             return Err(format!("{save}；发送拖动结束事件失败：{send}"));
         }

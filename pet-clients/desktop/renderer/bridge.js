@@ -15,6 +15,7 @@
   window.desktopPetBridge = Object.freeze({
     ...(navigator.platform === 'Win32' ? {
       petMode: () => invoke('preferences_call', { method: 'pet_mode', args: [] }),
+      skinBounds: (left, right, top) => invoke('pet_call', {method: 'skin_bounds', args: [left, right, top]}),
       panelInput: active => invoke('preferences_call', {method: 'panel_input', args: [active]}),
       panelOpen: open => invoke('preferences_call', {method: 'panel_open', args: [open]}),
     } : {}),

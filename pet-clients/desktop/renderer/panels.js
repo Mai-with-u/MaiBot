@@ -23,7 +23,14 @@ window.installPetPanels = ({stage, reposition, open, unavailable}) => {
     anchor = detail;
     layout();
   });
-  window.addEventListener('pet-skin-changed', layout);
+  window.addEventListener('pet-skin-changed', () => {
+    // Use the installed canvas, not the bubble anchor or animated hit region.
+    const pet = document.getElementById('pet');
+    const left = 130 - pet.offsetLeft;
+    const top = pet.offsetHeight + parseFloat(getComputedStyle(pet).bottom);
+    void bridge.skinBounds(left, pet.offsetWidth - left, top);
+    layout();
+  });
   window.addEventListener('resize', layout);
 
   window.addEventListener('desktop-panel', async ({detail: mode}) => {

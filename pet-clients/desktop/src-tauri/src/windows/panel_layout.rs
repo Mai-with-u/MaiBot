@@ -79,6 +79,7 @@ pub(super) fn apply(
 
 #[cfg(test)]
 mod tests {
+    use super::super::SkinBounds;
     use super::*;
 
     #[test]
@@ -91,7 +92,7 @@ mod tests {
                 height: 1040.,
                 scale,
             };
-            let restored = area.clamp(Anchor { x: -10., y: 60. });
+            let restored = area.clamp(Anchor { x: -10., y: 60. }, SkinBounds::INITIAL);
             assert_eq!(
                 restored,
                 Anchor {
@@ -103,7 +104,34 @@ mod tests {
                 x: area.x + 80. * scale,
                 y: 140. * scale,
             };
-            assert_eq!(area.clamp(valid), valid);
+            assert_eq!(area.clamp(valid, SkinBounds::INITIAL), valid);
+        }
+    }
+
+    #[test]
+    fn skin_bounds_keep_tall_and_off_center_canvases_in_the_work_area() {
+        for scale in [1., 1.25, 2.] {
+            let area = Area {
+                x: 48.,
+                y: 0.,
+                width: 1600.,
+                height: 1040.,
+                scale,
+            };
+            for left in [95., 110., 130.] {
+                let bounds = SkinBounds {
+                    left,
+                    right: 220. - left,
+                    top: 264.,
+                };
+                for x in [130., 1648.] {
+                    let anchor = area.clamp(Anchor { x, y: 136. }, bounds);
+                    let view = viewport(area, anchor, scale);
+                    assert!(view.local.x >= left);
+                    assert!(view.local.x + bounds.right <= view.size.width as f64 / scale);
+                    assert_eq!(view.local.y, bounds.top);
+                }
+            }
         }
     }
 

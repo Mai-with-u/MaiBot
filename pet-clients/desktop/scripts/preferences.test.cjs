@@ -185,6 +185,19 @@ async function panelPage(t, gameMode = false) {
   return page;
 }
 
+test('panel layout: skin changes report canvas extents relative to the grip, not the bubble', async t => {
+  const page = await panelPage(t);
+  const bounds = await page.evaluate(async () => {
+    for (const [width, height, anchor] of [[220, 240, [110, 240]], [220, 160, [95, 156]], [150, 107, [75, 107]]]) {
+      await window.petSkin.install({id:'builtin', animations:{}, canvas:{
+        width, height, anchor, bubble_anchor:[75, 22], hitbox:[0, 0, width, height],
+      }});
+    }
+    return calls.filter(c => c.method === 'skin_bounds').map(c => c.args);
+  });
+  assert.deepEqual(bounds, [[110, 110, 264], [95, 125, 180], [75, 75, 131]]);
+});
+
 test('panel shortcuts: focus, drafts, completed todos, exploration and temporary game input', async t => {
   const page = await panelPage(t, true);
   const open = mode => notify(page, 'desktop-panel', mode);

@@ -69,6 +69,24 @@ async function visibilityCycle(request, keys, body) {
   console.log('After show: painted body hits game HWND', shown.game, 'and delivered', shown.body.received);
 }
 
+async function skinAtEdge(pet) {
+  const dir = path.resolve(__dirname, '../../../src/desktop_pet/presets/orange_sprout');
+  const skin = JSON.parse(await fs.readFile(path.join(dir, 'skin.json'), 'utf8'));
+  const frame = skin.animations.idle.sequence[0];
+  skin.states = {idle:'idle'};
+  skin.animations = {idle:{sequence:[frame], duration_ms:frame.duration_ms}};
+  skin.resources = {[frame.file]:'data:image/webp;base64,' + await fs.readFile(path.join(dir, frame.file), 'base64')};
+  await pet.evaluate(skin => window.petSkin.install(skin), skin);
+  await pet.waitForFunction(() => {
+    const {left, top, right, bottom} = document.querySelector('#skin-canvas').getBoundingClientRect();
+    return left >= -1 && top >= -1 && right <= innerWidth + 1 && bottom <= innerHeight + 1;
+  });
+  await pet.evaluate(() => window.petSkin.install({id:'builtin', animations:{}, canvas:{
+    width:150, height:107, anchor:[75,107], bubble_anchor:[75,0], hitbox:[0,0,150,107],
+  }}));
+  console.log('220 × 240 skin stays inside the native viewport after switching near the edge.');
+}
+
 async function run() {
   assert.equal(process.platform, 'win32');
   assert.ok(process.env.PET_EXECUTABLE, 'Set PET_EXECUTABLE to the Windows binary under test');
@@ -125,7 +143,8 @@ async function run() {
       await pet.waitForFunction(() => !!document.querySelector('#stage').dataset.side);
       await pet.evaluate(() => window.pet.receive({type:'exploration_state', enabled:true}));
       const chord = key => request({op:'chord', keys:[0xa2, 0xa4, key]});
-      const seven = petInput => request({op:'chord', keys:[0x37], petInput});
+      const visibilityKey = 0x37;
+      const seven = petInput => request({op:'chord', keys:[visibilityKey], petInput});
       assert.equal((await seven(false)).petVisible, false);
       const panels = [[0x75, 'chat-input'], [0x76, 'todo-input'], [0x77, 'explore-goal'], [0x75, 'chat-input']];
       let draft = '';
@@ -150,12 +169,32 @@ async function run() {
           assert.equal(input.body.hit, input.pet, 'dragged chat must still accept clicks');
           assert.equal(await field.inputValue(), draft);
           console.log('Drag: chat flipped below, retained draft and native hit region.');
+          await skinAtEdge(pet);
         }
         await request({op:'chord', keys:[0x1b], petInput:true});
         await pet.waitForFunction(() => document.querySelector('#stage').dataset.mode === 'idle');
         const state = await request({op:'sample', body:await box('#builtin-pet')});
         if (index > 0) assert.equal(state.body.hit, state.game);
         console.log('Native panel input and Esc passed:', id);
+        if (index === 0) {
+          const file = path.join(dir, 'settings', 'settings.json');
+          const savedAnchor = async () => Object.values(JSON.parse(await fs.readFile(file, 'utf8')).clients)[0].anchor;
+          const previous = await savedAnchor();
+          const events = [];
+          const capture = raw => {
+            const event = JSON.parse(raw);
+            if (['drag_started', 'drag_ended'].includes(event.type)) events.push(event);
+          };
+          host.connection.ws.on('message', capture);
+          try {
+            const hidden = await request({op:'dragPanel', body:await box('#builtin-pet'), hideKey:visibilityKey});
+            assert.equal(hidden.petVisible, false);
+            assert.notDeepEqual(await savedAnchor(), previous, 'hide must save the new anchor');
+            assert.deepEqual(events.map(event => event.type), ['drag_started', 'drag_ended']);
+            assert.equal(events[0].gesture_id, events[1].gesture_id);
+            console.log('Hide while dragging saved the anchor and delivered paired drag events.');
+          } finally { host.connection.ws.off('message', capture); }
+        }
         await request({op:'focusGame'});
       }
       assert.equal((await seven(false)).petVisible, false, 'single-key shortcut must resume after Escape');

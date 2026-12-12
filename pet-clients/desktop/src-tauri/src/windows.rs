@@ -38,7 +38,7 @@ pub struct Anchor {
 
 pub struct DragEnd {
     pub anchor: Anchor,
-    pub event: Value,
+    pub event: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,23 +91,43 @@ impl Area {
         dx * dx + dy * dy
     }
 
-    fn clamp(self, anchor: Anchor) -> Anchor {
-        // Windows panels move independently. Reserve the built-in sprite and --pet-top.
-        #[cfg(windows)]
-        let (width, height) = (150.0, 136.0);
-        #[cfg(not(windows))]
-        let (width, height) = (PET_WIDTH, 180.0);
-        let half_width = (width * self.scale / 2.0).min(self.width / 2.0);
-        let visible_height = (height * self.scale).min(self.height);
+    fn clamp(self, anchor: Anchor, bounds: SkinBounds) -> Anchor {
+        let left = self.x + bounds.left * self.scale;
+        let right = self.x + self.width - bounds.right * self.scale;
+        let visible_height = (bounds.top * self.scale).min(self.height);
         Anchor {
-            x: anchor
-                .x
-                .clamp(self.x + half_width, self.x + self.width - half_width),
+            x: if left <= right {
+                anchor.x.clamp(left, right)
+            } else {
+                self.x + self.width / 2.0
+            },
             y: anchor
                 .y
                 .clamp(self.y + visible_height, self.y + self.height),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SkinBounds {
+    left: f64,
+    right: f64,
+    top: f64,
+}
+
+impl SkinBounds {
+    #[cfg(windows)]
+    const INITIAL: Self = Self {
+        left: 75.,
+        right: 75.,
+        top: 136.,
+    };
+    #[cfg(not(windows))]
+    const INITIAL: Self = Self {
+        left: PET_WIDTH / 2.,
+        right: PET_WIDTH / 2.,
+        top: 180.,
+    };
 }
 
 fn lock<T>(value: &Mutex<T>) -> WindowResult<MutexGuard<'_, T>> {
@@ -226,11 +246,11 @@ fn placement(
     )
 }
 
-#[derive(Clone)]
 struct Drag {
     id: String,
     offset: Anchor,
     moved: bool,
+    started: bool,
 }
 
 impl Drag {
@@ -241,10 +261,37 @@ impl Drag {
             y: cursor.y + self.offset.y * scale,
         }
     }
+
+    fn apply_move(
+        &mut self,
+        scale: f64,
+        place: impl FnOnce() -> WindowResult<()>,
+        send: impl FnOnce(Value) -> WindowResult<()>,
+    ) -> WindowResult<()> {
+        self.moved = true;
+        place()?;
+        if !self.started {
+            send(json!({ "type": "drag_started", "gesture_id": self.id,
+                "offset_x": self.offset.x * scale, "offset_y": self.offset.y * scale, "scale": scale }))?;
+            self.started = true;
+        }
+        Ok(())
+    }
+
+    fn finish(self, anchor: Anchor) -> Option<DragEnd> {
+        self.moved.then(|| DragEnd {
+            anchor,
+            event: self
+                .started
+                .then(|| json!({ "type": "drag_ended", "gesture_id": self.id })),
+        })
+    }
 }
 
 struct PetState {
     anchor: Anchor,
+    bounds: SkinBounds,
+    constrain_on_release: bool,
     height: f64,
     // Native desktop units per CSS pixel, including WebView accessibility/text scaling.
     scale: f64,
@@ -252,13 +299,26 @@ struct PetState {
     renderer_zoom: f64,
     rects: Vec<HitRect>,
     monitors: Vec<Area>,
-    drag: Option<Drag>,
     #[cfg(not(windows))]
     ignored: Option<bool>,
 }
 
+impl PetState {
+    fn constrain_anchor(&mut self) -> WindowResult<bool> {
+        let mut area = nearest_area(&self.monitors, self.anchor).ok_or("没有可用显示器")?;
+        area.scale *= self.renderer_zoom;
+        let anchor = area.clamp(self.anchor, self.bounds);
+        let changed = self.anchor != anchor;
+        self.anchor = anchor;
+        Ok(changed)
+    }
+}
+
 pub struct PetWindowController {
     window: WebviewWindow,
+    // Take the gesture before PetState. A shortcut ending a drag must wait for
+    // the current placement and start notification, not for an entire gesture.
+    drag: Mutex<Option<Drag>>,
     state: Mutex<PetState>,
     #[cfg(windows)]
     viewport: Mutex<Option<panel_layout::Viewport>>,
@@ -295,15 +355,17 @@ impl PetWindowController {
         let height = (area.height / area.scale).clamp(460.0, 900.0);
         let controller = Arc::new(Self {
             window: window.clone(),
+            drag: Mutex::new(None),
             state: Mutex::new(PetState {
-                anchor: area.clamp(anchor),
+                anchor: area.clamp(anchor, SkinBounds::INITIAL),
+                bounds: SkinBounds::INITIAL,
+                constrain_on_release: false,
                 height,
                 scale: area.scale,
                 desktop_scale: area.scale,
                 renderer_zoom: 1.0,
                 rects: vec![[47.0, height - 155.0, 166.0, 139.0, 42.0]],
                 monitors: areas,
-                drag: None,
                 #[cfg(not(windows))]
                 ignored: None,
             }),
@@ -440,6 +502,7 @@ impl PetWindowController {
     fn sync_scale(&self) -> WindowResult<()> {
         let desktop_scale = desktop_scale(&self.window, native(self.window.scale_factor())?)?;
         let cursor = self.cursor()?;
+        let gesture = lock(&self.drag)?;
         let mut state = lock(&self.state)?;
         let scale = desktop_scale * state.renderer_zoom;
         if state.scale != scale {
@@ -448,7 +511,7 @@ impl PetWindowController {
                 state.anchor.x *= desktop_scale / state.desktop_scale;
                 state.anchor.y *= desktop_scale / state.desktop_scale;
             }
-            if let Some(drag) = &state.drag {
+            if let Some(drag) = gesture.as_ref() {
                 if drag.moved {
                     state.anchor = drag.anchor(cursor, scale);
                 }
@@ -465,21 +528,18 @@ impl PetWindowController {
             .iter()
             .map(|monitor| Area::from_monitor(monitor, scale))
             .collect();
+        let gesture = lock(&self.drag)?;
         let mut state = lock(&self.state)?;
         if state.monitors == areas {
             return Ok(());
         }
-        if state.drag.is_none() {
-            let mut area = nearest_area(&areas, state.anchor).ok_or("没有可用显示器")?;
-            area.scale *= state.renderer_zoom;
-            let anchor = area.clamp(state.anchor);
-            if anchor != state.anchor {
-                state.anchor = anchor;
-                self.dirty.store(true, Ordering::Release);
-            }
-        }
         // Preserve freely placed anchors during ordinary use; clamp only when the display layout changes.
         state.monitors = areas;
+        if gesture.is_some() {
+            state.constrain_on_release = true;
+        } else if state.constrain_anchor()? {
+            self.dirty.store(true, Ordering::Release);
+        }
         #[cfg(windows)]
         self.dirty.store(true, Ordering::Release);
         Ok(())
@@ -507,11 +567,12 @@ impl PetWindowController {
                 scale,
             );
             let ignore = {
+                let gesture = lock(&self.drag)?;
                 let state = lock(&self.state)?;
                 let css_scale = scale * state.renderer_zoom;
                 let point = pointer_relative_to_window(cursor, position, css_scale);
                 let ignore =
-                    state.drag.is_none() && !state.rects.iter().any(|rect| contains(*rect, point));
+                    gesture.is_none() && !state.rects.iter().any(|rect| contains(*rect, point));
                 if state.ignored == Some(ignore) {
                     return Ok(());
                 }
@@ -532,16 +593,14 @@ impl PetWindowController {
         }
         let native_scale = native(self.window.scale_factor())?;
         {
+            let gesture = lock(&self.drag)?;
             let mut state = lock(&self.state)?;
             state.height = height.clamp(460.0, 900.0).round();
             // WebView2's DPR also includes Windows text size. Using only monitor DPI
             // would shrink a 260 CSS-pixel viewport (for example to 215 at 121% text size).
             state.renderer_zoom = scale / native_scale;
-            if state.drag.is_none() {
-                if let Some(mut area) = nearest_area(&state.monitors, state.anchor) {
-                    area.scale *= state.renderer_zoom;
-                    state.anchor = area.clamp(state.anchor);
-                }
+            if gesture.is_none() {
+                state.constrain_anchor()?;
             }
         }
         // The first placement can precede the page's desktop-anchor listener.
@@ -561,6 +620,28 @@ impl PetWindowController {
             native(self.window.inner_size())?
         );
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn skin_bounds(&self, left: f64, right: f64, top: f64) -> WindowResult<()> {
+        self.active()?;
+        {
+            let gesture = lock(&self.drag)?;
+            let mut state = lock(&self.state)?;
+            let bounds = SkinBounds { left, right, top };
+            if state.bounds == bounds {
+                return Ok(());
+            }
+            state.bounds = bounds;
+            if gesture.is_some() {
+                state.constrain_on_release = true;
+                return Ok(());
+            }
+            if !state.constrain_anchor()? {
+                return Ok(());
+            }
+        }
+        self.place()
     }
 
     pub fn region(&self, rects: Vec<HitRect>, scale: f64) -> WindowResult<()> {
@@ -670,13 +751,15 @@ impl PetWindowController {
         self.active()?;
         let cursor = self.cursor()?;
         let scale = desktop_scale(&self.window, native(self.window.scale_factor())?)?;
-        let mut state = lock(&self.state)?;
-        if state.drag.is_some() {
+        let mut gesture = lock(&self.drag)?;
+        if gesture.is_some() {
             return Ok(());
         }
-        state.drag = Some(Drag {
+        let state = lock(&self.state)?;
+        *gesture = Some(Drag {
             id: Uuid::new_v4().simple().to_string(),
             moved: false,
+            started: false,
             offset: Anchor {
                 x: (state.anchor.x - cursor.x) / (scale * state.renderer_zoom),
                 y: (state.anchor.y - cursor.y) / (scale * state.renderer_zoom),
@@ -685,54 +768,110 @@ impl PetWindowController {
         Ok(())
     }
 
-    pub fn drag_move(&self) -> WindowResult<Option<Value>> {
+    pub fn drag_move(&self, send: impl FnOnce(Value) -> WindowResult<()>) -> WindowResult<()> {
         self.active()?;
         let cursor = self.cursor()?;
         let native_scale = native(self.window.scale_factor())?;
         let desktop_scale = desktop_scale(&self.window, native_scale)?;
+        let mut gesture = lock(&self.drag)?;
+        let Some(drag) = gesture.as_mut() else {
+            return Ok(());
+        };
         let mut state = lock(&self.state)?;
         let scale = desktop_scale * state.renderer_zoom;
         let renderer_dpr = native_scale * state.renderer_zoom;
-        let Some(drag) = state.drag.as_mut() else {
-            return Ok(None);
-        };
-        let anchor = drag.anchor(cursor, scale);
-        let start = (!drag.moved).then(|| drag.clone());
-        state.anchor = anchor;
+        state.anchor = drag.anchor(cursor, scale);
         state.scale = scale;
         drop(state);
         // The page already coalesces pointer moves. Don't quantize them again on the monitor poller.
-        #[cfg(windows)]
-        self.place()?;
-        #[cfg(not(windows))]
-        self.dirty.store(true, Ordering::Release);
-        let Some(start) = start else { return Ok(None) };
-        let mut state = lock(&self.state)?;
-        let Some(drag) = state.drag.as_mut().filter(|d| d.id == start.id && !d.moved) else {
-            return Ok(None);
-        };
-        drag.moved = true;
-        Ok(Some(json!({ "type": "drag_started", "gesture_id": drag.id,
-            "offset_x": drag.offset.x * renderer_dpr, "offset_y": drag.offset.y * renderer_dpr, "scale": renderer_dpr })))
+        drag.apply_move(
+            renderer_dpr,
+            || {
+                #[cfg(windows)]
+                self.place()?;
+                #[cfg(not(windows))]
+                self.dirty.store(true, Ordering::Release);
+                Ok(())
+            },
+            send,
+        )
     }
 
     pub fn drag_end(&self) -> WindowResult<Option<DragEnd>> {
         self.active()?;
+        let mut gesture = lock(&self.drag)?;
         let mut state = lock(&self.state)?;
-        let Some(drag) = state.drag.take() else {
-            return Ok(None);
-        };
-        if !drag.moved {
-            return Ok(None);
+        if state.constrain_on_release {
+            if state.constrain_anchor()? {
+                self.dirty.store(true, Ordering::Release);
+            }
+            state.constrain_on_release = false;
         }
-        Ok(Some(DragEnd {
-            anchor: state.anchor,
-            event: json!({ "type": "drag_ended", "gesture_id": drag.id }),
-        }))
+        Ok(gesture.take().and_then(|drag| drag.finish(state.anchor)))
     }
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    fn press() -> Drag {
+        Drag {
+            id: "test".into(),
+            offset: Anchor { x: 2., y: 4. },
+            moved: false,
+            started: false,
+        }
+    }
+
+    #[test]
+    fn interrupted_move_keeps_anchor_without_an_unpaired_end() {
+        let anchor = Anchor { x: 100., y: 90. };
+        assert!(press().finish(anchor).is_none());
+        let mut drag = press();
+        assert!(drag
+            .apply_move(1., || Err("placement".into()), |_| unreachable!())
+            .is_err());
+        let end = drag.finish(anchor).unwrap();
+        assert_eq!(end.anchor, anchor);
+        assert!(end.event.is_none());
+    }
+
+    #[test]
+    fn first_successful_move_sends_one_start_even_after_failures() {
+        let mut drag = press();
+        assert!(drag
+            .apply_move(1., || Err("placement".into()), |_| unreachable!())
+            .is_err());
+        assert!(drag
+            .apply_move(1., || Ok(()), |_| Err("send".into()))
+            .is_err());
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            drag.apply_move(
+                1.5,
+                || Ok(()),
+                |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "drag_started");
+        assert_eq!(events[0]["offset_x"], 3.0);
+        let end = drag
+            .finish(Anchor { x: 100., y: 90. })
+            .unwrap()
+            .event
+            .unwrap();
+        assert_eq!(end["type"], "drag_ended");
+        assert_eq!(end["gesture_id"], events[0]["gesture_id"]);
     }
 }
 
