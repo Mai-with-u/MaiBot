@@ -1,7 +1,7 @@
 """Maisaka 聊天历史视觉占位刷新器。"""
 
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 from sqlmodel import col, select
 
@@ -56,15 +56,30 @@ async def refresh_chat_history_visual_placeholders(
 ) -> int:
     """在进入新一轮规划前，尝试用已完成的识图结果刷新历史占位。"""
 
+    # 多条历史可能共享原消息或同一张图。工作线程只接收哈希，组件在主循环中更新。
+    images: List[ImageComponent] = []
+    emojis: List[EmojiComponent] = []
+    for message in chat_history:
+        if isinstance(message, (InternalContextMessage, SessionBackedMessage)):
+            _collect_visual_components(message.media_sequence.components, images, emojis)
+    image_hashes = [image.binary_hash for image in images if image.binary_hash and _should_refresh_image_component(image)]
+    emoji_hashes = [emoji.binary_hash for emoji in emojis if emoji.binary_hash and _should_refresh_emoji_component(emoji)]
+    image_records = {}
+    emoji_records = {}
+    if image_hashes:
+        image_records = await asyncio.to_thread(_load_image_record_views, image_hashes, ImageType.IMAGE)
+    if emoji_hashes:
+        emoji_records = await asyncio.to_thread(_load_image_record_views, emoji_hashes, ImageType.EMOJI)
+
     refreshed_count = 0
     for index, history_message in enumerate(chat_history):
-        if not isinstance(history_message, ContentContextMessage):
+        if not isinstance(history_message, (InternalContextMessage, SessionBackedMessage)):
             continue
 
+        visual_components_updated = _apply_visual_descriptions(
+            history_message.media_sequence.components, image_records, emoji_records
+        )
         if isinstance(history_message, InternalContextMessage):
-            visual_components_updated = await asyncio.to_thread(
-                _refresh_pending_visual_components, history_message.raw_message.components
-            )
             if not visual_components_updated:
                 continue
 
@@ -72,12 +87,7 @@ async def refresh_chat_history_visual_placeholders(
             refreshed_count += 1
             continue
 
-        if not isinstance(history_message, SessionBackedMessage):
-            continue
         original_message = history_message.original_message
-        visual_components_updated = await asyncio.to_thread(
-            _refresh_pending_visual_components, history_message.media_sequence.components
-        )
         if visual_components_updated:
             await original_message.process(
                 enable_heavy_media_analysis=False,
@@ -193,13 +203,13 @@ def log_tracked_image_recognition_completed(image_hash: str) -> None:
             continue
         try:
             runtime.refresh_monitor_image_placeholder(message, image_hash)
-        except Exception as exc:
-            logger.debug(f"通知 MaiSaka 监控图片占位刷新失败，image_hash={image_hash}: {exc}")
+        except Exception:
+            logger.exception(f"通知 MaiSaka 监控图片占位刷新失败，image_hash={image_hash} message_id={entry.message_id}")
     _signal_image_recognition_waiters()
 
 
 def register_monitor_image_placeholder_refresh(
-    image_hash: str,
+    image_hash: str | Sequence[str],
     runtime: object,
     message_id: str,
     *,
@@ -219,15 +229,18 @@ def register_monitor_image_placeholder_refresh(
             message_ref = weakref.ref(message)
         except TypeError:
             message_ref = None
-    _MONITOR_PENDING_IMAGE_REFRESHERS.setdefault(image_hash, []).append(
-        _MonitorImageRefreshEntry(
-            runtime_ref=weakref.ref(runtime),
-            message_ref=message_ref,
-            message_id=str(message_id),
-            session_id=session_id,
-            created_at=time.monotonic(),
-        )
+    entry = _MonitorImageRefreshEntry(
+        runtime_ref=weakref.ref(runtime),
+        message_ref=message_ref,
+        message_id=str(message_id),
+        session_id=session_id,
+        created_at=time.monotonic(),
     )
+    hashes = [image_hash] if isinstance(image_hash, str) else image_hash
+    for pending_hash in dict.fromkeys(hashes):
+        entries = _MONITOR_PENDING_IMAGE_REFRESHERS.setdefault(pending_hash, [])
+        if not any(item.runtime_ref() is runtime and item.message_id == entry.message_id for item in entries):
+            entries.append(entry)
 
 
 def unregister_monitor_image_refreshes(session_id: str) -> None:
@@ -327,46 +340,31 @@ def _cached_description(view: Optional[_ImageRecordView], *, require_processed: 
     return view.description
 
 
-def _load_image_record_views(hashes: list[str], image_type: ImageType) -> dict[str, _ImageRecordView]:
+def _load_image_record_views(hashes: List[str], image_type: ImageType) -> Dict[str, _ImageRecordView]:
     unique_hashes = list(dict.fromkeys(image_hash for image_hash in hashes if image_hash))
     if not unique_hashes:
         return {}
-    try:
-        with get_db_session(auto_commit=False) as session:
-            statement = select(Images).where(
-                col(Images.image_hash).in_(unique_hashes),
+    views: Dict[str, _ImageRecordView] = {}
+    with get_db_session(auto_commit=False) as session:
+        for start in range(0, len(unique_hashes), 500):
+            statement = select(Images.image_hash, Images.description, Images.vlm_processed, Images.no_file_flag).where(
+                col(Images.image_hash).in_(unique_hashes[start : start + 500]),
                 Images.image_type == image_type,
             )
-            views: dict[str, _ImageRecordView] = {}
-            for record in session.exec(statement).all():
-                if not record.image_hash:
-                    continue
-                views[record.image_hash] = _ImageRecordView(
-                    description=str(record.description or "").strip(),
-                    vlm_processed=bool(record.vlm_processed),
-                    no_file_flag=bool(record.no_file_flag),
-                )
-            return views
-    except Exception as exc:
-        logger.warning(f"批量读取图片记录失败，image_type={image_type}: {exc}")
-        return {}
+            for image_hash, description, processed, no_file in session.exec(statement):
+                views.setdefault(image_hash, _ImageRecordView(description.strip(), processed, no_file))
+    return views
 
 
-def _refresh_pending_visual_components(components: Sequence[object]) -> bool:
-    """用缓存中的描述更新尚未补全文本的图片与表情组件。"""
+async def refresh_monitor_image_description(components: Sequence[object], image_hash: str) -> bool:
+    """工作线程只读取本次完成的识别结果，在事件循环中更新消息组件。"""
 
-    image_components: list[ImageComponent] = []
-    emoji_components: list[EmojiComponent] = []
-    _collect_visual_components(components, image_components, emoji_components)
-    image_records = _load_image_record_views(
-        [component.binary_hash for component in image_components if _should_refresh_image_component(component)],
-        ImageType.IMAGE,
-    )
-    emoji_records = _load_image_record_views(
-        [component.binary_hash for component in emoji_components if _should_refresh_emoji_component(component)],
-        ImageType.EMOJI,
-    )
-    return _apply_visual_descriptions(components, image_records, emoji_records)
+    records = await asyncio.to_thread(_load_image_record_views, [image_hash], ImageType.IMAGE)
+    if not _cached_description(records.get(image_hash), require_processed=True):
+        return False
+    # 历史刷新可能已经写回同一组件，监控面板仍需收到更新事件。
+    _apply_visual_descriptions(components, records, {})
+    return True
 
 
 def _apply_visual_descriptions(
@@ -374,6 +372,10 @@ def _apply_visual_descriptions(
     image_records: dict[str, _ImageRecordView],
     emoji_records: dict[str, _ImageRecordView],
 ) -> bool:
+    """用缓存中的描述更新尚未补全文本的图片与表情组件。"""
+
+    if not image_records and not emoji_records:
+        return False
     refreshed = False
     for component in components:
         if isinstance(component, ImageComponent):

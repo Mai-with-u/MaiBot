@@ -1,11 +1,14 @@
 ﻿from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import asyncio
 import base64
 
 from src.common.logger import get_logger
 from src.config.config import global_config
+
+if TYPE_CHECKING:
+    from src.chat.message_receive.message import SessionMessage
 
 logger = get_logger("plugin_runtime.integration")
 
@@ -422,14 +425,20 @@ class RuntimeCoreCapabilityMixin:
             return {"success": False, "error": str(exc)}
 
     @staticmethod
-    def _build_send_result(args: Dict[str, Any], sent_message: Any = None, error: str = "") -> Dict[str, Any]:
+    def _build_send_result(
+        args: Dict[str, Any],
+        sent_message: Optional["SessionMessage"] = None,
+        error: str = "",
+    ) -> Dict[str, Any]:
         """按调用方选择返回兼容布尔结果或包含平台消息 ID 的详细结果。"""
 
         sent = sent_message is not None
         result: Dict[str, Any] = {"success": sent}
         if bool(args.get("return_details", False)):
-            message_id = str(sent_message.platform_message_id or "").strip() if sent else ""
-            result.update({"sent": sent, "message_id": message_id or None})
+            message_id = sent_message.platform_message_id if sent_message is not None else None
+            result.update({"sent": sent, "message_id": message_id})
+            if sent_message is not None and sent_message.post_delivery_errors:
+                result["post_delivery_errors"] = list(sent_message.post_delivery_errors)
         if error:
             result["error"] = error
         return result

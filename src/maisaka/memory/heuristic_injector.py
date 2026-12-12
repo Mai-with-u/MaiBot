@@ -57,6 +57,11 @@ class HeuristicMemoryInjector:
             request_type="heuristic_memory_impression",
         )
 
+    @staticmethod
+    def _enabled() -> bool:
+        config = global_config.a_memorix
+        return config.plugin.enabled and config.integration.heuristic_memory_recall_enabled
+
     async def build_injection_message(
         self,
         *,
@@ -64,9 +69,8 @@ class HeuristicMemoryInjector:
     ) -> str:
         """构造给 Planner/Replyer 共享的一次性启发式记忆参考。"""
 
-        config = global_config.a_memorix.integration
-        if not config.heuristic_memory_recall_enabled:
-            self.clear_session_reference(session_id)
+        if not self._enabled():
+            self.evict(session_id)
             return ""
 
         session = chat_manager.get_session_by_session_id(session_id)
@@ -78,6 +82,9 @@ class HeuristicMemoryInjector:
 
         state = self._states.setdefault(session.session_id, HeuristicMemoryRecallState())
         async with state.refresh_lock:
+            if not self._enabled():
+                self.evict(session.session_id)
+                return ""
             return await self._refresh_session_reference(session, state)
 
     async def _refresh_session_reference(self, session: BotChatSession, state: HeuristicMemoryRecallState) -> str:
@@ -87,18 +94,17 @@ class HeuristicMemoryInjector:
         if state.cached_reference and cache_ttl > 0 and now < state.cache_expires_at:
             return state.cached_reference
 
-        window_size = config.heuristic_memory_recall_window_size
-        total_message_count = await asyncio.to_thread(count_messages, session_id=session.session_id)
-        if total_message_count < window_size:
+        # 已有结果先按时间冷却，只有允许再次召回时才需要查询消息总数。
+        recalled = state.last_message_count > 0
+        if recalled and now - state.last_recall_at < config.heuristic_memory_recall_min_interval_seconds:
             self.clear_session_reference(session.session_id)
             return ""
 
-        if not self._can_trigger(
-            state=state,
-            total_message_count=total_message_count,
-            now=now,
-            min_interval_seconds=config.heuristic_memory_recall_min_interval_seconds,
-            min_new_messages=config.heuristic_memory_recall_min_new_messages,
+        window_size = config.heuristic_memory_recall_window_size
+        total_message_count = await asyncio.to_thread(count_messages, session_id=session.session_id)
+        if total_message_count < window_size or (
+            recalled
+            and total_message_count - state.last_message_count < config.heuristic_memory_recall_min_new_messages
         ):
             self.clear_session_reference(session.session_id)
             return ""
@@ -110,6 +116,9 @@ class HeuristicMemoryInjector:
             limit_mode="latest",
             filter_command=True,
         )
+        if not self._enabled():
+            self.evict(session.session_id)
+            return ""
         if len(recent_messages) < window_size:
             self.clear_session_reference(session.session_id)
             return ""
@@ -152,6 +161,9 @@ class HeuristicMemoryInjector:
             logger.warning(f"启发式记忆自然拉起失败: {exc}", exc_info=True)
             return ""
 
+        if not self._enabled():
+            self.evict(session.session_id)
+            return ""
         state.last_recall_at = now
         state.last_message_count = total_message_count
         state.cached_reference = reference
@@ -179,21 +191,6 @@ class HeuristicMemoryInjector:
         if not normalized_session_id:
             return
         self._states.pop(normalized_session_id, None)
-
-    @staticmethod
-    def _can_trigger(
-        *,
-        state: HeuristicMemoryRecallState,
-        total_message_count: int,
-        now: float,
-        min_interval_seconds: int,
-        min_new_messages: int,
-    ) -> bool:
-        if state.last_message_count <= 0:
-            return True
-        if min_interval_seconds > 0 and now - state.last_recall_at < min_interval_seconds:
-            return False
-        return total_message_count - state.last_message_count >= min_new_messages
 
     async def _build_chat_impression(self, context: HeuristicMemoryContext) -> str:
         prompt = load_prompt(

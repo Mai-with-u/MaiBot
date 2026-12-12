@@ -1,4 +1,5 @@
-from typing import Any, AsyncIterator, Dict, List, Tuple
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Callable, Dict, List, Tuple
 
 import asyncio
 import json
@@ -15,7 +16,10 @@ from src.llm_models.exceptions import (
     RespNotOkException,
     RespParseException,
 )
-from src.llm_models.openai_compat import build_openai_compatible_client_config
+from src.llm_models.openai_compat import (
+    build_openai_compatible_client_config,
+    normalize_openai_relative_endpoint,
+)
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
     ContextImagePart,
@@ -46,6 +50,7 @@ from .base_client import (
     APIResponse,
     AudioTranscriptionRequest,
     EmbeddingRequest,
+    ModelListHttpRequest,
     ResponseRequest,
     UsageTuple,
     client_registry,
@@ -82,6 +87,55 @@ def build_anthropic_http_options(provider: APIProvider) -> Tuple[httpx.Headers, 
     if config.api_key:
         headers["x-api-key"] = config.api_key
     return headers, config.default_query
+
+
+@dataclass(frozen=True)
+class AnthropicModelListEndpointRule:
+    """Anthropic 兼容服务商模型列表 URL 的预设映射规则。"""
+
+    name: str
+    matches: Callable[[httpx.URL, str], bool]
+    build_url: Callable[[httpx.URL, str], httpx.URL]
+
+
+_ANTHROPIC_MODEL_LIST_ENDPOINT_RULES: Dict[str, AnthropicModelListEndpointRule] = {}
+
+
+def register_anthropic_model_list_endpoint_rule(rule: AnthropicModelListEndpointRule) -> None:
+    """注册 Anthropic 模型列表 URL 映射规则。"""
+    normalized_name = rule.name.strip().lower()
+    if not normalized_name:
+        raise ValueError("Anthropic 模型列表映射规则名称不能为空")
+    _ANTHROPIC_MODEL_LIST_ENDPOINT_RULES[normalized_name] = rule
+
+
+def _matches_deepseek_anthropic_models(base: httpx.URL, endpoint: str) -> bool:
+    return (
+        endpoint == "/models"
+        and base.scheme == "https"
+        and base.host == "api.deepseek.com"
+        and base.port is None
+        and base.path.rstrip("/") in {"/anthropic", "/anthropic/v1"}
+    )
+
+
+register_anthropic_model_list_endpoint_rule(
+    AnthropicModelListEndpointRule(
+        name="deepseek",
+        matches=_matches_deepseek_anthropic_models,
+        build_url=lambda base, _endpoint: base.copy_with(path="/models"),
+    )
+)
+
+
+def resolve_anthropic_model_list_url(base_url: str, endpoint: str) -> httpx.URL:
+    """解析 Anthropic 模型列表端点 URL（优先匹配已注册厂商映射）。"""
+    normalized_endpoint = normalize_openai_relative_endpoint(endpoint, param_name="endpoint")
+    base = httpx.URL(base_url.strip())
+    for rule in _ANTHROPIC_MODEL_LIST_ENDPOINT_RULES.values():
+        if rule.matches(base, normalized_endpoint):
+            return rule.build_url(base, normalized_endpoint)
+    return build_anthropic_endpoint(base_url, normalized_endpoint)
 
 
 def _build_payload(request: ResponseRequest, scope: ProviderScope) -> WireObject:
@@ -352,6 +406,21 @@ class AnthropicClient(AdapterClient[AsyncIterator[WireObject], WireObject]):
 
     async def aclose(self) -> None:
         await self._http_client.aclose()
+
+    @classmethod
+    def build_model_list_request(
+        cls,
+        api_provider: APIProvider,
+        endpoint: str = "/models",
+    ) -> ModelListHttpRequest:
+        """构造 Anthropic Messages 兼容端点的模型列表查询请求。"""
+        url = resolve_anthropic_model_list_url(api_provider.base_url, endpoint)
+        headers, params = build_anthropic_http_options(api_provider)
+        return ModelListHttpRequest(
+            url=str(url),
+            headers=dict(headers),
+            params=dict(params),
+        )
 
     def _scope(self, request: ResponseRequest) -> ProviderScope:
         provider = self.api_provider

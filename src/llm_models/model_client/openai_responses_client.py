@@ -1,5 +1,5 @@
 from copy import deepcopy
-from typing import Any, Dict, List, Sequence, Tuple, cast
+from typing import Any, ClassVar, Dict, List, Sequence, Tuple, cast
 
 import asyncio
 
@@ -61,6 +61,7 @@ from .openai_client import (
     _normalize_image_part_for_openai,
     _parse_tool_arguments,
 )
+from .openai_dialects import REPLYER_METADATA_EXTRA_KEYS
 
 
 RESPONSES_CLIENT_TYPE = "openai_responses"
@@ -669,6 +670,8 @@ async def _consume_response_stream(
 class OpenAIResponsesClient(OpenaiClient):
     """使用 OpenAI Responses API 的客户端。"""
 
+    supports_reasoning_continuation: ClassVar[bool] = True
+
     async def get_response(self, request: ResponseRequest) -> APIResponse:
         """执行 Responses API 请求并返回统一响应。"""
 
@@ -693,7 +696,10 @@ class OpenAIResponsesClient(OpenaiClient):
                 self.api_provider.name,
                 self.api_provider.base_url,
             )
-            request_overrides = split_openai_request_overrides(request.extra_params)
+            request_overrides = split_openai_request_overrides(
+                request.extra_params,
+                reserved_body_keys=set(REPLYER_METADATA_EXTRA_KEYS),
+            )
             extra_body = dict(request_overrides.extra_body)
             if request.tool_choice is not None:
                 extra_body["tool_choice"] = request.tool_choice

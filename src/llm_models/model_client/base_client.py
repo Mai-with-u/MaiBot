@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable, Coroutine, Dict, List, Literal, Set, Tuple, Type
+from typing import Any, Callable, ClassVar, Coroutine, Dict, List, Literal, Mapping, Set, Tuple, Type, TypeVar
 
 import asyncio
 import copy
@@ -13,7 +13,7 @@ from src.common.logger import get_logger
 from src.common.startup_diagnostics import diagnostic_stage
 from src.config.config import config_manager
 from src.config.model_configs import APIProvider, ModelInfo, validate_provider_for_request
-from src.plugin_runtime.provider_formats import ProviderFormats
+from src.llm_models.openai_compat import build_openai_compatible_client_config, normalize_openai_relative_endpoint
 from src.llm_models.payload_content.context_item import (
     ContextItem,
     ModelOutputItem,
@@ -26,8 +26,10 @@ from src.llm_models.payload_content.context_item import (
 from src.llm_models.payload_content.native_tool import NativeToolCallSummary
 from src.llm_models.payload_content.resp_format import RespFormat
 from src.llm_models.payload_content.tool_option import ToolCall, ToolOption
+from src.plugin_runtime.provider_formats import ProviderFormats
 
 logger = get_logger("model_client_registry")
+ClientT = TypeVar("ClientT", bound="BaseClient")
 
 
 @dataclass
@@ -369,15 +371,71 @@ class SpeechAudio:
     media_type: str
 
 
+@dataclass(frozen=True, slots=True)
+class ModelListHttpRequest:
+    """获取模型列表所需的 HTTP 请求描述。"""
+
+    url: str
+    headers: Dict[str, str] = field(default_factory=dict)
+    params: Dict[str, Any] = field(default_factory=dict)
+
+
 class BaseClient(ABC):
     """
     基础客户端
     """
 
     api_provider: APIProvider
+    requires_base_url: ClassVar[bool] = True
+    supports_reasoning_continuation: ClassVar[bool] = False
 
-    async def synthesize_speech(self, model: str, text: str, voice_id: str | None) -> SpeechAudio:
+    async def synthesize_speech(
+        self,
+        model: str,
+        text: str,
+        voice_id: str | None,
+        *,
+        extra_params: Mapping[str, Any] | None = None,
+    ) -> SpeechAudio:
         raise ValueError(f"客户端类型 {self.api_provider.client_type} 未实现语音合成")
+
+    @classmethod
+    def build_model_list_request(
+        cls,
+        api_provider: APIProvider,
+        endpoint: str = "/models",
+    ) -> ModelListHttpRequest:
+        """构造 OpenAI 兼容模型列表探测 HTTP 请求；特殊协议由子类覆写。"""
+        normalized_endpoint = normalize_openai_relative_endpoint(endpoint, param_name="endpoint")
+        client_config = build_openai_compatible_client_config(api_provider)
+        headers = dict(client_config.default_headers)
+        params: Dict[str, Any] = dict(client_config.default_query)
+        # httpx 不像 OpenAI SDK 自动注入默认 Bearer 认证头。
+        if client_config.api_key and not any(key.lower() == "authorization" for key in headers):
+            headers["Authorization"] = f"Bearer {client_config.api_key}"
+        return ModelListHttpRequest(
+            url=f"{client_config.base_url}{normalized_endpoint}",
+            headers=headers,
+            params=params,
+        )
+
+    @classmethod
+    def parse_model_list_response(cls, data: Any) -> List[Dict[str, str]]:
+        """解析模型列表响应 JSON；默认按 OpenAI `{data: [...]}` 格式解析。"""
+        if not isinstance(data, Mapping):
+            return []
+        raw_models = data.get("data")
+        if not isinstance(raw_models, list):
+            return []
+        return [
+            {
+                "id": str(model["id"]),
+                "name": str(model.get("name") or model.get("display_name") or model["id"]),
+                "owned_by": str(model.get("owned_by") or ""),
+            }
+            for model in raw_models
+            if isinstance(model, Mapping) and "id" in model
+        ]
 
     def __init__(self, api_provider: APIProvider) -> None:
         """初始化基础客户端。
@@ -505,24 +563,24 @@ class ClientRegistry:
         ] = {}
         config_manager.register_reload_callback(self.clear_client_instance_cache)
 
-    def register_client_class(self, client_type: str) -> Callable[[Type[BaseClient]], Type[BaseClient]]:
+    def register_client_class(self, client_type: str) -> Callable[[Type[ClientT]], Type[ClientT]]:
         """注册主程序内置 API 客户端类。
 
         Args:
             client_type: 客户端类型标识。
 
         Returns:
-            Callable[[Type[BaseClient]], Type[BaseClient]]: 装饰器函数。
+            Callable[[Type[ClientT]], Type[ClientT]]: 装饰器函数。
         """
 
-        def decorator(cls: Type[BaseClient]) -> Type[BaseClient]:
+        def decorator(cls: Type[ClientT]) -> Type[ClientT]:
             """将内置客户端类注册到全局客户端注册表。
 
             Args:
                 cls: 待注册的客户端类。
 
             Returns:
-                Type[BaseClient]: 原始客户端类。
+                Type[ClientT]: 原始客户端类。
             """
             if not issubclass(cls, BaseClient):
                 raise TypeError(f"{cls.__name__} is not a subclass of BaseClient")
@@ -790,13 +848,37 @@ class ClientRegistry:
         )
         self._release_cached_clients(removed)
 
+    def get_client_class(self, client_type: str) -> Type[BaseClient]:
+        """解析并返回指定 `client_type` 对应的 `BaseClient` 类（必要时同步加载内置模块）。"""
+        from . import ensure_client_type_loaded
+
+        normalized_client_type = self._normalize_client_type(client_type)
+        ensure_client_type_loaded(normalized_client_type)
+        registration = self.client_registry.get(normalized_client_type)
+        if registration is None:
+            raise KeyError(f"'{normalized_client_type}' 类型的 Client 未注册")
+        if isinstance(registration.factory, type) and issubclass(registration.factory, BaseClient):
+            return registration.factory
+        return BaseClient
+
+    async def resolve_client_class_async(self, client_type: str) -> Type[BaseClient]:
+        """异步解析 `client_type` 对应的 `BaseClient` 类；未加载的内置 SDK 交给工作线程导入。"""
+        from . import ensure_client_type_loaded, is_client_type_loaded
+
+        normalized_client_type = self._normalize_client_type(client_type)
+        if not is_client_type_loaded(normalized_client_type):
+            await asyncio.to_thread(ensure_client_type_loaded, normalized_client_type)
+        return self.get_client_class(normalized_client_type)
+
     def get_client_class_instance(self, api_provider: APIProvider, force_new: bool = False) -> BaseClient:
         """获取注册的 API 客户端实例。
 
         此方法是兼容同步入口；协程应使用 get_client_class_instance_async。
 
         Args:
-            api_provider: APIProvider 实例。
+            api_provider: APIProvider
+    requires_base_url: ClassVar[bool] = True
+    supports_reasoning_continuation: ClassVar[bool] = False 实例。
             force_new: 是否强制创建新实例。
 
         Returns:
@@ -890,3 +972,46 @@ class ClientRegistry:
 
 
 client_registry = ClientRegistry()
+
+
+def client_type_requires_base_url(client_type: str) -> bool:
+    """按已注册客户端类或内置能力表判断该类型是否要求配置 `base_url`（不阻塞导入 SDK）。"""
+    from . import builtin_client_requires_base_url
+
+    normalized_client_type = str(client_type or "").strip()
+    if not normalized_client_type:
+        return True
+    registration = client_registry.client_registry.get(normalized_client_type)
+    if (
+        registration is not None
+        and isinstance(registration.factory, type)
+        and issubclass(registration.factory, BaseClient)
+    ):
+        return registration.factory.requires_base_url
+    return builtin_client_requires_base_url(normalized_client_type)
+
+
+def client_type_supports_reasoning_continuation(client_type: str) -> bool:
+    """按已注册客户端类或内置能力表判断该类型是否支持原位推理续写。"""
+    from . import builtin_client_supports_reasoning_continuation
+
+    normalized_client_type = str(client_type or "").strip()
+    if not normalized_client_type:
+        return False
+    registration = client_registry.client_registry.get(normalized_client_type)
+    if (
+        registration is not None
+        and isinstance(registration.factory, type)
+        and issubclass(registration.factory, BaseClient)
+    ):
+        return registration.factory.supports_reasoning_continuation
+    return builtin_client_supports_reasoning_continuation(normalized_client_type)
+
+
+def client_supports_reasoning_continuation(client: object) -> bool:
+    """判断运行时客户端实例或测试替身是否支持原位推理续写。"""
+    if isinstance(client, BaseClient):
+        return client.supports_reasoning_continuation
+    api_provider = getattr(client, "api_provider", None)
+    client_type = getattr(api_provider, "client_type", "") if api_provider is not None else ""
+    return client_type_supports_reasoning_continuation(str(client_type or ""))

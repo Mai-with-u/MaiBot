@@ -5,7 +5,6 @@ from typing import Iterable, List, Optional, Sequence
 
 from sqlmodel import select
 
-import jieba
 import re
 
 from src.common.database.database import get_db_session
@@ -465,9 +464,14 @@ def _normalize_term_for_match(value: object) -> str:
 
 def _tokenize_meaningful_terms(text: str) -> list[str]:
     cleaned_text = _remove_tokenization_noise(text)
+    if not cleaned_text.strip():
+        return []
+
+    from jieba import cut
+
     terms: list[str] = []
 
-    for raw_token in jieba.cut(cleaned_text):
+    for raw_token in cut(cleaned_text):
         token = _normalize_token(raw_token)
         if _is_meaningful_token(token):
             terms.append(token)

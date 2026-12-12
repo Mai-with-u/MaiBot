@@ -326,48 +326,36 @@ class EmojiManager:
                 raise ValueError("获取表情包描述失败: 既没有提供表情包字节数据，也没有提供表情包哈希值")
             emoji_hash = await asyncio.to_thread(_sha256_hex, emoji_bytes)
 
+        if emoji_bytes and not _is_collected_emoji_size_allowed(len(emoji_bytes)):
+            # 超限时仍可复用已知描述，跳过原件收集和缺失文件回填。
+            logger.info(f"表情包超过收集上限，跳过缓存: hash={emoji_hash} bytes={len(emoji_bytes)}")
+            emoji_bytes = None
+
         if emoji := self.get_emoji_by_hash(emoji_hash):
-            emoji_path = resolve_stored_image_path(emoji.full_path) if emoji.full_path else None
-            if emoji_bytes and (
-                emoji_path is None or not await asyncio.to_thread(emoji_path.exists)
-            ):
-                try:
-                    restored_emoji = await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
-                    emoji.full_path = restored_emoji.full_path
-                    emoji.file_name = restored_emoji.file_name
-                except Exception as e:
-                    logger.warning(f"表情包缓存命中但本地文件缺失，回填失败: {e}")
-            return emoji.description, _normalize_emoji_tag_text(emoji.description or "")
-        try:
-            cached = await asyncio.to_thread(self._read_emoji_description_record, emoji_hash)
-        except Exception as e:
-            logger.warning(f"从数据库查找表情包时出错: {e}，将尝试构建表情包描述")
-            cached = None
+            if emoji_bytes and await asyncio.to_thread(_resolve_existing_emoji_path, emoji.full_path) is None:
+                restored_emoji = await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
+                emoji.full_path = restored_emoji.full_path
+                emoji.file_name = restored_emoji.file_name
+            return emoji.description, _normalize_emoji_tag_text(emoji.description)
+        cached = await asyncio.to_thread(self._read_emoji_description_record, emoji_hash)
         if cached is not None:
             cached_description, no_file_flag, file_exists = cached
             if emoji_bytes and (no_file_flag or not file_exists):
-                try:
-                    restored_emoji = await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
-                    await asyncio.to_thread(
-                        self._restore_emoji_record_path, emoji_hash, restored_emoji.full_path,
-                    )
-                except Exception as e:
-                    logger.warning(f"数据库命中表情包记录但本地文件缺失，回填失败: {e}")
+                await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
             return cached_description, _normalize_emoji_tag_text(cached_description)
 
         # 如果提供了字节数据但数据库中没有找到，尝试构建
         if not emoji_bytes:
             return None
-        if _is_collected_emoji_size_allowed(len(emoji_bytes)):
-            hook_result = await _get_runtime_manager().invoke_hook(
-                "emoji.receive.before_cache",
-                emoji_hash=emoji_hash,
-                binary_data_base64=await asyncio.to_thread(ImageUtils.image_bytes_to_base64, emoji_bytes),
-                session_id=session_id,
-            )
-            if hook_result.aborted:
-                logger.info(f"插件跳过聊天表情缓存: {emoji_hash} {HookAbortedError(hook_result)}")
-                return None
+        hook_result = await _get_runtime_manager().invoke_hook(
+            "emoji.receive.before_cache",
+            emoji_hash=emoji_hash,
+            binary_data_base64=await asyncio.to_thread(ImageUtils.image_bytes_to_base64, emoji_bytes),
+            session_id=session_id,
+        )
+        if hook_result.aborted:
+            logger.info(f"插件跳过聊天表情缓存: {emoji_hash} {HookAbortedError(hook_result)}")
+            return None
         if not _is_vlm_task_configured():
             await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
             logger.info("未配置 VLM 模型，跳过表情包识别、打标签和审核")
@@ -403,19 +391,8 @@ class EmojiManager:
             result = session.exec(statement).first()
             if result is None:
                 return None
-            record_path = resolve_stored_image_path(result.full_path) if result.full_path else None
-            file_exists = record_path is not None and record_path.exists()
+            file_exists = _resolve_existing_emoji_path(result.full_path) is not None
             return result.description or "", bool(result.no_file_flag), file_exists
-
-    def _restore_emoji_record_path(self, emoji_hash: str, full_path: Path) -> None:
-        with get_db_session() as session:
-            statement = select(Images).filter_by(image_hash=emoji_hash, image_type=ImageType.EMOJI).limit(1)
-            result = session.exec(statement).first()
-            if result is None:
-                return
-            result.full_path = serialize_stored_image_path(full_path)
-            result.no_file_flag = False
-            session.add(result)
 
     def _load_saved_emoji(self, hash_str: str) -> Optional[MaiEmoji]:
         try:
@@ -424,8 +401,7 @@ class EmojiManager:
                 record = session.exec(statement).first()
                 if record is None:
                     return None
-                record_path = resolve_stored_image_path(record.full_path)
-                if record.no_file_flag or not record_path.exists():
+                if record.no_file_flag or _resolve_existing_emoji_path(record.full_path) is None:
                     return None
                 return MaiEmoji.from_db_instance(record)
         except Exception as e:
@@ -1251,7 +1227,7 @@ class EmojiManager:
         except Exception:
             logger.exception("启动时补算表情包向量索引失败")
         while True:
-            wait_seconds = max(global_config.emoji.check_interval * 60, 0)
+            wait_seconds = max(global_config.emoji.check_interval * 60, 60)
             try:
                 await asyncio.wait_for(self._maintenance_wakeup_event.wait(), timeout=wait_seconds)
                 self._maintenance_wakeup_event.clear()

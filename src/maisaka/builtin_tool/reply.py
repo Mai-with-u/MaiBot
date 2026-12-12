@@ -342,16 +342,20 @@ def _build_send_result(
     set_quote: bool,
     success: bool,
     message_id: str = "",
+    post_delivery_errors: Tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """构建分段回复的轻量发送结果。"""
 
-    return {
+    result: Dict[str, Any] = {
         "index": index,
         "segment": segment,
         "set_quote": set_quote,
         "success": success,
         "message_id": message_id,
     }
+    if post_delivery_errors:
+        result["post_delivery_errors"] = list(post_delivery_errors)
+    return result
 
 
 def _resolve_segment_reply_context(
@@ -969,6 +973,7 @@ async def _execute_reply(
                         set_quote=segment_set_quote,
                         success=True,
                         message_id=sent_message_id,
+                        post_delivery_errors=sent_message.post_delivery_errors,
                     )
                 )
                 previous_sent_message = sent_message

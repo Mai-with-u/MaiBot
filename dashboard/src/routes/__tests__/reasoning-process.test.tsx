@@ -951,6 +951,7 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
 
   it('关闭抹去昵称后保留原名；无效 JSON 导出失败', async () => {
     const createObjectUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:raw')
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     const user = userEvent.setup()
     renderPage()
     await enterStage(user, 'planner')

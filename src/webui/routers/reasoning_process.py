@@ -3,11 +3,13 @@
 from functools import lru_cache
 from html import unescape
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, Dict, List, Optional, Set, Tuple, cast
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import uuid4
 import asyncio
 import base64
+import bisect
 import json
 import mimetypes
 import os
@@ -75,6 +77,8 @@ PROMPT_METADATA_SCRIPT_PATTERN = re.compile(
 )
 MESSAGE_TAG_PATTERN = re.compile(r"<message\b(?P<attrs>[^>]*)>", re.IGNORECASE)
 MESSAGE_TAG_ATTR_PATTERN = re.compile(r'([A-Za-z_][\w:-]*)\s*=\s*"([^"]*)"')
+# 与原先按调用 ID 搜索时的 (?![\w-]) 边界一致，避免把更长 ID 的前缀当成命中。
+TOOL_CALL_ID_HEAD_PATTERN = re.compile(r"ID[:：]\s*([A-Za-z0-9_-]+)(?![\w-])")
 
 
 def _structured_prompt_content_to_text(content: Any) -> str:
@@ -218,10 +222,21 @@ def _normalize_prompt_json_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _is_legacy_jargon_learning_update_file(file_path: Path) -> bool:
+def _read_optional_text(file_path: Path, read_size: int | None = None) -> str | None:
+    """读取文本；文件不存在或无法读取时返回 None，不把 OSError 变成空字符串。"""
+
     try:
-        content_head = file_path.read_text(encoding="utf-8", errors="replace")[:2048]
+        if read_size is None:
+            return file_path.read_text(encoding="utf-8", errors="replace")
+        with file_path.open("r", encoding="utf-8", errors="replace") as file:
+            return file.read(read_size)
     except OSError:
+        return None
+
+
+def _is_legacy_jargon_learning_update_file(file_path: Path) -> bool:
+    content_head = _read_optional_text(file_path, 2048)
+    if content_head is None:
         return False
     return '"record_type"' in content_head and '"jargon_learning_update"' in content_head
 
@@ -371,40 +386,87 @@ class ChatActiveContextResponse(BaseModel):
     replyer_timestamp: int | None = None
 
 
+@lru_cache(maxsize=1024)
+def _cached_numeric_stems(dir_path_str: str, dir_mtime_ns: int, dir_token: int) -> tuple[int, ...]:
+    """降序返回目录里纯数字毫秒时间戳。键在调用时传入，不在导入期绑定 PROMPT_LOG_ROOT。"""
+
+    del dir_mtime_ns, dir_token
+    stems: list[int] = []
+    with os.scandir(dir_path_str) as entries:
+        for entry in entries:
+            name = entry.name
+            if len(name) <= 5 or not name.endswith(".json"):
+                continue
+            stem = name[:-5]
+            if stem.isdigit():
+                stems.append(int(stem))
+    stems.sort(reverse=True)
+    return tuple(stems)
+
+
+def _numeric_json_stems(session_dir: Path) -> tuple[int, ...]:
+    """读取当前目录的数字 JSON 文件名。命中缓存时不再 scandir。"""
+
+    try:
+        directory_stat = session_dir.stat()
+        if not S_ISDIR(directory_stat.st_mode):
+            return ()
+        # dir_token 用同一次 stat 的 st_size。文件数或最新文件名都要再扫目录，命中时不能扫。
+        return _cached_numeric_stems(str(session_dir), directory_stat.st_mtime_ns, directory_stat.st_size)
+    except OSError:
+        return ()
+
+
+@lru_cache(maxsize=2048)
+def _cached_snapshot_expressions(file_path_str: str, mtime_ns: int, size: int) -> tuple[tuple[str, ...], bool]:
+    """提取一条快照里的表达习惯。读失败时抛出，不把失败缓存成空结果。"""
+
+    del mtime_ns, size
+    payload = json.loads(Path(file_path_str).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("request_items"), list):
+        return (), False
+    expressions: list[str] = []
+    for item in payload["request_items"]:
+        if not isinstance(item, dict) or not isinstance(item.get("parts"), list):
+            continue
+        for part in item["parts"]:
+            if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+                continue
+            text = part["text"].strip()
+            if text.startswith("【表达习惯参考"):
+                expressions.extend(
+                    line.removeprefix("- ").strip()
+                    for line in text.splitlines()[1:]
+                    if line.strip()
+                )
+    return tuple(expressions), True
+
+
 def _latest_replyer_expressions(session_id: str) -> tuple[list[str], int | None]:
     """读取当前聊天流最近一次 Replyer 请求实际注入的表达习惯。"""
 
     from src.maisaka.display.preview_path_utils import build_preview_chat_dir_name
 
     chat_dir_name = build_preview_chat_dir_name(session_id)
-    snapshots = (
-        path
-        for stage in REPLY_REQUEST_STAGES
-        for path in (PROMPT_LOG_ROOT / stage / chat_dir_name).glob("*.json")
-        if path.stem.isdigit()
-    )
-    for snapshot in sorted(snapshots, key=lambda path: int(path.stem), reverse=True):
+    ranked: list[tuple[int, Path]] = []
+    for stage in REPLY_REQUEST_STAGES:
+        session_dir = PROMPT_LOG_ROOT / stage / chat_dir_name
+        for stem in _numeric_json_stems(session_dir):
+            ranked.append((stem, session_dir / f"{stem}.json"))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    for stem, snapshot in ranked:
         try:
-            payload = json.loads(snapshot.read_text(encoding="utf-8"))
+            file_stat = snapshot.stat()
+        except OSError:
+            continue
+        try:
+            expressions, valid = _cached_snapshot_expressions(
+                str(snapshot), file_stat.st_mtime_ns, file_stat.st_size,
+            )
         except (OSError, ValueError):
             continue
-        if not isinstance(payload, dict) or not isinstance(payload.get("request_items"), list):
-            continue
-        expressions: list[str] = []
-        for item in payload["request_items"]:
-            if not isinstance(item, dict) or not isinstance(item.get("parts"), list):
-                continue
-            for part in item["parts"]:
-                if not isinstance(part, dict) or not isinstance(part.get("text"), str):
-                    continue
-                text = part["text"].strip()
-                if text.startswith("【表达习惯参考"):
-                    expressions.extend(
-                        line.removeprefix("- ").strip()
-                        for line in text.splitlines()[1:]
-                        if line.strip()
-                    )
-        return expressions, int(snapshot.stem)
+        if valid:
+            return list(expressions), stem
     return [], None
 
 
@@ -518,24 +580,25 @@ def _is_safe_name(name: str) -> bool:
     return bool(name) and not path.is_absolute() and ".." not in path.parts and len(path.parts) == 1
 
 
-def _list_stage_names() -> list[str]:
-    if not PROMPT_LOG_ROOT.is_dir():
-        return []
+def _iter_child_dirs(parent: Path):
+    """遍历某层日志目录下的安全子目录。路径在调用时读取，不缓存 PROMPT_LOG_ROOT。"""
 
-    return sorted(path.name for path in PROMPT_LOG_ROOT.iterdir() if path.is_dir() and _is_safe_name(path.name))
+    if not parent.is_dir():
+        return
+    for path in parent.iterdir():
+        if path.is_dir() and _is_safe_name(path.name):
+            yield path
+
+
+def _list_stage_names() -> list[str]:
+    return sorted(path.name for path in _iter_child_dirs(PROMPT_LOG_ROOT))
 
 
 def _list_stage_infos() -> list[ReasoningPromptStageInfo]:
-    if not PROMPT_LOG_ROOT.is_dir():
-        return []
-
     stage_sessions: Dict[str, Set[str]] = {}
     stage_modified_at: Dict[str, float] = {}
-    for stage_dir in PROMPT_LOG_ROOT.iterdir():
-        if not stage_dir.is_dir() or not _is_safe_name(stage_dir.name):
-            continue
-
-        session_dirs = [path for path in stage_dir.iterdir() if path.is_dir() and _is_safe_name(path.name)]
+    for stage_dir in _iter_child_dirs(PROMPT_LOG_ROOT):
+        session_dirs = list(_iter_child_dirs(stage_dir))
         stage_name = "replyer" if stage_dir.name in NORMAL_REPLY_STAGES else stage_dir.name
         stage_sessions.setdefault(stage_name, set()).update(path.name for path in session_dirs)
         latest_modified_at = 0.0
@@ -572,12 +635,8 @@ def _stage_storage_names(stage: str) -> Tuple[str, ...]:
 def _list_session_names(stage: str) -> list[str]:
     session_modified_at: Dict[str, float] = {}
     for storage_name in _stage_storage_names(stage):
-        stage_dir = PROMPT_LOG_ROOT / storage_name
-        if not stage_dir.is_dir():
-            continue
-        for path in stage_dir.iterdir():
-            if path.is_dir() and _is_safe_name(path.name):
-                session_modified_at[path.name] = max(session_modified_at.get(path.name, 0.0), path.stat().st_mtime)
+        for path in _iter_child_dirs(PROMPT_LOG_ROOT / storage_name):
+            session_modified_at[path.name] = max(session_modified_at.get(path.name, 0.0), path.stat().st_mtime)
     return sorted(session_modified_at, key=session_modified_at.__getitem__, reverse=True)
 
 
@@ -880,17 +939,23 @@ def _normalize_prompt_metadata(raw_metadata: dict[str, Any]) -> Dict[str, Any]:
     return metadata
 
 
+def _section_after_marker(content: str, marker: str) -> str | None:
+    marker_index = content.find(marker)
+    if marker_index < 0:
+        return None
+    section = content[marker_index + len(marker):]
+    separator_index = section.find(PROMPT_SEPARATOR)
+    if separator_index >= 0:
+        section = section[:separator_index]
+    return section
+
+
 def _extract_prompt_metadata_from_text(content: str) -> Dict[str, Any]:
     """从 prompt 原始文本中提取请求模型与推理耗时。"""
 
-    marker_index = content.find(PROMPT_METADATA_MARKER)
-    if marker_index < 0:
+    metadata_text = _section_after_marker(content, PROMPT_METADATA_MARKER)
+    if metadata_text is None:
         return {}
-
-    metadata_text = content[marker_index + len(PROMPT_METADATA_MARKER) :]
-    separator_index = metadata_text.find(PROMPT_SEPARATOR)
-    if separator_index >= 0:
-        metadata_text = metadata_text[:separator_index]
 
     raw_metadata: dict[str, Any] = {}
     for line in metadata_text.splitlines():
@@ -1326,10 +1391,8 @@ def _decode_json_string_match(value: str) -> str:
 def _extract_prompt_metadata_from_json_head(file_path: Path, read_size: int = 8192) -> Dict[str, Any]:
     """从 JSON 文件头部轻量提取列表页所需元数据。"""
 
-    try:
-        with file_path.open("r", encoding="utf-8", errors="replace") as file:
-            content = file.read(read_size)
-    except OSError:
+    content = _read_optional_text(file_path, read_size)
+    if content is None:
         return {}
 
     raw_metadata: dict[str, Any] = {}
@@ -1350,9 +1413,8 @@ def _extract_prompt_metadata_from_json_head(file_path: Path, read_size: int = 81
 
 
 def _extract_prompt_metadata(file_path: Path) -> Dict[str, Any]:
-    try:
-        content = file_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    content = _read_optional_text(file_path)
+    if content is None:
         return {}
 
     suffix = file_path.suffix.lower()
@@ -1384,24 +1446,25 @@ def _merge_prompt_metadata(record: Dict[str, Any], metadata: Dict[str, Any]) -> 
             record[token_key] = token_count
 
 
+def _collapse_output_lines(text: str) -> str | None:
+    normalized = " ".join(line.strip() for line in text.splitlines() if line.strip())
+    return normalized or None
+
+
+def _clip_preview_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return f"{text[:max_chars].rstrip()}..."
+
+
 def _extract_output_block_from_content(content: str) -> str | None:
     """从新版 prompt 预览 txt 内容中提取原始输出结果区块。"""
 
-    marker = "[输出结果]"
-    marker_index = content.find(marker)
-    if marker_index < 0:
+    section = _section_after_marker(content, "[输出结果]")
+    if section is None:
         return None
-
-    output_text = content[marker_index + len(marker) :]
-    separator_index = output_text.find(PROMPT_SEPARATOR)
-    if separator_index >= 0:
-        output_text = output_text[:separator_index]
-
-    output_text = output_text.strip()
-    if not output_text:
-        return None
-
-    return output_text
+    output_text = section.strip()
+    return output_text or None
 
 
 def _extract_output_text_from_content(content: str) -> str | None:
@@ -1410,22 +1473,15 @@ def _extract_output_text_from_content(content: str) -> str | None:
     output_text = _extract_output_block_from_content(content)
     if not output_text:
         return None
-
-    normalized_output = " ".join(line.strip() for line in output_text.splitlines() if line.strip())
-    if not normalized_output:
-        return None
-
-    return normalized_output
+    return _collapse_output_lines(output_text)
 
 
 def _extract_output_text(file_path: Path) -> str | None:
     """从新版 prompt 预览 txt 中提取完整输出结果。"""
 
-    try:
-        content = file_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    content = _read_optional_text(file_path)
+    if content is None:
         return None
-
     return _extract_output_text_from_content(content)
 
 
@@ -1449,9 +1505,7 @@ def _extract_output_text_from_json_payload(payload: dict[str, Any]) -> str | Non
                             text_parts.append(part["refusal"])
             elif item_type == "ProviderOpaqueItem" and isinstance(item.get("display_summary"), str):
                 text_parts.append(item["display_summary"])
-        normalized_item_text = " ".join(
-            line.strip() for text in text_parts for line in text.splitlines() if line.strip()
-        )
+        normalized_item_text = _collapse_output_lines("\n".join(text_parts))
         if normalized_item_text:
             return normalized_item_text
 
@@ -1464,17 +1518,12 @@ def _extract_output_text_from_json_payload(payload: dict[str, Any]) -> str | Non
     if content in (None, "", []):
         return None
     if isinstance(content, str):
-        return " ".join(line.strip() for line in content.splitlines() if line.strip()) or None
+        return _collapse_output_lines(content)
     if isinstance(content, dict):
         response_text = str(content.get("response") or "").strip()
         if response_text:
-            return " ".join(line.strip() for line in response_text.splitlines() if line.strip()) or None
-    derived_text = _structured_prompt_content_to_text(content)
-    return " ".join(line.strip() for line in derived_text.splitlines() if line.strip()) or None
-
-
-def _extract_output_preview_from_json(file_path: Path, max_chars: int = 160) -> str | None:
-    return _extract_output_preview_from_json_payload(_load_prompt_json(file_path), max_chars=max_chars)
+            return _collapse_output_lines(response_text)
+    return _collapse_output_lines(_structured_prompt_content_to_text(content))
 
 
 def _extract_selected_expression_pairs(payload: Dict[str, Any]) -> Optional[List[SelectedExpressionPair]]:
@@ -1524,9 +1573,7 @@ def _extract_output_preview_from_json_payload(payload: dict[str, Any], max_chars
     normalized_output = _extract_output_text_from_json_payload(payload)
     if not normalized_output:
         return None
-    if len(normalized_output) <= max_chars:
-        return normalized_output
-    return f"{normalized_output[:max_chars].rstrip()}..."
+    return _clip_preview_text(normalized_output, max_chars)
 
 
 def _extract_output_preview(file_path: Path, max_chars: int = 160) -> str | None:
@@ -1535,10 +1582,7 @@ def _extract_output_preview(file_path: Path, max_chars: int = 160) -> str | None
     normalized_output = _extract_output_text(file_path)
     if not normalized_output:
         return None
-
-    if len(normalized_output) <= max_chars:
-        return normalized_output
-    return f"{normalized_output[:max_chars].rstrip()}..."
+    return _clip_preview_text(normalized_output, max_chars)
 
 
 def _extract_action_names_from_tool_calls(raw_tool_calls: Any) -> list[str]:
@@ -1562,12 +1606,6 @@ def _extract_action_names_from_tool_calls(raw_tool_calls: Any) -> list[str]:
         if action_name:
             action_names.append(action_name)
     return action_names
-
-
-def _extract_action_preview_from_json(file_path: Path, max_actions: int = 4) -> str | None:
-    """从 prompt JSON 预览中提取动作摘要。"""
-
-    return _extract_action_preview_from_json_payload(_load_prompt_json(file_path), max_actions=max_actions)
 
 
 def _extract_action_preview_from_json_payload(payload: dict[str, Any], max_actions: int = 4) -> str | None:
@@ -1642,6 +1680,11 @@ def _cached_jargon_learning_update_info(
     except HTTPException:
         return "", ""
     return _extract_jargon_learning_update_info(_load_prompt_json(json_file_path))
+
+
+def _prompt_record_recency_key(item: Dict[str, Any]) -> tuple[float, int]:
+    timestamp = item.get("timestamp")
+    return (float(item["modified_at"]), int(timestamp) if isinstance(timestamp, int) else 0)
 
 
 def _group_jargon_learning_update_records(records: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
@@ -1726,34 +1769,29 @@ def _group_jargon_learning_update_records(records: list[Dict[str, Any]]) -> list
     for group_key in list(pending_groups):
         flush_group(group_key)
 
-    grouped_records.sort(
-        key=lambda item: (
-            float(item["modified_at"]),
-            int(item["timestamp"]) if isinstance(item.get("timestamp"), int) else 0,
-        ),
-        reverse=True,
-    )
+    grouped_records.sort(key=_prompt_record_recency_key, reverse=True)
     return grouped_records
 
 
 def _matches_prompt_file_search(item: ReasoningPromptFile, normalized_search: str) -> bool:
     """判断推理过程条目是否匹配搜索词。"""
 
-    if (
-        normalized_search in item.stage.casefold()
-        or normalized_search in item.session_id.casefold()
-        or normalized_search in (item.session_display_name or "").casefold()
-        or normalized_search in (item.resolved_session_id or "").casefold()
-        or normalized_search in (item.output_preview or "").casefold()
-        or normalized_search in (item.action_preview or "").casefold()
-        or normalized_search in (item.display_title or "").casefold()
-        or normalized_search in (item.model_name or "").casefold()
-        or normalized_search in (str(item.duration_ms) if item.duration_ms is not None else "")
-        or normalized_search in (str(item.prompt_tokens) if item.prompt_tokens is not None else "")
-        or normalized_search in (str(item.completion_tokens) if item.completion_tokens is not None else "")
-        or normalized_search in (str(item.total_tokens) if item.total_tokens is not None else "")
-        or normalized_search in item.stem.casefold()
-    ):
+    searchable = (
+        item.stage.casefold(),
+        item.session_id.casefold(),
+        (item.session_display_name or "").casefold(),
+        (item.resolved_session_id or "").casefold(),
+        (item.output_preview or "").casefold(),
+        (item.action_preview or "").casefold(),
+        (item.display_title or "").casefold(),
+        (item.model_name or "").casefold(),
+        str(item.duration_ms) if item.duration_ms is not None else "",
+        str(item.prompt_tokens) if item.prompt_tokens is not None else "",
+        str(item.completion_tokens) if item.completion_tokens is not None else "",
+        str(item.total_tokens) if item.total_tokens is not None else "",
+        item.stem.casefold(),
+    )
+    if any(normalized_search in value for value in searchable):
         return True
 
     relative_path = item.json_path or item.text_path
@@ -1966,13 +2004,7 @@ def _collect_prompt_file_records_for_session(
                 record["json_path"] = _relative_posix_path(file_path)
 
     items = list(records.values())
-    items.sort(
-        key=lambda item: (
-            float(item["modified_at"]),
-            int(item["timestamp"]) if isinstance(item.get("timestamp"), int) else 0,
-        ),
-        reverse=True,
-    )
+    items.sort(key=_prompt_record_recency_key, reverse=True)
     return _group_jargon_learning_update_records(items) if stage == "jargon_learning_update" else items
 
 
@@ -1990,13 +2022,7 @@ def _collect_prompt_file_records(
         for session_name in session_names:
             items.extend(_collect_prompt_file_records_for_session(storage_name, session_name, session_info_map))
 
-    items.sort(
-        key=lambda item: (
-            float(item["modified_at"]),
-            int(item["timestamp"]) if isinstance(item.get("timestamp"), int) else 0,
-        ),
-        reverse=True,
-    )
+    items.sort(key=_prompt_record_recency_key, reverse=True)
     return items
 
 
@@ -2134,15 +2160,23 @@ def _cached_stage_prompt_file_record(
     )
 
 
+def _record_version_paths(record: Dict[str, Any]) -> List[str]:
+    paths = [str(record[key]) for key in ("json_path", "text_path", "html_path") if record.get(key)]
+    related_paths = record.get("related_json_paths")
+    if isinstance(related_paths, list):
+        paths.extend(str(path) for path in related_paths if path and str(path) not in paths)
+    return paths
+
+
 def _hydrate_replyer_prompt_file_record(
     record: Dict[str, Any], *, include_previews: bool,
 ) -> ReasoningPromptFile:
-    paths = [str(record[key]) for key in ("json_path", "text_path", "html_path") if record.get(key)]
-    cached = _cached_replyer_prompt_file_record(
-        str(PROMPT_LOG_ROOT), _freeze_record_fields(record), _prompt_file_versions(paths), include_previews,
+    return _cached_replyer_prompt_file_record(
+        str(PROMPT_LOG_ROOT),
+        _freeze_record_fields(record),
+        _prompt_file_versions(_record_version_paths(record)),
+        include_previews,
     )
-    # 调用方拿到自己的模型对象，不能通过修改列表项污染后续请求的缓存。
-    return cached.model_copy(deep=True)
 
 
 def _hydrate_cached_stage_prompt_file_record(
@@ -2152,19 +2186,39 @@ def _hydrate_cached_stage_prompt_file_record(
     include_action_preview: bool,
     include_output_preview: bool,
 ) -> ReasoningPromptFile:
-    paths = [str(record[key]) for key in ("json_path", "text_path", "html_path") if record.get(key)]
-    related_paths = record.get("related_json_paths")
-    if isinstance(related_paths, list):
-        paths.extend(str(p) for p in related_paths if p and str(p) not in paths)
-    cached = _cached_stage_prompt_file_record(
+    return _cached_stage_prompt_file_record(
         str(PROMPT_LOG_ROOT),
         _freeze_record_fields(record),
-        _prompt_file_versions(paths),
+        _prompt_file_versions(_record_version_paths(record)),
         include_previews,
         include_action_preview,
         include_output_preview,
     )
-    return cached.model_copy(deep=True)
+
+
+def _prompt_file_for_record(
+    record: Dict[str, Any],
+    *,
+    include_previews: bool = True,
+    include_action_preview: bool = False,
+    include_output_preview: bool = False,
+) -> ReasoningPromptFile:
+    if record.get("stage") in NORMAL_REPLY_STAGES:
+        return _hydrate_replyer_prompt_file_record(
+            record, include_previews=include_previews or include_output_preview,
+        )
+    return _hydrate_cached_stage_prompt_file_record(
+        record,
+        include_previews=include_previews,
+        include_action_preview=include_action_preview,
+        include_output_preview=include_output_preview,
+    )
+
+
+def _isolate_prompt_files(items: list[ReasoningPromptFile]) -> list[ReasoningPromptFile]:
+    """调用方拿到自己的模型对象，不能通过修改列表项污染后续请求的缓存。"""
+
+    return [item.model_copy(deep=True) for item in items]
 
 
 def _hydrate_prompt_file_records(
@@ -2174,21 +2228,21 @@ def _hydrate_prompt_file_records(
     include_action_preview: bool = False,
     include_output_preview: bool = False,
 ) -> list[ReasoningPromptFile]:
-    items: List[ReasoningPromptFile] = []
-    for record in records:
-        if record.get("stage") in NORMAL_REPLY_STAGES:
-            item = _hydrate_replyer_prompt_file_record(
-                record, include_previews=include_previews or include_output_preview,
-            )
-        else:
-            item = _hydrate_cached_stage_prompt_file_record(
-                record,
-                include_previews=include_previews,
-                include_action_preview=include_action_preview,
-                include_output_preview=include_output_preview,
-            )
-        items.append(item)
-    return items
+    return _isolate_prompt_files([
+        _prompt_file_for_record(
+            record,
+            include_previews=include_previews,
+            include_action_preview=include_action_preview,
+            include_output_preview=include_output_preview,
+        )
+        for record in records
+    ])
+
+
+def _reasoning_page_start(page: int, page_size: int, target_index: int) -> tuple[int, int]:
+    if target_index >= 0:
+        page = target_index // page_size + 1
+    return (page - 1) * page_size, page
 
 
 def _deduplicate_replyer_prompt_records(items: list[ReasoningPromptFile]) -> list[ReasoningPromptFile]:
@@ -2310,8 +2364,17 @@ def list_reasoning_prompt_files(
     session_info_map = {item.name: item for item in session_infos}
     records = _collect_prompt_file_records(selected_stage, selected_session, session_info_map)
 
-    if normalized_action or normalized_search:
-        items = _hydrate_prompt_file_records(records, include_previews=True)
+    if normalized_action or normalized_search or selected_stage == "replyer":
+        # 筛选和去重只读缓存对象；深拷贝留到分页之后，避免整目录 model_copy。
+        preview_all = bool(normalized_action or normalized_search)
+        items = [
+            _prompt_file_for_record(
+                record,
+                include_previews=preview_all,
+                include_output_preview=not preview_all,
+            )
+            for record in records
+        ]
         if normalized_action:
             items = [item for item in items if _matches_prompt_file_action(item, normalized_action)]
         if normalized_search:
@@ -2319,30 +2382,14 @@ def list_reasoning_prompt_files(
         if selected_stage == "replyer":
             items = _deduplicate_replyer_prompt_records(items)
         total = len(items)
+        target_index = -1
         if normalized_target_stem:
             target_index = next((index for index, item in enumerate(items) if item.stem == normalized_target_stem), -1)
-            if target_index >= 0:
-                page = target_index // page_size + 1
-        start = (page - 1) * page_size
-        end = start + page_size
-        items = items[start:end]
-    elif selected_stage == "replyer":
-        items = _hydrate_prompt_file_records(
-            records,
-            include_previews=False,
-            include_output_preview=True,
-        )
-        items = _deduplicate_replyer_prompt_records(items)
-        total = len(items)
-        if normalized_target_stem:
-            target_index = next((index for index, item in enumerate(items) if item.stem == normalized_target_stem), -1)
-            if target_index >= 0:
-                page = target_index // page_size + 1
-        start = (page - 1) * page_size
-        end = start + page_size
-        items = items[start:end]
+        start, page = _reasoning_page_start(page, page_size, target_index)
+        items = _isolate_prompt_files(items[start:start + page_size])
     else:
         total = len(records)
+        target_index = -1
         if normalized_target_stem:
             target_index = next(
                 (
@@ -2352,12 +2399,9 @@ def list_reasoning_prompt_files(
                 ),
                 -1,
             )
-            if target_index >= 0:
-                page = target_index // page_size + 1
-        start = (page - 1) * page_size
-        end = start + page_size
+        start, page = _reasoning_page_start(page, page_size, target_index)
         items = _hydrate_prompt_file_records(
-            records[start:end],
+            records[start:start + page_size],
             include_previews=False,
             include_action_preview=True,
             include_output_preview=True,
@@ -2376,28 +2420,48 @@ def list_reasoning_prompt_files(
     )
 
 
+def _window_stems(stems_desc: tuple[int, ...], low: int, high: int) -> list[int]:
+    """在降序时间戳上二分取出闭区间，按从早到晚返回。"""
+
+    if not stems_desc or low > high:
+        return []
+    ascending = stems_desc[::-1]
+    left = bisect.bisect_left(ascending, low)
+    right = bisect.bisect_right(ascending, high)
+    return list(ascending[left:right])
+
+
+@lru_cache(maxsize=8192)
+def _cached_tool_call_ids(file_path_str: str, mtime_ns: int, size: int) -> frozenset[str]:
+    del mtime_ns, size
+    with Path(file_path_str).open("r", encoding="utf-8", errors="replace") as file:
+        head = file.read(TOOL_CALL_RECORD_HEAD_SIZE)
+    return frozenset(TOOL_CALL_ID_HEAD_PATTERN.findall(head))
+
+
+def _tool_call_ids_in_head(file_path: Path) -> frozenset[str]:
+    try:
+        file_stat = file_path.stat()
+        return _cached_tool_call_ids(str(file_path), file_stat.st_mtime_ns, file_stat.st_size)
+    except OSError:
+        return frozenset()
+
+
 def _find_tool_call_record_stem(session_dir: Path, source_timestamp: int, pending_call_ids: set[str]) -> dict[str, str]:
     """在某个类型的会话目录里，按调用 ID 查找工具自己的推理记录。"""
 
     # 工具是在发起它的那次请求结束之后才执行的，记录文件名（毫秒时间戳）一定更晚；只看时间窗口内的文件
-    candidate_files = sorted(
-        (
-            file_path
-            for file_path in session_dir.glob("*.json")
-            if file_path.stem.isdigit()
-            and source_timestamp <= int(file_path.stem) <= source_timestamp + TOOL_CALL_RECORD_WINDOW_MS
-        ),
-        key=lambda file_path: int(file_path.stem),
-    )
-
     found: dict[str, str] = {}
-    for file_path in candidate_files:
+    for stem in _window_stems(
+        _numeric_json_stems(session_dir),
+        source_timestamp,
+        source_timestamp + TOOL_CALL_RECORD_WINDOW_MS,
+    ):
         # 调用 ID 写在 JSON 开头的 request.selection_reason 里，读文件头即可
-        with file_path.open("r", encoding="utf-8", errors="replace") as file:
-            head = file.read(TOOL_CALL_RECORD_HEAD_SIZE)
+        call_ids = _tool_call_ids_in_head(session_dir / f"{stem}.json")
         for call_id in pending_call_ids - found.keys():
-            if re.search(rf"ID[:：]\s*{re.escape(call_id)}(?![\w-])", head):
-                found[call_id] = file_path.stem
+            if call_id in call_ids:
+                found[call_id] = str(stem)
         if len(found) == len(pending_call_ids):
             break
     return found
@@ -2453,21 +2517,16 @@ def _find_tool_call_source_stem(session_dir: Path, tool_timestamp: int, call_id:
     """在某个类型的会话目录里，查找输出了指定工具调用的那条推理记录。"""
 
     # 发起调用的请求一定早于工具自己的记录；从最近的往前找
-    candidate_files = sorted(
-        (
-            file_path
-            for file_path in session_dir.glob("*.json")
-            if file_path.stem.isdigit()
-            and tool_timestamp - TOOL_CALL_RECORD_WINDOW_MS <= int(file_path.stem) <= tool_timestamp
-        ),
-        key=lambda file_path: int(file_path.stem),
-        reverse=True,
+    candidates = _window_stems(
+        _numeric_json_stems(session_dir),
+        tool_timestamp - TOOL_CALL_RECORD_WINDOW_MS,
+        tool_timestamp,
     )
-
-    for file_path in candidate_files[:TOOL_CALL_SOURCE_MAX_CANDIDATES]:
+    for stem in reversed(candidates[-TOOL_CALL_SOURCE_MAX_CANDIDATES:]):
         # 调用 ID 也会出现在后续请求的历史上下文里，必须确认它在这条记录的输出中
+        file_path = session_dir / f"{stem}.json"
         if _payload_outputs_tool_call(_load_prompt_json(file_path), call_id):
-            return file_path.stem
+            return str(stem)
     return None
 
 

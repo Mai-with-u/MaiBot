@@ -8,6 +8,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { getConfigWidgets, invokeConfigWidget } from '@/lib/plugin-api/config'
+import { unifiedWsClient } from '@/lib/unified-ws'
 import { cn } from '@/lib/utils'
 
 /** 运行时数据独立于配置草稿；离开页面后不保留登录二维码。 */
@@ -16,6 +17,9 @@ export function ConfigWidgetsPanel({ pluginId }: { pluginId: string }) {
   const queryKey = ['plugin-config-widgets', pluginId] as const
   const [open, setOpen] = useState(true)
   const [now, setNow] = useState(Date.now)
+  const [wsConnected, setWsConnected] = useState(
+    () => unifiedWsClient.getStatus() === 'connected'
+  )
   const action = useMutation({
     mutationFn: (actionId: string) => invokeConfigWidget(pluginId, actionId),
     retry: false,
@@ -33,7 +37,8 @@ export function ConfigWidgetsPanel({ pluginId }: { pluginId: string }) {
     queryKey,
     queryFn: ({ signal }) => getConfigWidgets(pluginId, signal),
     enabled: !action.isPending,
-    refetchInterval: 2000,
+    // plugin_runtime 只通知插件状态变化，不带控件快照。连上后放宽到 15s，断线仍 2s 兜底。
+    refetchInterval: wsConnected ? 15_000 : 2_000,
     refetchIntervalInBackground: false,
     gcTime: 0,
     staleTime: 0,
@@ -43,6 +48,23 @@ export function ConfigWidgetsPanel({ pluginId }: { pluginId: string }) {
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [])
+  useEffect(() => {
+    const stopStatus = unifiedWsClient.onConnectionChange(setWsConnected)
+    const stopEvents = unifiedWsClient.addEventListener((message) => {
+      if (message.domain === 'plugin_runtime' && message.topic === 'main') {
+        void queryClient.invalidateQueries({ queryKey: ['plugin-config-widgets', pluginId] })
+      }
+    })
+    // 插件列表页已经订阅同一 topic。再订一次只为补上控件面板更早挂载的窗口。
+    // 不退订：unsubscribe 会拆掉这条连接上列表仍在使用的 plugin_runtime/main。
+    void unifiedWsClient.subscribe('plugin_runtime', 'main').catch((error: unknown) => {
+      console.error('订阅插件运行状态失败:', error)
+    })
+    return () => {
+      stopStatus()
+      stopEvents()
+    }
+  }, [pluginId, queryClient])
   const error = action.error ?? snapshot.error
   const visibleWidgets = snapshot.isError
     ? []

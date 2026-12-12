@@ -5,6 +5,7 @@ from packaging.version import Version
 
 import hashlib
 import pytest
+import subprocess
 import sys
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -186,3 +187,169 @@ def test_publish_run_completed_all_steps_requires_pet_clients_for_stable(tmp_pat
         assert cli._publish_run_completed_all_steps(tmp_path, "Mai-with-u/MaiBot", 1, is_prerelease=False) is False
     with patch.object(cli, "_gh_json", return_value=full_jobs):
         assert cli._publish_run_completed_all_steps(tmp_path, "Mai-with-u/MaiBot", 1, is_prerelease=False) is True
+
+
+def test_release_pr_requires_both_commit_statuses(tmp_path: Path) -> None:
+    import release_cli as cli
+
+    statuses = [{"context": "Release validation", "state": "success"}]
+    with patch.object(cli, "_gh_json", return_value={"statuses": statuses}):
+        assert cli._unmet_release_checks(tmp_path, "Mai-with-u/MaiBot", "abc") == {"Dependency Review": "missing"}
+        statuses.append({"context": "Dependency Review", "state": "failure"})
+        assert cli._unmet_release_checks(tmp_path, "Mai-with-u/MaiBot", "abc") == {"Dependency Review": "failure"}
+        statuses[-1]["state"] = "success"
+        assert cli._unmet_release_checks(tmp_path, "Mai-with-u/MaiBot", "abc") == {}
+
+
+def _git_test(repo: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _init_test_repo(repo: Path) -> str:
+    _git_test(repo, "init", "-b", "main")
+    _git_test(repo, "config", "user.name", "Release Test")
+    _git_test(repo, "config", "user.email", "release-test@example.com")
+    _git_test(repo, "config", "commit.gpgsign", "false")
+    (repo / "pyproject.toml").write_text('version = "1.4.9"\n', encoding="utf-8")
+    (repo / "requirements.txt").write_text("maibot-dashboard==1.10.9\n", encoding="utf-8")
+    (repo / "app.py").write_text("print('v1.4.9')\n", encoding="utf-8")
+    _git_test(repo, "add", ".")
+    _git_test(repo, "commit", "-m", "chore: base v1.4.9")
+    return _git_test(repo, "rev-parse", "HEAD")
+
+
+def test_release_pr_matches_dev_direct_linear_mode(tmp_path: Path) -> None:
+    import release_cli as cli
+
+    main_head = _init_test_repo(tmp_path)
+    _git_test(tmp_path, "checkout", "-b", "dev")
+    (tmp_path / "pyproject.toml").write_text('version = "1.4.10"\n', encoding="utf-8")
+    (tmp_path / "app.py").write_text("print('v1.4.10')\n", encoding="utf-8")
+    _git_test(tmp_path, "add", ".")
+    _git_test(tmp_path, "commit", "-m", "feat: v1.4.10")
+    dev_head = _git_test(tmp_path, "rev-parse", "HEAD")
+
+    assert cli._release_pr_matches_dev(tmp_path, dev_head, dev_head, main_head) is True
+
+    _git_test(tmp_path, "checkout", "-b", "release/1.4.10", dev_head)
+    (tmp_path / "pyproject.toml").write_text('version = "1.4.10"\n# stable\n', encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("maibot-dashboard==1.10.10\n", encoding="utf-8")
+    _git_test(tmp_path, "add", "pyproject.toml", "requirements.txt")
+    _git_test(tmp_path, "commit", "-m", "chore: stable deps")
+    dep_head = _git_test(tmp_path, "rev-parse", "HEAD")
+    assert cli._release_pr_matches_dev(tmp_path, dep_head, dev_head, main_head) is True
+
+    (tmp_path / "app.py").write_text("print('hotfix')\n", encoding="utf-8")
+    _git_test(tmp_path, "checkout", "-b", "release/1.4.10-extra", dev_head)
+    _git_test(tmp_path, "add", "app.py")
+    _git_test(tmp_path, "commit", "-m", "fix: extra change")
+    extra_head = _git_test(tmp_path, "rev-parse", "HEAD")
+    assert cli._release_pr_matches_dev(tmp_path, extra_head, dev_head, main_head) is False
+
+
+def test_release_pr_matches_dev_diverged_squash_snapshot_mode(tmp_path: Path) -> None:
+    import release_cli as cli
+
+    base_sha = _init_test_repo(tmp_path)
+
+    # main 推进了 Squash 提交（不在 dev 历史内）
+    _git_test(tmp_path, "checkout", "main")
+    (tmp_path / "requirements.txt").write_text("maibot-dashboard==1.10.10\n", encoding="utf-8")
+    _git_test(tmp_path, "add", "requirements.txt")
+    _git_test(tmp_path, "commit", "-m", "feat: 发布 1.4.10 (#2601)")
+    main_head = _git_test(tmp_path, "rev-parse", "HEAD")
+
+    # dev 从更早的 base 分出并推进到 1.4.11
+    _git_test(tmp_path, "checkout", "-b", "dev", base_sha)
+    (tmp_path / "pyproject.toml").write_text('version = "1.4.11"\n', encoding="utf-8")
+    (tmp_path / "app.py").write_text("print('v1.4.11')\n", encoding="utf-8")
+    _git_test(tmp_path, "add", ".")
+    _git_test(tmp_path, "commit", "-m", "chore(release): 准备发布 v1.4.11")
+    dev_head = _git_test(tmp_path, "rev-parse", "HEAD")
+    dev_tree = _git_test(tmp_path, "rev-parse", f"{dev_head}^{{tree}}")
+
+    # 1. 直接基于 dev 分出的旧式发布分支必须被拒绝
+    assert cli._release_pr_matches_dev(tmp_path, dev_head, dev_head, main_head) is False
+
+    # 2. 基于 main_head 的线性快照提交 + 单个依赖锁定提交应通过
+    snapshot_sha = _git_test(
+        tmp_path,
+        "commit-tree",
+        dev_tree,
+        "-p",
+        main_head,
+        "-m",
+        f"chore(release): sync\n\nSource-Commit: {dev_head}",
+    )
+    assert cli._release_pr_matches_dev(tmp_path, snapshot_sha, dev_head, main_head) is True
+
+    _git_test(tmp_path, "checkout", "-b", "release/1.4.11", snapshot_sha)
+    (tmp_path / "pyproject.toml").write_text('version = "1.4.11"\n# stable\n', encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("maibot-dashboard==1.10.11\n", encoding="utf-8")
+    _git_test(tmp_path, "add", "pyproject.toml", "requirements.txt")
+    _git_test(tmp_path, "commit", "-m", "chore: stable deps")
+    dep_head = _git_test(tmp_path, "rev-parse", "HEAD")
+    assert cli._release_pr_matches_dev(tmp_path, dep_head, dev_head, main_head) is True
+
+    # 3. 夹带额外文件修改应被拒绝
+    _git_test(tmp_path, "checkout", "-b", "release/1.4.11-extra", snapshot_sha)
+    (tmp_path / "app.py").write_text("print('sneaky')\n", encoding="utf-8")
+    _git_test(tmp_path, "add", "app.py")
+    _git_test(tmp_path, "commit", "-m", "fix: sneaky")
+    extra_head = _git_test(tmp_path, "rev-parse", "HEAD")
+    assert cli._release_pr_matches_dev(tmp_path, extra_head, dev_head, main_head) is False
+
+    # 4. 错误的 Source-Commit SHA 应被拒绝
+    wrong_trailer_sha = _git_test(
+        tmp_path,
+        "commit-tree",
+        dev_tree,
+        "-p",
+        main_head,
+        "-m",
+        f"chore(release): sync\n\nSource-Commit: {base_sha}",
+    )
+    assert cli._release_pr_matches_dev(tmp_path, wrong_trailer_sha, dev_head, main_head) is False
+
+    # 5. 与 dev tree 不一致的快照应被拒绝
+    main_tree = _git_test(tmp_path, "rev-parse", f"{main_head}^{{tree}}")
+    wrong_tree_sha = _git_test(
+        tmp_path,
+        "commit-tree",
+        main_tree,
+        "-p",
+        main_head,
+        "-m",
+        f"chore(release): sync\n\nSource-Commit: {dev_head}",
+    )
+    assert cli._release_pr_matches_dev(tmp_path, wrong_tree_sha, dev_head, main_head) is False
+
+    # 6. Merge commit（两个父提交）应被拒绝
+    merge_sha = _git_test(
+        tmp_path,
+        "commit-tree",
+        dev_tree,
+        "-p",
+        main_head,
+        "-p",
+        dev_head,
+        "-m",
+        f"Merge dev\n\nSource-Commit: {dev_head}",
+    )
+    assert cli._release_pr_matches_dev(tmp_path, merge_sha, dev_head, main_head) is False
+
+    # 7. 若 main 继续前进了，旧 snapshot 应被拒绝
+    _git_test(tmp_path, "checkout", "main")
+    (tmp_path / "hotfix.py").write_text("print('hotfix')\n", encoding="utf-8")
+    _git_test(tmp_path, "add", "hotfix.py")
+    _git_test(tmp_path, "commit", "-m", "fix: hotfix on main")
+    newer_main_head = _git_test(tmp_path, "rev-parse", "HEAD")
+    assert cli._release_pr_matches_dev(tmp_path, snapshot_sha, dev_head, newer_main_head) is False
+    assert cli._release_pr_matches_dev(tmp_path, dep_head, dev_head, newer_main_head) is False

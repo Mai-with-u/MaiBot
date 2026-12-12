@@ -48,6 +48,26 @@ def normalize_openai_base_url(base_url: str) -> str:
     return base_url.rstrip("/")
 
 
+def normalize_openai_relative_endpoint(raw_path: Any, *, param_name: str) -> str:
+    """校验并规范化 OpenAI 兼容客户端使用的相对接口路径。"""
+    if not isinstance(raw_path, str):
+        raise ValueError(f"{param_name} 必须是非空相对路径字符串")
+    path = raw_path.strip()
+    if not path:
+        raise ValueError(f"{param_name} 必须是非空相对路径字符串")
+    if "://" in path or path.startswith("//"):
+        raise ValueError(f"{param_name} 只能填写相对路径，不能包含协议或主机地址")
+    if "?" in path or "#" in path or "\\" in path or any(ch.isspace() or ord(ch) < 32 for ch in path):
+        raise ValueError(f"{param_name} 不能包含查询参数、片段或空白字符")
+    stripped = path.lstrip("/")
+    if not stripped:
+        raise ValueError(f"{param_name} 必须是非空相对路径字符串")
+    normalized = f"/{stripped}"
+    if any(segment == ".." for segment in normalized.split("/")):
+        raise ValueError(f"{param_name} 不能包含 .. 路径片段")
+    return normalized
+
+
 def validate_image_embedding_transport(base_url: str) -> None:
     """图片二进制只通过 HTTPS，或本机与内网私网 HTTP 地址发送。
 

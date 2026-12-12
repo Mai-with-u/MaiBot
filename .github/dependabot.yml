@@ -4,6 +4,8 @@ updates:
   - package-ecosystem: docker
     directory: /
     target-branch: dev
+    cooldown:
+      default-days: 7
     schedule:
       interval: monthly
     commit-message:
@@ -22,8 +24,12 @@ updates:
 
   # Keep GitHub Actions workflows up to date.
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/setup-dashboard
     target-branch: dev
+    cooldown:
+      default-days: 7
     schedule:
       interval: monthly
     commit-message:
@@ -38,6 +44,8 @@ updates:
   - package-ecosystem: pip
     directory: /
     target-branch: dev
+    cooldown:
+      default-days: 7
     schedule:
       interval: monthly
     commit-message:
@@ -56,6 +64,8 @@ updates:
   - package-ecosystem: bun
     directory: /dashboard
     target-branch: dev
+    cooldown:
+      default-days: 7
     schedule:
       interval: monthly
     commit-message:
@@ -70,6 +80,8 @@ updates:
   - package-ecosystem: npm
     directory: /pet-clients/desktop
     target-branch: dev
+    cooldown:
+      default-days: 7
     schedule:
       interval: monthly
     commit-message:
@@ -83,6 +95,8 @@ updates:
   - package-ecosystem: cargo
     directory: /pet-clients/desktop/src-tauri
     target-branch: dev
+    cooldown:
+      default-days: 7
     schedule:
       interval: monthly
     commit-message:
@@ -97,6 +111,8 @@ updates:
   - package-ecosystem: gradle
     directory: /pet-clients/android
     target-branch: dev
+    cooldown:
+      default-days: 7
     schedule:
       interval: monthly
     commit-message:

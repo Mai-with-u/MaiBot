@@ -1,13 +1,12 @@
 """群聊运行行为。所有配置在使用时读取，保持热重载。"""
 
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 from src.common.utils.utils_config import ChatConfigUtils
 from src.config.config import global_config
 from src.maisaka.scenes.base import ChatScene, DebounceMode, QuoteFrequency
 
 if TYPE_CHECKING:
-    from src.chat.message_receive.chat_manager import BotChatSession
     from src.chat.message_receive.message import SessionMessage
     from src.maisaka.runtime import MaisakaHeartFlowChatting
     from src.maisaka.memory.person_profile import PersonProfileCandidate
@@ -75,12 +74,6 @@ class GroupChatScene(ChatScene):
 
     def finish_debounce(self, runtime: "MaisakaHeartFlowChatting", message: "SessionMessage", reason: str) -> str:
         return reason
-
-    def history_target(self, session: "BotChatSession") -> Dict[str, str]:
-        group_id = session.group_id
-        if not group_id:
-            raise ValueError("群聊会话缺少 group_id")
-        return {"platform": session.platform, "group_id": group_id}
 
     def allows_focus(self, session_id: str) -> bool:
         return True

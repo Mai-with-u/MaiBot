@@ -6,6 +6,7 @@ import asyncio
 
 import pytest
 
+from src.plugin_runtime import integration
 from src.plugin_runtime.host.supervisor import PluginSupervisor
 from src.plugin_runtime.integration import PluginRuntimeManager
 
@@ -79,3 +80,80 @@ async def test_cancelled_group_start_cleans_all_groups(monkeypatch):
         await task
     for group in groups:
         group.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [RuntimeError("runner busy"), asyncio.CancelledError()])
+async def test_shutdown_reports_failed_group_and_retries_it(monkeypatch, failure):
+    manager = PluginRuntimeManager()
+    manager._started = True
+    builtin, third_party = _group("builtin"), _group("third_party")
+    manager._builtin_supervisor = cast(PluginSupervisor, builtin)
+    manager._third_party_supervisor = cast(PluginSupervisor, third_party)
+    builtin.stop.side_effect = [failure, None]
+    platform_io = SimpleNamespace(clear_inbound_dispatcher=Mock(), stop=AsyncMock())
+    monkeypatch.setattr(integration, "get_platform_io_manager", lambda: platform_io)
+    with pytest.raises(ExceptionGroup, match="builtin") as caught:
+        await manager.stop()
+    if isinstance(failure, asyncio.CancelledError):
+        assert isinstance(caught.value.exceptions[0].__cause__, asyncio.CancelledError)
+    else:
+        assert caught.value.exceptions[0] is failure
+    assert not manager.is_running
+    assert manager.supervisors == [builtin]
+    third_party.stop.assert_awaited_once()
+    platform_io.stop.assert_awaited_once()
+    await manager.stop()
+    assert not manager.supervisors
+    assert builtin.stop.await_count == 2
+    third_party.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_platform_stop_failure_reaches_host_and_is_retryable(monkeypatch):
+    manager = PluginRuntimeManager()
+    manager._started = True
+    plugin = _group("builtin")
+    manager._builtin_supervisor = cast(PluginSupervisor, plugin)
+    platform_io = SimpleNamespace(clear_inbound_dispatcher=Mock(), stop=AsyncMock(side_effect=[OSError("I/O"), None]))
+    monkeypatch.setattr(integration, "get_platform_io_manager", lambda: platform_io)
+    with pytest.raises(OSError, match="I/O"):
+        await manager.stop()
+    assert not manager.is_running
+    await manager.stop()
+    assert platform_io.stop.await_count == 2
+    plugin.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_installer_restart_never_spawns_a_new_group(monkeypatch):
+    manager = PluginRuntimeManager()
+    manager._started = True
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def drain():
+        entered.set()
+        await release.wait()
+
+    group = _group("builtin")
+    group.stop.side_effect = drain
+    manager._builtin_supervisor = cast(PluginSupervisor, group)
+    platform_io = SimpleNamespace(clear_inbound_dispatcher=Mock(), stop=AsyncMock())
+    monkeypatch.setattr(integration, "get_platform_io_manager", lambda: platform_io)
+    monkeypatch.setattr(manager, "_resolve_runtime_plugin_dirs", lambda: ([], []))
+    build = Mock()
+    monkeypatch.setattr(manager, "_build_supervisors", build)
+    monkeypatch.setattr(manager, "_start_supervisors", AsyncMock())
+    monkeypatch.setattr(manager, "_refresh_plugin_config_watch_subscriptions", AsyncMock())
+
+    async def install():
+        assert not await manager._restart_supervisors("release_install")
+
+    update = asyncio.create_task(manager.run_plugin_file_update(install))
+    await asyncio.wait_for(entered.wait(), 1.0)
+    shutdown = asyncio.create_task(manager.stop())
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(update, shutdown), 1.0)
+    build.assert_not_called()
+    group.stop.assert_awaited_once()

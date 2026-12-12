@@ -799,7 +799,10 @@ class PromptCLIVisualizer:
     ) -> dict[str, Any]:
         """构建 Prompt 预览 JSON，供 WebUI 稳定解析展示。"""
 
-        serialized_attempts = [cls._build_generation_attempt_payload(attempt) for attempt in generation_attempts]
+        serialized_attempts = [
+            cls._build_generation_attempt_payload(attempt, keep_base64=keep_base64)
+            for attempt in generation_attempts
+        ]
         normalized_metadata = cls._normalize_preview_metadata(metadata)
         attempt_token_metadata = cls._extract_token_metadata_from_attempts(serialized_attempts)
         for token_key, token_count in attempt_token_metadata.items():
@@ -827,13 +830,41 @@ class PromptCLIVisualizer:
         return payload
 
     @classmethod
-    def _build_generation_attempt_payload(cls, attempt: GenerationAttemptInput) -> dict[str, Any]:
+    def _build_generation_attempt_payload(
+        cls,
+        attempt: GenerationAttemptInput,
+        *,
+        keep_base64: bool = False,
+    ) -> dict[str, Any]:
         """把 Attempt DTO 或已有 v6 快照规范化为 JSON-safe 结构。"""
 
         if isinstance(attempt, Mapping):
-            sanitized_attempt = cls._sanitize_provider_response_value(dict(attempt), keep_base64=False)
+            raw_attempt = dict(attempt)
+            request_items = raw_attempt.pop("request_items", None)
+            output_items = raw_attempt.pop("output_items", None)
+            sanitized_attempt = cls._sanitize_provider_response_value(raw_attempt, keep_base64=False)
             if not isinstance(sanitized_attempt, dict):
                 raise TypeError("Generation Attempt 快照必须是字典")
+            if isinstance(request_items, Sequence) and not isinstance(request_items, (str, bytes, bytearray)):
+                sanitized_attempt["request_items"] = cls.build_structured_context_item_payload(
+                    request_items,
+                    keep_base64=keep_base64,
+                )
+            elif request_items is not None:
+                sanitized_attempt["request_items"] = cls._sanitize_provider_response_value(
+                    request_items,
+                    keep_base64=keep_base64,
+                )
+            if isinstance(output_items, Sequence) and not isinstance(output_items, (str, bytes, bytearray)):
+                sanitized_attempt["output_items"] = cls.build_structured_context_item_payload(
+                    output_items,
+                    keep_base64=keep_base64,
+                )
+            elif output_items is not None:
+                sanitized_attempt["output_items"] = cls._sanitize_provider_response_value(
+                    output_items,
+                    keep_base64=keep_base64,
+                )
             return sanitized_attempt
 
         from src.llm_models.request_snapshot import serialize_generation_attempt

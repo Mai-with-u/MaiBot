@@ -15,10 +15,7 @@ class WebSearchConfigError(WebSearchError):
 
 
 class WebServiceConfig(ConfigBase):
-    adapter: str = Field(
-        default="deepseek",
-        pattern=r"^(deepseek|tavily|stepsearch_mcp|anysearch|exa|firecrawl|plugin:[^/\s]+/\S(?:.*\S)?)$",
-    )
+    adapter: str = Field(default="deepseek")
     """服务协议类型，不需要配置模型列表。"""
 
     base_url: str = ""
@@ -43,14 +40,20 @@ class WebServiceConfig(ConfigBase):
     """StepSearch 搜索类别；留空不传递类别。"""
 
     def model_post_init(self, context: Any = None) -> None:
+        from .adapters.registry import get_web_adapter_spec, is_plugin_adapter
+
+        plugin_adapter = is_plugin_adapter(self.adapter)
+        spec = None if plugin_adapter else get_web_adapter_spec(self.adapter)
+        if not plugin_adapter and spec is None:
+            raise ValueError(f"不支持的联网适配器：{self.adapter}")
         if self.base_url:
             parts = urlsplit(self.base_url)
             if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
                 raise ValueError("联网服务 base_url 必须是无用户名和密码的 HTTP(S) 地址")
             if parts.query or parts.fragment:
                 raise ValueError("联网服务 base_url 不能包含查询参数或片段")
-        if self.adapter == "stepsearch_mcp" and (self.api_key or self.base_url):
-            raise ValueError("StepSearch MCP 请使用 server_ref，地址和密钥在 MCP 连接中配置")
+        if spec is not None and spec.validate_service_config is not None:
+            spec.validate_service_config(self)
         super().model_post_init(context)
 
 
@@ -84,17 +87,14 @@ def resolve_web_search_config(config: WebConfig, task: WebSearchTaskConfig) -> "
 
 def require_web_service(config: WebConfig, name: str) -> WebServiceConfig:
     """获取指定的联网服务并检查调用所需的配置。"""
+    from .adapters.registry import resolve_web_adapter_spec
+
     service = config.services.get(name)
     if service is None:
         raise WebSearchConfigError(f"web_search 引用了不存在的联网服务：{name}，请修正或取消该功能分配")
-    if service.adapter.startswith("plugin:"):
-        return service
-    if service.adapter == "stepsearch_mcp":
-        field, value = "server_ref", service.server_ref
-    else:
-        field, value = "api_key", service.api_key
-    if not value.strip():
-        raise WebSearchConfigError(f"联网服务 {name} 缺少 {field}")
+    spec = resolve_web_adapter_spec(service.adapter)
+    if spec.validate_runtime_credentials is not None:
+        spec.validate_runtime_credentials(name, service)
     return service
 
 

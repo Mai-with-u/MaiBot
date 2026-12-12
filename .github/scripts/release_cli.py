@@ -437,13 +437,15 @@ def _find_release_prs(repo_root: Path, repo_slug: str, version: Version, state: 
     return list(data or [])
 
 
-def _get_commit_status_state(repo_root: Path, repo_slug: str, sha: str, context_name: str) -> Optional[str]:
-    data = _gh_json(repo_root, "api", f"repos/{repo_slug}/commits/{sha}/status")
-    statuses = data.get("statuses", []) if isinstance(data, dict) else []
-    for item in statuses:
-        if isinstance(item, dict) and item.get("context") == context_name:
-            return str(item.get("state", ""))
-    return None
+def _unmet_release_checks(repo_root: Path, repo_slug: str, sha: str) -> Dict[str, str]:
+    """Return the required release PR statuses that are missing or have not passed."""
+    data = _gh_json(repo_root, "api", f"repos/{repo_slug}/commits/{sha}/status?per_page=100")
+    latest = {item["context"]: item["state"] for item in data["statuses"]}
+    return {
+        name: latest.get(name, "missing")
+        for name in ("Release validation", "Dependency Review")
+        if latest.get(name) != "success"
+    }
 
 
 def _get_github_release(repo_root: Path, repo_slug: str, tag: str) -> Optional[Dict[str, Any]]:
@@ -647,15 +649,52 @@ def _stage_prepare_dev(ctx: ReleaseContext, options: ReleaseOptions) -> str:
     return _git(ctx.repo_root, "rev-parse", "HEAD").stdout.strip()
 
 
-def _release_pr_matches_dev(repo_root: Path, pr_head_sha: str, dev_head: str) -> bool:
-    """判断发布分支 HEAD 是否直接基于当前 dev HEAD（允许仅含锁定依赖的单个提交）。"""
-    if pr_head_sha == dev_head:
-        return True
-    _git(repo_root, "fetch", "origin", pr_head_sha, check=False)
-    parent = _git(repo_root, "rev-parse", f"{pr_head_sha}^1", check=False)
-    if parent.returncode != 0 or parent.stdout.strip() != dev_head:
+def _commit_parents(repo_root: Path, sha: str) -> List[str]:
+    """读取提交的父提交列表，用于校验线性历史与基准提交。"""
+    res = _git(repo_root, "rev-list", "--parents", "-n", "1", sha, check=False)
+    if res.returncode != 0:
+        return []
+    parts = res.stdout.strip().split()
+    return parts[1:] if len(parts) > 1 else []
+
+
+def _release_pr_matches_dev(repo_root: Path, pr_head_sha: str, dev_head: str, main_head: str) -> bool:
+    """判断发布分支 HEAD 是否与当前 dev HEAD 严格一致（支持线性直切与基于 main 的线性快照提交）。"""
+    if _git(repo_root, "cat-file", "-e", f"{pr_head_sha}^{{commit}}", check=False).returncode != 0:
+        _git(repo_root, "fetch", "origin", pr_head_sha, check=False)
+        if _git(repo_root, "cat-file", "-e", f"{pr_head_sha}^{{commit}}", check=False).returncode != 0:
+            return False
+
+    dev_tree_res = _git(repo_root, "rev-parse", f"{dev_head}^{{tree}}", check=False)
+    if dev_tree_res.returncode != 0:
         return False
-    changed = _git(repo_root, "diff", "--name-only", dev_head, pr_head_sha, check=False).stdout.splitlines()
+    dev_tree = dev_tree_res.stdout.strip()
+    main_is_ancestor = _git(repo_root, "merge-base", "--is-ancestor", main_head, dev_head, check=False).returncode == 0
+
+    def _matches_dev_base(candidate_sha: str) -> bool:
+        if main_is_ancestor:
+            return candidate_sha == dev_head
+        if _commit_parents(repo_root, candidate_sha) != [main_head]:
+            return False
+        body_res = _git(repo_root, "log", "-1", "--format=%B", candidate_sha, check=False)
+        if body_res.returncode != 0:
+            return False
+        if f"Source-Commit: {dev_head}" not in {line.strip() for line in body_res.stdout.splitlines()}:
+            return False
+        cand_tree_res = _git(repo_root, "rev-parse", f"{candidate_sha}^{{tree}}", check=False)
+        return cand_tree_res.returncode == 0 and cand_tree_res.stdout.strip() == dev_tree
+
+    if _matches_dev_base(pr_head_sha):
+        return True
+
+    parents = _commit_parents(repo_root, pr_head_sha)
+    if len(parents) != 1 or not _matches_dev_base(parents[0]):
+        return False
+
+    diff_res = _git(repo_root, "diff", "--name-only", dev_head, pr_head_sha, check=False)
+    if diff_res.returncode != 0:
+        return False
+    changed = diff_res.stdout.splitlines()
     return all(line.strip() in ("pyproject.toml", "requirements.txt") for line in changed if line.strip())
 
 
@@ -666,11 +705,10 @@ def _stage_prepare_release_pr(ctx: ReleaseContext, options: ReleaseOptions, dev_
     if open_prs:
         pr = open_prs[0]
         pr_sha = str(pr.get("headRefOid", ""))
-        if _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head):
-            val_state = _get_commit_status_state(ctx.repo_root, ctx.repo_slug, pr_sha, "Release validation")
-            if val_state == "success":
+        if _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head, ctx.main_head):
+            if not _unmet_release_checks(ctx.repo_root, ctx.repo_slug, pr_sha):
                 print(
-                    f"[跳过] Release PR #{pr['number']} 已匹配当前 dev 且 Release validation 为绿灯: {pr['url']}",
+                    f"[跳过] Release PR #{pr['number']} 已匹配当前 dev 且两项发布检查均已通过: {pr['url']}",
                     flush=True,
                 )
                 return pr
@@ -721,13 +759,13 @@ def _stage_prepare_release_pr(ctx: ReleaseContext, options: ReleaseOptions, dev_
         raise RuntimeError(f"Prepare Main Release 已完成，但未找到 open 的 release/{version} -> main PR")
     pr = open_prs[0]
     pr_sha = str(pr["headRefOid"])
-    if not _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head):
+    if not _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head, ctx.main_head):
         raise RuntimeError(
             f"Release PR #{pr['number']} 的提交 ({pr_sha[:10]}) 与当前 dev ({dev_head[:10]}) 不匹配，拒绝自动合并"
         )
-    val_state = _get_commit_status_state(ctx.repo_root, ctx.repo_slug, pr_sha, "Release validation")
-    if val_state != "success":
-        raise RuntimeError(f"Release PR #{pr['number']} 的 Release validation 状态为 {val_state!r}，无法自动合并")
+    unmet = _unmet_release_checks(ctx.repo_root, ctx.repo_slug, pr_sha)
+    if unmet:
+        raise RuntimeError(f"Release PR #{pr['number']} 尚未通过发布检查：{unmet}")
     return pr
 
 
@@ -780,19 +818,17 @@ def _stage_merge_release_pr(ctx: ReleaseContext, pr: Dict[str, Any]) -> str:
 def _is_publish_run_for_version(run: Dict[str, Any], version: Version, merge_commit_sha: str) -> bool:
     """精确识别指定版本的正式/预发布 Publish MaiBot run（不匹配 validate-only 或子串版本）。"""
     title = str(run.get("display_title") or "")
+    if "(validate)" in title:
+        return False
     expected_titles = {
         f"Publish MaiBot {version} (publish)",
         f"Publish MaiBot release/{version} (publish)",
     }
     if title in expected_titles:
         return True
-    if run.get("event") == "pull_request" and run.get("head_branch") == f"release/{version}":
+    if run.get("event") == "push" and run.get("head_branch") == "main" and run.get("head_sha") == merge_commit_sha:
         return True
-    if (
-        run.get("event") == "workflow_dispatch"
-        and run.get("head_sha") == merge_commit_sha
-        and "(validate)" not in title
-    ):
+    if run.get("event") == "workflow_dispatch" and run.get("head_sha") == merge_commit_sha:
         return True
     return False
 
@@ -859,8 +895,8 @@ def _stage_publish_maibot(
 
     run_id: Optional[int] = None
     if just_merged:
-        # 刚 Squash 合并，等待 pull_request(closed) 拉起新的 Publish MaiBot（不隐藏快速失败，避免空等 90s）。
-        print("[等待] 等待合并触发 Publish MaiBot...", flush=True)
+        # 刚 Squash 合并到 main：等待 push(main) 自动拉起 Publish MaiBot（运行于 refs/heads/main，满足 maibot 环境保护规则）。
+        print("[等待] 等待 main 推送触发 Publish MaiBot...", flush=True)
         deadline = time.monotonic() + RUN_DISCOVERY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             runs = _list_workflow_runs(ctx.repo_root, ctx.repo_slug, "publish-maibot.yml", per_page=15)
@@ -870,8 +906,9 @@ def _stage_publish_maibot(
                     for r in runs
                     if isinstance(r.get("id"), int)
                     and int(r["id"]) not in known_before_merge
-                    and r.get("event") == "pull_request"
-                    and r.get("head_branch") == f"release/{version}"
+                    and r.get("event") == "push"
+                    and r.get("head_branch") == "main"
+                    and r.get("head_sha") == merge_commit_sha
                 ),
                 None,
             )
@@ -894,10 +931,9 @@ def _stage_publish_maibot(
                 and (
                     str(r.get("display_title") or "") in expected_active_titles
                     or (
-                        r.get("event") == "pull_request"
-                        and r.get("head_branch") == f"release/{version}"
-                        and isinstance(r.get("id"), int)
-                        and int(r["id"]) not in known_before_merge
+                        r.get("event") == "push"
+                        and r.get("head_branch") == "main"
+                        and r.get("head_sha") == merge_commit_sha
                     )
                 )
             ),

@@ -1,6 +1,6 @@
 """私聊运行行为，不读取群聊频率、门控或退避设置。"""
 
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 import time
 
 from src.common.utils.utils_config import ChatConfigUtils
@@ -8,7 +8,6 @@ from src.config.config import global_config
 from src.maisaka.scenes.base import ChatScene, DebounceMode, QuoteFrequency
 
 if TYPE_CHECKING:
-    from src.chat.message_receive.chat_manager import BotChatSession
     from src.chat.message_receive.message import SessionMessage
     from src.maisaka.runtime import MaisakaHeartFlowChatting
     from src.maisaka.memory.person_profile import PersonProfileCandidate
@@ -64,12 +63,6 @@ class PrivateChatScene(ChatScene):
             runtime._fixed_message_debouncer.finish(now=time.monotonic())
             return "私聊提及，立即结束防抖等待"
         return reason
-
-    def history_target(self, session: "BotChatSession") -> Dict[str, str]:
-        user_id = session.user_id
-        if not user_id:
-            raise ValueError("私聊会话缺少 user_id")
-        return {"platform": session.platform, "user_id": user_id}
 
     def allows_focus(self, session_id: str) -> bool:
         return (

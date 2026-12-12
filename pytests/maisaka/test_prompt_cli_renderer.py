@@ -4,12 +4,14 @@ from src.maisaka.display.prompt_cli_renderer import (
 )
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
+    ContextImagePart,
     ContextItemMeta,
     ContextTextPart,
     ReasoningItem,
     ReasoningRepresentation,
     UserMessageItem,
 )
+from src.llm_models.payload_content.context_snapshot import serialize_context_items_snapshot
 
 
 
@@ -205,3 +207,44 @@ def test_structured_prompt_omits_replay_secrets_and_large_base64() -> None:
     assert omitted_blob["size_bytes"] > PROVIDER_RESPONSE_BASE64_OMIT_THRESHOLD_BYTES
     assert len(omitted_blob["sha256"]) == 64
     assert stored_response["usage"]["total_tokens"] == 30
+
+
+def test_structured_preview_converts_attempt_images_to_image_reference(monkeypatch, tmp_path) -> None:
+    image_path = tmp_path / "attempt.png"
+    monkeypatch.setattr(
+        PromptCLIVisualizer,
+        "_build_image_file_link",
+        classmethod(lambda cls, image_format, image_base64: ("/api/webui/image/attempt.png", image_path)),
+    )
+    large_base64 = "A" * ((PROVIDER_RESPONSE_BASE64_OMIT_THRESHOLD_BYTES * 4 // 3) + 16)
+    image_item = UserMessageItem(
+        meta=ContextItemMeta.create(),
+        parts=(ContextImagePart(image_format="png", image_base64=large_base64),),
+    )
+
+    payload = PromptCLIVisualizer._build_structured_preview_payload(
+        [],
+        request_kind="replyer",
+        selection_reason="测试 attempt 图片引用",
+        tool_definitions=None,
+        output_title="输出结果",
+        output_items=(),
+        metadata=None,
+        generation_attempts=(
+            {
+                "attempt_id": "att-img",
+                "request_items": serialize_context_items_snapshot([image_item]),
+                "output_items": serialize_context_items_snapshot(
+                    [AssistantMessageItem(meta=ContextItemMeta.create(), parts=(ContextTextPart("收到"),))]
+                ),
+            },
+        ),
+        keep_base64=False,
+    )
+
+    part = payload["generation_attempts"][0]["request_items"][0]["parts"][0]
+    assert part["type"] == "image"
+    assert part["image_reference"]["base64_omitted"] is True
+    assert part["image_reference"]["image_available"] is True
+    assert part["image_reference"]["image_uri"] == "/api/webui/image/attempt.png"
+    assert payload["generation_attempts"][0]["output_items"][0]["item_type"] == "AssistantMessageItem"

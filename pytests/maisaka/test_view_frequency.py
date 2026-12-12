@@ -1,5 +1,6 @@
 """群聊连续思考、批次去重、定时与静默唤醒。"""
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Literal, Optional, Protocol, cast
 from unittest.mock import AsyncMock, Mock
@@ -13,6 +14,7 @@ from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import CycleEnd, CycleRuntimeState, MaisakaReasoningEngine, TurnStartContext
 from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
+from src.maisaka.scenes.group import scheduling
 from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 from src.maisaka.turn_trigger.gates import WaitTimeoutTrigger
 from src.maisaka.turn_trigger.view_frequency import mean_message_interval, predict_message_interval
@@ -30,8 +32,12 @@ def _group_scheduler(runtime: MaisakaHeartFlowChatting) -> GroupTurnScheduler:
     return scheduler
 
 
-def _session_message(message_id: str) -> SessionMessage:
-    return cast(SessionMessage, SimpleNamespace(message_id=message_id))
+def _session_message(message_id: str, timestamp: Optional[float] = None, user_id: str = "user") -> SessionMessage:
+    return cast(SessionMessage, SimpleNamespace(
+        message_id=message_id, platform="qq",
+        received_at=datetime.fromtimestamp(timestamp, timezone.utc) if timestamp is not None else None,
+        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id=user_id)),
+    ))
 
 
 def test_interval_uses_receive_order_and_two_context_means() -> None:
@@ -44,7 +50,9 @@ def test_interval_uses_receive_order_and_two_context_means() -> None:
 
 def make_scheduler() -> GroupTurnScheduler:
     runtime = SimpleNamespace(
-        message_cache=[SimpleNamespace(message_id="one", received_at=None)],
+        message_cache=[_session_message("one")],
+        _max_context_size=50,
+        _chat_history=[],
         _last_processed_index=0,
         log_prefix="test",
         chat_stream=SimpleNamespace(is_group_session=True),
@@ -68,6 +76,91 @@ def test_each_batch_is_sampled_once_and_new_batch_keeps_context(monkeypatch: pyt
     assert scheduler._evaluate_scene(2, 0.5).decision == "trigger"
     assert len(runtime.message_cache) == 2
     assert cast(Mock, runtime._fixed_message_debouncer.consume).call_count == 2
+
+
+def test_pending_window_reads_each_message_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = make_scheduler()
+    runtime = scheduler._runtime
+    runtime.message_cache.clear()
+    monkeypatch.setattr(scheduler, "_arm_silence_check", lambda: None)
+    monkeypatch.setattr("src.maisaka.turn_trigger.messages.get_online_bot_accounts", lambda platform: set())
+    monkeypatch.setattr(scheduling.random, "random", lambda: 0.9)
+    filtered = Mock(wraps=scheduling.filter_external_messages)
+    monkeypatch.setattr(scheduling, "filter_external_messages", filtered)
+
+    for i in range(1000):
+        runtime.message_cache.append(_session_message(str(i), 1000 + i))
+        assert scheduler._context_interval() == (1 if i else None)
+        assert not scheduler._evaluate_scene(i + 1, 0.01).should_trigger
+
+    assert sum(len(call.args[0]) for call in filtered.call_args_list) == 1000
+    assert cast(Mock, runtime._fixed_message_debouncer.consume).call_count == 1000
+
+
+def test_pending_times_follow_window_and_consumption(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = make_scheduler()
+    runtime = scheduler._runtime
+    monkeypatch.setattr("src.maisaka.turn_trigger.messages.get_online_bot_accounts", lambda platform: {"self"})
+    cast(_RuntimeOverrides, runtime)._max_context_size = 3
+    runtime._chat_history = [
+        Mock(source="user", count_in_context=True, received_at=datetime.fromtimestamp(1040, timezone.utc)),
+        Mock(source="user", count_in_context=False, received_at=datetime.fromtimestamp(1100, timezone.utc)),
+    ]
+    runtime.message_cache = [_session_message("done", 1500), _session_message("a", 1010)]
+    runtime._last_processed_index = 1
+    assert scheduler._context_interval() == 30
+
+    # 同时刻的两条消息都占用上下文窗口，截取后再对时间去重。
+    for i, ts in enumerate((1020, 1000, 1020)):
+        runtime.message_cache.append(_session_message(str(i), ts))
+    runtime.message_cache.append(_session_message("bot", 1600, "self"))
+    assert scheduler._context_interval() == 20
+    cast(_RuntimeOverrides, runtime)._max_context_size = 5
+    assert scheduler._context_interval() == pytest.approx(40 / 3)
+
+    del runtime.message_cache[:1]
+    runtime._last_processed_index = 0
+    assert scheduler._context_interval() == pytest.approx(40 / 3)
+    runtime._last_processed_index = len(runtime.message_cache)
+    assert scheduler._context_interval() is None
+    runtime.message_cache.append(_session_message("new", 1050))
+    assert scheduler._context_interval() == 10
+    runtime.message_cache = [_session_message("reset", 1060)]
+    runtime._last_processed_index = 0
+    assert scheduler._context_interval() == 20
+
+
+def test_pending_accounts_change_and_batch_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = make_scheduler()
+    runtime = scheduler._runtime
+    runtime.message_cache = [_session_message("user", 1000)]
+    online = {"bot"}
+    monkeypatch.setattr("src.maisaka.turn_trigger.messages.get_online_bot_accounts", lambda platform: set(online))
+    monkeypatch.setattr(scheduler, "_arm_silence_check", lambda: None)
+    draw = Mock(return_value=0.9)
+    monkeypatch.setattr(scheduling.random, "random", draw)
+
+    def evaluate() -> None:
+        scheduler._evaluate_scene(len(runtime.message_cache) - runtime._last_processed_index, 0.1)
+
+    evaluate()
+    runtime.message_cache.append(_session_message("bot", 1100, "bot"))
+    evaluate()
+    assert scheduler._context_interval() is None
+    draw.assert_called_once()
+    online.clear()
+    assert scheduler._context_interval() == 100
+    evaluate()
+    assert draw.call_count == 2
+    online.add("bot")
+    evaluate()
+    assert draw.call_count == 3
+    runtime.message_cache = [_session_message("user", 1200)]
+    evaluate()
+    assert draw.call_count == 3
+    runtime.message_cache = [_session_message("other", 1200)]
+    evaluate()
+    assert draw.call_count == 4
 
 
 @pytest.mark.asyncio

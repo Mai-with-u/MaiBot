@@ -1070,6 +1070,20 @@ class CapabilitiesConfig(ConfigBase):
     )
     """搜索后立刻将工具强制注入tool列表，会破坏缓存"""
 
+    strip_assistant_messages: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "移除历史纯文本分析",
+                "en_US": "Strip assistant text messages",
+                "ja_JP": "履歴のテキスト分析を除外",
+            },
+            "x-widget": "switch",
+            "advanced": True,
+        },
+    )
+    """仅在非被动回复的 Planner 中生效：发送请求前过滤历史中的纯文本助手分析消息（保留工具调用链），缓解部分模型受历史纯文本分析影响而不调用工具的问题。"""
+
     tool_result_condense: bool = Field(
         default=False,
         json_schema_extra={
@@ -4437,6 +4451,7 @@ class EmojiConfig(ConfigBase):
 
     check_interval: int = Field(
         default=10,
+        ge=1,
         json_schema_extra={
             "label": {
                 "zh_CN": "检查间隔",
@@ -5862,7 +5877,9 @@ class PluginRuntimeConfig(ConfigBase):
     """等待插件 Runner 启动完成的最长时间。"""
 
     hook_blocking_timeout_sec: float = Field(
-        default=60,
+        default=60.0,
+        gt=0,
+        allow_inf_nan=False,
         json_schema_extra={
             "label": {
                 "zh_CN": "阻塞 Hook 超时秒数",
@@ -5872,7 +5889,7 @@ class PluginRuntimeConfig(ConfigBase):
             "x-widget": "number",
         },
     )
-    """单个阻塞 Hook 最多允许运行多久。"""
+    """单个阻塞 Hook 的超时秒数，须为有限正数，调度精度为 1 毫秒。"""
 
     ipc_socket_path: str = Field(
         default="",

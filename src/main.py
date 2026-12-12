@@ -1,3 +1,4 @@
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any, Optional
 
 from rich.traceback import install
@@ -332,12 +333,15 @@ async def main() -> None:
         await expression_vector_service.stop()
         await memory_automation_service.shutdown()
         await a_memorix_host_service.stop()
-        await get_plugin_runtime_manager().bridge_event("on_stop")
-        await get_plugin_runtime_manager().stop()
-        await async_task_manager.stop_and_wait_all_tasks()
-        await get_mcp_service().close()
-        await config_manager.stop_file_watcher()
-        set_main_loop(None)
+        # 插件关停失败也要继续释放任务、MCP 和配置监听器，并将异常交回宿主。
+        async with AsyncExitStack() as cleanup:
+            cleanup.callback(set_main_loop, None)
+            cleanup.push_async_callback(config_manager.stop_file_watcher)
+            cleanup.push_async_callback(get_mcp_service().close)
+            cleanup.push_async_callback(async_task_manager.stop_and_wait_all_tasks)
+            plugins = get_plugin_runtime_manager()
+            cleanup.push_async_callback(plugins.stop)
+            await plugins.bridge_event("on_stop")
 
 
 if __name__ == "__main__":

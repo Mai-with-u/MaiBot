@@ -21,7 +21,12 @@ async def synthesize_reply_speech(text: str) -> bytes:
     client = await client_registry.get_client_class_instance_async(provider)
     try:
         audio = await asyncio.wait_for(
-            client.synthesize_speech(model.model_identifier, text, model.extra_params.get("voice_id")),
+            client.synthesize_speech(
+                model.model_identifier,
+                text,
+                model.extra_params.get("voice_id"),
+                extra_params=model.extra_params,
+            ),
             timeout=task.hard_timeout,
         )
         return audio.data

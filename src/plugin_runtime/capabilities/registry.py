@@ -104,6 +104,7 @@ def register_capability_impls(manager: "PluginRuntimeManager", supervisor: "Plug
     _register("frequency.get_adjust", manager._cap_frequency_get_adjust)
 
     _register("tool.get_definitions", manager._cap_tool_get_definitions)
+    _register("tool.manage_builtin_blocks", supervisor.manage_builtin_tool_blocks)
 
     _register("api.call", manager._cap_api_call)
     _register("runtime.set_status_badges", manager._cap_runtime_set_status_badges)

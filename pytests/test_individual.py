@@ -11,7 +11,7 @@ from sqlmodel import Session, create_engine, select
 import json
 import pytest
 
-from src.common.data_models.person_info_data_model import MaiPersonInfo
+from src.common.data_models.person_info_data_model import GroupCardnameInfo, MaiPersonInfo, parse_group_cardname_json
 from src.common.database.database_model import Individual, IndividualMergeEvent, PersonInfo
 from src.common.database.migrations.models import MigrationExecutionContext
 from src.common.database.migrations.v52_to_v53 import migrate_v52_to_v53
@@ -453,6 +453,75 @@ def test_group_registration_reports_success_only_after_persistence(engine, monke
         assert json.loads(group_cards) == [{"group_id": "group", "group_cardname": "群名片"}]
 
 
+def test_cardname_display_and_legacy_ids():
+    for empty in (None, "", "[]"):
+        assert parse_group_cardname_json(empty, strict=True) is None
+    card = {"group_id": 100, "group_cardname": "历史名片"}
+    expected = [GroupCardnameInfo("100", "历史名片")]
+    assert parse_group_cardname_json(json.dumps([card]), strict=True) == expected
+    assert parse_group_cardname_json(json.dumps([card, None])) == expected
+
+
+@pytest.mark.parametrize(
+    "raw_cards",
+    [
+        '[{"group_id":"g1","group_cardname":"历史名片"},]',
+        '{"group_id":"g1","group_cardname":"历史名片"}',
+        '[{"group_id":"g1","group_cardname":"历史名片"},null]',
+        '[{"group_id":"g1","group_cardname":"历史名片"},{"group_id":"g2"}]',
+        '[{"group_id":"g1","group_cardname":["错误类型"]}]',
+    ],
+)
+def test_register_person_rejects_corrupt_cards_without_overwriting(engine, monkeypatch, tmp_path, raw_cards):
+    from src.person_info import identity, person_info as runtime
+
+    @contextmanager
+    def isolated_session(auto_commit=True):
+        with Session(engine) as session:
+            yield session
+            if auto_commit:
+                session.commit()
+
+    monkeypatch.setattr(identity, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(runtime, "get_db_session", isolated_session)
+    person_id = runtime.get_person_id("qq", "card-test")
+    runtime.invalidate_known_person_cache(person_id)
+    with Session(engine) as session:
+        session.add(
+            PersonInfo(
+                person_id=person_id,
+                platform="qq",
+                user_id="card-test",
+                user_nickname="用户",
+                is_known=True,
+                group_cardname=raw_cards,
+            )
+        )
+        session.commit()
+    with pytest.raises(ValueError):
+        runtime.Person.register_person("qq", "card-test", "用户", "g3", "新名片")
+    with Session(engine) as session:
+        assert session.exec(select(PersonInfo)).one().group_cardname == raw_cards
+
+
+def test_person_lookup_failures_propagate(monkeypatch, tmp_path):
+    from src.person_info import identity, person_info as runtime
+
+    def unavailable(auto_commit=True):
+        raise OSError("database offline")
+
+    monkeypatch.setattr(identity, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(runtime, "get_db_session", unavailable)
+    with pytest.raises(OSError, match="database offline"):
+        runtime.Person(person_id="p1")
+    with pytest.raises(OSError, match="database offline"):
+        runtime.Person(person_name="用户")
+    person = runtime.Person.__new__(runtime.Person)
+    person.person_id = "p1"
+    with pytest.raises(OSError, match="database offline"):
+        person.load_from_database()
+
+
 def test_runtime_reads_shared_profile_without_overwriting_it_on_account_sync(engine, monkeypatch):
     from src.person_info import person_info as runtime
 
@@ -561,3 +630,60 @@ def test_v55_drops_retired_columns_and_preserves_identity(engine):
         assert sources[0]["person_id"] == "p0"
     with Session(engine) as session:
         assert len(get_individual_members(session, owner)) == 1
+
+
+def test_update_person_invalidates_registration_cache_for_all_merged_accounts(engine, monkeypatch):
+    from src.person_info import person_info as person_runtime
+    from src.webui.routers import person as router
+
+    @contextmanager
+    def isolated_session():
+        with Session(engine) as session:
+            yield session
+            session.commit()
+
+    monkeypatch.setattr(router, "get_db_session", isolated_session)
+    person_runtime.invalidate_known_person_cache()
+    try:
+        with Session(engine) as session:
+            people = add_people(session)
+            target = people[0].individual_id
+            merge_individuals(
+                session,
+                target_individual_id=target,
+                expected_members={person.person_id: person.individual_id for person in people[:2]},
+            )
+            session.commit()
+            individual = session.get(Individual, target)
+            assert individual is not None
+            old_profile = profile_of(individual)
+            unrelated_individual_id = people[2].individual_id
+
+        for pid, ind_id in (("p0", target), ("p1", target), ("p2", unrelated_individual_id)):
+            person_runtime._store_known_person(
+                pid,
+                person_runtime._KnownPersonSnapshot(
+                    nickname=f"nick-{pid}",
+                    person_name="人物0",
+                    individual_id=ind_id,
+                    know_times=1,
+                    know_since=1.0,
+                    last_know=1.0,
+                    cards={},
+                ),
+            )
+
+        request = router.PersonUpdateRequest(
+            expected_individual_id=target,
+            expected_profile=old_profile,
+            person_name="合并新名称",
+            is_known=False,
+        )
+        router.update_person("p1", request)
+
+        with person_runtime._known_person_cache_lock:
+            assert "p0" not in person_runtime._KNOWN_PERSON_CACHE
+            assert "p1" not in person_runtime._KNOWN_PERSON_CACHE
+            assert "p2" in person_runtime._KNOWN_PERSON_CACHE
+    finally:
+        person_runtime.invalidate_known_person_cache()

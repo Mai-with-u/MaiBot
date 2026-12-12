@@ -1,7 +1,7 @@
 {
   "name": "maibot-dashboard",
   "private": true,
-  "version": "1.10.10",
+  "version": "1.10.11",
   "type": "module",
   "main": "./out/main/index.cjs",
   "scripts": {
@@ -183,6 +183,7 @@
     "eslint-plugin-react-hooks": "^7.0.1",
     "eslint-plugin-react-refresh": "^0.4.24",
     "globals": "^16.5.0",
+    "happy-dom": "^21.0.4",
     "jsdom": "^28.1.0",
     "prettier": "^3.7.4",
     "prettier-plugin-tailwindcss": "^0.7.2",

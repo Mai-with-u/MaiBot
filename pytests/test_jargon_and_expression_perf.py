@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy.dialects import sqlite
 from sqlmodel import select
 
+from src.chat.replyer import expression_vector_index as expression_index_module
 from src.chat.replyer.expression_vector_index import (
     ExpressionVectorIndex,
     ExpressionVectorIndexSnapshot,
@@ -330,3 +331,46 @@ def test_weighted_sample_topk_keeps_weight_semantics() -> None:
         hits += int(sample[0]["id"] == "heavy")
     # count 被线性压到 [1, 5]，高权重应明显高于均匀抽样，但不会每次都命中。
     assert 15 < hits < 80
+
+
+def test_index_payload_cache_enforces_ttl_and_lru(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    expression_index_module.clear_index_payload_cache()
+    paths = [tmp_path / f"index-{idx}.json" for idx in range(3)]
+    for path in paths:
+        path.write_text('{"version": 2, "expressions": []}', encoding="utf-8")
+
+    clock = {"now": 100.0}
+    read_calls: list[Path] = []
+    monkeypatch.setattr(expression_index_module.time, "monotonic", lambda: clock["now"])
+
+    def fake_read(path: Path) -> dict[str, Any]:
+        read_calls.append(path)
+        return {"version": 2, "expressions": [], "source": path.name}
+
+    monkeypatch.setattr(expression_index_module, "_read_and_parse_index_payload", fake_read)
+
+    try:
+        assert expression_index_module._load_index_payload(paths[0]) is not None
+        clock["now"] += 10.0
+        assert expression_index_module._load_index_payload(paths[0]) is not None
+        assert read_calls == [paths[0]]
+
+        # 超过 TTL 后同一文件应自动失效并重新读取。
+        clock["now"] += expression_index_module._INDEX_PAYLOAD_CACHE_TTL_SECONDS
+        assert expression_index_module._load_index_payload(paths[0]) is not None
+        assert read_calls == [paths[0], paths[0]]
+
+        # 在容量上限为 2 时继续写入另外两个路径，应驱逐最早的 paths[0]。
+        clock["now"] += 1.0
+        expression_index_module._load_index_payload(paths[1])
+        clock["now"] += 1.0
+        expression_index_module._load_index_payload(paths[0])  # 刷新 paths[0] 为最近使用
+        clock["now"] += 1.0
+        expression_index_module._load_index_payload(paths[2])
+
+        assert len(expression_index_module._index_payload_cache) == 2
+        assert paths[1] not in expression_index_module._index_payload_cache
+        assert paths[0] in expression_index_module._index_payload_cache
+        assert paths[2] in expression_index_module._index_payload_cache
+    finally:
+        expression_index_module.clear_index_payload_cache()

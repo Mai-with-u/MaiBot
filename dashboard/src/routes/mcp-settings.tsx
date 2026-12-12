@@ -754,6 +754,7 @@ export function MCPExtensionList({
     queryKey: ['mcp-status'],
     queryFn: getMCPStatus,
     refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
   })
   const payload = config.data as Record<string, unknown> | undefined
   const fullConfig = (payload?.config ?? payload) as Record<string, unknown> | undefined
@@ -882,6 +883,7 @@ export function MCPSettingsPage({ onBack }: { onBack?: () => void }) {
     queryKey: ['mcp-status'],
     queryFn: getMCPStatus,
     refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
   })
 
   useEffect(() => {

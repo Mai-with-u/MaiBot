@@ -47,7 +47,7 @@ export function AgentCustomArgs({ children, parentValues }: FieldHookComponentPr
 export function AgentACPField({ children, parentValues, fieldPath }: FieldHookComponentProps) {
   if (
     parentValues?.connection === 'dsh_desktop' &&
-    ['agent.acp_command', 'agent.acp_env'].includes(fieldPath)
+    ['agent.acp_command', 'agent.acp_env', 'agent.session_scope', 'agent.max_chat_sessions', 'agent.max_concurrent_turns'].includes(fieldPath)
   )
     return null
   return children

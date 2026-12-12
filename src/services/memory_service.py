@@ -66,10 +66,15 @@ class MemorySearchResult:
 
 @dataclass
 class MemoryWriteResult:
+    """success 表示宿主接受请求，启动排队与策略跳过均未完成摘要。"""
+
     success: bool
     stored_ids: List[str] = field(default_factory=list)
     skipped_ids: List[str] = field(default_factory=list)
     detail: str = ""
+    queued: bool = False
+    filtered: bool = False
+    disabled: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -77,6 +82,9 @@ class MemoryWriteResult:
             "stored_ids": self.stored_ids,
             "skipped_ids": self.skipped_ids,
             "detail": self.detail,
+            "queued": self.queued,
+            "filtered": self.filtered,
+            "disabled": self.disabled,
         }
 
 
@@ -140,18 +148,22 @@ class MemoryService:
             return MemoryWriteResult(success=False, detail="invalid_payload")
         stored_ids = [str(item) for item in (payload.get("stored_ids") or []) if str(item).strip()]
         skipped_ids = [str(item) for item in (payload.get("skipped_ids") or []) if str(item).strip()]
-        detail = str(payload.get("detail") or payload.get("reason") or "")
-        if stored_ids or skipped_ids:
-            success = True
-        elif "success" in payload:
-            success = bool(payload.get("success"))
-        else:
-            success = not bool(detail)
+        reason = payload.get("reason")
+        detail = str(payload.get("detail") or payload.get("error") or reason or "")
+        # 初始化失败也会附带 skipped_ids。仅旧版未提供成功标记时才由写入回执判断。
+        success = (
+            payload["success"] is True
+            if "success" in payload
+            else bool(stored_ids or skipped_ids) and not payload.get("error")
+        )
         return MemoryWriteResult(
             success=success,
             stored_ids=stored_ids,
             skipped_ids=skipped_ids,
             detail=detail,
+            queued=payload.get("queued") is True,
+            filtered=payload.get("filtered") is True or reason == "chat_filtered" or detail == "chat_filtered",
+            disabled=payload.get("disabled") is True or reason == "a_memorix_disabled",
         )
 
     @staticmethod

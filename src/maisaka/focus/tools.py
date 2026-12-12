@@ -241,7 +241,10 @@ class FocusToolRouter:
             await asyncio.to_thread(validate, arguments, routed_schema(original, session_id))
         except ValidationError as exc:
             return failure(f"工具参数不符合目标聊天的声明：{exc.message}")
-        current = await runtime._tool_registry.get_tool_spec(original.name, availability_context(runtime))
+        scope = availability_context(runtime)
+        current = await runtime._tool_registry.get_tool_spec(original.name, scope)
+        if current is None and original.name in await runtime._tool_registry.get_blocked_tool_names(scope):
+            return failure(f"工具已被插件在当前会话禁用：{tool_name}")
         if current is None or _identity(current) != _identity(original):
             return failure("工具来源或目标权限已经变化，请重新查询工具。")
         if "session_id" in (original.parameters_schema or {}).get("properties", {}):

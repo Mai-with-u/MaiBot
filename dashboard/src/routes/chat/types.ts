@@ -148,6 +148,7 @@ export interface ChatIncomingImage {
 
 export interface WsMessage {
   type: string
+  code?: string
   content?: string
   raw_content?: string
   message_id?: string

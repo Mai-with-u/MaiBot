@@ -36,6 +36,7 @@ from src.common.prompt_i18n import (  # noqa: E402
 HAN_CHARACTER_PATTERN = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]")
 I18NEXT_PLACEHOLDER_PATTERN = re.compile(r"\{\{\s*([^\s,}]+)(?:\s*,[^}]*)?\s*\}\}")
 DASHBOARD_DEFAULT_LOCALE = "zh"
+TRADITIONAL_CHINESE_SUBTAGS = frozenset({"hant", "tw", "hk", "mo"})
 
 
 def contains_han_characters(text: str) -> bool:
@@ -73,6 +74,16 @@ def locale_requires_latin_only_validation(locale: str) -> bool:
     return normalized_locale == "en" or normalized_locale.startswith("en-")
 
 
+def locale_allows_shared_han_source_text(locale: str) -> bool:
+    subtags = [part for part in locale.strip().replace("_", "-").lower().split("-") if part]
+    if not subtags or subtags[0] != "zh":
+        return False
+    rest = subtags[1:]
+    if "hans" in rest:
+        return False
+    return any(tag in TRADITIONAL_CHINESE_SUBTAGS for tag in rest)
+
+
 def validate_locale_content(
     key: str,
     source_value: TranslationValue,
@@ -84,7 +95,7 @@ def validate_locale_content(
     resolved_locale_label = locale_label or locale
     target_texts = iter_translation_strings(target_value)
 
-    if any(
+    if not locale_allows_shared_han_source_text(locale) and any(
         source_text == target_text and contains_han_characters(source_text)
         for source_text, target_text in iter_shared_translation_strings(source_value, target_value)
     ):

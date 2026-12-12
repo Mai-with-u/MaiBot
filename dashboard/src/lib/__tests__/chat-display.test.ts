@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 
 import { formatChatAccountLabel, formatChatDisplayName } from '@/lib/chat-display'

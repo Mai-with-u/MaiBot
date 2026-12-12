@@ -22,16 +22,12 @@ logger = get_logger("maisaka_monitor_message_payload")
 def build_monitor_message_content(
     message: SessionMessage,
     *,
-    refresh_visual_components: Callable[[SessionMessage], None],
     log_prefix: str = "",
 ) -> str:
     """生成监控面板使用的消息可见文本，媒体内容由 media payload 单独承载。"""
 
     has_reply = any(isinstance(component, ReplyComponent) for component in message.raw_message.components)
     has_media = has_monitor_message_media(message)
-
-    if has_media:
-        refresh_visual_components(message)
 
     if has_reply or has_media:
         try:
@@ -58,7 +54,6 @@ def build_monitor_message_content(
     try:
         from src.maisaka.context.message_adapter import build_visible_text_from_sequence
 
-        refresh_visual_components(message)
         return build_visible_text_from_sequence(message.raw_message).strip()
     except Exception as exc:
         logger.debug(
