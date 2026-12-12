@@ -283,58 +283,52 @@ class ChatManager:
         )
         if message is not None:
             message.session_id = session_id
-            self._remember_last_message(session_id, message)
-        if session := self.get_session_by_session_id(session_id):
+        last_message = message if message is not None else self._get_last_message(session_id)
+        if session := self.sessions.get(session_id):
             route_metadata_changed = self._apply_route_metadata(session, account_id=account_id, scope=scope)
             session.update_active_time()
             identity_changed = False
-            if last_message := self._get_last_message(session_id):
+            if last_message is not None:
                 identity_changed = self._update_session_identity(session, last_message)
             if route_metadata_changed or identity_changed:
                 self._save_session(session)
-            return session
+        else:
+            # 同一事务内完成查询、首次创建或身份更新。提交失败时不能让重投命中未落库的会话。
+            with self._db_save_lock:
+                try:
+                    with get_db_session() as db_session:
+                        row = db_session.exec(select(ChatSession).filter_by(session_id=session_id)).first()
+                        if row is None:
+                            session = BotChatSession(
+                                session_id=session_id,
+                                platform=platform,
+                                user_id=user_id,
+                                group_id=group_id,
+                                account_id=account_id,
+                                scope=scope,
+                            )
+                        else:
+                            session = BotChatSession.from_db_instance(row)
+                            self._apply_route_metadata(session, account_id=account_id, scope=scope)
+                        if last_message is not None:
+                            self._update_session_identity(session, last_message)
+                        if message is not None:
+                            session.update_active_time()
+                        if row is None:
+                            db_session.add(session.to_db_instance())
+                        else:
+                            self._copy_session_columns(row, session.to_db_instance())
+                except Exception:
+                    logger.exception(f"登记聊天流失败: session_id={session_id}")
+                    raise
+                self._persisted_revisions[session_id] = self._next_revision_locked(session_id)
+            self.sessions[session_id] = session
 
-        # 内存没有就找db
-        try:
-            with get_db_session() as db_session:
-                statement = select(ChatSession).filter_by(session_id=session_id).limit(1)
-                if result := db_session.exec(statement).first():
-                    session = BotChatSession.from_db_instance(result)
-                    route_metadata_changed = self._apply_route_metadata(session, account_id=account_id, scope=scope)
-                    identity_changed = False
-                    if last_message := self._get_last_message(session.session_id):
-                        session.set_context(last_message)
-                        identity_changed = self._update_session_identity(session, last_message)
-                    if route_metadata_changed or identity_changed:
-                        result.account_id = session.account_id
-                        result.scope = session.scope
-                        result.user_id = session.user_id
-                        result.user_nickname = session.user_nickname
-                        result.user_cardname = session.user_cardname
-                        result.group_id = session.group_id
-                        result.group_name = session.group_name
-                        db_session.add(result)
-                    self.sessions[session.session_id] = session
-                    return session
-        except Exception as e:
-            logger.error(f"从数据库获取会话时发生错误: {e}")
-            raise e
-
-        # 都没有就创建新的
-        new_session = BotChatSession(
-            session_id=session_id,
-            platform=platform,
-            user_id=user_id,
-            group_id=group_id,
-            account_id=account_id,
-            scope=scope,
-        )
-        self.sessions[new_session.session_id] = new_session
-        if last_message := self._get_last_message(new_session.session_id):
-            new_session.set_context(last_message)
-            self._update_session_identity(new_session, last_message)
-        self._save_session(new_session)
-        return new_session
+        if last_message is not None:
+            session.set_context(last_message)
+        if message is not None:
+            self._remember_last_message(session_id, message)
+        return session
 
     async def register_and_get_session(self, message: "SessionMessage") -> BotChatSession:
         """在线程中完成会话登记和身份变更落盘，退出前等待写入结束。"""

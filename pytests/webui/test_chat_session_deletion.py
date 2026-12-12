@@ -8,6 +8,7 @@ from typing import Iterator
 from unittest.mock import AsyncMock, Mock
 
 from fastapi import HTTPException
+from sqlalchemy import event
 from sqlmodel import SQLModel, Session, create_engine, select
 import asyncio
 import pytest
@@ -72,6 +73,7 @@ def chats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNam
 
     try:
         yield SimpleNamespace(
+            engine=engine,
             manager=manager,
             runtimes=runtimes,
             runtime=runtime,
@@ -155,6 +157,34 @@ async def test_delete_drains_inbound_on_main_loop_and_fences_stale_work(chats, m
     assert await asyncio.to_thread(save, [(old_revision, old_row)]) == 0
     rows, messages = await asyncio.to_thread(chats.stored)
     assert len(rows) == 1 and rows[0].user_nickname == "用户" and not messages
+
+
+@pytest.mark.asyncio
+async def test_failed_creation_is_not_visible_and_retry_uses_one_lookup(chats, monkeypatch):
+    await routes.delete_chat_session(chats.sid)
+    manager, sid = chats.manager, chats.sid
+    commit = Session.commit
+
+    def fail_new_session(session):
+        if any(isinstance(record, ChatSession) for record in session.new):
+            raise OSError("创建提交失败")
+        commit(session)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "commit", fail_new_session)
+        with pytest.raises(OSError, match="创建提交失败"):
+            await manager.register_and_get_session(chats.message)
+    assert manager.get_session_by_session_id(sid) is None
+    assert sid not in manager.last_messages and sid not in manager._dirty_session_ids
+    assert await asyncio.to_thread(chats.stored) == ([], [])
+
+    statements = []
+    event.listen(chats.engine, "before_cursor_execute", lambda conn, cursor, stmt, *args: statements.append(stmt))
+    fresh = await manager.register_and_get_session(chats.message)
+    assert fresh is manager.sessions[sid] and fresh is not chats.chat
+    assert sum(stmt.startswith("SELECT") for stmt in statements) == 1
+    rows, messages = await asyncio.to_thread(chats.stored)
+    assert [row.session_id for row in rows] == [sid] and not messages
 
 
 @pytest.mark.asyncio
