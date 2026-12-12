@@ -110,7 +110,7 @@ async def tell(
     else:
         task_id = await agent.enqueue(relay_text, media, reply_to=caller)
         scope_key = agent.scope_key_for(caller)
-        # 按当前 task_id 精确计算本聊天排队序号；若在 save() 等待期间已被调度器领取，如实回报已离队。
+        # 按当前 task_id 精确计算本聊天排队序号。
         own_queue_position = 0
         pos_counter = 0
         for rec in agent.inbox:

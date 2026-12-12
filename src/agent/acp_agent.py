@@ -36,6 +36,7 @@ from src.llm_models.payload_content.context_item import (
 
 from .acp import ACPConnection, ACPRequestError, desktop_manifest, resolve_resume_method
 from .acp_helpers import (
+    ACP_PROMPT_ACTIVITY_UPDATES,
     _MAX_PERSISTED_TOOL_OUTPUT_BYTES,
     AgentCapacityDeferredError,
     AgentTurnError,
@@ -61,26 +62,6 @@ logger = get_logger("agent.acp")
 
 _LEGACY_PENDING_KEY = "__legacy__"
 _REAL_ACP_CONNECTION = ACPConnection
-
-# 仅真正代表任务推进的 ACP sessionUpdate 才会重置无进展静音看门狗；元数据与未知事件不重置。
-ACP_PROMPT_ACTIVITY_UPDATES = frozenset(
-    {
-        "agent_message",
-        "agent_message_chunk",
-        "agent_thought",
-        "agent_thought_chunk",
-        "tool_call",
-        "tool_call_update",
-        "tool_call_content_chunk",
-        "terminal_output_chunk",
-        "terminal_update",
-        "plan",
-        "plan_update",
-        "plan_removed",
-        "compaction_update",
-        "compaction_summary_chunk",
-    }
-)
 
 __all__ = [
     "ACP_PROMPT_ACTIVITY_UPDATES",
@@ -150,7 +131,6 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
         self._scope_channel_revs: Dict[str, Dict[Tuple[str, str], int]] = {}
         self._scope_channel_wire_seqs: Dict[str, Dict[Tuple[str, str], int]] = {}
         self._scope_channel_direct_revs: Dict[str, Dict[Tuple[str, str], int]] = {}
-        self._inflight_save_task: Optional[asyncio.Task[None]] = None
         self._save_write_seq: int = 0
         self._permission_waiters: Dict[
             str, Tuple[str, asyncio.Future[Tuple[PermissionDecision, str]], List[Dict[str, Any]]]
@@ -308,27 +288,29 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
 
     async def save(self) -> None:
         async with self._lock:
-            # 若上一次写盘被取消但后台写线程仍在落盘，先等待其完成后再写入当前快照，杜绝旧写线程反超覆盖回滚结果。
-            if self._inflight_save_task is not None and not self._inflight_save_task.done():
-                with suppress(Exception):
-                    await asyncio.shield(self._inflight_save_task)
-            self._backends[self.state_key] = {
-                "pending": deepcopy(self.pending),
-                "pending_turns": deepcopy(self.pending_turns),
-                "backend_state": deepcopy(self.backend_state),
-            }
-            state = {"inbox": deepcopy(self.inbox), "backends": deepcopy(self._backends)}
-            self._save_write_seq += 1
-            write_task: asyncio.Task[None] = asyncio.create_task(
-                run_sync_work(write_json, self.history.root / "state.json", state),
-                name="agent.acp.save_write",
-            )
-            self._inflight_save_task = write_task
-            try:
-                await asyncio.shield(write_task)
-            finally:
-                if self._inflight_save_task is write_task and write_task.done():
-                    self._inflight_save_task = None
+            await self._save_locked(self.inbox)
+
+    async def _save_locked(self, inbox: List[Dict[str, Any]]) -> None:
+        # run_sync_work 在取消时也等写线程退出，释放锁前即可确定磁盘上的快照。
+        self._backends[self.state_key] = {
+            "pending": self.pending,
+            "pending_turns": self.pending_turns,
+            "backend_state": self.backend_state,
+        }
+        state = deepcopy({"inbox": inbox, "backends": self._backends})
+        self._save_write_seq += 1
+        await run_sync_work(write_json, self.history.root / "state.json", state)
+
+    def _retract_enqueue(self, task_id: str) -> None:
+        """目录同步、恢复运行或取消可能发生在原子替换之后，只撤回本次尚未发布的队尾。"""
+        path = self.history.root / "state.json"
+        if not path.exists():
+            return
+        state = read_json(path)
+        inbox = state["inbox"]
+        if inbox and inbox[-1]["id"] == task_id:
+            inbox.pop()
+            write_json(path, state)
 
     async def _save_rollback_best_effort(self, *, retries: int = 1) -> bool:
         """在回滚或策略弃用路径中将最新内存状态落盘：用独立任务抵御重复取消，并在临时写盘失败时自动重试。"""
@@ -385,12 +367,18 @@ class AcpAgent(_AcpSessionPoolMixin, _AcpModeControlMixin, _AcpPermissionMixin):
         record = await self.record(kind, [builder.build()], scope_key=resolved_scope, chat_id=reply_to)
         if reply_to:
             record["reply_to"] = reply_to
-        self.inbox.append(record)
-        self.tracker.register_queued(record["id"], resolved_scope, reply_to, text)
-        await self.save()
-        if kind == "user":
-            await self.service.resume_after_error()
-        self.service._wake.set()
+        async with self._lock:
+            # 调度器无锁读取 inbox，候选任务在写盘成功前不可见。
+            try:
+                await self._save_locked([*self.inbox, record])
+                if kind == "user":
+                    await self.service.resume_after_error()
+            except (Exception, asyncio.CancelledError):
+                await run_sync_work(self._retract_enqueue, record["id"])
+                raise
+            self.inbox.append(record)
+            self.tracker.register_queued(record["id"], resolved_scope, reply_to, text)
+            self.service._wake.set()
         return record["id"]
 
     async def record(

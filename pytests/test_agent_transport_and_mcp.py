@@ -13,12 +13,15 @@ import pytest
 from pytests.agent_test_helpers import (
     _EchoToolProvider,
     _FakeMCPServer,
+    _GovernanceFakeACPConnection,
     _make_service,
 )
+from src.agent import planner, planner_state
 from src.agent.acp import ACPConnection, ACPRequestError, build_mcp_server_mount
 from src.agent.acp_agent import AcpAgent
 from src.agent.config import AgentConfig
 from src.agent.mcp_server import ToolMCPServer
+from src.llm_models.payload_content.context_item import ContextItemBuilder
 
 
 @pytest.mark.asyncio
@@ -500,6 +503,99 @@ def test_mcp_stdio_bridge_handles_bad_utf8_and_http_errors() -> None:
     assert (7, -32000) in codes
     # 通知消息失败不应产生响应
     assert len(lines) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turn", "idle", "reason", "ack"),
+    [(0.04, 0, "单轮执行", True), (0, 0.04, "无进展", True), (0, 0.04, "无进展", False)],
+)
+async def test_planner_timeout_cancels_prompt_and_releases_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn: float, idle: float, reason: str, ack: bool
+) -> None:
+    monkeypatch.setattr(planner, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(planner_state, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(planner, "load_prompt", lambda name: name)
+    monkeypatch.setattr(planner, "ToolMCPServer", _FakeMCPServer)
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+    finished = asyncio.Event()
+    prompts: List[List[Dict[str, Any]]] = []
+
+    async def prompt_handler(
+        conn: _GovernanceFakeACPConnection, sid: str, prompt: List[Dict[str, Any]], cancel: asyncio.Event
+    ) -> Dict[str, Any]:
+        prompts.append(prompt)
+        if len(prompts) > 1:
+            assert finished.is_set()
+            await conn.update(
+                {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "完成"}},
+                }
+            )
+            return {"stopReason": "end_turn"}
+        entered.set()
+        try:
+            while not cancel.is_set():
+                await conn.update({"sessionId": sid, "update": {"sessionUpdate": "usage_update"}})
+                await asyncio.sleep(0.005)
+            cancelled.set()
+            if not ack:
+                await asyncio.Event().wait()
+            return {"stopReason": "cancelled"}
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(
+        planner, "ACPConnection", lambda update: _GovernanceFakeACPConnection(update, prompt_handler=prompt_handler)
+    )
+    cfg = AgentConfig(enabled=True, acp_timeout=0.1, acp_turn_timeout=turn, acp_idle_timeout=idle)
+    items = [ContextItemBuilder().add_text_content("第一轮").build()]
+    async with asyncio.timeout(3):
+        first = asyncio.create_task(planner.generate_planner_response(cfg, "chat", items, ()))
+        await entered.wait()
+        second = asyncio.create_task(planner.generate_planner_response(cfg, "chat", items, ()))
+        try:
+            with pytest.raises(TimeoutError, match=reason):
+                await first
+            assert cancelled.is_set()
+            assert (await second).response == "完成"
+        finally:
+            second.cancel()
+            await asyncio.gather(second, return_exceptions=True)
+    assert prompts[1][0]["text"] == "agent_planner_resume"
+    assert any("第一轮" in block["text"] for block in prompts[1]) is not ack
+
+
+@pytest.mark.asyncio
+async def test_planner_progress_resets_idle_timer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(planner, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(planner_state, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(planner, "load_prompt", lambda name: name)
+    monkeypatch.setattr(planner, "ToolMCPServer", _FakeMCPServer)
+
+    async def prompt_handler(
+        conn: _GovernanceFakeACPConnection, sid: str, prompt: List[Dict[str, Any]], cancel: asyncio.Event
+    ) -> Dict[str, Any]:
+        for part in "持续输出":
+            await asyncio.sleep(0.04)
+            await conn.update(
+                {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": part}},
+                }
+            )
+        assert not cancel.is_set()
+        return {"stopReason": "end_turn"}
+
+    monkeypatch.setattr(
+        planner, "ACPConnection", lambda update: _GovernanceFakeACPConnection(update, prompt_handler=prompt_handler)
+    )
+    cfg = AgentConfig(enabled=True, acp_turn_timeout=1, acp_idle_timeout=0.12)
+    items = [ContextItemBuilder().add_text_content("测试").build()]
+    result = await planner.generate_planner_response(cfg, "chat", items, ())
+    assert result.response == "持续输出"
 
 
 @pytest.mark.asyncio

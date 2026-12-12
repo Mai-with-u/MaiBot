@@ -20,6 +20,26 @@ if TYPE_CHECKING:
 _MAX_PERSISTED_TOOL_OUTPUT_BYTES = 16384
 _resolve_record_scope = resolve_record_scope
 
+# 仅真正代表任务推进的 ACP sessionUpdate 才会重置无进展静音看门狗；元数据与未知事件不重置。
+ACP_PROMPT_ACTIVITY_UPDATES = frozenset(
+    {
+        "agent_message",
+        "agent_message_chunk",
+        "agent_thought",
+        "agent_thought_chunk",
+        "tool_call",
+        "tool_call_update",
+        "tool_call_content_chunk",
+        "terminal_output_chunk",
+        "terminal_update",
+        "plan",
+        "plan_update",
+        "plan_removed",
+        "compaction_update",
+        "compaction_summary_chunk",
+    }
+)
+
 
 def _preview_large_value(value: Any, *, char_budget: int, depth: int = 0) -> Any:
     """在序列化前先对超大文本和深层容器做轻量截断，避免巨型工具输出耗尽序列化内存与 CPU。"""
@@ -294,7 +314,6 @@ if TYPE_CHECKING:
         _scope_channel_revs: Dict[str, Dict[Tuple[str, str], int]]
         _scope_channel_wire_seqs: Dict[str, Dict[Tuple[str, str], int]]
         _scope_channel_direct_revs: Dict[str, Dict[Tuple[str, str], int]]
-        _inflight_save_task: Optional[asyncio.Task[None]]
         _save_write_seq: int
         _permission_waiters: Dict[str, Tuple[str, asyncio.Future[Tuple[PermissionDecision, str]], List[Dict[str, Any]]]]
 

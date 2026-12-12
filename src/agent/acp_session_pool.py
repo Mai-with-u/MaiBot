@@ -808,7 +808,6 @@ class _AcpSessionPoolMixin(_MixinBase):
                             and (
                                 self._save_write_seq != pre_save_write_seq
                                 or isinstance(commit_exc, asyncio.CancelledError)
-                                or self._inflight_save_task is not None
                             )
                         )
                         if need_disk_rollback:

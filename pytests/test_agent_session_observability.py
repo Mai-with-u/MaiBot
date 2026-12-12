@@ -6,6 +6,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import asyncio
 import json
+import threading
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -17,6 +18,7 @@ from src.agent.config import AgentConfig
 from src.agent.provider import AgentToolProvider
 from src.agent.service import AgentService
 from src.agent.tracker import DIRECT_SCOPE_KEY, SHARED_SCOPE_KEY
+from src.common.json_storage import write_json
 from src.core.tooling import ToolExecutionContext, ToolInvocation
 from src.webui.routers import agent as agent_router
 
@@ -186,6 +188,91 @@ def test_select_next_runnable_batch_isolates_origins_and_skips_busy_scopes() -> 
         scope_resolver=lambda r: r or DIRECT_SCOPE_KEY,
     )
     assert none_left is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["before_replace", "after_replace", "resume"])
+async def test_enqueue_failure_cannot_run_or_reappear_after_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    service = _make_service(tmp_path, monkeypatch, AgentConfig(enabled=True))
+    agent = AcpAgent(service)
+    await agent.load()
+    service.agent = agent
+    conns = _install_fake_transport(monkeypatch)
+    if failure == "resume":
+        service.paused, service.error = True, "连接异常"
+    attempted: List[str] = []
+
+    def fail_once(path: Path, state: Dict[str, Any]) -> None:
+        if not attempted:
+            attempted.append(state["inbox"][-1]["id"])
+            if failure == "before_replace":
+                raise OSError("写入失败")
+            write_json(path, state)
+            if failure == "after_replace":
+                raise OSError("目录同步失败")
+            return
+        write_json(path, state)
+
+    def fail_runtime(path: Path, state: Dict[str, Any]) -> None:
+        raise OSError("恢复运行状态失败")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("src.agent.acp_agent.write_json", fail_once)
+        patch.setattr("src.agent.service.write_json", fail_runtime)
+        with pytest.raises(OSError, match="失败"):
+            await agent.enqueue("只执行一次", reply_to="chat_a")
+    assert agent.inbox == []
+    assert agent.tracker.find_task(attempted[0]) is None
+    assert service.paused == (failure == "resume")
+    assert not service._wake.is_set()
+    restored = AcpAgent(service)
+    await restored.load()
+    assert restored.inbox == []
+    await agent.enqueue("只执行一次", reply_to="chat_a")
+    await agent.run_turn()
+    assert [part["text"] for part in conns[0].prompts[0][1]].count("只执行一次") == 1
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_enqueue_cancel_during_write_keeps_concurrent_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _make_service(tmp_path, monkeypatch, AgentConfig(enabled=True))
+    agent = AcpAgent(service)
+    await agent.load()
+    previous = await agent.enqueue("先前任务", reply_to="chat_a")
+    service._wake.clear()
+    loop = asyncio.get_running_loop()
+    writing = asyncio.Event()
+    release = threading.Event()
+
+    def blocked_write(path: Path, state: Dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(writing.set)
+        assert release.wait(3)
+        write_json(path, state)
+
+    monkeypatch.setattr("src.agent.acp_agent.write_json", blocked_write)
+    pending = asyncio.create_task(agent.enqueue("取消任务", reply_to="chat_b"))
+    try:
+        await asyncio.wait_for(writing.wait(), 2)
+        assert agent.select_next_runnable_batch(busy_scopes={"chat_a"}) is None
+        assert not service._wake.is_set()
+        pending.cancel()
+        following = asyncio.create_task(agent.enqueue("后续任务", reply_to="chat_c"))
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    next_id = await following
+    restored = AcpAgent(service)
+    await restored.load()
+    assert [item["id"] for item in agent.inbox] == [previous, next_id]
+    assert restored.inbox == agent.inbox
+    assert service._wake.is_set()
 
 
 @pytest.mark.asyncio

@@ -361,7 +361,11 @@ class AgentService:
         """新用户输入可重新尝试故障连接，系统输入不能解除暂停。"""
         if self.paused and self.error and not self._manual_pause:
             self.paused = False
-            await self.persist()
+            try:
+                await self.persist()
+            except (Exception, asyncio.CancelledError):
+                self.paused = True
+                raise
 
     async def control(self, operation: str) -> Dict[str, Any]:
         self.require_agent()

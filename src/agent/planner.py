@@ -14,8 +14,9 @@ import json
 import uuid
 
 from src.common.data_models.llm_service_data_models import LLMResponseResult
-from src.common.prompt_i18n import load_prompt
+from src.common.logger import get_logger
 from src.common.paths import get_instance_root
+from src.common.prompt_i18n import load_prompt
 from src.core.tooling import (
     ToolAvailabilityContext,
     ToolExecutionContext,
@@ -28,9 +29,12 @@ from src.llm_models.payload_content.tool_option import ToolCall, ToolDefinitionI
 from src.plugin_runtime.hook_payloads import serialize_prompt_items, serialize_tool_definitions
 
 from .acp import ACPConnection, ACPRequestError, desktop_manifest, resolve_resume_method, session_cwd
+from .acp_helpers import ACP_PROMPT_ACTIVITY_UPDATES, await_prompt_with_watchdogs, extract_block_text
 from .config import AgentConfig
 from .mcp_server import ToolMCPServer
 from .planner_state import PlannerState, content_keys, select_delta
+
+logger = get_logger("agent.planner")
 
 
 @dataclass
@@ -62,6 +66,7 @@ class PlannerDecisions:
             )
         self.calls: List[ToolCall] = []
         self.active = False
+        self.activity = asyncio.Event()
 
     async def list_tools(self, context: Optional[ToolAvailabilityContext] = None) -> List[ToolSpec]:
         return list(self.specs.values())
@@ -77,6 +82,7 @@ class PlannerDecisions:
         validate(invocation.arguments, spec.parameters_schema)
         call = ToolCall(call_id=uuid.uuid4().hex, func_name=invocation.tool_name, args=invocation.arguments)
         self.calls.append(call)
+        self.activity.set()
         return ToolExecutionResult(
             tool_name=invocation.tool_name,
             success=True,
@@ -139,17 +145,34 @@ async def _generate_planner_response(
     thoughts: List[str] = []
     external_session: Optional[str] = None
     replaying = False
+    plans: Dict[str, Dict[str, Any]] = {}
 
     async def update(params: Dict[str, Any]) -> None:
         meta = params.get("_meta")
         if replaying or (isinstance(meta, dict) and meta.get("isReplay") is True):
             return
-        if params["sessionId"] != external_session:
+        if not decisions.active or params["sessionId"] != external_session:
             return
         event = params["update"]
         kind = event["sessionUpdate"]
-        if kind in {"agent_message_chunk", "agent_thought_chunk"} and event["content"]["type"] == "text":
-            (text if kind == "agent_message_chunk" else thoughts).append(event["content"]["text"])
+        if kind not in ACP_PROMPT_ACTIVITY_UPDATES:
+            return
+        if kind in {"agent_message_chunk", "agent_thought_chunk", "agent_message", "agent_thought"}:
+            content = event["content"]
+            value = extract_block_text(content)
+            if not value and not (isinstance(content, dict) and content.get("type") == "image"):
+                return
+            if kind in {"agent_message_chunk", "agent_thought_chunk"}:
+                (text if kind == "agent_message_chunk" else thoughts).append(value)
+        elif kind in {"plan", "plan_update"}:
+            plan = event["plan"] if kind == "plan_update" else event
+            plan_id = plan.get("planId", "")
+            if plans.get(plan_id) == plan:
+                return
+            plans[plan_id] = plan
+        elif kind == "plan_removed" and plans.pop(event.get("planId", ""), None) is None:
+            return
+        decisions.activity.set()
 
     connection = ACPConnection(update)
     mcp = ToolMCPServer([decisions], session_id, config.acp_timeout, port=config.mcp_port)
@@ -224,8 +247,10 @@ async def _generate_planner_response(
             state.data.update(session_id=external_session, identity=identity)
             await state.save()
 
+        close_remote = "close" in capabilities.get("sessionCapabilities", {})
+
         async def close_session() -> None:
-            if connection.failure is None and "close" in capabilities.get("sessionCapabilities", {}):
+            if close_remote and connection.failure is None:
                 await connection.request("session/close", {"sessionId": external_session}, min(config.acp_timeout, 2))
 
         cleanup.push_async_callback(close_session)
@@ -263,8 +288,17 @@ async def _generate_planner_response(
             name="planner.acp.prompt",
         )
         try:
-            result = await asyncio.shield(task)
+            result, timeout_reason = await await_prompt_with_watchdogs(
+                task,
+                activity_event=decisions.activity,
+                turn_timeout=config.acp_turn_timeout,
+                idle_timeout=config.acp_idle_timeout,
+            )
             decisions.active = False
+            if timeout_reason == "idle":
+                raise TimeoutError(f"外接 Planner 连续无进展超过 {config.acp_idle_timeout:g}s")
+            if timeout_reason == "turn":
+                raise TimeoutError(f"外接 Planner 单轮执行超过 {config.acp_turn_timeout:g}s")
             if result["stopReason"] != "end_turn":
                 raise RuntimeError(f"外接 Planner 未正常完成：{result['stopReason']}")
             response = LLMResponseResult.from_portable_output(
@@ -282,18 +316,21 @@ async def _generate_planner_response(
                 seen[key] = seen.get(key, 0) + 1
             state.data.update(seen=seen, policy=policy_key, system=system_keys, transient=transient, pending=None)
             await state.save()
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, TimeoutError):
             decisions.active = False
             state.data["pending"] = True
-            if not task.done():
-                await connection.notify("session/cancel", {"sessionId": external_session})
             try:
-                await asyncio.wait_for(asyncio.shield(task), min(config.acp_timeout, 2))
+                async with asyncio.timeout(min(config.acp_timeout, 2)):
+                    if not task.done():
+                        await connection.notify("session/cancel", {"sessionId": external_session})
+                    await asyncio.shield(task)
+            except (TimeoutError, ConnectionError, RuntimeError):
+                # 取消未获确认时由连接清理流程直接关闭传输，不再等待对端处理 session/close。
+                close_remote = False
+                logger.warning("外接 Planner 取消未确认，关闭传输: session=%s", external_session, exc_info=True)
+            else:
                 state.data.update(seen=seen, policy=policy_key, system=system_keys, transient=transient)
                 await state.save()
-            except asyncio.TimeoutError:
-                # 取消未获确认时关闭传输，不允许旧回合继续提交决策。
-                await connection.close(1)
             raise
         finally:
             decisions.active = False
