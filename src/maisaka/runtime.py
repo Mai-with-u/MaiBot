@@ -217,7 +217,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._planner_continuation_active = False
         self._planner_interrupt = PlannerInterruptController()
         self._monitor_session_start_task: Optional[asyncio.Task[None]] = None
-        self._monitor_visual_refresh_keys: set[tuple[str, str]] = set()
         self._tool_registry = ToolRegistry(
             blocked_tools=lambda context: {
                 (MaisakaBuiltinToolProvider.provider_name, name) for name in get_blocked_builtin_tools(context)
@@ -906,7 +905,9 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         """异步广播 MaiSaka 自己发出的消息，供 WebUI 实时展示。"""
 
         try:
-            asyncio.create_task(
+            loop = asyncio.get_running_loop()
+            self._register_monitor_visual_placeholder_refresh(message)
+            loop.create_task(
                 emit_message_sent(
                     session_id=self.session_id,
                     speaker_name=speaker_name,
@@ -927,22 +928,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     def _build_monitor_message_content(self, message: SessionMessage) -> str:
         """生成监控面板使用的消息可见文本。"""
 
-        return build_monitor_message_content(
-            message,
-            refresh_visual_components=self._refresh_monitor_visual_components,
-            log_prefix=self.log_prefix,
-        )
-
-    def _refresh_monitor_visual_components(self, message: SessionMessage) -> None:
-        """刷新待识别图片描述，并登记识别完成后的监控面板更新。"""
-
-        try:
-            from src.maisaka.visual.chat_history_refresher import _refresh_pending_visual_components
-
-            _refresh_pending_visual_components(message.raw_message.components)
-            self._register_monitor_visual_placeholder_refresh(message)
-        except Exception as exc:
-            logger.debug(f"{self.log_prefix} 刷新监控消息媒体描述失败: message_id={message.message_id} error={exc}")
+        return build_monitor_message_content(message, log_prefix=self.log_prefix)
 
     def _build_monitor_message_media(self, message: SessionMessage) -> list[dict[str, Any]]:
         """构造监控面板可切换展示的原始图片或表情。"""
@@ -961,54 +947,38 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     def refresh_monitor_image_placeholder(self, message: SessionMessage, image_hash: str) -> None:
         """图片识别完成后刷新监控面板里的对应消息。"""
 
-        self._schedule_monitor_visual_placeholder_refresh(message, (message.message_id, image_hash))
+        asyncio.get_running_loop().create_task(self._emit_monitor_message_updated(message, image_hash))
 
     def _register_monitor_visual_placeholder_refresh(self, message: SessionMessage) -> None:
         """登记监控面板中待识别图片的后续刷新。"""
 
         from src.maisaka.visual.chat_history_refresher import register_monitor_image_placeholder_refresh
 
-        for image in self._collect_sent_image_components(message.raw_message.components):
-            if not image.binary_hash:
-                continue
-            if image.content.strip() not in {"", "[图片，识别中.....]"}:
-                continue
-
-            refresh_key = (message.message_id, image.binary_hash)
-            if refresh_key in self._monitor_visual_refresh_keys:
-                continue
-
-            self._monitor_visual_refresh_keys.add(refresh_key)
+        hashes = [
+            image.binary_hash
+            for image in self._collect_sent_image_components(message.raw_message.components)
+            if image.binary_hash and image.content.strip() in {"", "[图片，识别中.....]"}
+        ]
+        if hashes:
             register_monitor_image_placeholder_refresh(
-                image.binary_hash,
+                hashes,
                 self,
                 message.message_id,
                 session_id=self.session_id,
                 message=message,
             )
 
-    def _schedule_monitor_visual_placeholder_refresh(
-        self,
-        message: SessionMessage,
-        refresh_key: tuple[str, str],
-    ) -> None:
-        try:
-            asyncio.create_task(self._emit_monitor_message_updated(message, refresh_key))
-        except RuntimeError as exc:
-            self._monitor_visual_refresh_keys.discard(refresh_key)
-            logger.debug(f"{self.log_prefix} 调度监控消息图片刷新失败: {exc}")
-
     async def _emit_monitor_message_updated(
         self,
         message: SessionMessage,
-        refresh_key: tuple[str, str],
+        image_hash: str,
     ) -> None:
         """图片识别完成后，原地刷新监控面板中的消息内容。"""
 
         try:
-            from src.maisaka.visual.chat_history_refresher import _refresh_pending_visual_components
+            from src.maisaka.visual.chat_history_refresher import refresh_monitor_image_description
 
-            if not _refresh_pending_visual_components(message.raw_message.components):
+            if not await refresh_monitor_image_description(message.raw_message.components, image_hash):
                 return
 
             user_info = message.message_info.user_info
@@ -1027,17 +997,21 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
                 reply_to=self._build_monitor_reply_preview(message),
                 media=self._build_monitor_message_media(message),
             )
-        finally:
-            self._monitor_visual_refresh_keys.discard(refresh_key)
+        except Exception:
+            logger.exception(
+                f"{self.log_prefix} 刷新监控图片描述失败: message_id={message.message_id} image_hash={image_hash}"
+            )
 
     def _emit_monitor_message_ingested(self, message: SessionMessage) -> None:
         """异步广播收到的新消息，供 WebUI 实时展示。"""
 
         try:
+            loop = asyncio.get_running_loop()
+            self._register_monitor_visual_placeholder_refresh(message)
             user_info = message.message_info.user_info
             group_info = message.message_info.group_info
             speaker_name = user_info.user_cardname or user_info.user_nickname or user_info.user_id
-            asyncio.create_task(
+            loop.create_task(
                 emit_message_ingested(
                     session_id=self.session_id,
                     speaker_name=speaker_name,
