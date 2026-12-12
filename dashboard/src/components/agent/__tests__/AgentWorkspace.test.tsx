@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { type AgentApi, type AgentEventsResponse, type AgentSessionSummary } from '@/lib/agent-api'
@@ -241,10 +241,62 @@ function makeMockApi(): AgentApi {
 }
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.clearAllMocks()
 })
 
 describe('AgentWorkspace', () => {
+  it.each(['cancelled', 'committed'])('does not restore a %s message as queued', async (outcome) => {
+    vi.useFakeTimers()
+    const api = makeMockApi()
+    const initial: AgentEventsResponse = {
+      backend: 'acp',
+      state: 'idle',
+      error: '',
+      pending: false,
+      events: [],
+      queued: [],
+      history_generation: 'gen-1',
+    }
+    const message = {
+      index: -1,
+      id: 'new-msg',
+      time: '2026-12-09T10:00:00+08:00',
+      kind: 'user',
+      items: [{ item_type: 'UserMessageItem', parts: [{ type: 'text', text: '本轮提问' }] }],
+    }
+    const poll = async (changes: Partial<AgentEventsResponse>) => {
+      vi.mocked(api.events).mockResolvedValue({ ...initial, ...changes })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000)
+      })
+    }
+    vi.mocked(api.events).mockResolvedValue(initial)
+    render(<AgentWorkspace api={api} titleKey="sidebar.menu.agent" />)
+    const input = screen.getByLabelText('chat.agent.message')
+    fireEvent.change(input, { target: { value: '本轮提问' } })
+    await act(async () => {
+      fireEvent.submit(input.closest('form')!)
+    })
+    expect(input).toHaveValue('')
+
+    await poll({ queued: [message] })
+    expect(screen.getByText('本轮提问')).toBeInTheDocument()
+    expect(screen.getByText('chat.agent.queued')).toBeInTheDocument()
+    if (outcome === 'committed') {
+      // 服务端先读取队列再读取历史，同一条消息可以在两个快照里同时出现。
+      await poll({ queued: [message], events: [{ ...message, index: 0 }] })
+      expect(screen.getByText('本轮提问')).toBeInTheDocument()
+      expect(screen.queryByText('chat.agent.queued')).not.toBeInTheDocument()
+      await poll({ history_reset: true, history_generation: 'gen-2' })
+    } else {
+      // 另一个窗口取消了尚未被消费的任务。
+      await poll({})
+    }
+    expect(screen.queryByText('本轮提问')).not.toBeInTheDocument()
+    expect(screen.queryByText('chat.agent.queued')).not.toBeInTheDocument()
+  })
+
   it('renders multi-session tabs with real chat names, live plan, and supports cancel & reset', async () => {
     const api = makeMockApi()
     render(<AgentWorkspace api={api} titleKey="sidebar.menu.agent" />)
@@ -437,7 +489,7 @@ describe('AgentWorkspace', () => {
     fireEvent.change(input, { target: { value: '发往当前视图的消息' } })
     fireEvent.submit(input.closest('form')!)
     await waitFor(() => {
-      expect(api.message).toHaveBeenCalledWith('发往当前视图的消息', '')
+      expect(api.message).toHaveBeenCalledWith('发往当前视图的消息', '', false)
     })
   })
 
@@ -829,7 +881,7 @@ describe('AgentWorkspace', () => {
     expect(sendBtn).not.toBeDisabled()
     fireEvent.click(sendBtn)
     await waitFor(() => {
-      expect(api.message).toHaveBeenCalledWith('发给群A的草稿', '')
+      expect(api.message).toHaveBeenCalledWith('发给群A的草稿', '', false)
     })
   })
 
@@ -870,7 +922,7 @@ describe('AgentWorkspace', () => {
     fireEvent.change(input, { target: { value: '仅在WebUI执行' } })
     fireEvent.submit(input.closest('form')!)
     await waitFor(() => {
-      expect(api.message).toHaveBeenCalledWith('仅在WebUI执行', 'chat_a')
+      expect(api.message).toHaveBeenCalledWith('仅在WebUI执行', 'chat_a', false)
     })
 
     // 4. 显式勾选回传复选框后，发送携带 replyToChat=true

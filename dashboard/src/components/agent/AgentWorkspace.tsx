@@ -293,7 +293,6 @@ function stateLight(state: string, failed: boolean): LightStatus {
 }
 
 function AgentHistory({
-  submitted,
   api,
   sessions,
   onSessionsChange,
@@ -301,10 +300,8 @@ function AgentHistory({
   effectiveScope,
   onSelectScope,
   onResetScope,
-  onCancelSubmitted,
   onSessionScopeChange,
 }: {
-  submitted: AgentEvent[]
   api: AgentApi
   sessions: AgentSessionSummary[]
   onSessionsChange: (sessions: AgentSessionSummary[]) => void
@@ -312,7 +309,6 @@ function AgentHistory({
   effectiveScope: string
   onSelectScope: (scopeKey: string) => void
   onResetScope: (scopeKey: string) => void
-  onCancelSubmitted: (taskId: string) => void
   onSessionScopeChange: (scope: 'per_chat' | 'shared') => void
 }) {
   const { t } = useTranslation()
@@ -340,7 +336,7 @@ function AgentHistory({
 
   useEffect(() => {
     if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
-  }, [events, queued, submitted, pending, effectiveScope])
+  }, [events, queued, pending, effectiveScope])
 
   useEffect(() => {
     const abort = new AbortController()
@@ -474,18 +470,13 @@ function AgentHistory({
     button?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }
 
-  const committed = new Set(events.map((event) => event.id))
-  const combinedEvents = useMemo(
-    () =>
-      mergeTextEvents(
-        [
-          ...new Map(
-            [...submitted, ...queued, ...events].map((event) => [event.id, event] as const)
-          ).values(),
-        ].sort((a, b) => Date.parse(a.time) - Date.parse(b.time))
-      ),
-    [submitted, queued, events]
-  )
+  const combinedEvents = useMemo(() => {
+    // 同一条消息可能同时出现在队列和历史中，以历史记录为准。
+    const byId = new Map([...queued, ...events].map((event) => [event.id, event] as const))
+    return mergeTextEvents(
+      [...byId.values()].sort((a, b) => Date.parse(a.time) - Date.parse(b.time))
+    )
+  }, [queued, events])
 
   const visible = useMemo(() => {
     if (effectiveScope === ALL_SCOPES) return combinedEvents
@@ -552,9 +543,6 @@ function AgentHistory({
     setActionBusy(true)
     try {
       const res = await api.cancel({ taskId, scopeKey })
-      if (taskId) {
-        onCancelSubmitted(taskId)
-      }
       if (res.session_detached) {
         setActionNotice(t('chat.agent.cancelDetachedNotice'))
       } else if (res.acknowledged === false) {
@@ -1071,7 +1059,7 @@ function AgentHistory({
                       {eventScopeLabel}
                     </Badge>
                   )}
-                  {input && !committed.has(event.id) && (
+                  {input && event.index === -1 && (
                     <span className="bg-muted rounded-full px-2 py-0.5">
                       {t('chat.agent.queued')}
                     </span>
@@ -1116,7 +1104,6 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [submitted, setSubmitted] = useState<AgentEvent[]>([])
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
   const [sessionScope, setSessionScope] = useState<'per_chat' | 'shared'>('per_chat')
   const [selectedScope, setSelectedScope] = useState(ALL_SCOPES)
@@ -1148,8 +1135,6 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
     setStaleDraftTarget({ scopeKey: lostScope, label })
   }, [])
 
-  const cancelledTaskIdsRef = useRef<Set<string>>(new Set())
-
   const handleSelectScope = useCallback((scopeKey: string) => {
     if (scopeKey === selectedScopeRef.current) return
     selectedScopeRef.current = scopeKey
@@ -1169,16 +1154,6 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
     },
     [markDraftStaleIfNeeded]
   )
-
-  const handleCancelSubmitted = useCallback((taskId: string) => {
-    const cancelled = cancelledTaskIdsRef.current
-    cancelled.add(taskId)
-    if (cancelled.size > 128) {
-      const oldest = cancelled.values().next().value
-      if (oldest !== undefined) cancelled.delete(oldest)
-    }
-    setSubmitted((current) => current.filter((item) => item.id !== taskId))
-  }, [])
 
   const handleSessionsChange = useCallback(
     (nextSessions: AgentSessionSummary[]) => {
@@ -1230,7 +1205,6 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
         <h1 className="mr-auto font-semibold">{t(titleKey)}</h1>
       </header>
       <AgentHistory
-        submitted={submitted}
         api={api}
         sessions={sessions}
         onSessionsChange={handleSessionsChange}
@@ -1238,7 +1212,6 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
         effectiveScope={effectiveScope}
         onSelectScope={handleSelectScope}
         onResetScope={handleResetScope}
-        onCancelSubmitted={handleCancelSubmitted}
         onSessionScopeChange={setSessionScope}
       />
       {staleDraftTarget && (
@@ -1315,25 +1288,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
           setBusy(true)
           setError('')
           try {
-            const sent = willReplyToChat
-              ? await api.message(text, targetScopeForSend, true)
-              : await api.message(text, targetScopeForSend)
-            if (!cancelledTaskIdsRef.current.delete(sent.id)) {
-              setSubmitted((current) => [
-                ...current,
-                {
-                  id: sent.id,
-                  backend: sent.backend,
-                  scope_key: sent.scope_key,
-                  chat_id: sent.chat_id,
-                  chat_name: sent.chat_name,
-                  index: -1,
-                  time: new Date().toISOString(),
-                  kind: 'user',
-                  items: [{ item_type: 'UserMessageItem', parts: [{ type: 'text', text }] }],
-                },
-              ])
-            }
+            await api.message(text, targetScopeForSend, willReplyToChat)
             setText('')
             setStaleDraftTarget(null)
           } catch (cause) {
