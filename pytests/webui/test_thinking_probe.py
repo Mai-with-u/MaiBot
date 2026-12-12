@@ -699,10 +699,8 @@ def probe_route(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.asyncio
 async def test_route_can_test_unsaved_model_with_saved_provider(probe_route, monkeypatch: pytest.MonkeyPatch) -> None:
     model_routes, app = probe_route
-    monkeypatch.setattr(model_routes, "_get_provider_config", lambda name: {
-        "name": name, "base_url": "https://example.com/v1", "api_key": "secret-test-key", "client_type": "openai",
-    })
-    monkeypatch.setattr(model_routes, "_get_model_config", lambda name: pytest.fail("不应要求模型已保存"))
+    provider = {"name": "saved-provider", "base_url": "https://example.com/v1", "api_key": "secret-test-key"}
+    monkeypatch.setattr(model_routes, "read_effective_config", lambda path: {"api_providers": [provider]})
 
     async def fake_probe(provider, request, **kwargs: Any):
         assert provider.name == "saved-provider"

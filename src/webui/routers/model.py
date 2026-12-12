@@ -4,13 +4,11 @@
 提供从各个 AI 厂商 API 获取可用模型列表的代理接口
 """
 
-from pathlib import Path
-from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import asyncio
 import io
 import math
-import os
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -29,7 +27,7 @@ from src.common.logger import get_logger
 from src.common.network_security import validate_public_url
 from src.common.prompt_i18n import load_prompt
 from src.common.runtime_loop import run_on_main_loop
-from src.config.config import CONFIG_DIR
+from src.config.config import MODEL_CONFIG_PATH
 from src.config.model_configs import APIProvider, TaskConfig
 from src.config.shared_models import read_effective_config
 from src.llm_models.exceptions import RespNotOkException, RespParseException
@@ -156,9 +154,7 @@ def get_registered_client_types():
 @router.post("/probe-thinking", response_model=ThinkingProbeResponse)
 async def probe_model_thinking(request: ThinkingProbeRequest, http_request: Request) -> ThinkingProbeResponse:
     """探测未保存模型的思考开关，凭证仅从已保存的厂商配置读取。"""
-    provider_config = await asyncio.to_thread(_get_provider_config, request.api_provider)
-    if provider_config is None:
-        raise HTTPException(status_code=404, detail="未找到 API 提供商，请先保存厂商配置")
+    provider_config = _get_provider_config(await _read_model_config(), request.api_provider)
     if provider_config.get("client_type", "openai") not in {"openai", "openai_responses"}:
         raise HTTPException(status_code=400, detail="自动测试仅支持 OpenAI Chat Completions 和 Responses 兼容客户端")
     try:
@@ -206,9 +202,10 @@ async def _preview_audio(provider: APIProvider, request: SpeechPreviewRequest) -
 @router.post("/preview-speech", response_class=Response)
 async def preview_speech(request: SpeechPreviewRequest) -> Response:
     """直接试听当前表单音色，新连接仅向模板的官方地址发送密钥。"""
-    if (request.api_provider is None) == (request.draft_api_key is None):
-        raise HTTPException(status_code=400, detail="请选择已有提供商，或填写新连接的 API Key")
-    if request.draft_api_key is not None:
+    if request.api_provider is not None and request.draft_api_key is None:
+        saved = _get_provider_config(await _read_model_config(), request.api_provider)
+        provider = APIProvider(**saved)
+    elif request.api_provider is None and request.draft_api_key is not None:
         official_url = resolve_tts_official_base_url(request.model_identifier)
         if official_url is None:
             raise HTTPException(status_code=400, detail="插件或未知模板请使用已保存的提供商连接")
@@ -217,13 +214,7 @@ async def preview_speech(request: SpeechPreviewRequest) -> Response:
             raise HTTPException(status_code=400, detail="请填写 API Key")
         provider = APIProvider(name="语音试听", base_url=official_url, api_key=key)
     else:
-        provider_name = request.api_provider
-        if provider_name is None:
-            raise HTTPException(status_code=400, detail="请选择已有提供商，或填写新连接的 API Key")
-        saved = await asyncio.to_thread(_get_provider_config, provider_name)
-        if saved is None:
-            raise HTTPException(status_code=404, detail="找不到所选提供商")
-        provider = APIProvider(**saved)
+        raise HTTPException(status_code=400, detail="请选择已有提供商，或填写新连接的 API Key")
     try:
         async with asyncio.timeout(60):
             audio = await _preview_audio(provider, request)
@@ -244,10 +235,15 @@ async def preview_speech(request: SpeechPreviewRequest) -> Response:
 async def test_model_capability(request: ModelTestRequest):
     """测试单个模型的文本、tool call 与可选视觉能力。"""
     model_name = request.model_name.strip()
-    model_config = await asyncio.to_thread(_get_model_config, model_name)
-    if model_config is None:
-        raise HTTPException(status_code=404, detail=f"未找到模型: {model_name}")
+    config = await _read_model_config()
+    for model in config.get("models", []):
+        if model["name"] == model_name:
+            return await _test_configured_model(model)
+    raise HTTPException(status_code=404, detail=f"未找到模型: {model_name}")
 
+
+async def _test_configured_model(model_config: Mapping[str, Any]) -> ModelTestResponse:
+    model_name = model_config["name"]
     # 按升级后持久化的显式类型选择测试接口，缺失或非法类型直接报错。
     model_type = model_config["model_type"]
     if model_type == "tts":
@@ -261,15 +257,12 @@ async def test_model_capability(request: ModelTestRequest):
     if model_type != "llm":
         raise ValueError(f"模型 {model_name} 的 model_type 无效: {model_type}")
 
-    replyer_test = _is_replyer_test_model(model_config)
+    # 按统一档位注册表识别专用回复模型，允许修改显示名称或提供商名称。
+    replyer_test = is_dedicated_replyer_model(model_config)
     visual_enabled = not replyer_test and bool(model_config.get("visual", False))
     start_time = time.time()
     try:
-        orchestrator = (
-            _SingleModelTestOrchestrator(model_name=model_name, replyer_test=True)
-            if replyer_test
-            else _SingleModelTestOrchestrator(model_name=model_name)
-        )
+        orchestrator = _SingleModelTestOrchestrator(model_name=model_name, replyer_test=replyer_test)
         context_factory = (
             await asyncio.to_thread(_build_replyer_test_context_factory)
             if replyer_test
@@ -389,54 +382,20 @@ async def _fetch_models_from_provider(
     return parser_cls.parse_model_list_response(data)
 
 
-def _get_provider_config(provider_name: str) -> Optional[Dict]:
-    """
-    从 model_config.toml 获取指定提供商的配置
-
-    Args:
-        provider_name: 提供商名称
-
-    Returns:
-        提供商配置，如果未找到则返回 None
-    """
-    config_path = os.path.join(CONFIG_DIR, "model_config.toml")
-    if not os.path.exists(config_path):
-        return None
-
+async def _read_model_config() -> Dict[str, Any]:
+    """在线程中读取当前实例与共享目录合并后的模型配置。"""
     try:
-        config_data = read_effective_config(Path(config_path))
-
-        providers = config_data.get("api_providers", [])
-        provider = next((provider for provider in providers if provider.get("name") == provider_name), None)
-        return dict(provider) if provider is not None else None
-    except Exception as e:
-        logger.error(f"读取提供商配置失败: {e}")
-        return None
+        return await asyncio.to_thread(read_effective_config, MODEL_CONFIG_PATH)
+    except (OSError, ValueError) as exc:
+        logger.exception("读取模型配置失败")
+        raise HTTPException(status_code=500, detail="读取模型配置失败，请检查模型配置文件和共享模型目录") from exc
 
 
-def _get_model_config(model_name: str) -> Optional[Dict]:
-    """
-    从 model_config.toml 获取指定模型的配置。
-
-    Args:
-        model_name: 模型名称。
-
-    Returns:
-        模型配置，如果未找到则返回 None。
-    """
-    config_path = os.path.join(CONFIG_DIR, "model_config.toml")
-    if not os.path.exists(config_path):
-        return None
-
-    try:
-        config_data = read_effective_config(Path(config_path))
-
-        models = config_data.get("models", [])
-        model = next((model for model in models if model.get("name") == model_name), None)
-        return dict(model) if model is not None else None
-    except Exception as e:
-        logger.error(f"读取模型配置失败: {e}")
-        return None
+def _get_provider_config(config: Dict[str, Any], provider_name: str) -> Dict[str, Any]:
+    for provider in config.get("api_providers", []):
+        if provider["name"] == provider_name:
+            return provider
+    raise HTTPException(status_code=404, detail=f"未找到提供商: {provider_name}")
 
 
 _EMBEDDING_TEST_TEXTS = ("今天天气真好", "今日天气十分晴朗", "猫在键盘上散步")
@@ -589,11 +548,6 @@ def _format_model_test_error(error: Exception) -> str:
         lines.append(snapshot_info)
 
     return "\n".join(lines)
-
-
-def _is_replyer_test_model(model_config: Dict[str, Any]) -> bool:
-    """按统一档位注册表识别专用回复模型，允许修改显示名称或提供商名称。"""
-    return is_dedicated_replyer_model(model_config)
 
 
 def _build_replyer_test_context_factory() -> Callable[[BaseClient], List[ContextItem]]:
@@ -749,10 +703,7 @@ async def get_provider_models(
 
     通过提供商名称查找配置，然后请求对应的模型列表端点。
     """
-    provider_config = await asyncio.to_thread(_get_provider_config, provider_name)
-    if not provider_config:
-        raise HTTPException(status_code=404, detail=f"未找到提供商: {provider_name}")
-
+    provider_config = _get_provider_config(await _read_model_config(), provider_name)
     base_url = provider_config.get("base_url")
     api_key = provider_config.get("api_key", "")
     client_type = provider_config.get("client_type", "openai")
@@ -947,22 +898,8 @@ async def test_provider_connection_by_name(
     """
     通过提供商名称测试连接（从配置文件读取信息）
     """
-    # 配置文件读取交给线程，避免阻塞 WebUI 事件循环。
-    def read_config() -> Dict[str, Any]:
-        model_config_path = os.path.join(CONFIG_DIR, "model_config.toml")
-        if not os.path.exists(model_config_path):
-            raise HTTPException(status_code=404, detail="配置文件不存在")
-        return read_effective_config(Path(model_config_path))
-
-    config = await asyncio.to_thread(read_config)
-
-    # 查找提供商
-    providers = config.get("api_providers", [])
-    provider = next((item for item in providers if item.get("name") == provider_name), None)
-
-    if not provider:
-        raise HTTPException(status_code=404, detail=f"未找到提供商: {provider_name}")
-
+    config = await _read_model_config()
+    provider = _get_provider_config(config, provider_name)
     base_url = provider.get("base_url", "")
     api_key = provider.get("api_key", "")
     client_type = provider.get("client_type", "openai")
@@ -979,7 +916,7 @@ async def test_provider_connection_by_name(
                 status_code=400,
                 detail=profile_spec.dedicated_connection_test_empty_error or "请先为专用回复服务添加一个回复模型",
             )
-        result = await test_model_capability(ModelTestRequest(model_name=selected_model["name"]))
+        result = await _test_configured_model(selected_model)
         return {
             "network_ok": result.success,
             "api_key_valid": result.success,

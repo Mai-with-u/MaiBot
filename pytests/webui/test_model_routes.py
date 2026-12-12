@@ -4,43 +4,59 @@
 并且不会回退到 OpenAI 兼容接口使用的 Bearer 认证方式。
 """
 
-import importlib
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any, Dict, List, TypeVar
+
 import base64
+import importlib
 import struct
 import sys
 import zlib
-from types import ModuleType, SimpleNamespace
-from typing import Any, Dict, List, TypeVar
 
 import pytest
 
 
 def load_model_routes(monkeypatch: pytest.MonkeyPatch):
     """在导入路由前 stub 配置与认证依赖模块，避免测试时触发真实初始化。"""
-    from src.config.model_configs import TaskConfig
+    from src.config.model_configs import ModelTaskConfig
 
     class DummyConfigManager:
         def get_model_config(self):
-            return SimpleNamespace(
-                api_providers=[],
-                model_task_config=SimpleNamespace(
-                    vlm=TaskConfig(),
-                    planner=TaskConfig(),
-                    utils=TaskConfig(),
-                ),
-            )
+            return SimpleNamespace(api_providers=[], model_task_config=ModelTaskConfig())
 
         def register_reload_callback(self, callback: Any) -> None:
             return None
 
     config_module = ModuleType("src.config.config")
-    config_module.__dict__["CONFIG_DIR"] = "."
+    config_module.__dict__["MODEL_CONFIG_PATH"] = Path("model_config.toml")
     config_module.__dict__["config_manager"] = DummyConfigManager()
     config_module.__dict__["global_config"] = SimpleNamespace()
     monkeypatch.setitem(sys.modules, "src.config.config", config_module)
 
     sys.modules.pop("src.webui.routers.model", None)
     return importlib.import_module("src.webui.routers.model")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content, status", [(None, 500), ("[[models]", 500), ("models = []", 404)])
+async def test_lookup_distinguishes_config_errors_from_unknown_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: str | None, status: int
+) -> None:
+    routes = load_model_routes(monkeypatch)
+    path = tmp_path / "model_config.toml"
+    monkeypatch.setattr(routes, "MODEL_CONFIG_PATH", path)
+    monkeypatch.delenv("MAIBOT_SHARED_MODEL_CATALOG", raising=False)
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    with pytest.raises(routes.HTTPException) as model_error:
+        await routes.test_model_capability(routes.ModelTestRequest(model_name="unknown"))
+    with pytest.raises(routes.HTTPException) as provider_error:
+        await routes.test_provider_connection_by_name(provider_name="unknown")
+    for error in (model_error.value, provider_error.value):
+        assert error.status_code == status
+        if status == 500:
+            assert isinstance(error.__cause__, (OSError, ValueError))
 
 
 @pytest.mark.asyncio
@@ -51,9 +67,8 @@ async def test_replyer_model_uses_chat_reply_instead_of_tools(
 ) -> None:
     """专用回复模型应使用真实回复模板，正文为空才判失败，不要求工具调用。"""
     model_routes = load_model_routes(monkeypatch)
-    monkeypatch.setattr(model_routes, "_get_model_config", lambda name: {
-        "model_type": "llm", "model_identifier": identifier, "visual": True,
-    })
+    model = {"name": "V麦回复", "model_type": "llm", "model_identifier": identifier, "visual": True}
+    monkeypatch.setattr(model_routes, "read_effective_config", lambda path: {"models": [model]})
     captured = {}
 
     class FakeOrchestrator:
@@ -105,19 +120,19 @@ model_identifier = "mai_replier"
 model_type = "llm"
 ''', encoding="utf-8",
     )
-    monkeypatch.setattr(model_routes, "CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
 
-    async def fake_model_test(request):
-        assert request.model_name == "mai_replier"
+    async def fake_model_test(model):
+        assert model["name"] == "mai_replier"
         return model_routes.ModelTestResponse(
-            success=True, model_name=request.model_name, visual_tested=False,
+            success=True, model_name=model["name"], visual_tested=False,
             tool_call_ok=False, test_kind="replyer", latency_ms=12.0,
         )
 
     async def unexpected_generic_test(**kwargs):
         pytest.fail("麦麦特调回复不应执行通用连接测试")
 
-    monkeypatch.setattr(model_routes, "test_model_capability", fake_model_test)
+    monkeypatch.setattr(model_routes, "_test_configured_model", fake_model_test)
     monkeypatch.setattr(model_routes, "_test_provider_connection", unexpected_generic_test)
     result = await model_routes.test_provider_connection_by_name(provider_name="renamed-provider")
     assert result["network_ok"] is True
@@ -249,9 +264,8 @@ async def test_empty_provider_key_fetches_models_without_authentication(monkeypa
     calls = []
     response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"data": [{"id": "local-model"}]})
     monkeypatch.setattr(model_routes.httpx, "AsyncClient", build_async_client_factory([response], calls))
-    monkeypatch.setattr(model_routes, "_get_provider_config", lambda name: {
-        "name": name, "base_url": "http://localhost:11434/v1", "api_key": api_key, "auth_type": auth_type,
-    })
+    provider = {"name": "local", "base_url": "http://localhost:11434/v1", "api_key": api_key, "auth_type": auth_type}
+    monkeypatch.setattr(model_routes, "read_effective_config", lambda path: {"api_providers": [provider]})
     result = await model_routes.get_provider_models(provider_name="local", parser="openai", endpoint="/models")
     assert result["models"][0]["id"] == "local-model"
     assert calls[0]["headers"] == {}
@@ -277,7 +291,7 @@ client_type = "gemini"
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(model_routes, "CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
 
     captured_kwargs: dict[str, Any] = {}
 
@@ -324,12 +338,13 @@ visual = true
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(model_routes, "CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
 
     captured: dict[str, Any] = {}
 
     class FakeOrchestrator:
-        def __init__(self, model_name: str):
+        def __init__(self, model_name: str, *, replyer_test: bool) -> None:
+            assert not replyer_test
             captured["model_name"] = model_name
 
         async def generate_response_with_context_async(self, **kwargs: Any):
@@ -383,7 +398,7 @@ model_list = ["embed-model"]
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(model_routes, "CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
 
     captured: dict[str, Any] = {}
 
@@ -422,7 +437,7 @@ async def test_test_model_capability_tests_visual_embedding_via_images(
         'model_type = "image_embedding"\napi_provider = "Fake"\n',
         encoding="utf-8",
     )
-    monkeypatch.setattr(model_routes, "CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
     images: list[bytes] = []
 
     class FakeOrchestrator:
@@ -474,10 +489,11 @@ model_list = ["other-embed-model"]
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(model_routes, "CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(model_routes, "MODEL_CONFIG_PATH", tmp_path / "model_config.toml")
 
     class FakeOrchestrator:
-        def __init__(self, model_name: str):
+        def __init__(self, model_name: str, *, replyer_test: bool) -> None:
+            assert not replyer_test
             self.model_name = model_name
 
         async def get_embedding(self, embedding_input: str, **kwargs: Any):
@@ -549,16 +565,13 @@ async def test_get_provider_models_delegates_gemini_polymorphically(
     }
     response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
     monkeypatch.setattr(model_routes.httpx, "AsyncClient", build_async_client_factory([response], calls))
-    monkeypatch.setattr(
-        model_routes,
-        "_get_provider_config",
-        lambda name: {
-            "name": name,
-            "base_url": "https://generativelanguage.googleapis.com/v1beta",
-            "api_key": "gem-key",
-            "client_type": "gemini",
-        },
-    )
+    provider = {
+        "name": "Gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "api_key": "gem-key",
+        "client_type": "gemini",
+    }
+    monkeypatch.setattr(model_routes, "read_effective_config", lambda path: {"api_providers": [provider]})
 
     result = await model_routes.get_provider_models(
         provider_name="Gemini",
@@ -596,16 +609,8 @@ async def test_get_provider_models_delegates_anthropic_polymorphically(
     payload = {"data": [{"id": "claude-sonnet-4", "display_name": "Claude Sonnet 4", "owned_by": "anthropic"}]}
     response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
     monkeypatch.setattr(model_routes.httpx, "AsyncClient", build_async_client_factory([response], calls))
-    monkeypatch.setattr(
-        model_routes,
-        "_get_provider_config",
-        lambda name: {
-            "name": name,
-            "base_url": base_url,
-            "api_key": "ant-key",
-            "client_type": "anthropic",
-        },
-    )
+    provider = {"name": "Anthropic", "base_url": base_url, "api_key": "ant-key", "client_type": "anthropic"}
+    monkeypatch.setattr(model_routes, "read_effective_config", lambda path: {"api_providers": [provider]})
 
     result = await model_routes.get_provider_models(provider_name="Anthropic")
 
