@@ -11,6 +11,9 @@ from src.services import chat_migration_service as service
 from src.services.chat_migration_gate import ChatMigrationGate
 
 
+SOURCE_RULE = 'rules = [{platform = "qq", item_id = "123", type = "group", enabled = true}]\n'
+
+
 @pytest.fixture
 def runtime(database_store, monkeypatch, tmp_path):  # noqa: F811 - imported pytest fixture
     from src.chat.heart_flow.heartflow_manager import heartflow_manager
@@ -44,7 +47,7 @@ async def start_preview():
     choices = {conflict["id"]: "both" for conflict in job["conflicts"]}
     await service._start(job["id"], choices, True)
     await service.running[job["id"]]
-    return service.store.get(job["id"])
+    return await asyncio.to_thread(service.store.get, job["id"])
 
 
 @pytest.mark.asyncio
@@ -68,6 +71,58 @@ async def test_database_failure_restores_memory_before_resuming(runtime, monkeyp
     job = await start_preview()
     assert job["status"] == "failed"
     assert "database failure" in job["error"]
+    assert calls == ["snapshot", "apply", "restore"]
+    assert not service.chat_migration_gate.blocked
+
+
+@pytest.mark.asyncio
+async def test_config_edit_during_memory_apply_preserves_edit_and_restores_memory(runtime, monkeypatch):
+    _, calls = runtime
+    config = service.BOT_CONFIG_PATH
+    await asyncio.to_thread(config.write_text, SOURCE_RULE, encoding="utf-8")
+    edited = SOURCE_RULE + 'title = "edited"\n'
+    memory = service.memory
+
+    async def edit_during_apply(action, **kwargs):
+        result = await memory(action, **kwargs)
+        if action == "apply":
+            await asyncio.to_thread(config.write_text, edited, encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(service, "memory", edit_during_apply)
+    reload_config = AsyncMock(return_value=True)
+    monkeypatch.setattr(service.config_manager, "reload_config", reload_config)
+    job = await start_preview()
+    assert job["status"] == "failed"
+    assert "配置在预览后发生变化" in job["error"]
+    assert await asyncio.to_thread(config.read_text, encoding="utf-8") == edited
+    reload_config.assert_not_awaited()
+    assert calls == ["snapshot", "apply", "restore"]
+    assert not service.chat_migration_gate.blocked
+
+
+@pytest.mark.asyncio
+async def test_config_rollback_conflict_does_not_skip_or_repeat_memory_restore(runtime, monkeypatch):
+    store, calls = runtime
+    config = service.BOT_CONFIG_PATH
+    await asyncio.to_thread(config.write_text, SOURCE_RULE, encoding="utf-8")
+    edited = SOURCE_RULE + 'title = "edited again"\n'
+
+    def edit_then_fail(*args):
+        config.write_text(edited, encoding="utf-8")
+        raise RuntimeError("database failure")
+
+    monkeypatch.setattr(store, "apply", edit_then_fail)
+    monkeypatch.setattr(service.config_manager, "reload_config", AsyncMock(return_value=True))
+    job = await start_preview()
+    assert job["status"] == "recovery_required"
+    assert await asyncio.to_thread(config.read_text, encoding="utf-8") == edited
+    assert service.chat_migration_gate.blocked == {"A", "B"}
+    assert calls == ["snapshot", "apply", "restore"]
+
+    await asyncio.to_thread(config.write_text, job["payload"]["rendered_config"], encoding="utf-8")
+    await service.recover(job["id"])
+    assert await asyncio.to_thread(config.read_text, encoding="utf-8") == SOURCE_RULE
     assert calls == ["snapshot", "apply", "restore"]
     assert not service.chat_migration_gate.blocked
 

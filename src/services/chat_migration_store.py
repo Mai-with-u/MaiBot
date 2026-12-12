@@ -16,38 +16,7 @@ from src.common.database.chat_migration_models import copies, jobs, metadata
 from src.common.database.jargon_snapshots import materialize, read_jargons
 from src.common.database.jargon_scope_transfers import inherit_scope_members, stored_jargon_members, term_key
 
-
-# 表归属须显式声明，新增聊天流数据表时不得静默漏迁。
-SCOPES = {
-    "mai_messages": "session_id",
-    "tool_records": "session_id",
-    "llm_usage": "session_id",
-    "maisaka_monitor_events": "session_id",
-    "expressions": "session_id",
-    "file_bindings": "session_id",
-    "statistics_usage_hourly": "session_id",
-    "high_frequency_terms": "chat_id",
-    "sharing_group_members": "session_id",
-    "maisaka_reply_effects": "session_id",
-    "learned_commands": "session_id",
-}
-# 消息小时统计按真实收发对象聚合，是实例历史统计，不属于聊天流副本。
-EXCLUDED = {"jargon_learning_records", "chat_sessions", "webui_help_turns", "statistics_message_hourly"}
-LABELS = {
-    "mai_messages": "聊天消息",
-    "tool_records": "工具调用",
-    "llm_usage": "模型用量",
-    "maisaka_monitor_events": "观察记录",
-    "expressions": "表达",
-    "file_bindings": "附件绑定",
-    "statistics_message_hourly": "消息统计",
-    "statistics_usage_hourly": "用量统计",
-    "high_frequency_terms": "词频",
-    "sharing_group_members": "相通组成员关系",
-    "jargons": "黑话",
-    "maisaka_reply_effects": "回复评估记录",
-    "learned_commands": "学习的命令",
-}
+from .chat_data_scopes import EXCLUDED, SCOPES
 
 
 def encode(value: Any) -> Any:
@@ -291,6 +260,9 @@ class MigrationStore:
         return f"{source}:{key}"
 
     def already_copied(self, data: Dict[str, Any], name: str, row: Dict[str, Any], source: str, target: str) -> bool:
+        # 成员可以随时退组或重新加入，是否需要复制只取决于目标当前的组关系。
+        if name == "sharing_group_members":
+            return row["group_id"] in data["_target_ids"][(name, target)]
         # 黑话可由多个聊天流直接共用；目标已在作用域内时，并不存在待迁入的副本。
         if (
             name == "jargons"
@@ -406,7 +378,11 @@ class MigrationStore:
                     if group_choice == "target":
                         continue
                     if group_choice == "source":
-                        conn.execute(table.delete().where(table.c.session_id == target))
+                        removed = data["_target_ids"][(name, target)] - data["_target_ids"][(name, source)]
+                        if removed:
+                            conn.execute(
+                                table.delete().where(table.c.session_id == target, table.c.group_id.in_(removed))
+                            )
                 for original in self.source_rows(data, name, source):
                     if self.already_copied(data, name, original, source, target):
                         continue

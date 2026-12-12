@@ -1,6 +1,6 @@
 """在线聊天流复制的预览、冲突确认、执行与失败恢复。"""
 
-from typing import Any, Dict, Set
+from typing import Any, Dict, List, Set
 
 import asyncio
 
@@ -9,8 +9,9 @@ from src.common.runtime_loop import run_on_main_loop
 from src.config.config import BOT_CONFIG_PATH, config_manager
 
 from . import chat_migration_config as configuration
+from .chat_data_scopes import LABELS
 from .chat_migration_gate import chat_migration_gate, settled_thread
-from .chat_migration_store import LABELS, MigrationStore, digest
+from .chat_migration_store import MigrationStore, digest
 
 
 store = MigrationStore(engine)
@@ -178,9 +179,17 @@ async def execute(job_id: str) -> None:
             expected=payload["memory"]["fingerprint"],
         )
         if payload["rendered_config"] != raw:
-            payload["config_started"] = True
-            await asyncio.to_thread(store.update, job_id, "configuration", payload)
-            await settled_thread(configuration.replace, BOT_CONFIG_PATH, digest(raw), payload["rendered_config"])
+            def mark_config_started() -> None:
+                store.update(job_id, "configuration", {**payload, "config_started": True})
+                payload["config_started"] = True
+
+            await settled_thread(
+                configuration.replace,
+                BOT_CONFIG_PATH,
+                payload["config"]["fingerprint"],
+                payload["rendered_config"],
+                before_write=mark_config_started,
+            )
             if not await config_manager.reload_config(changed_scopes=["bot"]):
                 raise RuntimeError("迁移配置热重载失败")
         await asyncio.to_thread(store.update, job_id, "database", payload)
@@ -221,16 +230,28 @@ async def finalize(job_id: str) -> None:
 
 
 async def rollback(job_id: str, payload: Dict[str, Any]) -> None:
+    """分别撤销配置和记忆写入，重试时只处理尚未恢复的部分。"""
+    errors: List[Exception] = []
     if payload.get("config_started"):
-        raw = await asyncio.to_thread(BOT_CONFIG_PATH.read_text, encoding="utf-8")
-        if raw != payload["config"]["raw"]:
+        try:
             await settled_thread(
-                configuration.replace, BOT_CONFIG_PATH, digest(payload["rendered_config"]), payload["config"]["raw"]
+                configuration.restore, BOT_CONFIG_PATH, payload["config"]["raw"], payload["rendered_config"]
             )
             if not await config_manager.reload_config(changed_scopes=["bot"]):
                 raise RuntimeError("恢复配置热重载失败")
+            payload["config_started"] = False
+        except Exception as exc:
+            errors.append(exc)
     if payload.get("memory_started"):
-        await memory("restore", job_id=job_id)
+        try:
+            await memory("restore", job_id=job_id)
+            payload["memory_started"] = False
+        except Exception as exc:
+            errors.append(exc)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup(f"恢复配置失败 {errors[0]}，恢复记忆失败 {errors[1]}", errors)
 
 
 async def recover(job_id: str) -> Dict[str, Any]:
@@ -245,7 +266,11 @@ async def recover(job_id: str) -> Dict[str, Any]:
         if job["payload"].get("database_committed"):
             await finalize(job_id)
         else:
-            await rollback(job_id, job["payload"])
+            try:
+                await rollback(job_id, job["payload"])
+            except BaseException as exc:
+                await asyncio.to_thread(store.update, job_id, "recovery_required", job["payload"], f"恢复失败 {exc}")
+                raise
             await asyncio.to_thread(store.update, job_id, "failed", job["payload"], "迁移已恢复，请重新创建预览")
         chat_migration_gate.resume({job["source"], job["target"]})
         return {"success": True}

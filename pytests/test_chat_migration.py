@@ -57,6 +57,36 @@ def test_repeat_and_reverse_do_not_duplicate(store):
         assert conn.execute(text("SELECT count(*) FROM mai_messages")).scalar_one() == 2
 
 
+@pytest.mark.parametrize(
+    ("choice", "expected"),
+    [("source", {"g1", "g3"}), ("both", {"g1", "g2", "g3"}), ("target", {"g1", "g2"})],
+)
+def test_group_membership_decisions_use_current_members_after_prior_copy(store, choice, expected):
+    with store.engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE sharing_group_members (group_id TEXT, session_id TEXT, created_at FLOAT, "
+            "PRIMARY KEY(group_id, session_id))"
+        )
+        conn.exec_driver_sql("INSERT INTO sharing_group_members VALUES ('g1','A',1)")
+    execute(store)
+    with store.engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO sharing_group_members VALUES ('g2','B',2), ('g3','A',3)")
+
+    state = store.snapshot("A", "B")
+    job = store.create("A", "B", {})
+    store.apply(job, state["fingerprint"], {"sharing_groups": choice})
+    with store.engine.begin() as conn:
+        members = conn.exec_driver_sql("SELECT group_id FROM sharing_group_members WHERE session_id='B'")
+        assert set(members.scalars()) == expected
+        conn.exec_driver_sql("DELETE FROM sharing_group_members WHERE session_id='A' AND group_id='g1'")
+
+    # 从原来源手动退组后，反向复制应能重新加入该组。
+    execute(store, source="B", target="A")
+    with store.engine.connect() as conn:
+        members = conn.exec_driver_sql("SELECT group_id FROM sharing_group_members WHERE session_id='A'")
+        assert set(members.scalars()) == expected | {"g3"}
+
+
 def test_repeat_uses_record_identity_without_syncing_content_changes(store):
     execute(store)
     with store.engine.begin() as conn:

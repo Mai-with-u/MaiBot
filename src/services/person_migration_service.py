@@ -13,7 +13,7 @@ import sqlite3
 import tomllib
 import uuid
 
-from src.person_info.identity import invalidate_alias_cache, load_aliases, person_id_for, resolve_alias
+from src.person_info.identity import AliasMap, invalidate_alias_cache, person_id_for, read_aliases_snapshot, resolve_alias
 
 from .person_memory_migration import CurrentMemoryPlan
 from .person_migration_plan import DatabasePlan, dumps, fingerprint, loads, quote
@@ -109,24 +109,29 @@ def preview(
     return _preview(root, platform, source, target, decisions or {}, extensions or [])
 
 
-def _preview(root: Path, platform: str, source: str, target: str, decisions: Mapping[str, str],
-             extensions: List[MigrationExtension]) -> Dict[str, Any]:
+def _preview(
+    root: Path, platform: str, source: str, target: str, decisions: Mapping[str, str],
+    extensions: List[MigrationExtension], *, alias_state: Optional[AliasMap] = None,
+) -> Dict[str, Any]:
     alias_path = root / "data" / "person_identity_aliases.json"
-    state = deepcopy(load_aliases(alias_path))
-    alias_before = hashlib.sha256(dumps(state).encode()).hexdigest()
-    aliases = state["aliases"]
-    mappings = aliases.get(platform, {})
-    if resolve_alias(mappings, source) != source:
-        raise ValueError("来源已迁移，请使用它当前指向的身份")
-    target = resolve_alias(mappings, target)
-    if source == target:
-        raise ValueError("来源和目标已经是同一身份")
-    context: Dict[str, Any] = {"platform": platform, "source": source, "target": target,
-                               "source_person": person_id_for(platform, source), "target_person": person_id_for(platform, target),
-                               "sessions": {}, "private_routes": state["private_routes"]}
     main = DatabasePlan("main", root / "data" / "MaiBot.db", decisions, verify_fingerprint=False)
     plans = [main]
     try:
+        # 预览与人物表共用只读快照，执行时复用主库写锁内已校验的别名。
+        state = deepcopy(read_aliases_snapshot(alias_path, main.conn) if alias_state is None else alias_state)
+        alias_before = hashlib.sha256(dumps(state).encode()).hexdigest()
+        aliases = state["aliases"]
+        mappings = aliases.get(platform, {})
+        if resolve_alias(mappings, source) != source:
+            raise ValueError("来源已迁移，请使用它当前指向的身份")
+        target = resolve_alias(mappings, target)
+        if source == target:
+            raise ValueError("来源和目标已经是同一身份")
+        context: Dict[str, Any] = {
+            "platform": platform, "source": source, "target": target,
+            "source_person": person_id_for(platform, source), "target_person": person_id_for(platform, target),
+            "sessions": {}, "private_routes": state["private_routes"],
+        }
         memory_dirs = [root / "data" / "a-memorix", root / "data" / "plugins" / "a-dawn.a-memorix"]
         config_path = root / "config" / "bot_config.toml"
         if config_path.exists():
@@ -222,7 +227,8 @@ def execute(plan: Dict[str, Any], *, expected_root: Path) -> Path:
         conn.execute("BEGIN IMMEDIATE")
         try:
             alias_path = root / "data/person_identity_aliases.json"
-            if hashlib.sha256(dumps(load_aliases(alias_path)).encode()).hexdigest() != plan["aliases"]["before"]:
+            alias_state = read_aliases_snapshot(alias_path, conn)
+            if hashlib.sha256(dumps(alias_state).encode()).hexdigest() != plan["aliases"]["before"]:
                 raise ValueError("用户身份已变化，请重新预览")
             for path, expected in plan["configuration"].items():
                 if _file_hash(Path(path)) != expected:
@@ -230,7 +236,9 @@ def execute(plan: Dict[str, Any], *, expected_root: Path) -> Path:
             identity = plan["identity"]
             builtins = {item["name"] for item in plan["databases"] if item["name"] == "main" or item["name"].startswith("memory-")}
             choices = {key: value for key, value in plan["decisions"].items() if key.split(":", 1)[0] in builtins}
-            fresh = _preview(root, identity["platform"], identity["source"], identity["target"], choices, [])
+            fresh = _preview(
+                root, identity["platform"], identity["source"], identity["target"], choices, [], alias_state=alias_state
+            )
             extras = [item for item in plan["databases"] if item["name"] not in builtins]
             # 自定义扩展由调用方生成计划；扩展库有变化时必须重新调用扩展预览。
             for item in extras:

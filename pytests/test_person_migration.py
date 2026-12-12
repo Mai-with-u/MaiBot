@@ -19,6 +19,7 @@ from src.common.database.database_model import ChatSession, Messages, PersonInfo
 from src.common.process_lease import ProcessLease, instance_lock_path
 from src.common.utils.utils_session import SessionUtils
 from src.host.maintenance import HostMaintenance
+from src.person_info import identity
 from src.person_info.identity import (
     normalize_message_identity, person_id_for, resolve_person_id,
     resolve_private_transport_user, resolve_user_id,
@@ -119,6 +120,27 @@ def test_online_execute_includes_writes_since_preview(instance: Path) -> None:
             conn.execute("UPDATE person_info SET know_counts=know_counts+1")
         service.execute(plan, expected_root=instance)
     assert rows(instance, "SELECT know_counts FROM person_info")[0]["know_counts"] == 6
+
+
+def test_external_alias_commit_invalidates_plan_despite_runtime_cache(
+    instance: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(identity, "_ALIAS_CACHE_REFRESH_SECONDS", float("inf"))
+    alias_path = instance / "data/person_identity_aliases.json"
+    assert identity.load_aliases(alias_path)["aliases"] == {}
+    plan = ready_plan(instance)
+    external = {"version": 1, "aliases": {"qq": {"other": "destination"}}, "private_routes": []}
+    with sqlite3.connect(instance / "data/MaiBot.db") as conn:
+        conn.execute("CREATE TABLE person_identity_state (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")
+        conn.execute("INSERT INTO person_identity_state VALUES (1, ?)", (dumps(external),))
+
+    with pytest.raises(ValueError, match="用户身份已变化"):
+        service.execute(plan, expected_root=instance)
+    assert {row["user_id"] for row in rows(instance, "SELECT user_id FROM person_info")} == {"old", "new"}
+    assert loads(rows(instance, "SELECT payload FROM person_identity_state")[0]["payload"]) == external
+
+    service.execute(ready_plan(instance), expected_root=instance)
+    assert identity.load_aliases(alias_path)["aliases"]["qq"] == {"other": "destination", "old": "new"}
 
 
 def test_extension_failure_restores_all_databases(instance: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -241,6 +263,7 @@ async def test_host_manual_preview_cancel_execute_and_duplicate(instance: Path) 
     runtime = SimpleNamespace(lock=asyncio.Lock())
     supervisor = SimpleNamespace(
         workspace=SimpleNamespace(registry=SimpleNamespace(get_bot=lambda _: SimpleNamespace(directory=instance))),
+        _bot_operation_blocker=AsyncMock(return_value=None),
         status=AsyncMock(return_value={"desired_state": "running"}),
         stop=AsyncMock(return_value={"status": "stopped"}), start=AsyncMock(),
         _runtime=AsyncMock(return_value=runtime),
@@ -329,6 +352,7 @@ async def test_online_execute_rechecks_affected_data(instance: Path, change: str
         conn.execute("INSERT INTO unrelated VALUES (1, 'before')")
     supervisor = SimpleNamespace(
         workspace=SimpleNamespace(registry=SimpleNamespace(get_bot=lambda _: SimpleNamespace(directory=instance))),
+        _bot_operation_blocker=AsyncMock(return_value=None),
         status=AsyncMock(return_value={"desired_state": "running"}),
         stop=AsyncMock(return_value={"status": "stopped"}), start=AsyncMock(),
         _runtime=AsyncMock(return_value=SimpleNamespace(lock=asyncio.Lock())),
