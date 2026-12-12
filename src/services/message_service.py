@@ -1,10 +1,10 @@
 """消息服务模块。"""
 
-import re
 from datetime import datetime
+from sqlmodel import col, select
 from typing import List, Optional, Tuple
 
-from sqlmodel import col, select
+import re
 
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import (
@@ -99,13 +99,6 @@ def _build_readable_line(
     return " ".join(prefix) + plain_text
 
 
-def _normalize_messages(messages: List[SessionMessage]) -> List[SessionMessage]:
-    normalized: List[SessionMessage] = []
-    for message in messages:
-        normalized.append(message)
-    return normalized
-
-
 def get_messages_by_time(
     start_time: float, end_time: float, limit: int = 0, limit_mode: str = "latest", filter_mai: bool = False
 ) -> List[SessionMessage]:
@@ -113,14 +106,13 @@ def get_messages_by_time(
         raise ValueError("start_time 和 end_time 必须是数字类型")
     if limit < 0:
         raise ValueError("limit 不能为负数")
-    messages = find_messages(
+    return find_messages(
         start_time=start_time,
         end_time=end_time,
         limit=limit,
         limit_mode=limit_mode,
         filter_bot=filter_mai,
     )
-    return _normalize_messages(messages)
 
 
 def get_messages_by_time_in_chat(
@@ -141,7 +133,7 @@ def get_messages_by_time_in_chat(
         raise ValueError("chat_id 不能为空")
     if not isinstance(chat_id, str):
         raise ValueError("chat_id 必须是字符串类型")
-    messages = find_messages(
+    return find_messages(
         session_id=chat_id,
         start_time=start_time,
         end_time=end_time,
@@ -151,7 +143,6 @@ def get_messages_by_time_in_chat(
         filter_command=filter_command,
         filter_intercept_message_level=filter_intercept_message_level,
     )
-    return _normalize_messages(messages)
 
 
 def get_message_by_id(message_id: str, chat_id: Optional[str] = None) -> Optional[SessionMessage]:
@@ -168,8 +159,7 @@ def get_message_by_id(message_id: str, chat_id: Optional[str] = None) -> Optiona
         limit=1,
         limit_mode="latest",
     )
-    normalized_messages = _normalize_messages(messages)
-    return normalized_messages[0] if normalized_messages else None
+    return messages[0] if messages else None
 
 
 def get_messages_before_time(timestamp: float, limit: int = 0, filter_mai: bool = False) -> List[SessionMessage]:
@@ -177,13 +167,12 @@ def get_messages_before_time(timestamp: float, limit: int = 0, filter_mai: bool 
         raise ValueError("timestamp 必须是数字类型")
     if limit < 0:
         raise ValueError("limit 不能为负数")
-    messages = find_messages(
+    return find_messages(
         before_time=timestamp,
         limit=limit,
         limit_mode="latest",
         filter_bot=filter_mai,
     )
-    return _normalize_messages(messages)
 
 
 def get_messages_before_time_in_chat(
@@ -201,7 +190,7 @@ def get_messages_before_time_in_chat(
         raise ValueError("chat_id 不能为空")
     if not isinstance(chat_id, str):
         raise ValueError("chat_id 必须是字符串类型")
-    messages = find_messages(
+    return find_messages(
         session_id=chat_id,
         before_time=timestamp,
         limit=limit,
@@ -209,7 +198,6 @@ def get_messages_before_time_in_chat(
         filter_bot=filter_mai,
         filter_intercept_message_level=filter_intercept_message_level,
     )
-    return _normalize_messages(messages)
 
 
 # =============================================================================
@@ -245,11 +233,10 @@ def build_readable_messages(
 ) -> str:
     if group_dates and timestamp_mode != "normal":
         raise ValueError("按日期分组时必须使用 normal 固定时间模式")
-    normalized_messages = _normalize_messages(messages)
     lines: List[str] = []
     unread_mark_added = False
     current_date = ""
-    for message in normalized_messages:
+    for message in messages:
         if read_mark and not unread_mark_added and message.timestamp.timestamp() > read_mark:
             lines.append("--- 以上消息是你已经看过，请关注以下未读的新消息 ---")
             unread_mark_added = True
@@ -269,12 +256,12 @@ def build_readable_messages(
         if truncate and len(line) > 200:
             line = f"{line[:200]}......（内容太长了）"
         lines.append(line)
-    if show_actions and normalized_messages:
+    if show_actions and messages:
         if action_lines := ActionUtils.build_readable_action_records(
             get_actions_by_timestamp_with_chat(
-                normalized_messages[0].session_id,
-                normalized_messages[0].timestamp.timestamp(),
-                normalized_messages[-1].timestamp.timestamp(),
+                messages[0].session_id,
+                messages[0].timestamp.timestamp(),
+                messages[-1].timestamp.timestamp(),
             ),
             "relative",
         ):
@@ -290,11 +277,10 @@ def build_readable_messages_with_id(
     truncate: bool = False,
     show_actions: bool = False,
 ) -> Tuple[str, List[Tuple[str, SessionMessage]]]:
-    normalized_messages = _normalize_messages(messages)
     lines: List[str] = []
     message_id_list: List[Tuple[str, SessionMessage]] = []
     unread_mark_added = False
-    for message in normalized_messages:
+    for message in messages:
         if read_mark and not unread_mark_added and message.timestamp.timestamp() > read_mark:
             lines.append("--- 以上消息是你已经看过，请关注以下未读的新消息 ---")
             unread_mark_added = True
@@ -308,12 +294,12 @@ def build_readable_messages_with_id(
             line = f"{line[:200]}......（内容太长了）"
         lines.append(line)
         message_id_list.append((message.message_id, message))
-    if show_actions and normalized_messages:
+    if show_actions and messages:
         if action_lines := ActionUtils.build_readable_action_records(
             get_actions_by_timestamp_with_chat(
-                normalized_messages[0].session_id,
-                normalized_messages[0].timestamp.timestamp(),
-                normalized_messages[-1].timestamp.timestamp(),
+                messages[0].session_id,
+                messages[0].timestamp.timestamp(),
+                messages[-1].timestamp.timestamp(),
             ),
             "relative",
         ):

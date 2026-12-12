@@ -15,10 +15,7 @@ logger = get_logger("plugin_runtime.integration")
 _DEFAULT_PLUGIN_LLM_TASK = "utils"
 
 
-def _resolve_llm_capability_route(
-    args: Dict[str, Any],
-    available_tasks: Dict[str, Any],
-) -> Tuple[str, str | None]:
+def _resolve_llm_capability_route(args: Dict[str, Any]) -> Tuple[str, str | None]:
     """解析插件 LLM 请求使用的任务与直选模型。
 
     新版 SDK 会显式发送 ``task_name``，此时 ``model`` 与 ``model_name`` 都表示
@@ -27,7 +24,6 @@ def _resolve_llm_capability_route(
 
     Args:
         args: capability 调用参数。
-        available_tasks: 当前 Host 可用的模型任务。
 
     Returns:
         Tuple[str, str | None]: 任务名与可选的直选模型名。
@@ -45,14 +41,16 @@ def _resolve_llm_capability_route(
     if "task_name" in args:
         return requested_task_name or _DEFAULT_PLUGIN_LLM_TASK, requested_model_name or model_alias or None
 
-    if requested_model_name:
-        return _DEFAULT_PLUGIN_LLM_TASK, requested_model_name
+    if requested_model_name or not model_alias:
+        return _DEFAULT_PLUGIN_LLM_TASK, requested_model_name or None
+
+    from src.services.llm_service import get_available_models
 
     # 已撤销的 emoji 仍作为旧 SDK 的任务名交给服务层解析到 planner。
-    if model_alias in available_tasks or model_alias == "emoji":
+    if model_alias == "emoji" or model_alias in get_available_models():
         return model_alias, None
 
-    return _DEFAULT_PLUGIN_LLM_TASK, model_alias or None
+    return _DEFAULT_PLUGIN_LLM_TASK, model_alias
 
 
 def _get_nested_config_value(source: Any, key: str, default: Any = None) -> Any:
@@ -738,7 +736,7 @@ class RuntimeCoreCapabilityMixin:
             return self._build_send_result(args, error=str(exc))
 
     async def _cap_llm_generate(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
-        """执行无工具的 LLM 生成能力。
+        """执行文本生成，带工具的能力额外接受工具定义。
 
         Args:
             plugin_id: 插件标识。
@@ -748,50 +746,19 @@ class RuntimeCoreCapabilityMixin:
         Returns:
             Any: 标准化后的 LLM 响应结构。
         """
-        del capability
         from src.services import llm_service as llm_api
+
+        tool_options = None
+        if capability == "llm.generate_with_tools":
+            tool_options = args.get("tools")
+            if tool_options is None:
+                tool_options = args.get("tool_options")
+            if tool_options is not None and not isinstance(tool_options, list):
+                return {"success": False, "error": "tools 必须为列表"}
 
         try:
             prompt = _normalize_prompt_arg(args.get("prompt"))
-            task_name, model_name = _resolve_llm_capability_route(args, llm_api.get_available_models())
-            task_name = llm_api.resolve_task_name(task_name)
-            result = await llm_api.generate(
-                llm_api.LLMServiceRequest(
-                    task_name=task_name,
-                    request_type=f"plugin.{plugin_id}",
-                    prompt=prompt,
-                    model_name=model_name,
-                    temperature=args.get("temperature"),
-                    max_tokens=args.get("max_tokens"),
-                )
-            )
-            return result.to_capability_payload()
-        except Exception as exc:
-            logger.error(f"[cap.llm.generate] 执行失败: {exc}", exc_info=True)
-            return {"success": False, "error": str(exc)}
-
-    async def _cap_llm_generate_with_tools(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
-        """执行带工具的 LLM 生成能力。
-
-        Args:
-            plugin_id: 插件标识。
-            capability: 能力名称。
-            args: 能力调用参数。
-
-        Returns:
-            Any: 标准化后的 LLM 响应结构。
-        """
-        del capability
-        from src.services import llm_service as llm_api
-
-        tool_options = args.get("tools") or args.get("tool_options")
-        if tool_options is not None and not isinstance(tool_options, list):
-            return {"success": False, "error": "tools 必须为列表"}
-
-        try:
-            prompt = _normalize_prompt_arg(args.get("prompt"))
-            task_name, model_name = _resolve_llm_capability_route(args, llm_api.get_available_models())
-            task_name = llm_api.resolve_task_name(task_name)
+            task_name, model_name = _resolve_llm_capability_route(args)
             result = await llm_api.generate(
                 llm_api.LLMServiceRequest(
                     task_name=task_name,
@@ -805,7 +772,7 @@ class RuntimeCoreCapabilityMixin:
             )
             return result.to_capability_payload()
         except Exception as exc:
-            logger.error(f"[cap.llm.generate_with_tools] 执行失败: {exc}", exc_info=True)
+            logger.error(f"[cap.{capability}] 执行失败: {exc}", exc_info=True)
             return {"success": False, "error": str(exc)}
 
     async def _cap_llm_embed(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
@@ -813,7 +780,6 @@ class RuntimeCoreCapabilityMixin:
 
         del capability
         from src.services.embedding_service import EmbeddingServiceClient
-        from src.services.llm_service import resolve_task_name
 
         try:
             text = _normalize_embedding_text_arg(args)
@@ -823,9 +789,7 @@ class RuntimeCoreCapabilityMixin:
             if text is not None and texts:
                 return {"success": False, "error": "text 与 texts 只能提供一个"}
 
-            task_name = resolve_task_name(
-                str(args.get("task_name", "") or args.get("model", "") or args.get("model_name", "") or "embedding")
-            )
+            task_name = str(args.get("task_name") or args.get("model") or args.get("model_name") or "embedding")
             embedding_client = EmbeddingServiceClient(
                 task_name=task_name,
                 request_type=f"plugin.{plugin_id}",
@@ -852,16 +816,14 @@ class RuntimeCoreCapabilityMixin:
         """执行语音识别能力。"""
 
         del capability
-        from src.services.llm_service import LLMServiceClient, resolve_task_name
+        from src.services.llm_service import LLMServiceClient
 
         try:
             audio_base64 = _normalize_audio_base64_arg(args)
             if audio_base64 is None:
                 return {"success": False, "error": "缺少必要参数 audio_base64 或 voice_base64"}
 
-            task_name = resolve_task_name(
-                str(args.get("task_name", "") or args.get("model", "") or args.get("model_name", "") or "voice")
-            )
+            task_name = str(args.get("task_name") or args.get("model") or args.get("model_name") or "voice")
             asr_client = LLMServiceClient(
                 task_name=task_name,
                 request_type=f"plugin.{plugin_id}.asr",
