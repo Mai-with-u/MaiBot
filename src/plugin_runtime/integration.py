@@ -8,8 +8,9 @@
 5. 提供统一的能力实现注册接口，使插件可以调用主程序功能
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from hashlib import file_digest
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -105,6 +106,20 @@ class DependencySyncState:
 
     blocked_changed_plugin_ids: Set[str]
     pending_plugin_ids: Tuple[str, ...] = ()
+    depended_on_plugin_ids: Set[str] = field(default_factory=set)
+
+
+PluginSourceState = Dict[Path, Tuple[int, int, int, int, bytes]]
+
+
+@dataclass(frozen=True)
+class ReloadedPluginSources:
+    """将要移入插件目录的源码，以及本次替换涉及的文件。"""
+
+    plugin_id: str
+    plugin_path: Path
+    source_state: PluginSourceState
+    changed_paths: Set[Path]
 
 
 @dataclass(frozen=True)
@@ -163,7 +178,8 @@ class PluginRuntimeManager(
         self._plugin_transitions: Dict[str, str] = {}
         self._status_listeners: Set[Callable[[], None]] = set()
         self._pending_plugin_configs: Set[str] = set()
-        self._pending_plugin_source_change = False
+        self._pending_plugin_source_changes: Set[Path] = set()
+        self._reloaded_plugin_sources: Dict[Path, ReloadedPluginSources] = {}
         self._plugin_change_task: Optional[asyncio.Task[None]] = None
         self._applied_plugin_configs: Dict[str, Dict[str, Any]] = {}
         self._plugin_usage_tracker: Optional[PluginUsageTracker] = None
@@ -172,15 +188,22 @@ class PluginRuntimeManager(
         self._plugin_usage_error: Optional[str] = None
 
     async def run_plugin_file_update(
-        self, operation: Callable[[], Awaitable[None]], *, plugin_paths: Sequence[Path] = (),
+        self,
+        operation: Callable[[], Awaitable[Optional[ReloadedPluginSources]]],
+        *,
+        plugin_paths: Sequence[Path] = (),
     ) -> None:
         """在主循环串行执行文件替换及运行时恢复，避免源码监听中途重启 Supervisor。"""
         async with self._plugin_file_update_lock:
+            for path in plugin_paths:
+                self._reloaded_plugin_sources.pop(path, None)
             try:
-                await operation()
+                sources = await operation()
             finally:
                 if plugin_paths:
                     await self._plugin_catalog.refresh(plugin_paths)
+            if sources is not None and self.get_plugin_load_statuses().get(sources.plugin_id) == "success":
+                self._reloaded_plugin_sources[sources.plugin_path] = sources
 
     async def refresh_plugin_catalog(self, plugin_paths: Sequence[Path]) -> None:
         """文件操作完成后同步更新索引，不依赖文件监听事件抵达的时机。"""
@@ -710,6 +733,7 @@ class PluginRuntimeManager(
         return DependencySyncState(
             blocked_changed_plugin_ids=changed_plugin_ids,
             pending_plugin_ids=result.pending_plugin_ids,
+            depended_on_plugin_ids={dependency for dependencies in known_plugins.values() for dependency in dependencies},
         )
 
     def _build_supervisors(self, builtin_dirs: Sequence[Path], third_party_dirs: Sequence[Path]) -> None:
@@ -919,6 +943,7 @@ class PluginRuntimeManager(
 
         builtin_dirs, third_party_dirs = self._resolve_runtime_plugin_dirs()
         self._applied_plugin_configs.clear()
+        self._reloaded_plugin_sources.clear()
         self._cleanup_plugin_load_residue_dirs(third_party_dirs)
         logger.info(f"开始重启插件运行时 Supervisor: {reason}")
         await self._stop_supervisors()
@@ -1048,7 +1073,8 @@ class PluginRuntimeManager(
                 pass
         self._plugin_change_task = None
         self._pending_plugin_configs.clear()
-        self._pending_plugin_source_change = False
+        self._pending_plugin_source_changes.clear()
+        self._reloaded_plugin_sources.clear()
         self._applied_plugin_configs.clear()
         broadcast_task = self._config_broadcast_task
         if broadcast_task is not None and not broadcast_task.done():
@@ -2194,11 +2220,12 @@ class PluginRuntimeManager(
             self._plugin_change_task = asyncio.create_task(self._drain_plugin_changes())
 
     async def _drain_plugin_changes(self) -> None:
-        while self._pending_plugin_source_change or self._pending_plugin_configs:
-            if self._pending_plugin_source_change:
-                self._pending_plugin_source_change = False
+        while self._pending_plugin_source_changes or self._pending_plugin_configs:
+            if self._pending_plugin_source_changes:
+                changes = self._pending_plugin_source_changes
+                self._pending_plugin_source_changes = set()
                 try:
-                    await self._reload_plugin_sources()
+                    await self._reload_plugin_sources(changes)
                 except Exception:
                     logger.error("插件源码变更同步失败", exc_info=True)
                     self._notify_status_changed()
@@ -2210,16 +2237,92 @@ class PluginRuntimeManager(
                     logger.error(f"插件 {plugin_id} 配置变更同步失败", exc_info=True)
 
     @staticmethod
-    def _is_watchable_plugin_source(path: Path, plugin_dirs: Sequence[Path]) -> bool:
-        """只监听真实插件目录中的源码，排除更新暂存、备份及数据等保留目录。"""
-        if path.name != "_manifest.json" and path.suffix != ".py":
-            return False
-        resolved_path = path.resolve()
-        for plugin_root in plugin_dirs:
-            root = plugin_root.resolve()
-            if resolved_path == root or not resolved_path.is_relative_to(root):
+    def _is_plugin_source_file(path: Path) -> bool:
+        return path.name == "_manifest.json" or path.suffix == ".py"
+
+    @classmethod
+    def _read_plugin_source_state(cls, plugin_path: Path) -> Optional[PluginSourceState]:
+        files: PluginSourceState = {}
+        try:
+            for directory, subdirs, filenames in plugin_path.walk():
+                subdirs[:] = [name for name in subdirs if not is_reserved_plugin_directory(Path(name))]
+                for name in filenames:
+                    path = directory / name
+                    if cls._is_plugin_source_file(path):
+                        info = path.lstat()
+                        if not stat.S_ISREG(info.st_mode):
+                            return None
+                        with path.open("rb") as source:
+                            digest = file_digest(source, "sha256").digest()
+                        files[path.relative_to(plugin_path)] = (
+                            info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, digest,
+                        )
+        except FileNotFoundError:
+            # 扫描期间有源码被移除，本次扫描不能用于确认已加载的状态。
+            return None
+        except OSError:
+            logger.warning(f"无法确认插件源码状态: {plugin_path}", exc_info=True)
+            return None
+        return files
+
+    @classmethod
+    def snapshot_plugin_source_replacement(
+        cls, plugin_id: str, plugin_path: Path, candidate_path: Path, *, previous_path: Optional[Path] = None,
+    ) -> Optional[ReloadedPluginSources]:
+        """对比替换前后的源码，依赖声明或运行时分组变更时保留完整重启。"""
+        previous_path = previous_path if previous_path is not None else plugin_path
+        validator = ManifestValidator(
+            validate_python_package_dependencies=False,
+            log_errors=False,
+            log_compat_warnings=False,
+            force_plugin_compatibility=is_force_plugin_compatibility_enabled(),
+        )
+        previous = validator.load_from_plugin_path(previous_path)
+        current = validator.load_from_plugin_path(candidate_path)
+        if (
+            previous is None or current is None
+            or previous.id != plugin_id or current.id != plugin_id
+            or previous.dependencies != current.dependencies
+            or previous.plugin_type != current.plugin_type
+            or previous.llm_providers != current.llm_providers
+        ):
+            return None
+
+        before = cls._read_plugin_source_state(previous_path)
+        after = cls._read_plugin_source_state(candidate_path)
+        if not before or not after:
+            return None
+        changed_paths = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+        return ReloadedPluginSources(plugin_id, plugin_path, after, changed_paths)
+
+    @classmethod
+    def _source_changes_already_reloaded(
+        cls, changes: Set[Path], depended_on_plugin_ids: Set[str], reloaded_sources: Dict[Path, ReloadedPluginSources],
+    ) -> bool:
+        matched_paths: Set[Path] = set()
+        for plugin_path, sources in reloaded_sources.items():
+            affected = {path for path in changes if path.is_relative_to(plugin_path)}
+            if not affected:
                 continue
-            plugin_directory = root / resolved_path.relative_to(root).parts[0]
+            # 更新先单独卸载目标；随后冷加载不会联动仍在运行的依赖方。
+            if sources.plugin_id in depended_on_plugin_ids:
+                return False
+            if any(path.relative_to(plugin_path) not in sources.changed_paths for path in affected):
+                return False
+            if cls._read_plugin_source_state(plugin_path) != sources.source_state:
+                return False
+            matched_paths.update(affected)
+        return matched_paths == changes
+
+    @classmethod
+    def _is_watchable_plugin_source(cls, path: Path, plugin_dirs: Sequence[Path]) -> bool:
+        """只监听真实插件目录中的源码，排除更新暂存、备份及数据等保留目录。"""
+        if not cls._is_plugin_source_file(path):
+            return False
+        for root in plugin_dirs:
+            if path == root or not path.is_relative_to(root):
+                continue
+            plugin_directory = root / path.relative_to(root).parts[0]
             if not is_reserved_plugin_directory(plugin_directory):
                 return True
         return False
@@ -2234,18 +2337,30 @@ class PluginRuntimeManager(
         if not self._started or not changes:
             return
 
-        plugin_dirs = list(self._iter_plugin_dirs())
-        if not any(self._is_watchable_plugin_source(change.path, plugin_dirs) for change in changes):
-            return
+        # FileWatcher 已规范化变更路径，按批次规范化监听根目录即可。
+        plugin_dirs = [path.resolve() for path in self._iter_plugin_dirs()]
+        self._pending_plugin_source_changes.update(
+            change.path for change in changes if self._is_watchable_plugin_source(change.path, plugin_dirs)
+        )
+        if self._pending_plugin_source_changes:
+            self._schedule_plugin_changes()
 
-        self._pending_plugin_source_change = True
-        self._schedule_plugin_changes()
-
-    async def _reload_plugin_sources(self) -> None:
-        plugin_dirs = list(self._iter_plugin_dirs())
+    async def _reload_plugin_sources(self, changes: Set[Path]) -> None:
         # 下载和备份不参与监听；真实源码变化必须等版本替换及运行时恢复完成后再处理。
         async with self._plugin_file_update_lock:
+            plugin_dirs = list(self._iter_plugin_dirs())
             dependency_sync_state = await self._sync_plugin_dependencies(plugin_dirs)
+            # 版本替换已加载的源码可以跳过重启，依赖检查和宿主准备仍由监听任务完成。
+            if (
+                self._reloaded_plugin_sources
+                and not dependency_sync_state.blocked_changed_plugin_ids
+                and not dependency_sync_state.pending_plugin_ids
+                and await asyncio.to_thread(
+                    self._source_changes_already_reloaded, changes, dependency_sync_state.depended_on_plugin_ids,
+                    self._reloaded_plugin_sources.copy(),
+                )
+            ):
+                return
             restart_reason = "file_watcher"
             if dependency_sync_state.blocked_changed_plugin_ids:
                 restart_reason = "file_watcher_blocklist_changed"

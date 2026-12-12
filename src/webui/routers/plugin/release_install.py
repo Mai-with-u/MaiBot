@@ -1,7 +1,7 @@
 """按索引中固定的 commit 安装插件，校验失败不改动现有目录。"""
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -29,6 +29,10 @@ from .support import (
     resolve_mutable_plugin_path,
     resolve_plugin_file_path,
 )
+
+if TYPE_CHECKING:
+    from src.plugin_runtime.integration import ReloadedPluginSources
+
 
 def _work_directory(plugin_root: Path, name: str) -> Path:
     directory = plugin_root / name
@@ -206,7 +210,7 @@ async def _install_release(
     expected_commit: Optional[str] = None,
 ) -> Dict[str, Any]:
     from src.common.runtime_loop import run_on_main_loop
-    from src.plugin_runtime.integration import get_plugin_runtime_manager
+    from src.plugin_runtime.integration import PluginRuntimeManager, get_plugin_runtime_manager
 
     operation = "update" if updating else "install"
     if force and release.commit != expected_commit:
@@ -240,7 +244,7 @@ async def _install_release(
             operation=operation, plugin_id=plugin_id,
         )
 
-    def replace_files() -> None:
+    def replace_files(stopped_plugin_ids: List[str]) -> Optional["ReloadedPluginSources"]:
         receipt_data = {
             "plugin_id": canonical_id, "version": release.version, "tag": release.tag,
             "commit": release.commit, "repository_url": entry.repositoryUrl,
@@ -248,9 +252,16 @@ async def _install_release(
         if existing and force:
             replace_existing_code(target, candidate, backup)
             (target / RECEIPT_NAME).write_text(json.dumps(receipt_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            return
+            if stopped_plugin_ids == [canonical_id]:
+                return PluginRuntimeManager.snapshot_plugin_source_replacement(
+                    canonical_id, target, target, previous_path=backup / "files",
+                )
+            return None
         (candidate / RECEIPT_NAME).write_text(json.dumps(receipt_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        sources = None
         if existing:
+            if stopped_plugin_ids == [canonical_id]:
+                sources = PluginRuntimeManager.snapshot_plugin_source_replacement(canonical_id, target, candidate)
             backup.parent.mkdir(parents=True, exist_ok=True)
             target.rename(backup)
         elif target.exists():
@@ -261,8 +272,9 @@ async def _install_release(
             if existing:
                 backup.rename(target)
             raise
+        return sources
 
-    async def replace_and_reload() -> None:
+    async def replace_and_reload() -> Optional["ReloadedPluginSources"]:
         nonlocal swapped
         stopped: List[str] = []
         failure: Optional[Exception] = None
@@ -277,7 +289,7 @@ async def _install_release(
                 if not force:
                     await asyncio.to_thread(_preserve_user_files, target, candidate)
             await report_step(95, "正在替换插件版本文件...")
-            await asyncio.to_thread(replace_files)
+            sources = await asyncio.to_thread(replace_files, stopped)
             swapped = True
             if existing is None:
                 # 整个目录移入时可能没有源码事件，首次安装必须主动同步运行时。
@@ -300,6 +312,7 @@ async def _install_release(
                         detail = failure.detail if isinstance(failure, HTTPException) else str(failure)
                         raise HTTPException(status_code=500, detail=f"版本替换失败：{detail}；恢复插件运行也失败：{resume_error}") from failure
                     raise
+        return sources
 
     try:
         await update_progress(stage="loading", progress=15, message=f"下载发布版本 {release.version}", operation=operation, plugin_id=plugin_id)
