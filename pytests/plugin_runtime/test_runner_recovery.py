@@ -11,12 +11,14 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Deque, Dict, List, Optional, cast
 from unittest.mock import AsyncMock, Mock
+from watchfiles import Change
 
 import asyncio
 import os
 
 import pytest
 
+from src.config.file_watcher import FileChange
 from src.plugin_runtime import integration as integration_module
 from src.plugin_runtime.host import supervisor as supervisor_module
 from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
@@ -663,6 +665,8 @@ async def test_manager_starts_watcher_only_after_runner_load_round(runtime, monk
         manager._builtin_supervisor = supervisor
 
     watcher_start = AsyncMock()
+    register_reload = Mock()
+
     async def initialize_catalog(*args):
         manager._plugin_catalog._entries = {
             tmp_path / "qq": PluginCatalogEntry(_QQ, tmp_path / "qq", {"plugin_type": "adapter"}, False, True, "", None),
@@ -682,10 +686,13 @@ async def test_manager_starts_watcher_only_after_runner_load_round(runtime, monk
     monkeypatch.setattr(manager, "_start_plugin_file_watcher", watcher_start)
     monkeypatch.setattr(integration_module, "get_platform_io_manager", lambda: platform_io)
     monkeypatch.setattr(integration_module.config_manager.get_global_config().plugin_runtime, "enabled", True)
-    monkeypatch.setattr(integration_module.config_manager, "register_reload_callback", Mock())
+    monkeypatch.setattr(integration_module.config_manager, "register_reload_callback", register_reload)
     monkeypatch.setattr(integration_module.config_manager, "unregister_reload_callback", Mock())
 
-    startup = asyncio.create_task(manager.start())
+    if load_result == "ready":
+        startup = asyncio.gather(manager.start(), manager.start())
+    else:
+        startup = asyncio.create_task(manager.start())
     try:
         await asyncio.wait_for(connected.wait(), timeout=1.0)
         watcher_start.assert_not_awaited()
@@ -719,12 +726,99 @@ async def test_manager_starts_watcher_only_after_runner_load_round(runtime, monk
         else:
             await asyncio.wait_for(startup, timeout=1.0)
             watcher_start.assert_awaited_once()
-            assert manager._started
+            register_reload.assert_called_once_with(manager._config_reload_callback)
+            assert manager.is_running
     finally:
         if not startup.done():
             startup.cancel()
         await asyncio.gather(startup, return_exceptions=True)
         await manager.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["manual", "source_change"])
+async def test_failed_hot_restart_keeps_watchers_and_allows_recovery(monkeypatch, tmp_path, trigger):
+    manager = PluginRuntimeManager()
+    manager._started = True
+    manager._config_reload_callback_registered = True
+    manager._plugin_catalog._initialized = True
+    manager._plugin_catalog._entries = {
+        tmp_path / plugin_id: PluginCatalogEntry(
+            plugin_id, tmp_path / plugin_id, {"plugin_type": kind}, False, True, "", None,
+        )
+        for plugin_id, kind in ((_QQ, "adapter"), (_EXTENSION, "extension"))
+    }
+    failing = {"builtin", "third_party"}
+    attempts: List[str] = []
+
+    def configure_runner(supervisor: PluginRunnerSupervisor) -> None:
+        boundary = _RunnerBoundary(supervisor)
+        monkeypatch.setattr(supervisor, "_rpc_server", boundary)
+        monkeypatch.setattr(supervisor, "_health_check_loop", AsyncMock())
+
+        async def spawn() -> None:
+            attempts.append(supervisor.group_name)
+            if supervisor.group_name in failing:
+                raise OSError("runner spawn failed")
+            boundary.startups.append(_Startup(RunnerReadyPayload(loaded_plugins=[_QQ]), {_QQ: "adapter"}))
+            await boundary.spawn()
+
+        monkeypatch.setattr(supervisor, "_spawn_runner", spawn)
+
+    cold_start = AsyncMock()
+    refresh = AsyncMock()
+    unregister = Mock()
+    platform_io = SimpleNamespace(clear_inbound_dispatcher=Mock(), stop=AsyncMock())
+    monkeypatch.setattr(integration_module, "get_platform_io_manager", lambda: platform_io)
+    monkeypatch.setattr(integration_module.config_manager, "unregister_reload_callback", unregister)
+    monkeypatch.setattr(manager, "_start_runtime", cold_start)
+    monkeypatch.setattr(manager, "_register_capability_impls", configure_runner)
+    monkeypatch.setattr(manager, "_resolve_runtime_plugin_dirs", lambda: ([], [tmp_path]))
+    monkeypatch.setattr(manager, "_sync_plugin_dependencies", AsyncMock(return_value=DependencySyncState(set())))
+    monkeypatch.setattr(manager, "_refresh_plugin_config_watch_subscriptions", refresh)
+    try:
+        assert not await manager._restart_supervisors("file_watcher")
+        snapshot = await manager.get_plugin_state_snapshot()
+        assert not manager.is_running and not snapshot["running"]
+        assert snapshot["statuses"] == {_QQ: "failed", _EXTENSION: "failed"}
+        assert "runner spawn failed" in snapshot["failure_reasons"][_QQ]
+
+        with pytest.raises(RuntimeError, match="恢复插件运行时分组失败"):
+            await manager.start()
+        failing.remove("builtin")
+        if trigger == "manual":
+            await asyncio.gather(manager.start(), manager.start())
+        else:
+            await manager._handle_plugin_source_changes([FileChange(Change.modified, tmp_path / "qq" / "plugin.py")])
+            assert manager._plugin_change_task is not None
+            await manager._plugin_change_task
+        assert attempts.count("builtin") == attempts.count("third_party") == 3
+        snapshot = await manager.get_plugin_state_snapshot()
+        assert manager.is_running and snapshot["running"]
+        assert snapshot["statuses"] == {_QQ: "success", _EXTENSION: "failed"}
+        cold_start.assert_not_awaited()
+        refresh.assert_awaited_once()
+        unregister.assert_not_called()
+    finally:
+        await manager.stop()
+    unregister.assert_called_once_with(manager._config_reload_callback)
+    assert not manager.is_running and not manager.supervisors
+
+
+@pytest.mark.asyncio
+async def test_manager_requires_ready_runner_with_live_process_and_connection(runtime):
+    supervisor, boundary = runtime
+    manager = PluginRuntimeManager()
+    manager._started = True
+    manager._builtin_supervisor = supervisor
+    assert not manager.is_running
+    await _ready(supervisor, RunnerReadyPayload())
+    assert manager.is_running
+    boundary.is_connected = False
+    assert not manager.is_running
+    boundary.is_connected = True
+    supervisor._runner_process.returncode = 1
+    assert not manager.is_running
 
 
 @pytest.mark.asyncio

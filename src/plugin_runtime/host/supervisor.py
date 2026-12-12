@@ -329,10 +329,18 @@ class PluginRunnerSupervisor:
 
         return sorted(self._registered_plugins.keys())
 
+    def _has_live_runner(self) -> bool:
+        process = self._runner_process
+        return self._running and process is not None and process.returncode is None and self._rpc_server.is_connected
+
+    @property
+    def is_ready(self) -> bool:
+        """本轮插件加载已完成，且 Runner 进程和 RPC 连接仍可用。"""
+        return self._has_live_runner() and self._runner_ready_events.is_set()
+
     def get_usage_active_plugin_ids(self) -> Set[str]:
         """返回当前真正完成加载且 Runner 仍存活、连接正常的插件。"""
-        process = self._runner_process
-        if not self._running or process is None or process.returncode is not None or not self._rpc_server.is_connected:
+        if not self._has_live_runner():
             return set()
         return {
             plugin_id for plugin_id in self._usage_loaded_plugin_ids
@@ -559,7 +567,7 @@ class PluginRunnerSupervisor:
     def is_loading(self) -> bool:
         """返回当前 Runner 是否仍处于插件加载阶段。"""
 
-        return self._running and not self._runner_ready_events.is_set()
+        return self._running and not self._startup_failure_reason and not self._runner_ready_events.is_set()
 
     def set_blocked_plugin_reasons(self, blocked_plugin_reasons: Dict[str, str]) -> None:
         """设置当前 Runner 启动时应拒绝加载的插件列表。
@@ -1921,7 +1929,7 @@ class PluginRunnerSupervisor:
         )
         if not runtime_state.ready:
             return envelope.make_error_response(
-                ErrorCode.E_METHOD_NOT_ALLOWED.value,
+                ErrorCode.E_BACK_PRESSURE.value,
                 f"消息网关 {gateway_entry.full_name} 尚未就绪，不能注入外部消息",
             )
 
