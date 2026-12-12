@@ -15,6 +15,7 @@
       "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' https: http:; font-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'",
       "capabilities": [
         { "identifier": "login", "windows": ["login"], "permissions": ["allow-login-call"] },
+        { "identifier": "preferences", "platforms": ["windows"], "windows": ["settings", "pet"], "permissions": ["allow-preferences-call"] },
         { "identifier": "pet", "windows": ["pet", "records"], "permissions": ["allow-pet-call", "allow-page-result", "allow-page-open-external"] }
       ]
     }
