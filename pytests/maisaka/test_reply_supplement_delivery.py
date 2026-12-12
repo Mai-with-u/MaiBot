@@ -30,7 +30,7 @@ def delivery(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         log_prefix="[test]",
         _chat_history=[],
         _update_stage_status=Mock(),
-        build_reply_history=Mock(),
+        build_reply_history=AsyncMock(return_value=[]),
         record_planner_reply=Mock(),
     )
     generation = ReplyGenerationResult(success=True, completion=LLMCompletionResult(response_text="正文"))
@@ -61,6 +61,7 @@ async def test_retry_failure_sends_body_and_reports_it_to_next_planner(monkeypat
     async def generate_body(**kwargs):
         if wait_for_target:
             assert await kwargs["resolve_reply_target"]() is delivery.target
+        await kwargs["reply_history_builder"]()
         return True, delivery.generation
 
     delivery.generate.side_effect = generate_body
@@ -81,6 +82,7 @@ async def test_retry_failure_sends_body_and_reports_it_to_next_planner(monkeypat
     state = reasoning_engine.CycleRuntimeState(reply_target_message=delivery.target)
 
     await engine._reply_from_planner_content("发言指导", cycle, state)
+    runtime.build_reply_history.assert_awaited_once_with(target_message_id=delivery.target.message_id)
     assert generate_once.await_count == 2
     assert generate_once.await_args_list[-1].kwargs["retry_error"] == "ValueError: invalid plan"
     delivery.send.assert_awaited_once()

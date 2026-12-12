@@ -716,7 +716,7 @@ async def _execute_reply(
             reply_message=target_message if supplement_runner is None else None,
             resolve_reply_target=resolve_reply_target if supplement_runner is not None else None,
             chat_history=replyer_chat_history,
-            reply_history_builder=tool_ctx.runtime.build_reply_history,
+            reply_history_builder=lambda: tool_ctx.runtime.build_reply_history(target_message_id=target_message_id),
             image_recognition_refresher=lambda history: (
                 tool_ctx.runtime._reasoning_engine._refresh_chat_history_visual_placeholders(
                     chat_history=history,
