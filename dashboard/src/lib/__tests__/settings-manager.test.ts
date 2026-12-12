@@ -92,6 +92,17 @@ describe('settings-manager', () => {
   })
 
   describe('importSettings', () => {
+    it('旧备份跳过已移除的首页刷新间隔，继续导入其他设置', () => {
+      const backup = { dataSyncInterval: 10, enableAnimations: false }
+      expect(importSettings(backup)).toEqual({
+        success: true,
+        imported: ['enableAnimations'],
+        skipped: ['dataSyncInterval'],
+      })
+      expect(exportSettings()).not.toHaveProperty('dataSyncInterval')
+      expect(localStorage.getItem('enable-animations')).toBe('false')
+    })
+
     it('旧备份的主题字段写入当前主题存储，保留其他外观配置', () => {
       localStorage.setItem(THEME_STORAGE_KEYS.DASHBOARD_STYLE, 'modern')
       const result = importSettings({ theme: 'dark', accentColor: '#00ff00' })

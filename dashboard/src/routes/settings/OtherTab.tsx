@@ -63,7 +63,6 @@ export function OtherTab() {
   const [wsMaxReconnectAttempts, setWsMaxReconnectAttempts] = useState(() =>
     getSetting('wsMaxReconnectAttempts')
   )
-  const [dataSyncInterval, setDataSyncInterval] = useState(() => getSetting('dataSyncInterval'))
   const [enableAvatarFetch, setEnableAvatarFetch] = useState(() => getSetting('enableAvatarFetch'))
   const [alwaysShowUpdateNotice, setAlwaysShowUpdateNotice] = useState(() =>
     getSetting('alwaysShowUpdateNotice')
@@ -108,13 +107,6 @@ export function OtherTab() {
     const attempts = value[0]
     setWsMaxReconnectAttempts(attempts)
     setSetting('wsMaxReconnectAttempts', attempts)
-  }
-
-  // 处理数据同步间隔变更
-  const handleDataSyncIntervalChange = (value: number[]) => {
-    const interval = value[0]
-    setDataSyncInterval(interval)
-    setSetting('dataSyncInterval', interval)
   }
 
   const handleAvatarFetchChange = (checked: boolean) => {
@@ -195,7 +187,6 @@ export function OtherTab() {
           setLogCacheSize(getSetting('logCacheSize'))
           setWsReconnectInterval(getSetting('wsReconnectInterval'))
           setWsMaxReconnectAttempts(getSetting('wsMaxReconnectAttempts'))
-          setDataSyncInterval(getSetting('dataSyncInterval'))
           setEnableAvatarFetch(getSetting('enableAvatarFetch'))
           setAlwaysShowUpdateNotice(getSetting('alwaysShowUpdateNotice'))
           setAlwaysShowUpdateButton(getSetting('alwaysShowUpdateButton'))
@@ -242,7 +233,6 @@ export function OtherTab() {
     setLogCacheSize(DEFAULT_SETTINGS.logCacheSize)
     setWsReconnectInterval(DEFAULT_SETTINGS.wsReconnectInterval)
     setWsMaxReconnectAttempts(DEFAULT_SETTINGS.wsMaxReconnectAttempts)
-    setDataSyncInterval(DEFAULT_SETTINGS.dataSyncInterval)
     setEnableAvatarFetch(DEFAULT_SETTINGS.enableAvatarFetch)
     setAlwaysShowUpdateNotice(DEFAULT_SETTINGS.alwaysShowUpdateNotice)
     setAlwaysShowUpdateButton(DEFAULT_SETTINGS.alwaysShowUpdateButton)
@@ -409,26 +399,6 @@ export function OtherTab() {
               className="w-full"
             />
             <p className="text-muted-foreground text-xs">{t('settings.other.logCacheSizeDesc')}</p>
-          </div>
-
-          {/* 数据刷新间隔 */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <Label className="text-sm font-medium">
-                {t('settings.other.dataSyncIntervalLabel')}
-              </Label>
-              <span className="text-muted-foreground text-sm">
-                {dataSyncInterval} {t('settings.other.dataSyncIntervalUnit')}
-              </span>
-            </div>
-            <Slider
-              value={[dataSyncInterval]}
-              onValueChange={handleDataSyncIntervalChange}
-              min={10}
-              max={120}
-              step={5}
-              className="w-full"
-            />
           </div>
 
           {/* WebSocket 重连间隔 */}

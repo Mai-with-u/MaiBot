@@ -60,7 +60,9 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
     const saved = localStorage.getItem(THEME_STORAGE_KEYS.MODE) as Theme | null
     return saved || defaultTheme
   })
-  const [themeConfig, setThemeConfig] = useState<UserThemeConfig>(() => loadThemeConfig())
+  const [themeConfig, setThemeConfig] = useState<UserThemeConfig>(() =>
+    loadThemeConfig(console.error)
+  )
   const [dashboardStylePreview, setDashboardStylePreview] = useState<DashboardStyle | null>(null)
   const displayedThemeConfig = useMemo(
     () =>

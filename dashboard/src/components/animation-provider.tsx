@@ -1,42 +1,24 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { AnimationContext } from '@/lib/animation-context'
+import { getSetting, setSetting } from '@/lib/settings-manager'
 
-type AnimationProviderProps = {
-  children: ReactNode
-  defaultEnabled?: boolean
-  storageKey?: string
+function subscribe(listener: () => void) {
+  window.addEventListener('maibot-settings-change', listener)
+  return () => window.removeEventListener('maibot-settings-change', listener)
 }
 
-export function AnimationProvider({
-  children,
-  defaultEnabled = true,
-  storageKey = 'enable-animations',
-}: AnimationProviderProps) {
-  const [enableAnimations, setEnableAnimations] = useState<boolean>(() => {
-    const stored = localStorage.getItem(storageKey)
-    return stored !== null ? stored === 'true' : defaultEnabled
-  })
+const getEnableAnimations = () => getSetting('enableAnimations')
+const setEnableAnimations = (enabled: boolean) => setSetting('enableAnimations', enabled)
+
+export function AnimationProvider({ children }: { children: ReactNode }) {
+  const enableAnimations = useSyncExternalStore(subscribe, getEnableAnimations)
 
   useEffect(() => {
-    const root = document.documentElement
+    document.documentElement.classList.toggle('no-animations', !enableAnimations)
+  }, [enableAnimations])
 
-    if (enableAnimations) {
-      root.classList.remove('no-animations')
-    } else {
-      root.classList.add('no-animations')
-    }
-
-    localStorage.setItem(storageKey, String(enableAnimations))
-  }, [enableAnimations, storageKey])
-
-  const value = useMemo(
-    () => ({
-      enableAnimations,
-      setEnableAnimations,
-    }),
-    [enableAnimations, setEnableAnimations]
-  )
+  const value = useMemo(() => ({ enableAnimations, setEnableAnimations }), [enableAnimations])
 
   return <AnimationContext value={value}>{children}</AnimationContext>
 }

@@ -9,7 +9,7 @@ import { THEME_STORAGE_KEYS } from './theme/storage'
 // 主题键由 theme/storage 维护
 export const STORAGE_KEYS = {
   // 外观设置
-  ENABLE_ANIMATIONS: 'maibot-animations',
+  ENABLE_ANIMATIONS: 'enable-animations',
   ENABLE_AVATAR_FETCH: 'maibot-enable-avatar-fetch',
 
   // 调试设置
@@ -26,7 +26,6 @@ export const STORAGE_KEYS = {
   LOG_FONT_SIZE: 'maibot-log-font-size',
   LOG_LINE_SPACING: 'maibot-log-line-spacing',
   LOG_COLUMN_WIDTH_EXTRA: 'maibot-log-column-width-extra',
-  DATA_SYNC_INTERVAL: 'maibot-data-sync-interval',
   WS_RECONNECT_INTERVAL: 'maibot-ws-reconnect-interval',
   WS_MAX_RECONNECT_ATTEMPTS: 'maibot-ws-max-reconnect-attempts',
 
@@ -76,7 +75,6 @@ export const DEFAULT_SETTINGS = {
   logFontSize: 'xs' as 'xs' | 'sm' | 'base',
   logLineSpacing: 4,
   logColumnWidthExtra: 48,
-  dataSyncInterval: 30, // 秒
   wsReconnectInterval: 3000, // 毫秒
   wsMaxReconnectAttempts: 10,
 }
@@ -85,7 +83,7 @@ export const DEFAULT_SETTINGS = {
 export type Settings = typeof DEFAULT_SETTINGS
 
 // 可导出的设置（不包含敏感信息）
-export type ExportableSettings = Omit<Settings, never> & {
+export type ExportableSettings = Settings & {
   completedTours?: string[]
 }
 
@@ -155,7 +153,6 @@ export function getAllSettings(): Settings {
     logFontSize: getSetting('logFontSize'),
     logLineSpacing: getSetting('logLineSpacing'),
     logColumnWidthExtra: getSetting('logColumnWidthExtra'),
-    dataSyncInterval: getSetting('dataSyncInterval'),
     wsReconnectInterval: getSetting('wsReconnectInterval'),
     wsMaxReconnectAttempts: getSetting('wsMaxReconnectAttempts'),
   }
@@ -403,7 +400,6 @@ function getStorageKey(settingKey: keyof Settings): string {
     logFontSize: STORAGE_KEYS.LOG_FONT_SIZE,
     logLineSpacing: STORAGE_KEYS.LOG_LINE_SPACING,
     logColumnWidthExtra: STORAGE_KEYS.LOG_COLUMN_WIDTH_EXTRA,
-    dataSyncInterval: STORAGE_KEYS.DATA_SYNC_INTERVAL,
     wsReconnectInterval: STORAGE_KEYS.WS_RECONNECT_INTERVAL,
     wsMaxReconnectAttempts: STORAGE_KEYS.WS_MAX_RECONNECT_ATTEMPTS,
   }

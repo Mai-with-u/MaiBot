@@ -1,6 +1,6 @@
 import { useContext, useState } from 'react'
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -11,6 +11,7 @@ import { HttpWarningBanner } from '../http-warning-banner'
 import { AnimationContext } from '@/lib/animation-context'
 import { useAssetStore } from '@/lib/asset-store-context'
 import * as assetStore from '@/lib/asset-store'
+import { exportSettings, importSettings, resetAllSettings } from '@/lib/settings-manager'
 
 const { authState } = vi.hoisted(() => ({
   authState: { checking: false },
@@ -109,30 +110,40 @@ describe('EmbedPageShell', () => {
 })
 
 describe('AnimationProvider', () => {
-  it('从 storageKey 恢复状态并同步根节点类名', async () => {
-    localStorage.setItem('custom-animation-key', 'false')
+  it('从现有动画开关恢复状态，切换后备份读取相同值', async () => {
+    const user = userEvent.setup()
+    localStorage.setItem('enable-animations', 'false')
+    localStorage.setItem('maibot-animations', 'true')
     render(
-      <AnimationProvider storageKey="custom-animation-key">
+      <AnimationProvider>
         <AnimationConsumer />
       </AnimationProvider>
     )
 
     expect(screen.getByRole('button')).toHaveTextContent('false')
-    await waitFor(() => expect(document.documentElement).toHaveClass('no-animations'))
-    expect(localStorage.getItem('custom-animation-key')).toBe('false')
+    expect(document.documentElement).toHaveClass('no-animations')
+    expect(exportSettings().enableAnimations).toBe(false)
+    await user.click(screen.getByRole('button'))
+    expect(exportSettings().enableAnimations).toBe(true)
+    expect(document.documentElement).not.toHaveClass('no-animations')
   })
 
-  it('消费方切换状态后更新类名和持久化值', async () => {
-    const user = userEvent.setup()
+  it('导入和重置设置时立即更新开关和根节点类名', () => {
     render(
-      <AnimationProvider defaultEnabled={false}>
+      <AnimationProvider>
         <AnimationConsumer />
       </AnimationProvider>
     )
 
-    await user.click(screen.getByRole('button'))
+    act(() => {
+      importSettings({ enableAnimations: false })
+    })
+    expect(screen.getByRole('button')).toHaveTextContent('false')
+    expect(document.documentElement).toHaveClass('no-animations')
+
+    act(resetAllSettings)
     expect(screen.getByRole('button')).toHaveTextContent('true')
-    await waitFor(() => expect(document.documentElement).not.toHaveClass('no-animations'))
+    expect(document.documentElement).not.toHaveClass('no-animations')
     expect(localStorage.getItem('enable-animations')).toBe('true')
   })
 })

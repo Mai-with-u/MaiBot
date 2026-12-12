@@ -127,14 +127,23 @@ describe('loadThemeConfig', () => {
     })
   })
 
-  it('JSON 字段损坏时对应字段回退为默认值', () => {
+  it('渲染时逐项报告损坏的样式，导出时停止并指出损坏的键', () => {
     localStorage.setItem(THEME_STORAGE_KEYS.STYLE_OVERRIDES, '{broken')
     localStorage.setItem(THEME_STORAGE_KEYS.STYLE_CUSTOM_CSS, 'not-json')
-    localStorage.setItem(THEME_STORAGE_KEYS.STYLE_BACKGROUND_CONFIG, '[')
-    localStorage.setItem(THEME_STORAGE_KEYS.STYLE_CONFIG, '{{')
+    localStorage.setItem(THEME_STORAGE_KEYS.STYLE_BACKGROUND_CONFIG, '[]')
+    localStorage.setItem(THEME_STORAGE_KEYS.STYLE_CONFIG, '')
 
-    const config = loadThemeConfig()
+    const errors: Error[] = []
+    const config = loadThemeConfig((error) => errors.push(error))
 
+    expect(errors.map((error) => error.message)).toEqual([
+      expect.stringContaining(THEME_STORAGE_KEYS.STYLE_OVERRIDES),
+      expect.stringContaining(THEME_STORAGE_KEYS.STYLE_CUSTOM_CSS),
+      expect.stringContaining(THEME_STORAGE_KEYS.STYLE_BACKGROUND_CONFIG),
+      expect.stringContaining(THEME_STORAGE_KEYS.STYLE_CONFIG),
+    ])
+    expect(errors[0].cause).toBeInstanceOf(SyntaxError)
+    expect(exportThemeJSON).toThrow(THEME_STORAGE_KEYS.STYLE_OVERRIDES)
     expect(config.styleTokenOverrides).toEqual({})
     expect(config.styleCustomCSS).toEqual({})
     expect(config.styleBackgroundConfig).toEqual({})
@@ -177,6 +186,21 @@ describe('saveThemeConfig', () => {
 })
 
 describe('saveThemePartial', () => {
+  it('仅修改强调色和界面风格时保留其他键的原文', () => {
+    const css = '{broken'
+    const background = '{ "modern": {}, "extra": {} }'
+    localStorage.setItem(THEME_STORAGE_KEYS.STYLE_CUSTOM_CSS, css)
+    localStorage.setItem(THEME_STORAGE_KEYS.STYLE_BACKGROUND_CONFIG, background)
+
+    saveThemePartial({ accentColor: '#ff0000' })
+    saveThemePartial({ dashboardStyle: 'modern' })
+
+    expect(localStorage.getItem(THEME_STORAGE_KEYS.STYLE_CUSTOM_CSS)).toBe(css)
+    expect(localStorage.getItem(THEME_STORAGE_KEYS.STYLE_BACKGROUND_CONFIG)).toBe(background)
+    expect(localStorage.getItem(THEME_STORAGE_KEYS.ACCENT)).toBe('0 100% 50%')
+    expect(localStorage.length).toBe(4)
+  })
+
   it('只覆盖给定字段并保留其余已存配置', () => {
     saveThemeConfig(buildConfig({ selectedPreset: 'dark', dashboardStyle: 'future-retro' }))
 
