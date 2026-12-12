@@ -82,12 +82,10 @@ export function CommandPermissions({ pluginSection, onChange }: Props) {
     } else {
       nextDisabled.add(commandId)
     }
-    // 按命令列表顺序输出，保证配置内容与切换顺序无关
+    // 按 ID 排序，保留插件暂未注册的命令。
     onChange({
       ...(pluginSection ?? {}),
-      disabled_commands: commands
-        .filter((command) => nextDisabled.has(command.id))
-        .map((command) => command.id),
+      disabled_commands: [...nextDisabled].sort(),
     })
   }
 

@@ -167,6 +167,16 @@ describe('CommandPermissions', () => {
     expect(screen.getByText('选择群聊或私聊')).toBeInTheDocument()
   })
 
+  it('切换命令时保留未注册插件的禁用记录并按 ID 排序', async () => {
+    const { onChange } = renderPermissions({ disabled_commands: ['offline.mute', 'cmd-help'] })
+
+    fireEvent.click(await screen.findByRole('switch', { name: '停用命令' }))
+
+    expect(onChange).toHaveBeenCalledWith({
+      disabled_commands: ['cmd-help', 'cmd-kick', 'offline.mute'],
+    })
+  })
+
   it('命令列表为空时提示选择命令', async () => {
     getRuntimeCommandsMock.mockResolvedValue([])
 
