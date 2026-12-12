@@ -110,8 +110,13 @@ export function useHostRuntime(): HostRuntime {
 /** 不依赖任何 Bot 的页面：所有 Bot 都停止或还在加载时仍然可以打开。 */
 export const BOT_INDEPENDENT_PATHS: readonly string[] = ['/bots', '/manage', '/settings']
 
-export function isBotIndependentPath(path: string | undefined): boolean {
-  return BOT_INDEPENDENT_PATHS.includes(path ?? '')
+export function canOpenBotPage(path: string | undefined, runtime: HostRuntime): boolean {
+  if (!runtime.host || runtime.selected_bot_running || BOT_INDEPENDENT_PATHS.includes(path ?? ''))
+    return true
+  // 数据传输由宿主执行，备份和导入期间选中的 Bot 会主动停机。
+  return (
+    path === '/data-transfer' && runtime.bots.some((bot) => bot.bot_id === runtime.selected_bot_id)
+  )
 }
 
 function getBotAvailable(): boolean {

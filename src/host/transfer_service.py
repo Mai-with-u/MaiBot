@@ -104,17 +104,20 @@ class _TransferJob:
         self.completed_at: float | None = None
         self.archive_bytes = 0
 
-    def to_response(self) -> DataTransferJobResponse:
+    def to_response(self, *, for_history: bool = False) -> DataTransferJobResponse:
+        # 文件完成后先持久化导出记录，轮询等宿主尝试恢复 Bot 后再结束。
+        status = self.status
+        resuming = status == "completed" and self.worker_active and not for_history
         download_url = None
-        if self.kind == "export" and self.status == "completed" and self.file_path is not None:
+        if self.kind == "export" and status == "completed" and not resuming and self.file_path is not None:
             download_url = f"/api/webui/data-transfer/export/{self.job_id}/download"
 
         return DataTransferJobResponse(
             job_id=self.job_id,
             kind=self.kind,
-            status=self.status,
+            status="running" if resuming else status,
             progress=self.progress,
-            message=self.message,
+            message="文件处理完成，正在恢复 Bot" if resuming else self.message,
             total_files=self.total_files,
             processed_files=self.processed_files,
             total_bytes=self.total_bytes,
@@ -189,9 +192,14 @@ class TransferService:
             else:
                 await self.run_operation(operation, job_id, *args, importing=job.kind == "import")
         except Exception as exc:
-            detail = f"数据传输已完成，但恢复 Bot 失败: {exc}" if job.status == "completed" else str(exc)
-            job.status, job.error, job.message = "failed", detail, "传输失败"
-            logger.exception("宿主数据传输失败")
+            if job.status == "completed":
+                job.error = f"恢复 Bot 失败：{exc}"
+                logger.exception(f"数据传输已完成，恢复 Bot 失败: job_id={job_id}")
+                if job.kind == "export":
+                    await asyncio.to_thread(self._save_export_history, job)
+            else:
+                job.status, job.error, job.message = "failed", str(exc), "传输失败"
+                logger.exception(f"宿主数据传输失败: job_id={job_id}")
         finally:
             job.worker_active = False
 
@@ -199,8 +207,9 @@ class TransferService:
         """持久化已完成导出，刷新页面或重启后仍能恢复下载入口和保留期限。"""
         record_path = self._TRANSFER_TEMP_DIR / f"{job.job_id}.export.json"
         temporary_path = record_path.with_suffix(".tmp")
-        temporary_path.write_text(job.to_response().model_dump_json(), encoding="utf-8")
-        os.replace(temporary_path, record_path)
+        with self._temp_cleanup_lock:
+            temporary_path.write_text(job.to_response(for_history=True).model_dump_json(), encoding="utf-8")
+            os.replace(temporary_path, record_path)
 
 
     def _restore_export_history(self) -> None:
@@ -215,6 +224,7 @@ class TransferService:
             job.status = "completed"
             job.progress = 100
             job.message = record.message
+            job.error = record.error
             job.filename = record.filename
             job.manifest = record.manifest
             job.total_files = record.total_files
@@ -437,7 +447,6 @@ class TransferService:
         job = self._get_job_or_404(job_id, "export")
         archive_path: Path | None = None
         snapshot_directory = None
-        job.worker_active = True
         try:
             self._raise_if_cancelled(job)
             job.status = "running"
@@ -491,8 +500,7 @@ class TransferService:
             job.message = "导出完成"
             job.completed_at = time.time()
             job.archive_bytes = archive_path.stat().st_size
-            with self._temp_cleanup_lock:
-                self._save_export_history(job)
+            self._save_export_history(job)
         except _ExportCancelled:
             pass
         except HTTPException as exc:
@@ -513,7 +521,6 @@ class TransferService:
                 if job.status != "completed" and archive_path is not None:
                     if self._remove_transfer_temp_path(archive_path):
                         job.file_path = None
-                job.worker_active = False
 
 
     def _safe_zip_member_path(self, member_name: str) -> tuple[str, str]:
@@ -623,7 +630,8 @@ class TransferService:
         with self._temp_cleanup_lock:
             self._restore_export_history()
             jobs = sorted(
-                (job for job in self._jobs.values() if job.kind == "export" and job.status == "completed"),
+                (job for job in self._jobs.values()
+                 if job.kind == "export" and job.status == "completed" and not job.worker_active),
                 key=lambda job: job.completed_at or 0,
                 reverse=True,
             )

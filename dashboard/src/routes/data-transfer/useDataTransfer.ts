@@ -196,8 +196,8 @@ export function useDataTransfer(): DataTransferViewModel {
     try {
       const job = await cancelDataExportJob(exportJob.job_id)
       if (!mounted.current) return
-      setExportJob(job)
-      toast({ title: '正在取消导出' })
+      updateExportJob(job)
+      if (job.status === 'cancelled') toast({ title: job.message })
     } catch (error) {
       if (mounted.current)
         toast({
@@ -280,11 +280,11 @@ export function useDataTransfer(): DataTransferViewModel {
       try {
         const job = await getDataTransferJob(response.job_id)
         if (!mounted.current) return
-        setImportJob(job)
+        updateImportJob(job)
+        if (isTransferJobRunning(job)) toast({ title: '已开始导入 MaiBot 数据' })
       } catch (error) {
         if (mounted.current) reportPollingError(error)
       }
-      if (mounted.current) toast({ title: '已开始导入 MaiBot 数据' })
     } catch (error) {
       if (mounted.current)
         toast({

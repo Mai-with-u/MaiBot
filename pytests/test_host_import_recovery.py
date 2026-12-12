@@ -17,7 +17,7 @@ from src.host.maintenance import HostMaintenance
 from src.host.person_migration import register_person_migration
 from src.host.registry import BotRecord, Registry
 from src.host.supervisor import BotSupervisor
-from src.host.transfer_service import TransferService
+from src.host.transfer_service import DataExportRequest, TransferService
 
 
 @pytest.fixture
@@ -65,6 +65,44 @@ async def test_export_error_propagates_after_resuming_bot(host) -> None:
         await maintenance.transfer_data(bot.bot_id, operation)
     operation.assert_called_once_with()
     spawn.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_completed_export_survives_resume_failure(host) -> None:
+    _, bot, service, spawn = host
+    job = service._new_job("export")
+    during_resume = []
+
+    async def fail_resume(runtime) -> None:
+        during_resume.append(service.get_data_transfer_job(job.job_id))
+        raise RuntimeError("worker unavailable")
+
+    spawn.side_effect = fail_resume
+    await service._execute(service._run_export_job, job.job_id, DataExportRequest())
+
+    assert during_resume[0].status == "running"
+    assert during_resume[0].download_url is None
+    # 宿主会在下次查询前清理失败任务的临时文件。
+    assert service.cleanup_transfer_temp_files() == 0
+    result = service.get_data_transfer_job(job.job_id)
+    assert result.status == "completed" and result.download_url
+    assert result.error and "恢复 Bot 失败" in result.error and "worker unavailable" in result.error
+    with zipfile.ZipFile(service._TRANSFER_TEMP_DIR / f"{job.job_id}.zip") as archive:
+        assert archive.read("data/a") == b"original"
+    reopened = TransferService(bot.directory, service._TRANSFER_TEMP_DIR, "test")
+    [record] = reopened.list_data_exports()
+    assert record.download_url == result.download_url and record.error == result.error
+
+
+@pytest.mark.asyncio
+async def test_committed_import_reports_resume_failure_separately(host) -> None:
+    _, bot, service, spawn = host
+    spawn.side_effect = RuntimeError("worker unavailable")
+    assert await _import(service, ("a",)) == "completed"
+    assert (bot.directory / "data/a").read_bytes() == b"imported"
+    [job] = service._jobs.values()
+    assert job.message == "导入完成"
+    assert job.error and "恢复 Bot 失败" in job.error and "worker unavailable" in job.error
 
 
 @pytest.mark.asyncio

@@ -66,7 +66,7 @@ import { isDesktopEmbedded, reportDesktopLayout } from '@/lib/desktop-host'
 import { controlHostBot } from '@/host/api'
 import { queryClient } from '@/lib/query'
 import { RestartProvider, useRestart } from '@/lib/restart-context'
-import { isBotIndependentPath, useBotAvailable, useHostRuntime } from '@/host/state'
+import { canOpenBotPage, type HostRuntime, useHostRuntime } from '@/host/state'
 import '@/styles/observation-key-state.css'
 import { BotSwitcher } from '@/host/BotSwitcher'
 
@@ -255,7 +255,7 @@ function ObservationSettingsKeys({
   motionEnabled,
   transitions,
   visibleSettingsItems,
-  botAvailable,
+  runtime,
   pathname,
   hasPromptWarnings,
 }: {
@@ -268,7 +268,7 @@ function ObservationSettingsKeys({
   motionEnabled: boolean
   transitions: MotionRuntime['transitions']
   visibleSettingsItems: MenuItem[]
-  botAvailable: boolean
+  runtime: HostRuntime
   pathname: string
   hasPromptWarnings: boolean
 }) {
@@ -322,8 +322,7 @@ function ObservationSettingsKeys({
             const label = item.literalLabel ? item.label : t(item.label)
             const shortLabel = SHORT_LABELS[item.path] ? t(SHORT_LABELS[item.path]) : label
             const active = isItemActive(item, pathname)
-            // Bot 还在加载或没有运行时，依赖 Bot 的键不可点；管理与 WebUI 设置照常可用
-            const disabled = !botAvailable && !isBotIndependentPath(item.path)
+            const disabled = !canOpenBotPage(item.path, runtime)
             const tooltipLabel = disabled ? t('observation.keyNeedsBot', { label }) : label
             const keyContent = (
               <>
@@ -431,9 +430,10 @@ function ObservationSidebarContent({
   onToggleCollapsed,
 }: ObservationSidebarProps) {
   const { t } = useTranslation()
-  const { host, selected_bot_id } = useHostRuntime()
+  const runtime = useHostRuntime()
+  const { host, selected_bot_id } = runtime
   const { triggerRestart, isRestarting } = useRestart()
-  const botAvailable = useBotAvailable()
+  const botAvailable = !host || runtime.selected_bot_running
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const { theme, setTheme, themeConfig } = useTheme()
   const dividerVariant = themeConfig.dashboardStyle === 'millennium' ? 'groove' : 'line'
@@ -843,7 +843,7 @@ function ObservationSidebarContent({
               motionEnabled={motionEnabled}
               transitions={transitions}
               visibleSettingsItems={visibleSettingsItems}
-              botAvailable={botAvailable}
+              runtime={runtime}
               pathname={pathname}
               hasPromptWarnings={hasPromptWarnings}
             />
