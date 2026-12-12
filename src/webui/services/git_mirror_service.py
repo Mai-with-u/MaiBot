@@ -1,7 +1,7 @@
 """使用公共 GitSource 的异步 Git 操作与插件进度服务。"""
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Coroutine, Dict, List, Optional, TypeVar
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -11,15 +11,24 @@ import os
 import shutil
 import subprocess
 
-from src.common.git_source import GitSource
 from src.common.code_update import backup_code, git, replace_code, restore_code, update_conflict
 from src.common.logger import get_logger
 from src.common.network_security import validate_public_url
 
 logger = get_logger("webui.git_mirror")
+T = TypeVar("T")
 
 # 导入进度更新函数（避免循环导入）
 _update_progress = None
+
+
+async def finish_plugin_update(operation: Coroutine[Any, Any, T]) -> T:
+    """插件开始写入后，断开请求也要等待替换或恢复完成并返回实际结果。"""
+    task = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        return await task
 
 
 async def _run_git_process(cmd: List[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
@@ -66,9 +75,6 @@ def set_update_progress_callback(callback):
 
 class GitMirrorService:
     """WebUI 的异步 Git 执行与进度；源解析及 HTTP 统一委托 GitSource。"""
-
-    def __init__(self, max_retries: int = 3):
-        self.max_retries = max_retries
 
     @staticmethod
     def check_git_installed() -> Dict[str, Any]:
@@ -207,15 +213,9 @@ class GitMirrorService:
             except Exception:
                 restore_code(repository_path, backup)
                 raise
-            return {"success": True, "path": str(repository_path), "backup_path": str(backup)}
+            return {"success": True, "path": str(repository_path), "backup_path": str(backup), "manifest": manifest}
 
-        # 一旦开始写文件，即使 HTTP 请求取消也要等待替换或恢复完成。
-        task = asyncio.create_task(asyncio.to_thread(apply))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await task
-            raise
+        return await finish_plugin_update(asyncio.to_thread(apply))
 
     async def _pull_github_repository(
         self, repository_path: Path, branch: Optional[str], owner: str, repo: str, mirror_id: Optional[str],
@@ -272,9 +272,9 @@ class GitMirrorService:
         Args:
             owner: 仓库所有者
             repo: 仓库名称
-            target_path: 目标路径
+            target_path: 尚未创建的目标路径
             branch: 分支名称（可选）
-            mirror_id: 指定的镜像源 ID
+            mirror_id: 旧请求参数，下载源由插件市场设置指定
             custom_url: 自定义克隆 URL
             depth: 克隆深度（浅克隆）
             operation: 进度推送的操作类型
@@ -291,227 +291,76 @@ class GitMirrorService:
         logger.info(f"开始克隆仓库: {owner}/{repo} 到 {target_path}")
 
         if custom_url:
+            mirror_type, mirror_name = "custom", "自定义源"
             try:
-                custom_url = validate_public_url(custom_url, require_public_network=False)
-            except ValueError as e:
+                url = validate_public_url(custom_url, require_public_network=False)
+            except ValueError as exc:
                 return {
-                    "success": False,
-                    "error": str(e),
-                    "mirror_used": "custom",
-                    "attempts": 0,
-                    "url": custom_url,
-                    "status_code": 400,
+                    "success": False, "error": str(exc), "mirror_used": mirror_type,
+                    "attempts": 0, "url": custom_url, "status_code": 400,
                 }
+        else:
+            from src.plugin_market.sources import download_source
 
-            return await self._clone_with_url(
-                custom_url,
-                target_path,
-                branch,
-                depth,
-                "custom",
-                operation,
-                plugin_id=plugin_id,
-                mirror_name="自定义源",
-                mirror_index=1,
-                total_mirrors=1,
-            )
+            source = await asyncio.to_thread(download_source)
+            mirror_type, mirror_name = source.id, source.name
+            url = source.clone_url(owner, repo)
 
-        # 插件下载固定使用设置中唯一选中的源，旧请求的 mirror_id 不再覆盖全局选择。
-        from src.plugin_market.sources import download_source
+        async def report(progress: int, message: str) -> None:
+            if _update_progress:
+                await _update_progress(
+                    stage="loading", progress=progress, message=message, operation=operation,
+                    plugin_id=plugin_id, mirror_id=mirror_type, mirror_name=mirror_name,
+                )
 
-        source = await asyncio.to_thread(download_source)
-        return await self._clone_from_mirror(
-            owner, repo, target_path, branch, depth, source, operation,
-            plugin_id=plugin_id, mirror_index=1, total_mirrors=1,
-        )
+        cmd = ["git", "clone"]
+        if branch:
+            cmd.extend(["-b", branch])
+        if depth:
+            cmd.extend(["--depth", str(depth)])
+        cmd.extend([url, str(target_path)])
 
-    async def _clone_from_mirror(
-        self,
-        owner: str,
-        repo: str,
-        target_path: Path,
-        branch: Optional[str],
-        depth: Optional[int],
-        source: GitSource,
-        operation: str = "install",
-        plugin_id: Optional[str] = None,
-        mirror_index: Optional[int] = None,
-        total_mirrors: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """从指定镜像源克隆仓库"""
-        return await self._clone_with_url(
-            source.clone_url(owner, repo),
-            target_path,
-            branch,
-            depth,
-            source.id,
-            operation,
-            plugin_id=plugin_id,
-            mirror_name=source.name,
-            mirror_index=mirror_index,
-            total_mirrors=total_mirrors,
-        )
+        # Git 可克隆到空目录，用排他创建确定本次操作的清理范围。
+        create = asyncio.create_task(asyncio.to_thread(target_path.mkdir, parents=True))
+        try:
+            await asyncio.shield(create)
+        except FileExistsError:
+            logger.warning(f"克隆目标已存在: {target_path}")
+            return {
+                "success": False, "error": "克隆目标已存在", "status_code": 409,
+                "mirror_used": mirror_type, "attempts": 0, "url": url,
+            }
+        except asyncio.CancelledError:
+            await create
+            await asyncio.to_thread(target_path.rmdir)
+            raise
 
-    async def _clone_with_url(
-        self,
-        url: str,
-        target_path: Path,
-        branch: Optional[str],
-        depth: Optional[int],
-        mirror_type: str,
-        operation: str = "install",
-        plugin_id: Optional[str] = None,
-        mirror_name: Optional[str] = None,
-        mirror_index: Optional[int] = None,
-        total_mirrors: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """使用指定 URL 克隆仓库，支持重试"""
-        attempts = 0
-        last_error = None
-
-        for attempt in range(self.max_retries):
-            attempts += 1
-
+        completed = False
+        try:
+            await report(20, f"正在从 {mirror_name} 克隆仓库...")
             try:
-                # 确保目标路径不存在
-                if target_path.exists():
-                    logger.warning(f"目标路径已存在，删除: {target_path}")
-                    shutil.rmtree(target_path, ignore_errors=True)
-
-                # 构建 git clone 命令
-                cmd = ["git", "clone"]
-
-                # 添加分支参数
-                if branch:
-                    cmd.extend(["-b", branch])
-
-                # 添加深度参数（浅克隆）
-                if depth:
-                    cmd.extend(["--depth", str(depth)])
-
-                # 添加 URL 和目标路径
-                cmd.extend([url, str(target_path)])
-
-                logger.info(f"尝试克隆 #{attempt + 1}: {' '.join(cmd)}")
-
-                # 推送进度
-                if _update_progress:
-                    try:
-                        mirror_progress_base = 20
-                        if mirror_index is not None and total_mirrors:
-                            mirror_progress_base = 20 + int((mirror_index - 1) / total_mirrors * 60)
-                        attempt_progress = int((attempt / max(self.max_retries, 1)) * 15)
-                        await _update_progress(
-                            stage="loading",
-                            progress=min(mirror_progress_base + attempt_progress, 82),
-                            message=(
-                                f"正在从 {mirror_name or mirror_type} 克隆仓库"
-                                f"（镜像源 {mirror_index or 1}/{total_mirrors or 1}，"
-                                f"尝试 {attempt + 1}/{self.max_retries}）..."
-                            ),
-                            operation=operation,
-                            plugin_id=plugin_id,
-                            mirror_id=mirror_type,
-                            mirror_name=mirror_name or mirror_type,
-                            mirror_index=mirror_index,
-                            total_mirrors=total_mirrors,
-                            attempt=attempt + 1,
-                            max_attempts=self.max_retries,
-                        )
-                    except Exception as e:
-                        logger.warning(f"推送进度失败: {e}")
-
-                # 执行 git clone（在线程池中运行以避免阻塞），取消时终止进程树。
                 process = await _run_git_process(cmd)
-
-                if process.returncode == 0:
-                    logger.info(f"成功克隆仓库: {url} -> {target_path}")
-                    if _update_progress:
-                        try:
-                            await _update_progress(
-                                stage="loading",
-                                progress=82,
-                                message=f"已从 {mirror_name or mirror_type} 克隆完成，正在校验插件文件...",
-                                operation=operation,
-                                plugin_id=plugin_id,
-                                mirror_id=mirror_type,
-                                mirror_name=mirror_name or mirror_type,
-                                mirror_index=mirror_index,
-                                total_mirrors=total_mirrors,
-                                attempt=attempts,
-                                max_attempts=self.max_retries,
-                            )
-                        except Exception as e:
-                            logger.warning(f"推送进度失败: {e}")
-                    return {
-                        "success": True,
-                        "path": str(target_path),
-                        "mirror_used": mirror_type,
-                        "attempts": attempts,
-                        "url": url,
-                        "branch": branch or "default",
-                    }
-                else:
-                    last_error = f"Git 克隆失败: {process.stderr}"
-                    logger.warning(f"克隆失败 (尝试 {attempt + 1}/{self.max_retries}): {last_error}")
-
-                    # git clone 失败时可能已经创建 .git 等半成品，立即清理避免下次安装误判为插件已存在。
-                    if target_path.exists():
-                        shutil.rmtree(target_path, ignore_errors=True)
-
-                    if _update_progress and attempt + 1 < self.max_retries:
-                        try:
-                            mirror_progress_base = 20
-                            if mirror_index is not None and total_mirrors:
-                                mirror_progress_base = 20 + int((mirror_index - 1) / total_mirrors * 60)
-                            await _update_progress(
-                                stage="loading",
-                                progress=min(mirror_progress_base + int((attempt + 1) / self.max_retries * 15), 82),
-                                message=(
-                                    f"{mirror_name or mirror_type} 克隆失败，"
-                                    f"准备重试 {attempt + 2}/{self.max_retries}"
-                                ),
-                                operation=operation,
-                                plugin_id=plugin_id,
-                                error=last_error,
-                                mirror_id=mirror_type,
-                                mirror_name=mirror_name or mirror_type,
-                                mirror_index=mirror_index,
-                                total_mirrors=total_mirrors,
-                                attempt=attempt + 1,
-                                max_attempts=self.max_retries,
-                            )
-                        except Exception as e:
-                            logger.warning(f"推送进度失败: {e}")
-
-            except asyncio.CancelledError:
-                # Git 已退出后才删除半成品，避免子进程继续写入临时目录。
-                if target_path.exists():
-                    await asyncio.to_thread(shutil.rmtree, target_path)
-                raise
-
             except subprocess.TimeoutExpired:
-                last_error = "克隆超时（超过 5 分钟）"
-                logger.warning(f"克隆超时 (尝试 {attempt + 1}/{self.max_retries})")
-
-                # 清理可能的部分克隆
-                if target_path.exists():
-                    shutil.rmtree(target_path, ignore_errors=True)
-
+                error = "克隆超时（超过 5 分钟）"
             except FileNotFoundError:
-                last_error = "Git 未安装或不在 PATH 中"
-                logger.error(f"Git 未找到: {last_error}")
-                break  # Git 不存在，不需要重试
+                error = "Git 未安装或不在 PATH 中"
+            else:
+                if process.returncode == 0:
+                    await report(82, f"已从 {mirror_name} 克隆完成，正在校验插件文件...")
+                    logger.info(f"成功克隆仓库: {owner}/{repo} -> {target_path}")
+                    completed = True
+                    return {
+                        "success": True, "path": str(target_path), "mirror_used": mirror_type,
+                        "attempts": 1, "url": url, "branch": branch or "default",
+                    }
+                error = f"Git 克隆失败: {process.stderr.strip() or process.stdout.strip()}"
 
-            except Exception as e:
-                last_error = f"未知错误: {e}"
-                logger.error(f"克隆错误 (尝试 {attempt + 1}/{self.max_retries}): {last_error}")
-
-                # 清理可能的部分克隆
-                if target_path.exists():
-                    shutil.rmtree(target_path, ignore_errors=True)
-
-        return {"success": False, "error": last_error, "mirror_used": mirror_type, "attempts": attempts, "url": url}
+            logger.error(f"克隆 {owner}/{repo} 失败: {error}")
+            return {"success": False, "error": error, "mirror_used": mirror_type, "attempts": 1, "url": url}
+        finally:
+            if not completed:
+                # _run_git_process 在取消和超时时也会先终止 Git 进程树。
+                await asyncio.to_thread(shutil.rmtree, target_path)
 
 
 # 全局服务实例

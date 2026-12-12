@@ -1,11 +1,11 @@
 """按索引中固定的 commit 安装插件，校验失败不改动现有目录。"""
 
-from pathlib import Path
-from typing import Any, Dict, List, Optional
-from uuid import uuid4
-
 from fastapi import HTTPException
 from packaging.version import Version
+from pathlib import Path
+from typing import Any, Coroutine, Dict, List, Optional, Tuple, TypeVar
+from uuid import uuid4
+
 import asyncio
 import json
 import shutil
@@ -17,11 +17,10 @@ from src.common.code_update import (
 from src.plugin_market.releases import PluginRelease, PluginReleaseEntry
 from src.plugin_runtime.plugin_catalog import RECEIPT_NAME
 from src.plugin_runtime.runner.manifest_validator import ManifestValidator, PluginDependencyDefinition
-from src.webui.services.git_mirror_service import get_git_mirror_service
+from src.webui.services.git_mirror_service import finish_plugin_update, get_git_mirror_service
 
 from .progress import update_progress
 from .support import (
-    get_plugin_candidate_paths,
     iter_plugin_directories,
     load_manifest_json,
     parse_repository_url,
@@ -30,12 +29,43 @@ from .support import (
 )
 
 
-def _work_directory(plugin_root: Path, name: str) -> Path:
+T = TypeVar("T")
+
+
+def build_plugin_work_path(target: Path, name: str) -> Path:
+    """在插件根目录的专用工作目录下生成尚未占用的候选或备份路径。"""
+    plugin_root = target.parent
     directory = plugin_root / name
     if directory.is_symlink() or directory.is_junction() or not directory.resolve().is_relative_to(plugin_root.resolve()):
         raise HTTPException(status_code=400, detail=f"插件工作目录越界或包含链接：{name}")
     directory.mkdir(parents=True, exist_ok=True)
-    return directory
+    return directory / f"{target.name}.{uuid4().hex}"
+
+
+async def commit_plugin_candidate(candidate: Path, operation: Coroutine[Any, Any, T]) -> T:
+    """克隆成功后接管候选目录，等文件替换和运行时重载结束再清理。"""
+    async def commit() -> T:
+        try:
+            return await operation
+        finally:
+            if await asyncio.to_thread(candidate.exists):
+                await asyncio.to_thread(remove_tree, candidate)
+
+    return await finish_plugin_update(commit())
+
+
+def replace_plugin_directory(candidate: Path, target: Path, previous: Optional[Path], backup: Path) -> None:
+    """保留原目录，候选目录移入失败时恢复原位置。"""
+    if target != previous and target.exists():
+        raise HTTPException(status_code=409, detail="插件目标目录已存在")
+    if previous is not None:
+        previous.rename(backup)
+    try:
+        candidate.rename(target)
+    except OSError:
+        if previous is not None:
+            backup.rename(previous)
+        raise
 
 
 def read_release_receipt(plugin_path: Path) -> Optional[Dict[str, Any]]:
@@ -206,6 +236,7 @@ async def install_release(
     release: PluginRelease,
     *,
     existing: Optional[Path],
+    plugin_paths: List[Path],
     updating: bool,
     automatic: bool,
     mirror_id: Optional[str],
@@ -223,23 +254,24 @@ async def install_release(
         raise HTTPException(status_code=404, detail="插件未安装")
     if not updating and existing is not None:
         raise HTTPException(status_code=409, detail="插件已安装")
-    target, old_format = get_plugin_candidate_paths(canonical_id)
-    if existing is not None:
-        target = existing
-    elif target.exists() or old_format.exists():
-        raise HTTPException(status_code=409, detail="插件目标目录已存在，请先处理现有目录")
-    old_version = None
-    if existing is not None:
-        old_manifest = await asyncio.to_thread(load_manifest_json, target / "_manifest.json")
-        if old_manifest is None:
-            raise HTTPException(409, "已安装插件的清单无法读取")
-        old_version = old_manifest["version"]
-        await asyncio.to_thread(read_release_receipt, target)  # 安装记录损坏时在动文件之前报错
-    if automatic and old_version and (Version(release.version) < Version(old_version)
-                                     or Version(release.version) == Version(old_version) and not force):
-        raise HTTPException(status_code=409, detail="当前已是最新兼容版本，不会自动降级或重装")
-    candidate = _work_directory(target.parent, ".update_tmp") / f"{target.name}.{uuid4().hex}"
-    backup = _work_directory(target.parent, ".update_backups") / f"{target.name}.{uuid4().hex}"
+    target = existing or plugin_paths[0]
+
+    def prepare_paths() -> Tuple[Optional[str], Path, Path]:
+        old_version = None
+        if existing is not None:
+            old_manifest = load_manifest_json(target / "_manifest.json")
+            if old_manifest is None:
+                raise HTTPException(409, "已安装插件的清单无法读取")
+            old_version = old_manifest["version"]
+            read_release_receipt(target)  # 安装记录损坏时在动文件之前报错
+            if automatic and old_version and (Version(release.version) < Version(old_version)
+                                             or Version(release.version) == Version(old_version) and not force):
+                raise HTTPException(status_code=409, detail="当前已是最新兼容版本，不会自动降级或重装")
+        elif any(path.exists() for path in plugin_paths):
+            raise HTTPException(status_code=409, detail="插件目标目录已存在，请先处理现有目录")
+        return old_version, build_plugin_work_path(target, ".update_tmp"), build_plugin_work_path(target, ".update_backups")
+
+    old_version, candidate, backup = await asyncio.to_thread(prepare_paths)
     swapped = False
 
     async def report_step(progress: int, message: str) -> None:
@@ -259,17 +291,7 @@ async def install_release(
             (target / RECEIPT_NAME).write_text(json.dumps(receipt_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             return
         (candidate / RECEIPT_NAME).write_text(json.dumps(receipt_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        if existing:
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            target.rename(backup)
-        elif target.exists():
-            raise HTTPException(status_code=409, detail="插件目标目录已存在")
-        try:
-            candidate.rename(target)
-        except Exception:
-            if existing:
-                backup.rename(target)
-            raise
+        replace_plugin_directory(candidate, target, existing, backup)
 
     async def replace_and_reload() -> None:
         nonlocal swapped
@@ -310,40 +332,29 @@ async def install_release(
                         raise HTTPException(status_code=500, detail=f"版本替换失败：{detail}；恢复插件运行也失败：{resume_error}") from failure
                     raise
 
-    try:
-        await update_progress(stage="loading", progress=15, message=f"下载发布版本 {release.version}", operation=operation, plugin_id=plugin_id)
-        _, owner, repo = parse_repository_url(entry.repositoryUrl)
-        result = await get_git_mirror_service().clone_repository(
-            owner=owner, repo=repo, target_path=candidate, branch=release.tag,
-            depth=1, mirror_id=mirror_id, operation=operation, plugin_id=plugin_id,
+    async def validate_and_replace() -> List[str]:
+        warnings = await asyncio.to_thread(_validate_candidate, candidate, entry, release)
+        if existing:
+            await asyncio.to_thread(check_existing_code, target, candidate, force)
+        await report_step(85, "文件校验通过，等待其他插件操作或运行环境重启完成...")
+        await run_on_main_loop(
+            get_plugin_runtime_manager().run_plugin_file_update(replace_and_reload, plugin_paths=plugin_paths)
         )
-        if not result.get("success"):
-            raise HTTPException(status_code=502, detail=result.get("error", "下载发布版本失败"))
-        async def validate_and_replace() -> List[str]:
-            warnings = await asyncio.to_thread(_validate_candidate, candidate, entry, release)
-            if existing:
-                await asyncio.to_thread(check_existing_code, target, candidate, force)
-            await report_step(85, "文件校验通过，等待其他插件操作或运行环境重启完成...")
-            await run_on_main_loop(
-                get_plugin_runtime_manager().run_plugin_file_update(replace_and_reload, plugin_paths=[target])
-            )
-            return warnings
+        message = f"已安装发布版本 {release.version}"
+        if warnings:
+            message += f"；依赖提醒：{'；'.join(warnings)}"
+        await update_progress(stage="success", progress=100, message=message, operation=operation, plugin_id=plugin_id)
+        return warnings
 
-        # 文件替换及运行时重载一旦开始就收尾完成，避免取消后删除仍被使用的候选目录。
-        commit_task = asyncio.create_task(validate_and_replace())
-        try:
-            warnings = await asyncio.shield(commit_task)
-        except asyncio.CancelledError:
-            await commit_task
-            raise
-    finally:
-        if candidate.exists():
-            # candidate 来自插件根目录下固定的临时目录，且下载文件已拒绝链接。
-            await asyncio.to_thread(remove_tree, candidate)
-    message = f"已安装发布版本 {release.version}"
-    if warnings:
-        message += f"；依赖提醒：{'；'.join(warnings)}"
-    await update_progress(stage="success", progress=100, message=message, operation=operation, plugin_id=plugin_id)
+    await report_step(15, f"下载发布版本 {release.version}")
+    _, owner, repo = parse_repository_url(entry.repositoryUrl)
+    result = await get_git_mirror_service().clone_repository(
+        owner=owner, repo=repo, target_path=candidate, branch=release.tag,
+        depth=1, mirror_id=mirror_id, operation=operation, plugin_id=plugin_id,
+    )
+    if not result["success"]:
+        raise HTTPException(status_code=result.get("status_code", 502), detail=result["error"])
+    warnings = await commit_plugin_candidate(candidate, validate_and_replace())
     return {
         "success": swapped, "message": "插件版本安装成功", "plugin_id": canonical_id,
         "plugin_name": release.manifest["name"], "version": release.version,

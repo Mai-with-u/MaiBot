@@ -68,16 +68,17 @@ def test_download_uses_only_selected_source_even_on_failure(monkeypatch, tmp_pat
         information_source=information, download_source=download, custom_download_prefix="https://127.0.0.1",
     ))
     service = git.GitMirrorService()
-    calls = []
-
-    async def clone(url, *args, **kwargs):
-        calls.append(url)
-        return {"success": False, "error": "selected source failed", "mirror_used": download}
-
-    monkeypatch.setattr(service, "_clone_with_url", clone)
-    result = asyncio.run(service.clone_repository("Owner", "Plugin", tmp_path, branch="v1.2.3", mirror_id="obsolete"))
-    assert not result["success"] and result["error"] == "selected source failed"
-    assert len(calls) == 1 and urlsplit(calls[0]).hostname == host
+    run = AsyncMock(return_value=subprocess.CompletedProcess([], 128, "", "selected source failed"))
+    monkeypatch.setattr(git, "_run_git_process", run)
+    target = tmp_path / "repo"
+    result = asyncio.run(service.clone_repository("Owner", "Plugin", target, branch="v1.2.3", mirror_id="obsolete"))
+    assert not result["success"] and "selected source failed" in result["error"]
+    assert result["mirror_used"] == download and result["attempts"] == 1
+    run.assert_awaited_once()
+    cmd = run.call_args.args[0]
+    assert cmd[:4] == ["git", "clone", "-b", "v1.2.3"]
+    assert urlsplit(cmd[-2]).hostname == host
+    assert not target.exists()
 
 
 @pytest.mark.parametrize("url", ["http://localhost:3000/owner/repo.git", "https://192.168.1.10/owner/repo.git"])
