@@ -244,7 +244,7 @@ def parse_expression_response(response: str) -> Tuple[List[Tuple[str, str, str]]
             continue
 
         situation = str(item.get("situation", "")).strip()
-        style = normalize_expression_style_for_learning(str(item.get("style", "")).strip())
+        style = normalize_expression_style_for_learning(str(item.get("style", "")))
         # 模型输入和输出使用短字段 id，内部元组及插件 Hook 仍沿用来源编号的既有约定。
         source_id = str(item.get("id", "")).strip()
 

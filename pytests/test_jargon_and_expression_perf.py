@@ -1,19 +1,21 @@
-"""黑话自动机、表达审核日志、向量快照与加权抽样的性能约束。"""
+"""表达与黑话学习、自动机、审核日志、向量快照及加权抽样的回归测试。"""
 
 from pathlib import Path
+from sqlalchemy.dialects import sqlite
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+from sqlmodel import SQLModel, Session, create_engine, select
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import asyncio
 import json
+import numpy as np
+import pytest
 import random
 import sys
 import time
-
-import numpy as np
-import pytest
-from sqlalchemy.dialects import sqlite
-from sqlmodel import select
 
 from src.chat.replyer import expression_vector_index as expression_index_module
 from src.chat.replyer.expression_vector_index import (
@@ -23,10 +25,81 @@ from src.chat.replyer.expression_vector_index import (
     expression_fingerprint,
     resolve_project_path,
 )
+from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
+from src.common.database.database_model import Expression
 from src.common.database.jargon_snapshots import read_jargons
-from src.learners import expression_review_store
+from src.learners import expression_learner, expression_review_store, jargon_learner
 from src.learners.weighted_sampling import weighted_sample
 from src.maisaka import jargon_context_matcher as matcher
+from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
+
+
+def test_learning_limits_are_independent_and_release_on_failure() -> None:
+    expressions = expression_learner.expression_learning_batch_gate
+    jargons = jargon_learner.jargon_learning_batch_gate
+    with expressions.acquire("a", 0) as disabled:
+        assert disabled
+    with pytest.raises(RuntimeError, match="批次失败"), expressions.acquire("a", 1) as reason:
+        assert reason is None
+        with expressions.acquire("a", 2) as busy:
+            assert busy and "当前会话" in busy
+        with expressions.acquire("b", 1) as full:
+            assert full and "1/1" in full
+        with jargons.acquire("a", 1) as independent:
+            assert independent is None
+        raise RuntimeError("批次失败")
+    with expressions.acquire("a", 1) as retry:
+        assert retry is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modified", [False, True])
+async def test_learned_expression_style_is_cleaned_once(monkeypatch: pytest.MonkeyPatch, modified: bool) -> None:
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    SQLModel.metadata.tables["expressions"].create(engine)
+    monkeypatch.setattr(expression_learner, "get_db_session", sessionmaker(engine, class_=Session).begin)
+    config = SimpleNamespace(
+        bot=SimpleNamespace(nickname="小麦", alias_names=[]),
+        expression=SimpleNamespace(learning_blacklist=[], expression_self_reflect=False, use_vector_expression=False),
+    )
+    monkeypatch.setattr(expression_learner, "global_config", config)
+    monkeypatch.setattr(expression_learner, "is_bot_self", lambda *_: False)
+    monkeypatch.setattr(expression_learner, "prompt_manager", Mock(render_prompt=AsyncMock(return_value="学习表达")))
+    styles = ["使用使用说明", "使用说明", "使用使用", "使用技巧", "使用小麦", "使用SELF"]
+    response = json.dumps([{"situation": "介绍", "style": style, "id": 1} for style in styles])
+    generate = AsyncMock(return_value=SimpleNamespace(response=response))
+    monkeypatch.setattr(expression_learner.express_learn_model, "generate_response_with_context", generate)
+
+    async def invoke_hook(name: str, **kwargs: Any) -> HookDispatchResult:
+        if name == "expression.learn.after_extract":
+            assert kwargs["expressions"][0]["style"] == "使用说明"
+            if modified:
+                kwargs["expressions"].reverse()
+                kwargs["expressions"].append({"situation": "补充", "style": "使用使用示例", "source_id": "1"})
+        elif modified:
+            kwargs["situation"] = "介绍用法"
+            if kwargs["style"] == "技巧":
+                kwargs["style"] = "使用使用技巧"
+        return HookDispatchResult(name, kwargs=kwargs, modified=modified)
+
+    learner = expression_learner.ExpressionLearner("a")
+    monkeypatch.setattr(learner, "_get_runtime_manager", lambda: SimpleNamespace(invoke_hook=invoke_hook))
+    monkeypatch.setattr(learner, "_get_session_display_name", lambda session_id: session_id)
+    monkeypatch.setattr(learner, "_log_learning_context_preview", Mock())
+    message: Any = SimpleNamespace(
+        raw_message=MessageSequence([TextComponent("请读使用说明")]),
+        platform="test",
+        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="1", user_cardname="", user_nickname="用户")),
+    )
+    for _ in range(2):
+        assert await learner._run_learning_batch([message], learning_session_id="a", learned_contents=[])
+
+    expected = ["使用说明", "说明", "使用"] + (["使用示例", "使用技巧"] if modified else ["技巧"])
+    with Session(engine) as session:
+        rows = session.exec(select(Expression)).all()
+        assert {row.situation for row in rows} == ({"介绍用法"} if modified else {"介绍"})
+        assert sorted((row.style, row.count) for row in rows) == sorted((style, 2) for style in expected)
+    engine.dispose()
 
 
 def test_representative_snapshot_cte_is_materialized() -> None:

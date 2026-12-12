@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from html import escape
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
-import asyncio
 import re
 
 from src.chat.utils.utils import is_bot_self
@@ -18,6 +17,7 @@ from src.prompt.prompt_manager import prompt_manager
 from src.services.llm_service import LLMServiceClient
 
 from .expression_utils import parse_jargon_response
+from .learning_batch import LearningBatchGate
 from .learning_text import extract_learning_text
 from .pending_learning_buffer import PendingLearningBuffer
 from .jargon_miner import JargonEntry, JargonMiner
@@ -41,16 +41,6 @@ def _is_learnable_session_message(message: "SessionMessage") -> bool:
 
 
 @dataclass(frozen=True)
-class JargonLearningAcquireResult:
-    """黑话学习批次并发闸门的申请结果。"""
-
-    acquired: bool
-    reason: str = ""
-    active_count: int = 0
-    max_count: int = 0
-
-
-@dataclass(frozen=True)
 class JargonLearningSourceItem:
     """关联真实消息的学习正文，身份、时间和归属只从原始消息读取。"""
 
@@ -65,35 +55,7 @@ class JargonLearningSourceItem:
             raise ValueError("黑话学习原始消息必须具有平台、消息编号和真实会话归属")
 
 
-
-class JargonLearningBatchGate:
-    """控制黑话学习批次的聊天流互斥与全局并发上限。"""
-
-    def __init__(self) -> None:
-        self._lock = asyncio.Lock()
-        self._active_session_ids: set[str] = set()
-
-    async def acquire(self, session_id: str) -> JargonLearningAcquireResult:
-        max_count = int(global_config.expression.max_expression_learner)
-        if max_count <= 0:
-            return JargonLearningAcquireResult(False, "max_expression_learner <= 0", 0, max_count)
-
-        async with self._lock:
-            active_count = len(self._active_session_ids)
-            if session_id in self._active_session_ids:
-                return JargonLearningAcquireResult(False, "session_busy", active_count, max_count)
-            if active_count >= max_count:
-                return JargonLearningAcquireResult(False, "global_limit", active_count, max_count)
-
-            self._active_session_ids.add(session_id)
-            return JargonLearningAcquireResult(True, active_count=active_count + 1, max_count=max_count)
-
-    async def release(self, session_id: str) -> None:
-        async with self._lock:
-            self._active_session_ids.discard(session_id)
-
-
-jargon_learning_batch_gate = JargonLearningBatchGate()
+jargon_learning_batch_gate = LearningBatchGate()
 
 
 class JargonLearner:
@@ -213,41 +175,26 @@ class JargonLearner:
                 f"learning_session_id={learning_session_id}"
             )
 
-        acquire_result = await jargon_learning_batch_gate.acquire(learning_session_id)
-        if not acquire_result.acquired:
-            reasons = {
-                "session_busy": "当前会话已有学习批次正在运行",
-                "global_limit": f"全局学习并发已满（{acquire_result.active_count}/{acquire_result.max_count}）",
-                "max_expression_learner <= 0": "学习并发配置小于或等于 0",
-            }
-            self.learning_retry_blocked = acquire_result.max_count <= 0
-            self.learning_status = "skipped" if self.learning_retry_blocked else "waiting"
-            self.learning_detail = reasons[acquire_result.reason] + f"，已保留 {len(self.pending_messages)} 条素材等待重试"
-            if acquire_result.reason == "session_busy":
-                logger.info(f"{learning_session_id} 已有黑话学习批次正在运行，放弃新的批次")
-            elif acquire_result.reason == "global_limit":
-                logger.info(
-                    f"黑话学习全局并发已满，放弃新的批次: "
-                    f"active={acquire_result.active_count}, max={acquire_result.max_count}, "
-                    f"session_id={learning_session_id}"
+        limit = global_config.expression.max_expression_learner
+        with jargon_learning_batch_gate.acquire(learning_session_id, limit) as reason:
+            if reason:
+                self.learning_retry_blocked = limit <= 0
+                self.learning_status = "skipped" if self.learning_retry_blocked else "waiting"
+                self.learning_detail = f"{reason}，已保留 {len(self.pending_messages)} 条素材等待重试"
+                log = logger.warning if self.learning_retry_blocked else logger.info
+                log(
+                    f"黑话学习跳过: session_id={learning_session_id}, max_expression_learner={limit}, "
+                    f"{self.learning_detail}"
                 )
-            else:
-                logger.warning(
-                    f"黑话学习并发配置无效，放弃新的批次: "
-                    f"max_expression_learner={acquire_result.max_count}, session_id={learning_session_id}"
-                )
-            return False
+                return False
 
-        self.pending_messages.discard(pending_messages)
-        try:
+            self.pending_messages.discard(pending_messages)
             return await self._run_learning_batch(
                 pending_messages,
                 learning_session_id=learning_session_id,
                 jargon_miner=jargon_miner,
                 learned_contents=learned_contents,
             )
-        finally:
-            await jargon_learning_batch_gate.release(learning_session_id)
 
     async def _run_learning_batch(
         self,
