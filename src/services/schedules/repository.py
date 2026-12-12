@@ -1,7 +1,7 @@
 """按真实聊天流分文件保存日程，并迁移旧桌宠待办。"""
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 import json
@@ -118,10 +118,19 @@ class ScheduleRepository:
         stores = [self._session_store(session_id)] if session_id is not None else list(self._stores.values())
         return [item for store in stores for item in store.list(include_completed)]
 
-    def due_sessions(self, kind: Optional[str]) -> List[str]:
-        """仅向调度器返回可领取的会话，不复制待办内容。"""
+    def due_sessions(self, kind: Optional[str]) -> Tuple[List[str], List[Exception]]:
+        """按会话筛选到期事项，将扫描错误交给调度器与投递错误一并报告。"""
         now = time.time()
-        return [sid for sid, store in self._stores.items() if store.has_due(now, kind)]
+        due: List[str] = []
+        failures: List[Exception] = []
+        for sid, store in self._stores.items():
+            try:
+                if store.has_due(now, kind):
+                    due.append(sid)
+            except Exception as exc:
+                exc.add_note(f"筛选到期日程失败: session={sid}")
+                failures.append(exc)
+        return due, failures
 
     def finish_dispatch(self, session_id: str, receipt: Dict[str, Any]) -> bool:
         return self._stores[session_id].finish(**receipt)

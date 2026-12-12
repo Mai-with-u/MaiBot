@@ -118,14 +118,10 @@ class ScheduleService:
 
         # 用户桌面提醒离线时保留 pending；Bot 日程始终可投递。
         kind = None if desktop_pet_service.status()["ready"] else "bot"
-        async with self._lock:
-            due = await asyncio.to_thread(self._repository.due_sessions, kind)
+        due, failures = await self._commit(partial(self._repository.due_sessions, kind))
         sessions = set(due) | self._pending_receipts.keys() | self._pending_dispatches.keys()
-        if not sessions:
-            return
         # 各会话独立领取、投递和确认。失败留给本轮汇总，不影响其他会话。
         pending = iter(sorted(sessions))
-        failures: List[Exception] = []
 
         async def worker() -> None:
             for session_id in pending:
@@ -135,7 +131,8 @@ class ScheduleService:
                     exc.add_note(f"日程调度失败: session={session_id}")
                     failures.append(exc)
 
-        await asyncio.gather(*(worker() for _ in range(min(len(sessions), MAX_DISPATCH_SESSIONS))))
+        if sessions:
+            await asyncio.gather(*(worker() for _ in range(min(len(sessions), MAX_DISPATCH_SESSIONS))))
         if len(failures) == 1:
             raise failures[0]
         if failures:

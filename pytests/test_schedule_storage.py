@@ -446,6 +446,24 @@ async def test_tick_only_claims_sessions_with_deliverable_timers(
 
 
 @pytest.mark.asyncio
+async def test_invalid_due_time_in_one_file_does_not_block_other_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions
+) -> None:
+    (tmp_path / "broken.json").write_text(
+        json.dumps([{"session_id": "broken", "id": "bad", "due_at": "invalid"}]), encoding="utf-8"
+    )
+    repository = ScheduleRepository(tmp_path)
+    due = add(repository, "group", delay_seconds=1)
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: due["due_at"] + 1)
+    service = _service(tmp_path, repository)
+    monkeypatch.setattr(service, "dispatch", AsyncMock())
+    with pytest.raises(TypeError) as raised:
+        await service.tick()
+    assert repository.list(session_id="group")[0]["status"] == "triggered"
+    assert "broken" in "".join(raised.value.__notes__)
+
+
+@pytest.mark.asyncio
 async def test_waiting_for_desktop_only_blocks_changes_to_the_same_item(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions
 ) -> None:
