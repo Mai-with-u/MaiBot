@@ -2,7 +2,6 @@
  * theme/storage 单元测试：验证主题配置在 localStorage 中的
  * 读取归一化、保存、部分更新、导入导出与重置。
  */
-import { runInNewContext } from 'node:vm'
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import entryHtml from '../../../../index.html?raw'
@@ -38,11 +37,8 @@ beforeEach(() => {
 describe('首帧主题', () => {
   function renderFirstFrame() {
     const page = new DOMParser().parseFromString(entryHtml, 'text/html')
-    runInNewContext(page.head.querySelector('script')!.text, {
-      document: page,
-      localStorage,
-      window,
-    })
+    const initTheme = new Function('document', page.head.querySelector('script')!.text)
+    initTheme(page)
     return page.documentElement.className
   }
 
