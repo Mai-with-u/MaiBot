@@ -34,6 +34,8 @@ export interface UseDataListConfig<TItem, TFilters, TId> {
   initialPageSize?: number
   /** 搜索防抖毫秒，默认 0（不防抖、输入即生效） */
   searchDebounceMs?: number
+  /** 筛选依赖外部数据时，将解析后的实际范围纳入缓存键。 */
+  queryScope?: (filters: TFilters) => unknown
   /** 列表请求；页面在此把各自 API 形状适配为 { items, total } */
   queryFn: (params: DataListQueryParams<TFilters>) => Promise<{ items: TItem[]; total: number }>
   /** 透传给底层 useQuery 的部分选项（如条件列表的 enabled、覆盖 staleTime） */
@@ -115,7 +117,11 @@ export function useDataList<TItem, TFilters, TId = string>(
   }, [])
 
   const query = useQuery({
-    queryKey: [domain, 'list', { page, pageSize, search, filters }],
+    queryKey: [
+      domain,
+      'list',
+      { page, pageSize, search, filters, scope: config.queryScope?.(filters) },
+    ],
     queryFn: ({ signal }) => config.queryFn({ page, pageSize, search, filters, signal }),
     // 上一页的总数用于稳定分页，旧行不能参与当前范围的展示和操作。
     placeholderData: keepPreviousData,

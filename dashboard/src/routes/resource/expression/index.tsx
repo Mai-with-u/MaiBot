@@ -152,31 +152,37 @@ export function ExpressionManagementPage({
   // 兄弟读：聊天流 / 共享组 / 统计 / 审核统计统一以 'expression' 前缀分层，
   // list.invalidate() 失效 ['expression'] 前缀时一并刷新（读失败局部呈现，不弹全局 toast）
 
+  // 表达共享组只返回已有表达的聊天，新增或删除表达会改变同一组的查询范围。
+  const groupsQuery = useQuery({
+    queryKey: ['expression', 'groups', { include_legacy: true }],
+    queryFn: () => getExpressionGroups({ include_legacy: true }),
+  })
+  const groups: ExpressionGroupInfo[] = groupsQuery.data ?? []
+  const groupChatIds = (filters: ExpressionFilters) => {
+    if (filters.browseMode !== 'group') return undefined
+    const group = groups.find((item) => item.id === filters.selectedGroupIndex)
+    if (!group) return null
+    return group.is_global ? undefined : group.chat_ids
+  }
+
   // 列表：分页/搜索/筛选/多选统一由 useDataList 承载，翻页/改参自动重置页码并清空选中
   const list = useDataList<Expression, ExpressionFilters, number>({
     domain: 'expression',
     getId: (expression) => expression.id,
     initialFilters: INITIAL_FILTERS,
     searchDebounceMs: 280,
+    queryScope: groupChatIds,
     queryFn: async ({ page, pageSize, search, filters, signal }) => {
-      // 按共享组浏览时取该组的 chat_ids（全局组传 undefined，让后端返回全部）
-      const selectedGroup =
-        filters.browseMode === 'group'
-          ? groups.find((group) => group.id === filters.selectedGroupIndex)
-          : undefined
+      const chatIds = groupChatIds(filters)
+      if (chatIds === null) throw new Error('当前相通组已不存在，请重新选择')
       // 已选中的非全局组但无任何聊天：直接返回空，避免无意义请求
-      if (
-        filters.browseMode === 'group' &&
-        (!selectedGroup || (!selectedGroup.is_global && selectedGroup.chat_ids.length === 0))
-      ) {
-        return { items: [], total: 0 }
-      }
+      if (chatIds?.length === 0) return { items: [], total: 0 }
       const response = await getExpressionList({
         page,
         page_size: pageSize,
         search: search || undefined,
         chat_id: filters.browseMode === 'chat' ? filters.selectedChatId || undefined : undefined,
-        chat_ids: selectedGroup && !selectedGroup.is_global ? selectedGroup.chat_ids : undefined,
+        chat_ids: chatIds,
         include_legacy: true,
         review_filter: filters.reviewFilter,
         sort_by: filters.sortBy,
@@ -216,13 +222,6 @@ export function ExpressionManagementPage({
   })
   const chatNameMap = new Map<string, string>()
   chatList.forEach((chat) => chatNameMap.set(chat.chat_id, chat.chat_name))
-
-  // 表达共享组与聊天列表保持相同的完整数据范围。
-  const groupsQuery = useQuery({
-    queryKey: ['expression', 'groups', { include_legacy: true }],
-    queryFn: () => getExpressionGroups({ include_legacy: true }),
-  })
-  const groups: ExpressionGroupInfo[] = groupsQuery.data ?? []
 
   // 按聊天浏览时若未选中或选中项已失效，自动选第一个聊天。
   // 用「渲染期版本标记」模式（React 官方推荐）替代 effect 内 setState，避免级联渲染告警。

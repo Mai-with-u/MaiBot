@@ -3,7 +3,7 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import { updateChatStreamTalkFrequency } from '@/lib/chat-management-api'
+import { deleteChatStream, updateChatStreamTalkFrequency } from '@/lib/chat-management-api'
 
 import { ChatStreamSettingsDialog } from '../chat-stream-settings-dialog'
 
@@ -33,6 +33,31 @@ vi.mock('@/lib/chat-management-api', () => ({
 }))
 
 afterEach(cleanup)
+
+it('聊天流删除成功后立即显示结果，列表刷新期间无法重复删除', async () => {
+  const user = userEvent.setup()
+  const client = new QueryClient()
+  vi.spyOn(client, 'invalidateQueries').mockReturnValue(new Promise<void>(() => undefined))
+  vi.mocked(deleteChatStream).mockResolvedValue({
+    success: true,
+    session_id: chat.session_id,
+    deleted_total: 2,
+    items: [{ key: 'messages', label: '消息', count: 2 }],
+  })
+  const onDeleted = vi.fn()
+  render(
+    <QueryClientProvider client={client}>
+      <ChatStreamSettingsDialog chat={chat} onOpenChange={vi.fn()} onDeleted={onDeleted} />
+    </QueryClientProvider>
+  )
+  await user.click(screen.getByRole('button', { name: '删除聊天流' }))
+  await user.type(screen.getByLabelText('请输入完整 session_id 以确认删除'), chat.session_id)
+  await user.click(screen.getByRole('button', { name: '永久删除' }))
+  await screen.findByText('删除完成')
+  expect(onDeleted).toHaveBeenCalledWith(chat.session_id)
+  expect(client.invalidateQueries).toHaveBeenCalledWith({ queryKey: ['chat-streams'] })
+  expect(screen.queryByRole('button', { name: '永久删除' })).not.toBeInTheDocument()
+})
 
 it('新增查看频率只打开草稿，切换视图保留修改，确认保存时才提交', async () => {
   const user = userEvent.setup()

@@ -15,7 +15,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Ban, CheckCircle2, Edit3, Plus, Save, Trash2, Undo2 } from 'lucide-react'
 import type { CSSProperties, ReactNode } from 'react'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -32,7 +32,6 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { PillNav } from '@/components/ui/pill-nav'
-import { Progress } from '@/components/ui/progress'
 import { Slider } from '@/components/ui/slider'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
@@ -1078,88 +1077,48 @@ function formatDeleteSummary(result: ChatStreamDeleteResult): string {
 function DeleteChatStreamDialog({
   chat,
   onDeleted,
-  onOpenChange,
+  onClose,
 }: {
-  chat: ChatStreamSettingsTarget | null
+  chat: ChatStreamSettingsTarget
   onDeleted: (sessionId: string) => void
-  onOpenChange: (open: boolean) => void
+  onClose: () => void
 }) {
   const queryClient = useQueryClient()
   const { toast } = useToast()
   const [confirmText, setConfirmText] = useState('')
-  const [progress, setProgress] = useState(0)
-  const [stage, setStage] = useState('等待确认')
-  const [deleteResult, setDeleteResult] = useState<ChatStreamDeleteResult | null>(null)
   const deleteMutation = useMutation({
-    mutationFn: (sessionId: string) => deleteChatStream(sessionId),
-  })
-  const isDeleting = deleteMutation.isPending
-  const canDelete =
-    Boolean(chat?.session_id) &&
-    confirmText.trim() === chat?.session_id &&
-    !isDeleting &&
-    !deleteResult
-
-  useEffect(() => {
-    if (!chat) {
-      const frameId = window.requestAnimationFrame(() => {
-        setConfirmText('')
-        setProgress(0)
-        setStage('等待确认')
-        setDeleteResult(null)
-      })
-
-      return () => window.cancelAnimationFrame(frameId)
-    }
-  }, [chat])
-
-  const handleDelete = async () => {
-    if (!chat || !canDelete) {
-      return
-    }
-
-    setDeleteResult(null)
-    setProgress(12)
-    setStage('提交删除请求')
-    try {
-      setProgress(35)
-      setStage('清理聊天流关联数据')
-      const result = await deleteMutation.mutateAsync(chat.session_id)
+    mutationFn: () => deleteChatStream(chat.session_id),
+    onSuccess: (result) => {
       removeDeletedChatFromMonitor(chat.session_id)
-      setProgress(82)
-      setStage('刷新聊天流列表')
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['chat-streams'] }),
-        queryClient.removeQueries({ queryKey: ['chat-stream-detail', chat.session_id] }),
-      ])
-      setProgress(100)
-      setStage('删除完成')
-      setDeleteResult(result)
+      queryClient.removeQueries({ queryKey: ['chat-stream-detail', chat.session_id] })
+      void queryClient.invalidateQueries({ queryKey: ['chat-streams'] })
       onDeleted(chat.session_id)
       toast({
         title: '聊天流已删除',
         description: formatDeleteSummary(result),
       })
-    } catch (error) {
-      setProgress(0)
-      setStage('删除失败')
+    },
+    onError: (error) => {
       toast({
         title: '删除聊天流失败',
-        description: error instanceof Error ? error.message : '请稍后重试',
+        description: error.message,
         variant: 'destructive',
       })
-    }
-  }
+    },
+  })
+  const { isPending: isDeleting, data: deleteResult } = deleteMutation
 
   return (
-    <Dialog open={chat !== null} onOpenChange={(open) => !isDeleting && onOpenChange(open)}>
+    <Dialog open onOpenChange={(open) => !open && !isDeleting && onClose()}>
       <DialogContent style={{ '--dialog-width': '38rem' } as CSSProperties}>
         <DialogHeader>
           <DialogTitle className="text-destructive flex items-center gap-2">
             <AlertTriangle className="h-5 w-5" />
             严肃确认：删除聊天流
           </DialogTitle>
-          <DialogDescription>删除后无法恢复。附件原件和其他聊天流的访问权限会保留。</DialogDescription>
+          <DialogDescription>
+            删除后无法恢复。附件原件和其他聊天流的访问权限会保留。
+          </DialogDescription>
         </DialogHeader>
         <DialogBody>
           <div className="space-y-4">
@@ -1175,47 +1134,43 @@ function DeleteChatStreamDialog({
             <div className="grid gap-2 text-sm">
               <div className="bg-muted/30 grid gap-1 rounded-md border p-3">
                 <span className="text-muted-foreground">聊天流</span>
-                <span className="font-medium">{chat?.display_name || '-'}</span>
+                <span className="font-medium">{chat.display_name}</span>
                 <span className="text-muted-foreground font-mono text-xs break-all">
-                  {chat?.session_id || '-'}
+                  {chat.session_id}
                 </span>
               </div>
               <Label htmlFor="delete-chat-session-confirm">请输入完整 session_id 以确认删除</Label>
               <Input
                 id="delete-chat-session-confirm"
                 value={confirmText}
-                disabled={isDeleting}
+                disabled={isDeleting || deleteMutation.isSuccess}
                 onChange={(event) => setConfirmText(event.target.value)}
-                placeholder={chat?.session_id}
+                placeholder={chat.session_id}
                 className="font-mono text-xs"
               />
             </div>
 
-            {(isDeleting || progress > 0 || deleteResult) && (
-              <div className="space-y-2 rounded-md border p-3">
-                <div className="flex items-center justify-between gap-3 text-sm">
-                  <span className="font-medium">{stage}</span>
-                  <span className="text-muted-foreground font-mono text-xs tabular-nums">
-                    {progress}%
-                  </span>
-                </div>
-                <Progress value={progress} className="h-2" />
-                {deleteResult && (
-                  <p className="text-muted-foreground text-xs">
-                    {formatDeleteSummary(deleteResult)}
-                  </p>
-                )}
+            {deleteResult && (
+              <div role="status" className="space-y-2 rounded-md border p-3">
+                <p className="text-sm font-medium">删除完成</p>
+                <p className="text-muted-foreground text-xs">{formatDeleteSummary(deleteResult)}</p>
               </div>
             )}
           </div>
         </DialogBody>
         <DialogFooter>
-          <Button variant="outline" disabled={isDeleting} onClick={() => onOpenChange(false)}>
-            取消
+          <Button variant="outline" disabled={isDeleting} onClick={onClose}>
+            {deleteMutation.isSuccess ? '完成' : '取消'}
           </Button>
-          <Button variant="destructive" disabled={!canDelete} onClick={() => void handleDelete()}>
-            {isDeleting ? '删除中...' : '永久删除'}
-          </Button>
+          {!deleteMutation.isSuccess && (
+            <Button
+              variant="destructive"
+              disabled={isDeleting || !chat.session_id || confirmText.trim() !== chat.session_id}
+              onClick={() => deleteMutation.mutate()}
+            >
+              {isDeleting ? '删除中...' : '永久删除'}
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -1271,11 +1226,13 @@ export function ChatStreamSettingsDialog({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <DeleteChatStreamDialog
-        chat={deletingChat}
-        onDeleted={onDeleted}
-        onOpenChange={(open) => !open && setDeletingChat(null)}
-      />
+      {deletingChat && (
+        <DeleteChatStreamDialog
+          chat={deletingChat}
+          onDeleted={onDeleted}
+          onClose={() => setDeletingChat(null)}
+        />
+      )}
     </>
   )
 }
