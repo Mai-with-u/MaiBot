@@ -1,10 +1,9 @@
 /**
  * usePluginConfigEditor —— 单个插件配置编辑器领域 hook（页面逻辑下沉）。
  *
- * config（可视化表单值）与 sourceCode（TOML 文本）是「可编辑草稿」：
- * loadConfig 把服务端 schema/config/raw 加载进本地态，原始基线另存
- * （originalConfig / originalSourceCode）；hasChanges 直接由草稿与基线比较「派生」，
- * 不再用 effect 写 state。保存按编辑模式分流：可视化 → updatePluginConfig；
+ * 表单和 TOML 共用服务端返回的配置快照，只保留当前模式的草稿。
+ * 保存后重新读取两种表示，保留插件校验结果、默认值和实际写入的 TOML。
+ * 保存按编辑模式分流：可视化 → updatePluginConfig；
  * 源代码 → 先 parseToml 校验、失败弹提示并标记 hasTomlError，成功才 updatePluginConfigRaw。
  *
  * 离开拦截用 @tanstack/react-router 的 useBlocker（hasChanges 为真时拦截），
@@ -21,7 +20,7 @@ import {
   updatePluginConfig,
   updatePluginConfigRaw,
 } from '@/lib/plugin-api'
-import type { InstalledPlugin, PluginConfigSchema } from '@/lib/plugin-api'
+import type { InstalledPlugin, PluginConfigBundle } from '@/lib/plugin-api'
 import { useToast } from '@/hooks/use-toast'
 
 import { getPluginConfigRoutePath, setNestedField } from '../utils'
@@ -38,27 +37,21 @@ export function usePluginConfigEditor(options: UsePluginConfigEditorOptions) {
   const { plugin, onBack, initialTab } = options
   const { toast } = useToast()
 
-  const [editMode, setEditMode] = useState<'visual' | 'source'>('visual')
+  const [editMode, selectMode] = useState<'visual' | 'source'>('visual')
   const [pluginPageTab, setPluginPageTab] = useState<'settings' | 'details'>('settings')
-  const [schema, setSchema] = useState<PluginConfigSchema | null>(null)
-  const [configError, setConfigError] = useState('')
   const [activeConfigTab, setActiveConfigTab] = useState<string | undefined>(initialTab)
-  // 可编辑草稿 + 加载基线
-  const [config, setConfig] = useState<Record<string, unknown>>({})
-  const [originalConfig, setOriginalConfig] = useState<Record<string, unknown>>({})
-  const [sourceCode, setSourceCode] = useState('')
-  const [originalSourceCode, setOriginalSourceCode] = useState('')
+  const [bundle, setBundle] = useState<PluginConfigBundle | null>(null)
+  const [draft, setDraft] = useState<Record<string, unknown> | string>()
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [hasTomlError, setHasTomlError] = useState(false)
   const [resetDialogOpen, setResetDialogOpen] = useState(false)
   const [internalLeavePromptOpen, setInternalLeavePromptOpen] = useState(false)
 
-  // hasChanges 直接由草稿与基线比较派生（不用 effect 写 state）
   const hasChanges =
-    editMode === 'visual'
-      ? JSON.stringify(config) !== JSON.stringify(originalConfig)
-      : sourceCode !== originalSourceCode
+    typeof draft === 'string'
+      ? draft !== bundle?.rawConfig
+      : draft !== undefined && JSON.stringify(draft) !== JSON.stringify(bundle?.config)
 
   const navigationBlocker = useBlocker({
     shouldBlockFn: () => hasChanges,
@@ -66,62 +59,73 @@ export function usePluginConfigEditor(options: UsePluginConfigEditorOptions) {
     withResolver: true,
   })
 
-  // 加载配置
-  const loadConfig = useCallback(async () => {
-    setLoading(true)
-    try {
-      const {
-        schema: schemaData,
-        config: configData,
-        rawConfig,
-        configError: validationError,
-      } = await getPluginConfigBundle(plugin.id)
+  const discardChanges = useCallback(() => {
+    setDraft(undefined)
+    setHasTomlError(false)
+  }, [])
 
-      setSchema(schemaData)
-      setConfigError(validationError ?? '')
-      if (validationError) setEditMode('source')
-      setConfig(configData)
-      setOriginalConfig(JSON.parse(JSON.stringify(configData)))
-      setSourceCode(rawConfig)
-      setOriginalSourceCode(rawConfig)
-    } catch (error) {
-      toast({
-        title: '加载配置失败',
-        description: error instanceof Error ? error.message : '未知错误',
-        variant: 'destructive',
-      })
-    } finally {
-      setLoading(false)
-    }
-  }, [plugin.id, toast])
+  const loadConfig = useCallback(
+    async (errorTitle = '加载配置失败') => {
+      try {
+        const next = await getPluginConfigBundle(plugin.id)
+        setBundle(next)
+        if (next.configError) selectMode('source')
+        return true
+      } catch (error) {
+        setBundle(null)
+        toast({
+          title: errorTitle,
+          description: error instanceof Error ? error.message : '未知错误',
+          variant: 'destructive',
+        })
+        return false
+      } finally {
+        discardChanges()
+        setLoading(false)
+      }
+    },
+    [discardChanges, plugin.id, toast]
+  )
 
   useEffect(() => {
     loadConfig()
   }, [loadConfig])
 
-  // 处理字段变化
+  const setEditMode = (mode: 'visual' | 'source') => {
+    if (hasChanges) return
+    selectMode(mode)
+    discardChanges()
+  }
+
   const handleFieldChange = useCallback(
     (sectionName: string, fieldName: string, value: unknown) => {
-      setConfig((prev) => setNestedField(prev, sectionName, fieldName, value))
+      setDraft((prev) =>
+        setNestedField(
+          typeof prev === 'object' ? prev : (bundle?.config ?? {}),
+          sectionName,
+          fieldName,
+          value
+        )
+      )
     },
-    []
+    [bundle]
   )
 
   // 源代码草稿变更（编辑后清除上次 TOML 错误标记）
   const handleSourceCodeChange = useCallback((value: string) => {
-    setSourceCode(value)
-    setHasTomlError((prev) => (prev ? false : prev))
+    setDraft(value)
+    setHasTomlError(false)
   }, [])
 
   // 保存配置
   const handleSave = useCallback(async (): Promise<boolean> => {
+    if (draft === undefined) return true
     setSaving(true)
     try {
-      let note = '更改将在插件重新加载后生效'
-      if (editMode === 'source') {
+      if (typeof draft === 'string') {
         // 源代码模式：先验证 TOML 格式
         try {
-          parseToml(sourceCode)
+          parseToml(draft)
         } catch (error) {
           setHasTomlError(true)
           toast({
@@ -129,26 +133,17 @@ export function usePluginConfigEditor(options: UsePluginConfigEditorOptions) {
             description: error instanceof Error ? error.message : '无法解析 TOML 配置，请检查语法',
             variant: 'destructive',
           })
-          setSaving(false)
           return false
         }
-
-        // 格式正确，保存原始配置
-        const result = await updatePluginConfigRaw(plugin.id, sourceCode)
-        note = result.note ?? result.message
-        setOriginalSourceCode(sourceCode)
-        setHasTomlError(false)
-        await loadConfig()
-      } else {
-        // 可视化模式
-        await updatePluginConfig(plugin.id, config)
-        setOriginalConfig(JSON.parse(JSON.stringify(config)))
       }
 
-      toast({
-        title: '配置已保存',
-        description: note,
-      })
+      const result =
+        typeof draft === 'string'
+          ? await updatePluginConfigRaw(plugin.id, draft)
+          : await updatePluginConfig(plugin.id, draft)
+      if (await loadConfig('配置已保存，重新加载失败')) {
+        toast({ title: '配置已保存', description: result.note ?? result.message })
+      }
       return true
     } catch (error) {
       toast({
@@ -160,7 +155,7 @@ export function usePluginConfigEditor(options: UsePluginConfigEditorOptions) {
     } finally {
       setSaving(false)
     }
-  }, [config, editMode, loadConfig, plugin.id, sourceCode, toast])
+  }, [draft, loadConfig, plugin.id, toast])
 
   const handleBack = useCallback(() => {
     if (!hasChanges) {
@@ -201,6 +196,7 @@ export function usePluginConfigEditor(options: UsePluginConfigEditorOptions) {
 
   // 重置配置
   const handleReset = useCallback(async () => {
+    setLoading(true)
     try {
       await resetPluginConfig(plugin.id)
       toast({
@@ -208,8 +204,9 @@ export function usePluginConfigEditor(options: UsePluginConfigEditorOptions) {
         description: '下次加载插件时将使用默认配置',
       })
       setResetDialogOpen(false)
-      loadConfig()
+      await loadConfig()
     } catch (error) {
+      setLoading(false)
       toast({
         title: '重置失败',
         description: error instanceof Error ? error.message : '未知错误',
@@ -220,21 +217,24 @@ export function usePluginConfigEditor(options: UsePluginConfigEditorOptions) {
 
   // 切换启用状态
   const handleToggle = useCallback(async () => {
+    if (hasChanges) return
+    setLoading(true)
     try {
       const toggleResult = await togglePlugin(plugin.id)
       toast({
         title: toggleResult.message,
         description: toggleResult.note,
       })
-      loadConfig()
+      await loadConfig()
     } catch (error) {
+      setLoading(false)
       toast({
         title: '切换状态失败',
         description: error instanceof Error ? error.message : '未知错误',
         variant: 'destructive',
       })
     }
-  }, [loadConfig, plugin.id, toast])
+  }, [hasChanges, loadConfig, plugin.id, toast])
 
   // 配置标签页切换（同步 URL）
   const handleConfigTabChange = useCallback(
@@ -255,16 +255,17 @@ export function usePluginConfigEditor(options: UsePluginConfigEditorOptions) {
     activeConfigTab,
     handleConfigTabChange,
     // schema / 草稿
-    schema,
-    configError,
-    config,
-    sourceCode,
+    schema: bundle?.schema ?? null,
+    configError: bundle?.configError ?? '',
+    config: typeof draft === 'object' ? draft : (bundle?.config ?? {}),
+    sourceCode: typeof draft === 'string' ? draft : (bundle?.rawConfig ?? ''),
     handleSourceCodeChange,
     handleFieldChange,
     // 状态
     loading,
     saving,
     hasChanges,
+    discardChanges,
     hasTomlError,
     // 保存 / 重置 / 启停
     handleSave,

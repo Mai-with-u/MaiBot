@@ -548,13 +548,8 @@ export function usePluginList() {
     try {
       const toggleResult = await togglePlugin(plugin.id)
       toast({
-        title:
-          toggleResult.runtime_status === 'stopped'
-            ? '启停配置已保存'
-            : toggleResult.enabled
-              ? '插件已启动'
-              : '插件已关闭',
-        description: toggleResult.message || `${plugin.manifest.name} 状态已更新`,
+        title: toggleResult.message,
+        description: toggleResult.note,
       })
       await loadPlugins()
     } catch (error) {

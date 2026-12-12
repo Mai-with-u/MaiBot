@@ -1391,6 +1391,7 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
     loading,
     saving,
     hasChanges,
+    discardChanges,
     hasTomlError,
     handleSave,
     handleReset,
@@ -1528,7 +1529,7 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
   const showHostPolicy = isAdapterManagementPath() && getPluginType(plugin) === 'adapter'
 
   return (
-    <div className="space-y-4 sm:space-y-6">
+    <div className="space-y-4 sm:space-y-6" inert={saving}>
       {/* 头部 */}
       <div
         className="sticky top-0 z-40 -mx-5 flex flex-col items-stretch justify-between gap-3 border-b px-5 py-2.5 shadow-sm backdrop-blur sm:-mx-7 sm:px-7 lg:-mx-8 lg:flex-row lg:items-center lg:px-8"
@@ -1582,7 +1583,7 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
               size="sm"
               className="h-8"
               onClick={() => setEditMode(editMode === 'visual' ? 'source' : 'visual')}
-              disabled={!schema}
+              disabled={!schema || hasChanges}
             >
               {editMode === 'visual' ? (
                 <>
@@ -1603,7 +1604,7 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
           >
             <Switch
               checked={isEnabled}
-              disabled={!!configError}
+              disabled={!!configError || hasChanges}
               onCheckedChange={() => void handleToggle()}
               aria-label={isEnabled ? '禁用插件' : '启用插件'}
             />
@@ -1632,7 +1633,12 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
           <CardContent className="py-3!">
             <div className="flex items-center gap-2">
               <Info className="h-4 w-4 text-orange-600" />
-              <p className="text-sm text-orange-800 dark:text-orange-200">有未保存的更改</p>
+              <p className="flex-1 text-sm text-orange-800 dark:text-orange-200">
+                有未保存的更改。请先保存或撤销，再切换编辑模式或启停插件。
+              </p>
+              <Button variant="outline" size="sm" onClick={discardChanges}>
+                撤销更改
+              </Button>
             </div>
           </CardContent>
         </Card>
@@ -2098,6 +2104,7 @@ function PluginConfigPageContent() {
         >
           <div className="px-5 pt-0 pb-4 sm:px-7 sm:pb-6 lg:px-8">
             <PluginConfigEditor
+              key={selectedPlugin.id}
               plugin={selectedPlugin}
               initialTab={selectedPluginTab}
               onBack={closePluginConfig}

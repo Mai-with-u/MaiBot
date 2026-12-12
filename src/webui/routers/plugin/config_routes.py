@@ -564,12 +564,16 @@ async def toggle_plugin(plugin_id: str) -> Dict[str, Any]:
         )
         status = "启用" if new_enabled else "禁用"
         logger.info(f"插件 {plugin_id} 配置已{status}，运行时状态：{runtime_status}")
+        message, note = {
+            "success": ("插件已启用", "状态更改已同步到插件运行时"),
+            "inactive": ("插件已禁用", "状态更改已同步到插件运行时"),
+            "pending_dependencies": ("已启用，正在准备依赖", "宿主正在准备插件依赖，完成后自动恢复"),
+            "config_error": ("配置错误，插件业务暂停", "请在插件设置中修正配置"),
+            "stopped": (f"插件{status}配置已保存", "运行时尚未启动"),
+        }[runtime_status]
         return {
             "success": True, "enabled": new_enabled, "runtime_status": runtime_status,
-            "message": ("已启用，正在准备依赖" if runtime_status == "pending_dependencies" else
-                        f"插件已{status}" if runtime_status != "stopped" else f"插件{status}配置已保存"),
-            "note": ("宿主正在准备插件依赖，完成后自动恢复" if runtime_status == "pending_dependencies" else
-                     "运行时尚未启动" if runtime_status == "stopped" else "状态更改已同步到插件运行时"),
+            "message": message, "note": note,
         }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

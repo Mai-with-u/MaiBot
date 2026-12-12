@@ -60,6 +60,8 @@ vi.mock('@/lib/unified-ws', () => ({
   },
 }))
 
+vi.mock('@/lib/plugin-webui', () => ({ refreshPluginWebUI: vi.fn() }))
+
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: toastMock }) }))
 
 vi.mock('@tanstack/react-router', () => ({
@@ -414,28 +416,32 @@ describe('usePluginList', () => {
     vi.mocked(togglePlugin).mockResolvedValueOnce({
       success: true,
       enabled: true,
-      message: '',
+      runtime_status: 'pending_dependencies',
+      message: '已启用，正在准备依赖',
+      note: '宿主正在准备插件依赖，完成后自动恢复',
     })
     await act(async () => {
       await result.current.performTogglePlugin(plugin)
     })
     expect(toastMock).toHaveBeenCalledWith({
-      title: '插件已启动',
-      description: 'Emoji Plugin 状态已更新',
+      title: '已启用，正在准备依赖',
+      description: '宿主正在准备插件依赖，完成后自动恢复',
     })
     expect(result.current.actingPluginId).toBeNull()
 
     vi.mocked(togglePlugin).mockResolvedValueOnce({
       success: true,
-      enabled: false,
-      message: '自定义关闭说明',
+      enabled: true,
+      runtime_status: 'config_error',
+      message: '配置错误，插件业务暂停',
+      note: '请在插件设置中修正配置',
     })
     await act(async () => {
       await result.current.performTogglePlugin(plugin)
     })
     expect(toastMock).toHaveBeenCalledWith({
-      title: '插件已关闭',
-      description: '自定义关闭说明',
+      title: '配置错误，插件业务暂停',
+      description: '请在插件设置中修正配置',
     })
 
     vi.mocked(togglePlugin).mockRejectedValueOnce(new Error('启停接口失败'))
@@ -1215,7 +1221,7 @@ describe('usePluginConfigEditor', () => {
     expect(result.current.hasChanges).toBe(false)
     expect(toastMock).toHaveBeenCalledWith({
       title: '配置已保存',
-      description: '更改将在插件重新加载后生效',
+      description: 'ok',
     })
   })
 
