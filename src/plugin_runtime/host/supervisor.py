@@ -26,6 +26,7 @@ from src.platform_io import (
     get_platform_io_manager,
 )
 from src.platform_io.drivers import PluginPlatformDriver
+from src.platform_io.manager import InboundBusyError
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.plugin_runtime import (
     ENV_BLOCKED_PLUGIN_REASONS,
@@ -1956,24 +1957,26 @@ class PluginRunnerSupervisor:
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
 
         platform_io_manager = get_platform_io_manager()
-        accepted = await platform_io_manager.accept_inbound(
-            InboundMessageEnvelope(
-                route_key=route_key,
-                driver_id=self._build_message_gateway_driver_id(envelope.plugin_id, gateway_entry.name),
-                driver_kind=DriverKind.PLUGIN,
-                external_message_id=payload.external_message_id or str(payload.message.get("message_id") or "") or None,
-                dedupe_key=payload.dedupe_key or None,
-                session_message=session_message,
-                received_at=received_at,
-                payload=payload.message,
-                metadata={
-                    "plugin_id": envelope.plugin_id,
-                    "gateway_name": gateway_entry.name,
-                    **payload.route_metadata,
-                    "protocol": runtime_state.metadata.get("protocol", gateway_entry.protocol),
-                },
-            )
+        inbound = InboundMessageEnvelope(
+            route_key=route_key,
+            driver_id=self._build_message_gateway_driver_id(envelope.plugin_id, gateway_entry.name),
+            driver_kind=DriverKind.PLUGIN,
+            external_message_id=payload.external_message_id or str(payload.message.get("message_id") or "") or None,
+            dedupe_key=payload.dedupe_key or None,
+            session_message=session_message,
+            received_at=received_at,
+            payload=payload.message,
+            metadata={
+                "plugin_id": envelope.plugin_id,
+                "gateway_name": gateway_entry.name,
+                **payload.route_metadata,
+                "protocol": runtime_state.metadata.get("protocol", gateway_entry.protocol),
+            },
         )
+        try:
+            accepted = await platform_io_manager.accept_inbound(inbound)
+        except InboundBusyError as exc:
+            return envelope.make_error_response(ErrorCode.E_BACK_PRESSURE.value, str(exc))
         response = ReceiveExternalMessageResultPayload(
             accepted=accepted,
             route_key={

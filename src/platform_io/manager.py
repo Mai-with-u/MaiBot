@@ -1,5 +1,6 @@
 """提供 Platform IO 层的中心 Broker 管理器。"""
 
+from contextvars import copy_context
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, List, Optional, Set
 
@@ -10,7 +11,7 @@ from src.core.local_operator import LOCAL_PLATFORM_BOT_IDS
 from src.platform_io.drivers.base import PlatformIODriver
 
 from .adapter_policy import AdapterIdentity, AdapterPolicyResult, get_adapter_policy_manager
-from .dedupe import MessageDeduplicator
+from .dedupe import InboundDelivery, MessageDeduplicator, current_delivery
 from .outbound_tracker import OutboundTracker
 from .route_key_factory import RouteKeyFactory
 from .registry import DriverRegistry
@@ -33,6 +34,10 @@ logger = get_logger("platform_io.manager")
 InboundDispatcher = Callable[[InboundMessageEnvelope], Coroutine[Any, Any, None]]
 
 
+class InboundBusyError(RuntimeError):
+    """入站容量已满，驱动可以稍后重新投递。"""
+
+
 class PlatformIOManager:
     """统一协调平台消息 IO 的路由、去重与状态跟踪。
 
@@ -44,8 +49,10 @@ class PlatformIOManager:
     - 去重时：仅对单条链路做技术性重放抑制，不做跨链路语义去重。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_inbound_tasks: int = 64) -> None:
         """初始化 Broker 管理器及其内存状态。"""
+        if max_inbound_tasks < 1:
+            raise ValueError("max_inbound_tasks 必须大于 0")
         self._driver_registry = DriverRegistry()
         self._send_route_table = RouteTable()
         self._receive_route_table = RouteTable()
@@ -53,7 +60,10 @@ class PlatformIOManager:
         self._deduplicator = MessageDeduplicator()
         self._outbound_tracker = OutboundTracker()
         self._inbound_dispatcher: Optional[InboundDispatcher] = None
-        self._inbound_dispatch_tasks: Set[asyncio.Task[None]] = set()
+        self._max_inbound_tasks = max_inbound_tasks
+        self._inbound_dispatch_tasks: Dict[asyncio.Task[None], InboundDelivery] = {}
+        self._inbound_pending_keys: Set[str] = set()
+        self._stopping = False
         self._started = False
 
     @property
@@ -89,6 +99,7 @@ class PlatformIOManager:
             raise
 
         self._started = True
+        self._stopping = False
 
     async def ensure_send_pipeline_ready(self) -> None:
         """确保出站发送管线已准备就绪。
@@ -111,12 +122,11 @@ class PlatformIOManager:
         """
         from .avatar import avatar_service
 
+        self._stopping = True
         try:
-            if not self._started:
-                return
-
             stop_errors: List[str] = []
-            for driver in reversed(self._driver_registry.list()):
+            drivers = self._driver_registry.list() if self._started else []
+            for driver in reversed(drivers):
                 try:
                     await driver.stop()
                 except Exception as exc:
@@ -128,7 +138,6 @@ class PlatformIOManager:
                 for task in list(self._inbound_dispatch_tasks):
                     task.cancel()
                 await asyncio.gather(*self._inbound_dispatch_tasks, return_exceptions=True)
-                self._inbound_dispatch_tasks.clear()
             self._deduplicator.clear()
             self._outbound_tracker.clear()
             if stop_errors:
@@ -618,6 +627,9 @@ class PlatformIOManager:
         Returns:
             bool: 若消息被接受并继续转发给入站分发器，则返回 ``True``，
             否则返回 ``False``。
+
+        Raises:
+            InboundBusyError: 在途任务已达上限，消息未被接收。
         """
 
         # 在后台分发和媒体处理之前记录；RPC 入口已计时的消息沿用同一时刻。
@@ -633,31 +645,32 @@ class PlatformIOManager:
             )
             return False
 
+        if self._stopping:
+            logger.debug("Platform IO 已停止接收新消息")
+            return False
         if self._inbound_dispatcher is None:
             logger.debug("PlatformIOManager 尚未配置 inbound dispatcher，暂不继续分发")
             return False
 
         dedupe_key = self._build_inbound_dedupe_key(envelope)
+        if dedupe_key is not None and (
+            dedupe_key in self._inbound_pending_keys or self._deduplicator.has_seen(dedupe_key)
+        ):
+            logger.info(f"忽略重复入站消息: dedupe_key={dedupe_key}")
+            return False
+        if len(self._inbound_dispatch_tasks) >= self._max_inbound_tasks:
+            raise InboundBusyError(f"入站任务已达到上限 {self._max_inbound_tasks}，请稍后重投")
+
+        # 从容量检查到登记任务不让出事件循环。在途键不受已完成记录的 TTL 或容量淘汰影响。
+        delivery = InboundDelivery(dedupe_key)
+        context = copy_context()
+        context.run(current_delivery.set, delivery)
+        task = asyncio.create_task(self._inbound_dispatcher(envelope), context=context)
+        self._inbound_dispatch_tasks[task] = delivery
         if dedupe_key is not None:
-            if not self._deduplicator.mark_seen(dedupe_key):
-                logger.info(f"忽略重复入站消息: dedupe_key={dedupe_key}")
-                return False
-
-        self._schedule_inbound_dispatch(envelope)
-        return True
-
-    def _schedule_inbound_dispatch(self, envelope: InboundMessageEnvelope) -> None:
-        """将已验收的入站消息投递到后台处理任务。
-
-        Args:
-            envelope: 已通过路由和去重检查的入站消息。
-        """
-        if self._inbound_dispatcher is None:
-            return
-
-        task = asyncio.create_task(self._inbound_dispatcher(envelope))
-        self._inbound_dispatch_tasks.add(task)
+            self._inbound_pending_keys.add(dedupe_key)
         task.add_done_callback(self._handle_inbound_dispatch_done)
+        return True
 
     def _handle_inbound_dispatch_done(self, task: asyncio.Task[None]) -> None:
         """回收入站后台任务，并记录业务处理异常。
@@ -665,13 +678,17 @@ class PlatformIOManager:
         Args:
             task: 已结束的入站分发任务。
         """
-        self._inbound_dispatch_tasks.discard(task)
+        delivery = self._inbound_dispatch_tasks.pop(task)
+        if delivery.key is not None:
+            self._inbound_pending_keys.remove(delivery.key)
+            if delivery.consumed or (not task.cancelled() and task.exception() is None):
+                self._deduplicator.mark_seen(delivery.key)
         if task.cancelled():
             return
         try:
             task.result()
         except Exception:
-            logger.exception("Platform IO 入站消息后台分发失败")
+            logger.exception(f"Platform IO 入站消息后台分发失败: dedupe_key={delivery.key} consumed={delivery.consumed}")
 
     async def send_message(
         self,

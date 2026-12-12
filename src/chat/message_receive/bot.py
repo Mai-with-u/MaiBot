@@ -11,7 +11,7 @@ from maim_message import MessageBase
 
 from src.common.paths import get_instance_root
 from src.common.runtime_loop import run_on_main_loop
-from src.chat.heart_flow.heartflow_message_processor import HeartFCMessageReceiver
+from src.chat.heart_flow.heartflow_message_processor import HeartFCMessageReceiver, store_inbound_message
 from src.chat.heart_flow.heartflow_manager import heartflow_manager
 from src.common.logger import get_logger
 from src.common.data_models.message_component_data_model import AtComponent
@@ -28,6 +28,7 @@ from src.core.local_operator import (
     is_local_operator,
     is_plugin_relayed,
 )
+from src.platform_io.dedupe import mark_inbound_consumed
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.core.plugin_usage import can_use_plugin
 from src.plugin_runtime.component_query import component_query_service
@@ -378,6 +379,7 @@ class ChatBot:
                     if not global_config.plugin.silent_permission_denied:
                         from src.services.send_service import text_to_stream
 
+                        mark_inbound_consumed()
                         await text_to_stream("你没有权限使用此命令。", message.session_id, storage_message=False)
                     return True, "没有权限", False
 
@@ -404,12 +406,14 @@ class ChatBot:
 
                 try:
                     if pm_command:
+                        mark_inbound_consumed()
                         success, response, intercept_message_level = await PluginManagementCommand().execute(
                             matched_groups.get("manage_command", pm_command), message.session_id
                         )
                     elif command_executor is not None:
                         # 获取插件配置后调用插件命令执行器。
                         plugin_config = component_query_service.get_plugin_config(plugin_name)
+                        mark_inbound_consumed()
                         success, response, intercept_message_level = await command_executor(
                             message=message,
                             plugin_config=plugin_config,
@@ -457,9 +461,9 @@ class ChatBot:
 
             return False, None, True
 
-        except Exception as e:
-            logger.error(f"处理命令时出错: {e}")
-            return False, None, True  # 出错时继续处理消息
+        except Exception as exc:
+            exc.add_note(f"处理命令失败: message_id={message.message_id}")
+            raise
 
     @staticmethod
     def _is_command_candidate(message: SessionMessage) -> bool:
@@ -562,7 +566,7 @@ class ChatBot:
             marker_message.session_id = target_session_id
             marker_message.processed_plain_text = CLEAR_CONTEXT_COMMAND
             mark_clear_context_command(marker_message)
-            await MessageUtils.store_message_to_db_async(marker_message)
+            await store_inbound_message(marker_message)
             had_runtime = await heartflow_manager.clear_chat_history_context(target_session_id)
             sent = await text_to_stream(
                 f"已清空“{target_name}”的 Maisaka 历史上下文。",
@@ -581,7 +585,7 @@ class ChatBot:
             return True
 
         mark_clear_context_command(message)
-        await MessageUtils.store_message_to_db_async(message)
+        await store_inbound_message(message)
         had_runtime = await heartflow_manager.clear_chat_history_context(message.session_id)
 
         sent = await text_to_stream(
@@ -762,7 +766,7 @@ class ChatBot:
             message: 已完成命令处理的会话消息。
         """
 
-        await MessageUtils.store_message_to_db_async(message)
+        await store_inbound_message(message)
 
     async def _handle_command_processing_result(
         self,
@@ -1069,9 +1073,9 @@ class ChatBot:
 
             await preprocess()
 
-        except Exception as e:
-            logger.error(f"预处理消息失败: {e}")
-            traceback.print_exc()
+        except Exception as exc:
+            exc.add_note(f"预处理消息失败: message_id={message.message_id}")
+            raise
 
 
 # 创建全局ChatBot实例
