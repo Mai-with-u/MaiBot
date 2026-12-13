@@ -1,10 +1,16 @@
+from datetime import date
 from enum import Enum
 from typing import Any, List, Literal, Tuple
+
+import re
 
 from src.common.i18n import t
 from src.web_search.config import WebSearchTaskConfig
 
 from .config_base import ConfigBase, Field
+
+
+_EXCLUDED_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 class OpenAICompatibleAuthType(str, Enum):
@@ -234,6 +240,9 @@ class ModelPricePeriod(ConfigBase):
     cache_price_in: float = Field(ge=0, allow_inf_nan=False)
     """该时段的缓存命中输入价格，单位：元 / M token；0 表示缓存命中免费，未命中部分按 price_in 计费。"""
 
+    weekdays_only: bool = False
+    """是否仅在周一至周五（按请求发起时的服务器本地日期判定）生效；默认每天生效。"""
+
     def model_post_init(self, context: Any = None) -> None:
         if self.start_time == self.end_time:
             raise ValueError("价格时段的开始时间和结束时间不能相同")
@@ -306,10 +315,15 @@ class ModelInfo(ConfigBase):
     """输出价格 (用于API调用统计, 单位：元/ M token) (可选, 若无该字段, 默认值为0)"""
 
     price_periods: List[ModelPricePeriod] = Field(default_factory=list)
-    """分时价格组合，每天按服务器本地时间重复，以成功请求尝试的开始时间计价。
-    每项包含 start_time、end_time（HH:MM）、price_in、price_out、cache_price_in，价格单位：元 / M token。
+    """分时价格组合，按服务器本地时间触发，以成功请求尝试的开始时间计价。
+    每项包含 start_time、end_time（HH:MM）、price_in、price_out、cache_price_in 及可选 weekdays_only，价格单位：元 / M token。
     时段包含开始、不包含结束，支持跨午夜，开始和结束不能相同，时段之间不能重叠。
+    开启 weekdays_only 时仅周一至周五生效；命中 price_excluded_dates 时全天回落默认价格。
     未匹配时段时使用模型默认价格；空列表表示全天使用默认价格。时段的缓存单价为 0 表示缓存命中免费。"""
+
+    price_excluded_dates: List[str] = Field(default_factory=list)
+    """排除分时价格的日期列表（YYYY-MM-DD，按请求发起时的服务器本地日期判定）。
+    命中任一日期时当天不应用任何分时价格，回落到模型默认价格（如法定节假日）。"""
 
     temperature: float | None = Field(
         default=None,
@@ -395,6 +409,17 @@ class ModelInfo(ConfigBase):
             raise ValueError(t("config.model_identifier_empty_generic"))
         if not self.name:
             raise ValueError(t("config.model_name_empty"))
+        normalized_excluded_dates: List[str] = []
+        for raw_date in self.price_excluded_dates:
+            cleaned = raw_date.strip()
+            if not _EXCLUDED_DATE_PATTERN.fullmatch(cleaned):
+                raise ValueError(f"排除日期格式无效：{raw_date!r}，应为 YYYY-MM-DD 格式的有效日期")
+            try:
+                date.fromisoformat(cleaned)
+            except ValueError as exc:
+                raise ValueError(f"排除日期无效：{raw_date!r}，应为 YYYY-MM-DD 格式的有效日期") from exc
+            normalized_excluded_dates.append(cleaned)
+        self.price_excluded_dates = sorted(set(normalized_excluded_dates))
         # 将跨午夜的时段拆开，统一检查半开区间是否重叠。
         intervals: List[Tuple[str, str, int]] = []
         for index, period in enumerate(self.price_periods, start=1):

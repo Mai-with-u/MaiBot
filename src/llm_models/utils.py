@@ -189,10 +189,17 @@ class LLMUsageRecorder:
 
     @staticmethod
     def _resolve_prices(model_info: ModelInfo, request_started_at: datetime) -> ModelInfo | ModelPricePeriod:
-        """按请求开始的本地时间选择一整组单价。"""
+        """按请求开始的服务器本地日期与时间选择一整组单价。"""
 
-        local_time = request_started_at.astimezone().strftime("%H:%M")
+        local_dt = request_started_at.astimezone()
+        if model_info.price_excluded_dates and local_dt.strftime("%Y-%m-%d") in model_info.price_excluded_dates:
+            return model_info
+
+        local_time = local_dt.strftime("%H:%M")
+        is_weekday = local_dt.weekday() < 5
         for period in model_info.price_periods:
+            if period.weekdays_only and not is_weekday:
+                continue
             if period.start_time < period.end_time:
                 matches = period.start_time <= local_time < period.end_time
             else:
