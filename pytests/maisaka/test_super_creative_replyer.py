@@ -179,6 +179,37 @@ def test_expression_intent_omits_empty_fields(locale: str, expected: str) -> Non
         assert BaseMaisakaReplyGenerator._build_expression_intent_guidance(None) == ""
 
 
+@pytest.mark.parametrize(
+    "raw_intent",
+    [
+        '\n{\n  "tone": "调皮反击",\n  "reply_act": "反过来"冤枉"对方"\n}\n',
+        '<parameter name="tone">调皮搞笑',
+        ["调皮"],
+        123,
+    ],
+)
+def test_expression_intent_ignores_non_dict_inputs(raw_intent: object) -> None:
+    with use_locale("zh-CN"):
+        assert BaseMaisakaReplyGenerator._build_expression_intent_guidance(raw_intent) == ""
+
+
+def test_expression_intent_handles_list_and_non_string_field_values() -> None:
+    with use_locale("zh-CN"):
+        assert (
+            BaseMaisakaReplyGenerator._build_expression_intent_guidance(
+                {"tone": ["轻松", " ", "调皮"], "reply_act": 42, "focus": {"bad": 1}}
+            )
+            == "可以用轻松、调皮的语气表达。"
+        )
+    with use_locale("en-US"):
+        assert (
+            BaseMaisakaReplyGenerator._build_expression_intent_guidance(
+                {"tone": ["calm", " ", "playful"], "reply_act": None}
+            )
+            == "You may use a calm, playful tone."
+        )
+
+
 @pytest.mark.asyncio
 async def test_enabled_translates_with_actual_replyer_and_hooks_receive_chinese(replyer) -> None:
     with use_locale("en-US"):

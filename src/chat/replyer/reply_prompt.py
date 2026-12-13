@@ -415,16 +415,22 @@ class ChatReplyPromptMixin:
         }
 
     @staticmethod
-    def _build_expression_intent_guidance(expression_intent: Optional[Dict[str, Any]]) -> str:
-        """将本轮表达倾向整理为回复器可直接参考的平文本，未填写的项不生成指令。"""
-        if not expression_intent:
+    def _build_expression_intent_guidance(expression_intent: Any) -> str:
+        """将本轮表达倾向整理为回复器可直接参考的平文本，未填写或类型不合法的项不生成指令。"""
+        if not isinstance(expression_intent, dict):
             return ""
         locale = get_locale()
         templates = EXPRESSION_INTENT_GUIDANCE.get(locale, EXPRESSION_INTENT_GUIDANCE["zh-CN"])
+        separator = ", " if locale.startswith("en") else "、"
         clauses: List[str] = []
         for name, template in templates.items():
             value = expression_intent.get(name)
-            text = value.strip() if value else ""
+            if isinstance(value, str):
+                text = value.strip()
+            elif isinstance(value, list):
+                text = separator.join(item.strip() for item in value if isinstance(item, str) and item.strip())
+            else:
+                text = ""
             if text:
                 clauses.append(template.format(value=text))
         guidance = "".join(clauses).strip()
