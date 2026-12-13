@@ -62,6 +62,7 @@ export interface ModelFormErrors {
   api_provider?: string
   model_identifier?: string
   price_periods?: string
+  price_excluded_dates?: string
 }
 
 function validatePricePeriods(periods: ModelPricePeriod[] = []): string | undefined {
@@ -121,6 +122,30 @@ function validatePricePeriods(periods: ModelPricePeriod[] = []): string | undefi
   return undefined
 }
 
+function validatePriceExcludedDates(dates: string[] = []): string | undefined {
+  const datePattern = /^(\d{4})-(\d{2})-(\d{2})$/
+  for (const raw of dates) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : ''
+    if (!trimmed) continue
+    const match = datePattern.exec(trimmed)
+    if (!match) {
+      return `排除日期 "${trimmed}" 无效，请使用 YYYY-MM-DD 格式的有效日期`
+    }
+    const year = Number(match[1])
+    const month = Number(match[2])
+    const day = Number(match[3])
+    const parsed = new Date(Date.UTC(year, month - 1, day))
+    if (
+      parsed.getUTCFullYear() !== year ||
+      parsed.getUTCMonth() + 1 !== month ||
+      parsed.getUTCDate() !== day
+    ) {
+      return `排除日期 "${trimmed}" 无效，请使用 YYYY-MM-DD 格式的有效日期`
+    }
+  }
+  return undefined
+}
+
 type BatchAddModelItem = {
   model_identifier: string
   name: string
@@ -159,6 +184,7 @@ function createCleanBatchModel(
     price_out: 0,
     cache_price_in: 0,
     price_periods: [],
+    price_excluded_dates: [],
     temperature: null,
     send_temperature: true,
     max_tokens: null,
@@ -760,6 +786,7 @@ export function useModelConfig() {
           ? {
               ...model,
               price_periods: model.price_periods?.map((period) => ({ ...period })),
+              price_excluded_dates: [...(model.price_excluded_dates ?? [])],
             }
           : {
               model_identifier: '',
@@ -770,6 +797,7 @@ export function useModelConfig() {
               price_out: 0,
               cache_price_in: 0,
               price_periods: [],
+              price_excluded_dates: [],
               temperature: null,
               send_temperature: true,
               max_tokens: null,
@@ -1022,6 +1050,8 @@ export function useModelConfig() {
       }
       const pricePeriodsError = validatePricePeriods(editingModel.price_periods)
       if (pricePeriodsError) errors.price_periods = pricePeriodsError
+      const priceExcludedDatesError = validatePriceExcludedDates(editingModel.price_excluded_dates)
+      if (priceExcludedDatesError) errors.price_excluded_dates = priceExcludedDatesError
 
       if (Object.keys(errors).length > 0) {
         setFormErrors(errors)

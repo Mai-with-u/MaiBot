@@ -140,6 +140,13 @@ import type { ModelInfo, ModelPricePeriod } from './model/types'
 const MODEL_CONFIG_TABS = ['configuration', 'tasks'] as const
 type ModelConfigTab = (typeof MODEL_CONFIG_TABS)[number]
 
+function parseExcludedDatesInput(raw: string): string[] {
+  return raw
+    .split(/[\s,，;；]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
 function getInitialModelConfigTab(): ModelConfigTab {
   if (typeof window === 'undefined') {
     return 'tasks'
@@ -181,6 +188,7 @@ function ModelConfigPageContent() {
   // 模型和任务草稿与已保存的提供商列表共用配置写入队列。
   const mc = useModelConfig()
   const [speechProviderDraft, setSpeechProviderDraft] = useState<APIProvider | null>(null)
+  const [excludedDatesDraft, setExcludedDatesDraft] = useState('')
   const [webSearchEditor, setWebSearchEditor] = useState<{ name: string | null } | null>(null)
   const {
     // 草稿态
@@ -606,6 +614,7 @@ function ModelConfigPageContent() {
   ) => {
     setSpeechProviderDraft(null)
     setModelNameTouched(false)
+    setExcludedDatesDraft((model?.price_excluded_dates ?? []).join(', '))
     mc.openEditDialog(
       model,
       index,
@@ -2061,7 +2070,7 @@ function ModelConfigPageContent() {
                         alignTop
                         labelExtra={
                           <HelpTooltip
-                            content="每日按服务器本地时间计价，按成功请求尝试的开始时间计；包含开始、不包含结束，支持跨午夜。无时段或时段外使用默认价格。"
+                            content="按服务器本地日期与时间计价，按成功请求尝试的开始时间计；包含开始、不包含结束，支持跨午夜。开启「仅工作日」则仅周一至周五生效；命中排除日期时全天回落默认价格。"
                             side="right"
                             maxWidth="320px"
                           />
@@ -2177,6 +2186,28 @@ function ModelConfigPageContent() {
                                       </div>
                                     ))}
                                 </div>
+                                <div className="flex items-center gap-2 pt-0.5">
+                                  <Switch
+                                    id={`price-period-${index}-weekdays-only`}
+                                    aria-label={`时段 ${index + 1} 仅工作日`}
+                                    checked={Boolean(period.weekdays_only)}
+                                    onCheckedChange={(checked) =>
+                                      updatePricePeriods((periods) =>
+                                        periods.map((item, itemIndex) =>
+                                          itemIndex === index
+                                            ? { ...item, weekdays_only: checked }
+                                            : item
+                                        )
+                                      )
+                                    }
+                                  />
+                                  <Label
+                                    htmlFor={`price-period-${index}-weekdays-only`}
+                                    className="text-muted-foreground cursor-pointer text-xs font-normal"
+                                  >
+                                    仅工作日（周一至周五）
+                                  </Label>
+                                </div>
                               </div>
                               <Button
                                 type="button"
@@ -2228,6 +2259,51 @@ function ModelConfigPageContent() {
                             添加时段
                           </Button>
                         </div>
+                      </FormRow>
+
+                      <FormRow
+                        label="排除日期"
+                        htmlFor="price_excluded_dates"
+                        alignTop
+                        labelExtra={
+                          <HelpTooltip
+                            content="命中这些服务器本地日期时，当天不应用任何分时价格，全天回落默认价格（常用于法定节假日）。"
+                            side="right"
+                            maxWidth="320px"
+                          />
+                        }
+                      >
+                        <Input
+                          id="price_excluded_dates"
+                          aria-label="排除日期"
+                          aria-describedby={
+                            formErrors.price_excluded_dates ? 'price-excluded-dates-error' : undefined
+                          }
+                          placeholder="如 2026-10-01, 2026-10-02（逗号或换行分隔）"
+                          value={excludedDatesDraft}
+                          onChange={(event) => {
+                            const value = event.target.value
+                            setExcludedDatesDraft(value)
+                            setEditingModel((previous) =>
+                              previous
+                                ? { ...previous, price_excluded_dates: parseExcludedDatesInput(value) }
+                                : null
+                            )
+                            setFormErrors((previous) => ({
+                              ...previous,
+                              price_excluded_dates: undefined,
+                            }))
+                          }}
+                        />
+                        {formErrors.price_excluded_dates && (
+                          <p
+                            id="price-excluded-dates-error"
+                            role="alert"
+                            className="text-destructive text-xs"
+                          >
+                            {formErrors.price_excluded_dates}
+                          </p>
+                        )}
                       </FormRow>
                     </FormSection>
 

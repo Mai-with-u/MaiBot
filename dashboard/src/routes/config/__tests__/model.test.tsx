@@ -1158,6 +1158,54 @@ describe('ModelConfigPage 特征化', () => {
     expect(configApi.updateModelConfig).not.toHaveBeenCalled()
   })
 
+  it('可切换时段仅工作日开关并配置及校验排除日期', async () => {
+    const user = userEvent.setup()
+    await renderModelPage()
+    await openConfigurationTab(user)
+    await user.click(within(getModelTable()).getByRole('button', { name: '编辑模型 gpt-4' }))
+    const dialog = await screen.findByRole('dialog', { name: '编辑模型' })
+
+    await user.click(within(dialog).getByRole('button', { name: '添加时段' }))
+    fireEvent.change(within(dialog).getByLabelText('时段 1 开始时间'), { target: { value: '09:00' } })
+    fireEvent.change(within(dialog).getByLabelText('时段 1 结束时间'), { target: { value: '12:00' } })
+    fireEvent.change(within(dialog).getByLabelText('时段 1 输入价格'), { target: { value: '2' } })
+    fireEvent.change(within(dialog).getByLabelText('时段 1 输出价格'), { target: { value: '8' } })
+    fireEvent.change(within(dialog).getByLabelText('时段 1 缓存价格'), { target: { value: '0.04' } })
+    await user.click(within(dialog).getByRole('switch', { name: '时段 1 仅工作日' }))
+
+    const excludedInput = within(dialog).getByLabelText('排除日期')
+    fireEvent.change(excludedInput, { target: { value: '2026-02-30' } })
+    await user.click(within(dialog).getByRole('button', { name: '保存' }))
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('排除日期 "2026-02-30" 无效')
+    expect(configApi.updateModelConfig).not.toHaveBeenCalled()
+
+    fireEvent.change(excludedInput, { target: { value: '2026-10-02, 2026-10-01' } })
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument()
+    await user.click(within(dialog).getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalledTimes(1))
+    expect(configApi.updateModelConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        models: [
+          expect.objectContaining({
+            price_periods: [
+              {
+                start_time: '09:00',
+                end_time: '12:00',
+                price_in: 2,
+                price_out: 8,
+                cache_price_in: 0.04,
+                weekdays_only: true,
+              },
+            ],
+            price_excluded_dates: ['2026-10-01', '2026-10-02'],
+          }),
+        ],
+      }),
+      'catalog-1'
+    )
+  })
+
   it('选择左侧厂商后只显示该厂商的模型，选择全部后恢复', async () => {
     const user = userEvent.setup()
     useLoadedModelConfig(ollamaAndOpenAiConfig())

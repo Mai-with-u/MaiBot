@@ -42,6 +42,7 @@ interface ModelInfo {
   price_in?: number
   cache_price_in?: number
   price_periods?: ModelPricePeriod[]
+  price_excluded_dates?: string[]
   price_out?: number
   force_stream_mode?: boolean
   visual?: boolean

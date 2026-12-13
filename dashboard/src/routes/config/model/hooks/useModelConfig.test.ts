@@ -1070,6 +1070,77 @@ describe('useModelConfig 分时价格', () => {
     expect(result.current.editingModel?.price_periods).toEqual(periods)
     unmount()
   })
+
+  it('校验并归一化保存 weekdays_only 与排除日期，取消时不污染原配置', async () => {
+    const originalExcluded = ['2026-01-01']
+    const peakPeriod = pricePeriod({
+      start_time: '09:00',
+      end_time: '12:00',
+      price_in: 2,
+      price_out: 8,
+      cache_price_in: 0.04,
+      weekdays_only: true,
+    })
+    stubConfig({
+      models: [
+        model('chat', 'main', {
+          price_periods: [peakPeriod],
+          price_excluded_dates: originalExcluded,
+        }),
+      ],
+    })
+    const { result, unmount } = await renderLoadedHook()
+
+    act(() => result.current.openEditDialog(result.current.models[0], 0))
+    expect(result.current.editingModel?.price_excluded_dates).not.toBe(originalExcluded)
+
+    act(() =>
+      result.current.setEditingModel(
+        (current) => current && { ...current, price_excluded_dates: ['2026-02-30'] }
+      )
+    )
+    await act(async () => result.current.handleSaveEdit())
+    expect(result.current.formErrors.price_excluded_dates).toContain('2026-02-30')
+    expect(updateModelConfigMock).not.toHaveBeenCalled()
+
+    act(() =>
+      result.current.setEditingModel(
+        (current) => current && { ...current, price_excluded_dates: ['2026/10/01'] }
+      )
+    )
+    await act(async () => result.current.handleSaveEdit())
+    expect(result.current.formErrors.price_excluded_dates).toContain('2026/10/01')
+    expect(updateModelConfigMock).not.toHaveBeenCalled()
+
+    act(() => result.current.handleEditDialogClose(false))
+    expect(result.current.models[0].price_excluded_dates).toEqual(originalExcluded)
+
+    act(() => result.current.openEditDialog(result.current.models[0], 0))
+    act(() =>
+      result.current.setEditingModel(
+        (current) =>
+          current && {
+            ...current,
+            price_excluded_dates: [' 2026-10-02 ', '2026-10-01', '2026-10-02'],
+          }
+      )
+    )
+    await act(async () => result.current.handleSaveEdit())
+
+    expect(result.current.formErrors).toEqual({})
+    expect(updateModelConfigMock).toHaveBeenCalledWith(
+      {
+        models: [
+          expect.objectContaining({
+            price_periods: [peakPeriod],
+            price_excluded_dates: ['2026-10-01', '2026-10-02'],
+          }),
+        ],
+      },
+      'catalog-1'
+    )
+    unmount()
+  })
 })
 
 describe('useModelConfig 删除、批量与分页搜索', () => {
