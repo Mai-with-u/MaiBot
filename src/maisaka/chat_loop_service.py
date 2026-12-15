@@ -19,8 +19,8 @@ from src.common.i18n import get_locale
 from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 from src.common.utils.utils_config import ChatConfigUtils
-from src.common.utils.system_utils import is_bot_self
 from src.config.config import global_config
+from src.services.bot_account_service import is_bot_self
 from src.core.tooling import ToolAvailabilityContext, ToolRegistry
 from src.llm_models.model_client.base_client import BaseClient, GenerationAttempt
 from src.llm_models.payload_content.context_item import (

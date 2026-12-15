@@ -1,5 +1,5 @@
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Set, Tuple, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Set, Union, get_args, get_origin
 
 from pydantic.fields import FieldInfo
 from tomlkit import items
@@ -29,8 +29,6 @@ def recursive_parse_item_to_table(
         if not config_item_info.repr and not override_repr:
             continue
         value = getattr(config, config_item_name)
-        if config_item_name in ["field_docs", "_validate_any", "suppress_any_warning"]:
-            continue
         if value is None:
             continue
         if isinstance(value, ConfigBase):
@@ -113,14 +111,6 @@ def convert_field(config_item_name: str, config_item_info: FieldInfo, value: Any
                 toml_list.append(recursive_parse_item_to_table(item, True, override_repr))
         else:
             for item in value:
-                toml_list.append(item)
-        return toml_list
-    elif field_type_origin in (tuple, Tuple):
-        toml_list = tomlkit.array()
-        for field_arg, item in zip(field_type_args, value, strict=True):
-            if isinstance(field_arg, type) and issubclass(field_arg, ConfigBase):
-                toml_list.append(recursive_parse_item_to_table(item, True, override_repr))
-            else:
                 toml_list.append(item)
         return toml_list
     elif field_type_origin in (dict, Dict):

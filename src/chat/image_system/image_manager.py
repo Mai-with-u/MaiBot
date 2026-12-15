@@ -386,7 +386,11 @@ class ImageManager:
             tmp_file_path = IMAGE_DIR / f"{hash_str}.tmp"
             await asyncio.to_thread(tmp_file_path.write_bytes, image_bytes)
             mai_image = MaiImage(full_path=tmp_file_path, image_bytes=image_bytes)
-            await mai_image.calculate_hash_format()
+            try:
+                await mai_image.calculate_hash_format()
+            except Exception:
+                await asyncio.to_thread(tmp_file_path.unlink, missing_ok=True)
+                raise
             if not await asyncio.to_thread(self._upsert_saved_image_record, mai_image):
                 raise RuntimeError(f"保存图片记录到数据库失败: {hash_str}")
             mai_image.image_bytes = b""

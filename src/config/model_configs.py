@@ -1,6 +1,6 @@
 from datetime import date
 from enum import Enum
-from typing import Any, List, Literal, Tuple
+from typing import Any, ClassVar, List, Literal, Tuple
 
 import re
 
@@ -252,8 +252,8 @@ class ModelPricePeriod(ConfigBase):
 class ModelInfo(ConfigBase):
     """单个模型信息配置类"""
 
-    _validate_any: bool = False
-    suppress_any_warning: bool = True
+    _validate_any: ClassVar[bool] = False
+    suppress_any_warning: ClassVar[bool] = True
 
     model_type: Literal["llm", "embedding", "image_embedding", "asr", "tts"] = Field(
         json_schema_extra={"x-widget": "select"},

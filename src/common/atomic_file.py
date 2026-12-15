@@ -22,6 +22,17 @@ def write_private(path: Path, content: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def write_bytes_atomic(path: Path, data: bytes) -> None:
+    """同目录写入字节内容后原子替换目标路径。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_bytes(data)
+        replace_file(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def sync_directory(path: Path) -> None:
     """在 POSIX 提交目录项，保证文件替换与事务日志的落盘顺序。"""
     if os.name != "posix":

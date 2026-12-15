@@ -199,7 +199,7 @@ async def test_process_voice_component_preserves_binary_when_persist_fails(
     engine = _setup_file_db(tmp_path, monkeypatch)
     data = b"ID3" + bytes(range(64))
 
-    def _boom(_session: Any, _voice_bytes: bytes) -> str:
+    def _boom(_session: Any, _voice_bytes: bytes, **_kwargs: Any) -> str:
         raise OSError("disk full")
 
     monkeypatch.setattr(FileUtils, "store_voice", staticmethod(_boom))

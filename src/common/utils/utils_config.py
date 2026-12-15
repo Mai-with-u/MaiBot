@@ -48,11 +48,6 @@ class ExpressionConfigUtils:
 
 class JargonConfigUtils:
     @staticmethod
-    def get_target_session_ids_with_wildcards(target_item) -> set[str]:
-        """获取黑话配置目标对应的已知真实聊天流 ID，允许 platform/item_id 使用 * 通配。"""
-        return ChatConfigUtils.get_target_session_ids_with_wildcards(target_item)
-
-    @staticmethod
     def _find_jargon_config_item(session_id: Optional[str] = None):
         return ChatConfigUtils.find_learning_config_item(global_config.jargon.learning_list, session_id)
 
@@ -63,13 +58,6 @@ class JargonConfigUtils:
         if config_item is None:
             return True, True
         return config_item.use, config_item.learn
-
-    @staticmethod
-    def resolve_jargon_group_scope(session_id: Optional[str]) -> tuple[set[str], bool]:
-        """解析当前会话可共享黑话的会话范围，以及是否命中全平台全目标通配。"""
-        from src.services.sharing_group_service import resolve_scope
-
-        return resolve_scope(session_id, "jargon")
 
 
 class ChatConfigUtils:
@@ -221,18 +209,6 @@ class ChatConfigUtils:
         return chat_manager.get_existing_session_by_session_id(session_id)
 
     @staticmethod
-    def resolve_existing_session_ids(platform: str, item_id: str, rule_type: str) -> set[str]:
-        """按配置目标解析系统已知的真实聊天流 ID。"""
-
-        from src.chat.message_receive.chat_manager import chat_manager
-
-        return chat_manager.resolve_session_ids_by_target(
-            platform=platform,
-            target_id=item_id,
-            chat_type=rule_type,
-        )
-
-    @staticmethod
     def get_target_session_ids_with_wildcards(target_item) -> set[str]:
         """获取配置目标对应的已知真实聊天流 ID，允许 platform/item_id 使用 * 通配。"""
         from src.chat.message_receive.chat_manager import chat_manager
@@ -242,9 +218,9 @@ class ChatConfigUtils:
 
     @staticmethod
     def target_matches_session(
-        target_item: TargetItem, session_id: str, is_group_chat: Optional[bool] = None, *, allow_wildcards: bool = False
+        target_item: TargetItem, session_id: str, is_group_chat: Optional[bool] = None
     ) -> bool:
-        """判断配置目标是否命中当前聊天流，通配规则只匹配已加载的会话。"""
+        """判断配置目标是否命中当前聊天流，允许 platform/item_id 使用 * 通配；通配规则只匹配已加载的会话。"""
         platform, item_id, rule_type = ChatConfigUtils._target_values(target_item)
         if not session_id or not platform or not item_id or rule_type not in {"group", "private"}:
             return False
@@ -253,7 +229,7 @@ class ChatConfigUtils:
         if is_group_chat is not None and is_group_chat != is_group:
             return False
 
-        wildcard = allow_wildcards and (platform == "*" or item_id == "*")
+        wildcard = platform == "*" or item_id == "*"
         chat = (
             ChatConfigUtils._get_chat_stream(session_id)
             if wildcard
@@ -265,8 +241,8 @@ class ChatConfigUtils:
         target_id = chat.group_id if is_group else chat.user_id
         if not target_id:
             return False
-        return (platform == chat.platform.strip() or (allow_wildcards and platform == "*")) and (
-            item_id == target_id.strip() or (allow_wildcards and item_id == "*")
+        return (platform == chat.platform.strip() or platform == "*") and (
+            item_id == target_id.strip() or item_id == "*"
         )
 
     @staticmethod
@@ -274,16 +250,7 @@ class ChatConfigUtils:
         target_item: TargetItem, session_id: str, is_group_chat: Optional[bool] = None
     ) -> bool:
         """判断配置目标是否命中当前聊天流，允许 platform/item_id 使用 * 通配。"""
-        return ChatConfigUtils.target_matches_session(target_item, session_id, is_group_chat, allow_wildcards=True)
-
-    @staticmethod
-    def get_target_session_ids(target_item) -> set[str]:
-        """获取配置目标对应的已知真实聊天流 ID。"""
-        platform, item_id, rule_type = ChatConfigUtils._target_values(target_item)
-        if not platform or not item_id:
-            return set()
-
-        return ChatConfigUtils.resolve_existing_session_ids(platform, item_id, rule_type)
+        return ChatConfigUtils.target_matches_session(target_item, session_id, is_group_chat)
 
     @staticmethod
     def find_private_reply_pause_rule(session_id: Optional[str]) -> Optional[PrivateReplyPauseRule]:

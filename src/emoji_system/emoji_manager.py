@@ -422,10 +422,12 @@ class EmojiManager:
             return MaiEmoji(full_path=tmp_file_path, image_bytes=emoji_bytes)
 
         emoji = await asyncio.to_thread(write_emoji_file)
-        if not await emoji.calculate_hash_format():
+        try:
+            await emoji.calculate_hash_format()
+        except Exception as exc:
             # 格式识别失败的临时文件不能进入数据库，也不能留给维护任务反复注册。
             await asyncio.to_thread(tmp_file_path.unlink, missing_ok=True)
-            raise ValueError(f"表情包格式识别失败，无法缓存: {tmp_file_path}")
+            raise ValueError(f"表情包格式识别失败，无法缓存: {tmp_file_path}") from exc
 
         await asyncio.to_thread(self._upsert_unregistered_emoji, emoji)
         emoji.image_bytes = None
@@ -1178,9 +1180,10 @@ class EmojiManager:
         if target_emoji is None:
             return "failed"
 
-        calc_success = await target_emoji.calculate_hash_format()
-        if not calc_success:
-            logger.error(f"[register_emoji] Failed to calculate hash and format: {target_emoji.full_path}")
+        try:
+            await target_emoji.calculate_hash_format()
+        except Exception as exc:
+            logger.error(f"[register_emoji] Failed to calculate hash and format: {target_emoji.full_path}: {exc}")
             return "failed"
         file_full_path = target_emoji.full_path
 

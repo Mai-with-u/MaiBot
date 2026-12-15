@@ -31,10 +31,6 @@ _SENSITIVE_KEY_WORDS = frozenset(
 )
 
 
-# ConfigBase 自带的内部字段，不属于用户配置
-_INTERNAL_CONFIG_FIELDS = frozenset({"field_docs", "suppress_any_warning"})
-
-
 def _split_key_words(key: str) -> List[str]:
     """把字段名拆成小写单词，兼容请求头风格的连字符写法。"""
 
@@ -51,7 +47,7 @@ def _strip_url_credentials(value: str) -> str:
 
 
 def redact_config_value(key: str, value: Any) -> Any:
-    """递归隐藏配置值中的敏感字段并剔除内部字段；未填写的敏感字段保留空值，便于判断是否漏填。"""
+    """递归隐藏配置值中的敏感字段；未填写的敏感字段保留空值，便于判断是否漏填。"""
 
     key_words = _split_key_words(key)
     if not _SENSITIVE_KEY_WORDS.isdisjoint(key_words):
@@ -60,7 +56,6 @@ def redact_config_value(key: str, value: Any) -> Any:
         return {
             item_key: redact_config_value(item_key, item_value)
             for item_key, item_value in value.items()
-            if item_key not in _INTERNAL_CONFIG_FIELDS
         }
     if isinstance(value, list):
         return [redact_config_value(key, item) for item in value]

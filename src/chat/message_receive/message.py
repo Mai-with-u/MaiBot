@@ -70,8 +70,8 @@ def _missing_mention_ids(components: Sequence[StandardMessageComponents]) -> Ite
 
 def _load_mention_names(platform: str, group_id: Optional[str], user_ids: List[str]) -> Dict[str, _MentionName]:
     """在工作线程中解析机器人身份和本群名片，只返回展示所需字段。"""
-    from src.common.utils.system_utils import is_bot_self
     from src.config.config import global_config
+    from src.services.bot_account_service import is_bot_self
 
     names: Dict[str, _MentionName] = {}
     pending: List[str] = []

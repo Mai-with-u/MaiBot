@@ -70,15 +70,9 @@ class EmbeddingServiceClient:
         Returns:
             EmbeddingResult: 统一嵌入结果对象。
         """
-        raw_result = await self._orchestrator.get_embedding(
+        return await self._orchestrator.get_embedding(
             embedding_input,
             session_id=self._resolve_effective_session_id(session_id),
-        )
-        return EmbeddingResult(
-            embedding=list(raw_result.embedding),
-            model_name=raw_result.model_name,
-            model_identifier=raw_result.model_identifier,
-            api_provider=raw_result.api_provider,
         )
 
     async def embed_image(
@@ -102,7 +96,7 @@ class EmbeddingServiceClient:
             session_id=self._resolve_effective_session_id(session_id),
         )
         return ImageEmbeddingResult(
-            embedding=list(raw_result.embedding),
+            embedding=raw_result.embedding,
             model_name=raw_result.model_name,
             model_identifier=raw_result.model_identifier,
             api_provider=raw_result.api_provider,

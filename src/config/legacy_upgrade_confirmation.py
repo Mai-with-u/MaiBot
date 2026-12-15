@@ -1,11 +1,11 @@
 from pathlib import Path
 
 import os
-import re
 import sqlite3
 import sys
+import tomllib
 
-from src.common.paths import PACKAGE_ROOT
+from .versions import BOT_CONFIG_VERSION, MODEL_CONFIG_VERSION
 
 LEGACY_UPGRADE_CONFIRM_ENV = "MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED"
 LEGACY_0X_BOT_CONFIG_BOUNDARY = "8.9.4"
@@ -23,45 +23,19 @@ def _parse_semver(version: str) -> tuple[int, int, int] | None:
         return None
 
 
-def _read_config_constant(project_root: Path, name: str) -> str | None:
-    """从配置模块源码读取版本常量，避免提前触发配置加载和自动迁移。"""
-    config_source_path = PACKAGE_ROOT / "config" / "config.py"
-    try:
-        config_source = config_source_path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-
-    pattern = rf'^{re.escape(name)}:\s*str\s*=\s*"([^"]+)"'
-    match = re.search(pattern, config_source, flags=re.MULTILINE)
-    if match is None:
-        return None
-    return match.group(1)
-
-
 def _read_inner_config_version(config_path: Path) -> str | None:
     """读取配置文件 [inner].version，失败时返回 None。"""
-    if not config_path.exists():
-        return None
-
     try:
         config_text = config_path.read_text(encoding="utf-8")
-    except OSError:
+        data = tomllib.loads(config_text)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
         return None
 
-    in_inner_table = False
-    for raw_line in config_text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            in_inner_table = line == "[inner]"
-            continue
-        if not in_inner_table:
-            continue
-        match = re.match(r'^version\s*=\s*"([^"]+)"', line)
-        if match is not None:
-            return match.group(1)
-    return None
+    inner = data.get("inner")
+    if not isinstance(inner, dict):
+        return None
+    version = inner.get("version")
+    return version if isinstance(version, str) else None
 
 
 def _is_version_lower(current_version: str | None, target_version: str | None) -> bool:
@@ -167,28 +141,26 @@ def collect_legacy_upgrade_reasons(project_root: Path) -> list[str]:
 
     bot_config_path = project_root / "config" / "bot_config.toml"
     bot_config_version = _read_inner_config_version(bot_config_path)
-    target_bot_config_version = _read_config_constant(project_root, "CONFIG_VERSION")
     if _needs_legacy_config_confirmation(
         bot_config_version,
-        target_bot_config_version,
+        BOT_CONFIG_VERSION,
         LEGACY_0X_BOT_CONFIG_BOUNDARY,
     ):
         reasons.append(
             "检测到主配置文件版本较旧，将更新配置文件："
-            f"{bot_config_path} ({bot_config_version} -> {target_bot_config_version})"
+            f"{bot_config_path} ({bot_config_version} -> {BOT_CONFIG_VERSION})"
         )
 
     model_config_path = project_root / "config" / "model_config.toml"
     model_config_version = _read_inner_config_version(model_config_path)
-    target_model_config_version = _read_config_constant(project_root, "MODEL_CONFIG_VERSION")
     if _needs_legacy_config_confirmation(
         model_config_version,
-        target_model_config_version,
+        MODEL_CONFIG_VERSION,
         LEGACY_0X_MODEL_CONFIG_BOUNDARY,
     ):
         reasons.append(
             "检测到模型配置文件版本较旧，将更新配置文件："
-            f"{model_config_path} ({model_config_version} -> {target_model_config_version})"
+            f"{model_config_path} ({model_config_version} -> {MODEL_CONFIG_VERSION})"
         )
 
     return reasons

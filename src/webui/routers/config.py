@@ -1740,7 +1740,7 @@ async def update_model_config_section(
     task_revision: str | None = None,
 ):
     """小节编辑与整份保存共用校验、写入和重载流程。"""
-    if section_name not in ModelConfig.model_fields or section_name in {"field_docs", "suppress_any_warning"}:
+    if section_name not in ModelConfig.model_fields:
         raise HTTPException(404, f"配置节 '{section_name}' 不存在")
     config: Dict[str, Any] = {section_name: section_data}
     if section_name == "model_task_config":

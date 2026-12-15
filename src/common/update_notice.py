@@ -4,11 +4,12 @@ from typing import Literal
 
 import json
 import re
-import tempfile
 
-from src.common.logger import get_logger
+from .atomic_file import write_private
+from .json_storage import read_json
+from .logger import get_logger
 from .paths import get_instance_root, resource_path
-from src.common.version import PROJECT_ROOT, read_project_version
+from .version import PROJECT_ROOT, read_project_version
 
 
 logger = get_logger("update_notice")
@@ -79,11 +80,10 @@ def _is_version_in_range(version: str, from_version: str, current_version: str) 
 
 
 def _read_json_state(state_path: Path = _STATE_PATH) -> dict[str, StateValue]:
-    if not state_path.exists():
-        return {}
     try:
-        with state_path.open("r", encoding="utf-8") as state_file:
-            data = json.load(state_file)
+        data = read_json(state_path)
+    except FileNotFoundError:
+        return {}
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning(f"读取更新公告状态失败，将重新初始化: {exc}")
         return {}
@@ -93,19 +93,7 @@ def _read_json_state(state_path: Path = _STATE_PATH) -> dict[str, StateValue]:
 
 
 def _write_json_state(state: dict[str, StateValue], state_path: Path = _STATE_PATH) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        "w",
-        encoding="utf-8",
-        dir=state_path.parent,
-        delete=False,
-        prefix=f"{state_path.name}.",
-        suffix=".tmp",
-    ) as temp_file:
-        json.dump(state, temp_file, ensure_ascii=False, indent=2)
-        temp_file.write("\n")
-        temp_path = Path(temp_file.name)
-    temp_path.replace(state_path)
+    write_private(state_path, f"{json.dumps(state, ensure_ascii=False, indent=2)}\n")
 
 
 def _get_state_text(state: dict[str, StateValue], key: str) -> str | None:
