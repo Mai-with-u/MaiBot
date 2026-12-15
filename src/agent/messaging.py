@@ -190,7 +190,7 @@ async def report_approval_pending(
         agent = service.agent
         if agent is None:
             return
-        if scope_key and turn_token and agent._scope_turn_tokens.get(scope_key) != turn_token:
+        if scope_key and turn_token and agent.current_turn_token(scope_key) != turn_token:
             return
         waiter_entry = agent._permission_waiters.get(request_id)
         if waiter_entry is None or waiter_entry[1].done():

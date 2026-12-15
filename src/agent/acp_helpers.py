@@ -1,7 +1,8 @@
-"""独立 ACP Agent 无状态辅助函数、看门狗、批调度选择与共享异常类型。"""
+"""独立 ACP Agent 无状态辅助函数、会话状态结构、看门狗、批调度选择与共享异常类型。"""
 
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncio
 import json
@@ -9,13 +10,7 @@ import json
 from .tracker import resolve_record_scope
 
 if TYPE_CHECKING:
-    from .acp import ACPConnection
-    from .config import AgentConfig
-    from .history import AgentHistory
     from .mcp_server import ToolMCPServer
-    from .policy import PermissionDecision
-    from .service import AgentService
-    from .tracker import AgentTaskTracker
 
 _MAX_PERSISTED_TOOL_OUTPUT_BYTES = 16384
 _resolve_record_scope = resolve_record_scope
@@ -39,6 +34,38 @@ ACP_PROMPT_ACTIVITY_UPDATES = frozenset(
         "compaction_summary_chunk",
     }
 )
+
+
+@dataclass
+class ScopeSession:
+    """按 scope_key 聚合的单个 ACP 会话、在途回合与审批运行态。"""
+
+    scope_key: str
+    session_id: Optional[str] = None
+    mcp_server: Optional["ToolMCPServer"] = None
+    active: bool = False
+    active_task_ids: Set[str] = field(default_factory=set)
+    pending_permission_ids: Set[str] = field(default_factory=set)
+    turn_token: Optional[str] = None
+    last_turn_token: Optional[str] = None
+    turn_seq: int = 0
+    prompt_active_token: Optional[str] = None
+    cancelling: bool = False
+    approval_notified: bool = False
+    activity_event: Optional[asyncio.Event] = None
+    cancel_task: Optional[asyncio.Task[bool]] = None
+    last_cancel_outcome: Optional[Tuple[str, bool, bool]] = None
+    tracked_tool_calls: OrderedDict[str, Dict[str, Any]] = field(default_factory=OrderedDict)
+    controls_version: int = 0
+    replaying_session_id: Optional[str] = None
+
+    def clear_open_binding(self) -> None:
+        """清除当前打开的外部会话绑定及对应会话临时缓存（保留回合序号与取消回执）。"""
+        self.session_id = None
+        self.mcp_server = None
+        self.replaying_session_id = None
+        self.tracked_tool_calls.clear()
+        self.controls_version = 0
 
 
 def _preview_large_value(value: Any, *, char_budget: int, depth: int = 0) -> Any:
@@ -259,166 +286,3 @@ async def await_prompt_with_watchdogs(
             if remaining_idle is not None and remaining_idle <= 0:
                 return None, "idle"
     return task.result(), None
-
-
-if TYPE_CHECKING:
-
-    class _AcpAgentTypingBase:
-        """供拆分后的 Mixin 共享 AcpAgent 属性与跨 Mixin 方法签名提示。"""
-
-        service: AgentService
-        history: AgentHistory
-        tracker: AgentTaskTracker
-        inbox: List[Dict[str, Any]]
-        pending_turns: Dict[str, Dict[str, Any]]
-        _lock: asyncio.Lock
-        _connect_lock: asyncio.Lock
-        backend_state: Dict[str, Any]
-        _backends: Dict[str, Any]
-        config: AgentConfig
-        connection: Optional[ACPConnection]
-        mcp: Optional[ToolMCPServer]
-        _mount: Optional[Dict[str, Any]]
-        _remote_cwd: str
-        capabilities: Dict[str, Any]
-        _connected_session_id: Optional[str]
-        _open_sessions: OrderedDict[str, str]
-        _session_to_scope: Dict[str, str]
-        _active_scopes: Set[str]
-        _replaying_sessions: Dict[str, str]
-        _opening_control_updates: Dict[str, Dict[str, Tuple[int, Dict[str, Any]]]]
-        _abandoned_sessions: Set[str]
-        _unclosed_remote_sessions: Set[str]
-        _pending_open_slots: Set[str]
-        _pending_open_cleanup_tasks: Set[asyncio.Task[None]]
-        _reaping_saved_sids: Dict[str, asyncio.Task[None]]
-        _scope_turn_tokens: Dict[str, str]
-        _last_scope_turn_tokens: Dict[str, str]
-        _scope_turn_seq: Dict[str, int]
-        _prompt_active_tokens: Dict[str, str]
-        _turn_approval_notified: Set[str]
-        _cancelling_turn_tokens: Set[str]
-        _turn_cancel_tasks: Dict[str, asyncio.Task[bool]]
-        _turn_cancel_results: OrderedDict[str, Tuple[bool, bool]]
-        _turn_claimed_task_ids: OrderedDict[str, Set[str]]
-        _recycling_task: Optional[asyncio.Task[None]]
-        _recycle_pending: bool
-        _scope_activity_events: Dict[str, asyncio.Event]
-        _tracked_tool_calls: Dict[str, OrderedDict[str, Dict[str, Any]]]
-        _session_write_exec_calls: Dict[str, Set[str]]
-        _session_exec_calls: Dict[str, Set[str]]
-        _session_evicted_path_calls: Dict[str, Set[str]]
-        _session_security_evicted: Set[str]
-        _raw_session_mode_meta: Dict[str, Dict[str, Any]]
-        _scope_channel_wire_seqs: Dict[str, Dict[Tuple[str, str], int]]
-        _save_write_seq: int
-        _permission_waiters: Dict[str, Tuple[str, asyncio.Future[Tuple[PermissionDecision, str]], List[Dict[str, Any]]]]
-
-        @property
-        def uses_per_chat_sessions(self) -> bool: ...
-
-        def _mcp_server_cls(self) -> Any: ...
-
-        def _evaluate_permission_policy_fn(self) -> Callable[..., Tuple[Any, Optional[bool]]]: ...
-
-        def mark_scope_cancelling(self, scope_key: str) -> None: ...
-
-        def _clear_session_tool_state(self, session_id: Optional[str] = None) -> None: ...
-
-        def scope_key_for(self, reply_to: str) -> str: ...
-
-        def chat_id_for_scope(self, scope_key: str) -> str: ...
-
-        async def save(self) -> None: ...
-
-        async def _save_rollback_best_effort(self, *, retries: int = 1) -> bool: ...
-
-        def _session_record(self, scope_key: str) -> Dict[str, Any]: ...
-
-        def _pulse_prompt_activity(self, scope_key: str) -> None: ...
-
-        async def _update(self, params: Dict[str, Any]) -> None: ...
-
-        def _detach_abandoned_session(self, scope_key: str, session_id: str) -> None: ...
-
-        def _clear_scope_mode_state(self, scope_key: str) -> None: ...
-
-        def _record_raw_mode_state(
-            self,
-            scope_key: str,
-            *,
-            modes: Optional[Dict[str, Any]] = None,
-            current_mode_id: Optional[str] = None,
-            top_current_mode_id: Optional[str] = None,
-            config_options: Optional[List[Dict[str, Any]]] = None,
-        ) -> None: ...
-
-        def _record_and_sync_modes(
-            self,
-            scope_key: str,
-            modes: Dict[str, Any],
-            *,
-            top_current_mode_id: Optional[str] = None,
-        ) -> None: ...
-
-        def _record_and_sync_config_options(
-            self,
-            scope_key: str,
-            raw_options: Sequence[Any],
-        ) -> List[Dict[str, Any]]: ...
-
-        def _bump_scope_channel_rev(
-            self,
-            scope_key: str,
-            channels: Sequence[Tuple[str, str]],
-            *,
-            wire_seq: int,
-        ) -> None: ...
-
-        def _apply_full_config_options_with_freshness(
-            self,
-            scope_key: str,
-            raw_options: Sequence[Any],
-            channel_fresh: Optional[Callable[[Tuple[str, str]], bool]] = None,
-        ) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]: ...
-
-        async def _handle_permission_request(self, params: Dict[str, Any]) -> Dict[str, Any]: ...
-
-        def _make_permission_write_guard(self, params: Dict[str, Any]) -> Callable[[Dict[str, Any]], bool]: ...
-
-        def _can_send_permission_outcome(
-            self,
-            params: Dict[str, Any],
-            result: Dict[str, Any],
-            *,
-            expected_scope: Optional[str] = None,
-            expected_turn_token: Optional[str] = None,
-        ) -> bool: ...
-
-        def _make_permission_delivery_failure_handler(
-            self,
-            connection: Any,
-            params: Dict[str, Any],
-        ) -> Callable[[str], Awaitable[None]]: ...
-
-        async def _handle_permission_delivery_failed(
-            self,
-            session_id: str,
-            reason: str,
-            *,
-            expected_connection: Any = None,
-            expected_scope: Optional[str] = None,
-            expected_turn_token: Optional[str] = None,
-            expected_turn_seq: Optional[int] = None,
-            strict_turn_match: bool = False,
-        ) -> None: ...
-
-        def _cancel_scope_permissions(self, scope_key: str) -> None: ...
-
-        def _cancel_all_permissions(self) -> None: ...
-
-        async def _recycle_transport_locked(self) -> None: ...
-
-        async def _ensure_transport_locked(self) -> None: ...
-
-        def _unbind_idle_open_sessions_for_recycle(self, *, resumable: bool) -> None: ...
