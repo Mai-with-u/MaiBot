@@ -80,7 +80,6 @@ async def test_relay_reports_processing_failure_with_commit_state(monkeypatch, c
             mark_inbound_consumed()
         raise OSError("模拟接收失败")
 
-    monkeypatch.setattr(chat_bot, "_ensure_started", AsyncMock())
     monkeypatch.setattr(chat_bot, "receive_message", receive)
     monkeypatch.setattr(chat_service.chat_manager, "broadcast_to_group", AsyncMock())
     outer = InboundDelivery("outer")
@@ -102,7 +101,6 @@ async def test_relay_reports_processing_failure_with_commit_state(monkeypatch, c
 async def test_web_chat_reports_processing_failure_and_stops_typing(monkeypatch) -> None:
     broadcast = AsyncMock()
     error = AsyncMock()
-    monkeypatch.setattr(chat_bot, "_ensure_started", AsyncMock())
     monkeypatch.setattr(chat_bot, "receive_message", AsyncMock(side_effect=OSError("写入失败")))
     monkeypatch.setattr(chat_service.chat_manager, "broadcast_to_group", broadcast)
     monkeypatch.setattr(chat_service, "send_chat_error", error)

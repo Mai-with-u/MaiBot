@@ -44,11 +44,6 @@ class SessionContext:
 
     def __init__(self, message: "SessionMessage"):
         self.message = message
-        self.template_name: Optional[str] = None
-
-    def update_template(self, template_name: str):
-        """更新当前使用的回复模板"""
-        self.template_name = template_name
 
 
 class BotChatSession(MaiChatSession):
@@ -67,7 +62,6 @@ class BotChatSession(MaiChatSession):
         last_active_timestamp: Optional[datetime] = None,
     ):
         self.context: Optional[SessionContext] = None
-        self.accept_format: List[str] = []
 
         super().__init__(
             session_id=session_id,
@@ -82,10 +76,6 @@ class BotChatSession(MaiChatSession):
             created_timestamp=created_timestamp,
             last_active_timestamp=last_active_timestamp,
         )
-
-    def check_types(self, types: List[str]) -> bool:
-        """检查消息是否符合可接受类型列表"""
-        return all(t in self.accept_format for t in types)
 
     def update_active_time(self):
         """更新最后活跃时间"""
@@ -318,11 +308,81 @@ class ChatManager:
                 self._persisted_revisions[session_id] = self._next_revision_locked(session_id)
             self.sessions[session_id] = session
 
-        if last_message is not None:
-            session.set_context(last_message)
         if message is not None:
             self._remember_last_message(session_id, message)
+        elif last_message is not None:
+            session.set_context(last_message)
         return session
+
+    @staticmethod
+    def resolve_inbound_session_id(message: "SessionMessage") -> str:
+        """按入站消息规范路由计算对应的聊天流 ID。"""
+        route_key = RouteKeyFactory.from_session_message(message)
+        group_info = message.message_info.group_info
+        return SessionUtils.calculate_session_id(
+            message.platform,
+            user_id=message.message_info.user_info.user_id,
+            group_id=group_info.group_id if group_info else None,
+            account_id=route_key.account_id,
+            scope=route_key.scope,
+        )
+
+    def resolve_unique_outbound_route(
+        self,
+        *,
+        platform: str,
+        target_id: str,
+        is_group: bool,
+        account_id: Optional[str] = None,
+        scope: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[str], bool]:
+        """从已注册会话中按目标反查唯一的 ``(account_id, scope)`` 归属。
+
+        Returns:
+            Tuple[Optional[str], Optional[str], bool]: ``(resolved_account_id, resolved_scope, ambiguous)``。
+            当存在多个归属且入参未指定 ``account_id`` 时，``ambiguous`` 为 ``True``。
+        """
+        normalized_account_id = self._normalize_route_value(account_id)
+        normalized_scope = self._normalize_route_value(scope)
+        if normalized_account_id is not None and normalized_scope is not None:
+            return normalized_account_id, normalized_scope, False
+
+        normalized_platform = str(platform or "").strip().lower()
+        normalized_target_id = str(target_id or "").strip()
+        if not normalized_platform or not normalized_target_id:
+            return normalized_account_id, normalized_scope, False
+
+        matching_routes: Set[Tuple[str, Optional[str]]] = set()
+        for candidate in self.sessions.values():
+            if candidate.is_group_session != is_group:
+                continue
+            if str(candidate.platform or "").strip().lower() != normalized_platform:
+                continue
+            candidate_target_id = str(
+                (candidate.group_id if is_group else candidate.user_id) or ""
+            ).strip()
+            if candidate_target_id != normalized_target_id:
+                continue
+            candidate_account_id = self._normalize_route_value(candidate.account_id)
+            if candidate_account_id is None:
+                continue
+            candidate_scope = self._normalize_route_value(candidate.scope)
+            if normalized_account_id is not None and candidate_account_id != normalized_account_id:
+                continue
+            if normalized_scope is not None and candidate_scope != normalized_scope:
+                continue
+            matching_routes.add((candidate_account_id, candidate_scope))
+
+        if len(matching_routes) == 1:
+            matched_account_id, matched_scope = next(iter(matching_routes))
+            return (
+                normalized_account_id or matched_account_id,
+                normalized_scope if normalized_scope is not None else matched_scope,
+                False,
+            )
+        if len(matching_routes) > 1 and normalized_account_id is None:
+            return None, normalized_scope, True
+        return normalized_account_id, normalized_scope, False
 
     async def register_and_get_session(self, message: "SessionMessage") -> BotChatSession:
         """在线程中完成会话登记和身份变更落盘，退出前等待写入结束。"""
@@ -484,34 +544,6 @@ class ChatManager:
 
         return options
 
-    def get_session_by_info(
-        self,
-        platform: str,
-        user_id: Optional[str] = None,
-        group_id: Optional[str] = None,
-        account_id: Optional[str] = None,
-        scope: Optional[str] = None,
-    ) -> Optional[BotChatSession]:
-        """根据平台、用户ID和群ID获取对应的会话
-
-        Args:
-            platform: 平台
-            user_id: 用户ID
-            group_id: 群ID（如果是群聊）
-            account_id: 平台账号 ID
-            scope: 路由作用域
-        Returns:
-            return (Optional[BotChatSession]): 会话对象，如果不存在则返回None
-        """
-        session_id = SessionUtils.calculate_session_id(
-            platform,
-            user_id=user_id,
-            group_id=group_id,
-            account_id=account_id,
-            scope=scope,
-        )
-        return self.get_session_by_session_id(session_id)
-
     def resolve_sessions_by_target(
         self,
         *,
@@ -672,10 +704,7 @@ class ChatManager:
         Returns:
             Optional[BotChatSession]: 会话对象，如果不存在则返回None
         """
-        session = self.sessions.get(session_id)
-        if session and (last_message := self._get_last_message(session_id)):
-            session.set_context(last_message)
-        return session
+        return self.sessions.get(session_id)
 
     def get_existing_session_by_session_id(self, session_id: str) -> Optional[BotChatSession]:
         """根据会话 ID 获取已存在的真实会话，内存未命中时从数据库加载。"""
@@ -740,11 +769,18 @@ class ChatManager:
             self.sessions.update(loaded)
 
     def _remember_last_message(self, session_id: str, message: "SessionMessage") -> None:
+        evicted_session_ids: List[str] = []
         with self._last_message_lock:
             self.last_messages[session_id] = message
             self.last_messages.move_to_end(session_id)
             while len(self.last_messages) > MAX_LAST_MESSAGES:
-                self.last_messages.popitem(last=False)
+                evicted_id, _ = self.last_messages.popitem(last=False)
+                evicted_session_ids.append(evicted_id)
+        if session := self.sessions.get(session_id):
+            session.set_context(message)
+        for evicted_id in evicted_session_ids:
+            if evicted_session := self.sessions.get(evicted_id):
+                evicted_session.context = None
 
     def _get_last_message(self, session_id: str) -> Optional["SessionMessage"]:
         with self._last_message_lock:
@@ -758,6 +794,8 @@ class ChatManager:
 
         with self._last_message_lock:
             self.last_messages.pop(session_id, None)
+        if session := self.sessions.get(session_id):
+            session.context = None
 
     def _save_session(self, session: BotChatSession):
         """将会话记录保存到数据库"""

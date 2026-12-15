@@ -187,7 +187,7 @@ async def test_live_virtual_group_isolates_platform_for_echo_typing_and_bot(monk
     monkeypatch.setattr(service, "get_person_by_person_id", lambda key: person)
     monkeypatch.setattr(service, "chat_manager", chats)
     monkeypatch.setattr(service.chat_bot, "message_process", AsyncMock())
-    monkeypatch.setattr(uni_message_sender, "get_webui_chat_broadcaster", lambda: (chats, "internal", None))
+    monkeypatch.setattr(uni_message_sender, "get_webui_chat_broadcaster", lambda: (chats, "internal"))
     config = service.resolve_initial_virtual_identity("qq", "p", None, "shared")
     assert config.group_id == "webui_virtual_group_shared"
     qq, webui = AsyncMock(), AsyncMock()

@@ -201,12 +201,12 @@ def test_compaction_uses_image_descriptions_without_encoding_binary():
 @pytest.mark.parametrize("mode", ["RGB", "RGBA"])
 @pytest.mark.parametrize("quality,max_image_side", [("normal", 512), ("high", 1024)])
 def test_reply_replyer_resizes_only_retained_images(monkeypatch, limit, mode, quality, max_image_side):
-    from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator
+    from src.chat.replyer.maisaka_generator import MaisakaReplyGenerator
     from src.config.config import global_config
 
     monkeypatch.setattr(global_config.visual, "max_image_num", limit)
     monkeypatch.setattr(global_config.visual, "image_quality", quality)
-    service = object.__new__(BaseMaisakaReplyGenerator)
+    service = object.__new__(MaisakaReplyGenerator)
     service.chat_stream = cast(Optional[BotChatSession], SimpleNamespace(session_id="test", is_group_session=True))
     # 仅隔离模板和 IM 来源依赖，保留实际入口、图片筛选、缩放及延迟编码链路。
     monkeypatch.setattr(service, "_is_replyer_filtered_history_message", lambda message: False)

@@ -6,7 +6,7 @@ import pytest
 
 from src.chat.message_receive.chat_manager import BotChatSession
 from src.chat.message_receive.message import SessionMessage
-from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator
+from src.chat.replyer.maisaka_generator import MaisakaReplyGenerator
 from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem, ContextItemBuilder, RoleType, get_item_text,
@@ -102,14 +102,14 @@ def test_common_filter_only_keeps_real_chat_messages() -> None:
     history = _build_mixed_history()
     assert [
         message for message in history
-        if BaseMaisakaReplyGenerator._should_keep_replyer_history_message(message)
+        if MaisakaReplyGenerator._should_keep_replyer_history_message(message)
     ] == history[:3]
 
 
 @pytest.mark.parametrize("mai_replier", [False, True], ids=["reply", "mai-replier"])
 @pytest.mark.parametrize("visual", [False, True], ids=["text", "visual"])
 def test_request_history_excludes_internal_messages(monkeypatch, mai_replier: bool, visual: bool) -> None:
-    generator = object.__new__(BaseMaisakaReplyGenerator)
+    generator = object.__new__(MaisakaReplyGenerator)
     history = _build_mixed_history()
     generator.chat_stream = cast(Optional[BotChatSession], SimpleNamespace(session_id="test", is_group_session=True))
     # 隔离模板与展示依赖，保留真实入口的过滤与图文组装。

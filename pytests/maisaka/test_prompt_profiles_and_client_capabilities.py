@@ -13,8 +13,8 @@ import httpx
 import pytest
 
 from src.chat.message_receive.chat_manager import BotChatSession
-from src.chat.replyer import maisaka_generator_base as generator_module
-from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator, MaisakaReplyContext
+from src.chat.replyer import maisaka_generator as generator_module
+from src.chat.replyer.maisaka_generator import MaisakaReplyGenerator, MaisakaReplyContext
 from src.chat.replyer.prompt_profiles import (
     _REPLY_PROMPT_PROFILES,
     ReplyPromptProfileSpec,
@@ -310,7 +310,7 @@ async def test_replyer_regenerates_on_reasoning_only_for_non_continuation_client
         return queue.pop(0)
 
     model = SimpleNamespace(task_name="replyer", generate_response_with_context=generate_response_with_context)
-    generator = BaseMaisakaReplyGenerator(
+    generator = MaisakaReplyGenerator(
         chat_stream=cast(BotChatSession, SimpleNamespace(session_id="test-session", is_group_session=True)),
         llm_client_cls=lambda **kwargs: model,
         load_prompt_func=load_prompt,

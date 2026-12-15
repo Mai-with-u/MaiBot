@@ -3,7 +3,7 @@ from datetime import datetime
 import pytest
 
 from src.chat.message_receive.message import SessionMessage
-from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator
+from src.chat.replyer.maisaka_generator import MaisakaReplyGenerator
 from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
 from src.common.data_models.message_component_data_model import FileComponent, MessageSequence, TextComponent
 from src.maisaka.context.messages import SessionBackedMessage
@@ -25,10 +25,10 @@ def test_replyer_preserves_file_in_history_and_reply_target(caption: str) -> Non
         message_id=original.message_id,
         original_message=original,
     )
-    generator = object.__new__(BaseMaisakaReplyGenerator)
+    generator = object.__new__(MaisakaReplyGenerator)
 
     history_line = generator._render_reply_history_line(message)
-    target_content = generator._build_target_message_content(original)
+    target_content = generator._extract_keyword_reaction_match_text([], original)
 
     assert "[09:23:14] 千石可乐说：" in history_line
     for content in (history_line, target_content):
