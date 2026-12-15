@@ -1045,6 +1045,22 @@ class PluginRuntimeManager(
         """获取所有活跃的 Supervisor"""
         return [s for s in (self._builtin_supervisor, self._third_party_supervisor) if s is not None]
 
+    async def wait_for_runners_spawned(
+        self,
+        start_task: asyncio.Task[None],
+        timeout: float = 1.0,
+    ) -> None:
+        """等待全部插件 Runner 子进程拉起，以便与后续宿主初始化并行。"""
+
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not start_task.done():
+            supervisors = self.supervisors
+            if supervisors and all(supervisor.is_runner_spawned for supervisor in supervisors):
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                return
+            await asyncio.sleep(0.02)
+
     def get_blocked_builtin_tools(self, context: Optional["ToolAvailabilityContext"]) -> Set[str]:
         """合并所有 Runner 对当前会话生效的内置工具禁用规则。"""
         return {name for supervisor in self.supervisors for name in supervisor.get_blocked_builtin_tools(context)}

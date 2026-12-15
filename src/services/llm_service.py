@@ -79,34 +79,6 @@ class LLMServiceClient:
 
         return str(session_id or self.session_id or "").strip()
 
-    @staticmethod
-    def _normalize_generation_options(options: LLMGenerationOptions | None = None) -> LLMGenerationOptions:
-        """规范化文本生成选项。
-
-        Args:
-            options: 原始生成选项。
-
-        Returns:
-            LLMGenerationOptions: 可直接用于执行请求的完整选项对象。
-        """
-        if options is None:
-            return LLMGenerationOptions()
-        return options
-
-    @staticmethod
-    def _normalize_image_options(options: LLMImageOptions | None = None) -> LLMImageOptions:
-        """规范化图像理解选项。
-
-        Args:
-            options: 原始图像理解选项。
-
-        Returns:
-            LLMImageOptions: 可直接用于执行请求的完整选项对象。
-        """
-        if options is None:
-            return LLMImageOptions()
-        return options
-
     async def generate_response(
         self,
         prompt: str,
@@ -123,7 +95,7 @@ class LLMServiceClient:
         Returns:
             LLMResponseResult: 统一文本生成结果。
         """
-        active_options = self._normalize_generation_options(options)
+        active_options = options or LLMGenerationOptions()
         session_id = self._resolve_effective_session_id(session_id)
         result = await self._orchestrator.generate_response_async(
             prompt=prompt,
@@ -162,7 +134,7 @@ class LLMServiceClient:
         Returns:
             LLMResponseResult: 统一文本生成结果。
         """
-        active_options = self._normalize_generation_options(options)
+        active_options = options or LLMGenerationOptions()
         session_id = self._resolve_effective_session_id(session_id)
         result = await self._orchestrator.generate_response_with_context_async(
             context_factory=context_factory,
@@ -199,7 +171,7 @@ class LLMServiceClient:
         Returns:
             LLMResponseResult: 统一文本生成结果。
         """
-        active_options = self._normalize_image_options(options)
+        active_options = options or LLMImageOptions()
         original_image_base64_size = len(image_base64)
         image_base64, image_format, resized_for_model = await asyncio.to_thread(
             ImageUtils.normalize_image_base64_for_model,
@@ -248,18 +220,6 @@ def get_available_models() -> Dict[str, Any]:
         Dict[str, Any]: 以模型任务名为键的配置映射。
     """
     return _get_available_models()
-
-
-def resolve_task_name(task_name: str = "") -> str:
-    """根据名称解析任务配置名。
-
-    Args:
-        task_name: 目标任务配置名；为空时返回首个可用任务名。
-
-    Returns:
-        str: 解析得到的任务配置名。
-    """
-    return _resolve_task_name(task_name)
 
 
 def _normalize_role(role_name: str) -> RoleType:

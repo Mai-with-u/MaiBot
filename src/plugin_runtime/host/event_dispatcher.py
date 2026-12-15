@@ -121,7 +121,7 @@ class EventDispatcher:
         Returns:
             (should_continue, modified_message_dict) (bool, SessionMessage | None): (是否继续后续执行, 可选的修改后的消息)
         """
-        if is_shutdown_requested():
+        if is_shutdown_requested() and event_type != "on_stop":
             return True, None
 
         handler_entries = self._component_registry.get_event_handlers(event_type)
@@ -150,7 +150,7 @@ class EventDispatcher:
                 non_blocking_handlers.append(entry)
 
         for entry in intercept_handlers:
-            if is_shutdown_requested():
+            if is_shutdown_requested() and event_type != "on_stop":
                 return should_continue, None
 
             args = {
@@ -169,7 +169,7 @@ class EventDispatcher:
         if should_continue:
             final_message = modified_message
             for entry in non_blocking_handlers:
-                if is_shutdown_requested():
+                if is_shutdown_requested() and event_type != "on_stop":
                     break
 
                 async_message = final_message.copy() if final_message else final_message
@@ -203,7 +203,7 @@ class EventDispatcher:
         event_type: str,
     ) -> Optional[EventResult]:
         """调用单个 handler 并收集结果。"""
-        if is_shutdown_requested():
+        if is_shutdown_requested() and event_type != "on_stop":
             return EventResult(handler_name=handler_entry.full_name, success=True, continue_processing=True)
 
         circuit_permit = get_plugin_circuit_breaker().try_acquire(

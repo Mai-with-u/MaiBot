@@ -66,9 +66,26 @@ class _RuntimeComponentManagerProtocol(Protocol):
         self, name: str, component_type: str
     ) -> tuple[Optional["PluginSupervisor"], Optional["ComponentEntry"], Optional[str]]: ...
 
-    def _toggle_component_enabled(
-        self, args: Dict[str, Any], *, enabled: bool
+    def get_all_plugins_info(self) -> Dict[str, Any]: ...
+
+    def list_loaded_plugins(self) -> List[str]: ...
+
+    def toggle_component_enabled(
+        self,
+        *,
+        name: str,
+        component_type: str,
+        enabled: bool,
+        scope: str = "global",
+        version: str = "",
+        stream_id: str = "",
     ) -> Dict[str, Any]: ...
+
+    async def load_plugin(self, plugin_name: str) -> Dict[str, Any]: ...
+
+    async def unload_plugin(self, plugin_name: str) -> Dict[str, Any]: ...
+
+    async def reload_plugin(self, plugin_name: str) -> Dict[str, Any]: ...
 
     def _iter_plugin_dirs(self) -> Iterable[Path]: ...
 
@@ -459,9 +476,8 @@ class RuntimeComponentCapabilityMixin:
             return None, None, f"API 名称不唯一: {normalized_name}，请使用 plugin_id.api_name 或显式指定 version"
         return None, None, f"未找到 API: {normalized_name}"
 
-    async def _cap_component_get_all_plugins(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
-    ) -> Any:
+    def get_all_plugins_info(self: _RuntimeComponentManagerProtocol) -> Dict[str, Any]:
+        """获取所有已注册插件及其组件列表。"""
         result: Dict[str, Any] = {}
         for sv in self.supervisors:
             for pid, reg in sv._registered_plugins.items():
@@ -493,6 +509,12 @@ class RuntimeComponentCapabilityMixin:
                     "components": components_list,
                 }
         return {"success": True, "plugins": result}
+
+    async def _cap_component_get_all_plugins(
+        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+    ) -> Any:
+        del plugin_id, capability, args
+        return self.get_all_plugins_info()
 
     async def _cap_component_get_plugin_info(
         self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
@@ -661,13 +683,20 @@ class RuntimeComponentCapabilityMixin:
             current = next_value
         current[parts[-1]] = value
 
-    async def _cap_component_list_loaded_plugins(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
-    ) -> Any:
+    def list_loaded_plugins(self: _RuntimeComponentManagerProtocol) -> List[str]:
+        """列出当前所有已加载/已注册插件 ID。"""
         plugins: List[str] = []
         for sv in self.supervisors:
             plugins.extend(sv._registered_plugins.keys())
-        return {"success": True, "plugins": plugins}
+        return plugins
+
+    list_registered_plugins = list_loaded_plugins
+
+    async def _cap_component_list_loaded_plugins(
+        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+    ) -> Any:
+        del plugin_id, capability, args
+        return {"success": True, "plugins": self.list_loaded_plugins()}
 
     _cap_component_list_registered_plugins = _cap_component_list_loaded_plugins
 
@@ -697,14 +726,17 @@ class RuntimeComponentCapabilityMixin:
             return None, None, f"组件名不唯一: {name} ({normalized_component_type})，请使用完整名 plugin_id.component_name"
         return None, None, f"未找到组件: {name} ({normalized_component_type})"
 
-    def _toggle_component_enabled(
-        self: _RuntimeComponentManagerProtocol, args: Dict[str, Any], *, enabled: bool
+    def toggle_component_enabled(
+        self: _RuntimeComponentManagerProtocol,
+        *,
+        name: str,
+        component_type: str,
+        enabled: bool,
+        scope: str = "global",
+        version: str = "",
+        stream_id: str = "",
     ) -> Dict[str, Any]:
-        name: str = args.get("name", "")
-        component_type: str = args.get("component_type", "")
-        version: str = args.get("version", "")
-        scope: str = args.get("scope", "global")
-        stream_id: str = args.get("stream_id", "")
+        """全局启用或禁用指定组件或 API。"""
         action_label = "启用" if enabled else "禁用"
         if not name or not component_type:
             return {"success": False, "error": "缺少必要参数 name 或 component_type"}
@@ -729,17 +761,31 @@ class RuntimeComponentCapabilityMixin:
     async def _cap_component_enable(
         self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
-        return self._toggle_component_enabled(args, enabled=True)
+        del plugin_id, capability
+        return self.toggle_component_enabled(
+            name=args.get("name", ""),
+            component_type=args.get("component_type", ""),
+            enabled=True,
+            scope=args.get("scope", "global"),
+            version=args.get("version", ""),
+            stream_id=args.get("stream_id", ""),
+        )
 
     async def _cap_component_disable(
         self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
-        return self._toggle_component_enabled(args, enabled=False)
+        del plugin_id, capability
+        return self.toggle_component_enabled(
+            name=args.get("name", ""),
+            component_type=args.get("component_type", ""),
+            enabled=False,
+            scope=args.get("scope", "global"),
+            version=args.get("version", ""),
+            stream_id=args.get("stream_id", ""),
+        )
 
-    async def _cap_component_load_plugin(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
-    ) -> Any:
-        plugin_name: str = args.get("plugin_name", "")
+    async def load_plugin(self: _RuntimeComponentManagerProtocol, plugin_name: str) -> Dict[str, Any]:
+        """按插件 ID 加载指定插件。"""
         if not plugin_name:
             return {"success": False, "error": "缺少必要参数 plugin_name"}
 
@@ -753,15 +799,13 @@ class RuntimeComponentCapabilityMixin:
             return {"success": True, "count": 1}
         return {"success": False, "error": f"插件 {plugin_name} 热重载失败"}
 
-    async def _cap_component_unload_plugin(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
-    ) -> Any:
+    async def unload_plugin(self: _RuntimeComponentManagerProtocol, plugin_name: str) -> Dict[str, Any]:
+        """卸载指定插件（当前运行时仅支持重载）。"""
+        del plugin_name
         return {"success": False, "error": "新运行时不支持单独卸载插件，请使用 reload"}
 
-    async def _cap_component_reload_plugin(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
-    ) -> Any:
-        plugin_name: str = args.get("plugin_name", "")
+    async def reload_plugin(self: _RuntimeComponentManagerProtocol, plugin_name: str) -> Dict[str, Any]:
+        """按插件 ID 重载指定插件。"""
         if not plugin_name:
             return {"success": False, "error": "缺少必要参数 plugin_name"}
 
@@ -774,6 +818,24 @@ class RuntimeComponentCapabilityMixin:
         if reloaded:
             return {"success": True}
         return {"success": False, "error": f"插件 {plugin_name} 热重载失败"}
+
+    async def _cap_component_load_plugin(
+        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+    ) -> Any:
+        del plugin_id, capability
+        return await self.load_plugin(args.get("plugin_name", ""))
+
+    async def _cap_component_unload_plugin(
+        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+    ) -> Any:
+        del plugin_id, capability
+        return await self.unload_plugin(args.get("plugin_name", ""))
+
+    async def _cap_component_reload_plugin(
+        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+    ) -> Any:
+        del plugin_id, capability
+        return await self.reload_plugin(args.get("plugin_name", ""))
 
     async def _cap_api_call(
         self: _RuntimeComponentManagerProtocol,

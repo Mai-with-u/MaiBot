@@ -1,11 +1,11 @@
 """LLM 客户端连接池关闭、缓存统计短路与图片限额先截断。"""
 
 from io import BytesIO
+from pathlib import Path
 from typing import Any, Dict, List, cast
 
 import asyncio
 import base64
-import hashlib
 import inspect
 import json
 
@@ -157,11 +157,17 @@ async def test_stats_use_the_actual_request_and_preserve_factory(
 ) -> None:
     monkeypatch.setattr(global_config.debug, "enable_llm_cache_stats", True)
     events: List[Dict[str, Any]] = []
-    monkeypatch.setattr(llm_cache_stats, "_enqueue_cache_stats_event", events.append)
+    monkeypatch.setattr(llm_cache_stats, "_append_jsonl_line", events.append)
     wire = {"messages": ["实际发送"]} if with_wire else None
-    client, orchestrator = _service_client(
-        LLMResponseResult(model_name="demo", prompt_tokens=7, wire_protocol="test", request_wire_payload=wire)
+    result = LLMResponseResult(
+        model_name="demo",
+        prompt_tokens=7,
+        prompt_cache_hit_tokens=3,
+        prompt_cache_miss_tokens=4,
+        wire_protocol="test",
+        request_wire_payload=wire,
     )
+    client, orchestrator = _service_client(result)
 
     def factory(_: object) -> List[ContextItem]:
         return [ContextItemBuilder().add_text_content("原始上下文").build()]
@@ -172,12 +178,16 @@ async def test_stats_use_the_actual_request_and_preserve_factory(
     assert orchestrator.context_factory is factory
     assert orchestrator.context_factory_calls == 1
     assert [event["session_id"] for event in events] == ["session", "other", "session"]
+    expected_hash = llm_cache_stats._compute_prefix_hash(result)
     for event in events:
         assert event["prompt_tokens"] == 7
+        assert event["prompt_cache_hit_tokens"] == 3
+        assert event["prompt_cache_miss_tokens"] == 4
+        assert event["prefix_hash"] == expected_hash
         if with_wire:
-            assert json.loads(event["prompt_text"]) == {"wire_protocol": "test", "request": wire}
+            assert len(event["prefix_hash"]) == 64
         else:
-            assert event["prompt_text"] is None
+            assert event["prefix_hash"] == ""
 
 
 @pytest.mark.asyncio
@@ -188,8 +198,8 @@ async def test_excluded_cache_stats_skip_serialization(
     monkeypatch: pytest.MonkeyPatch, enabled: bool, task: str, kind: str
 ) -> None:
     monkeypatch.setattr(global_config.debug, "enable_llm_cache_stats", enabled)
-    monkeypatch.setattr(llm_cache_stats, "_serialize_wire_request", lambda _: pytest.fail("不应序列化请求"))
-    monkeypatch.setattr(llm_cache_stats, "_enqueue_cache_stats_event", lambda _: pytest.fail("不应统计此请求"))
+    monkeypatch.setattr(llm_cache_stats, "_compute_prefix_hash", lambda _: pytest.fail("不应序列化请求"))
+    monkeypatch.setattr(llm_cache_stats, "_append_jsonl_line", lambda _: pytest.fail("不应统计此请求"))
 
     result = LLMResponseResult(
         model_name="demo",
@@ -217,33 +227,48 @@ async def test_excluded_cache_stats_skip_serialization(
     assert orchestrator.context_factory_calls == 1
 
 
-def test_sanitize_redacts_anthropic_base64_data_field() -> None:
+@pytest.mark.asyncio
+async def test_jsonl_summary_writes_only_prefix_hash_not_raw_base64(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(global_config.debug, "enable_llm_cache_stats", True)
+    monkeypatch.setattr(llm_cache_stats, "CACHE_STATS_DIR", tmp_path)
     image_data = "A" * 80
-    payload = {
-        "messages": [
-            {
-                "content": [
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": "image/png",
-                            "data": image_data,
-                        },
-                    }
-                ]
-            }
-        ]
-    }
+    result = LLMResponseResult(
+        model_name="demo",
+        prompt_tokens=10,
+        prompt_cache_hit_tokens=6,
+        prompt_cache_miss_tokens=4,
+        wire_protocol="anthropic_messages",
+        request_wire_payload={
+            "messages": [
+                {
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": image_data,
+                            },
+                        }
+                    ]
+                }
+            ]
+        },
+    )
 
-    sanitized = llm_cache_stats._sanitize_wire_value_for_cache_stats(payload)
-    source = sanitized["messages"][0]["content"][0]["source"]
-    digest = hashlib.sha256(image_data.encode("utf-8")).hexdigest()
+    await llm_cache_stats.record_llm_cache_usage(result, "replyer", "chat", "session-1")
 
-    assert source["type"] == "base64"
-    assert source["media_type"] == "image/png"
-    assert source["data"] == f"<redacted_base64:sha256:{digest}>"
-    assert image_data not in json.dumps(sanitized, ensure_ascii=False)
+    files = list(tmp_path.glob("usage_*.jsonl"))
+    assert len(files) == 1
+    raw_line = files[0].read_text(encoding="utf-8").strip()
+    assert image_data not in raw_line
+    record = json.loads(raw_line)
+    assert record["task_name"] == "replyer"
+    assert record["prompt_cache_hit_tokens"] == 6
+    assert record["prompt_cache_miss_tokens"] == 4
+    assert len(record["prefix_hash"]) == 64
 
 
 def test_normalize_context_images_truncates_before_pil(monkeypatch: pytest.MonkeyPatch) -> None:

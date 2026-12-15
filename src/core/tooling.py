@@ -6,8 +6,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Protocol, Set, Tuple, runtime_checkable
@@ -339,48 +338,6 @@ class ToolProvider(Protocol):
         ...
 
 
-_ROUTE_CACHE_LIMIT = 32
-
-
-def _freeze_tool_value(value: Any) -> Any:
-    if isinstance(value, dict):
-        return tuple(sorted((str(key), _freeze_tool_value(item)) for key, item in value.items()))
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_tool_value(item) for item in value)
-    if isinstance(value, bool) or value is None or isinstance(value, (str, int, float)):
-        return value
-    return ("repr", repr(value))
-
-
-def _tool_spec_fingerprint(provider_name: str, spec: ToolSpec) -> tuple:
-    return (
-        provider_name,
-        spec.name,
-        spec.description,
-        spec.title,
-        spec.provider_name,
-        spec.provider_type,
-        spec.enabled,
-        _freeze_tool_value(spec.parameters_schema),
-        _freeze_tool_value(spec.output_schema),
-        _freeze_tool_value(spec.metadata),
-    )
-
-
-def _availability_fingerprint(context: Optional[ToolAvailabilityContext]) -> tuple:
-    if context is None:
-        return ()
-    return (
-        context.session_id,
-        context.stream_id,
-        context.is_group_chat,
-        context.group_id,
-        context.user_id,
-        context.platform,
-        context.is_focus,
-    )
-
-
 class ToolRegistry:
     """统一工具注册表。"""
 
@@ -392,11 +349,6 @@ class ToolRegistry:
 
         self._providers: list[ToolProvider] = []
         self._blocked_tools = blocked_tools
-        self._catalog_version = 0
-        self._route_cache: OrderedDict[
-            tuple,
-            tuple[tuple, Dict[str, Tuple[ToolProvider, ToolSpec]]],
-        ] = OrderedDict()
 
     def register_provider(self, provider: ToolProvider) -> None:
         """注册一个工具提供者。
@@ -407,8 +359,6 @@ class ToolRegistry:
 
         self._providers = [item for item in self._providers if item.provider_name != provider.provider_name]
         self._providers.append(provider)
-        self._catalog_version += 1
-        self._route_cache.clear()
 
     def unregister_provider(self, provider_name: str) -> None:
         """注销指定名称的工具提供者。
@@ -418,8 +368,6 @@ class ToolRegistry:
         """
 
         self._providers = [item for item in self._providers if item.provider_name != provider_name]
-        self._catalog_version += 1
-        self._route_cache.clear()
 
     async def list_tools(
         self,
@@ -452,10 +400,11 @@ class ToolRegistry:
 
     async def get_blocked_tool_names(self, context: Optional[ToolAvailabilityContext] = None) -> Set[str]:
         """返回当前被禁用的工具路由名称。"""
-        if not self._get_blocked_tool_keys(context):
+        blocked_keys = self._get_blocked_tool_keys(context)
+        if not blocked_keys:
             return set()
         routes = await self._list_routes(context)
-        return self._blocked_route_names(routes, self._get_blocked_tool_keys(context))
+        return self._blocked_route_names(routes, blocked_keys)
 
     async def _list_routes(
         self,
@@ -465,32 +414,24 @@ class ToolRegistry:
         entries: List[Tuple[ToolProvider, ToolSpec]] = []
         for provider in self._providers:
             entries.extend((provider, spec) for spec in await provider.list_tools(context) if spec.enabled)
-        fingerprint = tuple(_tool_spec_fingerprint(provider.provider_name, spec) for provider, spec in entries)
-        cache_key = (self._catalog_version, _availability_fingerprint(context))
-        cached = self._route_cache.get(cache_key)
-        if cached is not None and cached[0] == fingerprint:
-            self._route_cache.move_to_end(cache_key)
-            return cached[1]
-        routes = self._build_routes(entries)
-        self._route_cache[cache_key] = (fingerprint, routes)
-        self._route_cache.move_to_end(cache_key)
-        while len(self._route_cache) > _ROUTE_CACHE_LIMIT:
-            self._route_cache.popitem(last=False)
-        return routes
+        return self._build_routes(entries)
 
     def _build_routes(
         self,
         entries: List[Tuple[ToolProvider, ToolSpec]],
     ) -> Dict[str, Tuple[ToolProvider, ToolSpec]]:
-        """按来源分配唯一名称，并缓存这次路由后的规格对象。"""
+        """按来源分配唯一名称，并对 spec 与 metadata 做浅拷贝以防污染原始声明。"""
 
         reserved_names = {spec.name for _, spec in entries}
         routes: Dict[str, Tuple[ToolProvider, ToolSpec]] = {}
         for provider, original in entries:
             name = original.name
-            spec = deepcopy(original)
-            spec.metadata["registry_provider_name"] = provider.provider_name
-            spec.metadata["registry_original_name"] = name
+            spec = copy(original)
+            spec.metadata = {
+                **original.metadata,
+                "registry_provider_name": provider.provider_name,
+                "registry_original_name": name,
+            }
             if name in routes:
                 source = str(
                     spec.metadata.get("server_name") or spec.metadata.get("plugin_id") or provider.provider_name

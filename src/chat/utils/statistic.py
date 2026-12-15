@@ -10,7 +10,6 @@ import json
 from typing_extensions import TypedDict
 
 from src.common.logger import get_logger
-from src.manager.async_task_manager import AsyncTask
 from src.services.statistics_cache_files import full_statistics_cache
 from src.services.statistics_usage_rules import (
     UsageKey,
@@ -256,11 +255,12 @@ MSG_CNT_BY_CHAT = "messages_by_chat"
 TOTAL_REPLY_CNT = "total_replies"
 
 
-class OnlineTimeRecordTask(AsyncTask):
+class OnlineTimeRecordTask:
     """在线时间记录任务"""
 
     def __init__(self):
-        super().__init__(task_name="Online Time Record Task", run_interval=60)
+        self.task_name = "Online Time Record Task"
+        self.run_interval = 60
 
         self.record_id: int | None = None  # Changed to int for Peewee's default ID
         """记录ID"""
@@ -385,7 +385,7 @@ def _build_llm_owner_distribution(values_by_type: Mapping[str, float]) -> Dict[s
     }
 
 
-class StatisticOutputTask(AsyncTask):
+class StatisticOutputTask:
     """统计输出任务"""
 
     SEP_LINE = "-" * 84
@@ -396,11 +396,9 @@ class StatisticOutputTask(AsyncTask):
 
     def __init__(self):
         # 启动后立即运行，之后每15分钟输出一次统计数据
-        super().__init__(
-            task_name="Statistics Data Output Task",
-            wait_before_start=0,
-            run_interval=self.RUN_INTERVAL_SECONDS,
-        )
+        self.task_name = "Statistics Data Output Task"
+        self.wait_before_start = 0
+        self.run_interval = self.RUN_INTERVAL_SECONDS
         self._usage_hourly = None
 
         self.name_mapping: dict[str, tuple[str, float]] = {}

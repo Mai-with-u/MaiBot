@@ -1514,46 +1514,39 @@ def _delete_database_records(
 
 
 async def _stop_runtime_before_restart() -> None:
-    """WebUI 重启前停止外接 Agent 和插件 runner。"""
-    from src.agent.service import agent_service
+    """WebUI 重启前调用统一的 MainSystem.shutdown() 停机。"""
+    from src.main import MainSystem, get_active_main_system
 
-    # 后续 os._exit 不执行 finally，先保存 Agent 状态并断开连接。
-    await agent_service.stop()
-    try:
-        from src.core.event_bus import event_bus
-        from src.core.types import EventType
-
-        await event_bus.emit(event_type=EventType.ON_STOP)
-    except Exception as exc:
-        logger.warning(f"WebUI 重启前触发 ON_STOP 事件失败: {exc}")
-
-    try:
-        from src.plugin_runtime.integration import get_plugin_runtime_manager
-
-        await get_plugin_runtime_manager().stop()
-    except Exception as exc:
-        logger.error(f"WebUI 重启前停止插件运行时失败: {exc}", exc_info=True)
-
-    try:
-        from src.manager.async_task_manager import async_task_manager
-
-        await async_task_manager.stop_and_wait_all_tasks()
-    except Exception as exc:
-        logger.warning(f"WebUI 重启前停止异步任务失败: {exc}")
+    system = get_active_main_system() or MainSystem()
+    await system.shutdown(reason="webui_restart")
 
 
 async def _delayed_restart() -> None:
     await asyncio.sleep(0.5)  # 延迟 0.5 秒，确保响应已发送
-    logger.info("WebUI 请求重启，正在停止插件运行时")
-    from src.common.runtime_loop import run_on_main_loop
+    logger.info("WebUI 请求重启，正在停止运行时")
+    from src.common.logger import shutdown_logging
+    from src.common.runtime_loop import get_main_loop
+    from src.main import get_active_main_system
 
-    try:
-        await run_on_main_loop(_stop_runtime_before_restart())
-    except Exception as exc:
-        logger.error(f"WebUI 重启前清理运行时失败，将继续退出以触发外部 runner 重启: {exc}", exc_info=True)
-    finally:
-        logger.info(f"WebUI 请求重启，退出代码 {_RESTART_EXIT_CODE}")
-        os._exit(_RESTART_EXIT_CODE)
+    active_system = get_active_main_system()
+    if active_system is not None:
+        active_system.requested_exit_code = _RESTART_EXIT_CODE
+
+    async def _shutdown_and_exit() -> None:
+        try:
+            await _stop_runtime_before_restart()
+        except Exception as exc:
+            logger.error(f"WebUI 重启前清理运行时失败，将继续退出以触发外部 runner 重启: {exc}", exc_info=True)
+        finally:
+            logger.info(f"WebUI 请求重启，退出代码 {_RESTART_EXIT_CODE}")
+            shutdown_logging()
+            os._exit(_RESTART_EXIT_CODE)
+
+    main_loop = get_main_loop()
+    if main_loop is not None and not main_loop.is_closed() and main_loop is not asyncio.get_running_loop():
+        asyncio.run_coroutine_threadsafe(_shutdown_and_exit(), main_loop)
+        return
+    await _shutdown_and_exit()
 
 
 def schedule_restart() -> None:

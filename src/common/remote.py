@@ -9,7 +9,6 @@ import platform
 from src.common.http_client import get_shared_ssl_context_async
 from src.common.logger import get_logger
 from src.config.config import global_config, MMC_VERSION
-from src.manager.async_task_manager import AsyncTask
 from src.manager.local_store_manager import local_storage
 from src.services.telemetry_platform_service import collect_telemetry_adapters
 from src.services.telemetry_stats_service import build_telemetry_stats_payload, clamp_period_start
@@ -80,11 +79,12 @@ async def _req_uuid(server_url: str = TELEMETRY_SERVER_URL) -> str | None:
         await asyncio.sleep(4**try_count)
 
 
-class TelemetryHeartBeatTask(AsyncTask):
+class TelemetryHeartBeatTask:
     HEARTBEAT_INTERVAL = 600
 
     def __init__(self):
-        super().__init__(task_name="Telemetry Heart Beat Task", run_interval=self.HEARTBEAT_INTERVAL)
+        self.task_name = "Telemetry Heart Beat Task"
+        self.run_interval = self.HEARTBEAT_INTERVAL
         self.server_url = TELEMETRY_SERVER_URL
         """遥测服务地址"""
 
@@ -188,18 +188,16 @@ class TelemetryHeartBeatTask(AsyncTask):
             await self._send_heartbeat()
 
 
-class TelemetryStatsUploadTask(AsyncTask):
+class TelemetryStatsUploadTask:
     STATS_UPLOAD_INTERVAL = 11451
     MAX_LOOKBACK_SECONDS = 14 * 24 * 60 * 60
     RETRY_DELAYS = (5, 15, 45)
     CURSOR_KEY = "telemetry_stats_cursor"
 
     def __init__(self):
-        super().__init__(
-            task_name="Telemetry Stats Upload Task",
-            wait_before_start=self.STATS_UPLOAD_INTERVAL,
-            run_interval=self.STATS_UPLOAD_INTERVAL,
-        )
+        self.task_name = "Telemetry Stats Upload Task"
+        self.wait_before_start = self.STATS_UPLOAD_INTERVAL
+        self.run_interval = self.STATS_UPLOAD_INTERVAL
         self.server_url = TELEMETRY_SERVER_URL
         self.client_uuid: str | None = local_storage["mmc_uuid"] if "mmc_uuid" in local_storage else None  # type: ignore
         self.info_dict = TelemetryHeartBeatTask._get_sys_info()

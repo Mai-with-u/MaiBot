@@ -18,7 +18,6 @@ from src.common.data_models.message_component_data_model import AtComponent
 from src.common.utils.utils_message import MessageUtils
 from src.common.utils.utils_session import SessionUtils
 from src.config.config import global_config
-from src.core.announcement_manager import global_announcement_manager
 from src.core.chat_pause import chat_pause_state
 from src.core.commands.plugin_management import PluginManagementCommand, match_pm_command
 from src.core.commands.pm_aliases import PM_COMMAND_ID
@@ -332,12 +331,6 @@ class ChatBot:
                 else:
                     return False, None, True
                 command_id = f"{plugin_name}.{command_name}"
-                if message.session_id and command_name in global_announcement_manager.get_disabled_chat_commands(
-                    message.session_id
-                ):
-                    logger.info("用户禁用的命令，跳过处理")
-                    return False, None, True
-
                 if is_command_disabled(command_id):
                     logger.info(f"命令 {plugin_name}.{command_name} 已在命令管理中停用，按普通消息处理")
                     return False, None, True
@@ -480,10 +473,7 @@ class ChatBot:
         _, _, command_info = command_result
         if is_command_disabled(f"{command_info.plugin_name}.{command_info.name}"):
             return False
-        return not (
-            message.session_id
-            and command_info.name in global_announcement_manager.get_disabled_chat_commands(message.session_id)
-        )
+        return True
 
     async def _process_clear_context_command(self, message: SessionMessage) -> bool:
         """处理内置 ``/clear`` 指令并清空当前聊天流的 Maisaka 上下文。"""
@@ -998,10 +988,6 @@ class ChatBot:
                 await match_pm_command(get_command_text(message))
                 if is_command_target_allowed(message) else None
             )
-            if pm_command and message.session_id:
-                disabled_commands = global_announcement_manager.get_disabled_chat_commands(message.session_id)
-                if PM_COMMAND_ID.rsplit(".", 1)[1] in disabled_commands:
-                    pm_command = None
             if not pm_command and not self._is_command_candidate(message):
                 is_banned, word = MessageUtils.check_ban_words(text)
                 if is_banned:

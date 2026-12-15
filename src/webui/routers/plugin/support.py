@@ -1,6 +1,6 @@
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, get_origin
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 
@@ -13,7 +13,6 @@ import stat
 from src.common.logger import get_logger
 from src.common.paths import resolve_plugin_config_path
 from src.common.paths import PACKAGE_ROOT
-from src.core.config_types import ConfigField
 from src.plugin_runtime.runner.manifest_validator import is_reserved_plugin_directory
 
 logger = get_logger("webui.plugin_routes")
@@ -165,18 +164,11 @@ def normalize_dotted_keys(obj: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def coerce_types(schema_part: Dict[str, Any], config_part: Dict[str, Any]) -> None:
-    def is_list_type(tp: Any) -> bool:
-        origin = get_origin(tp)
-        return tp is list or origin is list
-
     for key, schema_val in schema_part.items():
         if key not in config_part:
             continue
         value = config_part[key]
-        if isinstance(schema_val, ConfigField):
-            if is_list_type(schema_val.type) and isinstance(value, str):
-                config_part[key] = [item.strip() for item in value.split(",") if item.strip()]
-        elif isinstance(schema_val, dict) and isinstance(value, dict):
+        if isinstance(schema_val, dict) and isinstance(value, dict):
             coerce_types(schema_val, value)
 
 

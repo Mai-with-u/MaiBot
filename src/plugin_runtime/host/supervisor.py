@@ -242,6 +242,12 @@ class PluginRunnerSupervisor:
         return self._group_name
 
     @property
+    def is_runner_spawned(self) -> bool:
+        """返回当前 Supervisor 的 Runner 子进程是否已经拉起。"""
+
+        return self._runner_process is not None
+
+    @property
     def capability_service(self) -> CapabilityService:
         """返回能力服务。"""
         return self._capability_service

@@ -164,14 +164,17 @@ def test_visual_byte_cache_evicts_oldest_past_budget() -> None:
 
 @pytest.mark.asyncio
 async def test_tool_registry_reuses_immutable_specs_without_deepcopy() -> None:
+    provider = _StableToolProvider()
     registry = ToolRegistry()
-    registry.register_provider(_StableToolProvider())
-    first = await registry.list_tools()
+    registry.register_provider(provider)
     with patch("src.core.tooling.deepcopy") as deepcopy_mock:
+        first = await registry.list_tools()
         second = await registry.list_tools()
-    assert first[0] is second[0]
     assert deepcopy_mock.call_count == 0
+    assert first[0].parameters_schema is provider.spec.parameters_schema
+    assert second[0].parameters_schema is provider.spec.parameters_schema
     assert second[0].metadata["registry_original_name"] == "echo"
+    assert "registry_original_name" not in provider.spec.metadata
 
 
 def _sql_table(model: type[object]) -> Table:

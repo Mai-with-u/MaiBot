@@ -6,18 +6,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from importlib import metadata
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Literal, Optional, Tuple, cast
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 import asyncio
 import base64
 import contextlib
 import functools
-import json
 import os
 import shutil
 import sys
@@ -93,65 +90,6 @@ class HtmlRenderResult:
             "height": self.height,
             "render_ms": self.render_ms,
         }
-
-
-@dataclass(slots=True)
-class ManagedBrowserRecord:
-    """记录 Playwright 托管浏览器的本地状态。"""
-
-    browser_name: str
-    browsers_path: str
-    install_source: Literal["auto_download", "existing_cache"]
-    playwright_version: str
-    recorded_at: str
-    last_verified_at: str
-
-    def to_dict(self) -> Dict[str, str]:
-        """将浏览器记录转换为可持久化字典。
-
-        Returns:
-            Dict[str, str]: 可写入 JSON 文件的字典结构。
-        """
-
-        return {
-            "browser_name": self.browser_name,
-            "browsers_path": self.browsers_path,
-            "install_source": self.install_source,
-            "playwright_version": self.playwright_version,
-            "recorded_at": self.recorded_at,
-            "last_verified_at": self.last_verified_at,
-        }
-
-    @classmethod
-    def from_dict(cls, payload: Dict[str, Any]) -> Optional["ManagedBrowserRecord"]:
-        """从字典中恢复浏览器状态记录。
-
-        Args:
-            payload: 原始字典数据。
-
-        Returns:
-            Optional[ManagedBrowserRecord]: 解析成功时返回记录对象，否则返回 ``None``。
-        """
-
-        browser_name = str(payload.get("browser_name", "") or "").strip()
-        browsers_path = str(payload.get("browsers_path", "") or "").strip()
-        install_source = str(payload.get("install_source", "") or "").strip()
-        playwright_version = str(payload.get("playwright_version", "") or "").strip()
-        recorded_at = str(payload.get("recorded_at", "") or "").strip()
-        last_verified_at = str(payload.get("last_verified_at", "") or "").strip()
-        if not all([browser_name, browsers_path, install_source, playwright_version, recorded_at, last_verified_at]):
-            return None
-        if install_source not in {"auto_download", "existing_cache"}:
-            return None
-        validated_install_source = cast(Literal["auto_download", "existing_cache"], install_source)
-        return cls(
-            browser_name=browser_name,
-            browsers_path=browsers_path,
-            install_source=validated_install_source,
-            playwright_version=playwright_version,
-            recorded_at=recorded_at,
-            last_verified_at=last_verified_at,
-        )
 
 
 class HTMLRenderService:
@@ -239,7 +177,8 @@ class HTMLRenderService:
                     render_ms=int((time.perf_counter() - start_time) * 1000),
                 )
             except Exception:
-                await self.reset_browser(restart_playwright=False)
+                if not self._is_browser_connected(self._browser):
+                    await self.reset_browser(restart_playwright=False)
                 raise
             finally:
                 if context is not None:
@@ -406,7 +345,6 @@ class HTMLRenderService:
             if "executable_path" in launch_options:
                 logger.info(f"HTML 渲染服务已启动本机浏览器: executable_path={launch_options['executable_path']}")
             else:
-                self._update_managed_browser_record(config, install_source="existing_cache")
                 logger.info("HTML 渲染服务已启动 Playwright 托管浏览器")
             return browser
         except Exception as exc:
@@ -414,7 +352,6 @@ class HTMLRenderService:
                 logger.warning(f"HTML 渲染服务未找到可用浏览器，将尝试自动下载 Chromium: {exc}")
                 await self._install_chromium_browser(config)
                 retry_browser = await playwright.chromium.launch(**launch_options)
-                self._update_managed_browser_record(config, install_source="auto_download")
                 logger.info("HTML 渲染服务已自动下载并启动 Chromium")
                 return retry_browser
             raise RuntimeError(f"启动本地浏览器失败: {exc}") from exc
@@ -553,98 +490,6 @@ class HTMLRenderService:
             return candidate_path.resolve()
         return (PROJECT_ROOT / candidate_path).resolve()
 
-    def _get_browser_state_path(self) -> Path:
-        """获取托管浏览器状态文件路径。
-
-        Returns:
-            Path: 浏览器状态文件路径。
-        """
-
-        return (PROJECT_ROOT / "data" / "plugin_runtime" / "html_render_browser_state.json").resolve()
-
-    def _load_managed_browser_record(self) -> Optional[ManagedBrowserRecord]:
-        """读取最近一次成功使用的托管浏览器记录。
-
-        Returns:
-            Optional[ManagedBrowserRecord]: 解析成功时返回记录对象，否则返回 ``None``。
-        """
-
-        state_path = self._get_browser_state_path()
-        if not state_path.exists():
-            return None
-
-        try:
-            raw_payload = json.loads(state_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            logger.warning(f"HTML 渲染浏览器状态文件读取失败，将忽略并继续: {state_path}")
-            return None
-        if not isinstance(raw_payload, dict):
-            logger.warning(f"HTML 渲染浏览器状态文件格式无效，将忽略并继续: {state_path}")
-            return None
-        browser_record = ManagedBrowserRecord.from_dict(raw_payload)
-        if browser_record is not None:
-            logger.debug(
-                "HTML 渲染服务已加载浏览器状态记录: "
-                f"source={browser_record.install_source}, path={browser_record.browsers_path}, "
-                f"verified_at={browser_record.last_verified_at}"
-            )
-        return browser_record
-
-    def _save_managed_browser_record(self, record: ManagedBrowserRecord) -> None:
-        """保存托管浏览器记录。
-
-        Args:
-            record: 待保存的浏览器记录。
-        """
-
-        state_path = self._get_browser_state_path()
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(
-            json.dumps(record.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        logger.info(
-            "HTML 渲染服务已写入浏览器状态记录: "
-            f"path={state_path}, source={record.install_source}, browsers_path={record.browsers_path}"
-        )
-
-    def _update_managed_browser_record(
-        self,
-        config: PluginRuntimeRenderConfig,
-        install_source: Literal["auto_download", "existing_cache"],
-    ) -> None:
-        """更新托管 Chromium 的使用记录。
-
-        Args:
-            config: 当前浏览器渲染配置。
-            install_source: 本次记录的浏览器来源。
-        """
-
-        browsers_path = self._get_managed_browsers_path(config)
-        if not self._has_managed_browser_artifact(browsers_path):
-            return
-
-        now_iso = datetime.now(timezone.utc).isoformat()
-        existing_record = self._load_managed_browser_record()
-        recorded_at = now_iso
-        if existing_record is not None and existing_record.browsers_path == str(browsers_path):
-            recorded_at = existing_record.recorded_at
-
-        self._save_managed_browser_record(
-            ManagedBrowserRecord(
-                browser_name="chromium",
-                browsers_path=str(browsers_path),
-                install_source=install_source,
-                playwright_version=self._get_playwright_version(),
-                recorded_at=recorded_at,
-                last_verified_at=now_iso,
-            )
-        )
-        logger.info(
-            "HTML 渲染服务已更新托管浏览器记录: "
-            f"source={install_source}, browsers_path={browsers_path}, last_verified_at={now_iso}"
-        )
-
     async def _install_chromium_browser(self, config: PluginRuntimeRenderConfig) -> None:
         """自动下载 Playwright Chromium 浏览器。
 
@@ -683,19 +528,6 @@ class HTMLRenderService:
         if not self._has_managed_browser_artifact(browsers_path):
             raise RuntimeError("Chromium 下载完成后未检测到可用浏览器文件")
         logger.info(f"HTML 渲染服务自动下载 Chromium 完成: target_dir={browsers_path}")
-
-    @staticmethod
-    def _get_playwright_version() -> str:
-        """读取当前环境中的 Playwright 版本号。
-
-        Returns:
-            str: Playwright 版本字符串；读取失败时返回 ``unknown``。
-        """
-
-        try:
-            return metadata.version("playwright")
-        except metadata.PackageNotFoundError:
-            return "unknown"
 
     @staticmethod
     def _has_managed_browser_artifact(browsers_path: Path) -> bool:
