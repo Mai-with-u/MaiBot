@@ -31,7 +31,7 @@ from src.common.runtime_loop import run_on_main_loop
 from src.config.config import MODEL_CONFIG_PATH
 from src.config.model_configs import APIProvider, ModelInfo, TaskConfig
 from src.config.shared_models import read_effective_config
-from src.llm_models.exceptions import RespNotOkException, RespParseException
+from src.llm_models.exceptions import LLMRequestError, RespNotOkException
 from src.llm_models.model_client import (
     ensure_builtin_client_types_loaded,
     ensure_client_type_loaded,
@@ -230,7 +230,7 @@ async def preview_speech(request: SpeechPreviewRequest) -> Response:
     try:
         async with asyncio.timeout(60):
             audio = await _preview_audio(provider, request)
-    except RespParseException as exc:
+    except LLMRequestError as exc:
         raise HTTPException(status_code=502, detail="插件语音合成失败，请查看插件日志") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

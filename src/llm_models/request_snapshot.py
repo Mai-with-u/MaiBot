@@ -471,8 +471,8 @@ def serialize_api_provider_snapshot(api_provider: APIProvider) -> dict[str, Any]
         "auth_type": api_provider.auth_type,
         "base_url": api_provider.base_url,
         "client_type": api_provider.client_type,
-        "default_headers": _sanitize_provider_request(dict(api_provider.default_headers)),
-        "default_query": _sanitize_provider_request(dict(api_provider.default_query)),
+        "default_headers": sanitize_generation_diagnostic(dict(api_provider.default_headers)),
+        "default_query": sanitize_generation_diagnostic(dict(api_provider.default_query)),
         "model_list_endpoint": api_provider.model_list_endpoint,
         "name": api_provider.name,
         "organization": api_provider.organization,
@@ -565,43 +565,6 @@ def _build_audio_reference(audio_base64: str, mime_type: str) -> dict[str, Any]:
     return payload
 
 
-def _sanitize_provider_request(value: Any, *, key: str = "") -> Any:
-    """移除 Provider 请求中的重复正文、内联媒体和敏感认证字段。"""
-
-    normalized_key = key.strip().lower()
-    credential_key = normalized_key.replace("-", "_")
-    if credential_key in {
-        "api_key",
-        "apikey",
-        "authorization",
-        "auth_token",
-        "client_secret",
-        "credential",
-        "credentials",
-        "proxy_authorization",
-        "x_api_key",
-    } or credential_key.endswith(("_api_key", "_access_token", "_auth_token", "_secret")):
-        return "[已脱敏]"
-    if normalized_key in {"messages", "contents"}:
-        return "[见 request_items]"
-    if normalized_key in {"audio_base64", "image_base64", "base64"}:
-        return "[见媒体引用]"
-    if normalized_key.replace("-", "_") in {"encrypted_content", "thought_signature"}:
-        return "[仅在内存 replay fragment 中保留]"
-
-    friendly_value = _json_friendly(value)
-    if isinstance(friendly_value, dict):
-        return {
-            str(item_key): _sanitize_provider_request(item, key=str(item_key))
-            for item_key, item in friendly_value.items()
-        }
-    if isinstance(friendly_value, list):
-        return [_sanitize_provider_request(item) for item in friendly_value]
-    if isinstance(friendly_value, str) and friendly_value.startswith(("data:image/", "data:audio/")):
-        return "[见媒体引用]"
-    return friendly_value
-
-
 def _build_request_parameters(internal_request: dict[str, Any]) -> dict[str, Any]:
     """保留重放所需参数，同时排除已经提升为公共字段的正文和媒体。"""
 
@@ -614,7 +577,7 @@ def _build_request_parameters(internal_request: dict[str, Any]) -> dict[str, Any
         "tool_options",
     }
     return {
-        key: _sanitize_provider_request(value, key=key)
+        key: sanitize_generation_diagnostic(value, key=key)
         for key, value in internal_request.items()
         if key not in excluded_keys
     }
@@ -861,7 +824,6 @@ def save_failed_request_snapshot(
     internal_request: dict[str, Any],
     model_info: ModelInfo,
     operation: str,
-    provider_request: dict[str, Any],
     trace_context: RequestTraceContext | None = None,
 ) -> Path | None:
     """首次失败保存固定快照，后续失败只追加事件。"""
@@ -940,7 +902,7 @@ def save_failed_request_snapshot(
 
 
 def _resolve_snapshot_from_exception(exception: Exception) -> tuple[Path | None, int]:
-    for candidate in (exception, getattr(exception, "__cause__", None)):
+    for candidate in (exception, exception.__cause__):
         if candidate is None:
             continue
         snapshot_path = str(getattr(candidate, "request_snapshot_path", "") or "")
@@ -956,7 +918,7 @@ def update_failed_request_attempt(
     status: str,
     retry_interval: float | None = None,
 ) -> None:
-    """追加异常对应尝试的后续状态，保留原始失败快照。"""
+    """追加异常对应尝试的后续状态（重试、切模型或最终失败），保留原始失败快照。"""
 
     snapshot_path, attempt_number = _resolve_snapshot_from_exception(exception)
     trace_context = getattr(exception, "generation_trace_context", None)
@@ -964,10 +926,14 @@ def update_failed_request_attempt(
         trace_context.replace_attempt_status(attempt_number, status)
     if snapshot_path is None:
         return
-    _append_snapshot_event(snapshot_path, {
-        "type": "attempt_status", "provider_attempt": attempt_number,
-        "status": status, "retry_interval": retry_interval,
-    })
+    event: Dict[str, Any] = {
+        "type": "attempt_status",
+        "provider_attempt": attempt_number,
+        "status": status,
+    }
+    if retry_interval is not None:
+        event["retry_interval"] = retry_interval
+    _append_snapshot_event(snapshot_path, event)
 
 
 @timed_operation(logger, "snapshot.mark_request_succeeded")
@@ -1001,21 +967,6 @@ def mark_request_succeeded(request: ClientRequest, response: APIResponse) -> Non
         _append_snapshot_event(snapshot_path, event, image_assets)
 
 
-@timed_operation(logger, "snapshot.mark_request_final_failure")
-def mark_request_final_failure(exception: Exception) -> None:
-    """把一次逻辑请求标记为最终失败。"""
-
-    snapshot_path, attempt_number = _resolve_snapshot_from_exception(exception)
-    trace_context = getattr(exception, "generation_trace_context", None)
-    if isinstance(trace_context, RequestTraceContext):
-        trace_context.replace_attempt_status(attempt_number, "final_failed")
-    if snapshot_path is None:
-        return
-    _append_snapshot_event(snapshot_path, {
-        "type": "attempt_status", "provider_attempt": attempt_number, "status": "final_failed",
-    })
-
-
 def attach_request_snapshot(exception: Exception, snapshot_path: Path | None) -> None:
     """将请求快照信息挂载到异常对象上。"""
     if snapshot_path is None:
@@ -1028,8 +979,8 @@ def attach_request_snapshot(exception: Exception, snapshot_path: Path | None) ->
 
 
 def has_request_snapshot(exception: Exception) -> bool:
-    """鍒ゆ柇寮傚父鏄惁宸插叧鑱斾簡璇锋眰蹇収銆?"""
-    for candidate in (exception, getattr(exception, "__cause__", None)):
+    """判断异常是否已关联了请求快照。"""
+    for candidate in (exception, exception.__cause__):
         if candidate is None:
             continue
         if getattr(candidate, "request_snapshot_path", ""):
@@ -1044,7 +995,7 @@ def format_request_snapshot_log_info(exception: Exception, *, include_snapshot_p
         exception: 携带请求快照信息的异常。
         include_snapshot_path: 是否输出本地快照路径；模型运行日志默认只需要可重放命令。
     """
-    for candidate in (exception, getattr(exception, "__cause__", None)):
+    for candidate in (exception, exception.__cause__):
         if candidate is None:
             continue
 

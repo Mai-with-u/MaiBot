@@ -241,7 +241,6 @@ async def test_private_screen_caption_uses_vlm_without_image_storage_or_failure_
             internal_request={"request_items": [MARKER]},
             model_info=cast(ModelInfo, None),
             operation="test",
-            provider_request={},
         )
         assert result is None
     assert not request_snapshots_suppressed()

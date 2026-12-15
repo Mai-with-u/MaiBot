@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Coroutine, Dict, List, Literal, Mapping, Set, Tuple, Type, TypeVar
+from typing import Any, Callable, ClassVar, Dict, List, Literal, Mapping, Set, Tuple, Type, TypeVar
 
 import asyncio
 import copy
@@ -247,15 +247,6 @@ UsageTuple = Tuple[int, ...]
 """统一的使用量元组，顺序为 `(prompt_tokens, completion_tokens, total_tokens, prompt_cache_hit_tokens, prompt_cache_miss_tokens, prompt_cache_reported)`。
  Gemini 等不区分缓存的客户端可缩短元组，末位是否存在由消费方按长度判断。"""
 
-StreamResponseHandler = Callable[
-    [Any, asyncio.Event | None],
-    Coroutine[Any, Any, Tuple["APIResponse", UsageTuple | None]],
-]
-"""统一的流式响应处理函数类型。"""
-
-ResponseParser = Callable[[Any], Tuple["APIResponse", UsageTuple | None]]
-"""统一的非流式响应解析函数类型。"""
-
 
 @dataclass(frozen=True, slots=True)
 class AttemptUsage:
@@ -315,8 +306,6 @@ class ResponseRequest:
     max_tokens: int | None = None
     temperature: float | None = None
     response_format: RespFormat | None = None
-    stream_response_handler: StreamResponseHandler | None = None
-    async_response_parser: ResponseParser | None = None
     interrupt_flag: asyncio.Event | None = None
     extra_params: Dict[str, Any] = field(default_factory=dict)
     trace_context: RequestTraceContext | None = None
@@ -340,8 +329,6 @@ class ResponseRequest:
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
             "response_format": self.response_format,
-            "stream_response_handler": self.stream_response_handler,
-            "async_response_parser": self.async_response_parser,
             "interrupt_flag": self.interrupt_flag,
             "extra_params": dict(self.extra_params),
             "trace_context": self.trace_context,
@@ -351,12 +338,10 @@ class ResponseRequest:
         return ResponseRequest(**payload)
 
     def detached_snapshot(self) -> "ResponseRequest":
-        """冻结输入和模型设置，解除中断、回调及诊断上下文的生命周期。"""
+        """冻结输入和模型设置，解除中断与诊断上下文的生命周期。"""
         snapshot = copy.deepcopy(
             self.copy_with(
                 context_items=[],
-                stream_response_handler=None,
-                async_response_parser=None,
                 interrupt_flag=None,
                 trace_context=None,
             )
@@ -590,9 +575,6 @@ class ClientRegistry:
         """事件循环 -> (APIProvider.name -> BaseClient)。循环被回收后条目自动消失。"""
         self._sync_client_cache: Dict[str, BaseClient] = {}
         """没有运行中事件循环时创建的客户端，按 APIProvider.name 复用。"""
-        self._loop_close_finalizers: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = (
-            weakref.WeakKeyDictionary()
-        )
         self._owner_client_types: Dict[str, Set[str]] = {}
         """插件 ID -> 该插件拥有的 client_type 集合。"""
         self._cache_generation = 0
@@ -791,40 +773,7 @@ class ClientRegistry:
         if bucket is None:
             bucket = {}
             self.client_instance_cache[loop] = bucket
-            self._ensure_loop_close_finalizer(loop, bucket)
         bucket[provider_name] = client
-
-    def _ensure_loop_close_finalizer(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        bucket: Dict[str, BaseClient],
-    ) -> None:
-        if loop in self._loop_close_finalizers:
-            return
-        loop_ref = weakref.ref(loop)
-
-        def _close_cached_clients(
-            loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] = loop_ref,
-            bucket: Dict[str, BaseClient] = bucket,
-        ) -> None:
-            live_loop = loop_ref()
-            clients = list(bucket.values())
-            bucket.clear()
-            if live_loop is None:
-                return
-            running = live_loop.is_running()
-            closed = live_loop.is_closed()
-            if not running or closed:
-                return
-            for client in clients:
-                live_loop.call_soon_threadsafe(live_loop.create_task, client.aclose())
-
-        self._loop_close_finalizers[loop] = weakref.finalize(loop, _close_cached_clients)
-
-    def _detach_loop_finalizer(self, loop: asyncio.AbstractEventLoop) -> None:
-        finalizer = self._loop_close_finalizers.pop(loop, None)
-        if finalizer is not None:
-            finalizer.detach()
 
     def _schedule_client_aclose(self, loop: asyncio.AbstractEventLoop | None, client: BaseClient) -> None:
         """只在循环仍在运行且未关闭时调度 aclose，避免 Event loop is closed。"""
@@ -853,7 +802,6 @@ class ClientRegistry:
             if not bucket:
                 empty_loops.append(loop)
         for loop in empty_loops:
-            self._detach_loop_finalizer(loop)
             self.client_instance_cache.pop(loop, None)
         stale_sync_names = [
             provider_name

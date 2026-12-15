@@ -9,12 +9,13 @@ from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from PIL import Image
 
 import base64
+import httpx
 import io
 import pytest
 
 from src.config.model_configs import APIProvider, ModelInfo, ReasoningParseMode, TaskConfig, ToolArgumentParseMode
 from src.llm_models import utils, utils_model
-from src.llm_models.exceptions import RespNotOkException, RespParseException
+from src.llm_models.exceptions import LLMRequestError, NetworkConnectionError, RespNotOkException, RespParseException
 from src.llm_models.model_client import anthropic_client, base_client, gemini_client, openai_responses_client
 from src.llm_models.model_client.base_client import (
     APIResponse,
@@ -23,10 +24,16 @@ from src.llm_models.model_client.base_client import (
     ResponseRequest,
     UsageRecord,
 )
-from src.llm_models.model_client.openai_client import _default_normal_response_parser, _default_stream_response_handler
+from src.llm_models.model_client.openai_client import (
+    OpenaiClient,
+    _default_normal_response_parser,
+    _default_stream_response_handler,
+)
+from src.llm_models.model_client.plugin_client import PluginLLMClient
 from src.llm_models.payload_content.context_item import ContextItemBuilder, build_portable_output_items
 from src.llm_models.payload_content.tool_option import ToolOption
 from src.llm_models.utils_model import LLMOrchestrator, TempMethodsLLMUtils
+from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
 
 ModelCall = Tuple[LLMOrchestrator, APIProvider, AsyncMock, Mock]
 
@@ -439,3 +446,101 @@ async def test_responses_incomplete_tool_is_rejected_and_counted(
         await orchestrator.generate_response_async("等待")
     record.assert_called_once()
     assert record.call_args.kwargs["model_usage"].total_tokens == 110
+
+
+@pytest.mark.asyncio
+async def test_anthropic_timeout_raises_retryable_network_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = APIProvider(name="anthropic-test", base_url="https://example.invalid/v1", api_key="sk-test")
+    client = anthropic_client.AnthropicClient(provider)
+    model = ModelInfo(
+        model_identifier="claude-test",
+        name="claude-test",
+        api_provider=provider.name,
+        model_type="llm",
+    )
+    request = ResponseRequest(
+        model_info=model,
+        context_items=[ContextItemBuilder().add_text_content("hi").build()],
+        logical_turn_id="turn",
+    )
+    def _failing_stream(*_args: Any, **_kwargs: Any) -> Any:
+        raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(client._http_client, "stream", _failing_stream)
+
+    try:
+        with pytest.raises(NetworkConnectionError, match="超时"):
+            await client.get_response(request)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_narrows_transport_errors_without_masking_local_exceptions() -> None:
+    provider = APIProvider(name="gemini-test", base_url="https://example.invalid", api_key="key", client_type="gemini")
+    client = gemini_client.GeminiClient.__new__(gemini_client.GeminiClient)
+    client.api_provider = provider
+    model = ModelInfo(
+        model_identifier="gemini-test",
+        name="gemini-test",
+        api_provider=provider.name,
+        model_type="llm",
+    )
+    request = ResponseRequest(
+        model_info=model,
+        context_items=[ContextItemBuilder().add_text_content("hi").build()],
+        logical_turn_id="turn",
+    )
+
+    client.client = cast(
+        Any,
+        SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=AsyncMock(side_effect=RuntimeError("bug"))))),
+    )
+    with pytest.raises(RuntimeError, match="bug"):
+        await client.get_response(request)
+
+    client.client = cast(
+        Any,
+        SimpleNamespace(
+            aio=SimpleNamespace(
+                models=SimpleNamespace(generate_content=AsyncMock(side_effect=httpx.ConnectError("down")))
+            )
+        ),
+    )
+    with pytest.raises(NetworkConnectionError, match="down"):
+        await client.get_response(request)
+
+
+@pytest.mark.asyncio
+async def test_plugin_client_maps_rpc_timeout_and_non_retryable_errors() -> None:
+    provider = APIProvider(name="plugin-test", base_url="https://example.invalid", client_type="custom")
+    supervisor = Mock()
+    client = PluginLLMClient(provider, supervisor=supervisor, plugin_id="demo", client_type="custom")
+
+    supervisor.invoke_llm_provider = AsyncMock(side_effect=RPCError(ErrorCode.E_TIMEOUT, "rpc timeout"))
+    with pytest.raises(NetworkConnectionError, match="超时"):
+        await client._invoke_provider("response", {})
+
+    supervisor.invoke_llm_provider = AsyncMock(side_effect=RPCError(ErrorCode.E_BAD_PAYLOAD, "bad request"))
+    with pytest.raises(LLMRequestError) as rpc_exc:
+        await client._invoke_provider("response", {})
+    assert not isinstance(rpc_exc.value, RespParseException)
+
+    supervisor.invoke_llm_provider = AsyncMock(
+        return_value=SimpleNamespace(error=None, payload={"success": False, "result": "upstream failed"})
+    )
+    with pytest.raises(LLMRequestError, match="upstream failed") as fail_exc:
+        await client._invoke_provider("response", {})
+    assert not isinstance(fail_exc.value, RespParseException)
+
+
+def test_openai_client_rejects_invalid_parse_mode() -> None:
+    provider = APIProvider(name="openai-test", base_url="https://example.invalid/v1", api_key="sk-test")
+    provider.reasoning_parse_mode = cast(Any, "invalid_mode")
+    with pytest.raises(ValueError):
+        OpenaiClient(provider)
+
+    provider2 = APIProvider(name="openai-test-2", base_url="https://example.invalid/v1", api_key="sk-test")
+    provider2.tool_argument_parse_mode = cast(Any, "invalid_mode")
+    with pytest.raises(ValueError):
+        OpenaiClient(provider2)

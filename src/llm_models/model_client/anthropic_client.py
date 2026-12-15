@@ -1,10 +1,8 @@
-from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Dict, List, Tuple
+from typing import Any, AsyncIterator, Dict, List, Tuple
 
 import asyncio
-import json
-
 import httpx
+import json
 
 from src.common.http_client import get_shared_ssl_context
 from src.common.logger import get_logger
@@ -42,8 +40,6 @@ from src.llm_models.payload_content.resp_format import RespFormatType
 
 from .adapter_base import (
     AdapterClient,
-    ProviderResponseParser,
-    ProviderStreamResponseHandler,
     await_task_with_interrupt,
 )
 from .base_client import (
@@ -91,52 +87,18 @@ def build_anthropic_http_options(provider: APIProvider) -> Tuple[httpx.Headers, 
     return headers, config.default_query
 
 
-@dataclass(frozen=True)
-class AnthropicModelListEndpointRule:
-    """Anthropic 兼容服务商模型列表 URL 的预设映射规则。"""
-
-    name: str
-    matches: Callable[[httpx.URL, str], bool]
-    build_url: Callable[[httpx.URL, str], httpx.URL]
-
-
-_ANTHROPIC_MODEL_LIST_ENDPOINT_RULES: Dict[str, AnthropicModelListEndpointRule] = {}
-
-
-def register_anthropic_model_list_endpoint_rule(rule: AnthropicModelListEndpointRule) -> None:
-    """注册 Anthropic 模型列表 URL 映射规则。"""
-    normalized_name = rule.name.strip().lower()
-    if not normalized_name:
-        raise ValueError("Anthropic 模型列表映射规则名称不能为空")
-    _ANTHROPIC_MODEL_LIST_ENDPOINT_RULES[normalized_name] = rule
-
-
-def _matches_deepseek_anthropic_models(base: httpx.URL, endpoint: str) -> bool:
-    return (
-        endpoint == "/models"
+def resolve_anthropic_model_list_url(base_url: str, endpoint: str) -> httpx.URL:
+    """解析 Anthropic 模型列表端点 URL（兼容 DeepSeek 的 `/models` 根路径）。"""
+    normalized_endpoint = normalize_openai_relative_endpoint(endpoint, param_name="endpoint")
+    base = httpx.URL(base_url.strip())
+    if (
+        normalized_endpoint == "/models"
         and base.scheme == "https"
         and base.host == "api.deepseek.com"
         and base.port is None
         and base.path.rstrip("/") in {"/anthropic", "/anthropic/v1"}
-    )
-
-
-register_anthropic_model_list_endpoint_rule(
-    AnthropicModelListEndpointRule(
-        name="deepseek",
-        matches=_matches_deepseek_anthropic_models,
-        build_url=lambda base, _endpoint: base.copy_with(path="/models"),
-    )
-)
-
-
-def resolve_anthropic_model_list_url(base_url: str, endpoint: str) -> httpx.URL:
-    """解析 Anthropic 模型列表端点 URL（优先匹配已注册厂商映射）。"""
-    normalized_endpoint = normalize_openai_relative_endpoint(endpoint, param_name="endpoint")
-    base = httpx.URL(base_url.strip())
-    for rule in _ANTHROPIC_MODEL_LIST_ENDPOINT_RULES.values():
-        if rule.matches(base, normalized_endpoint):
-            return rule.build_url(base, normalized_endpoint)
+    ):
+        return base.copy_with(path="/models")
     return build_anthropic_endpoint(base_url, normalized_endpoint)
 
 
@@ -400,7 +362,7 @@ async def _collect_stream(
 
 
 @client_registry.register_client_class("anthropic")
-class AnthropicClient(AdapterClient[AsyncIterator[WireObject], WireObject]):
+class AnthropicClient(AdapterClient):
     """通过 Anthropic Messages API 请求 Claude 或兼容服务。"""
 
     def __init__(self, api_provider: APIProvider) -> None:
@@ -447,35 +409,12 @@ class AnthropicClient(AdapterClient[AsyncIterator[WireObject], WireObject]):
             model_identifier=request.model_info.model_identifier,
         )
 
-    def _build_default_response_parser(self, request: ResponseRequest) -> ProviderResponseParser[WireObject]:
-        scope = self._scope(request)
-
-        def parse(response: WireObject) -> Tuple[APIResponse, UsageTuple]:
-            return _parse_response(response, request, scope)
-
-        return parse
-
-    def _build_default_stream_response_handler(
-        self,
-        request: ResponseRequest,
-    ) -> ProviderStreamResponseHandler[AsyncIterator[WireObject]]:
-        parser = self._build_default_response_parser(request)
-
-        async def handle(
-            events: AsyncIterator[WireObject],
-            interrupt_flag: asyncio.Event | None,
-        ) -> Tuple[APIResponse, UsageTuple | None]:
-            return parser(await _collect_stream(events, request.trace_context))
-
-        return handle
-
     async def _execute_response_request(
         self,
         request: ResponseRequest,
-        stream_response_handler: ProviderStreamResponseHandler[AsyncIterator[WireObject]],
-        response_parser: ProviderResponseParser[WireObject],
     ) -> Tuple[APIResponse, UsageTuple | None]:
-        payload = _build_payload(request, self._scope(request))
+        scope = self._scope(request)
+        payload = _build_payload(request, scope)
         streaming = request.model_info.force_stream_mode
         if streaming:
             payload["stream"] = True
@@ -491,14 +430,18 @@ class AnthropicClient(AdapterClient[AsyncIterator[WireObject], WireObject]):
                     await response.aread()
                     raise RespNotOkException(response.status_code, response.text)
                 if streaming:
-                    return await stream_response_handler(_stream_events(response), request.interrupt_flag)
+                    return _parse_response(
+                        await _collect_stream(_stream_events(response), request.trace_context),
+                        request,
+                        scope,
+                    )
                 await response.aread()
-                return response_parser(response.json())
+                return _parse_response(response.json(), request, scope)
 
         try:
             response, usage = await await_task_with_interrupt(asyncio.create_task(execute()), request.interrupt_flag)
         except httpx.TimeoutException as error:
-            raise RespNotOkException(408, "Anthropic Messages 请求超时") from error
+            raise NetworkConnectionError(f"Anthropic Messages 请求超时: {error}") from error
         except httpx.RequestError as error:
             raise NetworkConnectionError(f"Anthropic Messages 连接失败: {error}") from error
         except (KeyError, TypeError, json.JSONDecodeError) as error:
