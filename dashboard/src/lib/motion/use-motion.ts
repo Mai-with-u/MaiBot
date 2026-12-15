@@ -1,7 +1,7 @@
 import { useContext, useMemo } from 'react'
 import { MotionGlobalConfig, useReducedMotion } from 'motion/react'
 
-import { AnimationContext } from '@/lib/animation-context'
+import { useAnimation } from '@/hooks/use-animation'
 import { ThemeProviderContext } from '@/lib/theme-context'
 import { DEFAULT_DASHBOARD_STYLE, type DashboardStyle } from '@/lib/theme/tokens'
 import { MotionContext, type MotionRuntime } from './context'
@@ -44,7 +44,7 @@ export function createMotionRuntime(
  */
 export function useMotion(): MotionRuntime {
   const provided = useContext(MotionContext)
-  const animationContext = useContext(AnimationContext)
+  const { enableAnimations } = useAnimation()
   const themeContext = useContext(ThemeProviderContext)
   const reducedMotion = useReducedMotion() === true || MotionGlobalConfig.skipAnimations === true
 
@@ -54,7 +54,6 @@ export function useMotion(): MotionRuntime {
       'anim-duration-normal'
     ]
   const speedScale = resolveMotionSpeedScale(durationToken)
-  const enableAnimations = animationContext?.enableAnimations ?? true
 
   const fallbackRuntime = useMemo(
     () => createMotionRuntime(fallbackStyle, speedScale, enableAnimations, reducedMotion),

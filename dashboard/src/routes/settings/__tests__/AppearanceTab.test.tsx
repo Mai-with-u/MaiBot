@@ -15,7 +15,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AppearanceTab } from '../AppearanceTab'
-import type { AnimationSettings } from '@/lib/animation-context'
+import type { AnimationSettings } from '@/hooks/use-animation'
 import type { ThemeProviderState } from '@/lib/theme-context'
 import { DEFAULT_ACCENT_COLOR_HEX, DEFAULT_ACCENT_COLOR_HSL, hexToHSL } from '@/lib/theme/palette'
 import { applyThemePipeline } from '@/lib/theme/pipeline'

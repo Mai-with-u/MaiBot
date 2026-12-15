@@ -56,7 +56,6 @@ import { PromptWarningDot } from '@/components/ui/prompt-warning-dot'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { RestartOverlay } from '@/components/restart-overlay'
 import { toggleThemeWithTransition, useTheme } from '@/components/use-theme'
 import { toast } from '@/hooks/use-toast'
 import { useMotion, type MotionRuntime } from '@/lib/motion'
@@ -65,7 +64,7 @@ import { TourContext } from '@/components/tour/tour-context'
 import { isDesktopEmbedded, reportDesktopLayout } from '@/lib/desktop-host'
 import { controlHostBot } from '@/host/api'
 import { queryClient } from '@/lib/query'
-import { RestartProvider, useRestart } from '@/lib/restart-context'
+import { useRestart } from '@/lib/restart-context'
 import { canOpenBotPage, type HostRuntime, useHostRuntime } from '@/host/state'
 import '@/styles/observation-key-state.css'
 import { BotSwitcher } from '@/host/BotSwitcher'
@@ -423,7 +422,7 @@ interface ObservationSidebarProps {
   onToggleCollapsed: () => void
 }
 
-function ObservationSidebarContent({
+export function ObservationSidebar({
   collapsed,
   settingsItems,
   onOpenSearch,
@@ -915,15 +914,6 @@ function ObservationSidebarContent({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      <RestartOverlay />
     </aside>
-  )
-}
-
-export function ObservationSidebar(props: ObservationSidebarProps) {
-  return (
-    <RestartProvider>
-      <ObservationSidebarContent {...props} />
-    </RestartProvider>
   )
 }

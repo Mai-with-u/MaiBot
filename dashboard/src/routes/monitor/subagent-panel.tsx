@@ -17,7 +17,7 @@ import type {
   SubagentTaskInfo,
   SubagentToolCallInfo,
 } from './use-maisaka-monitor'
-import { useMaisakaMonitorSession } from './use-maisaka-monitor'
+import { useSubagentTasks } from './use-maisaka-monitor'
 
 // ─── 展示辅助 ─────────────────────────────────────────────────
 
@@ -222,7 +222,7 @@ function TaskDetail({ task }: { task: SubagentTaskInfo }) {
 /** 检查器右侧栏的「子代理」视图：任务列表 + 选中任务的过程。 */
 export function SubagentInspectorView() {
   const { selectedTaskKey, focusCallId } = useSubagentPanelState()
-  const { subagentTasks } = useMaisakaMonitorSession()
+  const subagentTasks = useSubagentTasks()
 
   // 运行中的排在前面，其余按开始时间从新到旧
   const sortedTasks = useMemo(

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
 
-import type { HostBot, HostBotList } from './api'
+import { controlHostBot, listHostBots, type BotAction, type HostBot, type HostBotList } from './api'
 
 export interface HostMode {
   host: boolean
@@ -24,6 +24,8 @@ let state: HostRuntime = {
 const emptyListStatus = { workspace: '', lastUpdated: null as Date | null, readError: '' }
 let listStatus = emptyListStatus
 const listeners = new Set<() => void>()
+let pendingActions: Readonly<Record<string, BotAction>> = {}
+const pendingActionListeners = new Set<() => void>()
 
 export function getHostRuntime(): HostRuntime {
   return state
@@ -36,48 +38,48 @@ export function scopeBotResourcePath(path: string): string {
   return `/api/host/bots/${encodeURIComponent(state.selected_bot_id)}/proxy${path}`
 }
 
-const HOST_BOT_COMPARE_KEYS = [
-  'bot_id',
-  'name',
-  'directory',
-  'created_at',
-  'owned',
-  'initialization',
-  'initialization_error',
-  'desired_state',
-  'restart_policy',
-  'status',
-  'detail',
-  'pid',
-  'started_at',
-  'exited_at',
-  'exit_code',
-  'error',
-  'retry_at',
-  'log_path',
-] as const satisfies readonly (keyof HostBot)[]
+function hostBotShallowEqual(left: HostBot, right: HostBot): boolean {
+  if (left === right) return true
+  const leftKeys = Object.keys(left) as (keyof HostBot)[]
+  if (leftKeys.length !== Object.keys(right).length) return false
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(right, key) || left[key] !== right[key]) {
+      return false
+    }
+  }
+  return true
+}
 
 function hostBotsEqual(current: readonly HostBot[], next: readonly HostBot[]): boolean {
   if (current === next) return true
   if (current.length !== next.length) return false
   for (let index = 0; index < current.length; index += 1) {
-    const left = current[index]
-    const right = next[index]
-    if (left === right) continue
-    for (const key of HOST_BOT_COMPARE_KEYS) {
-      if (left[key] !== right[key]) return false
-    }
+    if (!hostBotShallowEqual(current[index], next[index])) return false
   }
   return true
+}
+
+export function botStatusKey(bot: HostBot): string {
+  if (bot.initialization === 'initializing') return 'initializing'
+  if (bot.initialization === 'failed') return 'initializationFailed'
+  return bot.status === 'crash_loop' ? 'crashLoop' : bot.status
 }
 
 function notifyHostRuntime(): void {
   for (const listener of listeners) listener()
 }
 
+function notifyPendingActions(): void {
+  for (const listener of pendingActionListeners) listener()
+}
+
 export function setHostRuntime(next: HostRuntime): void {
   state = next
   listStatus = emptyListStatus
+  if (!next.host && Object.keys(pendingActions).length > 0) {
+    pendingActions = {}
+    notifyPendingActions()
+  }
   notifyHostRuntime()
 }
 
@@ -138,6 +140,48 @@ function getSelectedBotId(): string | null {
 /** 只订阅「当前是否有可用 Bot」，bots 列表的其他字段变化不会重渲染。 */
 export function useBotAvailable(): boolean {
   return useSyncExternalStore(subscribe, getBotAvailable, getBotAvailable)
+}
+
+function subscribePendingActions(listener: () => void) {
+  pendingActionListeners.add(listener)
+  return () => {
+    pendingActionListeners.delete(listener)
+  }
+}
+
+export function getPendingBotActions(): Readonly<Record<string, BotAction>> {
+  return pendingActions
+}
+
+/** 跨管理页与侧栏切换器共享的在途 Bot 控制状态。 */
+export function usePendingBotActions(): Readonly<Record<string, BotAction>> {
+  return useSyncExternalStore(subscribePendingActions, getPendingBotActions, getPendingBotActions)
+}
+
+/** 串行保护单个 Bot 的启停/重启操作，并在结束后统一刷新宿主 Bot 列表。 */
+export async function runBotAction(
+  botId: string,
+  action: BotAction,
+  options?: { onRefreshError?: (reason: unknown) => void }
+): Promise<HostBot | null> {
+  if (botId in pendingActions) return null
+  pendingActions = { ...pendingActions, [botId]: action }
+  notifyPendingActions()
+  try {
+    return await controlHostBot(botId, action)
+  } finally {
+    try {
+      await listHostBots()
+    } catch (reason) {
+      reportHostListError(reason)
+      options?.onRefreshError?.(reason)
+    } finally {
+      const next = { ...pendingActions }
+      delete next[botId]
+      pendingActions = next
+      notifyPendingActions()
+    }
+  }
 }
 
 /** 只订阅当前选中的 Bot ID。 */

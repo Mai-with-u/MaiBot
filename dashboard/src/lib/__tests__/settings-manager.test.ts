@@ -196,23 +196,24 @@ describe('settings-manager', () => {
   })
 
   describe('clearLocalCache', () => {
-    it('只清除 maibot 与 accent-color 前缀的键', () => {
+    it('清除 maibot、accent-color 前缀及 enable-animations 键，保留第三方键', () => {
       localStorage.setItem('maibot-ui-theme', 'dark')
       localStorage.setItem('maibot_user_id', 'user-1')
       localStorage.setItem('accent-color', '1 2% 3%')
+      localStorage.setItem(STORAGE_KEYS.ENABLE_ANIMATIONS, 'false')
       localStorage.setItem('third-party-key', 'keep')
 
       const result = clearLocalCache()
 
       expect(result.clearedKeys.sort()).toEqual([
         'accent-color',
+        'enable-animations',
         'maibot-ui-theme',
         'maibot_user_id',
       ])
-      // 现状特征化：preservedKeys 始终为空数组，不会记录被保留的键
-      expect(result.preservedKeys).toEqual([])
       expect(localStorage.getItem('third-party-key')).toBe('keep')
       expect(localStorage.getItem('maibot-ui-theme')).toBeNull()
+      expect(localStorage.getItem(STORAGE_KEYS.ENABLE_ANIMATIONS)).toBeNull()
     })
   })
 

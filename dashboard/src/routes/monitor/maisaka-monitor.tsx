@@ -242,7 +242,6 @@ interface StageStatusPanelProps {
   onFindPreviousBotMessage: () => void
   onScrollToTop: () => void
   onScrollToBottom: () => void
-  stats: MonitorStats
   status?: StageStatusInfo
   hideStatus?: boolean
 }
@@ -252,7 +251,6 @@ function StageStatusPanel({
   status,
   hideStatus = false,
   sessionId,
-  stats,
   ...navigation
 }: StageStatusPanelProps) {
   const navigate = useNavigate()
@@ -2468,10 +2466,12 @@ function activeToolRef(toolCallId: string) {
       if (element) {
         if (current === element) return
         activeToolElements.set(toolCallId, element)
-      } else if (current) {
-        activeToolElements.delete(toolCallId)
       } else {
-        return
+        if (activeToolRefCallbacks.get(toolCallId) === callback) {
+          activeToolRefCallbacks.delete(toolCallId)
+        }
+        if (!current) return
+        activeToolElements.delete(toolCallId)
       }
       notifyActiveToolRegistry()
     }
@@ -2527,11 +2527,11 @@ function useActiveToolVisible(viewport: HTMLDivElement | null, toolCallId?: stri
 /** 距时间线顶部多近时开始拉取更早的一页 */
 const HISTORY_LOAD_THRESHOLD_PX = 200
 
-const MonitorTimeline = memo(function MonitorTimeline({
+export const MaisakaMonitor = memo(function MaisakaMonitor({
   sessionName,
   reasoningReturnTo,
   floatingToolbarContainer,
-}: MaisakaMonitorProps) {
+}: MaisakaMonitorProps = {}) {
   const navigate = useNavigate()
   const { toast } = useToast()
   const {
@@ -3018,6 +3018,7 @@ const MonitorTimeline = memo(function MonitorTimeline({
   useLayoutEffect(() => {
     if (previousSelectedSessionRef.current !== selectedSession) {
       previousSelectedSessionRef.current = selectedSession
+      roundToggleRef.current.clear()
       messageNavigationRef.current = null
       userScrollingRef.current = false
       allowVirtualScrollRef.current = true
@@ -3168,7 +3169,6 @@ const MonitorTimeline = memo(function MonitorTimeline({
       onFindPreviousBotMessage={handleFindPreviousBotMessage}
       onScrollToTop={scrollToTop}
       onScrollToBottom={scrollToBottom}
-      stats={stats}
       status={
         privatePlanner && selectedStageStatus?.waitUntil !== undefined
           ? { ...selectedStageStatus, waitUntil: undefined }
@@ -3181,7 +3181,12 @@ const MonitorTimeline = memo(function MonitorTimeline({
   // 主时间线区域
   return (
     <ImageGalleryProvider images={galleryImages}>
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div
+        className={cn(
+          'relative flex h-full min-h-0 min-w-0 flex-1 flex-col',
+          floatingToolbarContainer && 'p-0 sm:p-0'
+        )}
+      >
         {/* 时间线；手机端工具栏放进悬浮顶栏 */}
         {floatingToolbarContainer
           ? createPortal(stageStatusPanel, floatingToolbarContainer)
@@ -3275,9 +3280,10 @@ const MonitorTimeline = memo(function MonitorTimeline({
                     {virtualItems.map((virtualItem) => {
                       const entry = visibleTimelineEntries[virtualItem.index]
                       if (!entry) return null
-                      const entryData = entry.data as unknown as Record<string, unknown>
                       const entryMessageId =
-                        typeof entryData.message_id === 'string' ? entryData.message_id : undefined
+                        'message_id' in entry.data && typeof entry.data.message_id === 'string'
+                          ? entry.data.message_id
+                          : undefined
                       return (
                         <div
                           key={virtualItem.key}
@@ -3357,26 +3363,5 @@ const MonitorTimeline = memo(function MonitorTimeline({
         <InspectorPanel stats={stats} sessionId={selectedSession} />
       </div>
     </ImageGalleryProvider>
-  )
-})
-
-export const MaisakaMonitor = memo(function MaisakaMonitor({
-  sessionName,
-  reasoningReturnTo,
-  floatingToolbarContainer,
-}: MaisakaMonitorProps = {}) {
-  return (
-    <div
-      className={cn(
-        'relative flex h-full min-h-0 min-w-0 flex-col',
-        floatingToolbarContainer && 'p-0 sm:p-0'
-      )}
-    >
-      <MonitorTimeline
-        sessionName={sessionName}
-        reasoningReturnTo={reasoningReturnTo}
-        floatingToolbarContainer={floatingToolbarContainer}
-      />
-    </div>
   )
 })

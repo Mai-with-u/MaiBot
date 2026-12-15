@@ -26,7 +26,6 @@ import {
   type ReactNode,
 } from 'react'
 import { useTranslation } from 'react-i18next'
-import { RestartOverlay } from '@/components/restart-overlay'
 import { SearchIndexError, SearchSuggestions } from '@/components/search-suggestions'
 import { ActionBar } from '@/components/ui/action-bar'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -43,7 +42,7 @@ import type { NewsItem } from '@/lib/news-api'
 import { useHostRuntime } from '@/host/state'
 import { backendApi } from '@/lib/http'
 import { stashQuickChatMessage } from '@/lib/quick-chat'
-import { RestartProvider, useRestart } from '@/lib/restart-context'
+import { useRestart } from '@/lib/restart-context'
 import { openUpdateNotice } from '@/lib/update-notice-events'
 import { APP_VERSION } from '@/lib/version'
 import { HitokotoEditorDialog } from '@/routes/home/HitokotoEditorDialog'
@@ -148,14 +147,6 @@ function formatBytes(bytes: number): string {
 
 /** 麦麦观察首页：一块 12 列面板收纳运行状态与用量，底部是直达本地聊天室的输入条。 */
 export function ObservationHome() {
-  return (
-    <RestartProvider>
-      <ObservationHomeContent />
-    </RestartProvider>
-  )
-}
-
-function ObservationHomeContent() {
   const { t, i18n } = useTranslation()
   const locale = i18n.resolvedLanguage ?? i18n.language
   const { triggerRestart, isRestarting } = useRestart()
@@ -947,7 +938,6 @@ function ObservationHomeContent() {
           onSave={saveHitokotoSettings}
         />
       )}
-      <RestartOverlay />
       {isReviewerOpen && (
         <Suspense fallback={null}>
           <ExpressionReviewer

@@ -736,6 +736,33 @@ describe('SearchDialog', () => {
     })
   })
 
+  it('索引加载中提前关闭对话框会立即复位加载状态，不会在后续状态滞留 loading', async () => {
+    let resolveBot = (_value: unknown) => {}
+    getBotConfigSchemaMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveBot = resolve
+        })
+    )
+    const { rerender } = render(<SearchDialog open onOpenChange={onOpenChangeMock} />)
+    await waitFor(() => {
+      expect(getBotConfigSchemaMock).toHaveBeenCalledTimes(1)
+    })
+
+    // 提前关闭触发 cleanup 复位 loading
+    rerender(<SearchDialog open={false} onOpenChange={onOpenChangeMock} />)
+    await act(async () => {
+      resolveBot(botConfigSchema)
+      await Promise.resolve()
+    })
+
+    // 再次打开可正常加载并显示索引结果（不卡 loading）
+    getBotConfigSchemaMock.mockResolvedValueOnce(botConfigSchema)
+    rerender(<SearchDialog open query="人格设定" onOpenChange={onOpenChangeMock} />)
+    expect(await screen.findByText('人格设定')).toBeInTheDocument()
+    expect(screen.queryByText('search.indexLoading')).not.toBeInTheDocument()
+  })
+
   it('从主程序与模型配置建立索引，选项描述可被搜索', async () => {
     const modelSchema: ConfigSchema = {
       className: 'ModelConfig',

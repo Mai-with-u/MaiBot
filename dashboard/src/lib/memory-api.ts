@@ -3,47 +3,8 @@ import type { VectorSpace, VectorSpaceList } from '@/types/vector-space'
 
 import { scopeBotResourcePath } from '@/host/state'
 import { backendApi } from '@/lib/http'
-import type { HttpMethod } from '@/lib/http'
 
 const API_BASE = '/api/webui/memory'
-
-type QueryValue = string | number | boolean | null | undefined
-
-/**
- * 记忆 API 统一入口。失败原样抛出 ApiError，不包装、不本地重试。
- * 对象 body 由客户端 JSON 序列化，FormData 原样发送。query 仍写在路径里，不走 options.query。
- */
-function requestJson<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
-  return backendApi.request<T>(method, `${API_BASE}${path}`, { body })
-}
-
-function getJson<T>(path: string): Promise<T> { return requestJson<T>('GET', path) }
-function postJson<T>(path: string, body?: unknown): Promise<T> { return requestJson<T>('POST', path, body) }
-function putJson<T>(path: string, body?: unknown): Promise<T> { return requestJson<T>('PUT', path, body) }
-function patchJson<T>(path: string, body?: unknown): Promise<T> { return requestJson<T>('PATCH', path, body) }
-function deleteJson<T>(path: string, body?: unknown): Promise<T> { return requestJson<T>('DELETE', path, body) }
-
-/**
- * 按对象插入顺序用 URLSearchParams 序列化。null / undefined 跳过；空字符串默认保留。
- * 布尔值写成 "true" / "false"。这是 form 编码（空格为 +）。
- * 需要 encodeURIComponent（空格为 %20）的参数不要放进这里。
- */
-function withQuery(
-  path: string,
-  params?: Record<string, QueryValue>,
-  options?: { omitEmptyString?: boolean }
-): string {
-  const search = new URLSearchParams()
-  if (params) {
-    for (const [key, value] of Object.entries(params)) {
-      if (value === undefined || value === null) continue
-      if (options?.omitEmptyString && value === '') continue
-      search.append(key, String(value))
-    }
-  }
-  const query = search.toString()
-  return query ? `${path}?${query}` : path
-}
 
 /** success / items / count? / error? 相同的分页响应。 */
 interface ListPayload<TItem> {
@@ -724,302 +685,391 @@ export interface MemoryImageSearchPayload {
   }>
 }
 
-function postImport(path: string, payload: Record<string, unknown>): Promise<MemoryImportActionPayload> { return postJson(path, payload) }
-function maintainMemory(
-  path: string,
-  payload: { target: string; hours?: number }
-): Promise<MemoryMaintenanceActionPayload> {
-  return postJson(path, payload)
-}
 export async function searchMemoryRecords(options: {
   query?: string; types?: MemoryRecordType[]; limit?: number; includeInactive?: boolean
 } = {}): Promise<MemoryRecordSearchPayload> {
-  return getJson(withQuery('/records/search', {
-    query: options.query ?? '',
-    types: (options.types ?? []).join(','),
-    limit: options.limit ?? 80,
-    include_inactive: options.includeInactive ?? false,
-  }))
+  return backendApi.get(`${API_BASE}/records/search`, {
+    query: {
+      query: options.query ?? '',
+      types: (options.types ?? []).join(','),
+      limit: options.limit ?? 80,
+      include_inactive: options.includeInactive ?? false,
+    },
+  })
 }
 export async function getMemoryRecordContext(
   recordType: MemoryRecordType,
   recordId: string,
   limit: number = 50
 ): Promise<MemoryRecordContextPayload> {
-  return getJson(withQuery(`/records/${encodeURIComponent(recordType)}/${encodeURIComponent(recordId)}`, { limit }))
+  return backendApi.get(
+    `${API_BASE}/records/${encodeURIComponent(recordType)}/${encodeURIComponent(recordId)}`,
+    { query: { limit } }
+  )
 }
-export async function createMemoryFact(payload: MemoryFactWritePayload): Promise<MemoryFactActionPayload> { return postJson('/facts', payload) }
+export async function createMemoryFact(payload: MemoryFactWritePayload): Promise<MemoryFactActionPayload> {
+  return backendApi.post(`${API_BASE}/facts`, { body: payload })
+}
 export async function updateMemoryFact(
   claimId: string,
   payload: MemoryFactWritePayload
 ): Promise<MemoryFactActionPayload> {
-  return patchJson(`/facts/${encodeURIComponent(claimId)}`, {
-    fact_key: payload.fact_key, value_text: payload.value_text, polarity: payload.polarity,
-    cardinality: payload.cardinality, stability: payload.stability, profile_section: payload.profile_section,
-    authority: payload.authority, confidence: payload.confidence, valid_from: payload.valid_from,
-    valid_to: payload.valid_to, reason: payload.reason, updated_by: payload.updated_by,
+  return backendApi.patch(`${API_BASE}/facts/${encodeURIComponent(claimId)}`, {
+    body: {
+      fact_key: payload.fact_key, value_text: payload.value_text, polarity: payload.polarity,
+      cardinality: payload.cardinality, stability: payload.stability, profile_section: payload.profile_section,
+      authority: payload.authority, confidence: payload.confidence, valid_from: payload.valid_from,
+      valid_to: payload.valid_to, reason: payload.reason, updated_by: payload.updated_by,
+    },
   })
 }
 export async function retractMemoryFact(claimId: string, reason: string): Promise<MemoryFactActionPayload> {
-  return postJson(`/facts/${encodeURIComponent(claimId)}/retract`, { reason, requested_by: 'knowledge_base' })
+  return backendApi.post(`${API_BASE}/facts/${encodeURIComponent(claimId)}/retract`, {
+    body: { reason, requested_by: 'knowledge_base' },
+  })
 }
 export async function restoreMemoryFact(claimId: string, reason: string): Promise<MemoryFactActionPayload> {
-  return postJson(`/facts/${encodeURIComponent(claimId)}/restore`, { reason, requested_by: 'knowledge_base' })
+  return backendApi.post(`${API_BASE}/facts/${encodeURIComponent(claimId)}/restore`, {
+    body: { reason, requested_by: 'knowledge_base' },
+  })
 }
-export async function getMemoryGraph(limit: number = 120): Promise<MemoryGraphPayload> { return getJson(withQuery('/graph', { limit })) }
+export async function getMemoryGraph(limit: number = 120): Promise<MemoryGraphPayload> {
+  return backendApi.get(`${API_BASE}/graph`, { query: { limit } })
+}
 export async function getMemoryGraphSearch(query: string, limit: number = 50): Promise<MemoryGraphSearchPayload> {
-  return getJson(withQuery('/graph/search', { query, limit }))
+  return backendApi.get(`${API_BASE}/graph/search`, { query: { query, limit } })
 }
 export async function getMemoryGraphNodeDetail(nodeId: string, options?: {
   relationLimit?: number; paragraphLimit?: number; evidenceNodeLimit?: number
 }): Promise<MemoryGraphNodeDetailPayload> {
-  return getJson(withQuery('/graph/node-detail', {
-    node_id: nodeId,
-    relation_limit: options?.relationLimit ?? 20,
-    paragraph_limit: options?.paragraphLimit ?? 20,
-    evidence_node_limit: options?.evidenceNodeLimit ?? 80,
-  }))
+  return backendApi.get(`${API_BASE}/graph/node-detail`, {
+    query: {
+      node_id: nodeId,
+      relation_limit: options?.relationLimit ?? 20,
+      paragraph_limit: options?.paragraphLimit ?? 20,
+      evidence_node_limit: options?.evidenceNodeLimit ?? 80,
+    },
+  })
 }
 export async function getMemoryGraphEdgeDetail(
   source: string,
   target: string,
   options?: { paragraphLimit?: number; evidenceNodeLimit?: number }
 ): Promise<MemoryGraphEdgeDetailPayload> {
-  return getJson(withQuery('/graph/edge-detail', {
-    source,
-    target,
-    paragraph_limit: options?.paragraphLimit ?? 20,
-    evidence_node_limit: options?.evidenceNodeLimit ?? 80,
-  }))
+  return backendApi.get(`${API_BASE}/graph/edge-detail`, {
+    query: {
+      source,
+      target,
+      paragraph_limit: options?.paragraphLimit ?? 20,
+      evidence_node_limit: options?.evidenceNodeLimit ?? 80,
+    },
+  })
 }
 export async function getMemoryGraphParagraphDetail(
   paragraphHash: string,
   options?: { evidenceNodeLimit?: number }
 ): Promise<MemoryGraphParagraphDetailResponsePayload> {
-  return getJson(withQuery('/graph/paragraph-detail', {
-    paragraph_hash: paragraphHash,
-    evidence_node_limit: options?.evidenceNodeLimit ?? 80,
-  }))
+  return backendApi.get(`${API_BASE}/graph/paragraph-detail`, {
+    query: {
+      paragraph_hash: paragraphHash,
+      evidence_node_limit: options?.evidenceNodeLimit ?? 80,
+    },
+  })
 }
-export async function previewMemoryDelete(payload: MemoryDeleteRequestPayload): Promise<MemoryDeletePreviewPayload> { return postJson('/delete/preview', payload) }
-export async function executeMemoryDelete(payload: MemoryDeleteRequestPayload): Promise<MemoryDeleteExecutePayload> { return postJson('/delete/execute', payload) }
+export async function previewMemoryDelete(payload: MemoryDeleteRequestPayload): Promise<MemoryDeletePreviewPayload> {
+  return backendApi.post(`${API_BASE}/delete/preview`, { body: payload })
+}
+export async function executeMemoryDelete(payload: MemoryDeleteRequestPayload): Promise<MemoryDeleteExecutePayload> {
+  return backendApi.post(`${API_BASE}/delete/execute`, { body: payload })
+}
 export async function restoreMemoryDelete(payload: {
   operation_id: string; mode?: string; selector?: Record<string, unknown> | string
   reason?: string; requested_by?: string
 }): Promise<Record<string, unknown>> {
-  return postJson('/delete/restore', payload)
+  return backendApi.post(`${API_BASE}/delete/restore`, { body: payload })
 }
 export async function getMemoryDeleteOperations(
   limit: number = 20,
   mode: string = ''
 ): Promise<MemoryDeleteOperationListPayload> {
   // trim 只决定是否追加；写入的是未 trim 的原值
-  return getJson(withQuery('/delete/operations', { limit, mode: mode.trim() ? mode : undefined }))
+  return backendApi.get(`${API_BASE}/delete/operations`, {
+    query: { limit, mode: mode.trim() ? mode : undefined },
+  })
 }
 export async function getMemoryDeleteOperation(operationId: string): Promise<MemoryDeleteOperationDetailPayload> {
-  return getJson(`/delete/operations/${encodeURIComponent(operationId)}`)
+  return backendApi.get(`${API_BASE}/delete/operations/${encodeURIComponent(operationId)}`)
 }
 export async function previewMemoryCorrection(
   payload: MemoryCorrectionRequestPayload
 ): Promise<MemoryCorrectionPreviewPayload> {
   const body = { ...payload }
   if (body.limit === undefined) delete body.limit
-  return postJson('/corrections/preview', body)
+  return backendApi.post(`${API_BASE}/corrections/preview`, { body })
 }
 export async function executeMemoryCorrection(
   payload: MemoryCorrectionExecuteRequestPayload
 ): Promise<MemoryCorrectionExecutePayload> {
-  return postJson('/corrections/execute', payload)
+  return backendApi.post(`${API_BASE}/corrections/execute`, { body: payload })
 }
 export async function getMemoryCorrectionPlans(options?: {
   limit?: number; status?: string; scope?: string
 }): Promise<MemoryCorrectionPlanListPayload> {
-  return getJson(withQuery('/corrections/plans', {
-    limit: options?.limit ?? 50,
-    status: options?.status?.trim() || undefined,
-    scope: options?.scope?.trim() || undefined,
-  }))
+  return backendApi.get(`${API_BASE}/corrections/plans`, {
+    query: {
+      limit: options?.limit ?? 50,
+      status: options?.status?.trim() || undefined,
+      scope: options?.scope?.trim() || undefined,
+    },
+  })
 }
 export async function getMemoryCorrectionPlan(planId: string): Promise<MemoryCorrectionPlanDetailPayload> {
-  return getJson(`/corrections/plans/${encodeURIComponent(planId)}`)
+  return backendApi.get(`${API_BASE}/corrections/plans/${encodeURIComponent(planId)}`)
 }
 export async function rollbackMemoryCorrectionPlan(
   planId: string,
   payload: MemoryCorrectionRollbackRequestPayload
 ): Promise<MemoryCorrectionRollbackPayload> {
-  return postJson(`/corrections/plans/${encodeURIComponent(planId)}/rollback`, payload)
+  return backendApi.post(`${API_BASE}/corrections/plans/${encodeURIComponent(planId)}/rollback`, {
+    body: payload,
+  })
 }
 export async function getMemoryFeedbackCorrections(options?: {
   limit?: number; status?: string; rollbackStatus?: string; query?: string
 }): Promise<MemoryFeedbackCorrectionListPayload> {
-  return getJson(withQuery('/feedback-corrections', {
-    limit: options?.limit ?? 50,
-    status: options?.status?.trim() || undefined,
-    rollback_status: options?.rollbackStatus?.trim() || undefined,
-    query: options?.query?.trim() || undefined,
-  }))
+  return backendApi.get(`${API_BASE}/feedback-corrections`, {
+    query: {
+      limit: options?.limit ?? 50,
+      status: options?.status?.trim() || undefined,
+      rollback_status: options?.rollbackStatus?.trim() || undefined,
+      query: options?.query?.trim() || undefined,
+    },
+  })
 }
-export async function getMemoryFeedbackCorrection(taskId: number): Promise<MemoryFeedbackCorrectionDetailPayload> { return getJson(`/feedback-corrections/${taskId}`) }
+export async function getMemoryFeedbackCorrection(taskId: number): Promise<MemoryFeedbackCorrectionDetailPayload> {
+  return backendApi.get(`${API_BASE}/feedback-corrections/${taskId}`)
+}
 export async function rollbackMemoryFeedbackCorrection(
   taskId: number,
   payload: { requested_by?: string; reason?: string }
 ): Promise<MemoryFeedbackCorrectionRollbackPayload> {
-  return postJson(`/feedback-corrections/${taskId}/rollback`, payload)
+  return backendApi.post(`${API_BASE}/feedback-corrections/${taskId}/rollback`, { body: payload })
 }
-export async function getMemorySources(): Promise<MemorySourceListPayload> { return getJson('/sources') }
+export async function getMemorySources(): Promise<MemorySourceListPayload> {
+  return backendApi.get(`${API_BASE}/sources`)
+}
 export async function getMemoryTimeline(options: {
   chatId: string; timeStart?: number; timeEnd?: number; types?: string[]; limit?: number
 }): Promise<MemoryTimelinePayload> {
   const cleanTypes = (options.types ?? []).map((item) => item.trim()).filter(Boolean)
-  return getJson(withQuery('/timeline', {
-    chat_id: options.chatId,
-    limit: options.limit ?? 100,
-    time_start: options.timeStart,
-    time_end: options.timeEnd,
-    types: cleanTypes.length > 0 ? cleanTypes.join(',') : undefined,
-  }))
+  return backendApi.get(`${API_BASE}/timeline`, {
+    query: {
+      chat_id: options.chatId,
+      limit: options.limit ?? 100,
+      time_start: options.timeStart,
+      time_end: options.timeEnd,
+      types: cleanTypes.length > 0 ? cleanTypes.join(',') : undefined,
+    },
+  })
 }
 export async function getMemoryEpisodes(options?: {
   query?: string; limit?: number; source?: string; personId?: string
   platform?: string; userId?: string; timeStart?: number; timeEnd?: number
 }): Promise<MemoryEpisodeListPayload> {
   // 文本筛选项缺省时仍写入空字符串；时间只有 !== undefined 才写入（0 要保留）
-  return getJson(withQuery('/episodes', {
-    query: options?.query ?? '',
-    limit: options?.limit ?? 20,
-    source: options?.source ?? '',
-    person_id: options?.personId ?? '',
-    platform: options?.platform ?? '',
-    user_id: options?.userId ?? '',
-    time_start: options?.timeStart,
-    time_end: options?.timeEnd,
-  }))
+  return backendApi.get(`${API_BASE}/episodes`, {
+    query: {
+      query: options?.query ?? '',
+      limit: options?.limit ?? 20,
+      source: options?.source ?? '',
+      person_id: options?.personId ?? '',
+      platform: options?.platform ?? '',
+      user_id: options?.userId ?? '',
+      time_start: options?.timeStart,
+      time_end: options?.timeEnd,
+    },
+  })
 }
-export async function getMemoryEpisode(episodeId: string): Promise<MemoryEpisodeDetailPayload> { return getJson(`/episodes/${encodeURIComponent(episodeId)}`) }
+export async function getMemoryEpisode(episodeId: string): Promise<MemoryEpisodeDetailPayload> {
+  return backendApi.get(`${API_BASE}/episodes/${encodeURIComponent(episodeId)}`)
+}
 export async function rebuildMemoryEpisodes(payload: {
   source?: string; sources?: string[]; all?: boolean
 }): Promise<MemoryEpisodeActionPayload> {
-  return postJson('/episodes/rebuild', payload)
+  return backendApi.post(`${API_BASE}/episodes/rebuild`, { body: payload })
 }
-export async function getMemoryEpisodeStatus(limit: number = 20): Promise<MemoryEpisodeStatusPayload> { return getJson(withQuery('/episodes/status', { limit })) }
-export async function getMemoryEpisodeMigrationBackfill(): Promise<MemoryEpisodeMigrationBackfillPayload> { return getJson('/episodes/migration-backfill') }
-export async function discardMemoryEpisodeMigrationBackfill(): Promise<MemoryEpisodeMigrationBackfillPayload> { return postJson('/episodes/migration-backfill/discard') }
+export async function getMemoryEpisodeStatus(limit: number = 20): Promise<MemoryEpisodeStatusPayload> {
+  return backendApi.get(`${API_BASE}/episodes/status`, { query: { limit } })
+}
+export async function getMemoryEpisodeMigrationBackfill(): Promise<MemoryEpisodeMigrationBackfillPayload> {
+  return backendApi.get(`${API_BASE}/episodes/migration-backfill`)
+}
+export async function discardMemoryEpisodeMigrationBackfill(): Promise<MemoryEpisodeMigrationBackfillPayload> {
+  return backendApi.post(`${API_BASE}/episodes/migration-backfill/discard`)
+}
 export async function processMemoryEpisodePending(payload: {
   limit?: number; max_retry?: number
 }): Promise<MemoryEpisodeActionPayload> {
-  return postJson('/episodes/process-pending', payload)
+  return backendApi.post(`${API_BASE}/episodes/process-pending`, { body: payload })
 }
-export async function getMemoryProfiles(limit: number = 50): Promise<MemoryProfileListPayload> { return getJson(withQuery('/profiles', { limit })) }
+export async function getMemoryProfiles(limit: number = 50): Promise<MemoryProfileListPayload> {
+  return backendApi.get(`${API_BASE}/profiles`, { query: { limit } })
+}
 export async function searchMemoryProfiles(options: {
   personId?: string; personKeyword?: string; platform?: string; userId?: string; limit?: number
 }): Promise<MemoryProfileListPayload> {
-  return getJson(withQuery('/profiles/search', {
-    person_id: options.personId ?? '',
-    person_keyword: options.personKeyword ?? '',
-    platform: options.platform ?? '',
-    user_id: options.userId ?? '',
-    limit: options.limit ?? 50,
-  }))
+  return backendApi.get(`${API_BASE}/profiles/search`, {
+    query: {
+      person_id: options.personId ?? '',
+      person_keyword: options.personKeyword ?? '',
+      platform: options.platform ?? '',
+      user_id: options.userId ?? '',
+      limit: options.limit ?? 50,
+    },
+  })
 }
 export async function queryMemoryProfile(options: {
   personId?: string; personKeyword?: string; platform?: string; userId?: string
   limit?: number; forceRefresh?: boolean
 }): Promise<MemoryProfileQueryPayload> {
-  return getJson(withQuery('/profiles/query', {
-    person_id: options.personId ?? '',
-    person_keyword: options.personKeyword ?? '',
-    platform: options.platform ?? '',
-    user_id: options.userId ?? '',
-    limit: options.limit ?? 12,
-    force_refresh: options.forceRefresh ? 'true' : 'false',
-  }))
+  return backendApi.get(`${API_BASE}/profiles/query`, {
+    query: {
+      person_id: options.personId ?? '',
+      person_keyword: options.personKeyword ?? '',
+      platform: options.platform ?? '',
+      user_id: options.userId ?? '',
+      limit: options.limit ?? 12,
+      force_refresh: Boolean(options.forceRefresh),
+    },
+  })
 }
 export async function setMemoryProfileOverride(payload: {
   person_id: string; override_text: string; updated_by?: string; source?: string
 }): Promise<MemoryProfileOverridePayload> {
-  return postJson('/profiles/override', payload)
+  return backendApi.post(`${API_BASE}/profiles/override`, { body: payload })
 }
 export async function deleteMemoryProfileOverride(personId: string): Promise<MemoryProfileOverridePayload> {
-  return deleteJson(`/profiles/override/${encodeURIComponent(personId)}`)
+  return backendApi.delete(`${API_BASE}/profiles/override/${encodeURIComponent(personId)}`)
 }
 export async function getMemoryProfileAliases(personId: string): Promise<MemoryProfileAliasesPayload> {
-  return getJson(`/profiles/${encodeURIComponent(personId)}/aliases`)
+  return backendApi.get(`${API_BASE}/profiles/${encodeURIComponent(personId)}/aliases`)
 }
 export async function setMemoryProfileAliases(payload: {
   person_id: string; aliases: string[]; updated_by?: string; source?: string
 }): Promise<MemoryProfileAliasesPayload> {
-  return putJson(`/profiles/${encodeURIComponent(payload.person_id)}/aliases`, {
-    aliases: payload.aliases,
-    updated_by: payload.updated_by,
-    source: payload.source,
+  return backendApi.put(`${API_BASE}/profiles/${encodeURIComponent(payload.person_id)}/aliases`, {
+    body: {
+      aliases: payload.aliases,
+      updated_by: payload.updated_by,
+      source: payload.source,
+    },
   })
 }
 export async function deleteMemoryProfileAliases(personId: string): Promise<MemoryProfileAliasesPayload> {
-  return deleteJson(`/profiles/${encodeURIComponent(personId)}/aliases`)
+  return backendApi.delete(`${API_BASE}/profiles/${encodeURIComponent(personId)}/aliases`)
 }
 export async function getMemoryProfileEvidence(options: {
   personId: string; limit?: number; forceRefresh?: boolean
 }): Promise<MemoryProfileEvidencePayload> {
-  return getJson(withQuery(`/profiles/${encodeURIComponent(options.personId)}/evidence`, {
-    limit: options.limit ?? 12,
-    force_refresh: options.forceRefresh ? 'true' : 'false',
-  }))
+  return backendApi.get(`${API_BASE}/profiles/${encodeURIComponent(options.personId)}/evidence`, {
+    query: {
+      limit: options.limit ?? 12,
+      force_refresh: Boolean(options.forceRefresh),
+    },
+  })
 }
 export async function correctMemoryProfileEvidence(payload: {
   person_id: string; evidence_type: string; hash: string; requested_by?: string
   reason?: string; refresh?: boolean; limit?: number
 }): Promise<MemoryProfileEvidenceCorrectPayload> {
-  return postJson(`/profiles/${encodeURIComponent(payload.person_id)}/evidence/correct`, {
-    evidence_type: payload.evidence_type, hash: payload.hash,
-    requested_by: payload.requested_by ?? 'knowledge_base',
-    reason: payload.reason ?? 'profile_evidence_correction',
-    refresh: payload.refresh ?? true, limit: payload.limit ?? 12,
+  return backendApi.post(
+    `${API_BASE}/profiles/${encodeURIComponent(payload.person_id)}/evidence/correct`,
+    {
+      body: {
+        evidence_type: payload.evidence_type, hash: payload.hash,
+        requested_by: payload.requested_by ?? 'knowledge_base',
+        reason: payload.reason ?? 'profile_evidence_correction',
+        refresh: payload.refresh ?? true, limit: payload.limit ?? 12,
+      },
+    }
+  )
+}
+export async function getMemoryRecycleBin(limit: number = 50): Promise<MemoryRecycleBinPayload> {
+  return backendApi.get(`${API_BASE}/maintenance/recycle-bin`, { query: { limit } })
+}
+export async function restoreMaintainedMemory(target: string): Promise<MemoryMaintenanceActionPayload> {
+  return backendApi.post(`${API_BASE}/maintenance/restore`, { body: { target } })
+}
+export async function reinforceMemory(target: string): Promise<MemoryMaintenanceActionPayload> {
+  return backendApi.post(`${API_BASE}/maintenance/reinforce`, { body: { target } })
+}
+export async function freezeMemory(target: string): Promise<MemoryMaintenanceActionPayload> {
+  return backendApi.post(`${API_BASE}/maintenance/freeze`, { body: { target } })
+}
+export async function protectMemory(target: string, hours?: number): Promise<MemoryMaintenanceActionPayload> {
+  return backendApi.post(`${API_BASE}/maintenance/protect`, {
+    body: hours === undefined ? { target } : { target, hours },
   })
 }
-export async function getMemoryRecycleBin(limit: number = 50): Promise<MemoryRecycleBinPayload> { return getJson(withQuery('/maintenance/recycle-bin', { limit })) }
-export async function restoreMaintainedMemory(target: string): Promise<MemoryMaintenanceActionPayload> { return maintainMemory('/maintenance/restore', { target }) }
-export async function reinforceMemory(target: string): Promise<MemoryMaintenanceActionPayload> { return maintainMemory('/maintenance/reinforce', { target }) }
-export async function freezeMemory(target: string): Promise<MemoryMaintenanceActionPayload> { return maintainMemory('/maintenance/freeze', { target }) }
-export async function protectMemory(target: string, hours?: number): Promise<MemoryMaintenanceActionPayload> {
-  return maintainMemory('/maintenance/protect', hours === undefined ? { target } : { target, hours })
+export async function getMemoryRuntimeConfig(): Promise<MemoryRuntimeConfigPayload> {
+  return backendApi.get(`${API_BASE}/runtime/config`)
 }
-export async function getMemoryRuntimeConfig(): Promise<MemoryRuntimeConfigPayload> { return getJson('/runtime/config') }
-export async function getMemoryVectorSpaces(): Promise<VectorSpaceList> { return getJson('/runtime/vectors/spaces') }
+export async function getMemoryVectorSpaces(): Promise<VectorSpaceList> {
+  return backendApi.get(`${API_BASE}/runtime/vectors/spaces`)
+}
 export async function deleteMemoryVectorSpace(spaceId: string): Promise<{ success: boolean }> {
-  return deleteJson(`/runtime/vectors/spaces/${encodeURIComponent(spaceId)}`)
+  return backendApi.delete(`${API_BASE}/runtime/vectors/spaces/${encodeURIComponent(spaceId)}`)
 }
-export async function refreshMemoryRuntimeSelfCheck(): Promise<MemoryRuntimeSelfCheckPayload> { return postJson('/runtime/self-check/refresh') }
+export async function refreshMemoryRuntimeSelfCheck(): Promise<MemoryRuntimeSelfCheckPayload> {
+  return backendApi.post(`${API_BASE}/runtime/self-check/refresh`)
+}
 export async function rebuildMemoryRuntimeVectors(payload: {
   dry_run?: boolean; batch_size?: number; include_relations?: boolean | null
 } = {}): Promise<MemoryVectorRebuildPayload> {
-  return postJson('/runtime/vectors/rebuild', payload)
+  return backendApi.post(`${API_BASE}/runtime/vectors/rebuild`, { body: payload })
 }
-export async function getMemoryConfigSchema(): Promise<MemoryConfigSchemaPayload> { return getJson('/config/schema') }
-export async function getMemoryConfig(): Promise<MemoryConfigPayload> { return getJson('/config') }
+export async function getMemoryConfigSchema(): Promise<MemoryConfigSchemaPayload> {
+  return backendApi.get(`${API_BASE}/config/schema`)
+}
+export async function getMemoryConfig(): Promise<MemoryConfigPayload> {
+  return backendApi.get(`${API_BASE}/config`)
+}
 export async function updateMemoryConfig(config: Record<string, unknown>): Promise<{ success: boolean; message?: string }> {
-  return putJson('/config', { config })
+  return backendApi.put(`${API_BASE}/config`, { body: { config } })
 }
-export async function getMemoryConfigRaw(): Promise<MemoryRawConfigPayload> { return getJson('/config/raw') }
+export async function getMemoryConfigRaw(): Promise<MemoryRawConfigPayload> {
+  return backendApi.get(`${API_BASE}/config/raw`)
+}
 export async function updateMemoryConfigRaw(config: string): Promise<{ success: boolean; message?: string }> {
-  return putJson('/config/raw', { config })
+  return backendApi.put(`${API_BASE}/config/raw`, { body: { config } })
 }
-export async function getMemoryImportGuide(): Promise<MemoryImportGuidePayload> { return getJson('/import/guide') }
-export async function getMemoryImportSettings(): Promise<MemoryImportSettingsPayload> { return getJson('/import/settings') }
-export async function getMemoryImportPathAliases(): Promise<MemoryImportPathAliasesPayload> { return getJson('/import/path-aliases') }
-export async function getMemoryImportChatTargets(): Promise<MemoryImportChatTargetsPayload> { return getJson('/import/chat-targets') }
+export async function getMemoryImportGuide(): Promise<MemoryImportGuidePayload> {
+  return backendApi.get(`${API_BASE}/import/guide`)
+}
+export async function getMemoryImportSettings(): Promise<MemoryImportSettingsPayload> {
+  return backendApi.get(`${API_BASE}/import/settings`)
+}
+export async function getMemoryImportPathAliases(): Promise<MemoryImportPathAliasesPayload> {
+  return backendApi.get(`${API_BASE}/import/path-aliases`)
+}
+export async function getMemoryImportChatTargets(): Promise<MemoryImportChatTargetsPayload> {
+  return backendApi.get(`${API_BASE}/import/chat-targets`)
+}
 export async function resolveMemoryImportPath(payload: {
   alias: string; relative_path?: string; must_exist?: boolean
 }): Promise<MemoryImportResolvePathPayload> {
-  return postJson('/import/resolve-path', payload)
+  return backendApi.post(`${API_BASE}/import/resolve-path`, { body: payload })
 }
-export async function getMemoryImportTasks(limit: number = 20): Promise<MemoryImportTaskListPayload> { return getJson(withQuery('/import/tasks', { limit })) }
+export async function getMemoryImportTasks(limit: number = 20): Promise<MemoryImportTaskListPayload> {
+  return backendApi.get(`${API_BASE}/import/tasks`, { query: { limit } })
+}
 export async function getMemoryImportTask(
   taskId: string,
   includeChunks: boolean = false
 ): Promise<MemoryImportTaskDetailPayload> {
-  return getJson(withQuery(`/import/tasks/${encodeURIComponent(taskId)}`, {
-    include_chunks: includeChunks ? 'true' : 'false',
-  }))
+  return backendApi.get(`${API_BASE}/import/tasks/${encodeURIComponent(taskId)}`, {
+    query: { include_chunks: includeChunks },
+  })
 }
 export async function getMemoryImportTaskChunks(
   taskId: string,
@@ -1027,10 +1077,10 @@ export async function getMemoryImportTaskChunks(
   offset: number = 0,
   limit: number = 50
 ): Promise<MemoryImportChunkListPayload> {
-  return getJson(withQuery(`/import/tasks/${encodeURIComponent(taskId)}/chunks/${encodeURIComponent(fileId)}`, {
-    offset,
-    limit,
-  }))
+  return backendApi.get(
+    `${API_BASE}/import/tasks/${encodeURIComponent(taskId)}/chunks/${encodeURIComponent(fileId)}`,
+    { query: { offset, limit } }
+  )
 }
 export async function createMemoryUploadImport(
   files: File[],
@@ -1041,39 +1091,47 @@ export async function createMemoryUploadImport(
     formData.append('files', file)
   })
   formData.append('payload_json', JSON.stringify(payload))
-  return postJson('/import/upload', formData)
+  return backendApi.post(`${API_BASE}/import/upload`, { body: formData })
 }
-export async function createMemoryPasteImport(payload: Record<string, unknown>): Promise<MemoryImportActionPayload> { return postImport('/import/paste', payload) }
-export async function createMemoryRawScanImport(payload: Record<string, unknown>): Promise<MemoryImportActionPayload> { return postImport('/import/raw-scan', payload) }
+export async function createMemoryPasteImport(payload: Record<string, unknown>): Promise<MemoryImportActionPayload> {
+  return backendApi.post(`${API_BASE}/import/paste`, { body: payload })
+}
+export async function createMemoryRawScanImport(payload: Record<string, unknown>): Promise<MemoryImportActionPayload> {
+  return backendApi.post(`${API_BASE}/import/raw-scan`, { body: payload })
+}
 export async function createMemoryLpmmOpenieImport(payload: Record<string, unknown>): Promise<MemoryImportActionPayload> {
-  return postImport('/import/lpmm-openie', payload)
+  return backendApi.post(`${API_BASE}/import/lpmm-openie`, { body: payload })
 }
 export async function createMemoryLpmmConvertImport(payload: Record<string, unknown>): Promise<MemoryImportActionPayload> {
-  return postImport('/import/lpmm-convert', payload)
+  return backendApi.post(`${API_BASE}/import/lpmm-convert`, { body: payload })
 }
 export async function createMemoryTemporalBackfillImport(
   payload: Record<string, unknown>
 ): Promise<MemoryImportActionPayload> {
-  return postImport('/import/temporal-backfill', payload)
+  return backendApi.post(`${API_BASE}/import/temporal-backfill`, { body: payload })
 }
 export async function createMemoryMaibotMigrationImport(
   payload: Record<string, unknown>
 ): Promise<MemoryImportActionPayload> {
-  return postImport('/import/maibot-migration', payload)
+  return backendApi.post(`${API_BASE}/import/maibot-migration`, { body: payload })
 }
-export async function cancelMemoryImportTask(taskId: string): Promise<MemoryImportActionPayload> { return postJson(`/import/tasks/${encodeURIComponent(taskId)}/cancel`) }
+export async function cancelMemoryImportTask(taskId: string): Promise<MemoryImportActionPayload> {
+  return backendApi.post(`${API_BASE}/import/tasks/${encodeURIComponent(taskId)}/cancel`)
+}
 export async function retryMemoryImportTask(
   taskId: string,
   payload: { overrides?: Record<string, unknown> } = {}
 ): Promise<MemoryImportActionPayload> {
-  return postJson(`/import/tasks/${encodeURIComponent(taskId)}/retry`, payload)
+  return backendApi.post(`${API_BASE}/import/tasks/${encodeURIComponent(taskId)}/retry`, {
+    body: payload,
+  })
 }
 export async function exportMemoryBundle(payload: {
   preview?: boolean; include_image_related?: boolean; content_level: MemoryBundleContentLevel
   selector: Record<string, unknown>; include_vectors?: boolean
   package: { id?: string; version: string; name: string; description?: string; author?: string }
 }): Promise<MemoryBundleExportPayload> {
-  return postJson('/bundles/export', payload)
+  return backendApi.post(`${API_BASE}/bundles/export`, { body: payload })
 }
 export async function importMemoryBundle(
   file: File,
@@ -1082,26 +1140,32 @@ export async function importMemoryBundle(
   const formData = new FormData()
   formData.append('file', file)
   formData.append('payload_json', JSON.stringify(payload))
-  return postJson('/bundles/import', formData)
+  return backendApi.post(`${API_BASE}/bundles/import`, { body: formData })
 }
-export async function getMemoryBundles(limit: number = 50): Promise<MemoryBundleListPayload> { return getJson(withQuery('/bundles', { limit })) }
+export async function getMemoryBundles(limit: number = 50): Promise<MemoryBundleListPayload> {
+  return backendApi.get(`${API_BASE}/bundles`, { query: { limit } })
+}
 export async function uninstallMemoryBundle(installationId: string): Promise<MemoryBundleUninstallPayload> {
-  return deleteJson(`/bundles/${encodeURIComponent(installationId)}`)
+  return backendApi.delete(`${API_BASE}/bundles/${encodeURIComponent(installationId)}`)
 }
 export async function downloadMemoryBundle(fileName: string): Promise<Blob> {
-  return backendApi.request<Blob>('GET', `${API_BASE}/bundles/download/${encodeURIComponent(fileName)}`, {
+  return backendApi.get<Blob>(`${API_BASE}/bundles/download/${encodeURIComponent(fileName)}`, {
     parse: 'blob',
   })
 }
-export async function getMemoryTuningProfile(): Promise<MemoryTuningProfilePayload> { return getJson('/retrieval_tuning/profile') }
-export async function getMemoryTuningTasks(limit: number = 20): Promise<MemoryTaskListPayload> { return getJson(withQuery('/retrieval_tuning/tasks', { limit })) }
+export async function getMemoryTuningProfile(): Promise<MemoryTuningProfilePayload> {
+  return backendApi.get(`${API_BASE}/retrieval_tuning/profile`)
+}
+export async function getMemoryTuningTasks(limit: number = 20): Promise<MemoryTaskListPayload> {
+  return backendApi.get(`${API_BASE}/retrieval_tuning/tasks`, { query: { limit } })
+}
 export async function createMemoryTuningTask(payload: Record<string, unknown>): Promise<{
   success: boolean
   task?: MemoryTaskPayload
   error?: string
   message?: string
 }> {
-  return postJson('/retrieval_tuning/tasks', payload)
+  return backendApi.post(`${API_BASE}/retrieval_tuning/tasks`, { body: payload })
 }
 export async function applyBestMemoryTuningProfile(
   taskId: string,
@@ -1114,32 +1178,46 @@ export async function applyBestMemoryTuningProfile(
   runtime_rebuilt?: boolean
   validation_passed?: boolean
 }> {
-  return postJson(`/retrieval_tuning/tasks/${encodeURIComponent(taskId)}/apply-best`, payload)
+  return backendApi.post(
+    `${API_BASE}/retrieval_tuning/tasks/${encodeURIComponent(taskId)}/apply-best`,
+    { body: payload }
+  )
 }
 export async function getMemoryTuningReport(
   taskId: string,
   format: 'md' | 'json' = 'md'
 ): Promise<{ success: boolean; content: string; path: string; error?: string }> {
-  return getJson(withQuery(`/retrieval_tuning/tasks/${encodeURIComponent(taskId)}/report`, { format }))
+  return backendApi.get(`${API_BASE}/retrieval_tuning/tasks/${encodeURIComponent(taskId)}/report`, {
+    query: { format },
+  })
 }
-export async function getMemoryImageStatus(): Promise<MemoryImageStatusPayload> { return getJson('/images/status') }
+export async function getMemoryImageStatus(): Promise<MemoryImageStatusPayload> {
+  return backendApi.get(`${API_BASE}/images/status`)
+}
 export async function getMemoryImages(
   limit: number = 50,
   offset: number = 0,
   chatId: string = ''
 ): Promise<MemoryImageListPayload> {
-  const path = withQuery('/images', { limit, offset })
-  // chat_id 继续 encodeURIComponent，空格是 %20，不是 URLSearchParams 的 +
-  return getJson(chatId ? `${path}&chat_id=${encodeURIComponent(chatId)}` : path)
+  return backendApi.get(`${API_BASE}/images`, {
+    query: { limit, offset, chat_id: chatId || undefined },
+  })
 }
 export async function getMemoryImageChats(): Promise<MemoryImageChatSummaryPayload[]> {
-  const result = await getJson<{ success?: boolean; items?: MemoryImageChatSummaryPayload[] }>('/images/chats')
+  const result = await backendApi.get<{
+    success?: boolean
+    items?: MemoryImageChatSummaryPayload[]
+  }>(`${API_BASE}/images/chats`)
   return result.items ?? []
 }
-export async function getMemoryImage(assetId: string): Promise<MemoryImageDetailPayload> { return getJson(`/images/${encodeURIComponent(assetId)}`) }
-export function getMemoryImageContentUrl(assetId: string): string { return scopeBotResourcePath(`${API_BASE}/images/${encodeURIComponent(assetId)}/content`) }
+export async function getMemoryImage(assetId: string): Promise<MemoryImageDetailPayload> {
+  return backendApi.get(`${API_BASE}/images/${encodeURIComponent(assetId)}`)
+}
+export function getMemoryImageContentUrl(assetId: string): string {
+  return scopeBotResourcePath(`${API_BASE}/images/${encodeURIComponent(assetId)}/content`)
+}
 export async function reindexMemoryImages(): Promise<MemoryImageStatusPayload & { claimed?: number; processed?: number }> {
-  return postJson('/images/reindex')
+  return backendApi.post(`${API_BASE}/images/reindex`)
 }
 export async function backfillMemoryImages(
   limit: number = 500,
@@ -1148,60 +1226,66 @@ export async function backfillMemoryImages(
   upperId?: number
 ): Promise<MemoryImageBackfillPayload> {
   // 旧条件是 truthy：0 不写入；preview 始终在最后
-  return postJson(withQuery('/images/backfill', {
-    limit,
-    before_id: beforeId || undefined,
-    upper_id: upperId || undefined,
-    preview,
-  }))
+  return backendApi.post(`${API_BASE}/images/backfill`, {
+    query: {
+      limit,
+      before_id: beforeId || undefined,
+      upper_id: upperId || undefined,
+      preview,
+    },
+  })
 }
 export async function inspectMemoryBundle(file: File): Promise<MemoryBundlePreviewPayload> {
   const formData = new FormData()
   formData.append('file', file)
   formData.append('preview', 'true')
-  return postJson('/bundles/import', formData)
+  return backendApi.post(`${API_BASE}/bundles/import`, { body: formData })
 }
 export async function getImageWritebackJobs(offset = 0): Promise<{
   success: boolean
   items: ImageWritebackJob[]
   total: number
 }> {
-  return getJson(withQuery('/image-writeback-jobs', { limit: 25, offset, status: 'failed' }))
+  return backendApi.get(`${API_BASE}/image-writeback-jobs`, {
+    query: { limit: 25, offset, status: 'failed' },
+  })
 }
 export async function retryImageWritebackJobs(): Promise<{ success: boolean; count: number }> {
-  return postJson('/image-writeback-jobs/retry')
+  return backendApi.post(`${API_BASE}/image-writeback-jobs/retry`)
 }
 export async function getMemoryImageJobs(status = '', offset = 0): Promise<{
   success: boolean
   items: MemoryImageJobPayload[]
   total: number
 }> {
-  const path = withQuery('/image-jobs', { limit: 25, offset })
-  // status 始终保留，空串也是 status=；编码用 encodeURIComponent
-  return getJson(`${path}&status=${encodeURIComponent(status)}`)
+  return backendApi.get(`${API_BASE}/image-jobs`, {
+    query: { limit: 25, offset, status },
+  })
 }
 export async function retryMemoryImageJobs(): Promise<{ success: boolean; count: number }> {
-  return postJson('/image-jobs/retry')
+  return backendApi.post(`${API_BASE}/image-jobs/retry`)
 }
 export async function searchMemoryImages(assetId: string, threshold: number): Promise<MemoryImageSearchPayload> {
-  return postJson(withQuery(`/images/${encodeURIComponent(assetId)}/search`, { threshold }))
+  return backendApi.post(`${API_BASE}/images/${encodeURIComponent(assetId)}/search`, {
+    query: { threshold },
+  })
 }
 export async function deleteMemoryImageOccurrence(occurrenceId: string): Promise<{
   success: boolean
   asset_released?: boolean
   error?: string
 }> {
-  return deleteJson(`/images/occurrences/${encodeURIComponent(occurrenceId)}`)
+  return backendApi.delete(`${API_BASE}/images/occurrences/${encodeURIComponent(occurrenceId)}`)
 }
 export async function saveMemoryImageObservation(payload: {
   occurrence_id: string; text: string; confirm_status?: string; supersedes_id?: string
 }): Promise<{ success: boolean; observation?: MemoryImageObservationPayload; error?: string }> {
-  return postJson('/images/observations', payload)
+  return backendApi.post(`${API_BASE}/images/observations`, { body: payload })
 }
 export async function deleteMemoryImageLink(linkId: string): Promise<{
   success: boolean
   invalidated?: number
   error?: string
 }> {
-  return deleteJson(`/images/links/${encodeURIComponent(linkId)}`)
+  return backendApi.delete(`${API_BASE}/images/links/${encodeURIComponent(linkId)}`)
 }

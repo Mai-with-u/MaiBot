@@ -16,8 +16,6 @@ const wsMocks = vi.hoisted(() => ({
   call: vi.fn(),
   getStatus: vi.fn(() => 'connected' as ConnectionStatus),
   onConnectionChange: vi.fn(),
-  onStatusChange: vi.fn(),
-  restart: vi.fn(),
 }))
 
 vi.mock('../unified-ws', () => ({
@@ -70,10 +68,8 @@ describe('chatWsClient', () => {
       }
       return vi.fn()
     })
-    wsMocks.onStatusChange.mockImplementation(() => vi.fn())
     wsMocks.call.mockResolvedValue({})
     wsMocks.getStatus.mockReturnValue('connected')
-    wsMocks.restart.mockResolvedValue(undefined)
   })
 
   afterEach(() => {
@@ -445,17 +441,12 @@ describe('chatWsClient', () => {
     expect(wsMocks.call).not.toHaveBeenCalled()
   })
 
-  it('onConnectionChange / onStatusChange / restart 直接转发给统一连接层', async () => {
+  it('onConnectionChange 直接转发给统一连接层', async () => {
     const client = await loadClient()
     const connectionCb = vi.fn()
-    const statusCb = vi.fn()
 
     client.onConnectionChange(connectionCb)
-    client.onStatusChange(statusCb)
-    await client.restart()
 
     expect(wsMocks.onConnectionChange).toHaveBeenCalledWith(connectionCb)
-    expect(wsMocks.onStatusChange).toHaveBeenCalledWith(statusCb)
-    expect(wsMocks.restart).toHaveBeenCalledTimes(1)
   })
 })

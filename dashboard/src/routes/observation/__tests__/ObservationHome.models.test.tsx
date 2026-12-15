@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import i18n from '@/i18n'
 import { backendApi } from '@/lib/http'
+import { RestartProvider } from '@/lib/restart-context'
 
 import { ObservationHome } from '../ObservationHome'
 
@@ -68,9 +69,11 @@ function renderHome() {
   })
   return render(
     <QueryClientProvider client={client}>
-      <TooltipProvider>
-        <ObservationHome />
-      </TooltipProvider>
+      <RestartProvider>
+        <TooltipProvider>
+          <ObservationHome />
+        </TooltipProvider>
+      </RestartProvider>
     </QueryClientProvider>
   )
 }

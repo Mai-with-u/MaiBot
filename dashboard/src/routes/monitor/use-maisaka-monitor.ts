@@ -8,8 +8,10 @@ import { useSyncExternalStore } from 'react'
 import type {
   MaisakaMonitorEvent,
   MaisakaToolCall,
+  MessageUpdatedEvent,
   MonitorHistoryPage,
   SessionsSnapshotEvent,
+  StageStatusEvent,
   SubagentHistoryEvent,
   SubagentFinishedEvent,
   SubagentRoundEvent,
@@ -117,8 +119,25 @@ export interface SubagentTaskInfo {
 /** 每个会话保留的子代理任务数量上限 */
 const MAX_SUBAGENT_TASKS_PER_SESSION = 50
 
-/** 前端内存中最多恢复/展示的时间线条目数，避免一次渲染过多节点。 */
+/** 前端内存中单个聊天流最多恢复/展示的时间线条目数，避免一次渲染过多节点。 */
 const MAX_TIMELINE_ENTRIES = 3000
+/** 延迟退订窗口：避免 React StrictMode 快速卸载重挂载触发重复退订和重拉快照。 */
+const MONITOR_DEFERRED_UNSUB_MS = 200
+
+type SessionMonitorEvent = Exclude<
+  MaisakaMonitorEvent,
+  { type: 'replay.started' | 'sessions.snapshot' | 'subagent.history' | 'stage.snapshot' }
+>
+
+interface SessionMetadataFields {
+  session_id?: string
+  focus_session_ids?: string[]
+  session_name?: string
+  is_group_chat?: boolean
+  group_id?: string | null
+  user_id?: string | null
+  platform?: string
+}
 
 function resolveSessionDisplayName({
   fallbackName,
@@ -152,7 +171,6 @@ function resolveSessionDisplayName({
 }
 
 let entryCounter = 0
-let cachedTimeline: TimelineEntry[] = []
 const emptyTimeline: TimelineEntry[] = []
 const timelinesBySession = new Map<string, TimelineEntry[]>()
 const entriesById = new Map<string, TimelineEntry>()
@@ -167,7 +185,10 @@ let cachedSelectedSession: string | null = null
 /** 各聊天流已计入 eventCount 的最大事件号；翻页加载的旧事件不重复计数 */
 const countedEventIds = new Map<string, number>()
 /** 目标消息尚未加载时暂存的 message.updated，等该消息随历史页到达后再应用 */
-const orphanMessageUpdates = new Map<string, MaisakaMonitorEvent>()
+const orphanMessageUpdates = new Map<
+  string,
+  Extract<MaisakaMonitorEvent, { type: 'message.updated' }>
+>()
 const MAX_ORPHAN_MESSAGE_UPDATES = 500
 /** 各聊天流按事件号升序保存的子代理相关事件，乱序到达时据此重建任务状态 */
 const subagentLogs = new Map<string, MaisakaMonitorEvent[]>()
@@ -189,17 +210,18 @@ let maxObservedEventId = 0
 /** 用户清空时间线时的最大事件号，此前的事件不再通过历史加载恢复 */
 let clearedThroughEventId = 0
 let cachedConnected = false
-let activeConsumerCount = 0
+let monitorTransportConnected = false
 let monitorSubscriptionStarted = false
 let monitorSubscriptionPromise: Promise<void> | null = null
 let monitorUnsubscribe: (() => Promise<void>) | null = null
 let monitorConnectionUnsubscribe: (() => void) | null = null
+let monitorDeferredUnsubTimer: ReturnType<typeof setTimeout> | null = null
 let monitorInitialSyncPending = false
 const storeListeners = new Set<() => void>()
 let notificationPending = false
-let pendingReplayEvents: MaisakaMonitorEvent[] = []
+let pendingReplayEvents: SessionMonitorEvent[] = []
 
-function toStageStatusInfo(raw: Record<string, unknown>): StageStatusInfo | null {
+function toStageStatusInfo(raw: Partial<StageStatusEvent>): StageStatusInfo | null {
   const sessionId = typeof raw.session_id === 'string' ? raw.session_id : ''
   if (!sessionId) {
     return null
@@ -231,13 +253,11 @@ let sessionsDirty = false
 let stageStatusesDirty = false
 let latestMessagesDirty = false
 let llmNoticesDirty = false
-let timelineDirty = false
 let selectedSessionDirty = false
 const dirtySessionTimelines = new Set<string>()
 const dirtySubagentSessions = new Set<string>()
 const publishedSessionTimelines = new Map<string, TimelineEntry[]>()
 const publishedSubagentTasks = new Map<string, SubagentTaskInfo[]>()
-let allTimelineSnapshot: TimelineEntry[] = emptyTimeline
 let subagentTasksHookSnapshot: SubagentTaskInfo[] = emptySubagentTasks
 
 function filterInPlace<T>(items: T[], keep: (item: T) => boolean) {
@@ -246,11 +266,6 @@ function filterInPlace<T>(items: T[], keep: (item: T) => boolean) {
     if (keep(item)) items[writeIndex++] = item
   }
   items.length = writeIndex
-}
-
-function ensureMutableTimeline() {
-  if (cachedTimeline === allTimelineSnapshot) cachedTimeline = cachedTimeline.slice()
-  return cachedTimeline
 }
 
 function ensureMutableSessionTimeline(sessionId: string) {
@@ -318,7 +333,6 @@ function clearLlmNotices() {
 }
 
 function markTimelineDirty(sessionId: string) {
-  timelineDirty = true
   dirtySessionTimelines.add(sessionId)
 }
 
@@ -337,41 +351,31 @@ function notifyStoreListeners() {
 }
 
 function shouldKeepMonitorActive() {
-  return activeConsumerCount > 0
+  return storeListeners.size > 0
 }
 
 function appendTimelineEntry(entry: TimelineEntry) {
-  const appendedAtEnd = insertTimelineEntry(ensureMutableTimeline(), entry)
-  insertTimelineEntry(ensureMutableSessionTimeline(entry.sessionId), entry)
+  const appendedAtEnd = insertTimelineEntry(ensureMutableSessionTimeline(entry.sessionId), entry)
   indexTimelineEntry(entry)
   markTimelineDirty(entry.sessionId)
   // 实时追加时丢掉最旧的头部；前插历史时丢掉远离视口的最新尾部。
-  trimTimelineToCap(!appendedAtEnd)
+  trimSessionTimelineToCap(entry.sessionId, !appendedAtEnd)
 }
 
-/** 合并后严格裁到上限。丢掉头部时，被裁掉的旧条目仍可再次向上翻页取回。 */
-function trimTimelineToCap(dropTail: boolean) {
-  const overflow = cachedTimeline.length - MAX_TIMELINE_ENTRIES
+/** 合并后严格裁到单会话上限。丢掉头部时，被裁掉的旧条目仍可再次向上翻页取回。 */
+function trimSessionTimelineToCap(sessionId: string, dropTail: boolean) {
+  const sessionTimeline = timelinesBySession.get(sessionId)
+  if (!sessionTimeline) return
+  const overflow = sessionTimeline.length - MAX_TIMELINE_ENTRIES
   if (overflow <= 0) return
   const removed = dropTail
-    ? cachedTimeline.splice(cachedTimeline.length - overflow, overflow)
-    : cachedTimeline.splice(0, overflow)
-  detachRemovedEntries(removed, !dropTail)
-}
-
-function detachRemovedEntries(removed: TimelineEntry[], reopenHistory: boolean) {
-  if (removed.length === 0) return
-  const bySession = new Map<string, Set<TimelineEntry>>()
+    ? sessionTimeline.splice(sessionTimeline.length - overflow, overflow)
+    : sessionTimeline.splice(0, overflow)
   for (const entry of removed) {
-    const bucket = bySession.get(entry.sessionId) ?? new Set<TimelineEntry>()
-    bucket.add(entry)
-    bySession.set(entry.sessionId, bucket)
     forgetTimelineEntry(entry)
   }
-  for (const [sessionId, bucket] of bySession) {
-    filterInPlace(ensureMutableSessionTimeline(sessionId), (item) => !bucket.has(item))
-    markTimelineDirty(sessionId)
-    if (!reopenHistory) continue
+  markTimelineDirty(sessionId)
+  if (!dropTail) {
     const state = historyStates.get(sessionId)
     if (state && !state.loading && !state.hasMore) {
       historyStates.set(sessionId, { ...state, hasMore: true })
@@ -394,7 +398,6 @@ function removeTimelineEntries(sessionId: string, shouldRemove: (entry: Timeline
   const removed = sessionTimeline.filter(shouldRemove)
   if (removed.length === 0) return
   const removedSet = new Set(removed)
-  filterInPlace(ensureMutableTimeline(), (item) => !removedSet.has(item))
   filterInPlace(ensureMutableSessionTimeline(sessionId), (item) => !removedSet.has(item))
   for (const entry of removed) forgetTimelineEntry(entry)
   markTimelineDirty(sessionId)
@@ -423,13 +426,16 @@ function isMessageEntry(entry: TimelineEntry) {
 }
 
 function getEntryLookupKey(entry: TimelineEntry): string | null {
-  const data = entry.data as unknown as Record<string, unknown>
-  if (isMessageEntry(entry)) return JSON.stringify([entry.sessionId, data.message_id])
-  if (entry.type === 'flow.step' && data.step === 'context.trimmed') {
+  const data = entry.data
+  if (isMessageEntry(entry) && 'message_id' in data) {
+    return JSON.stringify([entry.sessionId, data.message_id])
+  }
+  if (entry.type === 'flow.step' && 'step' in data && data.step === 'context.trimmed') {
     return JSON.stringify([entry.sessionId, data.run_id, data.cycle_id, 'context.trimmed'])
   }
   if (
     (entry.type === 'planner.progress' || entry.type === 'planner.finalized') &&
+    'run_id' in data &&
     typeof data.run_id === 'string' &&
     data.run_id.length > 0
   ) {
@@ -452,9 +458,6 @@ function indexTimelineEntry(entry: TimelineEntry) {
 
 /** 只替换所属会话的数组，其他会话保留引用，详情订阅不会被无关更新唤醒。 */
 function replaceTimelineEntry(existing: TimelineEntry, updated: TimelineEntry) {
-  const timeline = ensureMutableTimeline()
-  const timelineIndex = timeline.indexOf(existing)
-  if (timelineIndex >= 0) timeline[timelineIndex] = updated
   const sessionTimeline = ensureMutableSessionTimeline(existing.sessionId)
   const sessionIndex = sessionTimeline.indexOf(existing)
   if (sessionIndex >= 0) sessionTimeline[sessionIndex] = updated
@@ -485,8 +488,8 @@ function compareTimelineEntries(a: TimelineEntry, b: TimelineEntry) {
   return getTimelineEntrySequence(a) - getTimelineEntrySequence(b)
 }
 
-function getMonitorEventId(dataRecord: Record<string, unknown>) {
-  const eventId = dataRecord.event_id
+function getMonitorEventId(data: { event_id?: unknown }) {
+  const eventId = data.event_id
   if (typeof eventId === 'number' && Number.isFinite(eventId) && eventId > 0) {
     return Math.floor(eventId)
   }
@@ -506,28 +509,26 @@ function shouldCountEvent(sessionId: string, eventId: number | null) {
 }
 
 function updateSessionInfo(
-  event: { type: MaisakaMonitorEvent['type']; data: unknown },
+  eventType: MaisakaMonitorEvent['type'],
+  data: SessionMetadataFields,
   sessionId: string,
   timestamp: number,
   countEvent: boolean
 ) {
   const increment = countEvent ? 1 : 0
-  const dataRecord = event.data as unknown as Record<string, unknown>
-  const isGroupChat =
-    typeof dataRecord.is_group_chat === 'boolean' ? dataRecord.is_group_chat : undefined
-  const groupId = typeof dataRecord.group_id === 'string' ? dataRecord.group_id : null
-  const userId = typeof dataRecord.user_id === 'string' ? dataRecord.user_id : null
-  const platform = typeof dataRecord.platform === 'string' ? dataRecord.platform : undefined
-  const sessionName =
-    typeof dataRecord.session_name === 'string' ? dataRecord.session_name : undefined
+  const isGroupChat = typeof data.is_group_chat === 'boolean' ? data.is_group_chat : undefined
+  const groupId = typeof data.group_id === 'string' ? data.group_id : null
+  const userId = typeof data.user_id === 'string' ? data.user_id : null
+  const platform = typeof data.platform === 'string' ? data.platform : undefined
+  const sessionName = typeof data.session_name === 'string' ? data.session_name : undefined
 
-  const focusSessionIds = Array.isArray(dataRecord.focus_session_ids)
-    ? dataRecord.focus_session_ids.filter((id): id is string => typeof id === 'string')
+  const focusSessionIds = Array.isArray(data.focus_session_ids)
+    ? data.focus_session_ids.filter((id): id is string => typeof id === 'string')
     : undefined
   const existing = cachedSessions.get(sessionId)
   let info: SessionInfo
 
-  if (event.type === 'session.start' || !existing) {
+  if (eventType === 'session.start' || !existing) {
     info = {
       sessionId,
       focusSessionIds,
@@ -578,7 +579,7 @@ function updateStageStatus(event: MaisakaMonitorEvent) {
   }
 
   if (event.type === 'stage.snapshot') {
-    const rawEntries = (event.data as unknown as Record<string, unknown>).entries
+    const rawEntries = event.data.entries
     if (!Array.isArray(rawEntries)) {
       return
     }
@@ -587,22 +588,17 @@ function updateStageStatus(event: MaisakaMonitorEvent) {
       if (!rawEntry || typeof rawEntry !== 'object') {
         continue
       }
-      const status = toStageStatusInfo(rawEntry as Record<string, unknown>)
+      const status = toStageStatusInfo(rawEntry)
       if (status) {
         applyStatusIfFresh(next, status)
-        updateSessionInfo(
-          { type: 'stage.status', data: rawEntry },
-          status.sessionId,
-          status.updatedAt,
-          false
-        )
+        updateSessionInfo('stage.status', rawEntry, status.sessionId, status.updatedAt, false)
       }
     }
     return
   }
 
   if (event.type === 'stage.status') {
-    const status = toStageStatusInfo(event.data as unknown as Record<string, unknown>)
+    const status = toStageStatusInfo(event.data)
     if (!status) {
       return
     }
@@ -611,8 +607,7 @@ function updateStageStatus(event: MaisakaMonitorEvent) {
   }
 
   if (event.type === 'stage.removed') {
-    const dataRecord = event.data as unknown as Record<string, unknown>
-    const sessionId = typeof dataRecord.session_id === 'string' ? dataRecord.session_id : ''
+    const sessionId = typeof event.data.session_id === 'string' ? event.data.session_id : ''
     if (!sessionId) {
       return
     }
@@ -620,16 +615,15 @@ function updateStageStatus(event: MaisakaMonitorEvent) {
   }
 }
 
-function updateTimelineMessageContent(event: MaisakaMonitorEvent, sessionId: string) {
-  if (event.type !== 'message.updated') {
-    return false
-  }
-
-  const dataRecord = event.data as unknown as Record<string, unknown>
-  const messageId = typeof dataRecord.message_id === 'string' ? dataRecord.message_id : ''
-  const content = typeof dataRecord.content === 'string' ? dataRecord.content : ''
-  const replyTo = dataRecord.reply_to
-  const media = Array.isArray(dataRecord.media) ? dataRecord.media : []
+function updateTimelineMessageContent(
+  event: Extract<MaisakaMonitorEvent, { type: 'message.updated' }>,
+  sessionId: string
+) {
+  const data: MessageUpdatedEvent = event.data
+  const messageId = typeof data.message_id === 'string' ? data.message_id : ''
+  const content = typeof data.content === 'string' ? data.content : ''
+  const replyTo = data.reply_to
+  const media = Array.isArray(data.media) ? data.media : []
   if (!messageId) {
     return false
   }
@@ -640,10 +634,8 @@ function updateTimelineMessageContent(event: MaisakaMonitorEvent, sessionId: str
   if (!entry) {
     // 原消息可能在尚未加载的更早一页里，暂存最新的更新，等它到达时再应用。
     const stashed = orphanMessageUpdates.get(messageKey)
-    const stashedEventId = stashed
-      ? getMonitorEventId(stashed.data as unknown as Record<string, unknown>)
-      : null
-    if ((getMonitorEventId(dataRecord) ?? 0) >= (stashedEventId ?? 0)) {
+    const stashedEventId = stashed ? getMonitorEventId(stashed.data) : null
+    if ((getMonitorEventId(data) ?? 0) >= (stashedEventId ?? 0)) {
       orphanMessageUpdates.delete(messageKey)
       orphanMessageUpdates.set(messageKey, event)
       if (orphanMessageUpdates.size > MAX_ORPHAN_MESSAGE_UPDATES) {
@@ -652,7 +644,7 @@ function updateTimelineMessageContent(event: MaisakaMonitorEvent, sessionId: str
     }
     // 历史裁剪不清除侧栏摘要；迟到的识图结果仍须更新该群保留的最新消息。
     const latest = cachedLatestMessages.get(sessionId)
-    if (latest && (latest.data as unknown as Record<string, unknown>).message_id === messageId) {
+    if (latest && 'message_id' in latest.data && latest.data.message_id === messageId) {
       writeLatestMessage(sessionId, {
         ...latest,
         data: { ...latest.data, content, reply_to: replyTo, media } as TimelineEntry['data'],
@@ -795,13 +787,12 @@ function applySubagentLogEvent(event: MaisakaMonitorEvent, sessionId: string) {
  * 实时事件按序追加；翻页或补发带来的更早事件插入日志后整体重建，保证任务与轮次顺序正确。
  */
 function recordSubagentEvent(event: MaisakaMonitorEvent, sessionId: string) {
-  const eventId = getMonitorEventId(event.data as unknown as Record<string, unknown>)
+  const eventId = getMonitorEventId(event.data)
   if (eventId === null) {
     applySubagentLogEvent(event, sessionId)
     return
   }
-  const idOf = (item: MaisakaMonitorEvent) =>
-    getMonitorEventId(item.data as unknown as Record<string, unknown>) ?? 0
+  const idOf = (item: MaisakaMonitorEvent) => getMonitorEventId(item.data) ?? 0
   const log = subagentLogs.get(sessionId) ?? []
   if (log.length === 0 || eventId > idOf(log[log.length - 1])) {
     log.push(event)
@@ -855,9 +846,8 @@ function handleMonitorEvent(event: MaisakaMonitorEvent) {
     pendingReplayEvents = []
     events.sort(
       (a, b) =>
-        (getMonitorEventId(a.data as unknown as Record<string, unknown>) ??
-          Number.MAX_SAFE_INTEGER) -
-        (getMonitorEventId(b.data as unknown as Record<string, unknown>) ?? Number.MAX_SAFE_INTEGER)
+        (getMonitorEventId(a.data) ?? Number.MAX_SAFE_INTEGER) -
+        (getMonitorEventId(b.data) ?? Number.MAX_SAFE_INTEGER)
     )
     for (const replayEvent of events) applyMonitorEvent(replayEvent)
     updateStageStatus(event)
@@ -875,14 +865,13 @@ function handleMonitorEvent(event: MaisakaMonitorEvent) {
   applyMonitorEvent(event)
 }
 
-function applyMonitorEvent(event: MaisakaMonitorEvent) {
-  const dataRecord = event.data as unknown as Record<string, unknown>
-  const eventId = getMonitorEventId(dataRecord)
+function applyMonitorEvent(event: SessionMonitorEvent) {
+  const eventId = getMonitorEventId(event.data)
   if (eventId !== null && eventId <= clearedThroughEventId) {
     return
   }
-  const sessionId = dataRecord.session_id as string
-  const timestamp = dataRecord.timestamp as number
+  const sessionId = event.data.session_id
+  const timestamp = event.data.timestamp
 
   if (!sessionId || typeof timestamp !== 'number') {
     return
@@ -928,7 +917,7 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
       llmNotices.delete(sessionId)
       llmNoticesDirty = true
     }
-    updateSessionInfo(event, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
+    updateSessionInfo(event.type, event.data, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
 
     notifyStoreListeners()
     return
@@ -936,7 +925,7 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
 
   if (isSubagentEvent(event)) {
     recordSubagentEvent(event, sessionId)
-    updateSessionInfo(event, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
+    updateSessionInfo(event.type, event.data, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
 
     notifyStoreListeners()
     return
@@ -944,7 +933,7 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
 
   if (event.type === 'message.updated') {
     updateTimelineMessageContent(event, sessionId)
-    updateSessionInfo(event, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
+    updateSessionInfo(event.type, event.data, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
 
     notifyStoreListeners()
     return
@@ -953,10 +942,10 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
   if (
     event.type === 'planner.progress' ||
     event.type === 'planner.finalized' ||
-    (event.type === 'flow.step' && dataRecord.step === 'context.trimmed')
+    (event.type === 'flow.step' && event.data.step === 'context.trimmed')
   ) {
-    const cycleId = dataRecord.cycle_id
-    const runId = dataRecord.run_id
+    const cycleId = event.data.cycle_id
+    const runId = event.data.run_id
     const key =
       event.type === 'flow.step'
         ? [sessionId, runId, cycleId, 'context.trimmed']
@@ -965,7 +954,7 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
     const existing = entryId ? entriesById.get(entryId) : undefined
     if (existing) {
       // 回放与实时推送可能交错；旧版本不能把正在执行/已完成的轮次回滚。
-      const previousEventId = getMonitorEventId(existing.data as unknown as Record<string, unknown>)
+      const previousEventId = getMonitorEventId(existing.data)
       if (eventId !== null && previousEventId !== null && eventId <= previousEventId) {
         // 向上翻页带来同一轮更早的事件：内容保持最新版本，卡片移到这一轮真正开始的位置。
         if (existing.eventId !== undefined && eventId < existing.eventId) {
@@ -978,7 +967,7 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
       // 保留首次出现的位置，让工具和裁切学习进度在原卡片内更新。
       const updated: TimelineEntry = { ...existing, type: event.type, data: event.data }
       replaceTimelineEntry(existing, updated)
-      updateSessionInfo(event, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
+      updateSessionInfo(event.type, event.data, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
 
       notifyStoreListeners()
       return
@@ -997,11 +986,11 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
   let data: TimelineEntry['data'] = event.data
   if (event.type === 'message.ingested' || event.type === 'message.sent') {
     // 识图等更新先于原消息到达（原消息在更早一页）时，在入账时补上。
-    const messageKey = JSON.stringify([sessionId, dataRecord.message_id])
+    const messageKey = JSON.stringify([sessionId, event.data.message_id])
     const update = orphanMessageUpdates.get(messageKey)
     if (update) {
       orphanMessageUpdates.delete(messageKey)
-      const updateData = update.data as unknown as Record<string, unknown>
+      const updateData = update.data
       if ((getMonitorEventId(updateData) ?? 0) > (eventId ?? 0)) {
         data = {
           ...event.data,
@@ -1023,7 +1012,7 @@ function applyMonitorEvent(event: MaisakaMonitorEvent) {
   }
   appendTimelineEntry(entry)
 
-  updateSessionInfo(event, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
+  updateSessionInfo(event.type, event.data, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
 
   if (cachedSelectedSession === null) {
     cachedSelectedSession = sessionId
@@ -1043,19 +1032,13 @@ function applySessionsSnapshot(snapshot: SessionsSnapshotEvent) {
 
     // session.start 会重建聊天流信息，先应用它，再用最新消息补全群号、用户等字段。
     if (summary.session_start) {
-      updateSessionInfo(
-        { type: 'session.start', data: summary.session_start },
-        sessionId,
-        summary.last_activity,
-        false
-      )
+      updateSessionInfo('session.start', summary.session_start, sessionId, summary.last_activity, false)
     }
     const latestMessage = summary.latest_message
     if (latestMessage || !summary.session_start) {
       updateSessionInfo(
-        latestMessage
-          ? { type: latestMessage.event, data: latestMessage.data }
-          : { type: 'flow.step', data: { session_id: sessionId } },
+        latestMessage ? latestMessage.event : 'flow.step',
+        latestMessage ? latestMessage.data : { session_id: sessionId },
         sessionId,
         summary.last_activity,
         false
@@ -1072,9 +1055,7 @@ function applySessionsSnapshot(snapshot: SessionsSnapshotEvent) {
       Math.max(countedEventIds.get(sessionId) ?? 0, summary.last_event_id)
     )
 
-    const messageEventId = latestMessage
-      ? getMonitorEventId(latestMessage.data as unknown as Record<string, unknown>)
-      : null
+    const messageEventId = latestMessage ? getMonitorEventId(latestMessage.data) : null
     if (latestMessage && messageEventId !== null) {
       const entry: TimelineEntry = {
         id: `evt_${messageEventId}`,
@@ -1216,8 +1197,32 @@ function loadOlderHistory() {
   loadSessionHistory(cachedSelectedSession, state.loaded ? 'older' : 'latest')
 }
 
+function cancelDeferredUnsubscribe() {
+  if (monitorDeferredUnsubTimer !== null) {
+    clearTimeout(monitorDeferredUnsubTimer)
+    monitorDeferredUnsubTimer = null
+  }
+}
+
+function finalizeMonitorUnsubscribe() {
+  monitorConnectionUnsubscribe?.()
+  monitorConnectionUnsubscribe = null
+  monitorInitialSyncPending = false
+  pendingReplayEvents = []
+
+  if (monitorUnsubscribe) {
+    const unsub = monitorUnsubscribe
+    monitorUnsubscribe = null
+    monitorSubscriptionStarted = false
+    cachedConnected = false
+    notifyStoreListeners()
+    void unsub()
+  }
+}
+
 // connected 跟随底层连接实时变化；订阅失败（如后端尚未就绪）后，连接恢复时自动补订阅
 function handleMonitorConnectionChange(connected: boolean) {
+  monitorTransportConnected = connected
   if (connected && !monitorSubscriptionStarted && shouldKeepMonitorActive()) {
     ensureMonitorSubscription()
   }
@@ -1230,6 +1235,7 @@ function handleMonitorConnectionChange(connected: boolean) {
 }
 
 function ensureMonitorSubscription() {
+  cancelDeferredUnsubscribe()
   if (monitorSubscriptionStarted || monitorSubscriptionPromise !== null) {
     return
   }
@@ -1240,11 +1246,16 @@ function ensureMonitorSubscription() {
     .then((unsub) => {
       monitorUnsubscribe = unsub
       if (!shouldKeepMonitorActive()) {
-        monitorInitialSyncPending = false
-        pendingReplayEvents = []
-        monitorUnsubscribe = null
-        void unsub()
-        cachedConnected = false
+        if (monitorDeferredUnsubTimer === null) {
+          monitorUnsubscribe = null
+          monitorInitialSyncPending = false
+          pendingReplayEvents = []
+          cachedConnected = false
+          void unsub()
+          return
+        }
+        monitorSubscriptionStarted = true
+        cachedConnected = monitorTransportConnected
         return
       }
       monitorSubscriptionStarted = true
@@ -1268,21 +1279,17 @@ function ensureMonitorSubscription() {
 }
 
 function stopMonitorSubscriptionIfIdle() {
-  if (shouldKeepMonitorActive()) {
+  if (shouldKeepMonitorActive() || monitorDeferredUnsubTimer !== null) {
     return
   }
 
-  monitorConnectionUnsubscribe?.()
-  monitorConnectionUnsubscribe = null
-
-  if (monitorUnsubscribe) {
-    const unsub = monitorUnsubscribe
-    monitorUnsubscribe = null
-    monitorSubscriptionStarted = false
-    cachedConnected = false
-    notifyStoreListeners()
-    void unsub()
-  }
+  // 延迟退订：等待短暂时间再真正退订，避免 React StrictMode 快速卸载重挂载重复退订重拉快照
+  monitorDeferredUnsubTimer = setTimeout(() => {
+    monitorDeferredUnsubTimer = null
+    if (!shouldKeepMonitorActive()) {
+      finalizeMonitorUnsubscribe()
+    }
+  }, MONITOR_DEFERRED_UNSUB_MS)
 }
 
 /** 服务端删除成功后，同步移除本标签缓存的聊天流和 Focus 组里的成员消息。 */
@@ -1329,7 +1336,6 @@ export function removeDeletedChatFromMonitor(sessionId: string) {
 }
 
 function clearTimeline() {
-  cachedTimeline = []
   timelinesBySession.clear()
   entriesById.clear()
   messageEntryIds.clear()
@@ -1350,12 +1356,10 @@ function clearTimeline() {
   dirtySubagentSessions.clear()
   publishedSessionTimelines.clear()
   publishedSubagentTasks.clear()
-  allTimelineSnapshot = emptyTimeline
   sessionsDirty = true
   stageStatusesDirty = true
   latestMessagesDirty = true
   llmNoticesDirty = true
-  timelineDirty = true
   selectedSessionDirty = true
   // 清空之前的事件不再随翻页或概要恢复。
   clearedThroughEventId = maxObservedEventId
@@ -1391,18 +1395,15 @@ let overviewSnapshot = {
   connected: cachedConnected,
   setSelectedSession,
 }
-let fullSnapshot = { ...overviewSnapshot, ...sessionSnapshot, allTimeline: allTimelineSnapshot }
 
 function publishTimelineSnapshots() {
-  if (!timelineDirty) return
+  if (dirtySessionTimelines.size === 0) return
   for (const sessionId of dirtySessionTimelines) {
     const timeline = timelinesBySession.get(sessionId)
     if (timeline && timeline.length > 0) publishedSessionTimelines.set(sessionId, timeline)
     else publishedSessionTimelines.delete(sessionId)
   }
   dirtySessionTimelines.clear()
-  allTimelineSnapshot = cachedTimeline.length > 0 ? cachedTimeline : emptyTimeline
-  timelineDirty = false
 }
 
 function publishSubagentSnapshots() {
@@ -1442,7 +1443,7 @@ function publishSnapshots() {
   const hasMoreHistory = Boolean(historyState?.loaded && historyState.hasMore)
   const timeline = cachedSelectedSession
     ? (publishedSessionTimelines.get(cachedSelectedSession) ?? emptyTimeline)
-    : allTimelineSnapshot
+    : emptyTimeline
   const selectedStageStatus = cachedSelectedSession
     ? stageStatusesSnapshot.get(cachedSelectedSession)
     : undefined
@@ -1492,26 +1493,20 @@ function publishSnapshots() {
       setSelectedSession,
     }
   }
-  if (overviewChanged || sessionChanged || fullSnapshot.allTimeline !== allTimelineSnapshot) {
-    fullSnapshot = { ...overviewSnapshot, ...sessionSnapshot, allTimeline: allTimelineSnapshot }
-  }
 }
 
 function subscribeMonitorStore(listener: () => void) {
-  activeConsumerCount += 1
   storeListeners.add(listener)
   publishSnapshots()
   ensureMonitorSubscription()
   return () => {
     storeListeners.delete(listener)
-    activeConsumerCount = Math.max(0, activeConsumerCount - 1)
     stopMonitorSubscriptionIfIdle()
   }
 }
 
 const readSessionSnapshot = () => sessionSnapshot
 const readOverviewSnapshot = () => overviewSnapshot
-const readFullSnapshot = () => fullSnapshot
 
 /** 侧边栏只订阅各会话摘要，不再遍历整个事件历史寻找最新消息。 */
 export function useMaisakaMonitorOverview() {
@@ -1528,8 +1523,4 @@ const readSubagentTasksSnapshot = () => subagentTasksHookSnapshot
 /** 只订阅当前会话的子代理任务，时间线更新不会唤醒侧栏开关。 */
 export function useSubagentTasks() {
   return useSyncExternalStore(subscribeMonitorStore, readSubagentTasksSnapshot)
-}
-
-export function useMaisakaMonitor() {
-  return useSyncExternalStore(subscribeMonitorStore, readFullSnapshot)
 }

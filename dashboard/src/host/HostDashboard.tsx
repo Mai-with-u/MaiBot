@@ -26,14 +26,20 @@ import { cn } from '@/lib/utils'
 
 import {
   type BotAction,
-  controlHostBot,
   createHostBot,
   type HostBot,
   refreshHostBots,
   selectHostBot,
 } from './api'
 import { BotOperations } from './BotOperations'
-import { useHostListStatus, useHostRuntime } from './state'
+import {
+  botStatusKey,
+  getPendingBotActions,
+  runBotAction,
+  useHostListStatus,
+  useHostRuntime,
+  usePendingBotActions,
+} from './state'
 
 function errorMessage(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
@@ -80,12 +86,6 @@ function BotError({ error }: { error: string }) {
   )
 }
 
-function statusKey(bot: HostBot): string {
-  if (bot.initialization === 'initializing') return 'initializing'
-  if (bot.initialization === 'failed') return 'initializationFailed'
-  return bot.status === 'crash_loop' ? 'crashLoop' : bot.status
-}
-
 function botLightStatus(bot: HostBot): LightStatus {
   if (bot.initialization === 'failed' || bot.status === 'failed' || bot.status === 'crash_loop') {
     return 'error'
@@ -126,9 +126,8 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
   const [name, setName] = useState('')
   const [creating, setCreating] = useState(false)
   const [selecting, setSelecting] = useState(false)
-  const [pending, setPending] = useState<Record<string, BotAction>>({})
+  const pending = usePendingBotActions()
   const creatingRef = useRef(false)
-  const pendingIds = useRef(new Set<string>())
 
   useEffect(() => {
     if (!lastUpdated && !readError) void refreshHostBots()
@@ -161,24 +160,15 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
   }
 
   async function controlBot(bot: HostBot, action: BotAction) {
-    if (pendingIds.current.has(bot.bot_id)) return
-    pendingIds.current.add(bot.bot_id)
-    setPending((current) => ({ ...current, [bot.bot_id]: action }))
+    if (bot.bot_id in getPendingBotActions()) return
     setActionError('')
     try {
-      const result = await controlHostBot(bot.bot_id, action)
-      if (result.status === 'failed')
+      const result = await runBotAction(bot.bot_id, action)
+      if (result?.status === 'failed') {
         setActionError(result.error || t('hostManager.operationFailed'))
+      }
     } catch (reason) {
       reportActionError(reason)
-    } finally {
-      await refreshHostBots()
-      pendingIds.current.delete(bot.bot_id)
-      setPending((current) => {
-        const next = { ...current }
-        delete next[bot.bot_id]
-        return next
-      })
     }
   }
 
@@ -306,7 +296,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
                 segments={
                   bots.length > 0
                     ? bots.map((bot) => ({
-                        label: `${bot.name}：${t(`hostManager.status.${statusKey(bot)}`)}`,
+                        label: `${bot.name}：${t(`hostManager.status.${botStatusKey(bot)}`)}`,
                         value: 1,
                         className: botMeterClassName(bot),
                       }))
@@ -422,7 +412,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
                         {bot.name}
                       </h3>
                       <Badge variant={botBadgeVariant(bot)} className="shrink-0">
-                        {t(`hostManager.status.${statusKey(bot)}`)}
+                        {t(`hostManager.status.${botStatusKey(bot)}`)}
                       </Badge>
                     </div>
 

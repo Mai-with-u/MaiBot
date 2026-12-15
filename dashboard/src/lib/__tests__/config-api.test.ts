@@ -53,42 +53,51 @@ describe('config-api', () => {
       await expect(api.getModelConfig()).resolves.toEqual(modelConfig)
     })
 
-    it('模型配置缺少版本或列表时释放缓存，重试可读取合法空目录', async () => {
+    it('模型配置业务失败时释放缓存，重试可读取合法目录', async () => {
       const api = await loadConfigApi()
-      for (const key of Object.keys(modelConfig)) {
-        backendApi.get.mockResolvedValueOnce({
-          success: true,
-          config: { ...modelConfig, [key]: undefined },
-        })
-        await expect(api.getModelConfigCached()).rejects.toThrow(/版本|列表/)
-      }
-      backendApi.get.mockResolvedValueOnce({ success: true, config: modelConfig })
+      backendApi.get
+        .mockResolvedValueOnce({ success: false, message: '模型配置暂不可用' })
+        .mockResolvedValueOnce({ success: true, config: modelConfig })
+      await expect(api.getModelConfigCached()).rejects.toThrow('模型配置暂不可用')
       await expect(api.getModelConfigCached()).resolves.toEqual(modelConfig)
     })
 
-    it('模型保存失败或缺失新版本时不确认保存', async () => {
+    it('模型保存失败时抛错，成功时返回最新版本号', async () => {
       const api = await loadConfigApi()
       backendApi.post
         .mockResolvedValueOnce({ success: false, message: '目录冲突' })
-        .mockResolvedValueOnce({ success: true, catalog_revision: 'c2' })
+        .mockResolvedValueOnce({ success: true, catalog_revision: 'c2', task_revision: 't2' })
       await expect(api.updateModelConfig({ models: [] }, 'c1')).rejects.toThrow('目录冲突')
-      await expect(api.updateModelConfig({ models: [] }, 'c1')).rejects.toThrow('版本')
+      await expect(api.updateModelConfig({ models: [] }, 'c1')).resolves.toEqual({
+        success: true,
+        catalog_revision: 'c2',
+        task_revision: 't2',
+      })
     })
 
-    it('缺少配置时抛错，避免页面用空数据覆盖现有配置', async () => {
-      backendApi.get.mockResolvedValue({ success: true })
+    it('业务返回 success=false 时抛错', async () => {
+      backendApi.get.mockResolvedValue({ success: false, message: '配置读取失败' })
       const api = await loadConfigApi()
 
-      await expect(api.getBotConfig()).rejects.toThrow('配置响应缺少有效的 config')
+      await expect(api.getBotConfig()).rejects.toThrow('配置读取失败')
     })
   })
 
-  it('原文编辑必须取得源版本并在保存后取得新版本', async () => {
-    backendApi.get.mockResolvedValue({ success: true, content: '[bot]' })
-    backendApi.post.mockResolvedValueOnce({ success: true })
+  it('原文编辑读取和保存遵循 requireSuccess 契约并携带版本参数', async () => {
+    backendApi.get
+      .mockResolvedValueOnce({ success: false, message: '读取失败' })
+      .mockResolvedValueOnce({ success: true, content: '[bot]', revision: 'v1' })
+    backendApi.post
+      .mockResolvedValueOnce({ success: false, message: '版本冲突' })
+      .mockResolvedValueOnce({ success: true, revision: 'v2' })
     const api = await loadConfigApi()
-    await expect(api.getBotConfigRaw()).rejects.toThrow('原始配置响应缺少内容或版本')
-    await expect(api.updateBotConfigRaw('[bot]', 'v1')).rejects.toThrow('保存响应缺少配置版本')
+    await expect(api.getBotConfigRaw()).rejects.toThrow('读取失败')
+    await expect(api.getBotConfigRaw()).resolves.toEqual({ content: '[bot]', revision: 'v1' })
+    await expect(api.updateBotConfigRaw('[bot]', 'v1')).rejects.toThrow('版本冲突')
+    await expect(api.updateBotConfigRaw('[bot]', 'v1')).resolves.toEqual({
+      success: true,
+      revision: 'v2',
+    })
     expect(backendApi.post).toHaveBeenCalledWith('/api/webui/config/bot/raw', {
       query: { revision: 'v1' },
       body: { raw_content: '[bot]' },
@@ -118,15 +127,13 @@ describe('config-api', () => {
       })
     })
 
-    it('业务失败和缺少字段的响应都不进入缓存', async () => {
+    it('业务失败的响应不进入缓存，重试可恢复', async () => {
       backendApi.get
         .mockResolvedValueOnce({ success: false, message: '生成架构失败' })
-        .mockResolvedValueOnce({ success: true, schema: {} })
         .mockResolvedValueOnce({ success: true, schema: { fields: [] } })
       const api = await loadConfigApi()
 
       await expect(api.getBotConfigSchema()).rejects.toThrow('生成架构失败')
-      await expect(api.getBotConfigSchema()).rejects.toThrow('配置架构缺少 fields')
       await expect(api.getBotConfigSchema()).resolves.toEqual({ fields: [] })
     })
 
