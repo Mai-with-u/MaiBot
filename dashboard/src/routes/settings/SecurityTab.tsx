@@ -38,6 +38,7 @@ import { Label } from '@/components/ui/label'
 import { CopyButton } from '@/components/ui/stateful-button'
 import { useToast } from '@/hooks/use-toast'
 import { logout } from '@/lib/auth'
+import { ApiError, authApi } from '@/lib/http'
 import { validateToken } from '@/lib/token-validator'
 import { cn } from '@/lib/utils'
 
@@ -96,18 +97,15 @@ export function SecurityTab() {
     setIsUpdating(true)
 
     try {
-      const response = await fetch('/api/webui/auth/update', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        credentials: 'include', // 使用 Cookie 认证
-        body: JSON.stringify({ new_token: newToken.trim() }),
-      })
+      const data = await authApi.post<{ success?: boolean; message?: string }>(
+        '/api/webui/auth/update',
+        {
+          body: { new_token: newToken.trim() },
+          errorMessage: t('settings.security.updateFailedDesc'),
+        }
+      )
 
-      const data = await response.json()
-
-      if (response.ok && data.success) {
+      if (data.success) {
         // 清空输入框
         setNewToken('')
 
@@ -131,7 +129,10 @@ export function SecurityTab() {
       console.error('更新 Token 错误:', err)
       toast({
         title: t('settings.security.updateFailed'),
-        description: t('settings.security.updateFailedConn'),
+        description:
+          err instanceof ApiError && err.status !== undefined
+            ? err.message
+            : t('settings.security.updateFailedConn'),
         variant: 'destructive',
       })
     } finally {
@@ -144,17 +145,14 @@ export function SecurityTab() {
     setIsRegenerating(true)
 
     try {
-      const response = await fetch('/api/webui/auth/regenerate', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        credentials: 'include', // 使用 Cookie 认证
-      })
+      const data = await authApi.post<{ success?: boolean; token?: string; message?: string }>(
+        '/api/webui/auth/regenerate',
+        {
+          errorMessage: t('settings.security.generateFailedDesc'),
+        }
+      )
 
-      const data = await response.json()
-
-      if (response.ok && data.success) {
+      if (data.success && data.token) {
         // 显示弹窗展示新 Token
         setGeneratedToken(data.token)
         setShowTokenDialog(true)
@@ -174,7 +172,10 @@ export function SecurityTab() {
       console.error('生成 Token 错误:', err)
       toast({
         title: t('settings.security.generateFailed'),
-        description: t('settings.security.generateFailedConn'),
+        description:
+          err instanceof ApiError && err.status !== undefined
+            ? err.message
+            : t('settings.security.generateFailedConn'),
         variant: 'destructive',
       })
     } finally {

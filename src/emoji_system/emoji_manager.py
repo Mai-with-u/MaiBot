@@ -12,13 +12,12 @@ import re
 import weakref
 
 from rapidfuzz.distance import Levenshtein
-from rich.traceback import install
 from sqlmodel import col, select, update
 
 from src.common.paths import get_instance_root
 from src.common.data_models.image_data_model import MaiEmoji
 from src.common.data_models.llm_service_data_models import LLMImageOptions
-from src.common.database.database import get_db_session, get_db_session_manual
+from src.common.database.database import get_db_session
 from src.common.database.database_model import Images, ImageType
 from src.common.logger import get_logger
 from src.common.utils.image_path import resolve_stored_image_path, serialize_stored_image_path
@@ -31,8 +30,6 @@ from src.prompt.prompt_manager import prompt_manager
 from src.services.llm_service import LLMServiceClient
 
 logger = get_logger("emoji")
-
-install(extra_lines=3)
 
 PROJECT_ROOT = get_instance_root()
 DATA_DIR = PROJECT_ROOT / "data"
@@ -239,8 +236,6 @@ class EmojiManager:
         """初始化表情包管理器。"""
         _ensure_directories()
 
-        self._emoji_num: int = 0
-        self.emojis: list[MaiEmoji] = []
         self._emoji_by_hash: Dict[str, MaiEmoji] = {}
         # 按成功发送顺序记录；重复发送也占一次，最近一次使用重新开始冷却。
         self.recent_emoji_hashes: Deque[str] = deque(maxlen=RECENT_EMOJI_WINDOW)
@@ -253,6 +248,15 @@ class EmojiManager:
         self._reload_callback_registered = True
 
         logger.info("启动表情包管理器")
+
+    @property
+    def emojis(self) -> list[MaiEmoji]:
+        """当前可发送表情包列表（由哈希目录派生）。"""
+        return list(self._emoji_by_hash.values())
+
+    @property
+    def _emoji_num(self) -> int:
+        return len(self._emoji_by_hash)
 
     def reload_runtime_config(self) -> None:
         """响应配置热重载，重置维护循环等待时间以应用最新配置。"""
@@ -271,16 +275,6 @@ class EmojiManager:
     def _cache_normalized_emotions(self, emoji: MaiEmoji) -> None:
         """预计算小写情绪标签，查询时不再对每个表情做正则切分。"""
         emoji.normalized_emotions = [tag.lower() for tag in _normalize_emoji_tag_text(emoji.description)]
-
-    def _sync_emoji_catalog(self) -> None:
-        """按当前可发送列表重建哈希索引和情绪标签缓存。"""
-        catalog: Dict[str, MaiEmoji] = {}
-        for emoji in self.emojis:
-            self._cache_normalized_emotions(emoji)
-            if emoji.file_hash:
-                catalog[emoji.file_hash] = emoji
-        self._emoji_by_hash = catalog
-        self._emoji_num = len(self.emojis)
 
     def _emoji_save_lock(self, hash_str: str) -> asyncio.Lock:
         save_lock = self._emoji_save_locks.get(hash_str)
@@ -373,7 +367,7 @@ class EmojiManager:
             return await self._ensure_emoji_saved_locked(emoji_bytes, hash_str)
 
     def _read_emoji_description_record(self, emoji_hash: str) -> Optional[tuple[str, bool, bool]]:
-        with get_db_session() as session:
+        with get_db_session(auto_commit=False) as session:
             statement = select(Images).filter_by(image_hash=emoji_hash, image_type=ImageType.EMOJI).limit(1)
             result = session.exec(statement).first()
             if result is None:
@@ -383,7 +377,7 @@ class EmojiManager:
 
     def _load_saved_emoji(self, hash_str: str) -> Optional[MaiEmoji]:
         try:
-            with get_db_session() as session:
+            with get_db_session(auto_commit=False) as session:
                 statement = select(Images).filter_by(image_hash=hash_str, image_type=ImageType.EMOJI).limit(1)
                 record = session.exec(statement).first()
                 if record is None:
@@ -476,8 +470,50 @@ class EmojiManager:
                 image_record.mark_file_present()
                 session.add(image_record)
 
-    def load_emojis_from_db(self) -> None:
+    def _scan_registered_emojis(self) -> Tuple[Dict[str, MaiEmoji], int, int, float, float]:
+        """扫描已注册且未禁用的表情包，清理破损记录并返回新的哈希目录。"""
+        _ensure_directories()
+        started_at = perf_counter()
+        catalog: Dict[str, MaiEmoji] = {}
+        removed_record_count = 0
+        with get_db_session(auto_commit=False) as session:
+            # 在数据库中筛选，避免为普通图片和未启用表情构造 ORM 对象。
+            # 保留 no_file_flag 记录，让下方清理逻辑继续移除破损注册记录。
+            statement = select(Images).filter_by(
+                image_type=ImageType.EMOJI,
+                is_registered=True,
+                is_banned=False,
+            )
+            results = session.exec(statement).all()
+            query_elapsed = perf_counter() - started_at
+            build_started_at = perf_counter()
+            for record in results:
+                try:
+                    if record.no_file_flag or _resolve_existing_emoji_path(record.full_path) is None:
+                        logger.warning(
+                            f"[数据库] 已注册表情包缺少实际文件，删除破损注册记录: "
+                            f"id={record.id}, path={record.full_path}"
+                        )
+                        session.delete(record)
+                        removed_record_count += 1
+                        continue
+                    emoji = MaiEmoji.from_db_instance(record)
+                    self._cache_normalized_emotions(emoji)
+                    if emoji.file_hash:
+                        catalog[emoji.file_hash] = emoji
+                except Exception as e:
+                    logger.error(
+                        f"[数据库] 加载表情包记录时出错，将删除异常记录: {e}\n"
+                        f"记录ID: {record.id}, 路径: {record.full_path}"
+                    )
+                    session.delete(record)
+                    removed_record_count += 1
+            build_elapsed = perf_counter() - build_started_at
+            if removed_record_count > 0:
+                session.commit()
+        return catalog, removed_record_count, len(results), query_elapsed, build_elapsed
 
+    def load_emojis_from_db(self) -> None:
         """
         从数据库加载已注册的表情包
 
@@ -487,53 +523,23 @@ class EmojiManager:
         started_at = perf_counter()
         logger.debug("[数据库] 开始加载已注册且未禁用的表情包记录...")
         try:
-            with get_db_session() as session:
-                # 在数据库中筛选，避免为普通图片和未启用表情构造 ORM 对象。
-                # 保留 no_file_flag 记录，让下方清理逻辑继续移除破损注册记录。
-                statement = select(Images).filter_by(
-                    image_type=ImageType.EMOJI,
-                    is_registered=True,
-                    is_banned=False,
-                )
-                results = session.exec(statement).all()
-                query_finished_at = perf_counter()
-                self.emojis = []
-                removed_record_count = 0
-                for record in results:
-                    try:
-                        if record.no_file_flag or _resolve_existing_emoji_path(record.full_path) is None:
-                            logger.warning(
-                                f"[数据库] 已注册表情包缺少实际文件，删除破损注册记录: "
-                                f"id={record.id}, path={record.full_path}"
-                            )
-                            session.delete(record)
-                            removed_record_count += 1
-                            continue
-                        emoji = MaiEmoji.from_db_instance(record)
-                        self.emojis.append(emoji)
-                    except Exception as e:
-                        logger.error(
-                            f"[数据库] 加载表情包记录时出错，将删除异常记录: {e}\n"
-                            f"记录ID: {record.id}, 路径: {record.full_path}"
-                        )
-                        session.delete(record)
-                        removed_record_count += 1
-                self._sync_emoji_catalog()
-                records_finished_at = perf_counter()
-            # 查询阶段包含获取会话；退出上下文后再记录成功，计入提交和关闭会话的耗时。
-            finished_at = perf_counter()
+            catalog, removed_record_count, candidate_count, query_elapsed, build_elapsed = (
+                self._scan_registered_emojis()
+            )
+            self._emoji_by_hash = catalog
+            total_elapsed = perf_counter() - started_at
+            finalize_elapsed = max(0.0, total_elapsed - query_elapsed - build_elapsed)
             logger.info(
                 f"[数据库] 成功加载 {self._emoji_num} 个已注册表情包，"
-                f"清理破损注册记录 {removed_record_count} 条，候选记录={len(results)}，"
-                f"查询={query_finished_at - started_at:.3f}s，"
-                f"校验构建={records_finished_at - query_finished_at:.3f}s，"
-                f"事务收尾={finished_at - records_finished_at:.3f}s，"
-                f"总耗时={finished_at - started_at:.3f}s"
+                f"清理破损注册记录 {removed_record_count} 条，候选记录={candidate_count}，"
+                f"查询={query_elapsed:.3f}s，"
+                f"校验构建={build_elapsed:.3f}s，"
+                f"事务收尾={finalize_elapsed:.3f}s，"
+                f"总耗时={total_elapsed:.3f}s"
             )
         except Exception as e:
             logger.critical(f"[数据库] 加载表情包记录时发生不可恢复错误: {e}")
-            self.emojis = []
-            self._sync_emoji_catalog()
+            self._emoji_by_hash = {}
             raise e
 
     def register_emoji_to_db(self, emoji: MaiEmoji, *, replace_hash: Optional[str] = None) -> EmojiRegisterStatus:
@@ -711,35 +717,6 @@ class EmojiManager:
         self.recent_emoji_hashes.append(normalized_hash)
         return True
 
-    def update_emoji(self, emoji: MaiEmoji) -> bool:
-        """
-        更新表情包的情感标签和描述信息
-
-        Args:
-            emoji (MaiEmoji): 需要更新的表情包对象，必须包含有效的 file_hash
-        Returns:
-            return (bool): 更新是否成功
-        """
-        if not emoji or not emoji.file_hash:
-            logger.error("[更新表情包] 无效的表情包对象")
-            return False
-
-        try:
-            with get_db_session() as session:
-                statement = select(Images).filter_by(image_hash=emoji.file_hash, image_type=ImageType.EMOJI).limit(1)
-                if image_record := session.exec(statement).first():
-                    image_record.description = emoji.description
-                    session.add(image_record)
-                    self._cache_normalized_emotions(emoji)
-                    logger.info(f"[更新表情包] 成功更新表情包信息: {emoji.file_hash}")
-                else:
-                    logger.error(f"[更新表情包] 未找到表情包记录: {emoji.file_hash}")
-                    return False
-        except Exception as e:
-            logger.error(f"[更新表情包] 更新数据库记录时出错: {e}")
-            return False
-        return True
-
     def get_emoji_by_hash(self, emoji_hash: str) -> Optional[MaiEmoji]:
         """
         根据哈希值从已注册表情包内存列表获取表情包对象
@@ -762,24 +739,28 @@ class EmojiManager:
             if not emoji or not emoji.file_hash:
                 continue
             emoji.image_bytes = None
+            self._cache_normalized_emotions(emoji)
             incoming_by_hash[emoji.file_hash] = emoji
         if not incoming_by_hash:
             return
-        self.emojis = [item for item in self.emojis if item.file_hash not in incoming_by_hash]
-        self.emojis.extend(incoming_by_hash.values())
-        self._sync_emoji_catalog()
+        updated = dict(self._emoji_by_hash)
+        updated.update(incoming_by_hash)
+        self._emoji_by_hash = updated
 
     def publish_registered_emoji(self, emoji: MaiEmoji) -> None:
         """在主循环中更新刚提交的可发送表情。"""
         self.publish_registered_emojis([emoji])
 
     def remove_emojis_by_hash(self, emoji_hashes: Iterable[str]) -> None:
-        """在主循环中按哈希批量移除可发送表情并同步哈希索引。"""
+        """在主循环中按哈希批量移除可发送表情。"""
         targets = {str(h).strip() for h in emoji_hashes if str(h).strip()}
         if not targets:
             return
-        self.emojis = [item for item in self.emojis if item.file_hash not in targets]
-        self._sync_emoji_catalog()
+        self._emoji_by_hash = {
+            file_hash: item
+            for file_hash, item in self._emoji_by_hash.items()
+            if file_hash not in targets
+        }
 
     def get_emoji_by_hash_from_db(self, emoji_hash: str) -> Optional[MaiEmoji]:
         """
@@ -791,7 +772,7 @@ class EmojiManager:
             return (Optional[MaiEmoji]): 返回表情包对象，如果未找到则返回 None
         """
         try:
-            with get_db_session() as session:
+            with get_db_session(auto_commit=False) as session:
                 statement = (
                     select(Images)
                     .filter_by(image_hash=emoji_hash, image_type=ImageType.EMOJI, is_banned=False)
@@ -807,51 +788,6 @@ class EmojiManager:
         except Exception as e:
             logger.error(f"[数据库] 获取表情包时出错: {e}")
             return None
-
-    def ban_emoji(self, emoji: MaiEmoji) -> bool:
-        """封禁表情包，将表情包的 is_banned 字段设置为 True，并从表情包列表中移除"""
-        try:
-            with get_db_session() as session:
-                statement = select(Images).filter_by(image_hash=emoji.file_hash, image_type=ImageType.EMOJI).limit(1)
-                if image_record := session.exec(statement).first():
-                    image_record.is_banned = True
-                    session.add(image_record)
-                    # 按 file_hash 从内存列表移除（MaiEmoji 未定义 __eq__，
-                    # 依赖身份比较的 remove 在跨实例调用时静默失败）
-                    self.emojis = [e for e in self.emojis if e.file_hash != emoji.file_hash]
-                    self._sync_emoji_catalog()
-                    logger.info(f"[封禁表情包] 成功封禁表情包: {emoji.file_name}")
-                else:
-                    logger.warning(f"[封禁表情包] 未找到表情包记录: {emoji.file_name}")
-                    return False
-        except Exception as e:
-            logger.error(f"[封禁表情包] 封禁时出错: {e}")
-            return False
-        return True
-
-    def unregister_emoji(self, emoji: MaiEmoji) -> bool:
-        """取消表情包注册状态，但保留文件和识别结果。"""
-        if not emoji or not emoji.file_hash:
-            logger.error("[取消注册表情包] 无效的表情包对象")
-            return False
-
-        try:
-            with get_db_session() as session:
-                statement = select(Images).filter_by(image_hash=emoji.file_hash, image_type=ImageType.EMOJI).limit(1)
-                if image_record := session.exec(statement).first():
-                    image_record.is_registered = False
-                    session.add(image_record)
-                else:
-                    logger.warning(f"[取消注册表情包] 未找到表情包记录: {emoji.file_name}")
-                    return False
-        except Exception as e:
-            logger.error(f"[取消注册表情包] 取消注册时出错: {e}")
-            return False
-
-        self.emojis = [item for item in self.emojis if item.file_hash != emoji.file_hash]
-        self._sync_emoji_catalog()
-        logger.info(f"[取消注册表情包] 成功取消注册表情包: {emoji.file_name}")
-        return True
 
     async def get_emoji_for_emotion(self, emotion_label: str) -> Optional[MaiEmoji]:
         """
@@ -894,7 +830,7 @@ class EmojiManager:
         """
         # sourcery skip: use-getitem-for-re-match-groups
         def eligible_hashes() -> Set[str]:
-            with get_db_session() as session:
+            with get_db_session(auto_commit=False) as session:
                 statement = select(Images.image_hash).filter_by(
                     image_type=ImageType.EMOJI, is_registered=True, is_locked=False, is_banned=False,
                 )
@@ -962,9 +898,15 @@ class EmojiManager:
                     from .semantic_match import schedule_emoji_index
 
                     new_emoji.image_bytes = None
-                    self.emojis = [item for item in self.emojis if item.file_hash != emoji_to_unregister.file_hash]
-                    self.emojis.append(new_emoji)
-                    self._sync_emoji_catalog()
+                    self._cache_normalized_emotions(new_emoji)
+                    updated = {
+                        file_hash: item
+                        for file_hash, item in self._emoji_by_hash.items()
+                        if file_hash != emoji_to_unregister.file_hash
+                    }
+                    if new_emoji.file_hash:
+                        updated[new_emoji.file_hash] = new_emoji
+                    self._emoji_by_hash = updated
                     schedule_emoji_index(new_emoji.file_hash)
                     logger.info(f"[register_emoji] 成功替换并注册新表情包: {new_emoji.description}")
                     return True
@@ -1114,54 +1056,6 @@ class EmojiManager:
         except Exception as exc:
             logger.error(f"[register_emoji] 标记表情包 VLM 处理状态失败: {exc}")
 
-    def check_emoji_file_integrity(self) -> None:
-        """
-        检查表情包文件和数据库注册记录的一致性。
-
-        该检查只维护数据库记录与内存可发送池，不主动删除 ``data/emoji`` 下的图片文件。
-        """
-        _ensure_directories()
-        logger.info("[完整性检查] 开始检查表情包文件和注册记录一致性...")
-        record_removal_count = 0
-        available_emojis: list[MaiEmoji] = []
-
-        with get_db_session() as session:
-            statement = select(Images).filter_by(image_type=ImageType.EMOJI)
-            records = session.exec(statement).all()
-            for record in records:
-                if record.is_banned:
-                    continue
-                record_path = _resolve_existing_emoji_path(record.full_path)
-                if record.no_file_flag or record_path is None:
-                    if record.is_registered:
-                        logger.warning(
-                            f"[完整性检查] 已注册表情包缺少实际文件，删除破损注册记录: id={record.id}, path={record.full_path}"
-                        )
-                        session.delete(record)
-                        record_removal_count += 1
-                    else:
-                        logger.debug(
-                            f"[完整性检查] 未注册表情包缺少实际文件，保留为描述缓存: id={record.id}, path={record.full_path}"
-                        )
-                    continue
-                if not record.is_registered:
-                    continue
-                try:
-                    available_emojis.append(MaiEmoji.from_db_instance(record))
-                except Exception as exc:
-                    logger.error(
-                        f"[完整性检查] 加载表情包记录时出错，将删除异常记录: {exc}\n记录ID: {record.id}, 路径: {record.full_path}"
-                    )
-                    session.delete(record)
-                    record_removal_count += 1
-
-        self.emojis = available_emojis
-        self._sync_emoji_catalog()
-        logger.info(
-            f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {record_removal_count} 条，"
-            f"当前可发送表情包 {self._emoji_num} 个"
-        )
-
     async def periodic_emoji_maintenance(self) -> None:
         """Run emoji maintenance tasks periodically."""
         from .semantic_match import backfill_emoji_index
@@ -1216,7 +1110,13 @@ class EmojiManager:
                     break
 
             try:
-                await asyncio.to_thread(self.check_emoji_file_integrity)
+                logger.info("[完整性检查] 开始检查表情包文件和注册记录一致性...")
+                catalog, removed_count, _, _, _ = await asyncio.to_thread(self._scan_registered_emojis)
+                self._emoji_by_hash = catalog
+                logger.info(
+                    f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {removed_count} 条，"
+                    f"当前可发送表情包 {self._emoji_num} 个"
+                )
             except Exception as e:
                 logger.error(f"[emoji_maintenance] Maintenance task failed: {e}")
             try:
@@ -1226,7 +1126,7 @@ class EmojiManager:
 
     def _collect_maintenance_known_paths(self) -> set[Path]:
         known_paths: set[Path] = set()
-        with get_db_session() as session:
+        with get_db_session(auto_commit=False) as session:
             statement = select(Images).filter_by(image_type=ImageType.EMOJI)
             for record in session.exec(statement).all():
                 if not _is_known_emoji_maintenance_record(record):
@@ -1262,7 +1162,7 @@ class EmojiManager:
 
     def _load_registration_record(self, file_hash: str) -> Optional[Images]:
         try:
-            with get_db_session_manual() as session:
+            with get_db_session(auto_commit=False) as session:
                 statement = select(Images).filter_by(image_hash=file_hash, image_type=ImageType.EMOJI).limit(1)
                 record = session.exec(statement).first()
                 if record is not None:
@@ -1340,9 +1240,7 @@ class EmojiManager:
         if register_status == "registered":
             from .semantic_match import schedule_emoji_index
 
-            target_emoji.image_bytes = None
-            self.emojis.append(target_emoji)
-            self._sync_emoji_catalog()
+            self.publish_registered_emoji(target_emoji)
             schedule_emoji_index(target_emoji.file_hash)
             logger.info(f"[register_emoji] Registered new emoji: {target_emoji.file_name}")
         elif register_status == "failed":

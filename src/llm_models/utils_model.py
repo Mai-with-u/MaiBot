@@ -14,7 +14,6 @@ import traceback
 import uuid
 
 from openai import APITimeoutError
-from rich.traceback import install
 
 from src.common.logger import get_logger
 from src.common.exceptions import OperationAbortedError
@@ -70,8 +69,6 @@ from src.llm_models.utils import compress_messages, llm_usage_recorder
 from src.services.model_task_usage_service import track_model_task_usage
 
 from .text_tool_call import normalize_text_tool_response
-
-install(extra_lines=3)
 
 logger = get_logger("llm_models")
 

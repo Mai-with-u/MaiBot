@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Set, Tuple
 import asyncio
 import threading
 
-from rich.traceback import install
 from sqlalchemy import or_
 from sqlmodel import col, select
 
@@ -20,8 +19,6 @@ from src.platform_io.route_key_factory import RouteKeyFactory
 
 if TYPE_CHECKING:
     from .message import SessionMessage
-
-install(extra_lines=3)
 
 logger = get_logger("chat_manager")
 

@@ -2,7 +2,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, Optional, Set
 
-from rich.traceback import install
 from sqlalchemy import update
 from sqlmodel import col, select
 
@@ -21,8 +20,6 @@ from src.config.config import config_manager
 from src.config.image_memory import is_image_memory_enabled
 from src.prompt.prompt_manager import prompt_manager
 from src.services.llm_service import LLMServiceClient
-
-install(extra_lines=3)
 
 PROJECT_ROOT = get_instance_root()
 DATA_DIR = PROJECT_ROOT / "data"

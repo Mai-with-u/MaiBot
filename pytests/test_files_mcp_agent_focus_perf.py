@@ -101,7 +101,7 @@ def test_filestore_streams_without_per_chunk_commit_and_download_slot_stays_free
     aborted = store.begin_upload("session-1", "partial.bin")
     store.append(aborted.file_ref, aborted.transfer_id, b"partial")
     handle = store._transfers[aborted.transfer_id].handle
-    store.abort(aborted.file_ref, aborted.transfer_id)
+    store.fail(aborted.file_ref, aborted.transfer_id, "文件传输已取消")
     assert handle.closed
     assert aborted.transfer_id not in store._transfers
 

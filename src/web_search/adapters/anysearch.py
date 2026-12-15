@@ -11,8 +11,6 @@ class AnySearchAdapter(HTTPAdapter):
         return f"{base if base.endswith('/v1') else base + '/v1'}/{action}"
 
     async def search(self, query: str, max_results: int) -> SearchResult:
-        if max_results > 10:
-            raise WebSearchError("AnySearch 的 max_results 不能超过 10")
         data = await self.post(self.endpoint("search"), {"query": query, "max_results": max_results})
         if data["code"] != 0:
             raise WebSearchError("AnySearch 返回业务错误")

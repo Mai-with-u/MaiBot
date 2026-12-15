@@ -1,7 +1,6 @@
 from asyncio import Task
 from typing import Any, Awaitable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
-from rich.traceback import install
 from sqlmodel import col, select
 
 import asyncio
@@ -23,9 +22,6 @@ from src.common.data_models.message_component_data_model import (
     TextComponent,
     VoiceComponent,
 )
-
-
-install(extra_lines=3)
 
 logger = get_logger("chat_message")
 

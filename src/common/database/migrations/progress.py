@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from datetime import timedelta
 from typing import Optional
 
@@ -93,14 +92,14 @@ class MigrationRemainingColumn(ProgressColumn):
         return Text(f"预估时间 {_format_duration(task.time_remaining)}")
 
 
-class BaseMigrationProgressReporter(ABC):
-    """数据库迁移进度上报器基类。"""
+class RichMigrationProgressReporter:
+    """基于 ``rich`` 的数据库迁移进度上报器。"""
 
-    def __enter__(self) -> "BaseMigrationProgressReporter":
+    def __enter__(self) -> "RichMigrationProgressReporter":
         """进入进度上报上下文。
 
         Returns:
-            BaseMigrationProgressReporter: 当前上报器实例。
+            RichMigrationProgressReporter: 当前上报器实例。
         """
         self.open()
         return self
@@ -115,96 +114,6 @@ class BaseMigrationProgressReporter(ABC):
         """
         del exc_type, exc_value, traceback
         self.close()
-
-    @abstractmethod
-    def open(self) -> None:
-        """打开进度上报资源。"""
-
-    @abstractmethod
-    def close(self) -> None:
-        """关闭进度上报资源。"""
-
-    @abstractmethod
-    def start(
-        self,
-        total_records: int,
-        total_tables: int,
-        description: str = "总迁移进度",
-        table_unit_name: str = "表",
-        record_unit_name: str = "记录",
-    ) -> None:
-        """启动一个新的迁移进度任务。
-
-        Args:
-            total_records: 任务记录总数。
-            total_tables: 任务表总数。
-            description: 任务描述。
-            table_unit_name: 表级进度单位名称。
-            record_unit_name: 记录级进度单位名称。
-        """
-
-    @abstractmethod
-    def advance(
-        self,
-        records: int = 0,
-        completed_tables: int = 0,
-        item_name: Optional[str] = None,
-    ) -> None:
-        """推进当前迁移进度任务。
-
-        Args:
-            records: 本次推进的记录数。
-            completed_tables: 本次完成的表数。
-            item_name: 当前完成的项目名称。
-        """
-
-
-class NullMigrationProgressReporter(BaseMigrationProgressReporter):
-    """不输出任何内容的空进度上报器。"""
-
-    def open(self) -> None:
-        """打开空进度上报器。"""
-
-    def close(self) -> None:
-        """关闭空进度上报器。"""
-
-    def start(
-        self,
-        total_records: int,
-        total_tables: int,
-        description: str = "总迁移进度",
-        table_unit_name: str = "表",
-        record_unit_name: str = "记录",
-    ) -> None:
-        """启动空进度任务。
-
-        Args:
-            total_records: 任务记录总数。
-            total_tables: 任务表总数。
-            description: 任务描述。
-            table_unit_name: 表级进度单位名称。
-            record_unit_name: 记录级进度单位名称。
-        """
-        del total_records, total_tables, description, table_unit_name, record_unit_name
-
-    def advance(
-        self,
-        records: int = 0,
-        completed_tables: int = 0,
-        item_name: Optional[str] = None,
-    ) -> None:
-        """推进空进度任务。
-
-        Args:
-            records: 本次推进的记录数。
-            completed_tables: 本次完成的表数。
-            item_name: 当前完成的项目名称。
-        """
-        del records, completed_tables, item_name
-
-
-class RichMigrationProgressReporter(BaseMigrationProgressReporter):
-    """基于 ``rich`` 的数据库迁移进度上报器。"""
 
     def __init__(
         self,
@@ -308,12 +217,3 @@ class RichMigrationProgressReporter(BaseMigrationProgressReporter):
             advance=progress_advance,
             completed_tables=updated_completed_tables,
         )
-
-
-def create_rich_migration_progress_reporter() -> BaseMigrationProgressReporter:
-    """创建默认的 ``rich`` 迁移进度上报器。
-
-    Returns:
-        BaseMigrationProgressReporter: 默认迁移进度上报器实例。
-    """
-    return RichMigrationProgressReporter()

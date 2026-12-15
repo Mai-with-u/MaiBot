@@ -1,31 +1,30 @@
-from typing import Any, cast
+from types import MappingProxyType
+from typing import cast
 from unittest.mock import AsyncMock
 
 from pydantic import ValidationError
+import httpx
 import pytest
 
 from src.core.tooling import ToolInvocation
 from src.maisaka.tool_result_store import ToolResultStore
+from src.web_search.adapters import http as web_http
 from src.web_search.adapters.registry import (
-    _WEB_ADAPTER_REGISTRY,
-    WebAdapterBuildContext,
-    WebAdapterSpec,
-    ensure_builtin_web_adapters_registered,
+    _builtin_web_adapters,
     get_web_adapter_spec,
-    list_builtin_web_adapters,
-    register_web_adapter,
     resolve_web_adapter_spec,
 )
 from src.web_search.adapters.stepsearch import MCPCaller
 from src.web_search.config import WebConfig, WebRuntimeConfig, WebSearchConfigError, WebServiceConfig, require_web_service
-from src.web_search.models import PageResult, SearchHit, SearchResult, WebSearchError
+from src.web_search.models import SearchResult, WebSearchError
 from src.web_search.provider import WebSearchToolProvider
 from src.web_search.service import WebSearchService
 
 
-def test_builtin_web_adapters_registered_with_expected_capabilities() -> None:
-    ensure_builtin_web_adapters_registered()
-    assert set(list_builtin_web_adapters()) >= {
+def test_builtin_web_adapters_are_static_read_only_with_expected_capabilities() -> None:
+    adapters = _builtin_web_adapters()
+    assert isinstance(adapters, MappingProxyType)
+    assert set(adapters) == {
         "anysearch",
         "deepseek",
         "exa",
@@ -71,88 +70,63 @@ def test_builtin_web_adapters_registered_with_expected_capabilities() -> None:
 
 
 @pytest.mark.asyncio
-async def test_custom_registered_web_adapter_works_across_config_service_and_provider(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ensure_builtin_web_adapters_registered()
-    monkeypatch.setattr(
-        "src.web_search.adapters.registry._WEB_ADAPTER_REGISTRY",
-        dict(_WEB_ADAPTER_REGISTRY),
-    )
+async def test_service_enforces_spec_limits_and_custom_transport_skips_shared_pool() -> None:
+    called = False
 
-    seen_calls: list[tuple[str, Any]] = []
-
-    class CustomAdapter:
-        def __init__(self, ctx: WebAdapterBuildContext) -> None:
-            self.ctx = ctx
-
-        async def search(self, query: str, count: int, **options: Any) -> SearchResult:
-            seen_calls.append(("search", (query, count, options)))
-            return SearchResult(
-                query=query,
-                results=[SearchHit(title="结果", url="https://example.org/a", snippet="摘要")],
-            )
-
-        async def fetch(self, url: str) -> PageResult:
-            seen_calls.append(("fetch", url))
-            return PageResult(url=url, title="大网页", content="X" * 500_001)
-
-    def _require_custom_key(name: str, config: WebServiceConfig) -> None:
-        if not config.api_key.strip():
-            raise WebSearchConfigError(f"{name} 缺少密钥")
-
-    register_web_adapter(
-        WebAdapterSpec(
-            name="acme_search",
-            factory=CustomAdapter,
-            max_query_chars=64,
-            max_results=7,
-            search_options_schema={"region": {"type": "string"}},
-            supports_extra_search_options=True,
-            supports_extra_fetch_options=False,
-            validate_runtime_credentials=_require_custom_key,
-            oversized_fetch_hint="自定义超长提示：请缩短页面",
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {"title": "结果", "url": "https://example.org/a", "snippet": "摘要"},
+                ]
+            },
         )
-    )
 
-    service_cfg = WebServiceConfig(adapter="acme_search", api_key="acme-key")
-    runtime_cfg = WebRuntimeConfig(
+    transport = httpx.MockTransport(handler)
+    service = WebSearchService(cast(MCPCaller, AsyncMock()), transport=transport)
+
+    ds_cfg = WebRuntimeConfig(
         enabled=True,
-        search="acme",
-        fetch="acme",
-        services={"acme": service_cfg},
+        search="ds",
+        fetch="ds",
+        services={"ds": WebServiceConfig(adapter="deepseek", api_key="ds-key")},
     )
-    assert require_web_service(runtime_cfg, "acme") is service_cfg
+    with pytest.raises(WebSearchError, match="128"):
+        await service.execute(ds_cfg, ToolInvocation("web_search", {"query": "a" * 129, "max_results": 3}))
+    assert called is False
 
-    service = WebSearchService(cast(MCPCaller, AsyncMock()))
-    provider = WebSearchToolProvider(service, lambda: runtime_cfg, store=ToolResultStore())
+    any_cfg = WebRuntimeConfig(
+        enabled=True,
+        search="any",
+        fetch="any",
+        services={"any": WebServiceConfig(adapter="anysearch", api_key="any-key")},
+    )
+    with pytest.raises(WebSearchError, match="1 到 10"):
+        await service.execute(any_cfg, ToolInvocation("web_search", {"query": "hello", "max_results": 11}))
+    assert called is False
 
+    fc_cfg = WebRuntimeConfig(
+        enabled=True,
+        search="fc",
+        fetch="fc",
+        services={"fc": WebServiceConfig(adapter="firecrawl", api_key="fc-key")},
+    )
+    with pytest.raises(WebSearchError, match="500"):
+        await service.execute(fc_cfg, ToolInvocation("web_search", {"query": "b" * 501, "max_results": 3}))
+    assert called is False
+
+    res = await service.execute(ds_cfg, ToolInvocation("web_search", {"query": "hello", "max_results": 2}))
+    assert isinstance(res, SearchResult) and len(res.results) == 1
+    assert called is True
+    assert not web_http._clients
+
+    provider = WebSearchToolProvider(service, lambda: ds_cfg, store=ToolResultStore())
     specs = {spec.name: spec for spec in await provider.list_tools()}
     search_schema = specs["web_search"].parameters_schema
     assert search_schema is not None
-    search_props = search_schema["properties"]
-    assert search_props["query"]["maxLength"] == 64
-    assert search_props["max_results"]["maximum"] == 7
-    assert "region" in search_props
-
-    # 自定义适配器支持扩展 search 参数
-    res = await service.execute(
-        runtime_cfg,
-        ToolInvocation("web_search", {"query": "hello", "max_results": 3, "region": "cn"}),
-    )
-    assert isinstance(res, SearchResult) and len(res.results) == 1
-    assert seen_calls[-1] == ("search", ("hello", 3, {"region": "cn"}))
-
-    # 不支持扩展 fetch 参数时应直接拒绝
-    with pytest.raises(WebSearchError, match="web_fetch 仅支持必填参数 url"):
-        await service.execute(
-            runtime_cfg,
-            ToolInvocation("web_fetch", {"url": "https://example.org", "extra": True}),
-        )
-
-    # 超过 500000 字符时透传 spec 自定义提示语
-    exec_result = await provider.invoke(
-        ToolInvocation("web_fetch", {"url": "https://example.org"}, session_id="chat-1"),
-    )
-    assert exec_result.success is False
-    assert exec_result.error_message == "自定义超长提示：请缩短页面"
+    assert search_schema["properties"]["query"]["maxLength"] == 128
+    assert search_schema["properties"]["max_results"]["maximum"] == 20
+    await provider.close()

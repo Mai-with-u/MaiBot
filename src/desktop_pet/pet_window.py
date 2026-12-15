@@ -169,9 +169,6 @@ def apply_region(
     hwnd: int,
     rects: List[List[float]],
     scale: float,
-    *,
-    native_user32: Any = None,
-    native_gdi32: Any = None,
 ) -> None:
     """把窗口可见/可点击区域设为矩形或圆角矩形的并集。
 
@@ -180,8 +177,8 @@ def apply_region(
         rects: ``[x, y, 宽, 高, 圆角半径]`` 列表，单位为 CSS 像素。
         scale: CSS 像素到物理像素的缩放比例。
     """
-    win_user = user32 if native_user32 is None else native_user32
-    win_gdi = gdi32 if native_gdi32 is None else native_gdi32
+    win_user = user32
+    win_gdi = gdi32
     plain: List[Tuple[int, int, int, int]] = []
     rounded: List[Tuple[Tuple[int, int, int, int], int]] = []
     for x, y, width, height, radius in rects:

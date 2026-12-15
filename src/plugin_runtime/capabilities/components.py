@@ -64,7 +64,11 @@ class _RuntimeComponentManagerProtocol(Protocol):
 
     def _resolve_component_toggle_target(
         self, name: str, component_type: str
-    ) -> tuple[Optional["ComponentEntry"], Optional[str]]: ...
+    ) -> tuple[Optional["PluginSupervisor"], Optional["ComponentEntry"], Optional[str]]: ...
+
+    def _toggle_component_enabled(
+        self, args: Dict[str, Any], *, enabled: bool
+    ) -> Dict[str, Any]: ...
 
     def _iter_plugin_dirs(self) -> Iterable[Path]: ...
 
@@ -665,26 +669,20 @@ class RuntimeComponentCapabilityMixin:
             plugins.extend(sv._registered_plugins.keys())
         return {"success": True, "plugins": plugins}
 
-    async def _cap_component_list_registered_plugins(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
-    ) -> Any:
-        plugins: List[str] = []
-        for sv in self.supervisors:
-            plugins.extend(sv._registered_plugins.keys())
-        return {"success": True, "plugins": plugins}
+    _cap_component_list_registered_plugins = _cap_component_list_loaded_plugins
 
     def _resolve_component_toggle_target(
         self: _RuntimeComponentManagerProtocol, name: str, component_type: str
-    ) -> tuple[Optional["ComponentEntry"], Optional[str]]:
+    ) -> tuple[Optional["PluginSupervisor"], Optional["ComponentEntry"], Optional[str]]:
         normalized_component_type = self._normalize_component_type(component_type)
-        short_name_matches: List["ComponentEntry"] = []
+        short_name_matches: List[tuple["PluginSupervisor", "ComponentEntry"]] = []
         for sv in self.supervisors:
             comp = sv.component_registry.get_component(name)
             if comp is not None and comp.component_type == normalized_component_type:
-                return comp, None
+                return sv, comp, None
 
             short_name_matches.extend(
-                candidate
+                (sv, candidate)
                 for candidate in sv.component_registry.get_components_by_type(
                     normalized_component_type,
                     enabled_only=False,
@@ -693,64 +691,50 @@ class RuntimeComponentCapabilityMixin:
             )
 
         if len(short_name_matches) == 1:
-            return short_name_matches[0], None
+            matched_supervisor, matched_comp = short_name_matches[0]
+            return matched_supervisor, matched_comp, None
         if len(short_name_matches) > 1:
-            return None, f"组件名不唯一: {name} ({normalized_component_type})，请使用完整名 plugin_id.component_name"
-        return None, f"未找到组件: {name} ({normalized_component_type})"
+            return None, None, f"组件名不唯一: {name} ({normalized_component_type})，请使用完整名 plugin_id.component_name"
+        return None, None, f"未找到组件: {name} ({normalized_component_type})"
+
+    def _toggle_component_enabled(
+        self: _RuntimeComponentManagerProtocol, args: Dict[str, Any], *, enabled: bool
+    ) -> Dict[str, Any]:
+        name: str = args.get("name", "")
+        component_type: str = args.get("component_type", "")
+        version: str = args.get("version", "")
+        scope: str = args.get("scope", "global")
+        stream_id: str = args.get("stream_id", "")
+        action_label = "启用" if enabled else "禁用"
+        if not name or not component_type:
+            return {"success": False, "error": "缺少必要参数 name 或 component_type"}
+        if scope != "global" or stream_id:
+            return {"success": False, "error": f"当前仅支持全局组件{action_label}，不支持 scope/stream_id 定位"}
+
+        if self._is_api_component_type(component_type):
+            supervisor, api_entry, error = self._resolve_api_toggle_target(name, version)
+            if supervisor is None or api_entry is None:
+                return {"success": False, "error": error or f"未找到 API: {name}"}
+            supervisor.api_registry.toggle_api_status(api_entry.registry_key, enabled)
+            return {"success": True}
+
+        supervisor, comp, error = self._resolve_component_toggle_target(name, component_type)
+        if supervisor is None or comp is None:
+            return {"success": False, "error": error or f"未找到组件: {name} ({component_type})"}
+
+        if not supervisor.component_registry.toggle_component_status(comp.full_name, enabled):
+            return {"success": False, "error": f"未找到组件: {name} ({component_type})"}
+        return {"success": True}
 
     async def _cap_component_enable(
         self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
-        name: str = args.get("name", "")
-        component_type: str = args.get("component_type", "")
-        version: str = args.get("version", "")
-        scope: str = args.get("scope", "global")
-        stream_id: str = args.get("stream_id", "")
-        if not name or not component_type:
-            return {"success": False, "error": "缺少必要参数 name 或 component_type"}
-        if scope != "global" or stream_id:
-            return {"success": False, "error": "当前仅支持全局组件启用，不支持 scope/stream_id 定位"}
-
-        if self._is_api_component_type(component_type):
-            supervisor, api_entry, error = self._resolve_api_toggle_target(name, version)
-            if supervisor is None or api_entry is None:
-                return {"success": False, "error": error or f"未找到 API: {name}"}
-            supervisor.api_registry.toggle_api_status(api_entry.registry_key, True)
-            return {"success": True}
-
-        comp, error = self._resolve_component_toggle_target(name, component_type)
-        if comp is None:
-            return {"success": False, "error": error or f"未找到组件: {name} ({component_type})"}
-
-        comp.enabled = True
-        return {"success": True}
+        return self._toggle_component_enabled(args, enabled=True)
 
     async def _cap_component_disable(
         self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
-        name: str = args.get("name", "")
-        component_type: str = args.get("component_type", "")
-        version: str = args.get("version", "")
-        scope: str = args.get("scope", "global")
-        stream_id: str = args.get("stream_id", "")
-        if not name or not component_type:
-            return {"success": False, "error": "缺少必要参数 name 或 component_type"}
-        if scope != "global" or stream_id:
-            return {"success": False, "error": "当前仅支持全局组件禁用，不支持 scope/stream_id 定位"}
-
-        if self._is_api_component_type(component_type):
-            supervisor, api_entry, error = self._resolve_api_toggle_target(name, version)
-            if supervisor is None or api_entry is None:
-                return {"success": False, "error": error or f"未找到 API: {name}"}
-            supervisor.api_registry.toggle_api_status(api_entry.registry_key, False)
-            return {"success": True}
-
-        comp, error = self._resolve_component_toggle_target(name, component_type)
-        if comp is None:
-            return {"success": False, "error": error or f"未找到组件: {name} ({component_type})"}
-
-        comp.enabled = False
-        return {"success": True}
+        return self._toggle_component_enabled(args, enabled=False)
 
     async def _cap_component_load_plugin(
         self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]

@@ -223,7 +223,7 @@ async def finalize(job_id: str) -> None:
     from src.services.sharing_group_service import refresh as refresh_sharing_groups
 
     job = await asyncio.to_thread(store.get, job_id)
-    chat_manager.last_messages.pop(job["target"], None)
+    chat_manager.evict_last_message(job["target"])
     await asyncio.to_thread(refresh_sharing_groups)
     expression_vector_service._notify_index()
     await asyncio.to_thread(store.update, job_id, "completed", job["payload"])

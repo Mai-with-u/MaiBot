@@ -1,6 +1,6 @@
 import type { PluginInfo, PluginReleaseCatalog } from '@/types/plugin'
 
-import { ApiError, backendApi } from '@/lib/http'
+import { backendApi } from '@/lib/http'
 import { pluginProgressClient } from '@/lib/plugin-progress-client'
 
 import type { GitStatus, MaimaiVersion } from './types'
@@ -310,20 +310,9 @@ export async function fetchPluginDocument(
  * 检查本机 Git 安装状态
  */
 export async function checkGitStatus(): Promise<GitStatus> {
-  try {
-    return await backendApi.get<GitStatus>('/api/webui/plugins/git-status', {
-      errorMessage: '无法检测 Git 安装状态',
-    })
-  } catch (error) {
-    // 保持原有行为：HTTP 错误 / 响应解析失败时按“无法检测”处理；网络层失败与认证失效（401）仍向上抛出
-    if (error instanceof ApiError && error.status !== undefined && error.status !== 401) {
-      return {
-        installed: false,
-        error: '无法检测 Git 安装状态',
-      }
-    }
-    throw error
-  }
+  return backendApi.get<GitStatus>('/api/webui/plugins/git-status', {
+    errorMessage: '无法检测 Git 安装状态',
+  })
 }
 
 /**

@@ -185,15 +185,12 @@ describe('plugin-api/marketplace', () => {
       })
     })
 
-    it('HTTP 错误按无法检测处理，401 与网络层失败向上抛出', async () => {
+    it('HTTP 错误、401 与网络层失败均向上抛出', async () => {
       httpMocks.backendApi.get.mockRejectedValueOnce(
         new httpMocks.ApiError('服务器错误', { status: 500 })
       )
       const marketplace = await loadMarketplace()
-      await expect(marketplace.checkGitStatus()).resolves.toEqual({
-        installed: false,
-        error: '无法检测 Git 安装状态',
-      })
+      await expect(marketplace.checkGitStatus()).rejects.toThrow('服务器错误')
 
       httpMocks.backendApi.get.mockRejectedValueOnce(
         new httpMocks.ApiError('未认证', { status: 401 })

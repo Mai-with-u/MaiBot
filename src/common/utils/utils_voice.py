@@ -1,4 +1,3 @@
-from rich.traceback import install
 from typing import Optional
 
 import base64
@@ -6,9 +5,6 @@ import base64
 from src.common.logger import get_logger
 from src.config.config import global_config
 from src.services.llm_service import LLMServiceClient
-
-
-install(extra_lines=3)
 
 logger = get_logger("voice_utils")
 

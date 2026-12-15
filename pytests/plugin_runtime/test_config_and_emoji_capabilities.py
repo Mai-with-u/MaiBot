@@ -132,10 +132,18 @@ async def test_get_emoji_for_emotion_returns_none_when_all_similarities_zero(
     image_path = tmp_path / "unrelated.png"
     image_path.write_bytes(_PNG_BYTES)
     worried = MaiEmoji(image_path)
+    worried.file_hash = "hash-worried"
     worried.description = "担忧"
+    emoji_manager._cache_normalized_emotions(worried)
     wronged = MaiEmoji(image_path)
+    wronged.file_hash = "hash-wronged"
     wronged.description = "委屈"
-    monkeypatch.setattr(emoji_manager, "emojis", [worried, wronged])
+    emoji_manager._cache_normalized_emotions(wronged)
+    monkeypatch.setattr(
+        emoji_manager,
+        "_emoji_by_hash",
+        {worried.file_hash: worried, wronged.file_hash: wronged},
+    )
 
     result = await emoji_manager.get_emoji_for_emotion("开心")
 

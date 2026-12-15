@@ -409,9 +409,7 @@ def test_emoji_cleanup_preserves_failed_files_and_their_records(
     monkeypatch.setattr(system_routes, "_EMOJI_DIR", root)
     monkeypatch.setattr(system_routes, "_EMOJI_THUMBNAIL_DIR", thumbs)
     manager = emoji_manager_module.emoji_manager
-    monkeypatch.setattr(manager, "emojis", [])
     monkeypatch.setattr(manager, "_emoji_by_hash", {})
-    monkeypatch.setattr(manager, "_emoji_num", 0)
 
     with Session(engine) as session:
         for name in ("removed", "locked", "missing", "outside", "unselected"):

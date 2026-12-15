@@ -8,16 +8,12 @@ import io
 import traceback
 
 from PIL import Image as PILImage
-from rich.traceback import install
 
 from src.common.database.database_model import Images, ImageType
 from src.common.logger import get_logger
 from src.common.utils.image_path import resolve_stored_image_path, serialize_stored_image_path
 
 from . import BaseDatabaseDataModel
-
-
-install(extra_lines=3)
 
 logger = get_logger("emoji")
 

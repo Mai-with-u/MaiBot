@@ -1,4 +1,3 @@
-from rich.traceback import install
 from typing import Any, Optional, Tuple
 
 import asyncio
@@ -10,8 +9,6 @@ from src.common.message_server.api import get_global_api
 from src.webui.routers.chat.serializers import serialize_message_sequence
 
 from .message import SessionMessage
-
-install(extra_lines=3)
 
 logger = get_logger("sender")
 
