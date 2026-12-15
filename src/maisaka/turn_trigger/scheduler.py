@@ -62,6 +62,10 @@ class MessageTurnScheduler(ABC):
         """停止场景定时任务。"""
         return None
 
+    def discard_pending_window(self) -> None:
+        """丢弃已消费批次的调度窗口，避免继续持有旧消息编号。"""
+        return None
+
     def schedule_message_turn(self) -> None:
         runtime = self._runtime
         if runtime._message_turn_scheduled:

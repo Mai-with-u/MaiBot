@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Literal, Optional, Protocol, cast
+from typing import Any, Literal, Optional, Protocol, cast
 from unittest.mock import AsyncMock, Mock
 import asyncio
 
@@ -13,7 +13,7 @@ from src.chat.message_receive.message import SessionMessage
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import CycleEnd, CycleRuntimeState, MaisakaReasoningEngine, TurnStartContext
-from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
+from src.maisaka.runtime import MAX_RETAINED_MESSAGE_CACHE_SIZE, MaisakaHeartFlowChatting, PlannerInterruptController
 from src.maisaka.scenes.group import scheduling
 from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 from src.maisaka.turn_trigger.gates import WaitTimeoutTrigger
@@ -541,3 +541,33 @@ async def test_silence_reuses_context_without_pending_messages(monkeypatch: pyte
     assert runtime.message_cache == original_cache
     assert not scheduler._silence_triggered
     runtime._enter_running_state.assert_called_once()
+
+
+def test_collect_pending_messages_prunes_consumed_cache_and_window() -> None:
+    runtime = MaisakaHeartFlowChatting.__new__(MaisakaHeartFlowChatting)
+    total = MAX_RETAINED_MESSAGE_CACHE_SIZE * 15 + 1
+    runtime.message_cache = [_session_message(str(i)) for i in range(total)]
+    runtime._last_processed_index = 0
+    runtime._fixed_message_debouncer = cast(Any, SimpleNamespace(consume=Mock()))
+    scheduler = SimpleNamespace(discard_pending_window=Mock())
+    runtime._message_turn_scheduler = cast(Any, scheduler)
+    runtime.log_prefix = "test"
+
+    batch = runtime._collect_pending_messages()
+
+    assert len(batch) == total
+    assert len(runtime.message_cache) == MAX_RETAINED_MESSAGE_CACHE_SIZE
+    assert runtime._last_processed_index == MAX_RETAINED_MESSAGE_CACHE_SIZE
+    assert runtime.message_cache == batch[-MAX_RETAINED_MESSAGE_CACHE_SIZE:]
+    scheduler.discard_pending_window.assert_called_once()
+
+
+def test_group_scheduler_discards_consumed_pending_window() -> None:
+    scheduler = make_scheduler()
+    scheduler._pending = cast(Any, SimpleNamespace(message_ids=["stale"]))
+    scheduler._last_batch = (["stale"], 1)
+
+    scheduler.discard_pending_window()
+
+    assert scheduler._pending is None
+    assert scheduler._last_batch == ([], 0)
