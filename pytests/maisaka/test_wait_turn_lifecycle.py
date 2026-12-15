@@ -11,7 +11,7 @@ from src.chat.message_receive.message import SessionMessage
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine
 from src.maisaka.runtime import MaisakaHeartFlowChatting
-from src.maisaka.scenes.private import PrivateTurnScheduler
+from src.maisaka.scenes.private_scene import PrivateTurnScheduler
 
 
 class _CooldownStub(Protocol):

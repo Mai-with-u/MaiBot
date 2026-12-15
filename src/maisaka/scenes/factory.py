@@ -3,8 +3,8 @@
 from typing import Optional
 
 from .base import ChatPromptProfile, ChatScene, UnscopedPromptProfile
-from .group import GroupChatScene
-from .private import PrivateChatScene
+from .group_scene import GroupChatScene
+from .private_scene import PrivateChatScene
 
 _GROUP = GroupChatScene()
 _PRIVATE = PrivateChatScene()

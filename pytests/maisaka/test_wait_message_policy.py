@@ -157,7 +157,7 @@ async def test_private_resume_wait_filters_self_messages_and_defers_running_stat
 ) -> None:
     from typing import Any
 
-    from src.maisaka.scenes.private import PrivateTurnScheduler
+    from src.maisaka.scenes.private_scene import PrivateTurnScheduler
 
     monkeypatch.setattr(
         "src.maisaka.turn_trigger.messages.get_online_bot_accounts",

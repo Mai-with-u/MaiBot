@@ -22,7 +22,7 @@ from src.common.utils.utils_message import MessageUtils
 from src.config.official_configs import ExtraPromptItem, LearningItem, TalkRuleGroup, TalkRuleGroups, TalkRulesItem
 from src.maisaka.focus.group_runtime import FocusGroupRuntime
 from src.maisaka.runtime import MaisakaHeartFlowChatting
-from src.maisaka.scenes.group import GroupChatScene
+from src.maisaka.scenes.group_scene import GroupChatScene
 
 
 @pytest.fixture

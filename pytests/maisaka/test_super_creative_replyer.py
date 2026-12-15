@@ -25,7 +25,7 @@ from src.llm_models.payload_content.tool_option import ToolCall
 from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
 from src.maisaka.display.reasoning_steps import reasoning_trace_id
 from src.maisaka.display.runtime_mixin import MaisakaRuntimeDisplayMixin
-from src.maisaka.scenes.private import PrivatePromptProfile
+from src.maisaka.scenes.private_scene import PrivatePromptProfile
 from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
 from src.webui.routers import reasoning_process
 
