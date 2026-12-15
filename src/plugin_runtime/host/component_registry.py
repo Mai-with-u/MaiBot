@@ -10,14 +10,14 @@
 """
 
 from enum import Enum
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, TypedDict
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, TypedDict
 
 import contextlib
 import re
 
-from src.core.tooling import normalize_tool_description
 from src.common.logger import get_logger
-from src.plugin_runtime.protocol.envelope import ComponentChatScope
+from src.core.tooling import normalize_tool_description
+from src.plugin_runtime.protocol.envelope import ComponentChatScope, ComponentDeclaration
 
 from .component_timeout import normalize_component_timeout_ms
 from .hook_spec_registry import HookSpecRegistry
@@ -371,28 +371,6 @@ class HookHandlerEntry(ComponentEntry):
             raise ValueError(f"HookHandler 顺序槽位不合法: {raw_value}")
         return normalized_value
 
-    @staticmethod
-    def _normalize_timeout_ms(raw_value: Any) -> int:
-        """规范化 Hook 超时配置。
-
-        Args:
-            raw_value: 原始超时值。
-
-        Returns:
-            int: 规范化后的超时毫秒数。
-
-        Raises:
-            ValueError: 当超时值为负数或无法转换为整数时抛出。
-        """
-
-        try:
-            timeout_ms = int(raw_value or 0)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"HookHandler 超时配置不合法: {raw_value}") from exc
-        if timeout_ms < 0:
-            raise ValueError(f"HookHandler 超时配置不能为负数: {raw_value}")
-        return timeout_ms
-
     @property
     def is_blocking(self) -> bool:
         """返回当前 Hook 是否为阻塞模式。"""
@@ -594,7 +572,7 @@ class ComponentRegistry:
         if self._hook_spec_registry is None:
             return
 
-        hook_spec = self._hook_spec_registry.get_hook_spec(component.hook)
+        hook_spec = self._hook_spec_registry.get_hook_spec_readonly(component.hook)
         if hook_spec is None:
             raise ComponentRegistrationError(
                 f"HookHandler {component.full_name} 声明了未注册的 Hook: {component.hook}",
@@ -817,7 +795,11 @@ class ComponentRegistry:
         self._add_component_entry(component)
         return True
 
-    def register_plugin_components(self, plugin_id: str, components: List[Dict[str, Any]]) -> int:
+    def register_plugin_components(
+        self,
+        plugin_id: str,
+        components: Sequence[ComponentDeclaration | Dict[str, Any]],
+    ) -> int:
         """批量替换一个插件的组件集合。
 
         该方法会先完整校验所有组件声明，只有全部通过后才会替换旧组件，
@@ -825,7 +807,7 @@ class ComponentRegistry:
 
         Args:
             plugin_id: 插件 ID。
-            components: 组件声明字典列表。
+            components: 强类型 ``ComponentDeclaration`` 或组件声明字典序列。
 
         Returns:
             int: 实际注册的组件数量。
@@ -836,22 +818,35 @@ class ComponentRegistry:
 
         prepared_components: List[ComponentEntry] = []
         for component_data in components:
-            raw_metadata = (
-                dict(component_data.get("metadata", {}))
-                if isinstance(component_data.get("metadata"), dict)
-                else {}
-            )
-            prepared_components.append(
-                self._build_component_entry(
-                    name=str(component_data.get("name", "") or ""),
-                    component_type=str(component_data.get("component_type", "") or ""),
-                    plugin_id=plugin_id,
-                    metadata=raw_metadata,
-                    chat_scope=component_data.get("chat_scope", "all"),
-                    allowed_session=component_data.get("allowed_session"),
-                    platforms=component_data.get("platforms"),
+            if isinstance(component_data, ComponentDeclaration):
+                prepared_components.append(
+                    self._build_component_entry(
+                        name=component_data.name,
+                        component_type=component_data.component_type,
+                        plugin_id=plugin_id,
+                        metadata=dict(component_data.metadata),
+                        chat_scope=component_data.chat_scope,
+                        allowed_session=component_data.allowed_session,
+                        platforms=component_data.platforms,
+                    )
                 )
-            )
+            else:
+                raw_metadata = (
+                    dict(component_data.get("metadata", {}))
+                    if isinstance(component_data.get("metadata"), dict)
+                    else {}
+                )
+                prepared_components.append(
+                    self._build_component_entry(
+                        name=str(component_data.get("name", "") or ""),
+                        component_type=str(component_data.get("component_type", "") or ""),
+                        plugin_id=plugin_id,
+                        metadata=raw_metadata,
+                        chat_scope=component_data.get("chat_scope", "all"),
+                        allowed_session=component_data.get("allowed_session"),
+                        platforms=component_data.get("platforms"),
+                    )
+                )
 
         names: Dict[str, ComponentEntry] = {}
         for component in prepared_components:
@@ -935,20 +930,6 @@ class ComponentRegistry:
             comp.enabled = enabled
         self._invalidate_handler_caches()
         return True
-
-    def set_component_enabled(self, full_name: str, enabled: bool, session_id: Optional[str] = None) -> bool:
-        """设置指定组件的启用状态。
-
-        Args:
-            full_name: 组件全名。
-            enabled: 目标启用状态。
-            session_id: 可选的会话 ID，仅对该会话生效。
-
-        Returns:
-            bool: 是否设置成功。
-        """
-
-        return self.toggle_component_status(full_name, enabled, session_id=session_id)
 
     def toggle_plugin_status(self, plugin_id: str, enabled: bool, session_id: Optional[str] = None) -> int:
         """批量启用或禁用某插件的所有组件。
@@ -1259,33 +1240,6 @@ class ComponentRegistry:
             if isinstance(comp, ToolEntry):
                 tools.append(comp)
         return tools
-
-    def get_tools_for_llm(self, *, enabled_only: bool = True, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """兼容旧接口，返回可供 LLM 使用的工具条目列表。
-
-        Args:
-            enabled_only: 是否仅返回启用的组件。
-            session_id: 可选的会话 ID，若提供则考虑会话禁用状态。
-
-        Returns:
-            List[Dict[str, Any]]: 兼容旧结构的工具组件字典列表。
-        """
-
-        return [
-            {
-                "name": tool.full_name,
-                "description": tool.description,
-                "parameters": (
-                    dict(tool.parameters_raw)
-                    if isinstance(tool.parameters_raw, dict) and tool.parameters_raw
-                    else tool._get_parameters_schema() or {}
-                ),
-                "parameters_raw": tool.parameters_raw,
-                "enabled": tool.enabled,
-                "plugin_id": tool.plugin_id,
-            }
-            for tool in self.get_tools(enabled_only=enabled_only, session_id=session_id)
-        ]
 
     # ====== 统计信息 ======
     def get_stats(self) -> StatusDict:

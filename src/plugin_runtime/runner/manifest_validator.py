@@ -978,29 +978,6 @@ class ManifestValidator:
                     continue
                 yield candidate_path, parsed_manifest
 
-    def build_plugin_dependency_map(
-        self,
-        plugin_dirs: Iterable[Path],
-        require_entrypoint: bool = True,
-        enabled_only: bool = False,
-    ) -> Dict[str, List[str]]:
-        """扫描目录并构建 ``plugin_id -> 依赖插件 ID 列表`` 映射。
-
-        Args:
-            plugin_dirs: 一个或多个插件根目录。
-            require_entrypoint: 是否要求每个插件目录内存在 ``plugin.py``。
-            enabled_only: 是否忽略禁用插件及其依赖关系。
-
-        Returns:
-            Dict[str, List[str]]: 所有成功解析到的插件依赖映射。
-        """
-        dependency_map: Dict[str, List[str]] = {}
-        for _plugin_path, manifest in self.iter_plugin_manifests(
-            plugin_dirs, require_entrypoint=require_entrypoint, enabled_only=enabled_only
-        ):
-            dependency_map[manifest.id] = manifest.plugin_dependency_ids
-        return dependency_map
-
     def read_plugin_id_from_plugin_path(self, plugin_path: Path, require_entrypoint: bool = True) -> Optional[str]:
         """从单个插件目录中读取规范化后的插件 ID。
 

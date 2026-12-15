@@ -1,9 +1,10 @@
 """Host 侧插件 API 动态注册表。"""
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from src.common.logger import get_logger
+from src.plugin_runtime.protocol.envelope import ComponentDeclaration
 
 from .component_timeout import normalize_component_timeout_ms
 
@@ -127,6 +128,23 @@ class APIRegistry:
             return False
         return entry.enabled
 
+    def _register_entry(self, entry: APIEntry) -> bool:
+        """将已构造好的 API 条目写入全部索引。"""
+        if not entry.name:
+            logger.warning(f"插件 {entry.plugin_id} 存在空 API 名称声明，已忽略")
+            return False
+
+        existing_entry = self._apis.get(entry.registry_key)
+        if existing_entry is not None:
+            logger.warning(f"API {entry.registry_key} 已存在，覆盖旧条目")
+            self._remove_entry(existing_entry)
+
+        self._apis[entry.registry_key] = entry
+        self._by_full_name.setdefault(entry.full_name, []).append(entry)
+        self._by_plugin.setdefault(entry.plugin_id, []).append(entry)
+        self._by_name.setdefault(entry.name, []).append(entry)
+        return True
+
     def register_api(self, name: str, plugin_id: str, metadata: Dict[str, Any]) -> bool:
         """注册单个 API 条目。"""
 
@@ -136,36 +154,37 @@ class APIRegistry:
             return False
 
         entry = APIEntry.from_metadata(name=normalized_name, plugin_id=plugin_id, metadata=metadata)
-        existing_entry = self._apis.get(entry.registry_key)
-        if existing_entry is not None:
-            logger.warning(f"API {entry.registry_key} 已存在，覆盖旧条目")
-            self._remove_entry(existing_entry)
+        return self._register_entry(entry)
 
-        self._apis[entry.registry_key] = entry
-        self._by_full_name.setdefault(entry.full_name, []).append(entry)
-        self._by_plugin.setdefault(plugin_id, []).append(entry)
-        self._by_name.setdefault(entry.name, []).append(entry)
-        return True
-
-    def register_plugin_apis(self, plugin_id: str, components: List[Dict[str, Any]]) -> int:
+    def register_plugin_apis(
+        self,
+        plugin_id: str,
+        components: Sequence[ComponentDeclaration | Dict[str, Any]],
+    ) -> int:
         """批量注册某个插件声明的全部 API。"""
 
         count = 0
         for component in components:
-            if not self._is_api_component(component.get("component_type")):
-                continue
-            if self.register_api(
-                name=str(component.get("name", "") or ""),
-                plugin_id=plugin_id,
-                metadata=component.get("metadata", {}) if isinstance(component.get("metadata"), dict) else {},
-            ):
-                count += 1
+            if isinstance(component, ComponentDeclaration):
+                if not self._is_api_component(component.component_type):
+                    continue
+                if self.register_api(name=component.name, plugin_id=plugin_id, metadata=component.metadata):
+                    count += 1
+            else:
+                if not self._is_api_component(component.get("component_type")):
+                    continue
+                if self.register_api(
+                    name=str(component.get("name", "") or ""),
+                    plugin_id=plugin_id,
+                    metadata=component.get("metadata", {}) if isinstance(component.get("metadata"), dict) else {},
+                ):
+                    count += 1
         return count
 
     def replace_plugin_dynamic_apis(
         self,
         plugin_id: str,
-        components: List[Dict[str, Any]],
+        components: Sequence[ComponentDeclaration | Dict[str, Any]],
         *,
         offline_reason: str = "动态 API 已下线",
     ) -> Tuple[int, int]:
@@ -176,20 +195,28 @@ class APIRegistry:
         registered_count = 0
 
         for component in components:
-            if not self._is_api_component(component.get("component_type")):
-                continue
-            metadata = component.get("metadata", {}) if isinstance(component.get("metadata"), dict) else {}
-            dynamic_metadata = dict(metadata)
+            if isinstance(component, ComponentDeclaration):
+                if not self._is_api_component(component.component_type):
+                    continue
+                raw_name = component.name
+                raw_metadata = component.metadata
+            else:
+                if not self._is_api_component(component.get("component_type")):
+                    continue
+                raw_name = str(component.get("name", "") or "")
+                raw_metadata = component.get("metadata", {}) if isinstance(component.get("metadata"), dict) else {}
+
+            dynamic_metadata = dict(raw_metadata)
             dynamic_metadata["dynamic"] = True
             dynamic_metadata.pop("offline_reason", None)
 
             entry = APIEntry.from_metadata(
-                name=str(component.get("name", "") or ""),
+                name=raw_name,
                 plugin_id=plugin_id,
                 metadata=dynamic_metadata,
             )
             desired_registry_keys.add(entry.registry_key)
-            if self.register_api(entry.name, plugin_id, dynamic_metadata):
+            if self._register_entry(entry):
                 registered_count += 1
 
         offlined_count = 0

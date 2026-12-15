@@ -190,22 +190,18 @@ class ReplyExtensionExecution:
         self._assert_active(target)
         timeout_ms = resolve_component_rpc_timeout_ms(target.entry.timeout_ms)
         try:
-            response = await asyncio.wait_for(
-                target.supervisor.invoke_plugin(
-                    "plugin.invoke_reply_extension", target.entry.plugin_id, target.entry.name,
-                    {
-                        "phase": phase, "reply_id": self.reply_id, "call_id": self.call_id,
-                        "session_id": self.context.session_id, "reply_message_id": self.reply_message_id,
-                        "chat": asdict(self.context), "parameters": deepcopy(self.parameters[name]),
-                        "text": text, "messages": deepcopy(messages),
-                    }, timeout_ms=timeout_ms,
-                ), timeout=timeout_ms / 1000,
+            response = await target.supervisor.invoke_plugin(
+                "plugin.invoke_reply_extension", target.entry.plugin_id, target.entry.name,
+                {
+                    "phase": phase, "reply_id": self.reply_id, "call_id": self.call_id,
+                    "session_id": self.context.session_id, "reply_message_id": self.reply_message_id,
+                    "chat": asdict(self.context), "parameters": deepcopy(self.parameters[name]),
+                    "text": text, "messages": deepcopy(messages),
+                }, timeout_ms=timeout_ms,
             )
         except Exception as exc:
             raise RuntimeError(f"回复扩展 {name} {phase} 调用失败（超时上限 {timeout_ms}ms）：{exc}") from exc
         self._assert_active(target)
-        if response.error:
-            raise RuntimeError(f"回复扩展 {name} {phase} RPC 失败：{response.error}")
         payload = response.payload
         if payload.get("success") is not True:
             raise RuntimeError(f"回复扩展 {name} {phase} 执行失败：{payload.get('result')}")

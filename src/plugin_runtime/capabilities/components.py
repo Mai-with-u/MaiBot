@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import asyncio
 import tomlkit
@@ -14,109 +14,12 @@ if TYPE_CHECKING:
     from src.plugin_runtime.host.api_registry import APIEntry
     from src.plugin_runtime.host.component_registry import ComponentEntry
     from src.plugin_runtime.host.supervisor import PluginSupervisor
-
-
-class _RuntimeComponentManagerProtocol(Protocol):
-    @property
-    def supervisors(self) -> List["PluginSupervisor"]: ...
-
-    def _normalize_component_type(self, component_type: str) -> str: ...
-
-    def _is_api_component_type(self, component_type: str) -> bool: ...
-
-    def _serialize_api_entry(self, entry: "APIEntry") -> Dict[str, Any]: ...
-
-    def _serialize_api_component_entry(self, entry: "APIEntry") -> Dict[str, Any]: ...
-
-    def _is_api_visible_to_plugin(self, entry: "APIEntry", caller_plugin_id: str) -> bool: ...
-
-    def _normalize_api_reference(self, api_name: str, version: str = "") -> tuple[str, str]: ...
-
-    def _build_api_unavailable_error(self, entry: "APIEntry") -> str: ...
-
-    def _collect_api_reference_matches(
-        self,
-        caller_plugin_id: str,
-        normalized_api_name: str,
-        normalized_version: str,
-    ) -> tuple[List[tuple["PluginSupervisor", "APIEntry"]], List[tuple["PluginSupervisor", "APIEntry"]], bool]: ...
-
-    def _collect_api_toggle_reference_matches(
-        self,
-        normalized_name: str,
-        normalized_version: str,
-    ) -> List[tuple["PluginSupervisor", "APIEntry"]]: ...
-
-    def _get_supervisor_for_plugin(self, plugin_id: str) -> Optional["PluginSupervisor"]: ...
-
-    def _resolve_api_target(
-        self,
-        caller_plugin_id: str,
-        api_name: str,
-        version: str = "",
-    ) -> tuple[Optional["PluginSupervisor"], Optional["APIEntry"], Optional[str]]: ...
-
-    def _resolve_api_toggle_target(
-        self,
-        name: str,
-        version: str = "",
-    ) -> tuple[Optional["PluginSupervisor"], Optional["APIEntry"], Optional[str]]: ...
-
-    def _resolve_component_toggle_target(
-        self, name: str, component_type: str
-    ) -> tuple[Optional["PluginSupervisor"], Optional["ComponentEntry"], Optional[str]]: ...
-
-    def get_all_plugins_info(self) -> Dict[str, Any]: ...
-
-    def list_loaded_plugins(self) -> List[str]: ...
-
-    def toggle_component_enabled(
-        self,
-        *,
-        name: str,
-        component_type: str,
-        enabled: bool,
-        scope: str = "global",
-        version: str = "",
-        stream_id: str = "",
-    ) -> Dict[str, Any]: ...
-
-    async def load_plugin(self, plugin_name: str) -> Dict[str, Any]: ...
-
-    async def unload_plugin(self, plugin_name: str) -> Dict[str, Any]: ...
-
-    async def reload_plugin(self, plugin_name: str) -> Dict[str, Any]: ...
-
-    def _iter_plugin_dirs(self) -> Iterable[Path]: ...
-
-    async def load_plugin_globally(self, plugin_id: str, reason: str = "manual") -> bool: ...
-
-    async def reload_plugins_globally(self, plugin_ids: Sequence[str], reason: str = "manual") -> bool: ...
-
-    def _get_plugin_path_for_supervisor(self, supervisor: Any, plugin_id: str) -> Optional[Path]: ...
-
-    def _find_supervisor_by_plugin_directory(self, plugin_id: str) -> Optional["PluginSupervisor"]: ...
-
-    def _resolve_plugin_config_path(self, plugin_id: str, plugin_path: Path) -> Path: ...
-
-    def _load_component_plugin_config(self, config_path: Path) -> Dict[str, Any]: ...
-
-    def _set_nested_plugin_config_value(self, config_data: Dict[str, Any], key: str, value: Any) -> None: ...
-
-    async def validate_plugin_config(self, plugin_id: str, config_data: Dict[str, Any]) -> Dict[str, Any] | None: ...
-
-    async def notify_plugin_config_updated(
-        self,
-        plugin_id: str,
-        config_data: Optional[Dict[str, Any]] = None,
-        config_version: str = "",
-        config_scope: str = "self",
-    ) -> bool: ...
+    from src.plugin_runtime.integration import PluginRuntimeManager
 
 
 class RuntimeComponentCapabilityMixin:
     async def _cap_runtime_set_status_badges(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Dict[str, Any]:
         """替换调用者的标记列表；空列表清除，expires_at 为可选的 Unix 秒时间戳。
 
@@ -129,7 +32,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True}
 
     def _collect_api_reference_matches(
-        self: _RuntimeComponentManagerProtocol,
+        self: "PluginRuntimeManager",
         caller_plugin_id: str,
         normalized_api_name: str,
         normalized_version: str,
@@ -171,7 +74,7 @@ class RuntimeComponentCapabilityMixin:
         return visible_enabled_matches, visible_disabled_matches, hidden_match_exists
 
     def _collect_api_toggle_reference_matches(
-        self: _RuntimeComponentManagerProtocol,
+        self: "PluginRuntimeManager",
         normalized_name: str,
         normalized_version: str,
     ) -> List[tuple["PluginSupervisor", "APIEntry"]]:
@@ -307,7 +210,7 @@ class RuntimeComponentCapabilityMixin:
         return f"API {entry.registry_key} 当前不可用"
 
     def _resolve_api_target(
-        self: _RuntimeComponentManagerProtocol,
+        self: "PluginRuntimeManager",
         caller_plugin_id: str,
         api_name: str,
         version: str = "",
@@ -343,7 +246,7 @@ class RuntimeComponentCapabilityMixin:
             return None, None, f"API {normalized_api_name} 未公开，禁止跨插件调用"
 
         if "." in normalized_api_name:
-            target_plugin_id, target_api_name = normalized_api_name.rsplit(".", 1)
+            target_plugin_id, _target_api_name = normalized_api_name.rsplit(".", 1)
             try:
                 supervisor = self._get_supervisor_for_plugin(target_plugin_id)
             except RuntimeError as exc:
@@ -352,67 +255,12 @@ class RuntimeComponentCapabilityMixin:
             if supervisor is None:
                 return None, None, f"未找到 API 提供方插件: {target_plugin_id}"
 
-            entries = supervisor.api_registry.get_apis(
-                plugin_id=target_plugin_id,
-                name=target_api_name,
-                version=normalized_version,
-                enabled_only=False,
-            )
-            visible_enabled_entries = [
-                entry for entry in entries if self._is_api_visible_to_plugin(entry, caller_plugin_id) and entry.enabled
-            ]
-            visible_disabled_entries = [
-                entry
-                for entry in entries
-                if self._is_api_visible_to_plugin(entry, caller_plugin_id) and not entry.enabled
-            ]
-            if len(visible_enabled_entries) == 1:
-                return supervisor, visible_enabled_entries[0], None
-            if len(visible_enabled_entries) > 1:
-                return None, None, f"API {normalized_api_name} 存在多个版本，请显式指定 version"
-            if visible_disabled_entries:
-                if len(visible_disabled_entries) == 1:
-                    return None, None, self._build_api_unavailable_error(visible_disabled_entries[0])
-                return None, None, f"API {normalized_api_name} 存在多个已下线版本，请显式指定 version"
-            if any(not self._is_api_visible_to_plugin(entry, caller_plugin_id) for entry in entries):
-                return None, None, f"API {normalized_api_name} 未公开，禁止跨插件调用"
-            if normalized_version:
-                return None, None, f"未找到版本为 {normalized_version} 的 API: {normalized_api_name}"
-            return None, None, f"未找到 API: {normalized_api_name}"
-
-        visible_enabled_matches: List[tuple["PluginSupervisor", "APIEntry"]] = []
-        visible_disabled_matches: List[tuple["PluginSupervisor", "APIEntry"]] = []
-        hidden_match_exists = False
-        for supervisor in self.supervisors:
-            for entry in supervisor.api_registry.get_apis(
-                name=normalized_api_name,
-                version=normalized_version,
-                enabled_only=False,
-            ):
-                if self._is_api_visible_to_plugin(entry, caller_plugin_id):
-                    if entry.enabled:
-                        visible_enabled_matches.append((supervisor, entry))
-                    else:
-                        visible_disabled_matches.append((supervisor, entry))
-                else:
-                    hidden_match_exists = True
-
-        if len(visible_enabled_matches) == 1:
-            return visible_enabled_matches[0][0], visible_enabled_matches[0][1], None
-        if len(visible_enabled_matches) > 1:
-            return None, None, f"API 名称不唯一: {normalized_api_name}，请使用 plugin_id.api_name 或显式指定 version"
-        if visible_disabled_matches:
-            if len(visible_disabled_matches) == 1:
-                return None, None, self._build_api_unavailable_error(visible_disabled_matches[0][1])
-            return None, None, f"API {normalized_api_name} 存在多个已下线版本，请使用 plugin_id.api_name@version"
-        if hidden_match_exists:
-            return None, None, f"API {normalized_api_name} 未公开，禁止跨插件调用"
         if normalized_version:
             return None, None, f"未找到版本为 {normalized_version} 的 API: {normalized_api_name}"
         return None, None, f"未找到 API: {normalized_api_name}"
 
     def _resolve_api_toggle_target(
-        self: _RuntimeComponentManagerProtocol,
+        self: "PluginRuntimeManager",
         name: str,
         version: str = "",
     ) -> tuple[Optional["PluginSupervisor"], Optional["APIEntry"], Optional[str]]:
@@ -438,7 +286,7 @@ class RuntimeComponentCapabilityMixin:
             return None, None, f"API 名称不唯一: {normalized_name}，请显式指定 version"
 
         if "." in normalized_name:
-            plugin_id, api_name = normalized_name.rsplit(".", 1)
+            plugin_id, _api_name = normalized_name.rsplit(".", 1)
             try:
                 supervisor = self._get_supervisor_for_plugin(plugin_id)
             except RuntimeError as exc:
@@ -447,36 +295,9 @@ class RuntimeComponentCapabilityMixin:
             if supervisor is None:
                 return None, None, f"未找到 API 提供方插件: {plugin_id}"
 
-            entries = supervisor.api_registry.get_apis(
-                plugin_id=plugin_id,
-                name=api_name,
-                version=normalized_version,
-                enabled_only=False,
-            )
-            if len(entries) == 1:
-                return supervisor, entries[0], None
-            if entries:
-                return None, None, f"API {normalized_name} 存在多个版本，请显式指定 version"
-            return None, None, f"未找到 API: {normalized_name}"
-
-        matches: List[tuple["PluginSupervisor", "APIEntry"]] = []
-        for supervisor in self.supervisors:
-            matches.extend(
-                (supervisor, entry)
-                for entry in supervisor.api_registry.get_apis(
-                    name=normalized_name,
-                    version=normalized_version,
-                    enabled_only=False,
-                )
-            )
-
-        if len(matches) == 1:
-            return matches[0][0], matches[0][1], None
-        if len(matches) > 1:
-            return None, None, f"API 名称不唯一: {normalized_name}，请使用 plugin_id.api_name 或显式指定 version"
         return None, None, f"未找到 API: {normalized_name}"
 
-    def get_all_plugins_info(self: _RuntimeComponentManagerProtocol) -> Dict[str, Any]:
+    def get_all_plugins_info(self: "PluginRuntimeManager") -> Dict[str, Any]:
         """获取所有已注册插件及其组件列表。"""
         result: Dict[str, Any] = {}
         for sv in self.supervisors:
@@ -511,13 +332,13 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True, "plugins": result}
 
     async def _cap_component_get_all_plugins(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability, args
         return self.get_all_plugins_info()
 
     async def _cap_component_get_plugin_info(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         """获取指定插件的基础信息。
 
@@ -552,7 +373,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": False, "error": f"未找到插件: {plugin_name}"}
 
     async def _cap_component_get_plugin_config_schema(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         """获取指定插件注册时上报的配置 Schema。
 
@@ -586,7 +407,7 @@ class RuntimeComponentCapabilityMixin:
         }
 
     async def update_plugin_config_value(
-        self: _RuntimeComponentManagerProtocol, target_plugin_id: str, key: str, value: Any
+        self: "PluginRuntimeManager", target_plugin_id: str, key: str, value: Any
     ) -> Dict[str, Any]:
         """更新插件配置项并通知插件运行时。供本体命令在权限校验后调用。"""
         target_plugin_id = target_plugin_id.strip()
@@ -683,7 +504,7 @@ class RuntimeComponentCapabilityMixin:
             current = next_value
         current[parts[-1]] = value
 
-    def list_loaded_plugins(self: _RuntimeComponentManagerProtocol) -> List[str]:
+    def list_loaded_plugins(self: "PluginRuntimeManager") -> List[str]:
         """列出当前所有已加载/已注册插件 ID。"""
         plugins: List[str] = []
         for sv in self.supervisors:
@@ -693,7 +514,7 @@ class RuntimeComponentCapabilityMixin:
     list_registered_plugins = list_loaded_plugins
 
     async def _cap_component_list_loaded_plugins(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability, args
         return {"success": True, "plugins": self.list_loaded_plugins()}
@@ -701,7 +522,7 @@ class RuntimeComponentCapabilityMixin:
     _cap_component_list_registered_plugins = _cap_component_list_loaded_plugins
 
     def _resolve_component_toggle_target(
-        self: _RuntimeComponentManagerProtocol, name: str, component_type: str
+        self: "PluginRuntimeManager", name: str, component_type: str
     ) -> tuple[Optional["PluginSupervisor"], Optional["ComponentEntry"], Optional[str]]:
         normalized_component_type = self._normalize_component_type(component_type)
         short_name_matches: List[tuple["PluginSupervisor", "ComponentEntry"]] = []
@@ -727,7 +548,7 @@ class RuntimeComponentCapabilityMixin:
         return None, None, f"未找到组件: {name} ({normalized_component_type})"
 
     def toggle_component_enabled(
-        self: _RuntimeComponentManagerProtocol,
+        self: "PluginRuntimeManager",
         *,
         name: str,
         component_type: str,
@@ -759,7 +580,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True}
 
     async def _cap_component_enable(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability
         return self.toggle_component_enabled(
@@ -772,7 +593,7 @@ class RuntimeComponentCapabilityMixin:
         )
 
     async def _cap_component_disable(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability
         return self.toggle_component_enabled(
@@ -784,7 +605,7 @@ class RuntimeComponentCapabilityMixin:
             stream_id=args.get("stream_id", ""),
         )
 
-    async def load_plugin(self: _RuntimeComponentManagerProtocol, plugin_name: str) -> Dict[str, Any]:
+    async def load_plugin(self: "PluginRuntimeManager", plugin_name: str) -> Dict[str, Any]:
         """按插件 ID 加载指定插件。"""
         if not plugin_name:
             return {"success": False, "error": "缺少必要参数 plugin_name"}
@@ -799,12 +620,12 @@ class RuntimeComponentCapabilityMixin:
             return {"success": True, "count": 1}
         return {"success": False, "error": f"插件 {plugin_name} 热重载失败"}
 
-    async def unload_plugin(self: _RuntimeComponentManagerProtocol, plugin_name: str) -> Dict[str, Any]:
+    async def unload_plugin(self: "PluginRuntimeManager", plugin_name: str) -> Dict[str, Any]:
         """卸载指定插件（当前运行时仅支持重载）。"""
         del plugin_name
         return {"success": False, "error": "新运行时不支持单独卸载插件，请使用 reload"}
 
-    async def reload_plugin(self: _RuntimeComponentManagerProtocol, plugin_name: str) -> Dict[str, Any]:
+    async def reload_plugin(self: "PluginRuntimeManager", plugin_name: str) -> Dict[str, Any]:
         """按插件 ID 重载指定插件。"""
         if not plugin_name:
             return {"success": False, "error": "缺少必要参数 plugin_name"}
@@ -820,25 +641,25 @@ class RuntimeComponentCapabilityMixin:
         return {"success": False, "error": f"插件 {plugin_name} 热重载失败"}
 
     async def _cap_component_load_plugin(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability
         return await self.load_plugin(args.get("plugin_name", ""))
 
     async def _cap_component_unload_plugin(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability
         return await self.unload_plugin(args.get("plugin_name", ""))
 
     async def _cap_component_reload_plugin(
-        self: _RuntimeComponentManagerProtocol, plugin_id: str, capability: str, args: Dict[str, Any]
+        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability
         return await self.reload_plugin(args.get("plugin_name", ""))
 
     async def _cap_api_call(
-        self: _RuntimeComponentManagerProtocol,
+        self: "PluginRuntimeManager",
         plugin_id: str,
         capability: str,
         args: Dict[str, Any],
@@ -882,9 +703,6 @@ class RuntimeComponentCapabilityMixin:
             logger.error(f"[cap.api.call] 调用 API {entry.full_name} 失败: {exc}", exc_info=True)
             return {"success": False, "error": str(exc)}
 
-        if response.error:
-            return {"success": False, "error": response.error.get("message", "API 调用失败")}
-
         payload = response.payload if isinstance(response.payload, dict) else {}
         if not bool(payload.get("success", False)):
             result = payload.get("result")
@@ -892,7 +710,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True, "result": payload.get("result")}
 
     async def _cap_api_get(
-        self: _RuntimeComponentManagerProtocol,
+        self: "PluginRuntimeManager",
         plugin_id: str,
         capability: str,
         args: Dict[str, Any],
@@ -920,7 +738,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True, "api": self._serialize_api_entry(entry)}
 
     async def _cap_api_list(
-        self: _RuntimeComponentManagerProtocol,
+        self: "PluginRuntimeManager",
         plugin_id: str,
         capability: str,
         args: Dict[str, Any],
@@ -959,7 +777,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True, "apis": apis}
 
     async def _cap_api_replace_dynamic(
-        self: _RuntimeComponentManagerProtocol,
+        self: "PluginRuntimeManager",
         plugin_id: str,
         capability: str,
         args: Dict[str, Any],

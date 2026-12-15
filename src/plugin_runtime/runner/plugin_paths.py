@@ -36,8 +36,6 @@ def validate_plugin_id_for_path(plugin_id: str) -> str:
     normalized_plugin_id = str(plugin_id or "").strip()
     if not _PLUGIN_ID_PATTERN.fullmatch(normalized_plugin_id):
         raise ValueError(f"非法插件 ID: {plugin_id}")
-    if "/" in normalized_plugin_id or "\\" in normalized_plugin_id:
-        raise ValueError(f"插件 ID 不能包含路径分隔符: {plugin_id}")
     if any(part in {"", ".", ".."} for part in Path(normalized_plugin_id).parts):
         raise ValueError(f"插件 ID 不能包含路径跳转片段: {plugin_id}")
     return normalized_plugin_id

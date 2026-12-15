@@ -11,12 +11,6 @@ import asyncio
 from .base import Connection, ConnectionHandler, TransportClient, TransportServer
 
 
-class TCPConnection(Connection):
-    """基于 TCP 的连接"""
-
-    pass
-
-
 class TCPTransportServer(TransportServer):
     """TCP 传输服务端。"""
 
@@ -28,7 +22,7 @@ class TCPTransportServer(TransportServer):
 
     async def start(self, handler: ConnectionHandler) -> None:
         async def _on_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-            conn = TCPConnection(reader, writer)
+            conn = Connection(reader, writer)
             try:
                 await handler(conn)
             finally:
@@ -59,4 +53,4 @@ class TCPTransportClient(TransportClient):
 
     async def connect(self) -> Connection:
         reader, writer = await asyncio.open_connection(self._host, self._port)
-        return TCPConnection(reader, writer)
+        return Connection(reader, writer)

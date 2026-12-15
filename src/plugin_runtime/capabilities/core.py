@@ -905,7 +905,7 @@ class RuntimeCoreCapabilityMixin:
         default = args.get("default")
 
         try:
-            config = component_query_service.get_plugin_config(plugin_name)
+            config = await asyncio.to_thread(component_query_service.get_plugin_config, plugin_name)
             if config is None:
                 return {"success": False, "value": default, "error": f"未找到插件 {plugin_name} 的配置"}
             if key:
@@ -934,7 +934,7 @@ class RuntimeCoreCapabilityMixin:
         if not plugin_name:
             plugin_name = plugin_id
         try:
-            config = component_query_service.get_plugin_config(plugin_name)
+            config = await asyncio.to_thread(component_query_service.get_plugin_config, plugin_name)
             if config is None:
                 return {"success": True, "value": {}}
             return {"success": True, "value": config}

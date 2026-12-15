@@ -10,7 +10,7 @@ import uuid
 from src.common.logger import get_logger
 from src.common.startup_diagnostics import diagnostic_stage
 from src.plugin_runtime.local_sdk import read_local_sdk_version
-from src.plugin_runtime.protocol.codec import Codec, MsgPackCodec
+from src.plugin_runtime.protocol.codec import MsgPackCodec
 from src.plugin_runtime.protocol.envelope import (
     Envelope,
     HelloPayload,
@@ -50,7 +50,7 @@ class RPCClient:
         self,
         host_address: str,
         session_token: str,
-        codec: Optional[Codec] = None,
+        codec: Optional[MsgPackCodec] = None,
     ) -> None:
         """初始化 RPC 客户端。
 
@@ -61,7 +61,7 @@ class RPCClient:
         """
         self._host_address: str = host_address
         self._session_token: str = session_token
-        self._codec: Codec = codec or MsgPackCodec()
+        self._codec: MsgPackCodec = codec or MsgPackCodec()
 
         self._id_gen = RequestIdGenerator()
         self._connection: Optional[Connection] = None
@@ -116,7 +116,7 @@ class RPCClient:
             sdk_version=SDK_VERSION,
             session_token=self._session_token,
         )
-        request_id = await self._id_gen.next()
+        request_id = self._id_gen.next()
         envelope = Envelope(
             request_id=request_id,
             message_type=MessageType.REQUEST,
@@ -199,7 +199,7 @@ class RPCClient:
             RPCError: 发送失败、超时或连接异常。
         """
         connection = self._require_connection()
-        request_id = await self._id_gen.next()
+        request_id = self._id_gen.next()
         envelope = Envelope(
             request_id=request_id,
             message_type=MessageType.REQUEST,
@@ -285,7 +285,7 @@ class RPCClient:
             return
 
         connection = self._require_connection()
-        request_id = await self._id_gen.next()
+        request_id = self._id_gen.next()
         envelope = Envelope(
             request_id=request_id,
             message_type=MessageType.BROADCAST,

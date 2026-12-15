@@ -1,6 +1,5 @@
 """MsgPack 编解码器"""
 
-from abc import ABC, abstractmethod
 from datetime import date, datetime
 from enum import Enum
 from typing import Any, Dict
@@ -16,23 +15,7 @@ DATE_EXT_CODE = 43
 _MISSING = object()
 
 
-class Codec(ABC):
-    """消息编解码器基类"""
-
-    @abstractmethod
-    def encode_envelope(self, envelope: Envelope) -> bytes: ...
-
-    @abstractmethod
-    def decode_envelope(self, data: bytes) -> Envelope: ...
-
-    @abstractmethod
-    def encode(self, obj: Dict[str, Any]) -> bytes: ...
-
-    @abstractmethod
-    def decode(self, data: bytes) -> Dict[str, Any]: ...
-
-
-class MsgPackCodec(Codec):
+class MsgPackCodec:
     """MsgPack 编解码器"""
 
     @staticmethod

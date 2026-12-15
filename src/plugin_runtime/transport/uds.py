@@ -17,16 +17,6 @@ import tempfile
 from .base import Connection, ConnectionHandler, TransportClient, TransportServer
 
 
-class UDSConnection(Connection):
-    """基于 UDS 的连接
-    
-    封装了底层 StreamReader/StreamWriter，提供分帧读写能力。
-    """
-
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        super().__init__(reader, writer)
-
-
 # Unix domain socket 路径的系统限制（sun_path 字段长度）
 # Linux: 108 字节，macOS: 104 字节，其他 Unix: 通常 104 字节
 if sys.platform == "linux":
@@ -77,7 +67,7 @@ class UDSTransportServer(TransportServer):
         self._socket_path.parent.mkdir(parents=True, exist_ok=True)
 
         async def _on_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            conn = UDSConnection(reader, writer)
+            conn = Connection(reader, writer)
             try:
                 await handler(conn)
             finally:
@@ -120,7 +110,7 @@ class UDSTransportClient(TransportClient):
         """建立到 UDS 服务端的连接
         
         Returns:
-            UDSConnection: 连接对象
+            Connection: 连接对象
             
         Raises:
             RuntimeError: 当在非 Unix 平台（如 Windows）上调用时
@@ -130,4 +120,4 @@ class UDSTransportClient(TransportClient):
             raise RuntimeError("UDS 不支持 Windows 平台，请使用 Named Pipe")
         
         reader, writer = await asyncio.open_unix_connection(str(self._socket_path))
-        return UDSConnection(reader, writer)
+        return Connection(reader, writer)

@@ -129,7 +129,10 @@ async def test_gateway_reports_busy_via_back_pressure(monkeypatch):
     )
     monkeypatch.setattr(supervisor, "_resolve_message_gateway_entry", lambda *_: gateway)
     monkeypatch.setattr(supervisor, "_evaluate_inbound_adapter_policy", lambda *_: {})
-    supervisor._message_gateway = Mock(build_session_message=Mock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(
+        "src.plugin_runtime.host.supervisor.PluginMessageUtils._build_session_message_from_dict",
+        Mock(return_value=SimpleNamespace()),
+    )
     monkeypatch.setattr(supervisor, "_attach_inbound_route_metadata", lambda *_: None)
     request = Envelope(
         request_id=1,

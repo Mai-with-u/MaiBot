@@ -109,8 +109,14 @@ async def test_public_command_executor_enforces_plugin_scope(runtime, user, sess
     executor = query._build_command_executor(supervisor, "test", "public", {"permission": "public"})
     # 模拟核心消息，不依赖插件声明权限。拒绝路径必须在序列化和 RPC 之前结束。
     message = SimpleNamespace(
-        platform="qq", session_id=session,
-        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id=user), additional_config={}),
+        platform="qq",
+        session_id=session,
+        processed_plain_text="",
+        message_info=SimpleNamespace(
+            user_info=SimpleNamespace(user_id=user),
+            group_info=None,
+            additional_config={},
+        ),
     )
     if expected:
         # 允许路径由真实消息序列化负责；这里只断言权限检查已经放行至该边界。

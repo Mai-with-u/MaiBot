@@ -4,11 +4,10 @@
 1. 按事件类型查询已注册的 event_handler（通过 ComponentRegistry）
 2. 按 weight 排序，依次通过 RPC 调用 Runner 中的处理器
 3. 支持阻塞（intercept_message）和非阻塞分发
-4. 事件结果历史记录（有上限）
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 import asyncio
 
@@ -22,35 +21,8 @@ if TYPE_CHECKING:
     from .component_registry import ComponentRegistry, EventHandlerEntry
     from .message_utils import MessageDict
     from .supervisor import PluginRunnerSupervisor
-    from src.chat.message_receive.message import SessionMessage
 
 logger = get_logger("plugin_runtime.host.event_dispatcher")
-
-
-def _session_message_has_binary(message: "SessionMessage") -> bool:
-    """消息里是否还留着需要编码的原始二进制。"""
-
-    from src.common.data_models.message_component_data_model import (
-        EmojiComponent,
-        ForwardNodeComponent,
-        ImageComponent,
-        VoiceComponent,
-    )
-
-    pending = list(message.raw_message.components)
-    while pending:
-        component = pending.pop()
-        if isinstance(component, (ImageComponent, EmojiComponent, VoiceComponent)) and component.binary_data:
-            return True
-        if isinstance(component, ForwardNodeComponent):
-            for node in component.forward_components:
-                pending.extend(node.content)
-    return False
-
-# invoke_fn 类型: async (plugin_id, component_name, args) -> response_payload dict
-InvokeFn = Callable[[str, str, Dict[str, Any]], Awaitable[Dict[str, Any]]]
-# 每个事件类型的最大历史记录数量，防止内存无限增长
-_MAX_HISTORY_LENGTH = 100
 
 
 @dataclass
@@ -69,31 +41,14 @@ class EventDispatcher:
 
     由业务层调用 dispatch_event()，
     内部通过 ComponentRegistry 查询 handler，
-    再通过提供的 invoke_fn 回调 RPC 到 Runner 执行。
+    并通过 Supervisor RPC 调用 Runner 执行。
     """
 
     def __init__(self, component_registry: "ComponentRegistry") -> None:
         self._component_registry: "ComponentRegistry" = component_registry
-        self._result_history: Dict[str, List[EventResult]] = {}
-        self._history_enabled: Set[str] = set()
-        self._background_tasks: Set[asyncio.Task] = set()
+        self._background_tasks: Set[asyncio.Task[Any]] = set()
 
-    def enable_history(self, event_type: str) -> None:
-        self._history_enabled.add(event_type)
-        self._result_history.setdefault(event_type, [])
-
-    def disable_history(self, event_type: str) -> None:
-        self._history_enabled.discard(event_type)
-        self._result_history.pop(event_type, None)
-
-    def get_history(self, event_type: str) -> List[EventResult]:
-        return self._result_history.get(event_type, [])
-
-    def clear_history(self, event_type: str) -> None:
-        if event_type in self._result_history:
-            self._result_history[event_type] = []
-
-    async def stop(self):
+    async def stop(self) -> None:
         """停止 EventDispatcher，取消所有未完成的后台任务"""
         for task in self._background_tasks:
             task.cancel()
@@ -104,22 +59,19 @@ class EventDispatcher:
         self,
         event_type: str,
         supervisor: "PluginRunnerSupervisor",
-        message: Optional["SessionMessage"] = None,
+        message: Optional["MessageDict"] = None,
         extra_args: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[bool, Optional["SessionMessage"]]:
-        """分发事件到所有对应 handler 的便捷方法。
-
-        内置了通过 PluginSupervisor.invoke_plugin 调用 plugin.emit_event 的逻辑，
-        无需调用方手动构造 invoke_fn 闭包。
+    ) -> Tuple[bool, Optional["MessageDict"]]:
+        """分发事件到所有对应 handler。
 
         Args:
             event_type: 事件类型字符串
             supervisor: PluginSupervisor 实例，用于调用 invoke_plugin
-            message: MaiMessages 序列化后的 dict（可选）
+            message: 标准消息字典（可选）
             extra_args: 额外参数
 
         Returns:
-            (should_continue, modified_message_dict) (bool, SessionMessage | None): (是否继续后续执行, 可选的修改后的消息)
+            Tuple[bool, Optional[MessageDict]]: (是否继续后续执行, 可选的修改后的消息字典)
         """
         if is_shutdown_requested() and event_type != "on_stop":
             return True, None
@@ -130,16 +82,7 @@ class EventDispatcher:
 
         should_continue = True
         was_modified = False
-        plugin_message_utils: Any | None = None
-        modified_message: Optional["MessageDict"] = None
-        if message is not None:
-            from .message_utils import PluginMessageUtils
-
-            plugin_message_utils = PluginMessageUtils
-            if _session_message_has_binary(message):
-                modified_message = await asyncio.to_thread(plugin_message_utils._session_message_to_dict, message)
-            else:
-                modified_message = plugin_message_utils._session_message_to_dict(message)
+        modified_message: Optional["MessageDict"] = message.copy() if message is not None else None
         intercept_handlers: List["EventHandlerEntry"] = []
         non_blocking_handlers: List["EventHandlerEntry"] = []
 
@@ -182,18 +125,8 @@ class EventDispatcher:
                 task = asyncio.create_task(self._invoke_handler(supervisor, entry, args, event_type))
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
-        modified_message_obj = None
-        if was_modified and modified_message:
-            try:
-                if plugin_message_utils is None:
-                    from .message_utils import PluginMessageUtils
 
-                    plugin_message_utils = PluginMessageUtils
-                modified_message_obj = plugin_message_utils._build_session_message_from_dict(modified_message)
-            except Exception as e:
-                logger.error(f"构建修改后的 SessionMessage 失败: {e}")
-                modified_message_obj = None
-        return should_continue, modified_message_obj
+        return should_continue, modified_message if was_modified else None
 
     async def _invoke_handler(
         self,
@@ -238,14 +171,6 @@ class EventDispatcher:
                 result = EventResult(handler_name=handler_entry.full_name, success=False, continue_processing=True)
         finally:
             get_plugin_circuit_breaker().release_permit(circuit_permit)
-
-        if event_type in self._history_enabled:
-            history_list = self._result_history.setdefault(event_type, [])
-            history_list.append(result)
-            # 自动清理超出限制的旧记录，防止内存无限增长
-            if len(history_list) > _MAX_HISTORY_LENGTH:
-                # 保留最新的 _MAX_HISTORY_LENGTH 条记录
-                self._result_history[event_type] = history_list[-_MAX_HISTORY_LENGTH:]
 
         return result
 
