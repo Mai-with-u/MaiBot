@@ -1,7 +1,7 @@
 /**
  * 模型列表与任务引用可能同时改变。一次编辑只提交变化的小节，共用一次防抖和一次写入。
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 
 import type { ModelInfo, ModelTaskConfig } from '../types'
 import { serializeModel } from '../serializeModel'
@@ -17,24 +17,46 @@ interface UseModelAutoSaveOptions {
   onSaveError: (domain: 'models' | 'taskConfig', error: unknown) => void
 }
 
-interface Snapshot {
-  models: string
-  tasks: string
+interface DraftState {
+  models: ModelInfo[]
+  tasks: ModelTaskConfig | null
 }
 
 interface Checkpoint {
-  source: Snapshot
-  target: Snapshot
+  source: DraftState
+  target: DraftState
   saveModels: boolean
   saveTasks: boolean
   changes: () => Record<string, unknown>
 }
 
-function snapshot(models: ModelInfo[], taskConfig: ModelTaskConfig | null): Snapshot {
-  return {
-    models: JSON.stringify(models.map(serializeModel)),
-    tasks: JSON.stringify(taskConfig),
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function isEqualValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i += 1) {
+      if (!isEqualValue(a[i], b[i])) return false
+    }
+    return true
   }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const keysA = Object.keys(a)
+    const keysB = Object.keys(b)
+    if (keysA.length !== keysB.length) return false
+    for (const key of keysA) {
+      if (!Object.prototype.hasOwnProperty.call(b, key) || !isEqualValue(a[key], b[key])) {
+        return false
+      }
+    }
+    return true
+  }
+  return false
 }
 
 export function useModelAutoSave({
@@ -50,13 +72,27 @@ export function useModelAutoSave({
   const initialLoadRef = useRef(true)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const isMounted = useRef(true)
-  const current = useMemo(() => snapshot(models, taskConfig), [models, taskConfig])
-  const latest = useRef(current)
-  const saved = useRef(current)
-  const pending = useRef({ models: 0, tasks: 0 })
+  const latestRef = useRef<DraftState>({ models, tasks: taskConfig })
+  const savedRef = useRef<DraftState>({ models, tasks: taskConfig })
+  const dirtyRef = useRef({ models: false, tasks: false })
+  const pendingRef = useRef({ models: 0, tasks: 0 })
+
   useLayoutEffect(() => {
-    latest.current = current
-  }, [current])
+    latestRef.current = { models, tasks: taskConfig }
+  }, [models, taskConfig])
+
+  const syncDirty = useCallback(
+    (notify: boolean) => {
+      const modelsDirty = !isEqualValue(latestRef.current.models, savedRef.current.models)
+      const tasksDirty = !isEqualValue(latestRef.current.tasks, savedRef.current.tasks)
+      dirtyRef.current = { models: modelsDirty, tasks: tasksDirty }
+      if (notify && isMounted.current) {
+        onUnsavedChange(modelsDirty || tasksDirty)
+      }
+      return modelsDirty || tasksDirty
+    },
+    [onUnsavedChange]
+  )
 
   const cancelPendingTimers = useCallback(() => {
     if (timer.current) clearTimeout(timer.current)
@@ -66,7 +102,10 @@ export function useModelAutoSave({
   const resetSnapshots = useCallback(
     (nextModels: ModelInfo[], nextTasks: ModelTaskConfig | null) => {
       cancelPendingTimers()
-      saved.current = latest.current = snapshot(nextModels, nextTasks)
+      const baseline: DraftState = { models: nextModels, tasks: nextTasks }
+      savedRef.current = baseline
+      latestRef.current = baseline
+      dirtyRef.current = { models: false, tasks: false }
       onUnsavedChange(false)
     },
     [cancelPendingTimers, onUnsavedChange]
@@ -75,62 +114,56 @@ export function useModelAutoSave({
   const prepareSaveBarrier = useCallback(
     (nextModels: ModelInfo[], nextTasks: ModelTaskConfig | null): Checkpoint => {
       cancelPendingTimers()
-      const target =
-        nextModels === models && nextTasks === taskConfig
-          ? current
-          : snapshot(nextModels, nextTasks)
+      const target: DraftState = { models: nextModels, tasks: nextTasks }
       // 已入队的旧修订仍会落盘。即使用户撤销到基线，也要把最新编辑排在其后。
-      const saveModels = target.models !== saved.current.models || pending.current.models > 0
+      const saveModels =
+        !isEqualValue(target.models, savedRef.current.models) || pendingRef.current.models > 0
       const saveTasks =
-        nextTasks !== null && (target.tasks !== saved.current.tasks || pending.current.tasks > 0)
+        nextTasks !== null &&
+        (!isEqualValue(target.tasks, savedRef.current.tasks) || pendingRef.current.tasks > 0)
       return {
-        source: latest.current,
+        source: latestRef.current,
         target,
         saveModels,
         saveTasks,
         // 编辑时确定涉及的小节，轮到写入时再与前一笔成功保存的内容比较。
         changes() {
           const changes: Record<string, unknown> = {}
-          if (saveModels && target.models !== saved.current.models) {
-            changes.models = nextModels.map(serializeModel)
+          if (saveModels && !isEqualValue(target.models, savedRef.current.models)) {
+            changes.models = target.models.map(serializeModel)
           }
-          if (saveTasks && target.tasks !== saved.current.tasks) {
-            changes.model_task_config = nextTasks
+          if (saveTasks && !isEqualValue(target.tasks, savedRef.current.tasks)) {
+            changes.model_task_config = target.tasks
           }
           return changes
         },
       }
     },
-    [cancelPendingTimers, current, models, taskConfig]
+    [cancelPendingTimers]
   )
 
   const commitSaveBarrier = useCallback(
     ({ source, target, saveModels, saveTasks }: Checkpoint) => {
       // 仅回填保存期间没有被继续编辑的小节。
-      const applyModels = latest.current.models === source.models
-      const applyTaskConfig = latest.current.tasks === source.tasks
-      if (saveModels) saved.current = { ...saved.current, models: target.models }
-      if (saveTasks) saved.current = { ...saved.current, tasks: target.tasks }
-      latest.current = {
-        models: applyModels ? target.models : latest.current.models,
-        tasks: applyTaskConfig ? target.tasks : latest.current.tasks,
+      const applyModels = isEqualValue(latestRef.current.models, source.models)
+      const applyTaskConfig = isEqualValue(latestRef.current.tasks, source.tasks)
+      if (saveModels) savedRef.current = { ...savedRef.current, models: target.models }
+      if (saveTasks) savedRef.current = { ...savedRef.current, tasks: target.tasks }
+      latestRef.current = {
+        models: applyModels ? target.models : latestRef.current.models,
+        tasks: applyTaskConfig ? target.tasks : latestRef.current.tasks,
       }
-      if (isMounted.current) {
-        onUnsavedChange(
-          latest.current.models !== saved.current.models ||
-            latest.current.tasks !== saved.current.tasks
-        )
-      }
+      syncDirty(true)
       return { applyModels, applyTaskConfig }
     },
-    [onUnsavedChange]
+    [syncDirty]
   )
 
   const queueSave = useCallback(
     (checkpoint: Checkpoint) => {
       const { saveModels, saveTasks } = checkpoint
-      if (saveModels) pending.current.models++
-      if (saveTasks) pending.current.tasks++
+      if (saveModels) pendingRef.current.models++
+      if (saveTasks) pendingRef.current.tasks++
       if (isMounted.current) onSavingChange(true)
       return enqueueWrite(async () => {
         const changes = checkpoint.changes()
@@ -141,10 +174,10 @@ export function useModelAutoSave({
           onSaveError('models' in changes ? 'models' : 'taskConfig', error)
           if (isMounted.current) onUnsavedChange(true)
         } finally {
-          if (saveModels) pending.current.models--
-          if (saveTasks) pending.current.tasks--
+          if (saveModels) pendingRef.current.models--
+          if (saveTasks) pendingRef.current.tasks--
           if (isMounted.current)
-            onSavingChange(Boolean(pending.current.models || pending.current.tasks))
+            onSavingChange(Boolean(pendingRef.current.models || pendingRef.current.tasks))
         }
       })
     },
@@ -163,6 +196,7 @@ export function useModelAutoSave({
     if (initialLoadRef.current) return
     const checkpoint = prepareSaveBarrier(models, taskConfig)
     const dirty = checkpoint.saveModels || checkpoint.saveTasks
+    dirtyRef.current = { models: checkpoint.saveModels, tasks: checkpoint.saveTasks }
     onUnsavedChange(dirty)
     if (!dirty) return
 

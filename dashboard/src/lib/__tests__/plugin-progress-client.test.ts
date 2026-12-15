@@ -160,4 +160,24 @@ describe('pluginProgressClient', () => {
     expect(normal).toHaveBeenCalledTimes(1)
     expect(consoleErrorSpy).toHaveBeenCalledWith('插件进度监听器执行失败:', expect.any(Error))
   })
+
+  it('支持按 pluginId 与 operations 过滤进度事件', async () => {
+    const client = await loadClient()
+    const filtered = vi.fn()
+    const allEvents = vi.fn()
+    await client.subscribe(filtered, { pluginId: 'plugin-a', operations: ['update', 'uninstall'] })
+    await client.subscribe(allEvents)
+
+    const wrongPlugin = { ...createProgress('plugin-b'), operation: 'update' as const }
+    const wrongOp = createProgress('plugin-a') // operation: 'install'
+    const matched = { ...createProgress('plugin-a'), operation: 'update' as const }
+
+    eventListener?.({ op: 'event', domain: 'plugin_progress', event: 'progress', data: { progress: wrongPlugin } })
+    eventListener?.({ op: 'event', domain: 'plugin_progress', event: 'progress', data: { progress: wrongOp } })
+    eventListener?.({ op: 'event', domain: 'plugin_progress', event: 'progress', data: { progress: matched } })
+
+    expect(filtered).toHaveBeenCalledTimes(1)
+    expect(filtered).toHaveBeenCalledWith(matched)
+    expect(allEvents).toHaveBeenCalledTimes(3)
+  })
 })

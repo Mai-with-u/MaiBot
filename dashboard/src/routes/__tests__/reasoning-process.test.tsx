@@ -1336,9 +1336,8 @@ describe('ReasoningProcessPage 深链与嵌入', () => {
   })
 
   it('嵌入模式把搜索、分组、导入和刷新放进日志页工具行，浏览时在侧栏提供会话筛选', async () => {
-    const onToolbarContentVisibleChange = vi.fn()
     const user = userEvent.setup()
-    renderPage({ onToolbarContentVisibleChange }, { toolbar: true })
+    renderPage({}, { toolbar: true })
 
     const toolbar = document.getElementById('rp-toolbar') as HTMLElement
     await waitFor(() => {
@@ -1351,7 +1350,9 @@ describe('ReasoningProcessPage 深链与嵌入', () => {
 
     await enterStage(user, 'planner')
     await screen.findByText('晚饭计划')
-    expect(onToolbarContentVisibleChange).toHaveBeenCalledWith(true)
+    // 浏览阶段工具栏收口到侧栏，不再在日志页顶部重复渲染
+    expect(toolbar.childElementCount).toBe(0)
+    expect(document.querySelector('[data-reasoning-panel-toolbar="true"]')).not.toBeNull()
 
     const sessionTrigger = screen.getByText('自动选择最近会话')
     await user.click(sessionTrigger)

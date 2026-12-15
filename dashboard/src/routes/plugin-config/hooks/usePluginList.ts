@@ -18,7 +18,9 @@ import {
   fetchPluginList,
   getInstalledPlugins,
   getMaimaiVersion,
-  isPluginCompatible,
+  isMarketPluginCompatible,
+  isPluginManifestCompatible,
+  isVersionNewer,
   togglePlugin,
 } from '@/lib/plugin-api'
 import type { InstalledPlugin, MaimaiVersion } from '@/lib/plugin-api'
@@ -61,30 +63,7 @@ export interface PluginListGroup {
   plugins: InstalledPlugin[]
 }
 
-interface CompatibilityManifest {
-  manifest_version: number
-  host_application?: {
-    min_version: string
-    max_version?: string
-  }
-}
-
 const VERSION_INCOMPATIBILITY_MARKERS = ['Host 版本不兼容', 'SDK 版本不兼容', 'Manifest 版本不兼容']
-
-function isManifestCompatibleWithMaimai(
-  manifest: CompatibilityManifest,
-  maimaiVersion: MaimaiVersion
-): boolean {
-  if (manifest.manifest_version !== 2 || !manifest.host_application) {
-    return false
-  }
-
-  return isPluginCompatible(
-    manifest.host_application.min_version,
-    manifest.host_application.max_version,
-    maimaiVersion
-  )
-}
 
 function getInitialPluginConfigTarget(): { pluginId: string | null; tabId: string | null } {
   if (typeof window === 'undefined') {
@@ -96,27 +75,6 @@ function getInitialPluginConfigTarget(): { pluginId: string | null; tabId: strin
     pluginId: params.get('plugin'),
     tabId: params.get('tab'),
   }
-}
-
-function comparePluginVersions(currentVersion: string, latestVersion: string): number {
-  const currentParts = currentVersion
-    .trim()
-    .split('.')
-    .map((part) => Number.parseInt(part, 10) || 0)
-  const latestParts = latestVersion
-    .trim()
-    .split('.')
-    .map((part) => Number.parseInt(part, 10) || 0)
-  const maxLength = Math.max(currentParts.length, latestParts.length)
-
-  for (let index = 0; index < maxLength; index++) {
-    const currentPart = currentParts[index] || 0
-    const latestPart = latestParts[index] || 0
-    if (latestPart > currentPart) return 1
-    if (latestPart < currentPart) return -1
-  }
-
-  return 0
 }
 
 export function usePluginList() {
@@ -333,7 +291,10 @@ export function usePluginList() {
       return true
     }
 
-    return maimaiVersion !== null && !isManifestCompatibleWithMaimai(plugin.manifest, maimaiVersion)
+    return (
+      maimaiVersion !== null &&
+      !isPluginManifestCompatible(plugin.manifest, maimaiVersion, { requireManifestV2: true })
+    )
   }
   const installedCount = plugins.length
   const disabledCount = plugins.filter(isPluginDisabled).length
@@ -479,12 +440,22 @@ export function usePluginList() {
     }
 
     const currentVersion = plugin.manifest.version
-    const latestVersion = marketPlugin.manifest.version
-    if (comparePluginVersions(currentVersion, latestVersion) <= 0) {
+    const hasBackendCompatibility =
+      Boolean(marketPlugin.releases?.sync_error) ||
+      marketPlugin.releases?.mode === 'releases' ||
+      marketPlugin.releases?.branch_compatible !== undefined
+    const latestVersion =
+      marketPlugin.releases?.mode === 'releases' && marketPlugin.releases.recommended_version
+        ? marketPlugin.releases.recommended_version
+        : marketPlugin.manifest.version
+    if (!isVersionNewer(latestVersion, currentVersion)) {
       return { canUpdate: false, hasUpdate: false, latestVersion, title: '当前已是最新版本' }
     }
 
-    if (maimaiVersion && !isManifestCompatibleWithMaimai(marketPlugin.manifest, maimaiVersion)) {
+    if (
+      (hasBackendCompatibility || maimaiVersion) &&
+      !isMarketPluginCompatible(marketPlugin, maimaiVersion, { requireManifestV2: true })
+    ) {
       return {
         canUpdate: false,
         hasUpdate: false,

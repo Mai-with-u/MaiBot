@@ -183,29 +183,11 @@ function getExactTalkRules(detail: ChatStreamDetail): ChatTalkFrequencyRule[] {
   })
 }
 
-function formatFrequencySummary(label: string): string {
-  const numericValue = Number.parseFloat(label)
-  if (!Number.isFinite(numericValue)) {
-    return label
-  }
-  return numericValue.toFixed(2)
-}
-
-function FrequencySummaryItem({
-  formatValue = true,
-  label,
-  value,
-}: {
-  formatValue?: boolean
-  label: string
-  value: string
-}) {
+function FrequencySummaryItem({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0 space-y-1 text-sm">
       <div className="text-muted-foreground">{label}</div>
-      <div className="font-mono font-semibold whitespace-nowrap tabular-nums">
-        {formatValue ? formatFrequencySummary(value) : value}
-      </div>
+      <div className="font-mono font-semibold whitespace-nowrap tabular-nums">{value}</div>
     </div>
   )
 }
@@ -228,7 +210,7 @@ function TalkFrequencyRuleStackItem({ rule }: { rule: ChatTalkFrequencyRule }) {
       </div>
       <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
         <span>时间：{timeLabel}</span>
-        <span>频率：{formatFrequencySummary(rule.value_label)}</span>
+        <span>频率：{rule.value.toFixed(2)}</span>
       </div>
     </div>
   )
@@ -544,16 +526,15 @@ function TalkFrequencySection({ detail }: { detail: ChatStreamDetail }) {
         <Badge variant="outline">{detail.talk_frequency.active_group}</Badge>
       </div>
       <div className="grid gap-2 text-sm sm:grid-cols-3">
-        <FrequencySummaryItem label="默认查看频率" value={detail.talk_frequency.base_value_label} />
+        <FrequencySummaryItem
+          label="默认查看频率"
+          value={detail.talk_frequency.base_value.toFixed(2)}
+        />
         <FrequencySummaryItem
           label="当前生效频率"
-          value={detail.talk_frequency.effective_value_label}
+          value={detail.talk_frequency.effective_value.toFixed(2)}
         />
-        <FrequencySummaryItem
-          formatValue={false}
-          label="当前时间"
-          value={detail.talk_frequency.current_time}
-        />
+        <FrequencySummaryItem label="当前时间" value={detail.talk_frequency.current_time} />
       </div>
       <div className="space-y-2">
         {detail.talk_frequency.matched_rules.length === 0 ? (

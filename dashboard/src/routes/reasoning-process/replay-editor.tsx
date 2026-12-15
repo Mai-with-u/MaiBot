@@ -1,6 +1,6 @@
 /* eslint-disable react-refresh/only-export-components -- Replay 编辑组件需与其 Item 编辑工厂共同导出。 */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Braces, FileText, Loader2, Play, Plus, Trash2, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -120,16 +120,11 @@ export function parseEditableReplayItems(items: EditableReplayItem[]): ContextIt
   })
 }
 
-type ReplayTextPart = {
-  index: number
-  text: string
-}
-
 type ReplayBodyPart =
   | { type: 'text'; index: number; text: string; textIndex: number }
   | { type: 'image'; index: number; image: ContextItemImage; imageIndex: number }
 
-function getReplayBodyParts(jsonText: string): ReplayBodyPart[] {
+export function getReplayBodyParts(jsonText: string): ReplayBodyPart[] {
   let parsed: unknown
   try {
     parsed = JSON.parse(jsonText) as unknown
@@ -156,20 +151,6 @@ function getReplayBodyParts(jsonText: string): ReplayBodyPart[] {
   })
 }
 
-export function getReplayTextParts(jsonText: string): ReplayTextPart[] {
-  try {
-    const parsed = JSON.parse(jsonText) as unknown
-    if (!isRecord(parsed) || !Array.isArray(parsed.parts)) return []
-    return parsed.parts.flatMap((part, index) =>
-      isRecord(part) && part.type === 'text' && typeof part.text === 'string'
-        ? [{ index, text: part.text }]
-        : []
-    )
-  } catch {
-    return []
-  }
-}
-
 export function updateReplayTextPart(jsonText: string, partIndex: number, text: string): string {
   const parsed = JSON.parse(jsonText) as unknown
   if (!isRecord(parsed) || !Array.isArray(parsed.parts) || !isRecord(parsed.parts[partIndex])) {
@@ -189,8 +170,11 @@ function ReplayItemBodyEditor({
   updateItem: (id: string, patch: Partial<EditableReplayItem>) => void
 }) {
   const [showJson, setShowJson] = useState(false)
-  const bodyParts = getReplayBodyParts(item.jsonText)
-  const textParts = getReplayTextParts(item.jsonText)
+  const bodyParts = useMemo(() => getReplayBodyParts(item.jsonText), [item.jsonText])
+  const textPartCount = useMemo(
+    () => bodyParts.reduce((count, part) => count + (part.type === 'text' ? 1 : 0), 0),
+    [bodyParts]
+  )
   const hasReadableContent = bodyParts.length > 0
 
   const updateJsonText = (jsonText: string) => {
@@ -215,7 +199,7 @@ function ReplayItemBodyEditor({
             ) : (
               <div key={part.index} className="space-y-1.5">
                 <Label className="text-muted-foreground text-xs">
-                  {textParts.length > 1 ? `正文 ${part.textIndex + 1}` : '正文'}
+                  {textPartCount > 1 ? `正文 ${part.textIndex + 1}` : '正文'}
                 </Label>
                 <Textarea
                   value={part.text}

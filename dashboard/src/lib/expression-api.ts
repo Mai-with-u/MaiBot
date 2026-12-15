@@ -111,6 +111,7 @@ export async function getExpressionList(params: {
   search?: string
   chat_id?: string
   chat_ids?: string[]
+  group_id?: string
   include_legacy?: boolean
   review_filter?: 'all' | 'user_checked' | 'unchecked'
   sort_by?: 'time' | 'time_asc' | 'created' | 'created_asc'
@@ -122,6 +123,7 @@ export async function getExpressionList(params: {
       page_size: params.page_size || undefined,
       search: params.search || undefined,
       chat_id: params.chat_id || undefined,
+      group_id: params.group_id || undefined,
       include_legacy: params.include_legacy ? true : undefined,
       review_filter: params.review_filter,
       sort_by: params.sort_by,

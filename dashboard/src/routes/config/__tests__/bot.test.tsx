@@ -86,11 +86,6 @@ vi.mock('@tanstack/react-router', () => ({
     select: (state: { location: { searchStr: string } }) => string
   }) => select({ location: { searchStr: routerSearchStr } }),
 }))
-vi.mock('@/lib/restart-context', () => ({
-  RestartProvider: ({ children }: { children: ReactNode }) => children,
-  useRestart: () => ({ isRestarting: false, triggerRestart: vi.fn() }),
-}))
-vi.mock('@/components/restart-overlay', () => ({ RestartOverlay: () => null }))
 
 // CodeEditor 桩：用原生 textarea 替代 Monaco，保留 value/onChange 数据链路
 vi.mock('@/components/CodeEditor', () => ({
@@ -311,18 +306,14 @@ const EXPECTED_FIELD_HOOKS: Array<[string, 'replace' | 'wrapper' | 'hidden']> = 
   ['chat.reply_timing.private_reply_pause_rules', 'replace'],
   ['experimental.focus_chat_whitelist', 'replace'],
   ['experimental.focus_groups', 'replace'],
-  ['expression.expression_groups', 'replace'],
   ['expression.learning_list', 'replace'],
   ['expression.learning_blacklist', 'replace'],
   ['jargon.learning_blacklist', 'replace'],
-  ['jargon.jargon_groups', 'replace'],
   ['jargon.learning_list', 'replace'],
-  ['a_memorix.global_memory_sharing_enabled', 'hidden'],
   ['a_memorix.plugin.enabled', 'wrapper'],
   ['a_memorix.person_profile.enabled', 'wrapper'],
   ['a_memorix.integration.heuristic_memory_recall_enabled', 'wrapper'],
   ['a_memorix.image_memory.enabled', 'wrapper'],
-  ['a_memorix.shared_memory_groups', 'replace'],
   ['a_memorix.filter.chats', 'replace'],
   ['a_memorix.filter.retrieval', 'wrapper'],
   ['a_memorix.filter.retrieval.chat_stream.chats', 'replace'],

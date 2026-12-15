@@ -300,6 +300,7 @@ function AgentHistory({
   effectiveScope,
   onSelectScope,
   onResetScope,
+  sessionScope,
   onSessionScopeChange,
 }: {
   api: AgentApi
@@ -309,6 +310,7 @@ function AgentHistory({
   effectiveScope: string
   onSelectScope: (scopeKey: string) => void
   onResetScope: (scopeKey: string) => void
+  sessionScope: 'per_chat' | 'shared'
   onSessionScopeChange: (scope: 'per_chat' | 'shared') => void
 }) {
   const { t } = useTranslation()
@@ -317,7 +319,6 @@ function AgentHistory({
   const [activeTasks, setActiveTasks] = useState<AgentTaskSummary[]>([])
   const [queuedTasks, setQueuedTasks] = useState<AgentTaskSummary[]>([])
   const [pendingPermissions, setPendingPermissions] = useState<AgentPendingPermission[]>([])
-  const [sessionScope, setSessionScope] = useState<'per_chat' | 'shared'>('per_chat')
   const [legacySharedSessionPresent, setLegacySharedSessionPresent] = useState(false)
   const [legacyNoticeDismissed, setLegacyNoticeDismissed] = useState(false)
   const [permissionPolicy, setPermissionPolicy] = useState<AgentPermissionPolicy | null>(null)
@@ -388,7 +389,6 @@ function AgentHistory({
             })
           }
           if (result.session_scope) {
-            setSessionScope(result.session_scope)
             onSessionScopeChange(result.session_scope)
           }
           if (typeof result.legacy_shared_session_present === 'boolean') {
@@ -525,11 +525,7 @@ function AgentHistory({
   const handleTogglePause = async (operation: 'pause' | 'resume') => {
     setActionBusy(true)
     try {
-      const controller = new AbortController()
-      const result =
-        operation === 'resume'
-          ? await api.resume(controller.signal)
-          : await api.pause(controller.signal)
+      const result = operation === 'resume' ? await api.resume() : await api.pause()
       setState(operation === 'pause' ? 'paused' : result.agent_state)
       setError(result.error)
     } catch (cause) {
@@ -1212,6 +1208,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
         effectiveScope={effectiveScope}
         onSelectScope={handleSelectScope}
         onResetScope={handleResetScope}
+        sessionScope={sessionScope}
         onSessionScopeChange={setSessionScope}
       />
       {staleDraftTarget && (

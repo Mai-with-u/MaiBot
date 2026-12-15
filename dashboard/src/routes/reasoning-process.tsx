@@ -580,7 +580,6 @@ interface ReasoningProcessPageProps {
   toolbarVisible?: boolean
   /** 标签行右侧的状态位，类型总览时显示近期活跃的模块数 */
   statusContainerId?: string
-  onToolbarContentVisibleChange?: (visible: boolean) => void
 }
 
 export function ReasoningProcessPage({
@@ -588,7 +587,6 @@ export function ReasoningProcessPage({
   toolbarContainerId,
   toolbarVisible = true,
   statusContainerId,
-  onToolbarContentVisibleChange,
 }: ReasoningProcessPageProps) {
   const { toast } = useToast()
   const navigate = useNavigate()
@@ -658,8 +656,6 @@ export function ReasoningProcessPage({
     [textContent, structuredPrompt]
   )
   const avatarFetchEnabled = useAvatarFetchEnabled()
-  // 类型总览和会话浏览都有工具行（搜索、筛选、导入、刷新），始终占用日志页的工具位
-  const hasToolbarContent = true
   const recentStageNames = useMemo(() => {
     const threshold = Date.now() / 1000 - 3600
     return new Set(
@@ -674,10 +670,6 @@ export function ReasoningProcessPage({
   useEffect(() => {
     setStatusRoot(statusContainerId ? document.getElementById(statusContainerId) : null)
   }, [statusContainerId])
-
-  useEffect(() => {
-    onToolbarContentVisibleChange?.(hasToolbarContent)
-  }, [hasToolbarContent, onToolbarContentVisibleChange])
 
   useEffect(() => {
     if (!browsingStage || !selected) {
@@ -1278,8 +1270,10 @@ export function ReasoningProcessPage({
   )
   const toolbarContent = browsingStage ? browsingToolbar : overviewToolbar
   const toolbarPortal =
-    embedded && toolbarVisible && toolbarRoot ? createPortal(toolbarContent, toolbarRoot) : null
-  const showToolbarInline = !embedded || !toolbarRoot
+    embedded && toolbarVisible && toolbarRoot && !browsingStage
+      ? createPortal(overviewToolbar, toolbarRoot)
+      : null
+  const showToolbarInline = !embedded || (!browsingStage && !toolbarRoot)
   const statusPortal =
     embedded && toolbarVisible && statusRoot && !browsingStage
       ? createPortal(
@@ -1519,6 +1513,7 @@ export function ReasoningProcessPage({
                 className="flex flex-shrink-0 flex-col gap-2 border-b p-2"
               >
                 <div className="flex items-center gap-2">
+                  {renderReturnButton(true)}
                   {renderTypeButton(true)}
                   <div className="min-w-0 flex-1">{renderSessionSelect('sidebarRow')}</div>
                   {renderRefreshButton('toolbar')}
@@ -1568,19 +1563,17 @@ export function ReasoningProcessPage({
                         <div className="min-w-0 flex-1">
                           {previewText && (
                             <div className="flex min-w-0 items-start gap-1.5">
-                              {previewText && (
-                                <div
-                                  className={cn(
-                                    'line-clamp-2 min-w-0 text-sm',
-                                    noReply
-                                      ? 'text-muted-foreground font-normal'
-                                      : 'text-foreground font-medium'
-                                  )}
-                                  title={previewText}
-                                >
-                                  {previewText}
-                                </div>
-                              )}
+                              <div
+                                className={cn(
+                                  'line-clamp-2 min-w-0 text-sm',
+                                  noReply
+                                    ? 'text-muted-foreground font-normal'
+                                    : 'text-foreground font-medium'
+                                )}
+                                title={previewText}
+                              >
+                                {previewText}
+                              </div>
                             </div>
                           )}
                         </div>

@@ -15,8 +15,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { uninstallPlugin, updatePlugin } from '@/lib/plugin-api'
 import type { InstalledPlugin, PluginLoadProgress } from '@/lib/plugin-api'
+import { usePluginProgress } from '@/hooks/use-plugin-progress'
 import { useToast } from '@/hooks/use-toast'
-import { pluginProgressClient } from '@/lib/plugin-progress-client'
 
 export interface UsePluginLifecycleOptions {
   /** 解析插件仓库地址（依赖市场信息，由列表 hook 提供） */
@@ -53,47 +53,37 @@ export function usePluginLifecycle(options: UsePluginLifecycleOptions) {
     }
   }, [])
 
+  const activePluginId =
+    deletingPlugin && updatingPlugin
+      ? deletingPlugin.id === updatingPlugin.id
+        ? deletingPlugin.id
+        : undefined
+      : (deletingPlugin?.id ?? updatingPlugin?.id)
+
   // WS 订阅会回放上次进度；只有本次操作已开始时才接收，避免覆盖新打开的确认弹窗。
-  useEffect(() => {
-    let unsubscribe: (() => Promise<void>) | null = null
-    let disposed = false
-
-    void pluginProgressClient
-      .subscribe((progress) => {
-        if (disposed) {
-          return
-        }
-        if (
-          progress.operation === 'uninstall' &&
-          deletingPlugin &&
-          progress.plugin_id === deletingPlugin.id
-        ) {
-          setDeleteProgress((current) => (current?.stage === 'loading' ? progress : current))
-        }
-        if (
-          progress.operation === 'update' &&
-          updatingPlugin &&
-          !updateController.current?.signal.aborted &&
-          progress.plugin_id === updatingPlugin.id
-        ) {
-          setUpdateProgress((current) => (current?.stage === 'loading' ? progress : current))
-        }
-      })
-      .then((cleanup) => {
-        if (disposed) {
-          void cleanup()
-          return
-        }
-        unsubscribe = cleanup
-      })
-
-    return () => {
-      disposed = true
-      if (unsubscribe) {
-        void unsubscribe()
+  usePluginProgress(
+    (progress) => {
+      if (
+        progress.operation === 'uninstall' &&
+        deletingPlugin &&
+        progress.plugin_id === deletingPlugin.id
+      ) {
+        setDeleteProgress((current) => (current?.stage === 'loading' ? progress : current))
       }
+      if (
+        progress.operation === 'update' &&
+        updatingPlugin &&
+        !updateController.current?.signal.aborted &&
+        progress.plugin_id === updatingPlugin.id
+      ) {
+        setUpdateProgress((current) => (current?.stage === 'loading' ? progress : current))
+      }
+    },
+    {
+      pluginId: activePluginId,
+      operations: ['update', 'uninstall'],
     }
-  }, [deletingPlugin, updatingPlugin])
+  )
 
   const stopPluginActionEvent = useCallback((event: React.MouseEvent<HTMLElement>) => {
     event.preventDefault()

@@ -60,7 +60,6 @@ vi.mock('../reasoning-process', () => ({
     toolbarContainerId?: string
     toolbarVisible?: boolean
     statusContainerId?: string
-    onToolbarContentVisibleChange?: (visible: boolean) => void
   }) => (
     <div
       data-testid="reasoning-process-stub"
@@ -509,9 +508,9 @@ describe('LogViewerPage 终端面板', () => {
     expect(followButton).toHaveAttribute('aria-pressed', 'true')
   })
 
-  it('模块别名：遗留映射、watchfiles 与插件前缀', async () => {
+  it('模块别名：后端 displayName、watchfiles 与插件前缀', async () => {
     logWsMocks.getAllLogs.mockReturnValue([
-      makeLog('chat', { module: 'chat', message: '所见消息' }),
+      makeLog('chat', { module: 'chat', moduleDisplayName: '所见', message: '所见消息' }),
       makeLog('watch', {
         module: 'site-packages.watchfiles.main',
         message: '文件变化',

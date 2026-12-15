@@ -25,10 +25,8 @@ import { chatWsClient } from '@/lib/chat-ws-client'
 import { uploadFile } from '@/lib/files-api'
 import { getAllChatStreams } from '@/lib/chat-management-api'
 import {
-  type LlmRetryEvent,
   type MessageIngestedEvent,
   type MessageSentEvent,
-  type StageStatusEvent,
 } from '@/lib/maisaka-monitor-client'
 import { loadUserEmojiPayload, type UserEmojiItem } from '@/lib/user-emoji-api'
 import { cn } from '@/lib/utils'
@@ -184,8 +182,11 @@ function resolveStatusKind(stage: string, agentState: string): ChatRuntimeStatus
   return 'acting'
 }
 
-function resolveRetryStatusKind(data: LlmRetryEvent): ChatRuntimeStatus['kind'] {
-  const taskText = normalizeStatusText(`${data.task_name} ${data.request_type}`)
+function resolveRetryStatusKind(
+  taskName: string,
+  requestType: string
+): ChatRuntimeStatus['kind'] {
+  const taskText = normalizeStatusText(`${taskName} ${requestType}`)
   if (taskText.includes('replyer') || taskText.includes('replier')) {
     return 'typing'
   }
@@ -209,42 +210,24 @@ function buildObservedMessagePreview(
 }
 
 interface MonitorMatchTarget {
-  session_id?: string
-  group_id?: string | null
-  user_id?: string | null
+  sessionId?: string
+  groupId?: string | null
+  userId?: string | null
   platform?: string
 }
 
-function stageInfoToEvent(status: StageStatusInfo): StageStatusEvent {
-  return {
-    session_id: status.sessionId,
-    session_name: status.sessionName,
-    platform: status.platform,
-    user_id: status.userId,
-    group_id: status.groupId,
-    stage: status.stage,
-    detail: status.detail,
-    round_text: status.roundText,
-    agent_state: status.agentState,
-    wait_until: status.waitUntil,
-    stage_started_at: status.stageStartedAt,
-    updated_at: status.updatedAt,
-    timestamp: status.updatedAt,
-  }
-}
-
 function matchesMonitorTarget(tab: ChatTab, data: MonitorMatchTarget): boolean {
-  if (data.session_id && data.session_id === tab.sessionInfo.session_id) {
+  if (data.sessionId && data.sessionId === tab.sessionInfo.session_id) {
     return true
   }
 
-  const eventGroupId = typeof data.group_id === 'string' ? data.group_id : ''
+  const eventGroupId = typeof data.groupId === 'string' ? data.groupId : ''
   const tabGroupId = tab.sessionInfo.group_id || tab.virtualConfig?.groupId || ''
   if (eventGroupId && tabGroupId) {
     return eventGroupId === tabGroupId
   }
 
-  const eventUserId = typeof data.user_id === 'string' ? data.user_id : ''
+  const eventUserId = typeof data.userId === 'string' ? data.userId : ''
   const tabUserId =
     tab.type === 'virtual' ? tab.virtualConfig?.userId || '' : tab.sessionInfo.user_id || ''
   if (!eventUserId || !tabUserId || eventUserId !== tabUserId) {
@@ -259,25 +242,9 @@ function matchesMonitorTarget(tab: ChatTab, data: MonitorMatchTarget): boolean {
   return !eventPlatform || !tabPlatform || eventPlatform === tabPlatform
 }
 
-function runtimeStatusEqual(
-  current: ChatRuntimeStatus | null | undefined,
-  next: ChatRuntimeStatus | null
-) {
-  if (!current && !next) return true
-  if (!current || !next) return false
-  return (
-    current.kind === next.kind &&
-    current.stage === next.stage &&
-    current.detail === next.detail &&
-    current.updatedAt === next.updatedAt &&
-    current.retry?.attempt === next.retry?.attempt &&
-    current.retry?.maxAttempts === next.retry?.maxAttempts
-  )
-}
-
 function findStageForTab(tab: ChatTab, statuses: Map<string, StageStatusInfo>) {
   for (const status of statuses.values()) {
-    if (matchesMonitorTarget(tab, stageInfoToEvent(status))) return status
+    if (matchesMonitorTarget(tab, status)) return status
   }
   return undefined
 }
@@ -285,32 +252,24 @@ function findStageForTab(tab: ChatTab, statuses: Map<string, StageStatusInfo>) {
 function findNoticeForTab(tab: ChatTab, notices: Map<string, LlmRuntimeNotice>) {
   let latest: LlmRuntimeNotice | undefined
   for (const notice of notices.values()) {
-    if (
-      !matchesMonitorTarget(tab, {
-        session_id: notice.sessionId,
-        group_id: notice.groupId,
-        user_id: notice.userId,
-        platform: notice.platform,
-      })
-    )
-      continue
+    if (!matchesMonitorTarget(tab, notice)) continue
     if (!latest || notice.timestamp >= latest.timestamp) latest = notice
   }
   return latest
 }
 
-function monitorRuntimeSignature(status?: StageStatusInfo, notice?: LlmRuntimeNotice) {
-  return [
-    status?.updatedAt ?? '',
-    status?.stage ?? '',
-    status?.detail ?? '',
-    status?.agentState ?? '',
-    notice?.timestamp ?? '',
-    notice?.kind ?? '',
-    notice?.detail ?? '',
-    notice?.attempt ?? '',
-    notice?.maxAttempts ?? '',
-  ].join('|')
+function buildRuntimeStatusFromStage(status: StageStatusInfo): ChatRuntimeStatus | null {
+  const kind = resolveStatusKind(status.stage, status.agentState)
+  if (!kind) {
+    return null
+  }
+
+  return {
+    kind,
+    stage: status.stage,
+    detail: status.detail,
+    updatedAt: status.updatedAt || Date.now() / 1000,
+  }
 }
 
 function runtimeFromMonitor(
@@ -318,7 +277,7 @@ function runtimeFromMonitor(
   status: StageStatusInfo | undefined,
   notice: LlmRuntimeNotice | undefined
 ): ChatRuntimeStatus | null {
-  const stageRuntime = status ? buildRuntimeStatusFromStage(stageInfoToEvent(status)) : null
+  const stageRuntime = status ? buildRuntimeStatusFromStage(status) : null
   if (!notice || !isChatRuntimeEventCurrent(tab.messages, notice.timestamp, notice.replayed)) {
     return stageRuntime
   }
@@ -333,12 +292,7 @@ function runtimeFromMonitor(
     }
   }
   return {
-    kind:
-      stageRuntime?.kind ??
-      resolveRetryStatusKind({
-        task_name: notice.taskName,
-        request_type: notice.requestType,
-      } as LlmRetryEvent),
+    kind: stageRuntime?.kind ?? resolveRetryStatusKind(notice.taskName, notice.requestType),
     stage: stageRuntime?.stage,
     detail: notice.detail,
     retry: { attempt: notice.attempt, maxAttempts: notice.maxAttempts },
@@ -346,18 +300,20 @@ function runtimeFromMonitor(
   }
 }
 
-function buildRuntimeStatusFromStage(data: StageStatusEvent): ChatRuntimeStatus | null {
-  const kind = resolveStatusKind(data.stage, data.agent_state)
-  if (!kind) {
-    return null
+function mergeRuntimeStatus(
+  tab: ChatTab,
+  monitorRuntime: ChatRuntimeStatus | null
+): ChatRuntimeStatus | null {
+  const wsStatus = tab.wsRuntimeStatus ?? null
+  const wsUpdatedAt = tab.wsRuntimeUpdatedAt
+  if (wsUpdatedAt == null) {
+    return monitorRuntime
   }
-
-  return {
-    kind,
-    stage: data.stage,
-    detail: data.detail,
-    updatedAt: data.updated_at || data.timestamp || Date.now() / 1000,
+  if (wsStatus) {
+    if (!monitorRuntime) return wsStatus
+    return monitorRuntime.updatedAt >= wsStatus.updatedAt ? monitorRuntime : wsStatus
   }
+  return monitorRuntime && monitorRuntime.updatedAt > wsUpdatedAt ? monitorRuntime : null
 }
 
 export function ChatPage() {
@@ -399,9 +355,6 @@ export function ChatPage() {
     llmNotices,
     setSelectedSession: setSelectedObservedSession,
   } = useMaisakaMonitorOverview()
-  const observedStageStatusesRef = useRef(observedStageStatuses)
-  observedStageStatusesRef.current = observedStageStatuses
-  const monitorRuntimeRevisionRef = useRef(new Map<string, string>())
 
   const { data: knownChatStreams = [], isError: knownChatStreamsError } = useQuery({
     queryKey: ['chat-streams', 'all'],
@@ -446,7 +399,7 @@ export function ChatPage() {
     messages: [],
     isConnected: false,
     isTyping: false,
-    runtimeStatus: null,
+    wsRuntimeStatus: null,
     sessionInfo: {},
   }
 
@@ -467,7 +420,7 @@ export function ChatPage() {
         messages: [],
         isConnected: false,
         isTyping: false,
-        runtimeStatus: null,
+        wsRuntimeStatus: null,
         sessionInfo: {},
       }
     })
@@ -549,9 +502,6 @@ export function ChatPage() {
   const messageIdCounterRef = useRef(0)
   const processedMessagesMapRef = useRef<Map<string, Set<string>>>(new Map())
   const sessionUnsubscribeMapRef = useRef<Map<string, () => void>>(new Map())
-  const rawHistoryMessagesRef = useRef<Map<string, ChatMessage[]>>(new Map())
-  const [clearedVersion, setClearedVersion] = useState(0)
-  const [clearedAtMap, setClearedAtMap] = useState<Record<string, number | null>>({})
   const tabsRef = useRef<ChatTab[]>([])
   const { toast } = useToast()
 
@@ -622,9 +572,12 @@ export function ChatPage() {
               if (tab.id !== tabId) {
                 return tab
               }
-              const nextTab: ChatTab = {
+              return {
                 ...tab,
                 isConnected: true,
+                isTyping: false,
+                wsRuntimeStatus: null,
+                wsRuntimeUpdatedAt: undefined,
                 sessionInfo: {
                   session_id: data.session_id,
                   user_id: data.user_id,
@@ -635,23 +588,6 @@ export function ChatPage() {
                   platform: data.platform,
                   virtual_mode: data.virtual_mode,
                 },
-              }
-              const currentStatus = Array.from(observedStageStatusesRef.current.values()).find(
-                (status) => matchesMonitorTarget(nextTab, stageInfoToEvent(status))
-              )
-              const currentStatusEvent = currentStatus ? stageInfoToEvent(currentStatus) : undefined
-              if (!currentStatusEvent) {
-                return {
-                  ...nextTab,
-                  isTyping: false,
-                  runtimeStatus: null,
-                }
-              }
-              const runtimeStatus = buildRuntimeStatusFromStage(currentStatusEvent)
-              return {
-                ...nextTab,
-                isTyping: runtimeStatus?.kind === 'typing',
-                runtimeStatus,
               }
             })
           )
@@ -681,7 +617,10 @@ export function ChatPage() {
           break
 
         case 'user_message':
-          updateTab(tabId, { runtimeStatus: null })
+          updateTab(tabId, {
+            wsRuntimeStatus: null,
+            wsRuntimeUpdatedAt: data.timestamp || Date.now() / 1000,
+          })
           addMessageToTab(tabId, userMessageFromEvent(data))
           break
 
@@ -697,7 +636,12 @@ export function ChatPage() {
             setTrialFailed(false)
             setTrialReplied(true)
           }
-          updateTab(tabId, { isTyping: false, runtimeStatus: null })
+          const timestamp = data.timestamp || Date.now() / 1000
+          updateTab(tabId, {
+            isTyping: false,
+            wsRuntimeStatus: null,
+            wsRuntimeUpdatedAt: timestamp,
+          })
           setTabs((prev) =>
             prev.map((tab) => {
               if (tab.id !== tabId) return tab
@@ -707,7 +651,7 @@ export function ChatPage() {
                 content: data.content || '',
                 message_type: (data.message_type === 'rich' ? 'rich' : 'text') as 'text' | 'rich',
                 segments: data.segments,
-                timestamp: data.timestamp || Date.now() / 1000,
+                timestamp,
                 sender: data.sender,
               }
               return {
@@ -719,45 +663,50 @@ export function ChatPage() {
           break
         }
 
-        case 'typing':
+        case 'typing': {
           // 麦麦仍在生成时重新计时，避免本地慢模型被误判为失败。
           if (tabId === 'webui-default' && trialMessagePending.current && data.is_typing) {
             startTrialTimeout()
           }
+          const updatedAt = data.timestamp || Date.now() / 1000
           updateTab(tabId, {
             isTyping: data.is_typing || false,
-            runtimeStatus: data.is_typing
+            wsRuntimeStatus: data.is_typing
               ? {
                   kind: 'typing',
                   stage: 'typing',
-                  updatedAt: data.timestamp || Date.now() / 1000,
+                  updatedAt,
                 }
               : null,
+            wsRuntimeUpdatedAt: updatedAt,
           })
           break
+        }
 
-        case 'error':
+        case 'error': {
           if (data.code === 'history_unavailable') {
             setIsLoadingHistory(false)
           } else if (tabId === 'webui-default' && trialMessagePending.current) {
             clearTrialTimeout()
             setTrialFailed(true)
           }
+          const updatedAt = data.timestamp || Date.now() / 1000
           setTabs((prev) =>
             prev.map((tab) => {
               if (tab.id !== tabId) return tab
               return {
                 ...tab,
-                runtimeStatus: {
+                wsRuntimeStatus: {
                   kind: 'error',
                   detail: data.content,
-                  updatedAt: data.timestamp || Date.now() / 1000,
+                  updatedAt,
                 },
+                wsRuntimeUpdatedAt: updatedAt,
                 messages: appendRecentMessage(tab.messages, {
                   id: generateMessageId('error'),
                   type: 'error' as const,
                   content: data.content || t('chat.message.errorFallback'),
-                  timestamp: data.timestamp || Date.now() / 1000,
+                  timestamp: updatedAt,
                 }),
               }
             })
@@ -768,6 +717,7 @@ export function ChatPage() {
             variant: 'destructive',
           })
           break
+        }
 
         case 'history': {
           const historyMessages = data.messages || []
@@ -804,19 +754,27 @@ export function ChatPage() {
             processedSet.delete(firstKey)
           }
           processedMessagesMapRef.current.set(tabId, processedSet)
-          rawHistoryMessagesRef.current.set(tabId, formattedMessages)
           const clearedAt = getChatClearedAt(tabId)
           const visibleMessages = filterMessagesAfterClear(formattedMessages, clearedAt)
-          setClearedAtMap((current) => ({ ...current, [tabId]: clearedAt }))
-          setClearedVersion((version) => version + 1)
           setTabs((prev) =>
             prev.map((tab) => {
               if (tab.id !== tabId) return tab
-              const status = tab.runtimeStatus
-              if (status && !isChatRuntimeEventCurrent(formattedMessages, status.updatedAt)) {
-                return { ...tab, messages: visibleMessages, isTyping: false, runtimeStatus: null }
+              const status = tab.wsRuntimeStatus
+              const nextTab: ChatTab = {
+                ...tab,
+                messages: visibleMessages,
+                rawHistoryMessages: formattedMessages,
+                clearedAt,
               }
-              return { ...tab, messages: visibleMessages }
+              if (status && !isChatRuntimeEventCurrent(formattedMessages, status.updatedAt)) {
+                return {
+                  ...nextTab,
+                  isTyping: false,
+                  wsRuntimeStatus: null,
+                  wsRuntimeUpdatedAt: undefined,
+                }
+              }
+              return nextTab
             })
           )
           setIsLoadingHistory(false)
@@ -928,27 +886,6 @@ export function ChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  useEffect(() => {
-    // 概览仓库已经持有唯一的监控订阅。无关群只改变别的切片时，这里必须返回原 tabs 引用。
-    setTabs((prev) => {
-      let changed = false
-      const next = prev.map((tab) => {
-        const status = findStageForTab(tab, observedStageStatuses)
-        const notice = findNoticeForTab(tab, llmNotices)
-        const signature = monitorRuntimeSignature(status, notice)
-        if (monitorRuntimeRevisionRef.current.get(tab.id) === signature) return tab
-        monitorRuntimeRevisionRef.current.set(tab.id, signature)
-        const runtimeStatus = runtimeFromMonitor(tab, status, notice)
-        const isTyping = runtimeStatus?.kind === 'typing'
-        if (runtimeStatusEqual(tab.runtimeStatus, runtimeStatus) && tab.isTyping === isTyping)
-          return tab
-        changed = true
-        return { ...tab, runtimeStatus, isTyping }
-      })
-      return changed ? next : prev
-    })
-  }, [llmNotices, observedStageStatuses])
-
   // 发送消息到当前活动标签页
   const sendMessage = useCallback(async () => {
     const input = drafts.read(activeTabId)
@@ -996,7 +933,12 @@ export function ChatPage() {
         clearTrialTimeout()
       }
       console.error('发送聊天消息失败:', error)
-      updateTab(activeTabId, { sending: false, isTyping: false, runtimeStatus: null })
+      updateTab(activeTabId, {
+        sending: false,
+        isTyping: false,
+        wsRuntimeStatus: null,
+        wsRuntimeUpdatedAt: Date.now() / 1000,
+      })
       toast({
         title: t('chat.toast.sendFailed'),
         description:
@@ -1213,15 +1155,7 @@ export function ChatPage() {
       drafts.write(tabId, '')
       // 清理去重缓存与该虚拟会话的清空标记，避免关掉后再打开仍隐藏历史。
       processedMessagesMapRef.current.delete(tabId)
-      rawHistoryMessagesRef.current.delete(tabId)
       clearChatClearedAt(tabId)
-      setClearedAtMap((current) => {
-        if (!(tabId in current)) return current
-        const next = { ...current }
-        delete next[tabId]
-        return next
-      })
-      setClearedVersion((version) => version + 1)
 
       // 移除标签页并更新存储；历史虚拟身份会话仍保留，只有用户主动关闭时才移除。
       setTabs((prev) => {
@@ -1293,35 +1227,41 @@ export function ChatPage() {
       ...activeTab.messages.map((message) => message.timestamp)
     )
     setChatClearedAt(activeTab.id, cutoff)
-    setClearedAtMap((current) => ({ ...current, [activeTab.id]: cutoff }))
-    setClearedVersion((version) => version + 1)
     setTabs((current) =>
-      current.map((tab) => (tab.id === activeTab.id ? { ...tab, messages: [] } : tab))
+      current.map((tab) =>
+        tab.id === activeTab.id ? { ...tab, clearedAt: cutoff, messages: [] } : tab
+      )
     )
   }, [activeTab])
 
   const restoreHiddenMessages = useCallback(() => {
     clearChatClearedAt(activeTab.id)
-    setClearedAtMap((current) => ({ ...current, [activeTab.id]: null }))
-    setClearedVersion((version) => version + 1)
-    const rawMessages = rawHistoryMessagesRef.current.get(activeTab.id) ?? []
     setTabs((current) =>
       current.map((tab) =>
         tab.id === activeTab.id
-          ? { ...tab, messages: mergeRestoredMessages(rawMessages, tab.messages) }
+          ? {
+              ...tab,
+              clearedAt: null,
+              messages: mergeRestoredMessages(tab.rawHistoryMessages ?? [], tab.messages),
+            }
           : tab
       )
     )
   }, [activeTab])
 
-  const hasHiddenMessages = useMemo(() => {
-    const clearedAt = clearedAtMap[activeTab.id]
-    if (clearedAt == null) return false
-    const rawMessages = rawHistoryMessagesRef.current.get(activeTab.id) ?? []
-    return rawMessages.some((message) => message.timestamp <= clearedAt)
-    // 未过滤历史在 ref 中，clearedVersion 负责在清空或恢复后强制重算。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, clearedAtMap, clearedVersion])
+  const hasHiddenMessages =
+    activeTab?.clearedAt != null &&
+    (activeTab.rawHistoryMessages ?? []).some(
+      (message) => message.timestamp <= activeTab.clearedAt!
+    )
+
+  const displayedRuntimeStatus = useMemo(() => {
+    if (!activeTab) return null
+    const stage = findStageForTab(activeTab, observedStageStatuses)
+    const notice = findNoticeForTab(activeTab, llmNotices)
+    const monitorRuntime = runtimeFromMonitor(activeTab, stage, notice)
+    return mergeRuntimeStatus(activeTab, monitorRuntime)
+  }, [activeTab, llmNotices, observedStageStatuses])
 
   return (
     <div data-chat-workspace="true">
@@ -1568,7 +1508,7 @@ export function ChatPage() {
                       activeTab?.type === 'virtual' ? undefined : userAvatarVersion
                     }
                     language={i18n.language}
-                    runtimeStatus={activeTab?.runtimeStatus ?? null}
+                    runtimeStatus={displayedRuntimeStatus}
                   />
 
                   <ChatComposer

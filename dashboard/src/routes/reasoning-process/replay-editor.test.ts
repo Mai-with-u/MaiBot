@@ -7,7 +7,7 @@ import {
   createBlankReplayItem,
   createEditableReplayItems,
   formatReplayTokenSummary,
-  getReplayTextParts,
+  getReplayBodyParts,
   normalizeReplayModelOptions,
   normalizeReplayResult,
   parseEditableReplayItems,
@@ -35,7 +35,11 @@ describe('重放 Item 正文编辑', () => {
   )
 
   it('从 Item JSON 中提取可读正文并保留真实换行', () => {
-    expect(getReplayTextParts(itemJson)).toEqual([
+    expect(
+      getReplayBodyParts(itemJson)
+        .filter((part) => part.type === 'text')
+        .map(({ index, text }) => ({ index, text }))
+    ).toEqual([
       { index: 0, text: '第一行\n第二行' },
       { index: 2, text: '补充内容' },
     ])
@@ -52,17 +56,19 @@ describe('重放 Item 正文编辑', () => {
   })
 
   it('无效 JSON 不提供正文编辑视图', () => {
-    expect(getReplayTextParts('{')).toEqual([])
+    expect(getReplayBodyParts('{')).toEqual([])
   })
 
   it('非对象 JSON 或缺少 parts 时不提供正文编辑视图', () => {
-    expect(getReplayTextParts('[]')).toEqual([])
-    expect(getReplayTextParts('1')).toEqual([])
-    expect(getReplayTextParts('{"item_type":"UserMessageItem"}')).toEqual([])
-    expect(getReplayTextParts('{"parts":"nope"}')).toEqual([])
+    expect(getReplayBodyParts('[]')).toEqual([])
+    expect(getReplayBodyParts('1')).toEqual([])
+    expect(getReplayBodyParts('{"item_type":"UserMessageItem"}')).toEqual([])
+    expect(getReplayBodyParts('{"parts":"nope"}')).toEqual([])
     expect(
-      getReplayTextParts(
+      getReplayBodyParts(
         JSON.stringify({
+          item_type: 'UserMessageItem',
+          meta: { item_id: 'item-2', logical_turn_id: null, timestamp: '2026-08-06T00:00:00.000Z' },
           parts: [
             null,
             { type: 'text', text: 1 },
@@ -71,7 +77,7 @@ describe('重放 Item 正文编辑', () => {
           ],
         })
       )
-    ).toEqual([{ index: 3, text: '可读' }])
+    ).toEqual([{ type: 'text', index: 3, text: '可读', textIndex: 0 }])
   })
 
   it('parts 结构无效时拒绝更新正文', () => {

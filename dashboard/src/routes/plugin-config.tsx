@@ -2,6 +2,7 @@ import { TargetSelect, type ConfigTarget } from '@/components/TargetSelect'
 import { DataPanel, PageFrame } from '@/components/ui/surface'
 import { SegmentedMeter } from '@/components/ui/segmented-meter'
 import { memo, type CSSProperties, useCallback, useEffect, useRef, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -79,10 +80,9 @@ import {
   Terminal,
   X,
 } from 'lucide-react'
-import { RestartProvider, useRestart } from '@/lib/restart-context'
+import { useRestart } from '@/lib/restart-context'
 import { cn } from '@/lib/utils'
 import { getLanguageCandidates } from '@/lib/config-label'
-import { RestartOverlay } from '@/components/restart-overlay'
 import { MOBILE_GLASS_CLASS } from '@/components/layout/mobile-glass'
 import { MobileHeaderActions } from '@/components/layout/MobileHeaderActions'
 import { fetchPluginList, fetchPluginDocument, getPluginRuntimeComponents } from '@/lib/plugin-api'
@@ -824,6 +824,16 @@ function PluginRuntimeComponentsPanel({ pluginId }: { pluginId: string }) {
   )
 }
 
+type PluginDocumentMode = 'readme' | 'changelog'
+
+function usePluginDocumentQuery(pluginId: string, tab: PluginDocumentMode) {
+  return useQuery({
+    queryKey: ['plugin-doc', pluginId, tab],
+    staleTime: 5 * 60 * 1000,
+    queryFn: ({ signal }) => fetchPluginDocument(pluginId, tab, { preferLocal: true, signal }),
+  })
+}
+
 function PluginDetailsPanel({
   plugin,
   description,
@@ -833,59 +843,22 @@ function PluginDetailsPanel({
   documentationUrl,
   issuesUrl,
 }: PluginDetailsPanelProps) {
-  const [readme, setReadme] = useState('')
-  const [readmeLoading, setReadmeLoading] = useState(true)
-  const [readmeError, setReadmeError] = useState('')
-  const [changelog, setChangelog] = useState('')
-  const [changelogLoading, setChangelogLoading] = useState(true)
-  const [changelogError, setChangelogError] = useState('')
-  const [loadedPluginId, setLoadedPluginId] = useState(plugin.id)
-  if (loadedPluginId !== plugin.id) {
-    setLoadedPluginId(plugin.id)
-    setReadme('')
-    setReadmeLoading(true)
-    setReadmeError('')
-    setChangelog('')
-    setChangelogLoading(true)
-    setChangelogError('')
-  }
-
-  useEffect(() => {
-    let cancelled = false
-
-    fetchPluginDocument(plugin.id, 'readme', { preferLocal: true })
-      .then((content) => {
-        if (!cancelled) {
-          setReadme(content)
-        }
-      })
-      .catch((error) => {
-        if (!cancelled) {
-          setReadmeError(error instanceof Error ? error.message : 'README 加载失败')
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setReadmeLoading(false)
-        }
-      })
-
-    fetchPluginDocument(plugin.id, 'changelog', { preferLocal: true })
-      .then((content) => {
-        if (!cancelled) setChangelog(content)
-      })
-      .catch((error) => {
-        if (!cancelled)
-          setChangelogError(error instanceof Error ? error.message : '更新日志加载失败')
-      })
-      .finally(() => {
-        if (!cancelled) setChangelogLoading(false)
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [plugin.id])
+  const readmeQuery = usePluginDocumentQuery(plugin.id, 'readme')
+  const changelogQuery = usePluginDocumentQuery(plugin.id, 'changelog')
+  const readme = readmeQuery.data ?? ''
+  const readmeLoading = readmeQuery.isPending
+  const readmeError = readmeQuery.isError
+    ? readmeQuery.error instanceof Error
+      ? readmeQuery.error.message
+      : 'README 加载失败'
+    : ''
+  const changelog = changelogQuery.data ?? ''
+  const changelogLoading = changelogQuery.isPending
+  const changelogError = changelogQuery.isError
+    ? changelogQuery.error instanceof Error
+      ? changelogQuery.error.message
+      : '更新日志加载失败'
+    : ''
 
   const statsPluginId = plugin.manifest.id || plugin.id
   const [marketMatch, setMarketMatch] = useState<{ pluginId: string; exists: boolean } | null>(null)
@@ -1036,8 +1009,6 @@ function PluginDetailsPanel({
   )
 }
 
-type PluginDocumentMode = 'readme' | 'changelog'
-
 interface PluginDocumentPanelPosition {
   left: number
   top: number
@@ -1069,10 +1040,14 @@ interface PluginDocumentFloatingPanelProps {
 
 function PluginDocumentFloatingPanel({ plugin, onClose }: PluginDocumentFloatingPanelProps) {
   const [mode, setMode] = useState<PluginDocumentMode>('readme')
-  const [readme, setReadme] = useState('')
-  const [changelog, setChangelog] = useState('')
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const documentQuery = usePluginDocumentQuery(plugin.id, mode)
+  const content = documentQuery.data ?? ''
+  const loading = documentQuery.isPending
+  const error = documentQuery.isError
+    ? documentQuery.error instanceof Error
+      ? documentQuery.error.message
+      : '文档加载失败'
+    : ''
   const [dragging, setDragging] = useState(false)
   const [position, setPosition] = useState<PluginDocumentPanelPosition>(
     getInitialDocumentPanelPosition
@@ -1083,45 +1058,6 @@ function PluginDocumentFloatingPanel({ plugin, onClose }: PluginDocumentFloating
     offsetX: number
     offsetY: number
   } | null>(null)
-
-  useEffect(() => {
-    let cancelled = false
-
-    async function loadDocument() {
-      setLoading(true)
-      setError('')
-      try {
-        if (mode === 'readme') {
-          const content = await fetchPluginDocument(plugin.id, 'readme', { preferLocal: true })
-          if (!cancelled) {
-            setReadme(content)
-          }
-          return
-        }
-
-        const localChangelog = await fetchPluginDocument(plugin.id, 'changelog', {
-          preferLocal: true,
-        })
-        if (!cancelled) {
-          setChangelog(localChangelog ?? '')
-        }
-      } catch (loadError) {
-        if (!cancelled) {
-          setError(loadError instanceof Error ? loadError.message : '文档加载失败')
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false)
-        }
-      }
-    }
-
-    void loadDocument()
-
-    return () => {
-      cancelled = true
-    }
-  }, [mode, plugin.id])
 
   const movePanel = (clientX: number, clientY: number) => {
     const dragState = dragRef.current
@@ -1253,7 +1189,6 @@ function PluginDocumentFloatingPanel({ plugin, onClose }: PluginDocumentFloating
     }))
   }
 
-  const content = mode === 'readme' ? readme : changelog
   const panelStyle = {
     left: position.left,
     top: position.top,
@@ -1859,17 +1794,6 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
   )
 }
 
-// 主页面组件 - 包装 RestartProvider
-export function PluginConfigPage() {
-  return (
-    <RestartProvider>
-      <PluginConfigPageContent />
-    </RestartProvider>
-  )
-}
-
-// 内部组件：实际内容
-
 function PluginActionDialog({
   cancelDisabled = false,
   confirmDisabled,
@@ -2004,7 +1928,7 @@ function PluginActionDialog({
   )
 }
 
-function PluginConfigPageContent() {
+export function PluginConfigPage() {
   const { themeConfig } = useTheme()
   const { triggerRestart, isRestarting } = useRestart()
   const adapterManagement = isAdapterManagementPath()
@@ -2100,23 +2024,20 @@ function PluginConfigPageContent() {
 
   if (selectedPlugin) {
     return (
-      <>
-        <ScrollArea
-          className="h-full max-lg:h-auto max-lg:overflow-visible max-lg:[&>[data-dashboard-scrollbar]]:hidden"
-          viewportClassName="max-lg:h-auto max-lg:!overflow-visible max-lg:overscroll-auto"
-          scrollbars="vertical"
-        >
-          <div className="px-5 pt-0 pb-4 sm:px-7 sm:pb-6 lg:px-8">
-            <PluginConfigEditor
-              key={selectedPlugin.id}
-              plugin={selectedPlugin}
-              initialTab={selectedPluginTab}
-              onBack={closePluginConfig}
-            />
-          </div>
-        </ScrollArea>
-        <RestartOverlay />
-      </>
+      <ScrollArea
+        className="h-full max-lg:h-auto max-lg:overflow-visible max-lg:[&>[data-dashboard-scrollbar]]:hidden"
+        viewportClassName="max-lg:h-auto max-lg:!overflow-visible max-lg:overscroll-auto"
+        scrollbars="vertical"
+      >
+        <div className="px-5 pt-0 pb-4 sm:px-7 sm:pb-6 lg:px-8">
+          <PluginConfigEditor
+            key={selectedPlugin.id}
+            plugin={selectedPlugin}
+            initialTab={selectedPluginTab}
+            onBack={closePluginConfig}
+          />
+        </div>
+      </ScrollArea>
     )
   }
 
@@ -2777,7 +2698,6 @@ function PluginConfigPageContent() {
           />
         </div>
       </ScrollArea>
-      <RestartOverlay />
     </>
   )
 }

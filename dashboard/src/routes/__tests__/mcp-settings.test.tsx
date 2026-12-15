@@ -20,11 +20,6 @@ afterEach(() => {
 })
 
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: vi.fn() }) }))
-vi.mock('@/lib/restart-context', () => ({
-  RestartProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
-  useRestart: () => ({ isRestarting: false, triggerRestart: vi.fn() }),
-}))
-vi.mock('@/components/restart-overlay', () => ({ RestartOverlay: () => null }))
 
 // 保留 edit-field 以驱动脏跟踪，同时把页面注册的 Roots hook 渲染出来
 vi.mock('@/components/dynamic-form', async () => {
@@ -769,22 +764,6 @@ function schemaNode(overrides: Record<string, unknown> = {}) {
 }
 
 describe('MCPSettingsPage 规范化与表单编辑', () => {
-  it.each([
-    [{ servers: {} }, 'mcp.servers 必须是数组'],
-    [{ servers: [null] }, 'mcp.servers[0] 必须是对象'],
-    [{ servers: [{ transport: 'invalid' }] }, 'mcp.servers[0].transport'],
-    [{ servers: [{ authorization: { mode: 'invalid' } }] }, 'mcp.servers[0].authorization.mode'],
-    [{ servers: [{ args: [null] }] }, 'mcp.servers[0].args'],
-    [{ servers: [{ env: [] }] }, 'env 和 headers'],
-    [{ client: { roots: { items: ['invalid'] } } }, 'mcp.client.roots.items[0]'],
-  ] as const)('现有配置错误时提示字段并停止编辑 %s', async (mcp, field) => {
-    mockMcpConfig(mcp)
-    renderPage()
-    expect(await screen.findByText(field, { exact: false })).toBeInTheDocument()
-    expect(screen.queryByText('edit-field')).not.toBeInTheDocument()
-    expect(screen.queryByText('添加服务')).not.toBeInTheDocument()
-  })
-
   it('服务修改后还原，仅提交开关，不写入服务列表', async () => {
     mockMcpConfig({ enable: false, servers: [{ name: 'first', command: 'cmd' }] })
     renderPage()

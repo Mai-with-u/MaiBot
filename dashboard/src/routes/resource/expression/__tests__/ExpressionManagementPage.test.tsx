@@ -40,7 +40,7 @@ it('表达列表读取失败时展示错误，重试成功后才能显示空列�
   expect(getExpressionList).toHaveBeenCalledTimes(2)
 })
 
-it('空相通组新增首条表达后，按刷新后的成员重新查询当前组', async () => {
+it('相通组浏览直传 group_id，失效刷新时继续按当前组重新查询', async () => {
   const user = userEvent.setup()
   const group = {
     id: 'team',
@@ -51,7 +51,7 @@ it('空相通组新增首条表达后，按刷新后的成员重新查询当前�
     members: [],
     chat_ids: [],
   }
-  vi.mocked(getExpressionGroups).mockResolvedValueOnce([group])
+  vi.mocked(getExpressionGroups).mockResolvedValue([group])
   vi.mocked(getExpressionList).mockResolvedValue({
     success: true,
     page: 1,
@@ -68,10 +68,18 @@ it('空相通组新增首条表达后，按刷新后的成员重新查询当前�
 
   await user.click(screen.getByRole('button', { name: '相通' }))
   await user.click(await screen.findByRole('button', { name: /测试相通组/ }))
+  await waitFor(() =>
+    expect(getExpressionList).toHaveBeenCalledWith(
+      expect.objectContaining({ group_id: 'team', chat_id: undefined })
+    )
+  )
   await screen.findAllByText('暂无数据')
-  vi.mocked(getExpressionGroups).mockResolvedValueOnce([{ ...group, chat_ids: ['s1'] }])
+  const callsBeforeInvalidate = vi.mocked(getExpressionList).mock.calls.length
   await act(async () => client.invalidateQueries({ queryKey: ['expression'] }))
   await waitFor(() =>
-    expect(getExpressionList).toHaveBeenCalledWith(expect.objectContaining({ chat_ids: ['s1'] }))
+    expect(vi.mocked(getExpressionList).mock.calls.length).toBeGreaterThan(callsBeforeInvalidate)
+  )
+  expect(getExpressionList).toHaveBeenLastCalledWith(
+    expect.objectContaining({ group_id: 'team', chat_id: undefined })
   )
 })

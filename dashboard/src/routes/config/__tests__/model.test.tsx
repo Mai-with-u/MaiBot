@@ -31,11 +31,6 @@ vi.mock('@tanstack/react-router', () => ({
     select: (state: { location: { searchStr: string } }) => string
   }) => select({ location: { searchStr: routeState.searchStr } }),
 }))
-vi.mock('@/lib/restart-context', () => ({
-  RestartProvider: ({ children }: { children: React.ReactNode }) => children,
-  useRestart: () => ({ isRestarting: false, triggerRestart: vi.fn() }),
-}))
-vi.mock('@/components/restart-overlay', () => ({ RestartOverlay: () => null }))
 vi.mock('../model/components/TaskUsageStats', () => ({ TaskUsageStats: () => null }))
 
 // 仅 stub useModelTour（页面只取 startTour/isRunning），保留 useModelAutoSave/useModelFetcher 真实
