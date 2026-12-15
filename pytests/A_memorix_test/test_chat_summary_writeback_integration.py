@@ -339,6 +339,7 @@ async def test_text_to_stream_triggers_real_chat_summary_writeback(
         raise AssertionError("聊天摘要写回运行时未初始化")
 
     try:
+        await service.start()
         incoming_message = _build_incoming_message(
             session_id="test-session",
             user_id="target-user",

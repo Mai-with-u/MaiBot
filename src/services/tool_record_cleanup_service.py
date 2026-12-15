@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from json import dumps, loads
 from sqlite3 import OperationalError, connect
 from time import perf_counter
 from typing import Any
 
-from sqlalchemy import text
-
 from src.common.database.database import ROOT_PATH, get_db_session
 from src.common.logger import get_logger
+
+from .maintenance_task_store import load_maintenance_task_state, save_maintenance_task_state
 
 logger = get_logger("tool_record_cleanup_service")
 
@@ -35,53 +34,23 @@ class MaintenanceTaskState:
     updated_records: int = 0
 
 
-def _load_stats(raw_stats: Any) -> dict[str, int]:
-    if not isinstance(raw_stats, str) or not raw_stats.strip():
-        return {"scanned_records": 0, "updated_records": 0}
-    try:
-        stats = loads(raw_stats)
-    except Exception:
-        return {"scanned_records": 0, "updated_records": 0}
-    if not isinstance(stats, dict):
-        return {"scanned_records": 0, "updated_records": 0}
-    return {
-        "scanned_records": int(stats.get("scanned_records") or 0),
-        "updated_records": int(stats.get("updated_records") or 0),
-    }
-
-
-def _dump_stats(scanned_records: int, updated_records: int) -> str:
-    return dumps(
-        {
-            "scanned_records": scanned_records,
-            "updated_records": updated_records,
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+_STAT_KEYS = ("scanned_records", "updated_records")
 
 
 def _get_state(session: Any) -> MaintenanceTaskState:
-    row = session.exec(
-        text(
-            """
-            SELECT phase, status, cursor_id, stats_json
-            FROM one_time_maintenance_tasks
-            WHERE task_name = :task_name
-            """
-        ),
-        params={"task_name": _TASK_NAME},
-    ).first()
-    if row is None:
-        return MaintenanceTaskState(phase=_PHASE_DONE, status=_STATUS_DONE)
-
-    stats = _load_stats(row[3])
+    record = load_maintenance_task_state(
+        session,
+        _TASK_NAME,
+        default_phase=_PHASE_DONE,
+        default_status=_STATUS_DONE,
+        stat_keys=_STAT_KEYS,
+    )
     return MaintenanceTaskState(
-        phase=str(row[0] or _PHASE_DONE),
-        status=str(row[1] or _STATUS_DONE),
-        cursor_id=int(row[2] or 0),
-        scanned_records=stats["scanned_records"],
-        updated_records=stats["updated_records"],
+        phase=record.phase,
+        status=record.status,
+        cursor_id=record.cursor_id,
+        scanned_records=record.stats["scanned_records"],
+        updated_records=record.stats["updated_records"],
     )
 
 
@@ -96,41 +65,18 @@ def _save_state(
     completed: bool = False,
     last_error: str = "",
 ) -> None:
-    session.exec(
-        text(
-            """
-            INSERT INTO one_time_maintenance_tasks (
-                task_name, phase, status, cursor_id, stats_json,
-                last_error, completed_at, updated_at
-            )
-            VALUES (
-                :task_name, :phase, :status, :cursor_id, :stats_json,
-                :last_error,
-                CASE WHEN :completed = 1 THEN CURRENT_TIMESTAMP ELSE NULL END,
-                CURRENT_TIMESTAMP
-            )
-            ON CONFLICT(task_name) DO UPDATE SET
-                phase = excluded.phase,
-                status = excluded.status,
-                cursor_id = excluded.cursor_id,
-                stats_json = excluded.stats_json,
-                last_error = excluded.last_error,
-                completed_at = CASE
-                    WHEN :completed = 1 THEN CURRENT_TIMESTAMP
-                    ELSE one_time_maintenance_tasks.completed_at
-                END,
-                updated_at = excluded.updated_at
-            """
-        ),
-        params={
-            "task_name": _TASK_NAME,
-            "phase": phase,
-            "status": status,
-            "cursor_id": cursor_id,
-            "stats_json": _dump_stats(scanned_records, updated_records),
-            "last_error": last_error[:1000] if last_error else None,
-            "completed": 1 if completed else 0,
+    save_maintenance_task_state(
+        session,
+        _TASK_NAME,
+        phase=phase,
+        status=status,
+        cursor_id=cursor_id,
+        stats={
+            "scanned_records": scanned_records,
+            "updated_records": updated_records,
         },
+        completed=completed,
+        last_error=last_error,
     )
 
 

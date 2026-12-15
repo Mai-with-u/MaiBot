@@ -181,3 +181,35 @@ async def test_concurrent_start_creates_one_pair_of_background_tasks(tmp_path: P
         assert compensation.call_count == 1
     finally:
         await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_image_writeback_service_closes_journal_connections(tmp_path: Path, monkeypatch):
+    import sqlite3
+
+    from src.services import memory_flow_service as flow
+
+    service = flow.ImageMemoryWritebackService(tmp_path / "jobs.sqlite3")
+    opened: list[ImageWritebackJournal] = []
+    real_cls = ImageWritebackJournal
+
+    class TrackingJournal(real_cls):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            opened.append(self)
+
+    monkeypatch.setattr(flow, "ImageWritebackJournal", TrackingJournal)
+
+    assert service.list_jobs()["total"] == 0
+    assert service.retry_failed() == 0
+    assert len(opened) == 2
+    for journal in opened:
+        with pytest.raises(sqlite3.ProgrammingError):
+            journal._connection.execute("SELECT 1")
+
+    active_journal = TrackingJournal(service._journal_path)
+    service._journal = active_journal
+    await service.shutdown()
+    assert service._journal is None
+    with pytest.raises(sqlite3.ProgrammingError):
+        active_journal._connection.execute("SELECT 1")

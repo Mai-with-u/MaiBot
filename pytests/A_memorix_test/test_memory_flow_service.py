@@ -18,12 +18,21 @@ def _fake_global_config(**integration_values):
     )
 
 
-def test_person_fact_parse_fact_list_deduplicates_and_filters_short_items():
-    raw = '["他喜欢猫", "他喜欢猫", "好", "", "他会弹吉他"]'
-
-    result = memory_flow_module.PersonFactWritebackService._parse_fact_list(raw)
-
-    assert result == ["他喜欢猫", "他会弹吉他"]
+def _fake_summary_message(
+    session_id: str = "session-1",
+    *,
+    user_id: str = "user-1",
+    group_id: str = "group-1",
+    timestamp: float | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        session_id=session_id,
+        timestamp=timestamp,
+        message_info=SimpleNamespace(
+            user_info=SimpleNamespace(user_id=user_id),
+            group_info=SimpleNamespace(group_id=group_id) if group_id else None,
+        ),
+    )
 
 
 def test_person_fact_looks_ephemeral_detects_short_chitchat():
@@ -399,7 +408,7 @@ async def test_chat_summary_writeback_service_triggers_when_threshold_reached(mo
     )
 
     service = memory_flow_module.ChatSummaryWritebackService()
-    message = SimpleNamespace(session_id="session-1", session=SimpleNamespace(user_id="user-1", group_id="group-1"))
+    message = _fake_summary_message()
 
     await service._handle_message(message)
 
@@ -451,7 +460,7 @@ async def test_chat_summary_writeback_service_skips_when_threshold_not_reached(m
     )
 
     service = memory_flow_module.ChatSummaryWritebackService()
-    message = SimpleNamespace(session_id="session-1", session=SimpleNamespace(user_id="user-1", group_id="group-1"))
+    message = _fake_summary_message()
 
     await service._handle_message(message)
 
@@ -489,7 +498,7 @@ async def test_chat_summary_writeback_service_restores_previous_trigger_count(mo
     )
 
     service = memory_flow_module.ChatSummaryWritebackService()
-    message = SimpleNamespace(session_id="session-1", session=SimpleNamespace(user_id="user-1", group_id="group-1"))
+    message = _fake_summary_message()
 
     await service._handle_message(message)
 
@@ -609,7 +618,7 @@ async def test_chat_summary_writeback_service_falls_back_to_current_count_for_le
     )
 
     service = memory_flow_module.ChatSummaryWritebackService()
-    message = SimpleNamespace(session_id="session-1", session=SimpleNamespace(user_id="user-1", group_id="group-1"))
+    message = _fake_summary_message()
 
     await service._handle_message(message)
 
@@ -647,7 +656,7 @@ async def test_chat_summary_writeback_service_loads_trigger_count_from_summary_m
 
 
 @pytest.mark.asyncio
-async def test_memory_automation_service_auto_starts_and_delegates(monkeypatch):
+async def test_memory_automation_service_starts_and_delegates(monkeypatch):
     from unittest.mock import AsyncMock
 
     monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'start', AsyncMock())
@@ -680,6 +689,7 @@ async def test_memory_automation_service_auto_starts_and_delegates(monkeypatch):
     service.fact_writeback = cast(memory_flow_module.PersonFactWritebackService, FakeFactWriteback())
     service.chat_summary_writeback = cast(memory_flow_module.ChatSummaryWritebackService, FakeChatSummaryWriteback())
 
+    await service.start()
     await service.on_message_sent(SimpleNamespace(session_id="session-1"))
     await service.shutdown()
 
@@ -695,7 +705,7 @@ async def test_memory_automation_service_auto_starts_and_delegates(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_memory_automation_service_on_incoming_message_auto_starts_only(monkeypatch):
+async def test_memory_automation_service_on_incoming_message_delegates_without_auto_start(monkeypatch):
     from unittest.mock import AsyncMock
 
     monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'start', AsyncMock())
@@ -729,6 +739,7 @@ async def test_memory_automation_service_on_incoming_message_auto_starts_only(mo
     service.fact_writeback = cast(memory_flow_module.PersonFactWritebackService, FakeFactWriteback())
     service.chat_summary_writeback = cast(memory_flow_module.ChatSummaryWritebackService, FakeChatSummaryWriteback())
 
+    await service.start()
     await service.on_incoming_message(SimpleNamespace(session_id="session-1"))
     await service.shutdown()
 
