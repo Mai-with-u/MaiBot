@@ -96,7 +96,6 @@ def test_valid_agent_runtime_is_preserved(tmp_path, state):
 
 @pytest.mark.parametrize("failure", ["commit", "serialize"])
 def test_raw_bot_config_failure_preserves_original(tmp_path, monkeypatch, failure):
-    from fastapi import HTTPException
     from src.webui.routers import config as config_routes
 
     path = tmp_path / "bot_config.toml"
@@ -113,7 +112,6 @@ def test_raw_bot_config_failure_preserves_original(tmp_path, monkeypatch, failur
     else:
         monkeypatch.setattr(config_routes, "shared_settings_path", lambda: tmp_path)
         monkeypatch.setattr(config_routes, "strip_shared_settings", fail)
-    with pytest.raises(HTTPException) as caught:
+    with pytest.raises(OSError, match="save interrupted"):
         config_routes.update_bot_config_raw(original.decode("utf-8"))
-    assert caught.value.status_code == 500
     assert path.read_bytes() == original
