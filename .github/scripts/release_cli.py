@@ -38,6 +38,7 @@ from release_version import (
     read_package_json_version,
     read_pyproject_version,
     read_pyproject_version_at_ref,
+    release_branch_matches_dev,
     resolve_and_validate_webui_version,
     resolve_auto_target_version,
     validate_attachments,
@@ -649,53 +650,9 @@ def _stage_prepare_dev(ctx: ReleaseContext, options: ReleaseOptions) -> str:
     return _git(ctx.repo_root, "rev-parse", "HEAD").stdout.strip()
 
 
-def _commit_parents(repo_root: Path, sha: str) -> List[str]:
-    """读取提交的父提交列表，用于校验线性历史与基准提交。"""
-    res = _git(repo_root, "rev-list", "--parents", "-n", "1", sha, check=False)
-    if res.returncode != 0:
-        return []
-    parts = res.stdout.strip().split()
-    return parts[1:] if len(parts) > 1 else []
-
-
 def _release_pr_matches_dev(repo_root: Path, pr_head_sha: str, dev_head: str, main_head: str) -> bool:
     """判断发布分支 HEAD 是否与当前 dev HEAD 严格一致（支持线性直切与基于 main 的线性快照提交）。"""
-    if _git(repo_root, "cat-file", "-e", f"{pr_head_sha}^{{commit}}", check=False).returncode != 0:
-        _git(repo_root, "fetch", "origin", pr_head_sha, check=False)
-        if _git(repo_root, "cat-file", "-e", f"{pr_head_sha}^{{commit}}", check=False).returncode != 0:
-            return False
-
-    dev_tree_res = _git(repo_root, "rev-parse", f"{dev_head}^{{tree}}", check=False)
-    if dev_tree_res.returncode != 0:
-        return False
-    dev_tree = dev_tree_res.stdout.strip()
-    main_is_ancestor = _git(repo_root, "merge-base", "--is-ancestor", main_head, dev_head, check=False).returncode == 0
-
-    def _matches_dev_base(candidate_sha: str) -> bool:
-        if main_is_ancestor:
-            return candidate_sha == dev_head
-        if _commit_parents(repo_root, candidate_sha) != [main_head]:
-            return False
-        body_res = _git(repo_root, "log", "-1", "--format=%B", candidate_sha, check=False)
-        if body_res.returncode != 0:
-            return False
-        if f"Source-Commit: {dev_head}" not in {line.strip() for line in body_res.stdout.splitlines()}:
-            return False
-        cand_tree_res = _git(repo_root, "rev-parse", f"{candidate_sha}^{{tree}}", check=False)
-        return cand_tree_res.returncode == 0 and cand_tree_res.stdout.strip() == dev_tree
-
-    if _matches_dev_base(pr_head_sha):
-        return True
-
-    parents = _commit_parents(repo_root, pr_head_sha)
-    if len(parents) != 1 or not _matches_dev_base(parents[0]):
-        return False
-
-    diff_res = _git(repo_root, "diff", "--name-only", dev_head, pr_head_sha, check=False)
-    if diff_res.returncode != 0:
-        return False
-    changed = diff_res.stdout.splitlines()
-    return all(line.strip() in ("pyproject.toml", "requirements.txt") for line in changed if line.strip())
+    return release_branch_matches_dev(repo_root, pr_head_sha, dev_head, main_head)
 
 
 def _stage_prepare_release_pr(ctx: ReleaseContext, options: ReleaseOptions, dev_head: str) -> Dict[str, Any]:

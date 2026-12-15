@@ -4,6 +4,7 @@ from packaging.version import Version
 
 import json
 import pytest
+import subprocess
 import sys
 import tomllib
 
@@ -403,3 +404,57 @@ def test_resolve_auto_target_version_bumps_patch_and_stays_idempotent() -> None:
         tag_exists_fn=lambda tag: tag == "v1.4.9",
     )
     assert ver == Version("1.5.0")
+
+
+def test_check_release_branch_cli_exit_codes(tmp_path: Path) -> None:
+    import release_version as rv
+
+    def _git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    _git("init", "-q", "-b", "main")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test")
+    (tmp_path / "pyproject.toml").write_text('version = "1.4.10"\n', encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-q", "-m", "main base")
+    main_head = _git("rev-parse", "HEAD")
+
+    _git("checkout", "-q", "-b", "dev")
+    (tmp_path / "pyproject.toml").write_text('version = "1.4.11"\n', encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-q", "-m", "dev head")
+    dev_head = _git("rev-parse", "HEAD")
+
+    assert (
+        rv.main(
+            [
+                "check-release-branch",
+                "--repo",
+                str(tmp_path),
+                "--candidate",
+                dev_head,
+                "--dev",
+                dev_head,
+                "--main",
+                main_head,
+            ]
+        )
+        == 0
+    )
+    assert (
+        rv.main(
+            [
+                "check-release-branch",
+                "--repo",
+                str(tmp_path),
+                "--candidate",
+                main_head,
+                "--dev",
+                dev_head,
+                "--main",
+                main_head,
+            ]
+        )
+        == 1
+    )

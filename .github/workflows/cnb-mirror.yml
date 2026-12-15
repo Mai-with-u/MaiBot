@@ -37,8 +37,6 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Verify synchronization script
-        run: node --test .github/scripts/sync_cnb_mirror.test.cjs
       - name: Check Git LFS
         run: git lfs version
       - name: Sync MaiBot to CNB

@@ -97,3 +97,34 @@ def test_publish_recovery_skips_validation_runs_and_honors_explicit_run(monkeypa
     for run in ("2", "3"):
         with pytest.raises(ValueError, match="not a MaiBot publishing run"):
             release.find_recoverable_run_id(repo, "1.2.3", requested_run=run)
+
+
+def test_prepare_webui_pkg_creates_expected_layout_and_cleans_stale_files(tmp_path: Path) -> None:
+    import maibot_release as release
+
+    dist_dir = tmp_path / "dashboard" / "dist"
+    (dist_dir / "assets").mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html>ok</html>\n", encoding="utf-8")
+    (dist_dir / "assets" / "app.js").write_text("console.log('ok')\n", encoding="utf-8")
+
+    out_dir = tmp_path / ".webui_dist_pkg"
+    out_dir.mkdir()
+    (out_dir / "stale.txt").write_text("old", encoding="utf-8")
+
+    release.prepare_webui_pkg("1.10.12.dev2026121542", dist_dir, out_dir)
+
+    assert not (out_dir / "stale.txt").exists()
+    pyproject_text = (out_dir / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'name = "maibot-dashboard"' in pyproject_text
+    assert 'version = "1.10.12.dev2026121542"' in pyproject_text
+    assert 'license = "GPL-3.0-only"' in pyproject_text
+    assert (out_dir / "README.md").read_text(encoding="utf-8").startswith("# MaiBot WebUI Dist")
+    assert "get_dist_path" in (out_dir / "maibot_dashboard" / "__init__.py").read_text(encoding="utf-8")
+    assert 'Path(__file__).parent / "dist"' in (out_dir / "maibot_dashboard" / "resources.py").read_text(
+        encoding="utf-8"
+    )
+    assert (out_dir / "maibot_dashboard" / "dist" / "index.html").read_text(encoding="utf-8") == "<html>ok</html>\n"
+    assert (out_dir / "maibot_dashboard" / "dist" / "assets" / "app.js").exists()
+
+    with pytest.raises(FileNotFoundError):
+        release.prepare_webui_pkg("1.10.12", tmp_path / "missing-dist", out_dir)
