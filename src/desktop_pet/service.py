@@ -561,18 +561,25 @@ class DesktopPetService:
         try:
             await self._publish_screen_state()
             shot = await self.capture_screen()
-            await self._deliver_screen(shot)
+            await self._deliver_screen(shot, manage_busy=False)
         finally:
             self._screen_busy = False
-            await self._publish_screen_state()
 
-    async def _deliver_screen(self, shot: DesktopScreenshot, *, frame_times: Optional[List[str]] = None) -> None:
+    async def _deliver_screen(
+        self,
+        shot: DesktopScreenshot,
+        *,
+        frame_times: Optional[List[str]] = None,
+        manage_busy: bool = True,
+    ) -> None:
         generation, peer = self._screen_generation, self._remote
         started = time.monotonic()
         recognition_seconds = 0.0
-        self._screen_busy = True
+        if manage_busy:
+            self._screen_busy = True
         try:
-            await self._publish_screen_state()
+            if manage_busy:
+                await self._publish_screen_state()
             from src.prompt.prompt_manager import prompt_manager
 
             self._require_screen_access()
@@ -628,8 +635,9 @@ class DesktopPetService:
             self._screen_last_capture = shot.captured_at
             logger.info("桌宠桌面阅读投递: 识图=%.2fs 准备=%.2fs", recognition_seconds, time.monotonic() - started)
         finally:
-            self._screen_busy = False
-            await self._publish_screen_state()
+            if manage_busy:
+                self._screen_busy = False
+                await self._publish_screen_state()
 
     def _restart_proactive_wake(self) -> None:
         if self._proactive_wake_task is not None:

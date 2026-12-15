@@ -1,7 +1,6 @@
-from collections import Counter
 from dataclasses import dataclass
 from html import escape
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Pattern, Sequence, Set, Tuple
 
 import re
 
@@ -17,10 +16,10 @@ from src.prompt.prompt_manager import prompt_manager
 from src.services.llm_service import LLMServiceClient
 
 from .expression_utils import parse_jargon_response
-from .learning_batch import LearningBatchGate
+from .jargon_miner import JargonEntry, JargonMiner
+from .learning_batch import LearningBatchGate, get_session_display_name, resolve_learning_session_id
 from .learning_text import extract_learning_text
 from .pending_learning_buffer import PendingLearningBuffer
-from .jargon_miner import JargonEntry, JargonMiner
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
@@ -30,7 +29,7 @@ if TYPE_CHECKING:
 logger = get_logger("jargon_learner")
 
 jargon_learn_model = LLMServiceClient(task_name="learner", request_type="jargon.learner")
-MESSAGE_OPEN_TAG_PATTERN = re.compile(r"^<message\b(?P<attrs>[^>]*)>", re.IGNORECASE | re.DOTALL)
+_CJK_CHAR_PATTERN = re.compile(r"[\u4e00-\u9fff]")
 
 
 def _is_learnable_session_message(message: "SessionMessage") -> bool:
@@ -72,19 +71,14 @@ class JargonLearner:
         self.learning_status = "pending"
         self.learning_retry_blocked = False
         self.learning_detail = ""
+        self._cached_jargon_regex_key: Tuple[str, ...] = ()
+        self._cached_jargon_regex: Optional[Tuple[Pattern[str], Dict[str, str]]] = None
 
     @staticmethod
     def _get_session_display_name(session_id: str) -> str:
         """获取聊天流展示名称，无法解析时回退到 session_id。"""
 
-        from src.chat.message_receive.chat_manager import chat_manager
-
-        session_name = chat_manager.get_session_name(session_id)
-        if session_name:
-            return session_name
-
-        chat_manager.get_existing_session_by_session_id(session_id)
-        return chat_manager.get_session_name(session_id) or session_id
+        return get_session_display_name(session_id)
 
     def collect_context_messages(self, context_messages: Sequence["LLMContextMessage"]) -> None:
         """先收集真实素材；间隔或并发条件不允许执行时也不丢掉本轮消息。"""
@@ -144,15 +138,9 @@ class JargonLearner:
 
     @staticmethod
     def _build_session_message_learning_content(message: "SessionMessage") -> str:
-        """只读取用户本次顶层文字并省略群名片，不触发或等待媒体解析。"""
+        """只读取用户本次顶层纯文本正文，不拼装发送者 XML，避免昵称干扰黑话匹配。"""
 
-        body = extract_learning_text(message.raw_message)
-        if not body:
-            return ""
-        user_info = message.message_info.user_info
-        user_name = escape(user_info.user_nickname or user_info.user_id, quote=True)
-        prefix = f'<message user="{user_name}">\n'
-        return prefix + body
+        return extract_learning_text(message.raw_message)
 
     async def _learn_from_sources(
         self,
@@ -278,23 +266,16 @@ class JargonLearner:
     ) -> Optional[str]:
         """根据真实消息解析本轮黑话学习应该归属的会话 ID。"""
 
-        from src.chat.message_receive.chat_manager import chat_manager
-
-        candidates: list[str] = []
-        for message in messages:
-            original_message = message.original_message
-            session_id = original_message.session_id.strip()
-            if session_id:
-                candidates.append(session_id)
-
-        for session_id, _ in Counter(candidates).most_common():
-            if chat_manager.get_existing_session_by_session_id(session_id) is not None:
-                return session_id
+        resolved, counts = resolve_learning_session_id(
+            [item.original_message.session_id for item in messages],
+        )
+        if resolved is not None:
+            return resolved
 
         logger.warning(
             f"黑话学习无法从真实消息中找到已注册聊天流; "
             f"learner_session_id={self.session_id} "
-            f"候选 session_id={dict(Counter(candidates))}"
+            f"候选 session_id={counts}"
         )
         return None
 
@@ -304,9 +285,7 @@ class JargonLearner:
         original = source_item.original_message
         user_info = original.message_info.user_info
         user_name = escape(user_info.user_nickname or user_info.user_id, quote=True)
-        prefix = f'<message id="{source_id}" user="{user_name}">\n'
-        body = MESSAGE_OPEN_TAG_PATTERN.sub("", source_item.content.strip(), count=1).strip()
-        return prefix + body
+        return f'<message id="{source_id}" user="{user_name}">\n{source_item.content.strip()}'
 
     @staticmethod
     def _build_source_item_from_session_message(message: "SessionMessage") -> JargonLearningSourceItem:
@@ -409,37 +388,63 @@ class JargonLearner:
             f"skipped={len(skipped_entries)}, saved={saved}, updated={updated}, deferred={deferred}"
         )
 
+    def _compile_cached_jargons_regex(
+        self,
+        cached_jargons: Sequence[str],
+    ) -> Optional[Tuple[Pattern[str], Dict[str, str]]]:
+        terms: List[str] = []
+        canonical_by_lower: Dict[str, str] = {}
+        for raw_jargon in cached_jargons:
+            term = raw_jargon.strip()
+            if not term:
+                continue
+            lower_key = term.lower()
+            if lower_key in canonical_by_lower:
+                continue
+            canonical_by_lower[lower_key] = term
+            terms.append(term)
+        if not terms:
+            return None
+
+        ordered_terms = tuple(sorted(terms, key=lambda item: (-len(item), item)))
+        if ordered_terms == self._cached_jargon_regex_key and self._cached_jargon_regex is not None:
+            return self._cached_jargon_regex
+
+        patterns = [
+            re.escape(term) if _CJK_CHAR_PATTERN.search(term) else rf"\b{re.escape(term)}\b"
+            for term in ordered_terms
+        ]
+        compiled = (re.compile("|".join(patterns), re.IGNORECASE), canonical_by_lower)
+        self._cached_jargon_regex_key = ordered_terms
+        self._cached_jargon_regex = compiled
+        return compiled
+
     def _check_cached_jargons_in_messages(
         self,
         messages: Sequence[JargonLearningSourceItem],
         jargon_miner: JargonMiner,
     ) -> List[Tuple[str, str]]:
-        """检查缓存中的黑话是否出现在 messages 中。"""
+        """检查缓存中的黑话是否出现在 messages 的纯正文中。"""
 
-        cached_jargons = jargon_miner.get_cached_jargons()
-        if not cached_jargons:
+        compiled = self._compile_cached_jargons_regex(jargon_miner.get_cached_jargons())
+        if compiled is None:
             return []
 
+        combined_pattern, canonical_by_lower = compiled
         matched_entries: List[Tuple[str, str]] = []
 
-        for i, msg in enumerate(messages):
+        for index, msg in enumerate(messages, start=1):
             msg_text = msg.content.strip()
             if not msg_text:
                 continue
 
-            for jargon in cached_jargons:
-                if not jargon or not jargon.strip():
+            seen_in_msg: Set[str] = set()
+            for match in combined_pattern.finditer(msg_text):
+                matched_term = canonical_by_lower.get(match.group(0).lower())
+                if matched_term is None or matched_term in seen_in_msg:
                     continue
-
-                jargon_content = jargon.strip()
-                pattern = re.escape(jargon_content)
-                if re.search(r"[\u4e00-\u9fff]", jargon_content):
-                    search_pattern = pattern
-                else:
-                    search_pattern = r"\b" + pattern + r"\b"
-
-                if re.search(search_pattern, msg_text, re.IGNORECASE):
-                    matched_entries.append((jargon_content, str(i + 1)))
+                seen_in_msg.add(matched_term)
+                matched_entries.append((matched_term, str(index)))
 
         return matched_entries
 

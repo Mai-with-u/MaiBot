@@ -1,14 +1,16 @@
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Mapping, Protocol, Sequence, Tuple, cast
+from typing import Any, Dict, Iterator, Mapping, Protocol, Sequence, Tuple, cast
 
 import base64
 import binascii
 import hashlib
 import json
 import re
+import threading
 import time
 import uuid
 
@@ -58,6 +60,42 @@ SNAPSHOT_VERSION = 6
 DEFAULT_LLM_REQUEST_SNAPSHOT_LIMIT = 128
 
 logger = get_logger("llm_request_snapshot")
+
+PROMPT_PREVIEW_STORAGE_LOCK = threading.RLock()
+_storage_operation = ""
+
+
+@contextmanager
+def timed_prompt_preview_storage_lock(operation: str, *, quiet: bool = False) -> Iterator[None]:
+    """记录共享存储锁等待与持有时间，避免 llm_models 反向依赖 maisaka.display。"""
+    global _storage_operation
+
+    started_at = time.perf_counter()
+    thread_name = threading.current_thread().name
+    previous_operation = _storage_operation
+    waiting_owner = previous_operation or "空闲"
+    if not quiet:
+        logger.debug(f"存储锁等待开始: operation={operation} thread={thread_name} owner={waiting_owner}")
+    with PROMPT_PREVIEW_STORAGE_LOCK:
+        acquired_at = time.perf_counter()
+        wait_seconds = acquired_at - started_at
+        # 获取锁后再读取，兼容同线程 RLock 的嵌套调用。
+        previous_operation = _storage_operation
+        _storage_operation = f"{operation} thread={thread_name}"
+        log = logger.warning if wait_seconds >= 0.5 else logger.debug
+        if not quiet or wait_seconds >= 0.5:
+            log(
+                f"存储锁已获取: operation={operation} thread={thread_name} "
+                f"等待={wait_seconds:.3f}s waiting_owner={waiting_owner}"
+            )
+        try:
+            yield
+        finally:
+            hold_seconds = time.perf_counter() - acquired_at
+            _storage_operation = previous_operation
+            # 总耗时由外层操作告警，锁持有时间仅供诊断，避免重复告警。
+            if not quiet:
+                logger.debug(f"存储锁操作结束: operation={operation} thread={thread_name} 持有={hold_seconds:.3f}s")
 
 
 class _SnapshotCarrier(Protocol):
@@ -686,7 +724,7 @@ def _append_snapshot_event(
     """事件流只追加，不改写快照或已经保存的事件。"""
     from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
 
-    with PromptPreviewLogger._timed_storage_lock("snapshot.append_event"):
+    with timed_prompt_preview_storage_lock("snapshot.append_event"):
         if not snapshot_path.is_file():
             return
         payload, _ = _read_snapshot(snapshot_path)
@@ -707,15 +745,13 @@ def read_request_snapshot(snapshot_path: Path) -> Dict[str, Any]:
 
 def read_request_snapshot_with_source(snapshot_path: Path) -> Tuple[Dict[str, Any], str | None]:
     """返回快照及其原文。合并事件后原文已过期，仅返回合并结果。"""
-    from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
-
     with log_operation(logger, "snapshot.read", quiet=True, path=str(snapshot_path)):
         payload, content = _read_snapshot(snapshot_path)
         # 普通预览与不可变快照无需存储锁；只有实际存在事件流时才与追加互斥。
         event_path = snapshot_path.with_suffix(".events.jsonl")
         if not event_path.exists():
             return payload, content
-        with PromptPreviewLogger._timed_storage_lock("snapshot.read_events", quiet=True):
+        with timed_prompt_preview_storage_lock("snapshot.read_events", quiet=True):
             try:
                 return _read_request_snapshot_events(event_path, payload), None
             except (KeyError, TypeError, ValueError) as exc:
@@ -845,7 +881,7 @@ def save_failed_request_snapshot(
             snapshot_error = cast(_SnapshotCarrier, error)
             snapshot_error.generation_trace_context = active_trace_context
             snapshot_error.request_snapshot_attempt = generation_attempt.provider_attempt
-            with PromptPreviewLogger._timed_storage_lock("snapshot.save_transaction"):
+            with timed_prompt_preview_storage_lock("snapshot.save_transaction"):
                 snapshot_path = (
                     Path(active_trace_context.snapshot_path).resolve()
                     if active_trace_context.snapshot_path

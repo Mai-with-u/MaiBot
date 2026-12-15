@@ -97,39 +97,22 @@ class MessageTurnScheduler(ABC):
                 delay_seconds=quiet_seconds,
             )
 
+        frequency = runtime._get_effective_reply_frequency()
         if runtime._agent_state == runtime._STATE_WAIT:
             if runtime._is_reply_frequency_silent():
                 runtime._enter_stop_state()
-            elif not self._resume_wait_on_message():
-                # 本批已参与唤醒判断。保留消息缓存，后续新消息重新开防抖窗口。
-                runtime._fixed_message_debouncer.consume()
-                return TurnGateResult(decision="wait", detail="新消息未唤醒等待")
             else:
+                result = self._evaluate_scene(pending_count, frequency)
+                if not result.should_trigger:
+                    return TurnGateResult(decision="wait", detail="新消息未唤醒等待")
                 self.accepted_wait_started_at = runtime._pending_wait_started_at
                 return TurnGateResult(decision="trigger", detail="新消息唤醒等待")
 
-        frequency = runtime._get_effective_reply_frequency()
         if runtime._is_reply_frequency_silent():
             return TurnGateResult(decision="trigger", detail=f"调度=静默消费 频率={frequency:.3f}")
 
         return self._evaluate_scene(pending_count, frequency)
 
     @abstractmethod
-    def _resume_wait_on_message(self) -> bool:
-        """处理非快速反应模式的 wait，返回是否继续调度。"""
-
-    @abstractmethod
     def _evaluate_scene(self, pending_count: int, frequency: float) -> TurnGateResult:
         """执行场景专属的消息放行规则。"""
-
-    @abstractmethod
-    def record_reply(self) -> None:
-        """记录一次成功回复。"""
-
-    @abstractmethod
-    def record_cycle_result(self, cycle_end_reason: str) -> None:
-        """记录一轮推理结果。"""
-
-    @abstractmethod
-    def reset_backoff(self) -> None:
-        """强制触发时重置场景退避状态。"""

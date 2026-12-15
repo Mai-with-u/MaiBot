@@ -25,7 +25,7 @@ from src.services.llm_service import LLMServiceClient
 from .expression_review_store import append_ai_review_log
 from .expression_style_utils import normalize_expression_style_for_learning
 from .expression_utils import check_expression_suitability, parse_expression_response
-from .learning_batch import LearningBatchGate
+from .learning_batch import LearningBatchGate, get_session_display_name, resolve_learning_session_id
 from .learning_text import extract_learning_text
 from .pending_learning_buffer import PendingLearningBuffer
 
@@ -181,14 +181,7 @@ class ExpressionLearner:
     def _get_session_display_name(session_id: str) -> str:
         """获取聊天流展示名称，无法解析时回退到 session_id。"""
 
-        from src.chat.message_receive.chat_manager import chat_manager
-
-        session_name = chat_manager.get_session_name(session_id)
-        if session_name:
-            return session_name
-
-        chat_manager.get_existing_session_by_session_id(session_id)
-        return chat_manager.get_session_name(session_id) or session_id
+        return get_session_display_name(session_id)
 
     @staticmethod
     def _serialize_expressions(expressions: List[Tuple[str, str, str]]) -> List[Dict[str, str]]:
@@ -474,32 +467,17 @@ class ExpressionLearner:
     def _resolve_learning_session_id(self, messages: List["SessionMessage"]) -> Optional[str]:
         """根据真实消息解析本轮表达学习应该归属的会话 ID。"""
 
-        from collections import Counter
-
-        from src.chat.message_receive.chat_manager import chat_manager
-
-        candidates = [
-            str(getattr(message, "session_id", "") or "").strip()
-            for message in messages
-            if str(getattr(message, "session_id", "") or "").strip()
-        ]
-
-        def session_exists(session_id: str) -> bool:
-            if not session_id:
-                return False
-            return chat_manager.get_existing_session_by_session_id(session_id) is not None
-
-        for session_id, _ in Counter(candidates).most_common():
-            if session_exists(session_id):
-                return session_id
-
-        if session_exists(self.session_id):
-            return self.session_id
+        resolved, counts = resolve_learning_session_id(
+            [message.session_id for message in messages],
+            fallback_session_id=self.session_id,
+        )
+        if resolved is not None:
+            return resolved
 
         logger.warning(
             f"表达学习无法从真实消息中找到已注册聊天流，也无法确认 learner_session_id; "
             f"learner_session_id={self.session_id} "
-            f"候选 session_id={dict(Counter(candidates))}"
+            f"候选 session_id={counts}"
         )
         return None
 
@@ -787,7 +765,8 @@ class ExpressionLearner:
             session_id=review_session_id,
         )
         if error:
-            append_ai_review_log(
+            await asyncio.to_thread(
+                append_ai_review_log,
                 session_id=review_session_id,
                 situation=situation,
                 style=style,
@@ -799,7 +778,8 @@ class ExpressionLearner:
             logger.error(f"检查表达方式时发生错误: {error}")
             return False
 
-        append_ai_review_log(
+        await asyncio.to_thread(
+            append_ai_review_log,
             session_id=review_session_id,
             situation=situation,
             style=style,

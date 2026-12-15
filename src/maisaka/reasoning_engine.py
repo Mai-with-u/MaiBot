@@ -17,13 +17,9 @@ from src.A_memorix.core.retrieval.dual_path import summarize_retrieval_logs
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import (
-    AtComponent,
-    EmojiComponent,
-    FileComponent,
     ImageComponent,
     MessageSequence,
     TextComponent,
-    VoiceComponent,
 )
 from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
@@ -68,11 +64,10 @@ from .mode_policy import build_consecutive_wait_reminders
 from .reply_supplement import ReplySupplement, generate_reply_supplement
 from .tool_result_condenser import condense_tool_result, should_condense_tool_result
 from src.maisaka.visual.chat_history_refresher import (
-    has_pending_image_recognition,
     log_pending_image_recognition_before_text_planner,
+    refresh_and_wait_visual_placeholders,
     refresh_chat_history_visual_placeholders,
-    subscribe_image_recognition_wake,
-    unsubscribe_image_recognition_wake,
+    schedule_background_image_recognition,
 )
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.reply import execute_reply
@@ -126,48 +121,6 @@ def _tool_definition_name(definition: ToolDefinitionInput) -> str:
     if isinstance(definition, dict):
         return str(definition.get("name") or "")
     return definition.name
-
-
-def has_llm_context_content(
-    messages: LLMContextMessage | Sequence[LLMContextMessage],
-    *,
-    enable_visual_message: bool = True,
-) -> bool:
-    """判断消息能否进入模型上下文。只检查文本和组件类型，不解码图片。"""
-
-    del enable_visual_message
-    if isinstance(messages, LLMContextMessage):
-        return _message_has_llm_context_content(messages)
-    return any(_message_has_llm_context_content(message) for message in messages)
-
-
-def _message_has_llm_context_content(message: LLMContextMessage) -> bool:
-    if isinstance(message, ComplexSessionMessage):
-        return bool(message.prompt_text.strip())
-    if isinstance(message, (ModelOutputContextMessage, ToolResultMessage)):
-        return True
-    if isinstance(message, ReferenceMessage):
-        return bool(message.processed_plain_text.strip())
-    if isinstance(message, ContentContextMessage):
-        return _sequence_has_llm_context_content(message.raw_message, message.processed_plain_text)
-    return bool(message.processed_plain_text.strip())
-
-
-def _sequence_has_llm_context_content(message_sequence: MessageSequence, fallback_text: str) -> bool:
-    for component in message_sequence.components:
-        if isinstance(component, TextComponent):
-            if component.text.strip():
-                return True
-            continue
-        if isinstance(component, (EmojiComponent, ImageComponent, VoiceComponent, FileComponent)):
-            return True
-        if isinstance(component, AtComponent):
-            target_name = (
-                component.target_user_cardname or component.target_user_nickname or component.target_user_id
-            )
-            if f"@{target_name}".strip():
-                return True
-    return bool(fallback_text.strip())
 
 
 def _canonical_tool_call_key(tool_name: str, arguments: Dict[str, Any]) -> Tuple[str, str]:
@@ -394,10 +347,10 @@ class MaisakaReasoningEngine:
         async def build_heuristic_memory_message() -> str:
             try:
                 return await heuristic_memory_injector.build_injection_message(
-                    session_id=str(self._runtime.session_id or ""),
+                    session_id=self._runtime.session_id,
                 )
             except Exception as exc:
-                logger.debug(f"{self._runtime.log_prefix} 启发式记忆自然拉起失败，已跳过: {exc}")
+                logger.warning(f"{self._runtime.log_prefix} 启发式记忆自然拉起失败，已跳过: {exc}", exc_info=True)
                 return ""
 
         async def build_profile_messages() -> list[str]:
@@ -409,7 +362,7 @@ class MaisakaReasoningEngine:
                         pending_messages=source_messages,
                     )
             except Exception as exc:
-                logger.debug(f"{self._runtime.log_prefix} 人物画像自动注入失败，已跳过: {exc}")
+                logger.warning(f"{self._runtime.log_prefix} 人物画像自动注入失败，已跳过: {exc}", exc_info=True)
                 return []
             if retrieval.query_count:
                 logger.info(
@@ -421,11 +374,11 @@ class MaisakaReasoningEngine:
         async def build_image_memory_message() -> str:
             try:
                 return await image_memory_injector.build_injection_message(
-                    session_id=str(self._runtime.session_id or ""),
+                    session_id=self._runtime.session_id,
                     source_messages=source_messages,
                 )
             except Exception as exc:
-                logger.debug(f"{self._runtime.log_prefix} 图片记忆自然拉起失败，已跳过: {exc}")
+                logger.warning(f"{self._runtime.log_prefix} 图片记忆自然拉起失败，已跳过: {exc}", exc_info=True)
                 return ""
 
         injection_names = ("启发式记忆", "人物画像", "图片记忆")
@@ -526,28 +479,29 @@ class MaisakaReasoningEngine:
         # 这段时间内的新消息必须先穿过防抖；旧的等待/静默决策不能盖过已就绪的新输入。
         waiting_decision = not response.tool_calls and not (self.passive_replyer_enabled and self._get_planner_content(response))
         wait_calls = [call for call in response.tool_calls or [] if call.func_name == "wait"]
-        wait_context = self._build_tool_availability_context() if wait_calls else None
-        if wait_calls and "wait" in get_blocked_builtin_tools(wait_context):
+        if wait_calls and "wait" in get_blocked_builtin_tools(self._build_tool_availability_context()):
             wait_calls = []
         waiting_decision = waiting_decision or bool(wait_calls)
         if waiting_decision and self._runtime._has_pending_messages():
             await self._runtime._wait_for_message_quiet_period()
             if self._runtime._has_pending_messages():
                 # 不写入未执行的工具调用，避免留下没有回执的调用；下一轮统一接入新消息。
-                reminder = ChatResponse(output_items=(
-                    ContextItemBuilder().set_role(RoleType.User)
+                replan_item = cast(
+                    ModelOutputItem,
+                    ContextItemBuilder()
+                    .set_role(RoleType.User)
                     .set_meta(ContextItemMeta.create(logical_turn_id=self._active_logical_turn_id))
-                    .add_text_content(load_prompt("planner_replan").strip()).build(),
-                ), request_messages=[], selected_history_count=0, tool_count=0,
-                    prompt_tokens=0, built_message_count=0, completion_tokens=0, total_tokens=0)
-                self._runtime._chat_history.extend(reminder.raw_messages)
+                    .add_text_content(load_prompt("planner_replan").strip())
+                    .build(),
+                )
+                self._runtime._chat_history.append(ModelOutputContextMessage(output_item=replan_item))
                 state.cycle_end = CycleEnd("tool_continue", "新消息已就绪，跳过等待决策并重新规划。")
                 return False
 
         # 无参数 wait 是终止信号，不是供下一轮参考的工具交互。
         # 在写入整段模型输出和执行同批工具前截断，避免留下孤立调用、
         # 参数错误或与终止意图冲突的正文；监控仍保留本轮 Planner 输出。
-        if any(not call.args for call in wait_calls) and "wait" not in get_blocked_builtin_tools(wait_context):
+        if any(not call.args for call in wait_calls):
             if response.private_screen:
                 state.private_screen_tool_names.append("wait")
             self._end_planner_no_tool_cycle(planner_extra_lines, status_line="状态：已结束本轮思考")
@@ -829,7 +783,7 @@ class MaisakaReasoningEngine:
                     logger.debug(f"{self._runtime.log_prefix} 已刷新黑话参考消息")
                 return message
             except Exception as exc:
-                logger.debug(f"{self._runtime.log_prefix} 黑话参考消息刷新失败，已跳过: {exc}")
+                logger.warning(f"{self._runtime.log_prefix} 黑话参考消息刷新失败，已跳过: {exc}", exc_info=True)
                 return None
             finally:
                 context_timings["黑话参考"] = time.perf_counter() - started
@@ -1106,7 +1060,6 @@ class MaisakaReasoningEngine:
             trigger_message = cached_messages[-1]
         elif proactive_triggered:
             trigger_message = self._runtime._consume_proactive_trigger_message() or screen_trigger
-            proactive_logical_turn_id = self._runtime._consume_proactive_logical_turn_id()
             if trigger_message is None:
                 logger.warning(f"{self._runtime.log_prefix} 主动触发缺少对应的触发消息，跳过本轮")
                 return TurnStartContext([], None, timeout_triggered, proactive_triggered, silent_reply_frequency)
@@ -1119,8 +1072,6 @@ class MaisakaReasoningEngine:
                 wait_message = self._build_wait_completed_message(has_new_messages=False)
                 continuation_logical_turn_id = wait_message.logical_turn_id
                 self._runtime._chat_history.append(wait_message)
-            elif proactive_logical_turn_id:
-                continuation_logical_turn_id = proactive_logical_turn_id
         elif silence_triggered:
             trigger_message = self._runtime.message_cache[-1] if self._runtime.message_cache else None
             if trigger_message is None:
@@ -1243,7 +1194,6 @@ class MaisakaReasoningEngine:
             end_detail="" if private else cycle_end.detail,
             private_screen_tool_names=self._private_tool_names(state) if private else None,
         )
-        self._runtime._message_turn_scheduler.record_cycle_result(cycle_end.reason)
         return cycle_end
 
     async def run_loop(self) -> None:
@@ -1398,7 +1348,6 @@ class MaisakaReasoningEngine:
         self._runtime._clear_forced_turn_state()
         if proactive_triggered:
             self._runtime._consume_proactive_trigger_message()
-            self._runtime._consume_proactive_logical_turn_id()
 
         cycle_detail = CycleDetail(cycle_id=self._runtime._cycle_counter)
         await self._post_process_chat_history_after_cycle(
@@ -1473,13 +1422,13 @@ class MaisakaReasoningEngine:
     async def _ingest_messages(self, messages: list[SessionMessage]) -> None:
         """处理传入消息列表，将其转换为历史消息并加入聊天历史缓存。"""
         for message in messages:
-            history_message = await self._build_history_message(message)
+            history_message = self._build_history_message(message)
             if history_message is None:
                 continue
 
             self._insert_chat_history_message(history_message)
 
-    async def _build_history_message(
+    def _build_history_message(
         self,
         message: SessionMessage,
         *,
@@ -1503,7 +1452,7 @@ class MaisakaReasoningEngine:
                 source_kind=source_kind,
             )
 
-        user_sequence = await self._build_message_sequence(message, planner_prefix=planner_prefix)
+        user_sequence = build_prefixed_message_sequence(source_sequence, planner_prefix)
         if not user_sequence.components:
             return None
 
@@ -1514,22 +1463,6 @@ class MaisakaReasoningEngine:
             source_kind=source_kind,
         )
 
-    async def _build_message_sequence(
-        self,
-        message: SessionMessage,
-        *,
-        planner_prefix: str,
-    ) -> MessageSequence:
-        message_sequence = build_prefixed_message_sequence(message.raw_message, planner_prefix)
-        if resolve_enable_visual_planner():
-            await self._hydrate_visual_components(message_sequence.components)
-        return message_sequence
-
-    async def _hydrate_visual_components(self, planner_components: Sequence[object]) -> None:
-        """历史组件保持 hash 与文本；保留下来的图片在编码时再按 64MB 预算读盘。"""
-
-        del planner_components
-
     async def _refresh_chat_history_visual_placeholders(
         self,
         *,
@@ -1539,45 +1472,16 @@ class MaisakaReasoningEngine:
         """规划或回复前刷新历史占位；纯文本回复器可复用规划器的识图等待。"""
 
         history = self._runtime._chat_history if chat_history is None else chat_history
-        refreshed_count = await self._refresh_chat_history_visual_placeholders_once(history)
-        wait_seconds = self._resolve_image_recognition_wait_seconds(wait_for_text_model=wait_for_text_model)
-        if wait_seconds <= 0:
-            return refreshed_count
-
-        wake_event = asyncio.Event()
-        subscribe_image_recognition_wake(wake_event)
-        deadline = time.monotonic() + wait_seconds
-        try:
-            while True:
-                if not await asyncio.to_thread(has_pending_image_recognition, history):
-                    break
-                remaining_seconds = deadline - time.monotonic()
-                if remaining_seconds <= 0:
-                    break
-                wake_event.clear()
-                if not await asyncio.to_thread(has_pending_image_recognition, history):
-                    break
-                try:
-                    await asyncio.wait_for(wake_event.wait(), timeout=remaining_seconds)
-                except TimeoutError:
-                    break
-                refreshed_count += await self._refresh_chat_history_visual_placeholders_once(history)
-        finally:
-            unsubscribe_image_recognition_wake(wake_event)
-
-        refreshed_count += await self._refresh_chat_history_visual_placeholders_once(history)
-        return refreshed_count
-
-    def _resolve_image_recognition_wait_seconds(self, *, wait_for_text_model: bool = False) -> float:
-        if not wait_for_text_model and resolve_enable_visual_planner():
-            return 0.0
-
-        try:
-            wait_seconds = float(global_config.visual.wait_image_recognize_max_time)
-        except (TypeError, ValueError):
-            return 0.0
-
-        return max(0.0, wait_seconds)
+        wait_seconds = (
+            0.0
+            if not wait_for_text_model and resolve_enable_visual_planner()
+            else max(0.0, float(global_config.visual.wait_image_recognize_max_time))
+        )
+        return await refresh_and_wait_visual_placeholders(
+            get_history=lambda: history,
+            refresh_once=lambda: self._refresh_chat_history_visual_placeholders_once(history),
+            wait_seconds=wait_seconds,
+        )
 
     async def _refresh_chat_history_visual_placeholders_once(self, chat_history: List[LLMContextMessage]) -> int:
         return await refresh_chat_history_visual_placeholders(
@@ -1720,10 +1624,7 @@ class MaisakaReasoningEngine:
             )
 
         await report_learning({"status": "pending", "detail": "准备学习", "learners": []})
-        self._runtime._log_history_trimmed(
-            trimmed_chat_count,
-            process_result.remaining_context_count,
-        )
+        self._runtime._log_history_trimmed(trimmed_chat_count)
         await self._runtime._trigger_trimmed_history_learning(
             process_result.removed_messages, on_progress=report_learning
         )
@@ -1815,9 +1716,9 @@ class MaisakaReasoningEngine:
             session_id=self._runtime.session_id,
             stream_id=self._runtime.session_id,
             is_group_chat=chat_stream.is_group_session,
-            group_id=str(getattr(chat_stream, "group_id", "") or "").strip(),
-            user_id=str(getattr(chat_stream, "user_id", "") or "").strip(),
-            platform=str(getattr(chat_stream, "platform", "") or "").strip(),
+            group_id=(chat_stream.group_id or "").strip(),
+            user_id=(chat_stream.user_id or "").strip(),
+            platform=chat_stream.platform.strip(),
         )
 
     def _build_tool_execution_context(
@@ -1839,9 +1740,9 @@ class MaisakaReasoningEngine:
             stream_id=self._runtime.session_id,
             reasoning=latest_thought,
             is_group_chat=chat_stream.is_group_session,
-            group_id=str(getattr(chat_stream, "group_id", "") or "").strip(),
-            user_id=str(getattr(chat_stream, "user_id", "") or "").strip(),
-            platform=str(getattr(chat_stream, "platform", "") or "").strip(),
+            group_id=(chat_stream.group_id or "").strip(),
+            user_id=(chat_stream.user_id or "").strip(),
+            platform=chat_stream.platform.strip(),
         )
 
     @staticmethod
@@ -1975,14 +1876,20 @@ class MaisakaReasoningEngine:
         """Append tool-provided normal user messages after tool results."""
 
         seen_message_ids = {
-            str(getattr(history_message, "message_id", "") or "").strip()
+            history_message.message_id.strip()
             for history_message in self._runtime._chat_history
-            if str(getattr(history_message, "message_id", "") or "").strip()
+            if isinstance(history_message, ContentContextMessage)
+            and history_message.message_id
+            and history_message.message_id.strip()
         }
         for message in messages:
             if not isinstance(message, LLMContextMessage):
                 continue
-            message_id = str(getattr(message, "message_id", "") or "").strip()
+            message_id = (
+                message.message_id.strip()
+                if isinstance(message, ContentContextMessage) and message.message_id
+                else ""
+            )
             if message_id and message_id in seen_message_ids:
                 continue
             self._runtime._chat_history.append(message)
@@ -1990,17 +1897,17 @@ class MaisakaReasoningEngine:
                 seen_message_ids.add(message_id)
 
     @staticmethod
-    def _iter_tool_result_media_items(result: ToolExecutionResult) -> list[tuple[int, Any]]:
+    def _iter_tool_result_media_items(result: ToolExecutionResult) -> list[tuple[int, ToolContentItem]]:
         """获取需要从 tool result 拆分成普通上下文消息的媒体内容。"""
 
-        media_items: list[tuple[int, Any]] = []
+        media_items: list[tuple[int, ToolContentItem]] = []
         for index, item in enumerate(result.content_items, start=1):
-            content_type = str(getattr(item, "content_type", "") or "").strip()
+            content_type = item.content_type.strip()
             if content_type not in TOOL_RESULT_MEDIA_TYPES:
                 continue
             if not any(
-                str(getattr(item, field_name, "") or "").strip()
-                for field_name in ("data", "uri", "name", "description", "mime_type")
+                value.strip()
+                for value in (item.data, item.uri, item.name, item.description, item.mime_type)
             ):
                 continue
             media_items.append((index, item))
@@ -2010,17 +1917,14 @@ class MaisakaReasoningEngine:
     def _build_tool_result_media_index(tool_call: ToolCall, item_index: int) -> str:
         """构造 tool result 与媒体 user message 对齐的稳定索引。"""
 
-        call_id = str(tool_call.call_id or "").strip() or str(tool_call.func_name or "tool").strip() or "tool"
+        call_id = tool_call.call_id.strip() or tool_call.func_name.strip() or "tool"
         return f"tool_result:{call_id}:{item_index}"
 
     @staticmethod
-    def _get_tool_result_media_metadata_value(item: Any, key: str) -> str:
+    def _get_tool_result_media_metadata_value(item: ToolContentItem, key: str) -> str:
         """读取工具媒体 metadata 中适合展示的简单字符串值。"""
 
-        metadata = getattr(item, "metadata", None)
-        if not isinstance(metadata, dict):
-            return ""
-        value = metadata.get(key)
+        value = item.metadata.get(key)
         if isinstance(value, (dict, list, tuple, set)):
             return ""
         return str(value or "").strip()
@@ -2031,8 +1935,8 @@ class MaisakaReasoningEngine:
 
         attr_parts: list[str] = []
         for key, value in attrs:
-            normalized_key = str(key or "").strip()
-            normalized_value = str(value or "").strip()
+            normalized_key = key.strip()
+            normalized_value = value.strip()
             if not normalized_key or not normalized_value:
                 continue
             attr_parts.append(f'{normalized_key}="{escape(normalized_value, quote=True)}"')
@@ -2043,14 +1947,14 @@ class MaisakaReasoningEngine:
         cls,
         tool_call: ToolCall,
         item_index: int,
-        item: Any,
+        item: ToolContentItem,
     ) -> str:
         """构造工具返回媒体的精简 XML 属性。"""
 
         media_index = cls._build_tool_result_media_index(tool_call, item_index)
-        content_type = str(getattr(item, "content_type", "") or "unknown").strip() or "unknown"
-        mime_type = str(getattr(item, "mime_type", "") or "").strip()
-        name = str(getattr(item, "name", "") or "").strip()
+        content_type = item.content_type.strip() or "unknown"
+        mime_type = item.mime_type.strip()
+        name = item.name.strip()
         context_key = cls._get_tool_result_media_metadata_value(item, "context_key")
         source_url = cls._get_tool_result_media_metadata_value(item, "source_url")
         return cls._build_xml_attrs(
@@ -2065,12 +1969,12 @@ class MaisakaReasoningEngine:
         )
 
     @classmethod
-    def _describe_tool_result_media_item(cls, item: Any) -> str:
+    def _describe_tool_result_media_item(cls, item: ToolContentItem) -> str:
         """生成 tool result 中的媒体索引描述。"""
 
-        content_type = str(getattr(item, "content_type", "") or "unknown").strip() or "unknown"
-        mime_type = str(getattr(item, "mime_type", "") or "").strip()
-        name = str(getattr(item, "name", "") or "").strip()
+        content_type = item.content_type.strip() or "unknown"
+        mime_type = item.mime_type.strip()
+        name = item.name.strip()
         context_key = cls._get_tool_result_media_metadata_value(item, "context_key")
         source_url = cls._get_tool_result_media_metadata_value(item, "source_url")
         label_parts = [content_type]
@@ -2130,14 +2034,14 @@ class MaisakaReasoningEngine:
         self,
         tool_call: ToolCall,
         item_index: int,
-        item: Any,
+        item: ToolContentItem,
     ) -> MessageSequence:
         """将单个 tool result 媒体项转成普通 user message 的组件序列。"""
 
-        content_type = str(getattr(item, "content_type", "") or "unknown").strip() or "unknown"
-        mime_type = str(getattr(item, "mime_type", "") or "").strip()
-        uri = str(getattr(item, "uri", "") or "").strip()
-        raw_data = str(getattr(item, "data", "") or "").strip()
+        content_type = item.content_type.strip() or "unknown"
+        mime_type = item.mime_type.strip()
+        uri = item.uri.strip()
+        raw_data = item.data.strip()
         if not raw_data and uri.startswith("data:"):
             raw_data = uri
 
@@ -2155,7 +2059,7 @@ class MaisakaReasoningEngine:
         self,
         tool_call: ToolCall,
         item_index: int,
-        item: Any,
+        item: ToolContentItem,
         media_sequence: MessageSequence,
     ) -> str:
         """构造媒体 user message 在历史/监控中的可读文本。"""
@@ -2176,7 +2080,11 @@ class MaisakaReasoningEngine:
             media_index = message.message_id
             if not media_index:
                 raise ValueError("工具媒体缺少消息编号")
-            self._schedule_tool_result_media_image_recognition(message.raw_message, media_index)
+            schedule_background_image_recognition(
+                message.raw_message.components,
+                log_prefix=self._runtime.log_prefix,
+                source_label=f"media_index={media_index}",
+            )
             self._runtime._chat_history.append(message)
 
     def _build_tool_result_media_messages(
@@ -2200,50 +2108,20 @@ class MaisakaReasoningEngine:
             )
         return messages
 
-    def _schedule_tool_result_media_image_recognition(self, media_sequence: MessageSequence, media_index: str) -> None:
-        """为 tool result 拆出的图片消息调度后台识图。"""
-
-        images = [component for component in media_sequence.components if isinstance(component, ImageComponent)]
-        readable_images = [image for image in images if image.binary_data]
-        if not readable_images:
-            return
-
-        try:
-            asyncio.get_running_loop().create_task(
-                self._recognize_tool_result_media_images(readable_images, media_index)
-            )
-        except RuntimeError:
-            runtime_log_prefix = self._runtime.log_prefix if hasattr(self._runtime, "log_prefix") else ""
-            logger.debug(f"{runtime_log_prefix} 当前无运行中的事件循环，跳过 tool result 图片识别调度")
-
-    async def _recognize_tool_result_media_images(self, images: list[ImageComponent], media_index: str) -> None:
-        """后台触发 tool result 图片描述构建，不阻塞工具执行链路。"""
-
-        from src.chat.image_system.image_manager import image_manager
-
-        for image in images:
-            try:
-                await image_manager.get_image_description(
-                    image_hash=image.binary_hash,
-                    image_bytes=image.binary_data,
-                    wait_for_build=False,
-                )
-            except Exception as exc:
-                logger.debug(
-                    f"{self._runtime.log_prefix} 调度 tool result 图片识别失败: "
-                    f"media_index={media_index} image_hash={image.binary_hash} error={exc}"
-                )
-
     def _build_tool_result_summary(
         self,
         tool_call: ToolCall,
         result: ToolExecutionResult,
         condensed_content: Optional[str] = None,
+        *,
+        normalized_tool_call: Optional[Dict[str, Any]] = None,
     ) -> str:
         """构建终端和监控共用的摘要，优先展示写入 Planner 历史的整理结果。"""
 
-        normalized_tool_call = format_tool_call_for_display(tool_call)
-        source_label = str(normalized_tool_call.get("source_label") or "").strip()
+        display_tool_call = (
+            format_tool_call_for_display(tool_call) if normalized_tool_call is None else normalized_tool_call
+        )
+        source_label = str(display_tool_call.get("source_label") or "").strip()
         source_text = f" [{source_label}]" if source_label else ""
         history_content = (result.get_history_content() if condensed_content is None else condensed_content).strip()
         if not history_content:
@@ -2281,44 +2159,44 @@ class MaisakaReasoningEngine:
         duration_ms: float,
         tool_spec: Optional[ToolSpec] = None,
         condensed_content: Optional[str] = None,
+        *,
+        summary: Optional[str] = None,
+        normalized_tool_call: Optional[Dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """构建 planner.finalized 中单个工具的监控结果。"""
 
         monitor_detail = result.metadata.get("monitor_detail")
-        normalized_detail = None
-        if monitor_detail is not None:
-            normalized_detail = normalize_tool_record_value(monitor_detail)
-
+        detail_copy = dict(monitor_detail) if isinstance(monitor_detail, dict) else monitor_detail
         monitor_card = result.metadata.get("monitor_card")
-        normalized_card = None
-        if monitor_card is not None:
-            normalized_card = normalize_tool_record_value(monitor_card)
-
         monitor_sub_cards = result.metadata.get("monitor_sub_cards")
-        normalized_sub_cards = None
-        if monitor_sub_cards is not None:
-            normalized_sub_cards = normalize_tool_record_value(monitor_sub_cards)
 
-        normalized_tool_call = format_tool_call_for_display(tool_call)
-        tool_call_source = str(normalized_tool_call.get("source") or "").strip()
-        tool_call_source_label = str(normalized_tool_call.get("source_label") or "").strip()
+        display_tool_call = (
+            format_tool_call_for_display(tool_call) if normalized_tool_call is None else normalized_tool_call
+        )
+        tool_call_source = str(display_tool_call.get("source") or "").strip()
+        tool_call_source_label = str(display_tool_call.get("source_label") or "").strip()
+        tool_summary = (
+            self._build_tool_result_summary(
+                tool_call, result, condensed_content, normalized_tool_call=display_tool_call,
+            )
+            if summary is None
+            else summary
+        )
         tool_monitor_result = {
             "tool_call_id": tool_call.call_id,
             "tool_name": tool_call.func_name,
             "tool_title": tool_spec.title.strip() if tool_spec is not None and tool_spec.title.strip() else "",
-            "tool_args": normalize_tool_record_value(
-                invocation.arguments if isinstance(invocation.arguments, dict) else {}
-            ),
+            "tool_args": dict(invocation.arguments) if isinstance(invocation.arguments, dict) else {},
             "tool_call_source": tool_call_source,
             "tool_call_source_label": tool_call_source_label,
             "success": result.success,
             "error_message": result.error_message,
             "stop_after_execution": result.stop_after_execution,
             "duration_ms": round(duration_ms, 2),
-            "summary": self._build_tool_result_summary(tool_call, result, condensed_content),
-            "detail": normalized_detail,
-            "card": normalized_card,
-            "sub_cards": normalized_sub_cards,
+            "summary": tool_summary,
+            "detail": detail_copy,
+            "card": monitor_card,
+            "sub_cards": monitor_sub_cards,
         }
         if tool_call.func_name == "tool_search" and result.success:
             structured_content = result.structured_content
@@ -2326,8 +2204,8 @@ class MaisakaReasoningEngine:
             tool_monitor_result["matched_tool_names"] = structured_content["matched_tool_names"]
             tool_monitor_result["newly_discovered_tool_names"] = structured_content["newly_discovered_tool_names"]
         prompt_html_uri = str(result.metadata.get("prompt_html_uri") or "").strip()
-        if not prompt_html_uri and isinstance(normalized_detail, dict):
-            prompt_html_uri = str(normalized_detail.get("prompt_html_uri") or "").strip()
+        if not prompt_html_uri and isinstance(detail_copy, dict):
+            prompt_html_uri = str(detail_copy.get("prompt_html_uri") or "").strip()
         if prompt_html_uri:
             tool_monitor_result["prompt_html_uri"] = prompt_html_uri
         return tool_monitor_result
@@ -2363,7 +2241,11 @@ class MaisakaReasoningEngine:
     ) -> None:
         """追加终端摘要和监控详情。"""
 
-        tool_result_summaries.append(self._build_tool_result_summary(tool_call, result, condensed_content))
+        normalized_tool_call = format_tool_call_for_display(tool_call)
+        summary = self._build_tool_result_summary(
+            tool_call, result, condensed_content, normalized_tool_call=normalized_tool_call,
+        )
+        tool_result_summaries.append(summary)
         monitor_result = self._build_tool_monitor_result(
             tool_call,
             invocation,
@@ -2371,6 +2253,8 @@ class MaisakaReasoningEngine:
             duration_ms,
             tool_spec=tool_spec,
             condensed_content=condensed_content,
+            summary=summary,
+            normalized_tool_call=normalized_tool_call,
         )
         if result.content_items or result.post_history_messages:
             # 图片解码与缩放不能占用 bot 事件循环；每个工具结果只处理一次。
@@ -2382,7 +2266,7 @@ class MaisakaReasoningEngine:
     def _block_repeated_tool_call(self, invocation: ToolInvocation) -> Optional[ToolExecutionResult]:
         """同一轮次里，相同工具和参数最多真正执行两次。"""
 
-        if not isinstance(invocation, ToolInvocation) or invocation.tool_name in _FORCE_REPLY_TOOL_NAMES:
+        if invocation.tool_name in _FORCE_REPLY_TOOL_NAMES:
             return None
         call_key = _canonical_tool_call_key(invocation.tool_name, invocation.arguments)
         count = self._turn_tool_call_counts.get(call_key, 0) + 1
@@ -2429,35 +2313,6 @@ class MaisakaReasoningEngine:
         reply_pause = ""
         reply_wait_seconds: Optional[int] = None
         reply_pause_call_id = ""
-
-        if self._runtime._tool_registry is None:
-            total_tool_count = len(tool_calls)
-            for tool_index, tool_call in enumerate(tool_calls, start=1):
-                tool_started_at = time.time()
-                self._log_tool_call_source(tool_call, stage=f"Planner {tool_index}/{total_tool_count}")
-                invocation = self._build_tool_invocation(tool_call, latest_thought)
-                result = ToolExecutionResult(
-                    tool_name=tool_call.func_name,
-                    success=False,
-                    error_message="统一工具注册表尚未初始化。",
-                )
-                tool_ended_at = time.time()
-                if not private:
-                    await self._record_tool_execution_effects(invocation, result, None)
-                self._append_tool_execution_result(tool_call, result)
-                await self._append_tool_display_results(
-                    tool_result_summaries=tool_result_summaries,
-                    tool_monitor_results=tool_monitor_results,
-                    tool_call=tool_call,
-                    invocation=invocation,
-                    result=result,
-                    duration_ms=0.0,
-                    tool_spec=None,
-                )
-                tool_monitor_results[-1].update(started_at=tool_started_at, ended_at=tool_ended_at)
-                next_call_id = tool_calls[tool_index].call_id if tool_index < total_tool_count else ""
-                await self._emit_planner_progress(cycle_detail, state, tool_monitor_results, next_call_id)
-            return False, "", tool_result_summaries, tool_monitor_results
 
         execution_context = self._build_tool_execution_context(latest_thought)
         tool_spec_map = state.planned_tools

@@ -24,7 +24,7 @@ from src.maisaka.context.messages import ContentContextMessage
 from src.maisaka.memory.heuristic_injector import HeuristicMemoryRecallState, heuristic_memory_injector
 from src.maisaka.monitor.event_store import record_monitor_event
 from src.maisaka.monitor.message_payload import build_monitor_message_media
-from src.maisaka.reasoning_engine import has_llm_context_content
+from src.maisaka.context.messages import has_llm_context_content
 from src.maisaka.runtime import MaisakaHeartFlowChatting
 from src.maisaka.visual.chat_history_refresher import (
     _MONITOR_PENDING_IMAGE_REFRESHERS,

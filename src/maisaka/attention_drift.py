@@ -1,4 +1,4 @@
-from typing import Mapping, Optional
+from typing import Mapping
 
 from src.common.i18n import get_locale
 from src.config.official_configs import AttentionDriftConfig
@@ -67,16 +67,6 @@ REACTION_STYLE_RULES = {
 def _localized_text(texts: Mapping[str, str]) -> str:
     locale = get_locale()
     return texts.get(locale, texts["zh-CN"])
-
-
-def build_attention_drift_prompt_block(is_group_chat: Optional[bool]) -> str:
-    """按聊天类型构建注意力漂移模式的 prompt 注入块；未知类型不注入。"""
-
-    if is_group_chat is None:
-        return ""
-    from src.maisaka.scenes.factory import get_scene
-
-    return get_scene(is_group_chat).prompts.attention_drift_block()
 
 
 def render_attention_drift_prompt(config: AttentionDriftConfig) -> str:

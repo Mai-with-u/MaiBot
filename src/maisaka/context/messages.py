@@ -223,14 +223,6 @@ def _append_image_component(
     return True
 
 
-def _append_reply_component(builder: ContextItemBuilder, component: ReplyComponent) -> bool:
-    """回复关系已放入消息元信息，不再作为正文内容追加。"""
-
-    del builder
-    del component
-    return False
-
-
 def _render_at_component_text(component: AtComponent) -> str:
     """灏?AtComponent 娓叉煋涓烘枃鏈舰寮忋€?"""
 
@@ -472,25 +464,18 @@ def _normalize_inline_text(text: str) -> str:
 
 
 def _build_item_from_sequence(
-    role: RoleType,
     message_sequence: MessageSequence,
     fallback_text: str,
     *,
     enable_visual_message: bool = True,
     limit_emoji_size: bool = False,
     max_image_side: Optional[int] = None,
-    tool_call_id: Optional[str] = None,
-    tool_name: Optional[str] = None,
     meta: ContextItemMeta | None = None,
 ) -> Optional[ContextItem]:
     """根据消息片段构造统一 Context Item。"""
-    builder = ContextItemBuilder().set_role(role)
+    builder = ContextItemBuilder().set_role(RoleType.User)
     if meta is not None:
         builder.set_meta(meta)
-    if role == RoleType.Tool and tool_call_id:
-        builder.add_tool_call(tool_call_id)
-    if role == RoleType.Tool and tool_name:
-        builder.set_tool_name(tool_name)
 
     has_content = False
     for component in message_sequence.components:
@@ -537,10 +522,6 @@ def _build_item_from_sequence(
 
         if isinstance(component, AtComponent):
             has_content = _append_at_component(builder, component) or has_content
-            continue
-
-        if isinstance(component, ReplyComponent):
-            has_content = _append_reply_component(builder, component) or has_content
             continue
 
     if not has_content and fallback_text.strip():
@@ -642,7 +623,6 @@ class ContentContextMessage(LLMContextMessage):
         max_image_side: Optional[int] = None,
     ) -> ContextItem | None:
         return _build_item_from_sequence(
-            RoleType.User,
             self.raw_message,
             self.processed_plain_text,
             enable_visual_message=enable_visual_message,
@@ -749,7 +729,6 @@ class ComplexSessionMessage(SessionBackedMessage):
         del enable_visual_message, limit_emoji_size, max_image_side
         message_sequence = MessageSequence([TextComponent(self.prompt_text)])
         return _build_item_from_sequence(
-            RoleType.User,
             message_sequence,
             self.prompt_text,
             meta=ContextItemMeta.create(item_id=self.context_item_id, timestamp=self.timestamp),
@@ -813,7 +792,6 @@ class ReferenceMessage(LLMContextMessage):
         del enable_visual_message
         message_sequence = MessageSequence([TextComponent(self.processed_plain_text)])
         return _build_item_from_sequence(
-            RoleType.User,
             message_sequence,
             self.processed_plain_text,
             meta=ContextItemMeta.create(item_id=self.context_item_id, timestamp=self.timestamp),
@@ -969,3 +947,42 @@ def build_context_items_from_history_entry(
     else:
         item = context_message.to_context_item(enable_visual_message=enable_visual_message)
     return (item,) if item is not None else ()
+
+
+def has_llm_context_content(
+    messages: LLMContextMessage | Sequence[LLMContextMessage],
+) -> bool:
+    """判断消息能否进入模型上下文。只检查文本和组件类型，不解码图片。"""
+
+    if isinstance(messages, LLMContextMessage):
+        return _message_has_llm_context_content(messages)
+    return any(_message_has_llm_context_content(message) for message in messages)
+
+
+def _message_has_llm_context_content(message: LLMContextMessage) -> bool:
+    if isinstance(message, ComplexSessionMessage):
+        return bool(message.prompt_text.strip())
+    if isinstance(message, (ModelOutputContextMessage, ToolResultMessage)):
+        return True
+    if isinstance(message, ReferenceMessage):
+        return bool(message.processed_plain_text.strip())
+    if isinstance(message, ContentContextMessage):
+        return _sequence_has_llm_context_content(message.raw_message, message.processed_plain_text)
+    return bool(message.processed_plain_text.strip())
+
+
+def _sequence_has_llm_context_content(message_sequence: MessageSequence, fallback_text: str) -> bool:
+    for component in message_sequence.components:
+        if isinstance(component, TextComponent):
+            if component.text.strip():
+                return True
+            continue
+        if isinstance(component, (EmojiComponent, ImageComponent, VoiceComponent, FileComponent)):
+            return True
+        if isinstance(component, AtComponent):
+            target_name = (
+                component.target_user_cardname or component.target_user_nickname or component.target_user_id
+            )
+            if f"@{target_name}".strip():
+                return True
+    return bool(fallback_text.strip())

@@ -3,10 +3,11 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import json
+import threading
 import uuid
 
+from src.common.atomic_file import write_bytes_atomic
 from src.common.logger import get_logger
-from src.manager.local_store_manager import local_storage
 
 logger = get_logger("expressor")
 
@@ -16,62 +17,63 @@ REVIEW_LOG_MAX_ENTRIES = 5000
 AI_REVIEW_EVENT = "ai_review"
 MANUAL_RESCUE_EVENT = "manual_rescue"
 
-
-def _review_key(expression_id: int) -> str:
-    return f"expression_review:{expression_id}"
-
-
-def get_review_state(expression_id: Optional[int]) -> Dict[str, Any]:
-    if expression_id is None:
-        return {"checked": False, "rejected": False, "modified_by": None}
-    value = local_storage[_review_key(expression_id)]
-    if isinstance(value, dict):
-        return {
-            "checked": bool(value.get("checked", False)),
-            "rejected": bool(value.get("rejected", False)),
-            "modified_by": value.get("modified_by"),
-        }
-    return {"checked": False, "rejected": False, "modified_by": None}
-
-
-def set_review_state(
-    expression_id: Optional[int],
-    checked: bool,
-    rejected: bool,
-    modified_by: Optional[str],
-) -> None:
-    if expression_id is None:
-        return
-    local_storage[_review_key(expression_id)] = {
-        "checked": checked,
-        "rejected": rejected,
-        "modified_by": modified_by,
-    }
+_REVIEW_LOG_LOCK = threading.Lock()
+# 缓存 (文件字节数, 行数)，避免每次追加都重读整个 JSONL 文件。
+_JSONL_LINE_STATE: Dict[Path, Tuple[int, int]] = {}
 
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _trim_threshold() -> int:
+    if REVIEW_LOG_MAX_ENTRIES <= 0:
+        return 0
+    # 生产上限较大时留出批量余量，按量节流重写；单测调小上限时仍立即裁剪。
+    headroom = min(REVIEW_LOG_MAX_ENTRIES // 10, 256) if REVIEW_LOG_MAX_ENTRIES >= 100 else 0
+    return REVIEW_LOG_MAX_ENTRIES + headroom
+
+
 def _append_log_entry(entry: Dict[str, Any]) -> None:
-    REVIEW_LOG_JSONL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
-    with REVIEW_LOG_JSONL_PATH.open("a", encoding="utf-8") as log_file:
-        log_file.write(line)
-    _trim_jsonl_review_log()
+    line_bytes = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    with _REVIEW_LOG_LOCK:
+        path = REVIEW_LOG_JSONL_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pre_size = path.stat().st_size if path.exists() else 0
+        cached = _JSONL_LINE_STATE.get(path)
+        if pre_size == 0:
+            line_count = 0
+        elif cached is not None and cached[0] == pre_size:
+            line_count = cached[1]
+        else:
+            line_count = path.read_bytes().count(b"\n")
+
+        with path.open("ab") as log_file:
+            log_file.write(line_bytes)
+
+        new_size = pre_size + len(line_bytes)
+        new_lines = line_count + 1
+        _JSONL_LINE_STATE[path] = (new_size, new_lines)
+
+        threshold = _trim_threshold()
+        if threshold > 0 and new_lines > threshold:
+            _trim_jsonl_review_log_locked(path)
 
 
-def _trim_jsonl_review_log() -> None:
-    """超过上限时只重写 JSONL 尾部，不回写旧的 review_logs.json。"""
+def _trim_jsonl_review_log_locked(path: Path) -> None:
+    """超过阈值时原子重写 JSONL 尾部，不回写旧的 review_logs.json。"""
 
-    if REVIEW_LOG_MAX_ENTRIES <= 0 or not REVIEW_LOG_JSONL_PATH.exists():
+    if REVIEW_LOG_MAX_ENTRIES <= 0 or not path.exists():
         return
-    with REVIEW_LOG_JSONL_PATH.open("r", encoding="utf-8") as log_file:
+    with path.open("rb") as log_file:
         lines = [line for line in log_file if line.strip()]
     if len(lines) <= REVIEW_LOG_MAX_ENTRIES:
+        _JSONL_LINE_STATE[path] = (path.stat().st_size, len(lines))
         return
-    with REVIEW_LOG_JSONL_PATH.open("w", encoding="utf-8") as log_file:
-        log_file.writelines(lines[-REVIEW_LOG_MAX_ENTRIES:])
+    kept = lines[-REVIEW_LOG_MAX_ENTRIES:]
+    payload = b"".join(kept)
+    write_bytes_atomic(path, payload)
+    _JSONL_LINE_STATE[path] = (len(payload), len(kept))
 
 
 def append_ai_review_log(
@@ -92,11 +94,11 @@ def append_ai_review_log(
         "event": AI_REVIEW_EVENT,
         "created_at": _now_iso(),
         "expression_id": expression_id,
-        "session_id": str(session_id or "").strip(),
+        "session_id": session_id.strip(),
         "passed": bool(passed),
-        "reason": str(reason or "").strip(),
-        "situation": str(situation or "").strip(),
-        "style": str(style or "").strip(),
+        "reason": reason.strip(),
+        "situation": situation.strip(),
+        "style": style.strip(),
         "source": source,
     }
     if error:
@@ -207,7 +209,7 @@ def get_recent_ai_review_logs(
     """返回最近的表达方式 AI 审核记录。"""
 
     review_entries, rescues = _review_history()
-    normalized_session_id = str(session_id or "").strip()
+    normalized_session_id = (session_id or "").strip()
     if passed is not None:
         review_entries = [entry for entry in review_entries if bool(entry.get("passed")) is passed]
 
@@ -225,7 +227,7 @@ def get_recent_ai_review_logs(
 def get_ai_review_log(review_log_id: str) -> Optional[Dict[str, Any]]:
     """按日志 ID 获取一条表达方式 AI 审核记录。"""
 
-    normalized_id = str(review_log_id or "").strip()
+    normalized_id = review_log_id.strip()
     if not normalized_id:
         return None
 

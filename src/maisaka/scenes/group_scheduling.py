@@ -100,21 +100,6 @@ class GroupTurnScheduler(MessageTurnScheduler):
         if not self._in_planner_turn and self._runtime._agent_state != self._runtime._STATE_RUNNING:
             super().schedule_message_turn()
 
-    def _resume_wait_on_message(self) -> bool:
-        runtime = self._runtime
-        return self._evaluate_scene(
-            runtime._get_pending_message_count(), runtime._get_effective_reply_frequency()
-        ).should_trigger
-
-    def record_reply(self) -> None:
-        """查看概率不再根据实际回复次数调整。"""
-
-    def record_cycle_result(self, cycle_end_reason: str) -> None:
-        """群聊使用当前生效的查看概率。"""
-
-    def reset_backoff(self) -> None:
-        """强制触发保留当前群的轮数欠债。"""
-
     def _pending_window(self) -> _PendingWindow:
         runtime = self._runtime
         cache, start = runtime.message_cache, runtime._last_processed_index

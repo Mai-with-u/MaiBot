@@ -14,8 +14,8 @@ from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import CycleEnd, CycleRuntimeState, MaisakaReasoningEngine, TurnStartContext
 from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
-from src.maisaka.scenes.group import scheduling
-from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
+from src.maisaka.scenes import group_scheduling as scheduling
+from src.maisaka.scenes.group_scheduling import GroupTurnScheduler
 from src.maisaka.turn_trigger.gates import WaitTimeoutTrigger
 from src.maisaka.turn_trigger.view_frequency import mean_message_interval, predict_message_interval
 
@@ -66,9 +66,9 @@ def test_each_batch_is_sampled_once_and_new_batch_keeps_context(monkeypatch: pyt
     scheduler = make_scheduler()
     runtime = scheduler._runtime
     monkeypatch.setattr(scheduler, "_arm_silence_check", Mock())
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.filter_external_messages", lambda messages, **kw: messages)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.filter_external_messages", lambda messages, **kw: messages)
     draw = Mock(side_effect=[0.9, 0.1])
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", draw)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", draw)
     assert scheduler._evaluate_scene(1, 0.5).decision == "wait"
     assert scheduler._evaluate_scene(1, 0.5).decision == "wait"
     draw.assert_called_once()
@@ -185,9 +185,9 @@ async def test_silence_samples_once_until_next_message(
     runtime._cancel_wait_timeout_task = Mock()
     runtime._schedule_message_turn = Mock()
     monkeypatch.setattr(scheduler, "_context_interval", lambda: 10.0)
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.time.time", lambda: 120.0)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.time.time", lambda: 120.0)
     draw = Mock(return_value=0.3)
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", draw)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", draw)
 
     scheduler.observe_message()
     silence_task = scheduler._silence_task
@@ -284,9 +284,9 @@ def test_message_after_thinking_uses_current_frequency(monkeypatch: pytest.Monke
     runtime._update_stage_status = Mock()
     runtime._last_processed_index = 0
     monkeypatch.setattr(scheduler, "_arm_silence_check", Mock())
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.filter_external_messages", lambda messages, **kw: messages)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.filter_external_messages", lambda messages, **kw: messages)
     draw = Mock(side_effect=[0.2, 0.1])
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", draw)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", draw)
 
     scheduler.start_planner_turn("first")
     scheduler.record_planner_run()
@@ -360,7 +360,7 @@ def test_debt_carries_across_wait_and_frequency_changes(monkeypatch: pytest.Monk
     assert scheduler.start_planner_turn("next") == 0
     assert runtime._max_internal_rounds == 16
     runtime._last_processed_index = 0
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.filter_external_messages", lambda messages, **kw: messages)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.filter_external_messages", lambda messages, **kw: messages)
     monkeypatch.setattr(scheduler, "_arm_silence_check", Mock())
     runtime._has_forced_turn_trigger = lambda: True
     assert scheduler._evaluate_scene(1, 1).should_trigger
@@ -398,7 +398,7 @@ async def test_wait_timeout_samples_current_frequency_once(
     runtime._end_planner_continuation = Mock()
     runtime._update_stage_status = Mock()
     sample = Mock(return_value=draw)
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", sample)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", sample)
 
     MaisakaHeartFlowChatting._enter_wait_state(runtime, seconds=0, tool_call_id="timer", logical_turn_id="first")
     wait_task = runtime._wait_timeout_task
@@ -442,7 +442,7 @@ async def test_accepted_message_and_wait_timeout_share_wakeup(monkeypatch: pytes
     engine._build_wait_completed_message = Mock(return_value=SimpleNamespace(logical_turn_id="first"))
     engine._ingest_messages = AsyncMock()
     draw = Mock()
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", draw)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", draw)
 
     context = await engine._prepare_turn_start_context(WaitTimeoutTrigger("timer"))
     assert context.trigger_message is runtime.message_cache[-1]
@@ -475,8 +475,8 @@ async def test_round_debt_blocks_silence_and_queued_wait_timeout(monkeypatch: py
     assert context.trigger_message is None
     assert runtime._agent_state == runtime._STATE_WAIT
     assert scheduler._round_debt == 1
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.filter_external_messages", lambda messages, **kw: messages)
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", lambda: 0.99)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.filter_external_messages", lambda messages, **kw: messages)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", lambda: 0.99)
     runtime._last_processed_index = 0
     assert not scheduler._evaluate_scene(1, 0.0625).should_trigger
     assert scheduler._round_debt == 1

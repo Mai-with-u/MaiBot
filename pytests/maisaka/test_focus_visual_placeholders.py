@@ -52,7 +52,7 @@ def _build_image_session_message(session_id: str, image_hash: str) -> tuple[Sess
 
 
 def _make_fake_member(session_id: str, initial_history: List[LLMContextMessage]) -> MaisakaHeartFlowChatting:
-    async def rebuild_history_message(msg: SessionMessage, *, source_kind: str = "user") -> SessionBackedMessage:
+    def rebuild_history_message(msg: SessionMessage, *, source_kind: str = "user") -> SessionBackedMessage:
         prefix = f"[12:00:00][chat_id={session_id}][msg_id={msg.message_id}] Alice: "
         return SessionBackedMessage.from_session_message(
             msg,

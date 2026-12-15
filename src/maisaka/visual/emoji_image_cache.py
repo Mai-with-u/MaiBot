@@ -68,48 +68,43 @@ class EmojiImageCache:
             if key in self._entries:
                 self._entries.move_to_end(key)
                 return self._entries[key][0]
+            pending = self._pending.get(key)
+            owns_conversion = pending is None
+            if pending is None:
+                pending = Future()
+                self._pending[key] = pending
 
-        # 只在获得转换槽后登记任务，保证待生成记录也有界；同一图片共享转换结果。
-        with self._conversion_slots:
-            with self._lock:
-                if key in self._entries:
-                    self._entries.move_to_end(key)
-                    return self._entries[key][0]
-                pending = self._pending.get(key)
-                owns_conversion = pending is None
-                if pending is None:
-                    pending = Future()
-                    self._pending[key] = pending
-            if not owns_conversion:
-                return pending.result()
+        if not owns_conversion:
+            return pending.result()
 
-            try:
+        try:
+            with self._conversion_slots:
                 part = _prepare_emoji_image(image_bytes)
-                # 包括 Base64 字符串和键/值对象的开销；索引额外开销由条目上限约束。
-                size = (
-                    sys.getsizeof(key)
-                    + sum(sys.getsizeof(value) for value in key)
-                    + sys.getsizeof(part)
-                    + sys.getsizeof(part.image_format)
-                    + sys.getsizeof(part.image_base64)
-                )
-                with self._lock:
-                    if self._max_entries > 0 and size <= self._max_bytes:
-                        while self._entries and (
-                            len(self._entries) >= self._max_entries or self._size_bytes + size > self._max_bytes
-                        ):
-                            _, (_, removed_size) = self._entries.popitem(last=False)
-                            self._size_bytes -= removed_size
-                        self._entries[key] = (part, size)
-                        self._size_bytes += size
-                pending.set_result(part)
-                return part
-            except BaseException as exc:
-                pending.set_exception(exc)
-                raise
-            finally:
-                with self._lock:
-                    del self._pending[key]
+            # 包括 Base64 字符串和键/值对象的开销；索引额外开销由条目上限约束。
+            size = (
+                sys.getsizeof(key)
+                + sum(sys.getsizeof(value) for value in key)
+                + sys.getsizeof(part)
+                + sys.getsizeof(part.image_format)
+                + sys.getsizeof(part.image_base64)
+            )
+            with self._lock:
+                if self._max_entries > 0 and size <= self._max_bytes:
+                    while self._entries and (
+                        len(self._entries) >= self._max_entries or self._size_bytes + size > self._max_bytes
+                    ):
+                        _, (_, removed_size) = self._entries.popitem(last=False)
+                        self._size_bytes -= removed_size
+                    self._entries[key] = (part, size)
+                    self._size_bytes += size
+            pending.set_result(part)
+            return part
+        except BaseException as exc:
+            pending.set_exception(exc)
+            raise
+        finally:
+            with self._lock:
+                self._pending.pop(key, None)
 
 
 emoji_image_cache = EmojiImageCache()

@@ -1,7 +1,6 @@
 """Maisaka 对话循环服务。"""
 
 from contextlib import nullcontext
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, TypedDict, cast
@@ -46,9 +45,7 @@ from src.llm_models.payload_content.resp_format import RespFormat
 from src.llm_models.payload_content.tool_option import (
     ToolCall,
     ToolDefinitionInput,
-    ToolOption,
     normalize_tool_option,
-    normalize_tool_options,
 )
 from src.llm_models.request_privacy import suppress_request_snapshots
 from src.plugin_runtime.hook_payloads import (
@@ -62,7 +59,11 @@ from src.plugin_runtime.host.reply_extensions import build_reply_extension_capab
 from src.services.llm_service import LLMServiceClient
 
 from src.maisaka.builtin_tool import get_builtin_tools, is_builtin_tool_in_action_stage
-from src.maisaka.context.history import collect_tool_turn_anchor_indices, normalize_tool_call_result_pairs
+from src.maisaka.context.history import (
+    collect_tool_turn_anchor_indices,
+    get_logical_turn_id,
+    normalize_tool_call_result_pairs,
+)
 from src.maisaka.context.messages import (
     IMAGE_QUALITY_MAX_SIDE,
     InternalContextMessage,
@@ -73,8 +74,9 @@ from src.maisaka.context.messages import (
     SessionBackedMessage,
     ToolResultMediaMessage,
     ToolResultMessage,
-    build_model_output_context_messages,
     build_context_items_from_history_entry,
+    build_model_output_context_messages,
+    has_llm_context_content,
 )
 from src.maisaka.context.usage import (
     SECTION_FORWARD_MESSAGES,
@@ -685,16 +687,6 @@ def register_maisaka_hook_specs(registry: HookSpecRegistry) -> List[HookSpec]:
     )
 
 
-def _history_message_has_llm_content(
-    message: LLMContextMessage,
-    *,
-    enable_visual_message: bool,
-) -> bool:
-    from src.maisaka.reasoning_engine import has_llm_context_content
-
-    return has_llm_context_content(message, enable_visual_message=enable_visual_message)
-
-
 class MaisakaChatLoopService:
     """负责 Maisaka 主对话循环、系统提示词和终端渲染。"""
 
@@ -722,12 +714,10 @@ class MaisakaChatLoopService:
         self._bot_platform = ""
         self._bot_platform_nickname = ""
         self._bot_group_cardname = ""
-        self._extra_tools: List[ToolOption] = []
         self._interrupt_flag: asyncio.Event | None = None
         self._tool_registry: ToolRegistry | None = None
         self._active_tool_names: tuple[str, ...] = ()
         self._custom_chat_system_prompt = chat_system_prompt
-        self._prompt_load_lock = asyncio.Lock()
         self._llm_chat_clients: dict[str, LLMServiceClient] = {}
         self.last_planner_prompt_tokens: int = 0
         self.planner_request_snapshot: PlannerRequestSnapshot | None = None
@@ -795,23 +785,6 @@ class MaisakaChatLoopService:
         return get_plugin_runtime_manager()
 
     @staticmethod
-    def _coerce_int(value: Any, default: int) -> int:
-        """将任意值安全转换为整数。
-
-        Args:
-            value: 待转换的输入值。
-            default: 转换失败时的默认值。
-
-        Returns:
-            int: 转换后的整数结果。
-        """
-
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return default
-
-    @staticmethod
     def _log_prompt_cache_usage(
         *,
         request_kind: str,
@@ -830,15 +803,6 @@ class MaisakaChatLoopService:
             f"命中={prompt_cache_hit_tokens} 未命中={prompt_cache_miss_tokens} "
             f"命中率={prompt_cache_hit_rate:.2f}%"
         )
-
-    async def ensure_chat_prompt_loaded(self, tools_section: str = "") -> None:
-        """确保主聊天提示词已经加载完成。
-
-        Args:
-            tools_section: 额外注入到提示词中的工具说明片段。
-        """
-        async with self._prompt_load_lock:
-            self._build_chat_system_prompt(tools_section)
 
     def _build_chat_system_prompt(self, tools_section: str = "", bot_nickname_notice: str = "") -> str:
         """基于当前配置实时构造主聊天系统提示词。
@@ -978,15 +942,6 @@ class MaisakaChatLoopService:
     def _get_chat_prompt_for_chat(chat_id: str, is_group_chat: Optional[bool]) -> str:
         """根据聊天流 ID 获取匹配的额外提示。"""
         return ChatConfigUtils.get_chat_prompt_for_chat(chat_id, is_group_chat)
-
-    def set_extra_tools(self, tools: Sequence[ToolDefinitionInput]) -> None:
-        """设置额外工具定义。
-
-        Args:
-            tools: 兼容旧接口的额外工具定义列表。
-        """
-
-        self._extra_tools = normalize_tool_options(list(tools)) or []
 
     def set_tool_registry(self, tool_registry: ToolRegistry | None) -> None:
         """设置统一工具注册表。
@@ -1442,10 +1397,11 @@ class MaisakaChatLoopService:
             tool_provider_types = [tool_spec.provider_type for tool_spec in tool_specs]
         else:
             builtin_definitions = get_builtin_tools(
-                availability_context, passive_replyer=self._get_chat_prompt_name() in {"planner_passive_group", "planner_passive_private"},
+                availability_context,
+                passive_replyer=self._get_chat_prompt_name() in {"planner_passive_group", "planner_passive_private"},
             )
-            all_tools = [*builtin_definitions, *self._extra_tools]
-            tool_provider_types = ["builtin"] * len(builtin_definitions) + [""] * len(self._extra_tools)
+            all_tools = list(builtin_definitions)
+            tool_provider_types = ["builtin"] * len(builtin_definitions)
 
         tool_provider_by_name = {
             resolve_tool_definition_name(definition): provider_type
@@ -1609,8 +1565,8 @@ class MaisakaChatLoopService:
                 logical_turn_id,
             )
         llm_duration_ms = round((time.perf_counter() - llm_started_at) * 1000, 2)
-        prompt_cache_hit_tokens = getattr(generation_result, "prompt_cache_hit_tokens", 0) or 0
-        prompt_cache_miss_tokens = getattr(generation_result, "prompt_cache_miss_tokens", 0) or 0
+        prompt_cache_hit_tokens = generation_result.prompt_cache_hit_tokens
+        prompt_cache_miss_tokens = generation_result.prompt_cache_miss_tokens
         if prompt_cache_miss_tokens == 0 and prompt_cache_hit_tokens > 0:
             prompt_cache_miss_tokens = max(generation_result.prompt_tokens - prompt_cache_hit_tokens, 0)
         self._log_prompt_cache_usage(
@@ -1621,34 +1577,42 @@ class MaisakaChatLoopService:
         )
 
         # Provider 原生推理与 Planner 显式正文语义不同，必须分别保留。
-        serialized_output_items = serialize_prompt_items(generation_result.output_items)
-        after_response_result = await self._get_runtime_manager().invoke_hook(
-            "maisaka.planner.after_response",
-            output_items=deepcopy(serialized_output_items),
-            item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,
-            selected_history_count=len(selected_history),
-            built_message_count=len(built_messages),
-            selection_reason=selection_reason,
-            session_id=self._session_id,
-            prompt_tokens=generation_result.prompt_tokens,
-            completion_tokens=generation_result.completion_tokens,
-            total_tokens=generation_result.total_tokens,
-        )
-        after_response_kwargs = after_response_result.kwargs
         final_output_items = generation_result.output_items
-        raw_output_items = after_response_kwargs.get("output_items")
-        if isinstance(raw_output_items, list) and raw_output_items != serialized_output_items:
-            try:
-                final_output_items = tuple(
-                    deserialize_prompt_items(
-                        raw_output_items,
-                        item_schema_version=after_response_kwargs.get("item_schema_version"),
-                        mode=ContextProtocolMode.MODEL_OUTPUT,
-                        original_items=generation_result.output_items,
+        prompt_tokens = generation_result.prompt_tokens
+        completion_tokens = generation_result.completion_tokens
+        total_tokens = generation_result.total_tokens
+        if runtime_manager.has_hook_handlers("maisaka.planner.after_response"):
+            serialized_output_items = serialize_prompt_items(generation_result.output_items)
+            after_response_result = await runtime_manager.invoke_hook(
+                "maisaka.planner.after_response",
+                output_items=serialized_output_items,
+                item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,
+                selected_history_count=len(selected_history),
+                built_message_count=len(built_messages),
+                selection_reason=selection_reason,
+                session_id=self._session_id,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+            )
+            if after_response_result.modified:
+                after_response_kwargs = after_response_result.kwargs
+                raw_output_items = after_response_kwargs.get("output_items", serialized_output_items)
+                if raw_output_items != serialized_output_items:
+                    final_output_items = tuple(
+                        deserialize_prompt_items(
+                            raw_output_items,
+                            item_schema_version=after_response_kwargs.get("item_schema_version"),
+                            mode=ContextProtocolMode.MODEL_OUTPUT,
+                            original_items=generation_result.output_items,
+                        )
                     )
-                )
-            except Exception as exc:
-                logger.warning(f"Hook maisaka.planner.after_response 返回的 output_items 无法反序列化，已忽略: {exc}")
+                if "prompt_tokens" in after_response_kwargs:
+                    prompt_tokens = int(after_response_kwargs["prompt_tokens"])
+                if "completion_tokens" in after_response_kwargs:
+                    completion_tokens = int(after_response_kwargs["completion_tokens"])
+                if "total_tokens" in after_response_kwargs:
+                    total_tokens = int(after_response_kwargs["total_tokens"])
         action_judgment = None
         if request_kind == "planner" and self._get_chat_prompt_name() in {"planner_default_group", "planner_default_private", "planner_focus"}:
             with suppress_request_snapshots() if private_screen_items else nullcontext():
@@ -1674,13 +1638,7 @@ class MaisakaChatLoopService:
                 if spec.name in missing_tool_names:
                     tool_schemas[spec.name] = spec.parameters_schema
         final_output_items = filter_tool_call_items(final_output_items, tool_schemas)
-        prompt_tokens = self._coerce_int(after_response_kwargs.get("prompt_tokens"), generation_result.prompt_tokens)
-        completion_tokens = self._coerce_int(
-            after_response_kwargs.get("completion_tokens"),
-            generation_result.completion_tokens,
-        )
-        total_tokens = self._coerce_int(after_response_kwargs.get("total_tokens"), generation_result.total_tokens)
-        display_model_name = (generation_result.model_name or "").strip()
+        display_model_name = generation_result.model_name.strip()
         prompt_selection_reason = selection_reason
         if display_model_name:
             prompt_selection_reason = f"{selection_reason}\n请求模型：{display_model_name}"
@@ -1745,6 +1703,7 @@ class MaisakaChatLoopService:
     ) -> tuple[List[LLMContextMessage], str]:
         """选择LLM上下文消息"""
 
+        del enable_visual_message
         filtered_history = MaisakaChatLoopService._filter_history_for_request_kind(
             chat_history,
             request_kind=request_kind,
@@ -1757,29 +1716,20 @@ class MaisakaChatLoopService:
         use_token_limit = (
             global_config.chat.private_use_token_limit
             if is_group_chat is False else global_config.chat.use_token_limit
-        ) and request_kind in {"planner", "replyer"}
+        ) and request_kind == "planner"
         if use_token_limit:
             # Token 模式保留完整活动历史，裁切由模型返回的实际输入用量触发。
             effective_context_size = max(MIN_RETAINED_CHAT_MESSAGES, len(filtered_history) + 1)
         selected_indices: List[int] = []
         counted_message_count = 0
 
-        active_enable_visual_message = (
-            enable_visual_message
-            if enable_visual_message is not None
-            else MaisakaChatLoopService._resolve_enable_visual_message(request_kind)
-        )
         always_selected_indices = MaisakaChatLoopService._collect_always_selected_reference_indices(
             filtered_history,
-            enable_visual_message=active_enable_visual_message,
         )
 
         for index in range(len(filtered_history) - 1, -1, -1):
             message = filtered_history[index]
-            if not _history_message_has_llm_content(
-                message,
-                enable_visual_message=active_enable_visual_message,
-            ):
+            if not has_llm_context_content(message):
                 continue
 
             selected_indices.append(index)
@@ -1839,13 +1789,13 @@ class MaisakaChatLoopService:
             logical_turn_id
             for message in full_history
             if isinstance(message, (ModelOutputContextMessage, ToolResultMessage))
-            if (logical_turn_id := MaisakaChatLoopService._get_history_logical_turn_id(message))
+            if (logical_turn_id := get_logical_turn_id(message))
             if isinstance(message, ToolResultMessage) or bool(message.tool_calls)
         }
         selected_turn_ids = {
             logical_turn_id
             for message in selected_history
-            if (logical_turn_id := MaisakaChatLoopService._get_history_logical_turn_id(message)) in tool_turn_ids
+            if (logical_turn_id := get_logical_turn_id(message)) in tool_turn_ids
         }
         selected_ids = {id(message) for message in selected_history}
         anchor_index_by_turn_id = collect_tool_turn_anchor_indices(list(full_history), selected_turn_ids)
@@ -1858,25 +1808,12 @@ class MaisakaChatLoopService:
         return [
             message
             for message in full_history
-            if id(message) in selected_ids
-            or MaisakaChatLoopService._get_history_logical_turn_id(message) in selected_turn_ids
+            if id(message) in selected_ids or get_logical_turn_id(message) in selected_turn_ids
         ]
-
-    @staticmethod
-    def _get_history_logical_turn_id(message: LLMContextMessage) -> str | None:
-        """读取模型输出或工具结果所属 logical turn。"""
-
-        if isinstance(message, ModelOutputContextMessage):
-            return message.output_item.meta.logical_turn_id
-        if isinstance(message, ToolResultMessage):
-            return message.logical_turn_id
-        return None
 
     @staticmethod
     def _collect_always_selected_reference_indices(
         chat_history: List[LLMContextMessage],
-        *,
-        enable_visual_message: bool,
     ) -> List[int]:
         """收集需要长期随请求发送的参考消息索引。"""
 
@@ -1887,7 +1824,7 @@ class MaisakaChatLoopService:
                 or isinstance(message, ReferenceMessage) and message.reference_type == ReferenceMessageType.CONTEXT_RESTORE
             ):
                 continue
-            if not _history_message_has_llm_content(message, enable_visual_message=enable_visual_message):
+            if not has_llm_context_content(message):
                 continue
             selected_indices.append(index)
         return selected_indices

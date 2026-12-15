@@ -3,7 +3,6 @@
 通过统一 WebSocket 将 MaiSaka 推理引擎各阶段状态实时推送给前端监控界面。
 """
 
-from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Set
 import asyncio
@@ -15,6 +14,7 @@ from src.common.logger import get_logger
 from src.common.runtime_loop import run_on_main_loop
 from src.maisaka.context.usage import ContextSectionUsage
 from src.maisaka.display.display_utils import format_tool_call_for_display
+from src.maisaka.utils.tool_record_payload import normalize_tool_record_value
 
 logger = get_logger("maisaka_monitor")
 
@@ -43,33 +43,6 @@ def _get_broadcast_locks() -> _BroadcastLocks:
         locks = _BroadcastLocks()
         _broadcast_locks[loop] = locks
     return locks
-
-
-def _normalize_payload_value(value: Any) -> Any:
-    """将事件载荷中的任意值规范化为可序列化结构。"""
-
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, dict):
-        normalized_dict: Dict[str, Any] = {}
-        for key, item in value.items():
-            normalized_dict[str(key)] = _normalize_payload_value(item)
-        return normalized_dict
-    if isinstance(value, (list, tuple, set)):
-        return [_normalize_payload_value(item) for item in value]
-    if hasattr(value, "model_dump"):
-        try:
-            return _normalize_payload_value(value.model_dump())
-        except Exception:
-            return str(value)
-    if hasattr(value, "__dict__"):
-        try:
-            return _normalize_payload_value(dict(value.__dict__))
-        except Exception:
-            return str(value)
-    return str(value)
 
 
 def _extract_text_content(content: Any) -> Optional[str]:
@@ -105,43 +78,18 @@ def _normalize_tool_call_arguments(arguments: Any) -> tuple[Any, Optional[str]]:
             parsed_arguments = json.loads(arguments) if arguments.strip() else {}
         except json.JSONDecodeError:
             return {}, raw_arguments
-        return _normalize_payload_value(parsed_arguments), raw_arguments
-    return _normalize_payload_value(arguments or {}), None
+        return normalize_tool_record_value(parsed_arguments), raw_arguments
+    return normalize_tool_record_value(arguments or {}), None
 
 
 def _serialize_single_tool_call(tool_call: Any) -> Dict[str, Any]:
     """将不同来源的 tool_call 标准化为前端可直接展示的结构。"""
 
     display_payload = format_tool_call_for_display(tool_call)
-    if isinstance(tool_call, dict):
-        function_info = tool_call.get("function")
-        if isinstance(function_info, dict):
-            raw_arguments = function_info.get("arguments", tool_call.get("arguments", tool_call.get("args", {})))
-            name = function_info.get("name", tool_call.get("name", tool_call.get("func_name", "unknown")))
-        else:
-            raw_arguments = tool_call.get("arguments", tool_call.get("args", {}))
-            name = tool_call.get("name", tool_call.get("func_name", "unknown"))
-
-        arguments, arguments_raw = _normalize_tool_call_arguments(raw_arguments)
-        serialized: Dict[str, Any] = {
-            "id": str(tool_call.get("id", tool_call.get("call_id", ""))),
-            "name": str(name or "unknown"),
-            "arguments": arguments,
-        }
-        if arguments_raw is not None:
-            serialized["arguments_raw"] = arguments_raw
-        for key in ("source", "source_label", "extra_content"):
-            if display_payload.get(key):
-                serialized[key] = display_payload[key]
-        return serialized
-
-    raw_arguments = getattr(tool_call, "args", None)
-    if raw_arguments is None:
-        raw_arguments = getattr(tool_call, "arguments", None)
-    arguments, arguments_raw = _normalize_tool_call_arguments(raw_arguments)
-    serialized = {
-        "id": str(getattr(tool_call, "id", None) or getattr(tool_call, "call_id", "")),
-        "name": str(getattr(tool_call, "func_name", None) or getattr(tool_call, "name", "unknown")),
+    arguments, arguments_raw = _normalize_tool_call_arguments(display_payload.get("arguments"))
+    serialized: Dict[str, Any] = {
+        "id": str(display_payload.get("id") or ""),
+        "name": str(display_payload.get("name") or "unknown"),
         "arguments": arguments,
     }
     if arguments_raw is not None:
@@ -152,14 +100,8 @@ def _serialize_single_tool_call(tool_call: Any) -> Dict[str, Any]:
     return serialized
 
 
-def _serialize_tool_calls_from_objects(tool_calls: List[Any]) -> List[Dict[str, Any]]:
-    """将工具调用对象列表序列化为字典列表。"""
-
-    return [_serialize_single_tool_call(tool_call) for tool_call in tool_calls]
-
-
-def _serialize_tool_calls_from_dicts(tool_calls: List[Any]) -> List[Dict[str, Any]]:
-    """将工具调用字典列表标准化为可传输格式。"""
+def _serialize_tool_calls(tool_calls: List[Any]) -> List[Dict[str, Any]]:
+    """将工具调用列表标准化为可传输字典列表。"""
 
     return [_serialize_single_tool_call(tool_call) for tool_call in tool_calls]
 
@@ -175,7 +117,7 @@ def _serialize_message(message: Any) -> Dict[str, Any]:
         if message.get("tool_call_id"):
             serialized["tool_call_id"] = str(message["tool_call_id"])
         if message.get("tool_calls"):
-            serialized["tool_calls"] = _serialize_tool_calls_from_dicts(message["tool_calls"])
+            serialized["tool_calls"] = _serialize_tool_calls(message["tool_calls"])
         return serialized
 
     raw_role = getattr(message, "role", "unknown")
@@ -191,7 +133,7 @@ def _serialize_message(message: Any) -> Dict[str, Any]:
 
     tool_calls = getattr(message, "tool_calls", None)
     if tool_calls:
-        serialized["tool_calls"] = _serialize_tool_calls_from_objects(tool_calls)
+        serialized["tool_calls"] = _serialize_tool_calls(tool_calls)
 
     return serialized
 
@@ -209,12 +151,9 @@ def _enrich_session_identity(data: Dict[str, Any]) -> Dict[str, Any]:
     if not session_id:
         return data
 
-    try:
-        from src.chat.message_receive.chat_manager import chat_manager
+    from src.chat.message_receive.chat_manager import chat_manager
 
-        chat_stream = chat_manager.get_session_by_session_id(str(session_id))
-    except Exception:
-        return data
+    chat_stream = chat_manager.get_session_by_session_id(str(session_id))
 
     if chat_stream is None:
         return data
@@ -239,7 +178,7 @@ def _serialize_tool_results(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                if tool.get("session_id") else {}),
             "tool_call_id": str(tool.get("tool_call_id", "")),
             "tool_name": str(tool.get("tool_name", "")),
-            "tool_args": _normalize_payload_value(tool.get("tool_args", {})),
+            "tool_args": normalize_tool_record_value(tool.get("tool_args", {})),
             "tool_call_source": str(tool.get("tool_call_source", "")),
             "tool_call_source_label": str(tool.get("tool_call_source_label", "")),
             "success": bool(tool.get("success", False)),
@@ -247,15 +186,15 @@ def _serialize_tool_results(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             "stop_after_execution": bool(tool.get("stop_after_execution", False)),
             "duration_ms": float(tool.get("duration_ms", 0.0) or 0.0),
             "summary": str(tool.get("summary", "")),
-            "reply_schedule": _normalize_payload_value(tool.get("reply_schedule")),
-            "reply_supplement": _normalize_payload_value(tool.get("reply_supplement")),
+            "reply_schedule": normalize_tool_record_value(tool.get("reply_schedule")),
+            "reply_supplement": normalize_tool_record_value(tool.get("reply_supplement")),
         }
         detail = tool.get("detail")
         for key in ("started_at", "ended_at"):
             if key in tool:
                 serialized_tool[key] = float(tool[key])
         if tool.get("images"):
-            serialized_tool["images"] = _normalize_payload_value(tool["images"])
+            serialized_tool["images"] = normalize_tool_record_value(tool["images"])
         if isinstance(detail, dict):
             metrics = detail.get("metrics")
             if isinstance(metrics, dict) and metrics.get("model_name"):
@@ -267,10 +206,10 @@ def _serialize_tool_results(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         if prompt_html_uri:
             serialized_tool["prompt_html_uri"] = prompt_html_uri
         if detail is not None:
-            serialized_tool["detail"] = _normalize_payload_value(detail)
+            serialized_tool["detail"] = normalize_tool_record_value(detail)
         if serialized_tool["tool_name"] == "tool_search" and serialized_tool["success"]:
-            serialized_tool["matched_tool_names"] = _normalize_payload_value(tool["matched_tool_names"])
-            serialized_tool["newly_discovered_tool_names"] = _normalize_payload_value(
+            serialized_tool["matched_tool_names"] = normalize_tool_record_value(tool["matched_tool_names"])
+            serialized_tool["newly_discovered_tool_names"] = normalize_tool_record_value(
                 tool["newly_discovered_tool_names"]
             )
         serialized_tools.append(serialized_tool)
@@ -371,7 +310,7 @@ def _serialize_planner_block(
         "content": content,
         "reasoning": reasoning,
         "model_name": model_name,
-        "tool_calls": _serialize_tool_calls_from_objects(list(tool_calls or [])),
+        "tool_calls": _serialize_tool_calls(list(tool_calls or [])),
         "native_tool_calls": _serialize_native_tool_calls(list(native_tool_calls or [])),
         "prompt_tokens": int(prompt_tokens or 0),
         "completion_tokens": int(completion_tokens or 0),
@@ -647,8 +586,8 @@ async def emit_message_ingested(
         "platform": platform,
         "user_id": user_id,
         "group_id": group_id,
-        "reply_to": _normalize_payload_value(reply_to) if reply_to else None,
-        "media": _normalize_payload_value(media) if media else [],
+        "reply_to": normalize_tool_record_value(reply_to) if reply_to else None,
+        "media": normalize_tool_record_value(media) if media else [],
         "timestamp": timestamp,
         "received_at": received_at,
     })
@@ -679,8 +618,8 @@ async def emit_message_sent(
         "platform": platform,
         "user_id": user_id,
         "group_id": group_id,
-        "reply_to": _normalize_payload_value(reply_to) if reply_to else None,
-        "media": _normalize_payload_value(media) if media else [],
+        "reply_to": normalize_tool_record_value(reply_to) if reply_to else None,
+        "media": normalize_tool_record_value(media) if media else [],
         "timestamp": timestamp,
     })
 
@@ -711,8 +650,8 @@ async def emit_message_updated(
         "platform": platform,
         "user_id": user_id,
         "group_id": group_id,
-        "reply_to": _normalize_payload_value(reply_to) if reply_to else None,
-        "media": _normalize_payload_value(media) if media else [],
+        "reply_to": normalize_tool_record_value(reply_to) if reply_to else None,
+        "media": normalize_tool_record_value(media) if media else [],
         "timestamp": timestamp,
         "received_at": received_at,
     })
@@ -793,7 +732,7 @@ async def emit_planner_snapshot(
         "active_tool_call_id": active_tool_call_id,
         "interrupted": planner_interrupted,
         "final_state": {
-            "time_records": _normalize_payload_value(time_records or {}),
+            "time_records": normalize_tool_record_value(time_records or {}),
             "agent_state": agent_state,
             "end_reason": end_reason,
             "end_detail": end_detail,
@@ -852,7 +791,7 @@ async def emit_subagent_round(
         "task_id": task_id,
         "round_index": round_index,
         "content": _clip_subagent_event_text(content, SUBAGENT_EVENT_TEXT_MAX_CHARS),
-        "tool_calls": _serialize_tool_calls_from_objects(tool_calls),
+        "tool_calls": _serialize_tool_calls(tool_calls),
         "timestamp": time.time(),
     })
 

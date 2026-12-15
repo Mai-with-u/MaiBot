@@ -42,7 +42,7 @@ from src.config.official_configs import (
     get_active_talk_rule_group,
 )
 from src.core.chat_pause import chat_pause_state
-from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
+from src.maisaka.scenes.group_scheduling import GroupTurnScheduler
 from src.platform_io import (
     AdapterIdentity,
     AdapterPolicyManager,

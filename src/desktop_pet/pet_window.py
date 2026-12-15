@@ -26,6 +26,7 @@ from src.common.json_storage import read_json, write_json
 
 from .chat_hotkey import ChatHotkey
 from .sounds import MESSAGE_SOUNDS, SOUND_DIRECTORY
+from .win32_utils import load_win_dll, win_error
 
 if TYPE_CHECKING:
     import webview  # type: ignore[reportMissingImports]
@@ -76,23 +77,11 @@ class MARGINS(ctypes.Structure):
     ]
 
 
-def _windll(name: str) -> Any:
-    if not TYPE_CHECKING or sys.platform == "win32":
-        return ctypes.WinDLL(name, use_last_error=True)
-    raise AttributeError(name)
-
-
-def _win_error(code: Optional[int] = None) -> OSError:
-    if not TYPE_CHECKING or sys.platform == "win32":
-        return ctypes.WinError() if code is None else ctypes.WinError(code)
-    raise OSError(code or 0)
-
-
 def _load_native_libraries() -> None:
     global user32, gdi32, dwmapi
-    user32 = _windll("user32")
-    gdi32 = _windll("gdi32")
-    dwmapi = _windll("dwmapi")
+    user32 = load_win_dll("user32")
+    gdi32 = load_win_dll("gdi32")
+    dwmapi = load_win_dll("dwmapi")
 
 
 def _bind_win32() -> None:
@@ -160,7 +149,7 @@ def pack_rgndata(rects: List[Tuple[int, int, int, int]]) -> bytes:
 
 def _win32_error() -> OSError:
     try:
-        return _win_error()
+        return win_error()
     except AttributeError:
         return OSError("Win32 调用失败")
 
@@ -228,14 +217,14 @@ def clear_gdi_layer(hwnd: int) -> None:
     """
     hdc = user32.GetDCEx(hwnd, None, DCX_WINDOW | DCX_CACHE)
     if not hdc:
-        raise _win_error()
+        raise win_error()
     try:
         rect = wintypes.RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            raise _win_error()
+            raise win_error()
         layer = wintypes.RECT(0, 0, rect.right - rect.left, rect.bottom - rect.top)
         if not user32.FillRect(hdc, ctypes.byref(layer), gdi32.GetStockObject(BLACK_BRUSH)):
-            raise _win_error()
+            raise win_error()
     finally:
         user32.ReleaseDC(hwnd, hdc)
 
@@ -243,7 +232,7 @@ def clear_gdi_layer(hwnd: int) -> None:
 def cursor_pos() -> Tuple[int, int]:
     point = wintypes.POINT()
     if not user32.GetCursorPos(ctypes.byref(point)):
-        raise _win_error()
+        raise win_error()
     return point.x, point.y
 
 
@@ -251,7 +240,7 @@ def default_anchor(scale: float) -> Tuple[int, int]:
     """主屏工作区右下角，返回桌宠站立点（窗口底边中点，物理像素）。"""
     work_area = wintypes.RECT()
     if not user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(work_area), 0):
-        raise _win_error()
+        raise win_error()
     return work_area.right - round((PAGE_WIDTH / 2 + EDGE_MARGIN) * scale), work_area.bottom
 
 
@@ -386,7 +375,7 @@ class PetApi:
             # 带着窗口区域改尺寸会在区域内残留白底，先撤掉区域，由页面在 fit() 之后重新上报。
             user32.SetWindowRgn(self._hwnd, None, True)
         if not user32.SetWindowPos(self._hwnd, None, anchor_x - width // 2, anchor_y - height, width, height, flags):
-            raise _win_error()
+            raise win_error()
         self._placed_size = self._size
         if resized:
             clear_gdi_layer(self._hwnd)
