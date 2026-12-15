@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-from pytests.agent_test_helpers import _SequencedFakeACPConnection
+from pytests.agent_test_helpers import _FakeMCPServer, _SequencedFakeACPConnection, _make_service
 from src.agent import messaging
 from src.agent.acp_agent import AcpAgent, select_next_runnable_batch
 from src.agent.config import AgentConfig
@@ -22,17 +22,6 @@ from src.agent.tracker import DIRECT_SCOPE_KEY, SHARED_SCOPE_KEY
 from src.common.json_storage import write_json
 from src.core.tooling import ToolExecutionContext, ToolInvocation
 from src.webui.routers import agent as agent_router
-
-
-class _FakeMCPServer:
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self.port = 41234
-
-    async def start(self) -> Dict[str, Any]:
-        return {"type": "http", "name": "maibot-agent", "url": "http://127.0.0.1:41234/mcp", "headers": []}
-
-    async def close(self) -> None:
-        return None
 
 
 class _FakeACPConnection(_SequencedFakeACPConnection):
@@ -124,26 +113,6 @@ class _FakeACPConnection(_SequencedFakeACPConnection):
 
     async def close(self, timeout: float) -> None:
         self.closed = True
-
-
-def _make_service(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    config: AgentConfig,
-    *,
-    chat_names: Optional[Dict[str, str]] = None,
-) -> AgentService:
-    service = AgentService(tmp_path)
-    monkeypatch.setattr(AgentService, "config", property(lambda self: config))
-    monkeypatch.setattr(service, "policy", lambda: "AGENT_POLICY_V1")
-
-    async def fake_context() -> str:
-        return "WORKSPACE_CTX"
-
-    monkeypatch.setattr(service, "context", fake_context)
-    names = chat_names or {}
-    monkeypatch.setattr(service, "resolve_chat_name", lambda cid: names.get(cid, ""))
-    return service
 
 
 def _install_fake_transport(
@@ -300,8 +269,8 @@ async def test_per_chat_isolation_and_lru_eviction(tmp_path: Path, monkeypatch: 
     assert conn.opened == [("new", "ext-sess-1"), ("new", "ext-sess-2")]
     assert conn.closed_sessions == []
     # 两个不同聊天的独立会话首次都应收到 policy。
-    assert conn.prompts[0][1][0]["text"] == "AGENT_POLICY_V1"
-    assert conn.prompts[1][1][0]["text"] == "AGENT_POLICY_V1"
+    assert conn.prompts[0][1][0]["text"] == "POLICY_V1"
+    assert conn.prompts[1][1][0]["text"] == "POLICY_V1"
 
     # 第三个聊天触发 LRU 淘汰最旧空闲会话（chat_a / ext-sess-1）。
     await agent.enqueue("任务 C", reply_to="chat_c")

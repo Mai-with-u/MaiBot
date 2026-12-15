@@ -80,17 +80,6 @@ vi.mock('@/lib/mcp-api', () => ({
   testMCPConnection: vi.fn(),
 }))
 
-// Radix Select 在 jsdom 下需要 PointerCapture
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
-
 function makeWrapper(
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 ) {

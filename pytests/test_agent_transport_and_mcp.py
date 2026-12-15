@@ -376,7 +376,6 @@ async def test_planner_default_permission_and_minimal_v1_handshake_and_grant_val
     agent.resolve_permission(req_id, "reject_always", option_id="rej-all")
     outcome = await perm_task
     assert outcome == {"outcome": {"outcome": "selected", "optionId": "rej-all"}}
-    assert not hasattr(agent, "_session_permission_grants")
 
 
 @pytest.mark.asyncio

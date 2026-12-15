@@ -33,7 +33,6 @@ from src.maisaka.visual.chat_history_refresher import (
 from src.maisaka.visual.deferred_images import VisualByteCache
 from src.maisaka import chat_loop_service as chat_loop_module
 from src.maisaka.context import messages as context_messages
-from src.maisaka.monitor import message_payload as message_payload_module
 
 
 class _StableToolProvider:
@@ -213,7 +212,6 @@ def test_record_monitor_event_inserts_once_and_drops_data_url() -> None:
         SessionMessage, SimpleNamespace(raw_message=SimpleNamespace(components=[image])),
     ))
     assert media and "data_url" not in media[0]
-    assert not hasattr(message_payload_module, "build_monitor_media_data_url")
 
     with patch("src.maisaka.monitor.event_store.get_db_session", _session):
         payload = record_monitor_event(

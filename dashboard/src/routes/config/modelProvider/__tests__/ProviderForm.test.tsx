@@ -77,16 +77,6 @@ beforeEach(() => {
   // mockReset 会清空实现，这里每个用例前恢复默认返回
   vi.mocked(configApi.fetchModelClientTypes).mockResolvedValue([])
 
-  // Radix Select / Popover 在 jsdom 下依赖 PointerCapture API，按需补桩
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = vi.fn()
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = vi.fn()
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = vi.fn()
-  }
 })
 
 afterEach(() => {

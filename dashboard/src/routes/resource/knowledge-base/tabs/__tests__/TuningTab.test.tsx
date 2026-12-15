@@ -39,15 +39,6 @@ afterEach(() => {
 
 beforeEach(async () => {
   await i18n.changeLanguage('zh')
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
 })
 
 function makeTask(overrides: MemoryTaskPayload = {}): MemoryTaskPayload {

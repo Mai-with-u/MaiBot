@@ -34,16 +34,6 @@ afterEach(() => {
 
 beforeEach(() => {
   toastMock.mockClear()
-  // Radix Select 在 jsdom 下需要 pointer-capture 相关桩
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
 })
 
 function makeExpression(overrides: Partial<Expression> = {}): Expression {

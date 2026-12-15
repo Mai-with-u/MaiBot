@@ -42,9 +42,6 @@ const job: api.MigrationJob = {
 }
 
 beforeEach(() => {
-  Element.prototype.hasPointerCapture = () => false
-  Element.prototype.setPointerCapture = () => {}
-  Element.prototype.releasePointerCapture = () => {}
   Element.prototype.scrollIntoView = () => {}
   vi.clearAllMocks()
   vi.mocked(chats.getAllChatStreams).mockResolvedValue([])

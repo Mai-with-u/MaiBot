@@ -24,17 +24,6 @@ import type {
   LocalCacheStats,
 } from '@/lib/system-api'
 
-// Radix Select 在 jsdom 里会读 pointer capture；setup 未补，用普通函数避免 restoreMocks 清空
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
-
 const toastMock = vi.fn()
 
 afterEach(() => {

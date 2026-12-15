@@ -262,18 +262,6 @@ function setScrollMetrics(
   })
 }
 
-function installPointerCaptureStub() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => undefined
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => undefined
-  }
-}
-
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
   let reject!: (reason?: unknown) => void
@@ -362,7 +350,6 @@ beforeEach(() => {
   window.matchMedia = matchMediaStub((query) => query.includes('min-width: 768px'))
   window.history.replaceState(null, '', '/config/model')
   localStorage.removeItem('maibot-model-task-guide-dismissed')
-  installPointerCaptureStub()
   vi.mocked(configApi.fetchModelClientTypes).mockResolvedValue([])
   useLoadedModelConfig(makeMockModelConfig())
   vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(baseSchema().schema as never)

@@ -16,16 +16,6 @@ import type {
   PersonalityConfig,
 } from '../types'
 
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
-
 // t 必须是稳定引用，返回 key（带参数时附加序列化参数）
 const i18nMocks = vi.hoisted(() => {
   const t = (key: string, variables?: Record<string, unknown>) =>

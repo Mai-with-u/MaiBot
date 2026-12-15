@@ -28,17 +28,6 @@ import {
 } from '@/lib/theme/tokens'
 import type { BackgroundEffects, ThemeTokens, UserThemeConfig } from '@/lib/theme/tokens'
 
-// Radix Select / Slider 在 jsdom 里会读 pointer capture；setup 未补，用普通函数避免 restoreMocks 清空
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
-
 const toastMock = vi.fn()
 
 // 每个用例在 beforeEach 中重建，测试体内可按需覆盖后再 render

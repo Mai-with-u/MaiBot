@@ -6,17 +6,6 @@ import { BackgroundEffectsControls } from '@/components/background-effects-contr
 import type { BackgroundEffects } from '@/lib/theme/tokens'
 import { defaultBackgroundEffects } from '@/lib/theme/tokens'
 
-// jsdom 未实现 Pointer Capture，Radix Select 打开下拉时会调用
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
-
 const baseEffects: BackgroundEffects = {
   ...defaultBackgroundEffects,
   overlayColor: '0 100% 50%',
