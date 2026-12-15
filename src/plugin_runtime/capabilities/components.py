@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 import asyncio
 import tomlkit
@@ -14,12 +14,42 @@ if TYPE_CHECKING:
     from src.plugin_runtime.host.api_registry import APIEntry
     from src.plugin_runtime.host.component_registry import ComponentEntry
     from src.plugin_runtime.host.supervisor import PluginSupervisor
-    from src.plugin_runtime.integration import PluginRuntimeManager
 
 
 class RuntimeComponentCapabilityMixin:
+    if TYPE_CHECKING:
+        @property
+        def supervisors(self) -> List["PluginSupervisor"]: ...
+
+        def _get_supervisor_for_plugin(self, plugin_id: str) -> Optional["PluginSupervisor"]: ...
+
+        def _find_supervisor_by_plugin_directory(self, plugin_id: str) -> Optional["PluginSupervisor"]: ...
+
+        def _get_plugin_path_for_supervisor(
+            self,
+            supervisor: "PluginSupervisor",
+            plugin_id: str,
+            path_cache: Optional[Dict[str, Path]] = None,
+        ) -> Optional[Path]: ...
+
+        @staticmethod
+        def _resolve_plugin_config_path(plugin_id: str, plugin_path: Path) -> Path: ...
+
+        async def load_plugin_globally(self, plugin_id: str, reason: str = "manual") -> bool: ...
+
+        async def reload_plugins_globally(self, plugin_ids: Sequence[str], reason: str = "manual") -> bool: ...
+
+        async def notify_plugin_config_updated(
+            self,
+            plugin_id: str,
+            config_data: Optional[Dict[str, Any]] = None,
+            config_version: str = "",
+            config_scope: str = "self",
+        ) -> bool: ...
+
+        async def validate_plugin_config(self, plugin_id: str, config_data: Dict[str, Any]) -> Dict[str, Any] | None: ...
     async def _cap_runtime_set_status_badges(
-        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
+        self, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Dict[str, Any]:
         """替换调用者的标记列表；空列表清除，expires_at 为可选的 Unix 秒时间戳。
 
@@ -32,7 +62,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True}
 
     def _collect_api_reference_matches(
-        self: "PluginRuntimeManager",
+        self,
         caller_plugin_id: str,
         normalized_api_name: str,
         normalized_version: str,
@@ -74,7 +104,7 @@ class RuntimeComponentCapabilityMixin:
         return visible_enabled_matches, visible_disabled_matches, hidden_match_exists
 
     def _collect_api_toggle_reference_matches(
-        self: "PluginRuntimeManager",
+        self,
         normalized_name: str,
         normalized_version: str,
     ) -> List[tuple["PluginSupervisor", "APIEntry"]]:
@@ -210,7 +240,7 @@ class RuntimeComponentCapabilityMixin:
         return f"API {entry.registry_key} 当前不可用"
 
     def _resolve_api_target(
-        self: "PluginRuntimeManager",
+        self,
         caller_plugin_id: str,
         api_name: str,
         version: str = "",
@@ -260,7 +290,7 @@ class RuntimeComponentCapabilityMixin:
         return None, None, f"未找到 API: {normalized_api_name}"
 
     def _resolve_api_toggle_target(
-        self: "PluginRuntimeManager",
+        self,
         name: str,
         version: str = "",
     ) -> tuple[Optional["PluginSupervisor"], Optional["APIEntry"], Optional[str]]:
@@ -297,7 +327,7 @@ class RuntimeComponentCapabilityMixin:
 
         return None, None, f"未找到 API: {normalized_name}"
 
-    def get_all_plugins_info(self: "PluginRuntimeManager") -> Dict[str, Any]:
+    def get_all_plugins_info(self) -> Dict[str, Any]:
         """获取所有已注册插件及其组件列表。"""
         result: Dict[str, Any] = {}
         for sv in self.supervisors:
@@ -332,13 +362,13 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True, "plugins": result}
 
     async def _cap_component_get_all_plugins(
-        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
+        self, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability, args
         return self.get_all_plugins_info()
 
     async def _cap_component_get_plugin_info(
-        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
+        self, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         """获取指定插件的基础信息。
 
@@ -373,7 +403,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": False, "error": f"未找到插件: {plugin_name}"}
 
     async def _cap_component_get_plugin_config_schema(
-        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
+        self, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         """获取指定插件注册时上报的配置 Schema。
 
@@ -407,7 +437,7 @@ class RuntimeComponentCapabilityMixin:
         }
 
     async def update_plugin_config_value(
-        self: "PluginRuntimeManager", target_plugin_id: str, key: str, value: Any
+        self, target_plugin_id: str, key: str, value: Any
     ) -> Dict[str, Any]:
         """更新插件配置项并通知插件运行时。供本体命令在权限校验后调用。"""
         target_plugin_id = target_plugin_id.strip()
@@ -504,7 +534,7 @@ class RuntimeComponentCapabilityMixin:
             current = next_value
         current[parts[-1]] = value
 
-    def list_loaded_plugins(self: "PluginRuntimeManager") -> List[str]:
+    def list_loaded_plugins(self) -> List[str]:
         """列出当前所有已加载/已注册插件 ID。"""
         plugins: List[str] = []
         for sv in self.supervisors:
@@ -514,7 +544,7 @@ class RuntimeComponentCapabilityMixin:
     list_registered_plugins = list_loaded_plugins
 
     async def _cap_component_list_loaded_plugins(
-        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
+        self, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability, args
         return {"success": True, "plugins": self.list_loaded_plugins()}
@@ -522,7 +552,7 @@ class RuntimeComponentCapabilityMixin:
     _cap_component_list_registered_plugins = _cap_component_list_loaded_plugins
 
     def _resolve_component_toggle_target(
-        self: "PluginRuntimeManager", name: str, component_type: str
+        self, name: str, component_type: str
     ) -> tuple[Optional["PluginSupervisor"], Optional["ComponentEntry"], Optional[str]]:
         normalized_component_type = self._normalize_component_type(component_type)
         short_name_matches: List[tuple["PluginSupervisor", "ComponentEntry"]] = []
@@ -548,7 +578,7 @@ class RuntimeComponentCapabilityMixin:
         return None, None, f"未找到组件: {name} ({normalized_component_type})"
 
     def toggle_component_enabled(
-        self: "PluginRuntimeManager",
+        self,
         *,
         name: str,
         component_type: str,
@@ -580,7 +610,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True}
 
     async def _cap_component_enable(
-        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
+        self, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability
         return self.toggle_component_enabled(
@@ -593,7 +623,7 @@ class RuntimeComponentCapabilityMixin:
         )
 
     async def _cap_component_disable(
-        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
+        self, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability
         return self.toggle_component_enabled(
@@ -605,7 +635,7 @@ class RuntimeComponentCapabilityMixin:
             stream_id=args.get("stream_id", ""),
         )
 
-    async def load_plugin(self: "PluginRuntimeManager", plugin_name: str) -> Dict[str, Any]:
+    async def load_plugin(self, plugin_name: str) -> Dict[str, Any]:
         """按插件 ID 加载指定插件。"""
         if not plugin_name:
             return {"success": False, "error": "缺少必要参数 plugin_name"}
@@ -620,12 +650,12 @@ class RuntimeComponentCapabilityMixin:
             return {"success": True, "count": 1}
         return {"success": False, "error": f"插件 {plugin_name} 热重载失败"}
 
-    async def unload_plugin(self: "PluginRuntimeManager", plugin_name: str) -> Dict[str, Any]:
+    async def unload_plugin(self, plugin_name: str) -> Dict[str, Any]:
         """卸载指定插件（当前运行时仅支持重载）。"""
         del plugin_name
         return {"success": False, "error": "新运行时不支持单独卸载插件，请使用 reload"}
 
-    async def reload_plugin(self: "PluginRuntimeManager", plugin_name: str) -> Dict[str, Any]:
+    async def reload_plugin(self, plugin_name: str) -> Dict[str, Any]:
         """按插件 ID 重载指定插件。"""
         if not plugin_name:
             return {"success": False, "error": "缺少必要参数 plugin_name"}
@@ -641,25 +671,25 @@ class RuntimeComponentCapabilityMixin:
         return {"success": False, "error": f"插件 {plugin_name} 热重载失败"}
 
     async def _cap_component_load_plugin(
-        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
+        self, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability
         return await self.load_plugin(args.get("plugin_name", ""))
 
     async def _cap_component_unload_plugin(
-        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
+        self, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability
         return await self.unload_plugin(args.get("plugin_name", ""))
 
     async def _cap_component_reload_plugin(
-        self: "PluginRuntimeManager", plugin_id: str, capability: str, args: Dict[str, Any]
+        self, plugin_id: str, capability: str, args: Dict[str, Any]
     ) -> Any:
         del plugin_id, capability
         return await self.reload_plugin(args.get("plugin_name", ""))
 
     async def _cap_api_call(
-        self: "PluginRuntimeManager",
+        self,
         plugin_id: str,
         capability: str,
         args: Dict[str, Any],
@@ -710,7 +740,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True, "result": payload.get("result")}
 
     async def _cap_api_get(
-        self: "PluginRuntimeManager",
+        self,
         plugin_id: str,
         capability: str,
         args: Dict[str, Any],
@@ -738,7 +768,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True, "api": self._serialize_api_entry(entry)}
 
     async def _cap_api_list(
-        self: "PluginRuntimeManager",
+        self,
         plugin_id: str,
         capability: str,
         args: Dict[str, Any],
@@ -777,7 +807,7 @@ class RuntimeComponentCapabilityMixin:
         return {"success": True, "apis": apis}
 
     async def _cap_api_replace_dynamic(
-        self: "PluginRuntimeManager",
+        self,
         plugin_id: str,
         capability: str,
         args: Dict[str, Any],

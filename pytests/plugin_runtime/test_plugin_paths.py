@@ -43,10 +43,13 @@ def test_ensure_child_path_rejects_parent_escape(tmp_path: Path) -> None:
 
 
 def test_plugin_context_accepts_formal_paths_argument(tmp_path: Path) -> None:
+    async def _noop_rpc_call(*_args: object, **_kwargs: object) -> None:
+        return None
+
     paths = build_plugin_paths("mai.example-plugin", tmp_path)
     ctx = PluginContext(
         plugin_id="mai.example-plugin",
-        rpc_call=lambda *args, **kwargs: None,
+        rpc_call=_noop_rpc_call,
         paths=paths,
     )
 

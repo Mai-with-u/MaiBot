@@ -3,21 +3,13 @@
 插件只能拿到由运行时授予的目录，不允许自行声明或拼接宿主根目录。
 """
 
-from dataclasses import dataclass
 from pathlib import Path
 
+from maibot_sdk.context import PluginPaths
 import re
 
 
 _PLUGIN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)+$")
-
-
-@dataclass(frozen=True)
-class PluginPaths:
-    """插件可使用的运行时路径。"""
-
-    data_dir: Path
-    runtime_dir: Path
 
 
 def ensure_child_path(path: Path, root: Path) -> Path:

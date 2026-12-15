@@ -142,7 +142,7 @@ class MCPConnection:
                 self.session = session
                 initialize_result = await session.initialize()
                 self.server_capabilities = initialize_result.capabilities
-                self.protocol_version = initialize_result.protocolVersion
+                self.protocol_version = str(initialize_result.protocolVersion)
 
                 self.tools = await self._list_tools() if self.supports_tools() else []
                 ready.set_result(True)

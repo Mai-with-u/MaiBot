@@ -1,7 +1,7 @@
 """按释义归属写入学习记录；成员变化不会改动来源和历史关联。"""
 
 from datetime import datetime
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import Select, and_, case, false, func, or_
 from sqlmodel import Session, col, select
@@ -133,7 +133,7 @@ def _load_jargons_by_terms(
 
 def collect_learning_batch(
     chat: str,
-    items: Sequence[Tuple[str, List[List[Dict[str, str]]], Set[str]]],
+    items: Sequence[Tuple[str, Sequence[Sequence[Mapping[str, Any]]], Set[str]]],
 ) -> List[Tuple[Optional[Jargon], bool, Optional[Jargon]]]:
     """在一次事务内批量写入同会话黑话学习记录并关联所属与全局词条。"""
     if not items:

@@ -1807,7 +1807,7 @@ async def test_report_approval_pending_race_checks(
     await ag_r.load()
     svc_r.agent = ag_r
     enqueued: List[str] = []
-    hook_action: Optional[Callable[[], None]] = None
+    hook_action: Optional[Callable[[], Any]] = None
 
     class _FakeRuntime:
         def enqueue_internal_task(self, *, source_kind: str, text: str, reason: str) -> None:

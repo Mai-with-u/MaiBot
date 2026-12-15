@@ -45,8 +45,6 @@ def register_data_transfer(app: FastAPI, maintenance: HostMaintenance, require_s
             service.cleanup_transfer_temp_files()
         return service
 
-    ServiceDep = Annotated[TransferService, Depends(get_service)]
-
     router = APIRouter(
         prefix="/api/host/bots/{bot_id}/proxy/api/webui/data-transfer",
         dependencies=[Depends(require_session)],
@@ -57,30 +55,30 @@ def register_data_transfer(app: FastAPI, maintenance: HostMaintenance, require_s
     def create_data_export(
         request: DataExportRequest,
         background_tasks: BackgroundTasks,
-        service: ServiceDep,
+        service: Annotated[TransferService, Depends(get_service)],
     ) -> DataTransferJobResponse:
         return service.create_data_export(request, background_tasks)
 
     @router.get("/jobs/{job_id}", response_model=DataTransferJobResponse)
-    def get_data_transfer_job(job_id: str, service: ServiceDep) -> DataTransferJobResponse:
+    def get_data_transfer_job(job_id: str, service: Annotated[TransferService, Depends(get_service)]) -> DataTransferJobResponse:
         return service.get_data_transfer_job(job_id)
 
     @router.get("/exports", response_model=List[DataTransferJobResponse])
-    def list_data_exports(service: ServiceDep) -> List[DataTransferJobResponse]:
+    def list_data_exports(service: Annotated[TransferService, Depends(get_service)]) -> List[DataTransferJobResponse]:
         return service.list_data_exports()
 
     @router.get("/export/{job_id}/download", response_model=None)
-    def download_data_export(job_id: str, service: ServiceDep) -> FileResponse:
+    def download_data_export(job_id: str, service: Annotated[TransferService, Depends(get_service)]) -> FileResponse:
         return service.download_data_export(job_id)
 
     @router.post("/export/{job_id}/cancel", response_model=DataTransferJobResponse)
-    def cancel_data_export(job_id: str, service: ServiceDep) -> DataTransferJobResponse:
+    def cancel_data_export(job_id: str, service: Annotated[TransferService, Depends(get_service)]) -> DataTransferJobResponse:
         return service.cancel_data_export(job_id)
 
     @router.post("/import", response_model=DataTransferJobResponse)
     async def create_data_import(
         background_tasks: BackgroundTasks,
-        service: ServiceDep,
+        service: Annotated[TransferService, Depends(get_service)],
         file: Annotated[UploadFile, File(...)],
         import_config: Annotated[bool, Form()] = True,
         import_data: Annotated[bool, Form()] = True,
@@ -97,7 +95,7 @@ def register_data_transfer(app: FastAPI, maintenance: HostMaintenance, require_s
         )
 
     @router.delete("/jobs/{job_id}", response_model=dict[str, bool])
-    def delete_data_transfer_job(job_id: str, service: ServiceDep) -> dict[str, bool]:
+    def delete_data_transfer_job(job_id: str, service: Annotated[TransferService, Depends(get_service)]) -> dict[str, bool]:
         return service.delete_data_transfer_job(job_id)
 
     app.include_router(router)

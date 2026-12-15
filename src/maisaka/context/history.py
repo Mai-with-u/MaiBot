@@ -101,6 +101,7 @@ def normalize_tool_call_result_pairs(
 
     surviving_call_ids: set[str] = set()
     has_tool_result_media = False
+    filtered_history: list[LLMContextMessage]
 
     if not has_protocol_issues:
         for message in ordered_history:

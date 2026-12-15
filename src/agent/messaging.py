@@ -55,13 +55,14 @@ async def source_images(caller: str) -> Dict[str, List[ImageComponent]]:
     from src.chat.heart_flow.heartflow_manager import heartflow_manager
     from src.maisaka.context.message_id_alias import to_display_message_id
     from src.maisaka.context.messages import ContentContextMessage
+    from src.maisaka.visual.chat_history_refresher import collect_image_components
 
     runtime = await heartflow_manager.get_or_create_heartflow_chat(caller)
     available: Dict[str, List[ImageComponent]] = {}
     for message in runtime._chat_history:
         if not isinstance(message, ContentContextMessage):
             continue
-        media = runtime._collect_sent_image_components(message.media_sequence.components)
+        media = collect_image_components(message.media_sequence.components)
         if media and message.message_id:
             available[message.message_id] = media
             available[to_display_message_id(message.message_id)] = media

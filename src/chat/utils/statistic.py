@@ -1,7 +1,7 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
 from time import perf_counter
-from typing import TYPE_CHECKING, Callable, DefaultDict, Dict, List, Mapping, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, DefaultDict, Dict, List, Mapping, Tuple, cast
 
 import asyncio
 import concurrent.futures
@@ -77,7 +77,7 @@ def fetch_model_usage_since(*args, **kwargs):
     return impl(*args, **kwargs)
 
 
-def refresh_usage_hourly(*args, **kwargs):
+def refresh_usage_hourly(*args: Any, **kwargs: Any) -> "UsageHourlyState":
     from src.services.statistics_usage_hourly import refresh_usage_hourly as impl
 
     return impl(*args, **kwargs)
@@ -492,10 +492,11 @@ class StatisticOutputTask:
 
                 stage_started_at = perf_counter()
                 await loop.run_in_executor(executor, refresh_statistics_aggregates)
-                self._usage_hourly = await loop.run_in_executor(executor, refresh_usage_hourly)
+                usage_hourly = await loop.run_in_executor(executor, refresh_usage_hourly)
+                self._usage_hourly = usage_hourly
                 logger.info(
                     f"统计阶段耗时: 增量汇总={perf_counter() - stage_started_at:.2f}s，"
-                    f"小时汇总{'已就绪' if self._usage_hourly.ready else '未就绪，本轮读明细'}"
+                    f"小时汇总{'已就绪' if usage_hourly.ready else '未就绪，本轮读明细'}"
                 )
 
                 # 数据收集任务
