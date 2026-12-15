@@ -720,25 +720,6 @@ def _build_cache_image_date_groups(items: list[LocalCacheImageItem]) -> list[Loc
     return sorted(groups.values(), key=lambda group: group.date, reverse=True)
 
 
-def _get_files_stats(files: list[Path]) -> tuple[int, int, float]:
-    total_size = 0
-    modified_time = 0.0
-    file_count = 0
-    for file_path in files:
-        try:
-            file_stat = file_path.stat()
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            logger.warning(f"读取缓存文件信息失败: {file_path}, error={exc}")
-            continue
-
-        file_count += 1
-        total_size += file_stat.st_size
-        modified_time = max(modified_time, file_stat.st_mtime)
-    return file_count, total_size, modified_time
-
-
 def _accumulate_walk_file(file_path: Path) -> tuple[int, int, float]:
     try:
         file_stat = file_path.stat()
@@ -838,13 +819,8 @@ def _resolve_log_directory(relative_path: str) -> Path:
     return target_path
 
 
-def _get_directory_size(directory: Path) -> tuple[int, int]:
-    file_count, total_size, _ = _get_path_summary(directory)
-    return file_count, total_size
-
-
 def _get_image_record_count(image_type: ImageType) -> int:
-    with get_db_session() as session:
+    with get_db_session(auto_commit=False) as session:
         statement = select(func.count()).select_from(Images).where(col(Images.image_type) == image_type)
         return int(session.exec(statement).one())
 
@@ -856,10 +832,10 @@ def _build_directory_stats(
     image_type: ImageType | None = None,
     extra_paths: tuple[Path, ...] = (),
 ) -> CacheDirectoryStats:
-    file_count, total_size = _get_directory_size(path)
+    file_count, total_size, _ = _get_path_summary(path)
     exists = path.exists()
     for extra_path in extra_paths:
-        extra_file_count, extra_total_size = _get_directory_size(extra_path)
+        extra_file_count, extra_total_size, _ = _get_path_summary(extra_path)
         file_count += extra_file_count
         total_size += extra_total_size
         exists = exists or extra_path.exists()
@@ -945,11 +921,10 @@ def _get_dbstat_table_sizes(connection, table_names: list[str]) -> dict[str, int
     return table_sizes
 
 
-def _estimate_table_data_size(connection, table_name: str, rows: int) -> int:
+def _estimate_table_data_size(connection, inspector, table_name: str, rows: int) -> int:
     if rows <= 0:
         return 0
 
-    inspector = inspect(engine)
     columns = inspector.get_columns(table_name)
     if not columns:
         return 0
@@ -982,7 +957,7 @@ def _get_database_table_stats() -> list[DatabaseTableStats]:
             rows = connection.execute(text(f"SELECT COUNT(*) FROM {quoted_table_name}")).scalar_one()
             row_count = int(rows)
             if dbstat_sizes is None:
-                size = _estimate_table_data_size(connection, table_name, row_count)
+                size = _estimate_table_data_size(connection, inspector, table_name, row_count)
                 size_source: Literal["dbstat", "estimated"] = "estimated"
             else:
                 size = dbstat_sizes.get(table_name, 0)
@@ -1566,16 +1541,13 @@ async def restart_maibot():
     请求重启当前进程，配置更改将在重启后生效。
     注意：此操作会使麦麦暂时离线。
     """
-    try:
-        # 记录重启操作
-        logger.info("WebUI 触发重启操作")
+    # 记录重启操作
+    logger.info("WebUI 触发重启操作")
 
-        schedule_restart()
+    schedule_restart()
 
-        # 立即返回成功响应
-        return RestartResponse(success=True, message="麦麦正在重启中...")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"重启失败: {str(e)}") from e
+    # 立即返回成功响应
+    return RestartResponse(success=True, message="麦麦正在重启中...")
 
 
 @router.get("/status", response_model=StatusResponse)
@@ -1585,58 +1557,52 @@ def get_maibot_status():
 
     返回麦麦的运行状态、运行时长和版本信息。
     """
-    try:
-        uptime = time.time() - _start_time
+    uptime = time.time() - _start_time
 
-        # 尝试获取版本信息（需要根据实际情况调整）
-        version = MMC_VERSION  # 可以从配置或常量中读取
+    # 尝试获取版本信息（需要根据实际情况调整）
+    version = MMC_VERSION  # 可以从配置或常量中读取
 
-        return StatusResponse(
-            running=True, uptime=uptime, version=version, start_time=datetime.fromtimestamp(_start_time).isoformat()
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取状态失败: {str(e)}") from e
+    return StatusResponse(
+        running=True, uptime=uptime, version=version, start_time=datetime.fromtimestamp(_start_time).isoformat()
+    )
+
+
+def _load_update_notice(force: bool):
+    notice = get_pending_update_notice("webui", current_version=MMC_VERSION)
+    if notice is None and force:
+        notice = build_debug_update_notice(MMC_VERSION)
+    return notice
 
 
 @router.get("/update-notice", response_model=UpdateNoticeResponse)
 async def get_update_notice(force: bool = False) -> UpdateNoticeResponse:
     """获取当前 WebUI 是否需要弹出更新公告。"""
 
-    try:
-        notice = get_pending_update_notice("webui", current_version=MMC_VERSION)
-        if notice is None and force:
-            notice = build_debug_update_notice(MMC_VERSION)
-        if notice is None:
-            return UpdateNoticeResponse(pending=False, current_version=MMC_VERSION)
-        incompatible_plugins = await collect_update_incompatible_plugins(
-            notice.from_version,
-            notice.current_version,
-        )
-        return UpdateNoticeResponse(
-            pending=True,
-            current_version=notice.current_version,
-            from_version=notice.from_version,
-            versions=notice.versions,
-            content=notice.content,
-            incompatible_plugins=[
-                IncompatiblePluginNoticeResponse(**asdict(plugin)) for plugin in incompatible_plugins
-            ],
-        )
-    except Exception as e:
-        logger.exception(f"获取更新公告失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取更新公告失败: {str(e)}") from e
+    notice = await asyncio.to_thread(_load_update_notice, force)
+    if notice is None:
+        return UpdateNoticeResponse(pending=False, current_version=MMC_VERSION)
+    incompatible_plugins = await collect_update_incompatible_plugins(
+        notice.from_version,
+        notice.current_version,
+    )
+    return UpdateNoticeResponse(
+        pending=True,
+        current_version=notice.current_version,
+        from_version=notice.from_version,
+        versions=notice.versions,
+        content=notice.content,
+        incompatible_plugins=[
+            IncompatiblePluginNoticeResponse(**asdict(plugin)) for plugin in incompatible_plugins
+        ],
+    )
 
 
 @router.post("/update-notice/ack", response_model=UpdateNoticeAckResponse)
 def ack_update_notice() -> UpdateNoticeAckResponse:
     """确认当前版本的 WebUI 更新公告已展示。"""
 
-    try:
-        mark_update_notice_seen("webui", current_version=MMC_VERSION)
-        return UpdateNoticeAckResponse(success=True, message="更新公告已确认", version=MMC_VERSION)
-    except Exception as e:
-        logger.exception(f"确认更新公告失败: {e}")
-        raise HTTPException(status_code=500, detail=f"确认更新公告失败: {str(e)}") from e
+    mark_update_notice_seen("webui", current_version=MMC_VERSION)
+    return UpdateNoticeAckResponse(success=True, message="更新公告已确认", version=MMC_VERSION)
 
 
 @router.get("/update-history", response_model=UpdateHistoryResponse)
@@ -1648,106 +1614,77 @@ def get_update_history(
 ) -> UpdateHistoryResponse:
     """按需读取历史版本更新记录。"""
 
-    try:
-        entries = get_changelog_history(
-            MMC_VERSION,
-            limit=limit + 1,
-            offset=offset,
-            before_version=before_version,
-            section_heading=section,
-        )
-        visible_entries = entries[:limit]
-        return UpdateHistoryResponse(
-            entries=[
-                UpdateHistoryEntryResponse(
-                    version=entry.version,
-                    title=entry.title,
-                    content=entry.markdown,
-                )
-                for entry in visible_entries
-            ],
-            next_offset=offset + len(visible_entries),
-            has_more=len(entries) > limit,
-        )
-    except Exception as e:
-        logger.exception(f"获取历史更新记录失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取历史更新记录失败: {str(e)}") from e
+    entries = get_changelog_history(
+        MMC_VERSION,
+        limit=limit + 1,
+        offset=offset,
+        before_version=before_version,
+        section_heading=section,
+    )
+    visible_entries = entries[:limit]
+    return UpdateHistoryResponse(
+        entries=[
+            UpdateHistoryEntryResponse(
+                version=entry.version,
+                title=entry.title,
+                content=entry.markdown,
+            )
+            for entry in visible_entries
+        ],
+        next_offset=offset + len(visible_entries),
+        has_more=len(entries) > limit,
+    )
 
 
 @router.get("/local-cache", response_model=LocalCacheStatsResponse)
-async def get_local_cache_stats():
+def get_local_cache_stats() -> LocalCacheStatsResponse:
     """获取本地存储概览，数据库表详情会按需单独加载以加快首屏速度。"""
-    try:
-        cached_response = _get_cached_local_cache_stats_response()
-        if cached_response is not None:
-            return cached_response
+    cached_response = _get_cached_local_cache_stats_response()
+    if cached_response is not None:
+        return cached_response
 
-        response = await asyncio.to_thread(_build_local_cache_stats_response)
-        return _store_local_cache_stats_response(response)
-    except Exception as e:
-        logger.exception(f"获取本地缓存统计失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取本地缓存统计失败: {str(e)}") from e
+    response = _build_local_cache_stats_response()
+    return _store_local_cache_stats_response(response)
 
 
 @router.get("/local-cache/database", response_model=DatabaseStorageStats)
-async def get_local_cache_database_stats() -> DatabaseStorageStats:
+def get_local_cache_database_stats() -> DatabaseStorageStats:
     """获取数据库文件、分页空闲空间和表级存储详情。"""
-    try:
-        cached_response = _get_cached_database_stats_response()
-        if cached_response is not None:
-            return cached_response
+    cached_response = _get_cached_database_stats_response()
+    if cached_response is not None:
+        return cached_response
 
-        response = await asyncio.to_thread(_build_database_stats, True)
-        return _store_database_stats_response(response)
-    except Exception as e:
-        logger.exception(f"获取数据库存储统计失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取数据库存储统计失败: {str(e)}") from e
+    response = _build_database_stats(True)
+    return _store_database_stats_response(response)
 
 
 @router.post("/local-cache/database/vacuum", response_model=LocalCacheDatabaseVacuumResponse)
-async def vacuum_local_cache_database() -> LocalCacheDatabaseVacuumResponse:
+def vacuum_local_cache_database() -> LocalCacheDatabaseVacuumResponse:
     """执行 SQLite VACUUM，释放删除记录后留下的空闲页。"""
-    try:
-        response = await asyncio.to_thread(_vacuum_database_response)
-        _invalidate_local_cache_stats_cache()
-        return response
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"数据库 VACUUM 失败: {e}")
-        raise HTTPException(status_code=500, detail=f"数据库 VACUUM 失败: {str(e)}") from e
+    response = _vacuum_database_response()
+    _invalidate_local_cache_stats_cache()
+    return response
 
 
 @router.get("/local-cache/data-entries", response_model=LocalCacheDataEntriesResponse)
-async def list_local_cache_data_entries(
+def list_local_cache_data_entries(
     relative_path: Annotated[str, Query(description="相对于 data 目录的文件夹路径")] = "",
 ) -> LocalCacheDataEntriesResponse:
     """浏览 data 目录下的文件和文件夹，按需统计当前层级。"""
-    try:
-        return await asyncio.to_thread(_build_data_entries_response, relative_path)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"获取 data 目录条目失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取 data 目录条目失败: {str(e)}") from e
+    return _build_data_entries_response(relative_path)
 
 
 @router.delete("/local-cache/data-entries", response_model=LocalCacheCleanupResponse)
-async def delete_local_cache_data_entry(request: LocalCacheDataEntryDeleteRequest) -> LocalCacheCleanupResponse:
+def delete_local_cache_data_entry(request: LocalCacheDataEntryDeleteRequest) -> LocalCacheCleanupResponse:
     """删除 data 目录中的非受保护文件或文件夹。"""
     try:
-        return await asyncio.to_thread(_delete_data_entry_response, request)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"删除 data 目录条目失败: {e}")
-        raise HTTPException(status_code=500, detail=f"删除 data 目录条目失败: {str(e)}") from e
+        return _delete_data_entry_response(request)
     finally:
         _invalidate_local_cache_stats_cache()
 
 
 @router.get("/local-cache/images", response_model=LocalCacheImageListResponse)
-async def list_local_cache_images(
+def list_local_cache_images(
     target: Annotated[CacheImageTarget, Query(description="缓存类型：images 或 emoji")],
     page: Annotated[int, Query(ge=1, description="页码")] = 1,
     page_size: Annotated[int, Query(ge=1, le=200, description="每页数量")] = 40,
@@ -1755,20 +1692,13 @@ async def list_local_cache_images(
     end_date: Annotated[str | None, Query(description="结束日期，格式 YYYY-MM-DD")] = None,
 ) -> LocalCacheImageListResponse:
     """分页列出 images 或 emoji 本地缓存中的图片文件。"""
-    try:
-        return await asyncio.to_thread(
-            _build_local_cache_image_list_response,
-            target,
-            page,
-            page_size,
-            start_date,
-            end_date,
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"获取本地缓存图片列表失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取本地缓存图片列表失败: {str(e)}") from e
+    return _build_local_cache_image_list_response(
+        target,
+        page,
+        page_size,
+        start_date,
+        end_date,
+    )
 
 
 @router.get("/local-cache/images/preview", response_model=None)
@@ -1796,53 +1726,34 @@ def get_maisaka_monitor_media(media_kind: MonitorMediaKind, media_hash: str) -> 
 
 
 @router.delete("/local-cache/images", response_model=LocalCacheCleanupResponse)
-async def delete_local_cache_image(request: LocalCacheImageDeleteRequest) -> LocalCacheCleanupResponse:
+def delete_local_cache_image(request: LocalCacheImageDeleteRequest) -> LocalCacheCleanupResponse:
     """删除 images 或 emoji 缓存中的单个图片文件。"""
     try:
-        return await asyncio.to_thread(_delete_local_cache_image_response, request)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"删除本地缓存图片失败: {e}")
-        raise HTTPException(status_code=500, detail=f"删除本地缓存图片失败: {str(e)}") from e
+        return _delete_local_cache_image_response(request)
     finally:
         _invalidate_local_cache_stats_cache()
 
 
 @router.delete("/local-cache/images/bulk", response_model=LocalCacheCleanupResponse)
-async def delete_local_cache_images_bulk(request: LocalCacheImageBulkDeleteRequest) -> LocalCacheCleanupResponse:
+def delete_local_cache_images_bulk(request: LocalCacheImageBulkDeleteRequest) -> LocalCacheCleanupResponse:
     """按日期范围批量删除 images 或 emoji 缓存。"""
     try:
-        return await asyncio.to_thread(_delete_local_cache_images_bulk_response, request)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"批量删除本地缓存图片失败: {e}")
-        raise HTTPException(status_code=500, detail=f"批量删除本地缓存图片失败: {str(e)}") from e
+        return _delete_local_cache_images_bulk_response(request)
     finally:
         _invalidate_local_cache_stats_cache()
 
 
 @router.get("/local-cache/log-directories", response_model=LocalCacheLogDirectoryListResponse)
-async def list_local_cache_log_directories() -> LocalCacheLogDirectoryListResponse:
+def list_local_cache_log_directories() -> LocalCacheLogDirectoryListResponse:
     """列出 logs 目录下可分别清理的日志目录。"""
-    try:
-        return await asyncio.to_thread(_build_local_cache_log_directory_list_response)
-    except Exception as e:
-        logger.exception(f"获取日志目录列表失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取日志目录列表失败: {str(e)}") from e
+    return _build_local_cache_log_directory_list_response()
 
 
 @router.delete("/local-cache/log-directories", response_model=LocalCacheCleanupResponse)
-async def delete_local_cache_log_directory(request: LocalCacheLogDirectoryDeleteRequest) -> LocalCacheCleanupResponse:
+def delete_local_cache_log_directory(request: LocalCacheLogDirectoryDeleteRequest) -> LocalCacheCleanupResponse:
     """清理 logs 下的指定目录，空路径仅清理 logs 根目录下的文件。"""
     try:
-        return await asyncio.to_thread(_delete_local_cache_log_directory_response, request)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"清理日志目录失败: {e}")
-        raise HTTPException(status_code=500, detail=f"清理日志目录失败: {str(e)}") from e
+        return _delete_local_cache_log_directory_response(request)
     finally:
         _invalidate_local_cache_stats_cache()
 
@@ -1852,30 +1763,19 @@ def preview_local_cache_database_cleanup(
     request: DatabaseCleanupPreviewRequest,
 ) -> DatabaseCleanupPreviewResponse:
     """预览所选数据库表在当前清理条件下将删除的记录数。"""
-    try:
-        total_records, per_table = _count_database_cleanup_records(
-            list(request.tables),
-            request.database_mode,
-            request.older_than_days,
-        )
-        return DatabaseCleanupPreviewResponse(total_records=total_records, per_table=per_table)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"预览数据库清理失败: {e}")
-        raise HTTPException(status_code=500, detail=f"预览数据库清理失败: {str(e)}") from e
+    total_records, per_table = _count_database_cleanup_records(
+        list(request.tables),
+        request.database_mode,
+        request.older_than_days,
+    )
+    return DatabaseCleanupPreviewResponse(total_records=total_records, per_table=per_table)
 
 
 @router.post("/local-cache/cleanup", response_model=LocalCacheCleanupResponse)
-async def cleanup_local_cache(request: LocalCacheCleanupRequest):
+def cleanup_local_cache(request: LocalCacheCleanupRequest) -> LocalCacheCleanupResponse:
     """清理指定的本地缓存区域。"""
     try:
-        return await asyncio.to_thread(_cleanup_local_cache_response, request)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"清理本地缓存失败: {e}")
-        raise HTTPException(status_code=500, detail=f"清理本地缓存失败: {str(e)}") from e
+        return _cleanup_local_cache_response(request)
     finally:
         _invalidate_local_cache_stats_cache()
 

@@ -297,7 +297,7 @@ def test_jargon_learning_merge_split_and_departure_preserve_progress(store, monk
     monkeypatch.setattr(api, "get_db_session", service.get_db_session)
     monkeypatch.setattr(api, "list_groups", service.list_groups)
     monkeypatch.setattr(jargon_context_matcher, "get_db_session", service.get_db_session)
-    monkeypatch.setattr(api, "require_existing_session_id", lambda value: value)
+    monkeypatch.setattr(api, "require_known_chat_id", lambda value, _manager: value)
     with Session(engine) as session:
         for chat in ["A", "B", "C"]:
             session.add(ChatSession(session_id=chat, platform="qq", group_id=chat, user_id=None))
@@ -851,3 +851,88 @@ def test_disable_global_preserves_previous_owners_without_learning_records(store
             "SELECT content,scope_id FROM jargons WHERE scope_kind='chat' AND archived=0"
         )
         assert set(active) == {("人工词", "A"), ("人工词", "B"), ("新词", "C")}
+
+
+def test_expression_list_filters_by_group_id(store, monkeypatch):
+    from datetime import datetime
+
+    from sqlmodel import SQLModel
+
+    from src.common.database.database_model import Expression
+    from src.webui.routers import expression as expression_api
+
+    _, engine = store
+    SQLModel.metadata.tables["expressions"].create(engine, checkfirst=True)
+    SQLModel.metadata.tables["mai_messages"].create(engine, checkfirst=True)
+    monkeypatch.setattr(expression_api, "get_db_session", service.get_db_session)
+    monkeypatch.setattr(expression_api, "list_groups", service.list_groups)
+    monkeypatch.setattr(expression_api, "resolved_members", service.resolved_members)
+    monkeypatch.setattr(expression_api, "get_configured_platform_accounts", lambda: {("qq", "bot1")})
+
+    now = datetime(2026, 1, 1, 12, 0, 0)
+    with Session(engine) as session:
+        for sid in ("A", "B", "C"):
+            session.add(ChatSession(session_id=sid, platform="qq", account_id="bot1", group_id=sid, user_id=None))
+            session.add(
+                Expression(
+                    situation=f"sit-{sid}",
+                    style=f"style-{sid}",
+                    content_list="[]",
+                    session_id=sid,
+                    last_active_time=now,
+                    create_time=now,
+                )
+            )
+        session.commit()
+
+    ab_group = service.save_group(group("AB表达组", ["A", "B"], {"expression": True}))
+    global_group = service.save_group(
+        service.GroupInput(
+            name="全局表达组",
+            color="#39845A",
+            capabilities={"expression": True},
+            rules=[service.MemberRule(platform="*", item_id="*", rule_type="all")],
+        )
+    )
+
+    ab_res = expression_api.get_expression_list(
+        page=1,
+        page_size=20,
+        search=None,
+        chat_id=None,
+        chat_ids=None,
+        group_id=ab_group["id"],
+        review_filter="all",
+        sort_by="time",
+        include_legacy=False,
+    )
+    assert {item.chat_id for item in ab_res.data} == {"A", "B"}
+    assert ab_res.total == 2
+
+    all_res = expression_api.get_expression_list(
+        page=1,
+        page_size=20,
+        search=None,
+        chat_id=None,
+        chat_ids=None,
+        group_id=global_group["id"],
+        review_filter="all",
+        sort_by="time",
+        include_legacy=False,
+    )
+    assert {item.chat_id for item in all_res.data} == {"A", "B", "C"}
+    assert all_res.total == 3
+
+    with pytest.raises(expression_api.HTTPException) as missing:
+        expression_api.get_expression_list(
+            page=1,
+            page_size=20,
+            search=None,
+            chat_id=None,
+            chat_ids=None,
+            group_id="non-existent-group",
+            review_filter="all",
+            sort_by="time",
+            include_legacy=False,
+        )
+    assert missing.value.status_code == 404

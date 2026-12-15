@@ -833,20 +833,6 @@ async def _test_provider_connection(
     return result
 
 
-@router.get("/test-connection")
-async def test_provider_connection(
-    base_url: str = Query(..., description="提供商的基础 URL"),
-    api_key: Optional[str] = Query(None, description="API Key（可选，用于验证 Key 有效性）"),
-    client_type: str = Query("openai", description="客户端类型"),
-):
-    """测试指定厂商地址，支持本机与内网服务。"""
-    return await _test_provider_connection(
-        base_url=base_url,
-        api_key=api_key,
-        client_type=client_type,
-    )
-
-
 @router.post("/test-connection-by-name")
 async def test_provider_connection_by_name(
     provider_name: str = Query(..., description="提供商名称"),

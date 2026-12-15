@@ -4,7 +4,7 @@ from functools import lru_cache
 from html import unescape
 from pathlib import Path
 from stat import S_ISDIR
-from typing import Any, Dict, List, Optional, Set, Tuple, cast
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import uuid4
 import asyncio
@@ -20,7 +20,6 @@ import time
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func
 from sqlmodel import Session, col, select
 
 from src.common.paths import get_instance_root
@@ -48,6 +47,11 @@ from src.services.llm_service import generate as generate_llm_response
 from src.services.bot_account_service import get_all_bot_account_pairs
 from src.services.service_task_resolver import get_available_models
 from src.webui.routers.avatar import build_webui_avatar_url
+from src.webui.services.chat_display_resolver import (
+    batch_latest_message_display_names,
+    latest_message_display_name,
+    session_display_name,
+)
 
 logger = get_logger("reasoning_process")
 router = APIRouter(prefix="/reasoning-process", tags=["reasoning-process"])
@@ -715,80 +719,6 @@ def _select_current_account_session(
     return None, False
 
 
-def _get_chat_name_from_latest_message(session_id: str, db_session: Session) -> str | None:
-    statement = (
-        select(Messages).where(col(Messages.session_id) == session_id).order_by(col(Messages.timestamp).desc()).limit(1)
-    )
-    message = db_session.exec(statement).first()
-    if not message:
-        return None
-    if message.group_id:
-        return message.group_name or f"群聊{message.group_id}"
-
-    private_name = message.user_cardname or message.user_nickname or (f"用户{message.user_id}" if message.user_id else None)
-    return f"{private_name}的私聊" if private_name else None
-
-
-def _get_chat_name_from_session_record(chat_session: Any | ChatSession) -> str:
-    if chat_session.group_id:
-        return chat_session.group_name or f"群聊{chat_session.group_id}"
-    if chat_session.user_id:
-        private_name = chat_session.user_cardname or chat_session.user_nickname or f"用户{chat_session.user_id}"
-        return f"{private_name}的私聊"
-    return chat_session.session_id
-
-
-def _batch_chat_names_from_latest_messages(
-    session_ids: List[str],
-    db_session: Session,
-) -> Dict[str, str]:
-    unique_ids = list(dict.fromkeys(sid for sid in session_ids if sid))
-    if not unique_ids:
-        return {}
-
-    latest_subquery = (
-        select(
-            col(Messages.session_id),
-            func.max(col(Messages.timestamp)).label("latest_timestamp"),
-        )
-        .where(col(Messages.session_id).in_(unique_ids))
-        .group_by(col(Messages.session_id))
-        .subquery()
-    )
-    statement = (
-        cast(Any, select)(
-            col(Messages.session_id),
-            col(Messages.group_id),
-            col(Messages.group_name),
-            col(Messages.user_id),
-            col(Messages.user_nickname),
-            col(Messages.user_cardname),
-        )
-        .join(
-            latest_subquery,
-            and_(
-                col(Messages.session_id) == latest_subquery.c.session_id,
-                col(Messages.timestamp) == latest_subquery.c.latest_timestamp,
-            ),
-        )
-        .order_by(col(Messages.session_id).asc(), col(Messages.id).desc())
-    )
-    resolved: Dict[str, str] = {}
-    for row in db_session.exec(statement).all():
-        sid = str(row.session_id or "").strip()
-        if not sid or sid in resolved:
-            continue
-        if row.group_id:
-            resolved[sid] = row.group_name or f"群聊{row.group_id}"
-        else:
-            private_name = row.user_cardname or row.user_nickname or (
-                f"用户{row.user_id}" if row.user_id else None
-            )
-            if private_name:
-                resolved[sid] = f"{private_name}的私聊"
-    return resolved
-
-
 def _get_chat_display_name(
     chat_session: Any,
     db_session: Session,
@@ -797,12 +727,12 @@ def _get_chat_display_name(
     chat_manager = _get_chat_manager()
     if name := chat_manager.get_session_name(chat_session.session_id):
         return name
-    session_record_name = _get_chat_name_from_session_record(chat_session)
+    session_record_name = session_display_name(chat_session)
     if session_record_name != chat_session.session_id:
         return session_record_name
     if latest_names is not None:
         return latest_names.get(chat_session.session_id, session_record_name)
-    if name := _get_chat_name_from_latest_message(chat_session.session_id, db_session):
+    if name := latest_message_display_name(chat_session.session_id, db_session):
         return name
     return session_record_name
 
@@ -1870,9 +1800,9 @@ def _list_session_infos(stage: str, session_names: list[str] | None = None) -> l
             if matched_session is None:
                 continue
             sid = matched_session.session_id
-            if not chat_manager.get_session_name(sid) and _get_chat_name_from_session_record(matched_session) == sid:
+            if not chat_manager.get_session_name(sid) and session_display_name(matched_session) == sid:
                 fallback_session_ids.append(sid)
-        latest_names = _batch_chat_names_from_latest_messages(fallback_session_ids, db_session)
+        latest_names = batch_latest_message_display_names(fallback_session_ids, db_session)
         return [
             _resolve_reasoning_session_info(
                 name,
@@ -2076,17 +2006,6 @@ def _hydrate_prompt_file_record(
     return ReasoningPromptFile(**hydrated_record)
 
 
-@lru_cache(maxsize=16384)
-def _cached_replyer_prompt_file_record(
-    root: str,
-    record_fields: Tuple[Tuple[str, Any], ...],
-    file_versions: Tuple[Tuple[str, int, int, int, int], ...],
-    include_previews: bool,
-) -> ReasoningPromptFile:
-    """只缓存列表摘要，不保留完整请求；root 和文件版本用于隔离实例及失效旧摘要。"""
-    return _hydrate_prompt_file_record(dict(record_fields), include_previews=include_previews)
-
-
 def _prompt_file_versions(paths: List[str]) -> Tuple[Tuple[str, int, int, int, int], ...]:
     # 不能只看目录时间或总大小：原地改写、补齐 txt/html 元数据、追加事件都可能改变去重结果。
     paths = paths + [Path(path).with_suffix(".events.jsonl").as_posix() for path in paths if path.endswith(".json")]
@@ -2144,17 +2063,6 @@ def _record_version_paths(record: Dict[str, Any]) -> List[str]:
     return paths
 
 
-def _hydrate_replyer_prompt_file_record(
-    record: Dict[str, Any], *, include_previews: bool,
-) -> ReasoningPromptFile:
-    return _cached_replyer_prompt_file_record(
-        str(PROMPT_LOG_ROOT),
-        _freeze_record_fields(record),
-        _prompt_file_versions(_record_version_paths(record)),
-        include_previews,
-    )
-
-
 def _hydrate_cached_stage_prompt_file_record(
     record: Dict[str, Any],
     *,
@@ -2180,8 +2088,11 @@ def _prompt_file_for_record(
     include_output_preview: bool = False,
 ) -> ReasoningPromptFile:
     if record.get("stage") in NORMAL_REPLY_STAGES:
-        return _hydrate_replyer_prompt_file_record(
-            record, include_previews=include_previews or include_output_preview,
+        return _hydrate_cached_stage_prompt_file_record(
+            record,
+            include_previews=include_previews or include_output_preview,
+            include_action_preview=False,
+            include_output_preview=False,
         )
     return _hydrate_cached_stage_prompt_file_record(
         record,
@@ -2443,13 +2354,12 @@ def _find_tool_call_record_stem(session_dir: Path, source_timestamp: int, pendin
     return found
 
 
-@router.get("/tool-call-records", response_model=ReasoningToolCallRecordsResponse)
 def find_reasoning_tool_call_records(
-    session: str = Query(..., min_length=1),
-    source_stage: str = Query("planner"),
-    source_stem: str = Query(..., min_length=1),
-    call_id: tuple[str, ...] = Query(()),
-):
+    session: str,
+    source_stage: str = "planner",
+    source_stem: str = "",
+    call_id: tuple[str, ...] = (),
+) -> ReasoningToolCallRecordsResponse:
     """查找一次请求输出的工具调用里，哪些工具（如 reply）留有自己的推理过程记录。"""
 
     if not _is_safe_name(session):
@@ -2506,13 +2416,12 @@ def _find_tool_call_source_stem(session_dir: Path, tool_timestamp: int, call_id:
     return None
 
 
-@router.get("/tool-call-source", response_model=ReasoningToolCallSourceResponse)
 def find_reasoning_tool_call_source(
-    session: str = Query(..., min_length=1),
-    stage: str = Query(..., min_length=1),
-    stem: str = Query(..., min_length=1),
-    call_id: str = Query(..., min_length=1),
-):
+    session: str,
+    stage: str,
+    stem: str,
+    call_id: str,
+) -> ReasoningToolCallSourceResponse:
     """从工具自己的推理记录（如回复器）反查发起这次调用的推理记录（通常是规划器）。"""
 
     if not _is_safe_name(session):
@@ -2568,8 +2477,7 @@ def _tool_call_source(
     return None
 
 
-@router.get("/related-records", response_model=ReasoningToolCallRecordsResponse)
-def list_related_reasoning_records(session: str, stage: str, stem: str):
+def list_related_reasoning_records(session: str, stage: str, stem: str) -> ReasoningToolCallRecordsResponse:
     """读取同轮次的小型关联索引；旧记录沿用精确的工具调用关联，不按时间猜配。"""
     if not _is_safe_name(session) or not _is_safe_name(stage) or not stem.isdigit():
         raise HTTPException(status_code=400, detail="推理记录标识不合法")

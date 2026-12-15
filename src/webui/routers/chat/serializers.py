@@ -19,8 +19,11 @@ from src.common.data_models.message_component_data_model import (
     TextComponent,
     VoiceComponent,
 )
+from src.common.logger import get_logger
 from src.common.utils.audio_format import detect_audio_format
 from src.common.utils.image_path import resolve_stored_image_path
+
+logger = get_logger("webui.chat")
 
 
 def serialize_message_sequence(message_sequence: MessageSequence) -> List[Dict[str, Any]]:
@@ -177,26 +180,27 @@ def _load_cached_binary_data(
     if not normalized_hash or not image_type_name:
         return b"", default_mime_type
 
+    from sqlmodel import select
+
+    from src.common.database.database import get_db_session
+    from src.common.database.database_model import Images, ImageType
+
+    image_type = ImageType[image_type_name]
+    with get_db_session(auto_commit=False) as db:
+        statement = select(Images).filter_by(image_hash=normalized_hash, image_type=image_type).limit(1)
+        image_record = db.exec(statement).first()
+    if image_record is None or image_record.no_file_flag:
+        return b"", default_mime_type
+
+    image_path = resolve_stored_image_path(image_record.full_path)
+    if not image_path.is_file():
+        return b"", default_mime_type
+
+    guessed_mime_type = mimetypes.guess_type(str(image_path))[0] or default_mime_type
     try:
-        from sqlmodel import select
-
-        from src.common.database.database import get_db_session
-        from src.common.database.database_model import Images, ImageType
-
-        image_type = ImageType[image_type_name]
-        with get_db_session(auto_commit=False) as db:
-            statement = select(Images).filter_by(image_hash=normalized_hash, image_type=image_type).limit(1)
-            image_record = db.exec(statement).first()
-        if image_record is None or image_record.no_file_flag:
-            return b"", default_mime_type
-
-        image_path = resolve_stored_image_path(image_record.full_path)
-        if not image_path.is_file():
-            return b"", default_mime_type
-
-        guessed_mime_type = mimetypes.guess_type(str(image_path))[0] or default_mime_type
         return image_path.read_bytes(), guessed_mime_type
-    except Exception:
+    except OSError as exc:
+        logger.warning(f"读取图片缓存文件失败: {image_path}, error={exc}")
         return b"", default_mime_type
 
 

@@ -17,11 +17,6 @@ from src.plugin_runtime.runner.manifest_validator import is_reserved_plugin_dire
 
 logger = get_logger("webui.plugin_routes")
 
-PLUGIN_CHANGELOG_FILENAMES = ("CHANGELOG.md", "Changelog.md", "changelog.md", "CHANGELOG.MD")
-PLUGIN_README_FILENAMES = ("README.md", "Readme.md", "readme.md", "README.MD")
-MAX_PLUGIN_CHANGELOG_CHARS = 500000
-MAX_PLUGIN_README_CHARS = 500000
-
 
 def validate_safe_path(user_path: str, base_path: Path) -> Path:
     base_resolved = base_path.resolve()
@@ -98,10 +93,6 @@ def validate_plugin_id(plugin_id: str) -> str:
         logger.warning(f"非法插件 ID: {plugin_id}")
         raise HTTPException(status_code=400, detail="插件 ID 不能以点开头或结尾")
 
-    if plugin_id in {".", ".."}:
-        logger.warning(f"非法插件 ID: {plugin_id}")
-        raise HTTPException(status_code=400, detail="插件 ID 不能为特殊目录名")
-
     return plugin_id
 
 
@@ -161,26 +152,6 @@ def normalize_dotted_keys(obj: Dict[str, Any]) -> Dict[str, Any]:
             current[last_part] = normalized_value
 
     return result
-
-
-def coerce_types(schema_part: Dict[str, Any], config_part: Dict[str, Any]) -> None:
-    for key, schema_val in schema_part.items():
-        if key not in config_part:
-            continue
-        value = config_part[key]
-        if isinstance(schema_val, dict) and isinstance(value, dict):
-            coerce_types(schema_val, value)
-
-
-def find_plugin_instance(plugin_id: str) -> Optional[Any]:
-    from src.plugin_runtime.integration import get_plugin_runtime_manager
-
-    manager = get_plugin_runtime_manager()
-    for supervisor in manager.supervisors:
-        registered = supervisor._registered_plugins.get(plugin_id)
-        if registered is not None:
-            return registered
-    return None
 
 
 def get_plugins_dir() -> Path:

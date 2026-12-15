@@ -27,7 +27,7 @@ from src.common.logger import get_logger
 from src.person_info.person_info import resolve_person_id_for_memory
 from src.services.memory_flow_service import memory_automation_service
 from src.services.memory_service import MemorySearchResult, memory_service
-from src.webui.services.chat_display_resolver import batch_latest_message_identities
+from src.webui.services.chat_display_resolver import batch_latest_message_identities, session_display_name
 
 
 router = APIRouter(prefix="/memory", tags=["memory"])
@@ -385,45 +385,11 @@ def _unwrap_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
     return dict(raw)
 
 
-def _get_chat_name_from_latest_message(message: Optional[dict[str, Any]]) -> Optional[str]:
-    if not message:
-        return None
-    group_id = str(message.get("group_id") or "").strip()
-    if group_id:
-        return str(message.get("group_name") or "").strip() or f"群聊{group_id}"
-    user_id = str(message.get("user_id") or "").strip()
-    private_name = str(
-        message.get("user_cardname") or message.get("user_nickname") or (f"用户{user_id}" if user_id else "")
-    ).strip()
-    return f"{private_name}的私聊" if private_name else None
-
-
 def _get_chat_name(chat_session: _ChatNameSource, latest_messages: dict[str, dict[str, Any]]) -> str:
     chat_id = str(chat_session.session_id or "").strip()
     if name := _chat_manager.get_session_name(chat_id):
         return name
-
-    latest_message = latest_messages.get(chat_id)
-    if chat_session.group_id:
-        # 群聊会话只接受带群聊身份的消息名称，避免缺少群信息的发送侧消息被显示成私聊。
-        if latest_message and str(latest_message.get("group_id") or "").strip():
-            if name := _get_chat_name_from_latest_message(latest_message):
-                return name
-        if chat_session.group_name:
-            return chat_session.group_name
-        return f"群聊{chat_session.group_id}"
-
-    if latest_message and not str(latest_message.get("group_id") or "").strip():
-        if name := _get_chat_name_from_latest_message(latest_message):
-            return name
-    private_name = chat_session.user_cardname or chat_session.user_nickname or (
-        f"用户{chat_session.user_id}" if chat_session.user_id else ""
-    )
-    return f"{private_name}的私聊" if private_name else chat_id
-
-
-def _prefetch_latest_messages_by_session(db_session: Any, session_ids: List[str]) -> Dict[str, Dict[str, Any]]:
-    return batch_latest_message_identities(session_ids, db_session)
+    return session_display_name(chat_session, latest_identity=latest_messages.get(chat_id))
 
 
 async def _validate_import_chat_id(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -437,15 +403,11 @@ async def _validate_import_chat_id(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not chat_id:
         normalized.pop("chat_id", None)
         return normalized
-    chat_session = await asyncio.to_thread(_find_real_chat_session, chat_id)
+    chat_session = await asyncio.to_thread(_chat_manager.get_existing_session_by_session_id, chat_id)
     if chat_session is None:
         raise HTTPException(status_code=400, detail=f"聊天流不存在: {chat_id}")
     normalized["chat_id"] = chat_session.session_id
     return normalized
-
-
-def _find_real_chat_session(chat_id: str) -> Optional[_ChatNameSource]:
-    return _chat_manager.get_existing_session_by_session_id(chat_id)
 
 
 def _normalize_chat_lookup_token(value: Any) -> str:
@@ -531,7 +493,7 @@ def _resolve_memory_correction_chat_id(chat_id: str) -> str:
     raw_chat_id = str(chat_id or "").strip()
     if not raw_chat_id:
         return ""
-    real_chat_session = _find_real_chat_session(raw_chat_id)
+    real_chat_session = _chat_manager.get_existing_session_by_session_id(raw_chat_id)
     if real_chat_session is not None:
         return str(real_chat_session.session_id or raw_chat_id).strip()
 
@@ -549,7 +511,7 @@ def _resolve_memory_correction_chat_id(chat_id: str) -> str:
             ).all()
         )
         session_ids = [str(chat_session.session_id or "").strip() for chat_session in rows]
-        latest_messages = _prefetch_latest_messages_by_session(session, [item for item in session_ids if item])
+        latest_messages = batch_latest_message_identities([item for item in session_ids if item], session)
 
     scored_rows: list[tuple[int, ChatSession]] = []
     for chat_session in rows:
@@ -580,7 +542,7 @@ def _resolve_memory_correction_chat_id(chat_id: str) -> str:
 def _timeline_chat_from_session(chat_session: _ChatNameSource) -> MemoryTimelineChat:
     chat_id = str(chat_session.session_id or "").strip()
     with get_db_session(auto_commit=False) as session:
-        latest_messages = _prefetch_latest_messages_by_session(session, [chat_id])
+        latest_messages = batch_latest_message_identities([chat_id], session)
     return MemoryTimelineChat(
         chat_id=chat_id,
         chat_name=_get_chat_name(chat_session, latest_messages),
@@ -2647,7 +2609,7 @@ async def _memory_timeline(
 
     def _resolve_timeline_chat() -> MemoryTimelineChat:
         """定位聊天流并解析展示名；同步查库放在工作线程，避免阻塞 WebUI 事件循环。"""
-        chat_session = _find_real_chat_session(clean_chat_id)
+        chat_session = _chat_manager.get_existing_session_by_session_id(clean_chat_id)
         if chat_session is None:
             raise HTTPException(status_code=400, detail=f"聊天流不存在: {clean_chat_id}")
         return _timeline_chat_from_session(chat_session)
@@ -2825,41 +2787,36 @@ async def _memory_timeline(
 
 
 def _load_import_chat_targets() -> ImportChatTargetsResponse:
-    """同步加载导入/时间线面板的聊天流列表；调用方需保证在工作线程执行。"""
-    try:
-        with get_db_session() as session:
-            rows = list(
-                session.exec(
-                    select(ChatSession).order_by(
-                        col(ChatSession.last_active_timestamp).desc(),
-                        col(ChatSession.created_timestamp).desc(),
-                    )
-                ).all()
-            )
-            session_ids = [str(chat_session.session_id or "").strip() for chat_session in rows]
-            latest_messages = _prefetch_latest_messages_by_session(session, [item for item in session_ids if item])
-            targets = [
-                ImportChatTarget(
-                    chat_id=chat_session.session_id,
-                    chat_name=_get_chat_name(chat_session, latest_messages),
-                    platform=chat_session.platform,
-                    group_id=chat_session.group_id,
-                    user_id=chat_session.user_id,
-                    account_id=chat_session.account_id,
-                    scope=chat_session.scope,
-                    is_group=bool(chat_session.group_id),
-                    last_active_at=chat_session.last_active_timestamp.timestamp()
-                    if chat_session.last_active_timestamp
-                    else None,
+    """同步加载导入/时间线面板的聊天流列表。"""
+    with get_db_session() as session:
+        rows = list(
+            session.exec(
+                select(ChatSession).order_by(
+                    col(ChatSession.last_active_timestamp).desc(),
+                    col(ChatSession.created_timestamp).desc(),
                 )
-                for chat_session in rows
-                if str(chat_session.session_id or "").strip()
-            ]
-        return ImportChatTargetsResponse(success=True, data=targets)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"获取导入聊天流失败: {exc}") from exc
+            ).all()
+        )
+        session_ids = [str(chat_session.session_id or "").strip() for chat_session in rows]
+        latest_messages = batch_latest_message_identities([item for item in session_ids if item], session)
+        targets = [
+            ImportChatTarget(
+                chat_id=chat_session.session_id,
+                chat_name=_get_chat_name(chat_session, latest_messages),
+                platform=chat_session.platform,
+                group_id=chat_session.group_id,
+                user_id=chat_session.user_id,
+                account_id=chat_session.account_id,
+                scope=chat_session.scope,
+                is_group=bool(chat_session.group_id),
+                last_active_at=chat_session.last_active_timestamp.timestamp()
+                if chat_session.last_active_timestamp
+                else None,
+            )
+            for chat_session in rows
+            if str(chat_session.session_id or "").strip()
+        ]
+    return ImportChatTargetsResponse(success=True, data=targets)
 
 async def _graph_get_node_detail(
     node_id: str,
@@ -3659,7 +3616,7 @@ async def _runtime_auto_save(enabled: bool | None = None) -> dict:
         return {"success": bool(config.get("success", False)), "auto_save": bool(config.get("auto_save", False))}
     return await memory_service.runtime_admin(action="set_auto_save", enabled=enabled)
 
-async def _memory_config_get_raw() -> dict:
+def _memory_config_get_raw() -> dict:
     raw_payload = a_memorix_host_service.get_raw_config_with_meta()
     return {
         "success": True,
@@ -4364,11 +4321,11 @@ _register_endpoints(
 )
 
 @router.get("/config/schema")
-async def get_memory_config_schema():
+def get_memory_config_schema():
     return {'success': True, 'schema': a_memorix_host_service.get_config_schema(), 'path': str(a_memorix_host_service.get_config_path())}
 
 @router.get("/config")
-async def get_memory_config():
+def get_memory_config():
     return {'success': True, 'config': a_memorix_host_service.get_config(), 'path': str(a_memorix_host_service.get_config_path())}
 
 @router.put("/config")
@@ -4376,8 +4333,8 @@ async def update_memory_config(payload: MemoryConfigUpdateRequest):
     return await _memory_config_update(payload)
 
 @router.get("/config/raw")
-async def get_memory_config_raw():
-    return await _memory_config_get_raw()
+def get_memory_config_raw():
+    return _memory_config_get_raw()
 
 @router.put("/config/raw")
 async def update_memory_config_raw(payload: MemoryRawConfigUpdateRequest):
@@ -4565,26 +4522,17 @@ async def get_memory_delete_operation(operation_id: str):
 async def purge_memory_delete(payload: DeletePurgeRequest):
     return await memory_service.delete_admin(action='purge', grace_hours=payload.grace_hours, limit=payload.limit)
 
+@router.post("/corrections/preview")
 async def preview_memory_fuzzy_modify(payload: FuzzyModifyPreviewRequest):
     return await _memory_correction_preview(payload)
 
-_register_endpoints(
-    preview_memory_fuzzy_modify,
-    methods=["POST"],
-    webui_paths=("/fuzzy-modify/preview", "/corrections/preview"),
-    compat_paths=(),
-)
 
+@router.post("/corrections/execute")
 async def execute_memory_fuzzy_modify(payload: FuzzyModifyExecuteRequest):
     return await memory_service.memory_correction_admin(action='execute', plan_id=payload.plan_id, confirmed=payload.confirmed, requested_by=payload.requested_by, reason=payload.reason)
 
-_register_endpoints(
-    execute_memory_fuzzy_modify,
-    methods=["POST"],
-    webui_paths=("/fuzzy-modify/execute", "/corrections/execute"),
-    compat_paths=(),
-)
 
+@router.get("/corrections/plans")
 async def list_memory_fuzzy_modify_plans(
     limit: int = Query(50, ge=1, le=200),
     status: str = Query(""),
@@ -4597,32 +4545,15 @@ async def list_memory_fuzzy_modify_plans(
         scope=scope,
     )
 
-_register_endpoints(
-    list_memory_fuzzy_modify_plans,
-    methods=["GET"],
-    webui_paths=("/fuzzy-modify/plans", "/corrections/plans"),
-    compat_paths=(),
-)
 
+@router.get("/corrections/plans/{plan_id}")
 async def get_memory_fuzzy_modify_plan(plan_id: str):
     return await memory_service.memory_correction_admin(action="get", plan_id=plan_id)
 
-_register_endpoints(
-    get_memory_fuzzy_modify_plan,
-    methods=["GET"],
-    webui_paths=("/fuzzy-modify/plans/{plan_id}", "/corrections/plans/{plan_id}"),
-    compat_paths=(),
-)
 
+@router.post("/corrections/plans/{plan_id}/rollback")
 async def rollback_memory_fuzzy_modify_plan(plan_id: str, payload: FuzzyModifyRollbackRequest):
     return await memory_service.memory_correction_admin(action='rollback', plan_id=plan_id, requested_by=payload.requested_by, reason=payload.reason)
-
-_register_endpoints(
-    rollback_memory_fuzzy_modify_plan,
-    methods=["POST"],
-    webui_paths=("/fuzzy-modify/plans/{plan_id}/rollback", "/corrections/plans/{plan_id}/rollback"),
-    compat_paths=(),
-)
 
 async def get_memory_import_settings():
     return await memory_service.import_admin(action='get_settings')
@@ -4645,9 +4576,8 @@ _register_endpoints(
 )
 
 @router.get("/import/chat-targets", response_model=ImportChatTargetsResponse)
-async def get_memory_import_chat_targets():
-    # 同步查库放到工作线程，避免阻塞 WebUI 事件循环
-    return await asyncio.to_thread(_load_import_chat_targets)
+def get_memory_import_chat_targets() -> ImportChatTargetsResponse:
+    return _load_import_chat_targets()
 
 async def get_memory_import_guide():
     return await _import_guide()
@@ -4918,7 +4848,7 @@ def list_image_writeback_jobs(
 ):
     payload = memory_automation_service.image_writeback.list_jobs(status, limit, offset)
     for item in payload['items']:
-        session = _find_real_chat_session(item['session_id'])
+        session = _chat_manager.get_existing_session_by_session_id(item['session_id'])
         item['chat_name'] = _get_chat_name(session, {}) if session is not None else '来源聊天流已移除'
     return payload
 
@@ -4940,7 +4870,7 @@ async def search_image_memories(
     asset_id: str, limit: int = Query(8, ge=1, le=100), threshold: float = Query(0.72, ge=-1, le=1),
     chat_id: Optional[str] = None,
 ):
-    if chat_id and (await asyncio.to_thread(_find_real_chat_session, chat_id)) is None:
+    if chat_id and (await asyncio.to_thread(_chat_manager.get_existing_session_by_session_id, chat_id)) is None:
         raise HTTPException(status_code=400, detail="聊天流不存在")
     asset = await memory_service.image_memory(action="get", asset_id=asset_id, chat_ids=None)
     if not asset.get("success"):
@@ -5028,7 +4958,9 @@ async def backfill_image_memories(
             failed_ids.add(record.id)
             continue
         for component_path, component in iter_message_image_components(message.raw_message.components):
-            chat_session = await asyncio.to_thread(_find_real_chat_session, str(message.session_id))
+            chat_session = await asyncio.to_thread(
+                _chat_manager.get_existing_session_by_session_id, str(message.session_id)
+            )
             chat_name = (
                 await asyncio.to_thread(_get_chat_name, chat_session, {})
                 if chat_session

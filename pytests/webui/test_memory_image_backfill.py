@@ -20,7 +20,11 @@ async def test_writeback_jobs_show_real_chat_names_and_retry(monkeypatch, tmp_pa
     assert job is not None
     journal.fail(job, "原图缓存已缺失", max_attempts=1)
     monkeypatch.setattr(routes.memory_automation_service, "image_writeback", service)
-    monkeypatch.setattr(routes, "_find_real_chat_session", lambda key: object() if key == "real" else None)
+    monkeypatch.setattr(
+        routes._chat_manager,
+        "get_existing_session_by_session_id",
+        lambda key: object() if key == "real" else None,
+    )
     monkeypatch.setattr(routes, "_get_chat_name", lambda *args: "测试读书会")
 
     payload = routes.list_image_writeback_jobs(limit=25, offset=0, status="failed")
@@ -68,7 +72,11 @@ async def test_preview_classifies_each_image_without_writing_and_execution_keeps
     monkeypatch.setattr(routes, "get_db_session", session)
     monkeypatch.setattr(routes.SessionMessage, "from_db_instance", lambda row: messages[row.id])
     monkeypatch.setattr(routes, "iter_message_image_components", lambda parts: enumerate(parts))
-    monkeypatch.setattr(routes, "_find_real_chat_session", lambda key: object() if key == "real" else None)
+    monkeypatch.setattr(
+        routes._chat_manager,
+        "get_existing_session_by_session_id",
+        lambda key: object() if key == "real" else None,
+    )
     monkeypatch.setattr(routes, "_get_chat_name", lambda *args: "测试读书会")
     runtime = SimpleNamespace(asset_store=ImageAssetStore(tmp_path, max_bytes=10000, max_pixels=1000))
     monkeypatch.setattr(routes, "get_runtime_kernel", lambda: SimpleNamespace(image_memory_runtime=runtime))

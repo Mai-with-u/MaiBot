@@ -16,7 +16,7 @@ from src.webui.routers.chat.service import (
     INTERNAL_CHAT_USER_ID,
     chat_manager,
     deliver_chat_message,
-    dispatch_chat_event,
+    handle_nickname_update,
     normalize_chat_client_info,
     prepare_chat_message,
     resolve_initial_virtual_identity,
@@ -570,21 +570,15 @@ async def _handle_chat_nickname_update(connection_id: str, message: Dict[str, An
         )
         return
 
-    next_user_name, next_virtual_config = await dispatch_chat_event(
+    next_user_name = await handle_nickname_update(
         session_id=session_id,
-        session_id_prefix=session_id[:8],
-        data={
-            "type": "update_nickname",
-            "user_name": data.get("user_name", ""),
-        },
+        data={"user_name": data.get("user_name", "")},
         current_user_name=session_state.user_name,
-        normalized_user_id=session_state.user_id,
-        current_virtual_config=session_state.virtual_config,
     )
     chat_manager.update_session_context(
         session_id=session_id,
         user_name=next_user_name,
-        virtual_config=next_virtual_config,
+        virtual_config=session_state.virtual_config,
     )
     await websocket_manager.send_response(
         connection_id,

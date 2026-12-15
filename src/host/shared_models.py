@@ -1,7 +1,7 @@
 """共享供应商与模型目录的管理；宿主永不加载某个 Bot 的全局配置。"""
 
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import tomlkit
 
@@ -13,6 +13,7 @@ from src.config.shared_models import (
     extract_catalog,
     merge_catalog,
     missing_references,
+    model_config_warnings,
     model_reference_changes,
     parse_catalog,
     read_catalog_bytes,
@@ -38,7 +39,7 @@ def _prepare_bot_configs(
     submitted: Dict[str, Any],
     changes: Dict[str, Optional[str]],
     expected_tasks: str | None,
-) -> Tuple[Dict[Path, str], str]:
+) -> Tuple[Dict[Path, str], str, List[str]]:
     """公共目录变更时校验全部实例，只将当前实例及发生清理的文件纳入事务。"""
     selected = tomlkit.parse(selected_path.read_text(encoding="utf-8"))
     previous_selected = selected.unwrap()
@@ -84,10 +85,11 @@ def _prepare_bot_configs(
             raise ValueError(f"{bot.name}: {'；'.join(sorted(new_errors))}")
         if not is_selected and updated != local:
             files[local_path] = tomlkit.dumps(current)
-    return files, task_revision(selected)
+    warnings = model_config_warnings(merge_catalog(selected.unwrap(), catalog))
+    return files, task_revision(selected), warnings
 
 
-def save_effective_config(
+def save_effective_config_with_warnings(
     catalog_path: Path,
     local_path: Path,
     submitted: Dict[str, Any],
@@ -95,8 +97,8 @@ def save_effective_config(
     *,
     renames: Optional[Dict[str, str]] = None,
     expected_tasks: str | None = None,
-) -> Tuple[str, str]:
-    """在同一事务内保存变更的小节，并迁移所有 Bot 的模型引用。"""
+) -> Tuple[str, str, List[str]]:
+    """在同一事务内保存变更的小节，迁移所有 Bot 的模型引用，并返回当前诊断告警。"""
     host = catalog_path.parent
     with ProcessLease(host / "model-config.lock"):
         recover_config_transaction(host)
@@ -116,7 +118,7 @@ def save_effective_config(
             ]
             validate_catalog(catalog)
         changes = model_reference_changes(previous, catalog, renames or {})
-        files, saved_tasks = _prepare_bot_configs(
+        files, saved_tasks, warnings = _prepare_bot_configs(
             Registry(host.parent), previous, catalog, local_path, submitted, changes, expected_tasks
         )
         if catalog != previous:
@@ -124,4 +126,25 @@ def save_effective_config(
             current_revision = catalog_revision(files[catalog_path].encode("utf-8"))
         if files:
             commit_config_files(host, files)
-        return current_revision, saved_tasks
+        return current_revision, saved_tasks, warnings
+
+
+def save_effective_config(
+    catalog_path: Path,
+    local_path: Path,
+    submitted: Dict[str, Any],
+    revision: str | None,
+    *,
+    renames: Optional[Dict[str, str]] = None,
+    expected_tasks: str | None = None,
+) -> Tuple[str, str]:
+    """在同一事务内保存变更的小节，并迁移所有 Bot 的模型引用。"""
+    current_revision, saved_tasks, _ = save_effective_config_with_warnings(
+        catalog_path,
+        local_path,
+        submitted,
+        revision,
+        renames=renames,
+        expected_tasks=expected_tasks,
+    )
+    return current_revision, saved_tasks

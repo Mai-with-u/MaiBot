@@ -1,7 +1,7 @@
 """WebUI 聊天运行时服务。"""
 
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, cast
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel
 from sqlmodel import col, delete, select
@@ -47,18 +47,6 @@ class VirtualIdentityConfig(BaseModel):
     group_name: Optional[str] = None
 
 
-class ChatHistoryMessage(BaseModel):
-    """聊天历史消息。"""
-
-    id: str
-    type: str
-    content: str
-    timestamp: float
-    sender_name: str
-    sender_id: Optional[str] = None
-    is_bot: bool = False
-
-
 @dataclass
 class ChatSessionConnection:
     """逻辑聊天会话连接信息。"""
@@ -81,14 +69,6 @@ class AmbiguousVirtualGroup(ValueError):
 class ChatHistoryManager:
     """聊天历史管理器。"""
 
-    def __init__(self, max_messages: int = 200) -> None:
-        """初始化聊天历史管理器。
-
-        Args:
-            max_messages: 内存中允许处理的最大消息数。
-        """
-        self.max_messages = max_messages
-
     def _message_to_dict(self, msg: SessionMessage, group_id: Optional[str] = None) -> Dict[str, Any]:
         """将内部消息对象转换为前端可消费的字典。
 
@@ -108,8 +88,8 @@ class ChatHistoryManager:
         # 避免“刚刚收到的机器人回复是富文本，刷新后变成纯文本”的体验不一致。
         segments: List[Dict[str, Any]] = []
         try:
-            raw_message = getattr(msg, "raw_message", None)
-            if raw_message is not None and getattr(raw_message, "components", None):
+            raw_message = msg.raw_message
+            if raw_message is not None and raw_message.components:
                 segments = serialize_message_sequence(raw_message)
         except Exception as exc:  # 仅记录警告，退化为纯文本
             logger.debug(f"序列化历史消息段失败，退化为纯文本: {exc}")
@@ -190,9 +170,7 @@ class ChatHistoryManager:
             if not has_sender:
                 data["target_message_sender_id"] = user_info.user_id or ""
                 data["target_message_sender_nickname"] = user_info.user_nickname or ""
-                data["target_message_sender_cardname"] = (
-                    getattr(user_info, "user_cardname", "") or ""
-                )
+                data["target_message_sender_cardname"] = user_info.user_cardname or ""
 
     def _resolve_session_ids(
         self,
@@ -287,25 +265,6 @@ class ChatHistoryManager:
         )
         return result
 
-    def clear_history(
-        self,
-        group_id: Optional[str] = None,
-        user_id: Optional[str] = None,
-        platform: Optional[str] = None,
-    ) -> int:
-        """清空指定会话的历史消息。
-
-        Args:
-            group_id: 群组标识（虚拟群聊模式）。
-            user_id: 用户标识（私聊模式）。
-            platform: 虚拟身份所属平台。
-
-        Returns:
-            int: 被删除的消息数量。
-        """
-        session_ids = self._resolve_session_ids(group_id=group_id, user_id=user_id, platform=platform)
-        return self.clear_session_messages(session_ids)
-
     @staticmethod
     def clear_session_messages(session_ids: Set[str]) -> int:
         """删除已解析的聊天流消息，保证停止运行时和清理数据库使用同一组 ID。"""
@@ -325,10 +284,8 @@ class ChatConnectionManager:
     def __init__(self) -> None:
         """初始化聊天逻辑会话管理器。"""
         self.active_connections: Dict[str, ChatSessionConnection] = {}
-        self.client_sessions: Dict[Tuple[str, str], str] = {}
         self.connection_sessions: Dict[str, Set[str]] = {}
         self.group_sessions: Dict[str, Set[str]] = {}
-        self.user_sessions: Dict[str, Set[str]] = {}
 
     def _bind_channel(self, session_id: str, channel_key: str) -> None:
         """为会话绑定逻辑频道索引。
@@ -380,28 +337,24 @@ class ChatConnectionManager:
         """
         channel_key = compute_channel_key(virtual_config, user_id)
         normalized_client_info = normalize_chat_client_info(client_info)
-        existing_session_id = self.client_sessions.get((connection_id, client_session_id))
-        if existing_session_id is not None and existing_session_id == session_id:
+        existing = self.active_connections.get(session_id)
+        if existing is not None:
             # 同一物理连接 + 前端会话重复打开（常见于 React StrictMode 双挂载或客户端去抖失败），
             # 直接复用现有会话并仅刷新可变字段，避免反复断开/重连产生噪声日志。
-            existing = self.active_connections.get(existing_session_id)
-            if existing is not None:
-                if existing.channel_key != channel_key:
-                    self._unbind_channel(existing_session_id, existing.channel_key)
-                    self._bind_channel(existing_session_id, channel_key)
-                    existing.channel_key = channel_key
-                existing.user_id = user_id
-                existing.user_name = user_name
-                existing.virtual_config = virtual_config
-                existing.client_info = normalized_client_info
-                existing.sender = sender
-                logger.debug(
-                    f"WebUI 聊天会话复用: session={session_id}, connection={connection_id}, "
-                    f"client_session={client_session_id}, channel={channel_key}",
-                )
-                return
-        if existing_session_id is not None:
-            self.disconnect(existing_session_id)
+            if existing.channel_key != channel_key:
+                self._unbind_channel(session_id, existing.channel_key)
+                self._bind_channel(session_id, channel_key)
+                existing.channel_key = channel_key
+            existing.user_id = user_id
+            existing.user_name = user_name
+            existing.virtual_config = virtual_config
+            existing.client_info = normalized_client_info
+            existing.sender = sender
+            logger.debug(
+                f"WebUI 聊天会话复用: session={session_id}, connection={connection_id}, "
+                f"client_session={client_session_id}, channel={channel_key}",
+            )
+            return
 
         session_connection = ChatSessionConnection(
             session_id=session_id,
@@ -416,9 +369,7 @@ class ChatConnectionManager:
         )
 
         self.active_connections[session_id] = session_connection
-        self.client_sessions[(connection_id, client_session_id)] = session_id
         self.connection_sessions.setdefault(connection_id, set()).add(session_id)
-        self.user_sessions.setdefault(user_id, set()).add(session_id)
         self._bind_channel(session_id, channel_key)
         logger.info(
             f"WebUI 聊天会话已连接: session={session_id}, connection={connection_id}, "
@@ -436,7 +387,6 @@ class ChatConnectionManager:
         if session_connection is None:
             return
 
-        self.client_sessions.pop((session_connection.connection_id, session_connection.client_session_id), None)
         self._unbind_channel(session_id, session_connection.channel_key)
 
         connection_session_ids = self.connection_sessions.get(session_connection.connection_id)
@@ -444,12 +394,6 @@ class ChatConnectionManager:
             connection_session_ids.discard(session_id)
             if not connection_session_ids:
                 del self.connection_sessions[session_connection.connection_id]
-
-        user_session_ids = self.user_sessions.get(session_connection.user_id)
-        if user_session_ids is not None:
-            user_session_ids.discard(session_id)
-            if not user_session_ids:
-                del self.user_sessions[session_connection.user_id]
 
         logger.debug(f"WebUI 聊天会话已断开: session={session_id}")
 
@@ -473,18 +417,6 @@ class ChatConnectionManager:
             Optional[ChatSessionConnection]: 会话存在时返回对应信息。
         """
         return self.active_connections.get(session_id)
-
-    def get_session_id(self, connection_id: str, client_session_id: str) -> Optional[str]:
-        """根据连接 ID 和前端会话 ID 查询内部会话 ID。
-
-        Args:
-            connection_id: 物理 WebSocket 连接 ID。
-            client_session_id: 前端标签页使用的会话 ID。
-
-        Returns:
-            Optional[str]: 找到时返回内部会话 ID。
-        """
-        return self.client_sessions.get((connection_id, client_session_id))
 
     def update_session_context(
         self,
@@ -527,15 +459,6 @@ class ChatConnectionManager:
             await session_connection.sender(message)
         except Exception as exc:
             logger.error(f"发送聊天消息失败: session={session_id}, error={exc}")
-
-    async def broadcast(self, message: Dict[str, Any]) -> None:
-        """向全部逻辑聊天会话广播消息。
-
-        Args:
-            message: 待广播的消息内容。
-        """
-        for session_id in list(self.active_connections.keys()):
-            await self.send_message(session_id, message)
 
     async def broadcast_to_channel(self, channel_key: str, message: Dict[str, Any]) -> None:
         """向指定逻辑频道下的全部会话广播消息。
@@ -813,18 +736,6 @@ def get_active_history_group_id(virtual_config: Optional[VirtualIdentityConfig])
         assert virtual_config is not None
         return virtual_config.group_id
     return None
-
-
-def get_current_group_id(virtual_config: Optional[VirtualIdentityConfig]) -> Optional[str]:
-    """获取当前会话的有效群组 ID。
-
-    Args:
-        virtual_config: 虚拟身份配置。
-
-    Returns:
-        Optional[str]: 虚拟身份启用时返回对应群组 ID；否则返回 ``None``（默认私聊模式）。
-    """
-    return get_active_history_group_id(virtual_config)
 
 
 def build_welcome_message(virtual_config: Optional[VirtualIdentityConfig]) -> str:
@@ -1207,30 +1118,6 @@ async def ensure_file_session(user_id: str, user_name: str, virtual_config: Opti
     return session
 
 
-async def handle_chat_message(
-    session_id: str,
-    data: Dict[str, Any],
-    current_user_name: str,
-    normalized_user_id: str,
-    current_virtual_config: Optional[VirtualIdentityConfig],
-) -> str:
-    """处理用户发送的聊天消息。
-
-    Args:
-        session_id: 内部逻辑会话 ID。
-        data: 前端提交的消息数据。
-        current_user_name: 当前昵称。
-        normalized_user_id: 规范化后的用户 ID。
-        current_virtual_config: 当前虚拟身份配置。
-
-    Returns:
-        str: 处理后的最新昵称。
-    """
-    payload = await prepare_chat_message(data, current_user_name, normalized_user_id, current_virtual_config)
-    await deliver_chat_message(session_id, payload, normalized_user_id, current_virtual_config)
-    return payload["user_name"]
-
-
 async def prepare_chat_message(
     data: Dict[str, Any],
     current_user_name: str,
@@ -1277,7 +1164,7 @@ async def deliver_chat_message(
             normalized_user_id=normalized_user_id,
             virtual_config=current_virtual_config,
         )
-        target_group_id = get_current_group_id(current_virtual_config)
+        target_group_id = get_active_history_group_id(current_virtual_config)
         target_platform = current_virtual_config.platform if current_virtual_config else None
 
         message_data = create_message_data(
@@ -1380,15 +1267,6 @@ async def relay_plugin_chat_message(
     return message_id
 
 
-async def handle_chat_ping(session_id: str) -> None:
-    """处理聊天心跳。
-
-    Args:
-        session_id: 内部逻辑会话 ID。
-    """
-    await chat_manager.send_message(session_id, {"type": "pong", "timestamp": time.time()})
-
-
 async def handle_nickname_update(session_id: str, data: Dict[str, Any], current_user_name: str) -> str:
     """处理昵称更新请求。
 
@@ -1425,178 +1303,3 @@ async def handle_nickname_update(session_id: str, data: Dict[str, Any], current_
         },
     )
     return new_name
-
-
-async def enable_virtual_identity(
-    session_id: str,
-    session_prefix: str,
-    virtual_data: Dict[str, Any],
-) -> Optional[VirtualIdentityConfig]:
-    """启用虚拟身份模式。
-
-    Args:
-        session_id: 内部逻辑会话 ID。
-        session_prefix: 会话前缀，用于生成默认群组 ID。
-        virtual_data: 前端提交的虚拟身份配置。
-
-    Returns:
-        Optional[VirtualIdentityConfig]: 启用成功时返回新的虚拟身份配置。
-    """
-    try:
-        person = await asyncio.to_thread(_resolve_virtual_person, virtual_data.get("platform"), virtual_data.get("person_id"))
-
-        current_virtual_config = build_virtual_identity_config(
-            person=person,
-            group_id=str(virtual_data.get("group_id") or session_prefix),
-            group_name=str(virtual_data.get("group_name", "WebUI虚拟群聊")),
-        )
-
-        history = await _load_history_event(
-            session_id, group_id=current_virtual_config.group_id, platform=current_virtual_config.platform,
-        )
-        if history is None:
-            return None
-        await chat_manager.send_message(
-            session_id,
-            {
-                "type": "virtual_identity_set",
-                "config": {
-                    "enabled": True,
-                    "platform": current_virtual_config.platform,
-                    "user_id": current_virtual_config.user_id,
-                    "user_nickname": current_virtual_config.user_nickname,
-                    "group_id": current_virtual_config.group_id,
-                    "group_name": current_virtual_config.group_name,
-                },
-                "timestamp": time.time(),
-            },
-        )
-        await chat_manager.send_message(session_id, history)
-        await chat_manager.send_message(
-            session_id,
-            {
-                "type": "system",
-                "content": (
-                    f"已切换到虚拟身份模式：以 {current_virtual_config.user_nickname} 的身份在"
-                    f"「{current_virtual_config.group_name}」与 {global_config.bot.nickname} 对话"
-                ),
-                "timestamp": time.time(),
-            },
-        )
-        return current_virtual_config
-    except Exception as exc:
-        logger.exception(f"设置虚拟身份失败: session={session_id}")
-        await send_chat_error(session_id, f"设置虚拟身份失败: {str(exc)}")
-        return None
-
-
-async def disable_virtual_identity(session_id: str, normalized_user_id: str) -> bool:
-    """关闭虚拟身份模式。
-
-    Args:
-        session_id: 内部逻辑会话 ID。
-        normalized_user_id: 规范化后的 WebUI 用户 ID，用于加载私聊历史。
-    """
-    history = await _load_history_event(session_id, user_id=normalized_user_id)
-    if history is None:
-        return False
-    await chat_manager.send_message(
-        session_id,
-        {
-            "type": "virtual_identity_set",
-            "config": {"enabled": False},
-            "timestamp": time.time(),
-        },
-    )
-    await chat_manager.send_message(session_id, history)
-    await chat_manager.send_message(
-        session_id,
-        {
-            "type": "system",
-            "content": "已切换回 WebUI 独立用户模式",
-            "timestamp": time.time(),
-        },
-    )
-    return True
-
-
-async def handle_virtual_identity_update(
-    session_id: str,
-    session_id_prefix: str,
-    data: Dict[str, Any],
-    current_virtual_config: Optional[VirtualIdentityConfig],
-    normalized_user_id: str,
-) -> Optional[VirtualIdentityConfig]:
-    """处理虚拟身份切换请求。
-
-    Args:
-        session_id: 内部逻辑会话 ID。
-        session_id_prefix: 会话前缀。
-        data: 前端提交的数据。
-        current_virtual_config: 当前虚拟身份配置。
-        normalized_user_id: 规范化后的 WebUI 用户 ID。
-
-    Returns:
-        Optional[VirtualIdentityConfig]: 更新后的虚拟身份配置。
-    """
-    virtual_data = cast(Dict[str, Any], data.get("config", {}))
-    if virtual_data.get("enabled"):
-        next_config = await enable_virtual_identity(session_id, session_id_prefix, virtual_data)
-        return next_config if next_config is not None else current_virtual_config
-
-    if await disable_virtual_identity(session_id, normalized_user_id):
-        return None
-    return current_virtual_config
-
-
-async def dispatch_chat_event(
-    session_id: str,
-    session_id_prefix: str,
-    data: Dict[str, Any],
-    current_user_name: str,
-    normalized_user_id: str,
-    current_virtual_config: Optional[VirtualIdentityConfig],
-) -> Tuple[str, Optional[VirtualIdentityConfig]]:
-    """分发聊天事件到对应的处理器。
-
-    Args:
-        session_id: 内部逻辑会话 ID。
-        session_id_prefix: 会话前缀。
-        data: 前端提交的数据。
-        current_user_name: 当前昵称。
-        normalized_user_id: 规范化后的用户 ID。
-        current_virtual_config: 当前虚拟身份配置。
-
-    Returns:
-        Tuple[str, Optional[VirtualIdentityConfig]]: ``(最新昵称, 最新虚拟身份配置)``。
-    """
-    event_type = data.get("type")
-    if event_type == "message":
-        next_user_name = await handle_chat_message(
-            session_id=session_id,
-            data=data,
-            current_user_name=current_user_name,
-            normalized_user_id=normalized_user_id,
-            current_virtual_config=current_virtual_config,
-        )
-        return next_user_name, current_virtual_config
-
-    if event_type == "ping":
-        await handle_chat_ping(session_id)
-        return current_user_name, current_virtual_config
-
-    if event_type == "update_nickname":
-        next_user_name = await handle_nickname_update(session_id, data, current_user_name)
-        return next_user_name, current_virtual_config
-
-    if event_type == "set_virtual_identity":
-        next_virtual_config = await handle_virtual_identity_update(
-            session_id=session_id,
-            session_id_prefix=session_id_prefix,
-            data=data,
-            current_virtual_config=current_virtual_config,
-            normalized_user_id=normalized_user_id,
-        )
-        return current_user_name, next_virtual_config
-
-    return current_user_name, current_virtual_config

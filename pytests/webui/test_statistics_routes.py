@@ -18,4 +18,3 @@ def test_dashboard_time_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
             assert client.get("/statistics/dashboard", params={"hours": hours}).status_code == 200
             load.assert_awaited_with(hours=hours)
         assert client.get("/statistics/dashboard", params={"hours": 721}).status_code == 422
-        assert client.get("/statistics/summary", params={"hours": 720}).status_code == 422

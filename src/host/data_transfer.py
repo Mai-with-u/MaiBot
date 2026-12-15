@@ -1,50 +1,103 @@
 """宿主按 Bot 路由数据传输；Bot 停止时接口和任务仍然可用。"""
+
 from functools import partial
-from typing import Callable, Dict
+from threading import Lock
+from typing import Annotated, Callable, Dict, List
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
-
-import asyncio
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 
 from src.common.paths import SOURCE_ROOT
 from src.common.version import read_project_version
 
 from .maintenance import HostMaintenance
-from .transfer_service import TransferService
+from .transfer_service import DataExportRequest, DataTransferJobResponse, TransferService
 from .transfer_storage import import_archive, portable_config
 
 
-class TransferResponse(Response):
-    def __init__(self, app: FastAPI, path: str) -> None:
-        super().__init__()
-        self.app, self.path = app, path
-
-    async def __call__(self, scope, receive, send) -> None:
-        await self.app({**scope, "path": self.path, "raw_path": self.path.encode(), "root_path": ""}, receive, send)
-
-
 def register_data_transfer(app: FastAPI, maintenance: HostMaintenance, require_session: Callable) -> None:
-    services: Dict[str, FastAPI] = {}
-    engines: Dict[str, TransferService] = {}
+    services: Dict[str, TransferService] = {}
+    services_lock = Lock()
     workspace = maintenance.supervisor.workspace
     version = read_project_version(SOURCE_ROOT)
 
-    @app.api_route("/api/host/bots/{bot_id}/proxy/api/webui/data-transfer/{transfer_path:path}",
-                   methods=["GET", "POST", "DELETE"], dependencies=[Depends(require_session)])
-    async def dispatch(request: Request, bot_id: str, transfer_path: str) -> Response:
+    def get_service(bot_id: str) -> TransferService:
         try:
-            bot = await asyncio.to_thread(workspace.registry.get_bot, bot_id)
+            bot = workspace.registry.get_bot(bot_id)
         except (ValueError, KeyError) as exc:
-            raise HTTPException(404, "未找到 Bot") from exc
-        if bot_id not in services:
-            service = TransferService(bot.directory, workspace.host_directory / "transfers" / bot_id,
-                                      version,
-                                      run_operation=partial(maintenance.transfer_data, bot_id),
-                                      prepare_export=partial(portable_config, bot, workspace.host_directory))
-            service.apply_import = partial(import_archive, bot, workspace.host_directory, service)
-            inner = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-            inner.include_router(service.router)
-            services[bot_id] = inner
-            engines[bot_id] = service
-        await asyncio.to_thread(engines[bot_id].cleanup_transfer_temp_files)
-        return TransferResponse(services[bot_id], "/data-transfer/" + transfer_path)
+            raise HTTPException(status_code=404, detail="未找到 Bot") from exc
+
+        created = False
+        with services_lock:
+            service = services.get(bot_id)
+            if service is None:
+                service = TransferService(
+                    bot.directory,
+                    workspace.host_directory / "transfers" / bot_id,
+                    version,
+                    run_operation=partial(maintenance.transfer_data, bot_id),
+                    prepare_export=partial(portable_config, bot, workspace.host_directory),
+                )
+                service.apply_import = partial(import_archive, bot, workspace.host_directory, service)
+                services[bot_id] = service
+                created = True
+        if created:
+            service.cleanup_transfer_temp_files()
+        return service
+
+    ServiceDep = Annotated[TransferService, Depends(get_service)]
+
+    router = APIRouter(
+        prefix="/api/host/bots/{bot_id}/proxy/api/webui/data-transfer",
+        dependencies=[Depends(require_session)],
+        tags=["data-transfer"],
+    )
+
+    @router.post("/export", response_model=DataTransferJobResponse)
+    def create_data_export(
+        request: DataExportRequest,
+        background_tasks: BackgroundTasks,
+        service: ServiceDep,
+    ) -> DataTransferJobResponse:
+        return service.create_data_export(request, background_tasks)
+
+    @router.get("/jobs/{job_id}", response_model=DataTransferJobResponse)
+    def get_data_transfer_job(job_id: str, service: ServiceDep) -> DataTransferJobResponse:
+        return service.get_data_transfer_job(job_id)
+
+    @router.get("/exports", response_model=List[DataTransferJobResponse])
+    def list_data_exports(service: ServiceDep) -> List[DataTransferJobResponse]:
+        return service.list_data_exports()
+
+    @router.get("/export/{job_id}/download", response_model=None)
+    def download_data_export(job_id: str, service: ServiceDep) -> FileResponse:
+        return service.download_data_export(job_id)
+
+    @router.post("/export/{job_id}/cancel", response_model=DataTransferJobResponse)
+    def cancel_data_export(job_id: str, service: ServiceDep) -> DataTransferJobResponse:
+        return service.cancel_data_export(job_id)
+
+    @router.post("/import", response_model=DataTransferJobResponse)
+    async def create_data_import(
+        background_tasks: BackgroundTasks,
+        service: ServiceDep,
+        file: Annotated[UploadFile, File(...)],
+        import_config: Annotated[bool, Form()] = True,
+        import_data: Annotated[bool, Form()] = True,
+        import_plugins: Annotated[bool, Form()] = False,
+        import_logs: Annotated[bool, Form()] = False,
+    ) -> DataTransferJobResponse:
+        return await service.create_data_import(
+            background_tasks,
+            file=file,
+            import_config=import_config,
+            import_data=import_data,
+            import_plugins=import_plugins,
+            import_logs=import_logs,
+        )
+
+    @router.delete("/jobs/{job_id}", response_model=dict[str, bool])
+    def delete_data_transfer_job(job_id: str, service: ServiceDep) -> dict[str, bool]:
+        return service.delete_data_transfer_job(job_id)
+
+    app.include_router(router)

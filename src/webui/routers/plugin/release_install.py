@@ -17,7 +17,7 @@ from src.common.code_update import (
 from src.plugin_market.releases import PluginRelease, PluginReleaseEntry
 from src.plugin_runtime.plugin_catalog import RECEIPT_NAME
 from src.plugin_runtime.runner.manifest_validator import ManifestValidator, PluginDependencyDefinition
-from src.webui.services.git_mirror_service import finish_plugin_update, get_git_mirror_service
+from src.webui.services.git_mirror_service import clone_repository, finish_plugin_update
 
 from .progress import update_progress
 from .support import (
@@ -239,7 +239,6 @@ async def install_release(
     plugin_paths: List[Path],
     updating: bool,
     automatic: bool,
-    mirror_id: Optional[str],
     force: bool = False,
     expected_commit: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -348,12 +347,15 @@ async def install_release(
 
     await report_step(15, f"下载发布版本 {release.version}")
     _, owner, repo = parse_repository_url(entry.repositoryUrl)
-    result = await get_git_mirror_service().clone_repository(
-        owner=owner, repo=repo, target_path=candidate, branch=release.tag,
-        depth=1, mirror_id=mirror_id, operation=operation, plugin_id=plugin_id,
+    await clone_repository(
+        owner=owner,
+        repo=repo,
+        target_path=candidate,
+        branch=release.tag,
+        depth=1,
+        operation=operation,
+        plugin_id=plugin_id,
     )
-    if not result["success"]:
-        raise HTTPException(status_code=result.get("status_code", 502), detail=result["error"])
     warnings = await commit_plugin_candidate(candidate, validate_and_replace())
     return {
         "success": swapped, "message": "插件版本安装成功", "plugin_id": canonical_id,

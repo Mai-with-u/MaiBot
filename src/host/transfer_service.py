@@ -54,13 +54,6 @@ class DataExportRequest(BaseModel):
     include_logs: bool = False
 
 
-class DataImportResponse(BaseModel):
-    """数据导入任务创建响应。"""
-
-    job_id: str
-    status: TransferJobStatus
-
-
 class DataTransferJobResponse(BaseModel):
     """数据导入导出任务状态。"""
 
@@ -178,6 +171,7 @@ class TransferService:
         self._TRANSFER_TEMP_DIR = transfer_dir
         self._temp_cleanup_lock = threading.RLock()
         self._jobs: Dict[str, _TransferJob] = {}
+        self._history_restored = False
         self.version = version
         self.run_operation = run_operation
         self.prepare_export = prepare_export
@@ -188,7 +182,7 @@ class TransferService:
         self.router.add_api_route("/exports", response_model=List[DataTransferJobResponse], endpoint=self.list_data_exports, methods=["GET"])
         self.router.add_api_route("/export/{job_id}/download", response_model=None, endpoint=self.download_data_export, methods=["GET"])
         self.router.add_api_route("/export/{job_id}/cancel", response_model=DataTransferJobResponse, endpoint=self.cancel_data_export, methods=["POST"])
-        self.router.add_api_route("/import", response_model=DataImportResponse, endpoint=self.create_data_import, methods=["POST"])
+        self.router.add_api_route("/import", response_model=DataTransferJobResponse, endpoint=self.create_data_import, methods=["POST"])
         self.router.add_api_route("/jobs/{job_id}", response_model=dict[str, bool], endpoint=self.delete_data_transfer_job, methods=["DELETE"])
 
     async def _execute(self, operation: Any, job_id: str, *args: Any) -> None:
@@ -225,6 +219,11 @@ class TransferService:
 
 
     def _restore_export_history(self) -> None:
+        if self._history_restored:
+            return
+        if not self._TRANSFER_TEMP_DIR.exists():
+            self._history_restored = True
+            return
         for record_path in self._TRANSFER_TEMP_DIR.glob("*.export.json"):
             job_id = record_path.name.removesuffix(".export.json")
             if re.fullmatch(r"[0-9a-f]{32}", job_id) is None or job_id in self._jobs or record_path.is_symlink():
@@ -253,6 +252,7 @@ class TransferService:
                 job.message = "导出文件已过期或已删除"
             self._jobs[job_id] = job
         self._recover_legacy_export_history()
+        self._history_restored = True
 
 
     def _recover_legacy_export_history(self) -> None:
@@ -560,16 +560,6 @@ class TransferService:
                 raise HTTPException(status_code=400, detail=f"压缩包不允许包含符号链接: {member.filename}")
 
 
-    def _resolve_import_target(self, top_level: str, relative_path: str) -> Path:
-        root = self._EXPORT_DIRS[top_level].resolve()
-        target_path = (root / relative_path).resolve()
-        try:
-            target_path.relative_to(root)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"压缩包包含非法路径: {top_level}/{relative_path}") from exc
-        return target_path
-
-
     def _run_import_job(self, job_id: str, archive_path: Path, enabled_parts: set[str]) -> None:
         job = self._get_job_or_404(job_id, "import")
         try:
@@ -616,6 +606,7 @@ class TransferService:
 
     def create_data_export(self, request: DataExportRequest, background_tasks: BackgroundTasks) -> DataTransferJobResponse:
         """创建 MaiBot 数据导出任务。"""
+        self.cleanup_transfer_temp_files()
         job = self._new_job("export")
         background_tasks.add_task(self._execute, self._run_export_job, job.job_id, request)
         return job.to_response()
@@ -676,14 +667,15 @@ class TransferService:
             return job.to_response()
 
 
-    async def create_data_import(self,
+    async def create_data_import(
+        self,
         background_tasks: BackgroundTasks,
         file: UploadFile = File(...),
         import_config: bool = Form(True),
         import_data: bool = Form(True),
         import_plugins: bool = Form(False),
         import_logs: bool = Form(False),
-    ) -> DataImportResponse:
+    ) -> DataTransferJobResponse:
         """上传 MaiBot 数据压缩包并创建导入任务。"""
         filename = file.filename or ""
         if not filename.lower().endswith(".zip"):
@@ -702,13 +694,14 @@ class TransferService:
         if not enabled_parts:
             raise HTTPException(status_code=400, detail="请至少选择一个导入范围")
 
+        await asyncio.to_thread(self.cleanup_transfer_temp_files)
         job = self._new_job("import")
         upload_path = self._TRANSFER_TEMP_DIR / f"{job.job_id}-upload.zip"
         await self._save_upload_file(file, upload_path)
         await file.close()
 
         background_tasks.add_task(self._execute, self._run_import_job, job.job_id, upload_path, enabled_parts)
-        return DataImportResponse(job_id=job.job_id, status=job.status)
+        return job.to_response()
 
 
     def delete_data_transfer_job(self, job_id: str) -> dict[str, bool]:
@@ -722,4 +715,5 @@ class TransferService:
                 raise HTTPException(status_code=500, detail="删除导出文件失败，请查看日志")
             (self._TRANSFER_TEMP_DIR / f"{job_id}.export.json").unlink(missing_ok=True)
             self._jobs.pop(job_id, None)
+        self.cleanup_transfer_temp_files()
         return {"success": True}

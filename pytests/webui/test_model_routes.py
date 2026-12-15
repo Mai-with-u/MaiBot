@@ -212,7 +212,7 @@ async def test_test_provider_connection_uses_query_api_key_for_gemini(
     )
     monkeypatch.setattr(model_routes.httpx, "AsyncClient", fake_client_class)
 
-    result = await model_routes.test_provider_connection(
+    result = await model_routes._test_provider_connection(
         base_url="https://generativelanguage.googleapis.com/v1beta",
         api_key="valid-gemini-key",
         client_type="gemini",
@@ -250,7 +250,7 @@ async def test_test_provider_connection_uses_bearer_auth_for_openai_compatible(
     )
     monkeypatch.setattr(model_routes.httpx, "AsyncClient", fake_client_class)
 
-    result = await model_routes.test_provider_connection(
+    result = await model_routes._test_provider_connection(
         base_url=base_url,
         api_key="valid-openai-key",
         client_type="openai",

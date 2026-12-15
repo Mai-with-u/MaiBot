@@ -85,10 +85,9 @@ async def test_failed_virtual_open_cannot_route_to_owner(
 
 def test_clear_history_propagates_database_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     history = service.ChatHistoryManager()
-    monkeypatch.setattr(history, "_resolve_session_ids", lambda **kwargs: {"session"})
     monkeypatch.setattr(service, "get_db_session", Mock(side_effect=RuntimeError("数据库不可用")))
     with pytest.raises(RuntimeError, match="数据库不可用"):
-        history.clear_history(user_id="owner")
+        history.clear_session_messages({"session"})
 
 
 def test_history_only_reports_empty_after_successful_query(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -156,9 +155,8 @@ async def test_virtual_history_uses_bound_platform_for_open_switch_and_clear(
     send = AsyncMock()
     monkeypatch.setattr(service.chat_manager, "send_message", send)
     await service.send_initial_chat_state("tab", "owner", "主人", config)
-    await service.enable_virtual_identity("tab", "prefix", {"platform": "qq", "person_id": "p", "group_id": group})
     history = [call.args[1]["messages"] for call in send.await_args_list if call.args[1]["type"] == "history"]
-    assert [[item["content"] for item in items] for items in history] == [["QQ 消息"], ["QQ 消息"]]
+    assert [[item["content"] for item in items] for items in history] == [["QQ 消息"]]
 
     await routes.clear_chat_history(group_id=group, platform="qq")
     clear.assert_awaited_once_with(qq_id)
@@ -195,7 +193,8 @@ async def test_live_virtual_group_isolates_platform_for_echo_typing_and_bot(monk
     qq, webui = AsyncMock(), AsyncMock()
     await chats.connect("qq", "conn", "first", "owner", "主人", config, None, qq)
     await chats.connect("web", "conn", "second", "owner", "主人", config.model_copy(update={"platform": "webui"}), None, webui)
-    await service.handle_chat_message("qq", {"content": "消息"}, "主人", "owner", config)
+    payload = await service.prepare_chat_message({"content": "消息"}, "主人", "owner", config)
+    await service.deliver_chat_message("qq", payload, "owner", config)
     data = service.create_message_data("回复", "owner", "机器人", virtual_config=config)
     route = RouteKeyFactory.from_message_dict({**data, "platform": data["message_info"]["platform"]})
     reply = SessionMessage.from_maim_message(MessageBase.from_dict(data), route_key=route)
@@ -265,23 +264,20 @@ async def test_accepted_message_keeps_its_sender_and_cannot_rebind_tab(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["open", "enable", "disable"])
+@pytest.mark.parametrize("virtual", [False, True])
 async def test_history_failure_keeps_previous_messages_and_identity(
-    monkeypatch: pytest.MonkeyPatch, action: str
+    monkeypatch: pytest.MonkeyPatch, virtual: bool
 ) -> None:
     monkeypatch.setattr(service.chat_history, "_resolve_session_ids", lambda **kwargs: {"session"})
     monkeypatch.setattr(service, "find_messages", Mock(side_effect=OSError("读取失败")))
     sender = AsyncMock()
     monkeypatch.setattr(service.chat_manager, "send_message", sender)
-    if action == "open":
-        await service.send_initial_chat_state("tab", "owner", "人类", None)
-    else:
-        person = SimpleNamespace(platform="qq", person_id="p", user_id="123", person_name="测试")
-        monkeypatch.setattr(service, "get_person_by_person_id", lambda key: person)
-        previous = service.VirtualIdentityConfig(enabled=True, group_id="old") if action == "disable" else None
-        config = {"enabled": action == "enable", "person_id": "p", "platform": "qq"}
-        result = await service.handle_virtual_identity_update("tab", "prefix", {"config": config}, previous, "owner")
-        assert result is previous
+    virtual_config = (
+        service.VirtualIdentityConfig(enabled=True, platform="qq", user_id="123", user_nickname="测试", group_id="old")
+        if virtual
+        else None
+    )
+    await service.send_initial_chat_state("tab", "owner", "人类", virtual_config)
     events = [call.args[1] for call in sender.await_args_list]
     assert events[-1]["type"] == "error"
     assert events[-1]["code"] == "history_unavailable"

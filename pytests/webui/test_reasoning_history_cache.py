@@ -31,10 +31,10 @@ def history(tmp_path, monkeypatch):
             write_record(tmp_path, session, stem, f"answer-{index}")
         # 同输出、十秒内重复；另一聊天流的相同输出必须保留。
         write_record(tmp_path, session, 100_001, "answer-0")
-    routes._cached_replyer_prompt_file_record.cache_clear()
+    routes._cached_stage_prompt_file_record.cache_clear()
     routes._cached_replyer_output_matches.cache_clear()
     yield tmp_path
-    routes._cached_replyer_prompt_file_record.cache_clear()
+    routes._cached_stage_prompt_file_record.cache_clear()
     routes._cached_replyer_output_matches.cache_clear()
 
 
@@ -92,7 +92,7 @@ def test_cache_preserves_deduplication_search_and_pagination(history, monkeypatc
     queries = [{}, {"page": 2}, {"page": 3}, {"target_stem": "100001"}, {"target_stem": "100000"},
                {"search": "answer-1"}, {"action": "missing"}, {"session": routes.ALL_GROUP_SESSIONS}]
     with monkeypatch.context() as uncached:
-        uncached.setattr(routes, "_hydrate_replyer_prompt_file_record", routes._hydrate_prompt_file_record)
+        uncached.setattr(routes, "_hydrate_cached_stage_prompt_file_record", routes._hydrate_prompt_file_record)
         expected = [query(**params) for params in queries]
     assert expected[0]["total"] == 23
     assert expected[-1]["total"] == 46

@@ -107,7 +107,8 @@ async def test_web_chat_reports_processing_failure_and_stops_typing(monkeypatch)
     monkeypatch.setattr(chat_service.chat_manager, "broadcast_to_group", broadcast)
     monkeypatch.setattr(chat_service, "send_chat_error", error)
 
-    await chat_service.handle_chat_message("tab", {"content": "测试"}, "人类", "owner", None)
+    payload = await chat_service.prepare_chat_message({"content": "测试"}, "人类", "owner", None)
+    await chat_service.deliver_chat_message("tab", payload, "owner", None)
 
     error.assert_awaited_once()
     assert "写入失败" in _awaited(error).args[1]
@@ -211,7 +212,10 @@ async def test_web_rename_reaches_other_windows_and_pet_without_changing_virtual
     await internal_chat.send("author.pet", "internal_chat.send", {"text": "桌宠发言"})
     assert _awaited(process).args[0]["message_info"]["user_info"]["user_nickname"] == "统一称呼"
     # 旧标签页发送携带过期昵称时不能改回共享昵称。
-    await chat_service.handle_chat_message("1", {"content": "网页发言", "user_name": "过期昵称"}, "旧名字", "owner", None)
+    payload = await chat_service.prepare_chat_message(
+        {"content": "网页发言", "user_name": "过期昵称"}, "旧名字", "owner", None
+    )
+    await chat_service.deliver_chat_message("1", payload, "owner", None)
     assert _awaited(process).args[0]["message_info"]["user_info"]["user_nickname"] == "统一称呼"
 
 

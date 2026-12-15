@@ -45,17 +45,15 @@ class _BoundedSendQueue(asyncio.Queue[Optional[Dict[str, Any]]]):
             return False
         if _is_droppable_frame(buf[0]):
             self.get_nowait()
-            self.task_done()
             return True
         for idx, item in enumerate(buf):
             if _is_droppable_frame(item):
                 del buf[idx]
-                self.task_done()
                 return True
         return False
 
 
-def _create_send_queue() -> "asyncio.Queue[Optional[Dict[str, Any]]]":
+def _create_send_queue() -> _BoundedSendQueue:
     """每条连接的出站队列有硬上限，慢客户端不能无限堆积帧。"""
 
     return _BoundedSendQueue(maxsize=_SEND_QUEUE_MAXSIZE)
@@ -96,7 +94,7 @@ class WebSocketConnection:
     websocket: WebSocket
     subscriptions: Set[str] = field(default_factory=set)
     chat_sessions: Dict[str, str] = field(default_factory=dict)
-    send_queue: "asyncio.Queue[Optional[Dict[str, Any]]]" = field(default_factory=_create_send_queue)
+    send_queue: _BoundedSendQueue = field(default_factory=_create_send_queue)
     sender_task: Optional["asyncio.Task[None]"] = None
     planner_delta_encoder: PlannerDeltaEncoder = field(default_factory=PlannerDeltaEncoder)
 
@@ -345,24 +343,10 @@ class UnifiedWebSocketManager:
                     except asyncio.QueueEmpty:
                         return
                     continue
-                if isinstance(queue, _BoundedSendQueue):
-                    if queue.drop_oldest_droppable():
-                        continue
-                    if _is_droppable_frame(message):
-                        return
-                    self._schedule_cleanup(connection.connection_id)
-                    return
-                try:
-                    oldest = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    self._schedule_cleanup(connection.connection_id)
-                    return
-                if _is_droppable_frame(oldest):
+                if queue.drop_oldest_droppable():
                     continue
-                try:
-                    queue.put_nowait(oldest)
-                except asyncio.QueueFull:
-                    pass
+                if _is_droppable_frame(message):
+                    return
                 self._schedule_cleanup(connection.connection_id)
                 return
 
