@@ -397,17 +397,6 @@ def _copy_personality_to_behavior_style(data: dict[str, Any]) -> list[str]:
     return ["personality.behavior_style"]
 
 
-def _migrate_removed_expression_selection_mode(data: dict[str, Any]) -> list[str]:
-    """8.14.40: 将已移除的 vector 表达选取模式迁移为 vector_intent。"""
-
-    expression = _as_dict(data.get("expression"))
-    if expression is None or expression.get("expression_selection_mode") != "vector":
-        return []
-
-    expression["expression_selection_mode"] = "vector_intent"
-    return ["expression.expression_selection_mode"]
-
-
 def _reset_expression_defaults(data: Dict[str, Any]) -> List[str]:
     """8.14.58: 重置精选限制并移除旧表达模式；缺少档位时沿用当前默认的快速档。"""
 
@@ -538,30 +527,6 @@ def _merge_wildcard_learning_rules_into_defaults(data: Dict[str, Any]) -> List[s
     return reasons
 
 
-def _migrate_webui_http_bindings(data: Dict[str, Any]) -> List[str]:
-    """8.15.62: 一次性迁移旧 WebUI 监听配置，已存在的 HTTP 字段优先。"""
-    webui = data.get("webui")
-    if not isinstance(webui, dict) or not any(key in webui for key in ("host", "port")):
-        return []
-
-    http = data.setdefault("http", {})
-    if not isinstance(http, dict):
-        raise ValueError("http 配置必须为 TOML 配置节")
-
-    reasons: List[str] = []
-    for key in ("host", "port"):
-        if key not in webui:
-            continue
-        value = webui.pop(key)
-        # 按字段补齐，显式的新值（包括默认值或非法值）均保留，由配置校验处理。
-        if key not in http:
-            if key == "host" and isinstance(value, str):
-                value = [value]
-            http[key] = value
-        reasons.append(f"webui.{key}->http.{key}")
-    return reasons
-
-
 def _remove_global_talk_value_rules(data: Dict[str, Any]) -> List[str]:
     chat = _as_dict(data.get("chat"))
     reply_timing = _as_dict(chat.get("reply_timing")) if chat is not None else None
@@ -686,11 +651,6 @@ BOT_CONFIG_UPGRADE_HOOKS: tuple[ConfigUpgradeHook, ...] = (
         migrate=_copy_personality_to_behavior_style,
     ),
     ConfigUpgradeHook(
-        target_version="8.14.40",
-        config_names=("bot_config.toml",),
-        migrate=_migrate_removed_expression_selection_mode,
-    ),
-    ConfigUpgradeHook(
         target_version="8.14.58",
         config_names=("bot_config.toml",),
         migrate=_reset_expression_defaults,
@@ -704,11 +664,6 @@ BOT_CONFIG_UPGRADE_HOOKS: tuple[ConfigUpgradeHook, ...] = (
         target_version="8.15.37",
         config_names=("bot_config.toml",),
         migrate=_move_planner_message_steering_to_reply_timing,
-    ),
-    ConfigUpgradeHook(
-        target_version="8.15.62",
-        config_names=("bot_config.toml",),
-        migrate=_migrate_webui_http_bindings,
     ),
     ConfigUpgradeHook(
         target_version="8.16.9",
@@ -739,7 +694,7 @@ def _label_legacy_model_types(data: Dict[str, Any]) -> List[str]:
     text_models = set(tasks.get("embedding", {}).get("model_list", []))
     image_models = set(tasks.get("image_embedding", {}).get("model_list", []))
     reasons: List[str] = []
-    for index, model in enumerate(data["models"]):
+    for index, model in enumerate(data.get("models", [])):
         # 已显式选择的类型不被旧推断规则覆盖，包括非法值，交由配置校验报错。
         if "model_type" in model:
             continue

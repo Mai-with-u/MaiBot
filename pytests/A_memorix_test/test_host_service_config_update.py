@@ -1,14 +1,16 @@
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple, cast
+from typing import Any, List, Optional, Sequence, Tuple, cast
 from unittest.mock import AsyncMock
 
 import asyncio
 import json
+import threading
 
 import pytest
 import tomlkit
 
 from src.A_memorix.host_service import AMemorixHostService, _backup_config_file
+from src.common.runtime_loop import get_main_loop, set_main_loop
 from src.config.official_configs import (
     AMemorixConfig,
     AMemorixMemoryEvolutionConfig,
@@ -21,7 +23,12 @@ class _FakeConfigManager:
         self.reload_results = list(reload_results)
         self.reload_calls: List[Optional[Sequence[str]]] = []
 
-    async def reload_config(self, changed_scopes: Optional[Sequence[str]] = None) -> bool:
+    async def reload_config(
+        self,
+        changed_scopes: Optional[Sequence[str]] = None,
+        *,
+        suppression_token: Optional[str] = None,
+    ) -> bool:
         self.reload_calls.append(changed_scopes)
         if not self.reload_results:
             raise AssertionError("reload_config 调用次数超出预期")
@@ -169,7 +176,11 @@ async def test_external_config_overwrite_is_reported_without_rollback(
 ) -> None:
     service, config_path, config_manager, original_content = _prepare_service(monkeypatch, tmp_path, [])
 
-    async def overwrite_during_reload(changed_scopes: Optional[Sequence[str]] = None) -> bool:
+    async def overwrite_during_reload(
+        changed_scopes: Optional[Sequence[str]] = None,
+        *,
+        suppression_token: Optional[str] = None,
+    ) -> bool:
         config_manager.reload_calls.append(changed_scopes)
         config_path.write_bytes(original_content)
         return True
@@ -192,7 +203,11 @@ async def test_reload_failure_does_not_overwrite_external_config(
     service, config_path, config_manager, original_content = _prepare_service(monkeypatch, tmp_path, [])
     external_content = original_content.replace(b"half_life_hours = 24.0", b"half_life_hours = 48.0")
 
-    async def overwrite_then_reload(changed_scopes: Optional[Sequence[str]] = None) -> bool:
+    async def overwrite_then_reload(
+        changed_scopes: Optional[Sequence[str]] = None,
+        *,
+        suppression_token: Optional[str] = None,
+    ) -> bool:
         config_manager.reload_calls.append(changed_scopes)
         if len(config_manager.reload_calls) == 1:
             config_path.write_bytes(external_content)
@@ -210,7 +225,7 @@ async def test_reload_failure_does_not_overwrite_external_config(
 
 
 @pytest.mark.asyncio
-async def test_reload_callback_suppression_is_scoped_to_current_task(
+async def test_reload_callback_suppression_uses_explicit_token_across_tasks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -218,9 +233,16 @@ async def test_reload_callback_suppression_is_scoped_to_current_task(
     reload_started = asyncio.Event()
     allow_reload_to_finish = asyncio.Event()
 
-    async def blocking_reload(changed_scopes: Optional[Sequence[str]] = None) -> bool:
+    async def blocking_reload(
+        changed_scopes: Optional[Sequence[str]] = None,
+        *,
+        suppression_token: Optional[str] = None,
+    ) -> bool:
         config_manager.reload_calls.append(changed_scopes)
-        await service.on_config_reload(changed_scopes)
+        # 模拟跨任务/跨循环派发回调，显式传递 suppression_token 仍能精准抑制自身回调。
+        await asyncio.create_task(
+            service.on_config_reload(changed_scopes, suppression_token=suppression_token)
+        )
         reload_started.set()
         await allow_reload_to_finish.wait()
         return True
@@ -300,3 +322,283 @@ def test_static_memory_schema_matches_exclusive_config_bounds() -> None:
     assert fields["prune_threshold"]["max"] == 0.99
     assert fields["revive_threshold"]["min"] == 0.01
     assert fields["revive_threshold"]["max"] == 1
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_and_config_update_converge_to_main_loop_and_offload_disk_io(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    service, _, config_manager, _ = _prepare_service(monkeypatch, tmp_path, [True, True])
+    main_loop = asyncio.get_running_loop()
+    main_thread_id = threading.get_ident()
+    previous_loop = get_main_loop()
+
+    observed_reload_loops: list[asyncio.AbstractEventLoop] = []
+    observed_replace_threads: list[int] = []
+    observed_lifecycle_loops: list[tuple[str, asyncio.AbstractEventLoop]] = []
+
+    orig_replace = AMemorixHostService._replace_config_file
+
+    def tracked_replace(path: Path, content: bytes) -> None:
+        observed_replace_threads.append(threading.get_ident())
+        orig_replace(path, content)
+
+    async def tracked_reload_config(
+        changed_scopes: Optional[Sequence[str]] = None,
+        *,
+        suppression_token: Optional[str] = None,
+    ) -> bool:
+        observed_reload_loops.append(asyncio.get_running_loop())
+        config_manager.reload_calls.append(changed_scopes)
+        return config_manager.reload_results.pop(0)
+
+    async def tracked_ensure_startup() -> None:
+        observed_lifecycle_loops.append(("ensure_startup", asyncio.get_running_loop()))
+
+    async def tracked_shutdown_locked() -> None:
+        observed_lifecycle_loops.append(("shutdown", asyncio.get_running_loop()))
+
+    monkeypatch.setattr(AMemorixHostService, "_replace_config_file", staticmethod(tracked_replace))
+    monkeypatch.setattr(config_manager, "reload_config", tracked_reload_config)
+    monkeypatch.setattr(service, "_ensure_startup_task", tracked_ensure_startup)
+    monkeypatch.setattr(service, "_shutdown_locked", tracked_shutdown_locked)
+    monkeypatch.setattr(service, "is_enabled", lambda: True)
+
+    set_main_loop(main_loop)
+    try:
+        errors: list[BaseException] = []
+
+        def run_from_webui_thread() -> None:
+            worker_loop = asyncio.new_event_loop()
+            try:
+                worker_loop.run_until_complete(service.update_config({"plugin": {"enabled": False}}))
+                worker_loop.run_until_complete(service.update_raw_config("[a_memorix.plugin]\nenabled = true\n"))
+                worker_loop.run_until_complete(service.start())
+                worker_loop.run_until_complete(service.stop())
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                worker_loop.close()
+
+        thread = threading.Thread(target=run_from_webui_thread)
+        thread.start()
+        while thread.is_alive():
+            await asyncio.sleep(0.01)
+        thread.join()
+
+        assert not errors
+        assert observed_reload_loops == [main_loop, main_loop]
+        assert all(tid != main_thread_id for tid in observed_replace_threads)
+        assert observed_lifecycle_loops == [("ensure_startup", main_loop), ("shutdown", main_loop)]
+    finally:
+        set_main_loop(previous_loop)
+
+
+@pytest.mark.asyncio
+async def test_reload_and_stop_drain_inflight_invokes_before_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invoke_entered = asyncio.Event()
+    release_invoke = asyncio.Event()
+    events: list[str] = []
+
+    class _SlowInvokeKernel:
+        async def search_memory(self, request: Any) -> dict[str, Any]:
+            events.append("invoke_started")
+            invoke_entered.set()
+            await release_invoke.wait()
+            events.append("invoke_finished")
+            return {"summary": "ok", "hits": []}
+
+        async def shutdown(self) -> None:
+            events.append("kernel_shutdown")
+
+    service = AMemorixHostService()
+    kernel = _SlowInvokeKernel()
+    service._kernel = kernel  # type: ignore[assignment]
+    service._runtime_state = "ready"
+    monkeypatch.setattr(service, "is_enabled", lambda: True)
+    monkeypatch.setattr(service, "_read_config", lambda: {"plugin": {"enabled": False}})
+    monkeypatch.setattr("src.A_memorix.host_service.resolve_scope", lambda chat_id, cap: ({chat_id}, False))
+
+    inflight = asyncio.create_task(service.invoke("search_memory", {"query": "test", "chat_id": "c1"}))
+    await invoke_entered.wait()
+
+    reload_task = asyncio.create_task(service.reload())
+    await asyncio.sleep(0)
+    assert events == ["invoke_started"]
+
+    # 停机排空期间新到 invoke 应直接拒绝而不触发内核或重启
+    rejected = await service.invoke("ingest_text", {"external_id": "new-during-stop", "text": "x"})
+    assert rejected["success"] is False
+    assert rejected["reason"] == "a_memorix_stopping"
+
+    release_invoke.set()
+    result = await inflight
+    await reload_task
+
+    assert result["summary"] == "ok"
+    assert events == ["invoke_started", "invoke_finished", "kernel_shutdown"]
+    assert service._kernel is None
+    assert service._runtime_state == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_startup_queue_compacts_active_records_and_dead_letters_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class _MixedKernel:
+        def __init__(self) -> None:
+            self.fail_transient = True
+
+        async def ingest_text(self, **kwargs) -> dict[str, Any]:
+            ext_id = str(kwargs.get("external_id", ""))
+            if ext_id == "permanent-bad":
+                raise ValueError("invalid payload")
+            if ext_id == "transient-bad" and self.fail_transient:
+                return {"success": False, "detail": "temporary busy"}
+            return {"success": True, "stored_ids": [ext_id]}
+
+        async def image_memory(self, *, action: str, **kwargs) -> dict[str, Any]:
+            return {"success": True}
+
+    service = AMemorixHostService()
+    monkeypatch.setattr(service, "_read_config", lambda: {"storage": {"data_dir": str(tmp_path)}})
+    queue_path = tmp_path / "startup_write_queue.jsonl"
+    queue_path.write_text(
+        "not-json\n"
+        + "\n".join(
+            json.dumps(record, ensure_ascii=False)
+            for record in (
+                {
+                    "record_id": "done-ok",
+                    "component_name": "image_memory",
+                    "payload": {"action": "ingest", "image_base64": "A" * 4096},
+                    "created_at": 1.0,
+                },
+                {
+                    "record_id": "unknown-rec",
+                    "component_name": "unknown",
+                    "payload": {},
+                    "created_at": 2.0,
+                },
+                {
+                    "record_id": "perm-rec",
+                    "component_name": "ingest_text",
+                    "payload": {"external_id": "permanent-bad"},
+                    "created_at": 3.0,
+                },
+                {
+                    "record_id": "retry-rec",
+                    "component_name": "ingest_text",
+                    "payload": {"external_id": "transient-bad"},
+                    "created_at": 4.0,
+                },
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    kernel = _MixedKernel()
+    await service._ensure_startup_queue_cache()
+    assert service._startup_queue_pending_count == 3
+
+    read_calls = 0
+    orig_pending = service._startup_queue_pending_records
+
+    def count_reads() -> list[dict[str, Any]]:
+        nonlocal read_calls
+        read_calls += 1
+        return orig_pending()
+
+    monkeypatch.setattr(service, "_startup_queue_pending_records", count_reads)
+
+    # 第 1 次回放：已命中缓存不再重读；done-ok 移出，perm-rec 立即死信，retry-rec 保留为 attempts=1
+    await service._replay_startup_write_queue(kernel)  # type: ignore[arg-type]
+    assert read_calls == 0
+
+    active_rows = [json.loads(line) for line in queue_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [row["record_id"] for row in active_rows] == ["retry-rec"]
+    assert active_rows[0]["attempts"] == 1
+    assert service._startup_queue_pending_count == 1
+
+    dead_rows = [
+        json.loads(line)
+        for line in (tmp_path / "startup_write_queue.dead_letter.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["record_id"] for row in dead_rows] == ["perm-rec"]
+    assert dead_rows[0]["permanent"] is True
+
+    # 第 2、3 次继续失败后，retry-rec 也移入死信并清空活跃队列
+    await service._replay_startup_write_queue(kernel)  # type: ignore[arg-type]
+    await service._replay_startup_write_queue(kernel)  # type: ignore[arg-type]
+
+    assert queue_path.read_text(encoding="utf-8") == ""
+    assert service._startup_queue_pending_count == 0
+    dead_rows = [
+        json.loads(line)
+        for line in (tmp_path / "startup_write_queue.dead_letter.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["record_id"] for row in dead_rows] == ["perm-rec", "retry-rec"]
+    assert dead_rows[1]["attempts"] == 3
+    assert dead_rows[1]["permanent"] is False
+
+
+@pytest.mark.asyncio
+async def test_real_config_manager_reload_suppression_across_worker_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from src.config.config import CONFIG_VERSION, MODEL_CONFIG_VERSION, ConfigManager
+
+    monkeypatch.delenv("MAIBOT_SHARED_MODEL_CATALOG", raising=False)
+    monkeypatch.setattr("src.config.config.should_apply_legacy_migration", lambda _: False)
+    monkeypatch.setattr("src.common.logger.apply_log_retention", lambda _policy: None)
+
+    config_manager = ConfigManager()
+    config_manager.bot_config_path = tmp_path / "bot_config.toml"
+    config_manager.model_config_path = tmp_path / "model_config.toml"
+    config_manager.bot_config_path.write_text(f'[inner]\nversion = "{CONFIG_VERSION}"\n', encoding="utf-8")
+    config_manager.model_config_path.write_text(f'[inner]\nversion = "{MODEL_CONFIG_VERSION}"\n', encoding="utf-8")
+    config_manager.initialize()
+
+    service = AMemorixHostService()
+    reload_mock = AsyncMock()
+    monkeypatch.setattr(service, "reload", reload_mock)
+    monkeypatch.setattr("src.A_memorix.host_service._get_bot_config_path", lambda: config_manager.bot_config_path)
+    monkeypatch.setattr("src.A_memorix.host_service._get_config_manager", lambda: config_manager)
+    service.register_config_reload_callback()
+
+    main_loop = asyncio.get_running_loop()
+    previous_loop = get_main_loop()
+    set_main_loop(main_loop)
+    try:
+        errors: list[BaseException] = []
+
+        def save_from_webui_thread() -> None:
+            worker_loop = asyncio.new_event_loop()
+            try:
+                worker_loop.run_until_complete(service.update_config({"plugin": {"enabled": False}}))
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                worker_loop.close()
+
+        thread = threading.Thread(target=save_from_webui_thread)
+        thread.start()
+        while thread.is_alive():
+            await asyncio.sleep(0.01)
+        thread.join()
+
+        assert not errors
+        # update_config 抑制了自身的 on_config_reload 回调，只在 _reload_stable_config 中显式 reload 一次
+        assert reload_mock.await_count == 1
+
+        # 外部正常触发 ConfigManager.reload_config（无抑制令牌）应触发 on_config_reload -> service.reload()
+        assert await config_manager.reload_config(changed_scopes=("bot",), changed_sections=("a_memorix",)) is True
+        assert reload_mock.await_count == 2
+    finally:
+        set_main_loop(previous_loop)
