@@ -9,7 +9,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from '@tanstack/react-router'
 
@@ -54,6 +54,14 @@ export function OtherTab() {
   const [isResetting, setIsResetting] = useState(false)
   const [resetSetupPassword, setResetSetupPassword] = useState(false)
   const [shouldThrowError, setShouldThrowError] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // 性能与存储设置状态
   const [logCacheSize, setLogCacheSize] = useState(() => getSetting('logCacheSize'))
@@ -175,8 +183,19 @@ export function OtherTab() {
     if (!file) return
 
     setIsImporting(true)
+    const finishImport = () => {
+      if (mountedRef.current) {
+        setIsImporting(false)
+      }
+      // 清空 input，允许重复选择同一文件
+      if (fileInputRef.current) {
+        fileInputRef.current.value = ''
+      }
+    }
+
     const reader = new FileReader()
     reader.onload = (e) => {
+      if (!mountedRef.current) return
       try {
         const content = e.target?.result as string
         const settings = JSON.parse(content)
@@ -216,12 +235,29 @@ export function OtherTab() {
           variant: 'destructive',
         })
       } finally {
-        setIsImporting(false)
-        // 清空 input，允许重复选择同一文件
-        if (fileInputRef.current) {
-          fileInputRef.current.value = ''
-        }
+        finishImport()
       }
+    }
+    reader.onerror = () => {
+      console.error('读取设置文件失败:', reader.error)
+      if (mountedRef.current) {
+        toast({
+          title: t('settings.other.importFailed'),
+          description: t('settings.other.importInvalidDesc'),
+          variant: 'destructive',
+        })
+      }
+      finishImport()
+    }
+    reader.onabort = () => {
+      if (mountedRef.current) {
+        toast({
+          title: t('settings.other.importFailed'),
+          description: t('settings.other.importInvalidDesc'),
+          variant: 'destructive',
+        })
+      }
+      finishImport()
     }
     reader.readAsText(file)
   }

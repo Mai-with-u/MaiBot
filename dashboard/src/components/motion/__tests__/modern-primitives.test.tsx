@@ -182,7 +182,19 @@ describe('modern theme motion UI components', () => {
       fireEvent.pointerUp(button)
       expect(onComplete).not.toHaveBeenCalled()
 
-      fireEvent.pointerDown(button)
+      fireEvent.pointerDown(button, { button: 0 })
+      vi.advanceTimersByTime(500)
+      expect(onComplete).toHaveBeenCalledTimes(1)
+
+      // 禁止右键与重入覆盖，且 blur 立即取消当前长按
+      fireEvent.pointerDown(button, { button: 2 })
+      vi.advanceTimersByTime(500)
+      expect(onComplete).toHaveBeenCalledTimes(1)
+
+      fireEvent.pointerDown(button, { button: 0 })
+      vi.advanceTimersByTime(200)
+      fireEvent.keyDown(button, { key: 'Enter' })
+      fireEvent.blur(button)
       vi.advanceTimersByTime(500)
       expect(onComplete).toHaveBeenCalledTimes(1)
     } finally {

@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AppearanceTab } from '../AppearanceTab'
 import type { AnimationSettings } from '@/hooks/use-animation'
+import { deleteAsset } from '@/lib/asset-store'
 import type { ThemeProviderState } from '@/lib/theme-context'
 import { DEFAULT_ACCENT_COLOR_HEX, DEFAULT_ACCENT_COLOR_HSL, hexToHSL } from '@/lib/theme/palette'
 import { applyThemePipeline } from '@/lib/theme/pipeline'
@@ -55,6 +56,11 @@ vi.mock('@/lib/theme/pipeline', async (importOriginal) => {
 vi.mock('@/lib/theme/storage', () => ({
   exportThemeJSON: vi.fn(),
   importThemeJSON: vi.fn(),
+}))
+
+vi.mock('@/lib/asset-store', () => ({
+  deleteAsset: vi.fn(),
+  getAsset: vi.fn(),
 }))
 
 // CodeMirror 编辑器桩：暴露受控 textarea 以驱动 onChange
@@ -183,6 +189,7 @@ beforeEach(() => {
   animationState = { enableAnimations: true, setEnableAnimations: vi.fn() }
   vi.mocked(exportThemeJSON).mockReturnValue('{"mock":"theme"}')
   vi.mocked(importThemeJSON).mockReturnValue({ success: true, errors: [] })
+  vi.mocked(deleteAsset).mockResolvedValue(undefined)
 })
 
 afterEach(() => {
@@ -316,9 +323,30 @@ describe('AppearanceTab 主题色', () => {
     await new Promise((resolve) => setTimeout(resolve, 260))
     expect(themeState.updateThemeConfig).not.toHaveBeenCalled()
 
-    // 预览仍是默认主题色
-    const lastCall = vi.mocked(applyThemePipeline).mock.calls.at(-1)
-    expect(lastCall?.[0].accentColor).toBe(DEFAULT_ACCENT_COLOR_HSL)
+    // 相等短路：未形成有效新预览时不额外重跑样式管线
+    expect(applyThemePipeline).not.toHaveBeenCalled()
+  })
+
+  it('卸载时取消未落盘的强调色防抖并回滚预览样式', async () => {
+    const user = userEvent.setup()
+    const { unmount } = render(<AppearanceTab />)
+
+    const input = screen.getByRole('textbox', { name: 'settings.appearance.accentPrimary' })
+    await user.clear(input)
+    await user.type(input, '#ff0000')
+    await waitFor(() => {
+      expect(vi.mocked(applyThemePipeline).mock.calls.at(-1)?.[0].accentColor).toBe(
+        hexToHSL('#FF0000')
+      )
+    })
+
+    vi.mocked(applyThemePipeline).mockClear()
+    vi.mocked(themeState.updateThemeConfig).mockClear()
+    unmount()
+
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(themeState.updateThemeConfig).not.toHaveBeenCalled()
+    expect(vi.mocked(applyThemePipeline).mock.calls.at(-1)?.[0].accentColor).toBe('')
   })
 
   it('重置主题色按钮立即回写默认 accentColor 并还原输入框', async () => {
@@ -532,6 +560,22 @@ describe('AppearanceTab 样式微调与背景设置', () => {
     )
   })
 
+  it('背景设置：替换不再被引用的旧 assetId 后立即回收 Blob URL 并删库', async () => {
+    const user = userEvent.setup()
+    themeState = makeThemeState({
+      styleBackgroundConfig: {
+        modern: { page: { ...defaultBackgroundConfig, assetId: 'asset-old', type: 'image' } },
+      },
+    })
+    render(<AppearanceTab />)
+
+    await user.click(screen.getByRole('button', { name: 'settings.appearance.backgroundGroup' }))
+    const panel = await screen.findByRole('tabpanel')
+    await user.click(within(panel).getByRole('button', { name: 'mock-select-asset' }))
+
+    await waitFor(() => expect(deleteAsset).toHaveBeenCalledWith('asset-old'))
+  })
+
   it('背景设置：效果与组件 CSS 修改在草稿上累积后持久化', async () => {
     const user = userEvent.setup()
     render(<AppearanceTab />)
@@ -705,6 +749,7 @@ describe('AppearanceTab 样式微调 token 写入', () => {
         },
       },
     })
+    expect(applyThemePipeline).not.toHaveBeenCalled()
   })
 
   it('字体排版：字族与行高 Select 分别写入对应 token', async () => {

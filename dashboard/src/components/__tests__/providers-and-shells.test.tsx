@@ -4,7 +4,7 @@ import { act, cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { AssetStoreProvider } from '../asset-provider'
+import { AssetStoreProvider, cleanupUnusedBackgroundAssets } from '../asset-provider'
 import { EmbedPageShell } from '../embed-page-shell'
 import { HttpWarningBanner } from '../http-warning-banner'
 import { MotionProvider } from '../motion'
@@ -12,6 +12,7 @@ import { useAnimation } from '@/hooks/use-animation'
 import { useAssetStore } from '@/lib/asset-store-context'
 import * as assetStore from '@/lib/asset-store'
 import { exportSettings, importSettings, resetAllSettings } from '@/lib/settings-manager'
+import { defaultBackgroundConfig } from '@/lib/theme/tokens'
 
 const { authState } = vi.hoisted(() => ({
   authState: { checking: false },
@@ -36,6 +37,7 @@ vi.mock('@/components/background-layer', () => ({
 }))
 
 vi.mock('@/lib/asset-store', () => ({
+  deleteAsset: vi.fn(),
   getAsset: vi.fn(),
 }))
 
@@ -191,6 +193,40 @@ describe('AssetStoreProvider', () => {
     await user.click(screen.getByRole('button', { name: '加载资源' }))
     expect(await screen.findByText('缺失')).toBeInTheDocument()
     expect(createSpy).not.toHaveBeenCalled()
+  })
+
+  it('清理不再引用的旧背景资源时同时释放 Blob URL 与 IndexedDB 记录', async () => {
+    const user = userEvent.setup()
+    const blob = new Blob(['asset'])
+    vi.mocked(assetStore.getAsset).mockResolvedValue({
+      id: 'asset-a',
+      filename: 'asset.png',
+      type: 'image',
+      mimeType: 'image/png',
+      blob,
+      size: blob.size,
+      createdAt: Date.now(),
+    })
+    vi.mocked(assetStore.deleteAsset).mockResolvedValue(undefined)
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:asset-a')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+
+    render(
+      <AssetStoreProvider>
+        <AssetConsumer assetId="asset-a" />
+      </AssetStoreProvider>
+    )
+
+    await user.click(screen.getByRole('button', { name: '加载资源' }))
+    expect(await screen.findByText('blob:asset-a')).toBeInTheDocument()
+
+    cleanupUnusedBackgroundAssets(
+      { modern: { page: { ...defaultBackgroundConfig, type: 'image', assetId: 'asset-a' } } },
+      { modern: { page: { ...defaultBackgroundConfig, type: 'none' } } }
+    )
+
+    expect(revokeSpy).toHaveBeenCalledWith('blob:asset-a')
+    expect(assetStore.deleteAsset).toHaveBeenCalledWith('asset-a')
   })
 })
 

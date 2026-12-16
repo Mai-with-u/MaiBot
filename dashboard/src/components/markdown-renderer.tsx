@@ -176,14 +176,19 @@ function loadMathPluginSet(): Promise<MathPluginSet> {
     import('remark-math'),
     import('rehype-katex'),
     import('katex/dist/katex.min.css'),
-  ]).then(([remarkMathModule, rehypeKatexModule]) => {
-    mathPluginSet = {
-      remark: [remarkGfm, remarkMathModule.default],
-      rehype: [rehypeRaw, rehypeKatexModule.default],
-      rehypeUntrusted: [rehypeKatexModule.default],
-    }
-    return mathPluginSet
-  })
+  ])
+    .then(([remarkMathModule, rehypeKatexModule]) => {
+      mathPluginSet = {
+        remark: [remarkGfm, remarkMathModule.default],
+        rehype: [rehypeRaw, rehypeKatexModule.default],
+        rehypeUntrusted: [rehypeKatexModule.default],
+      }
+      return mathPluginSet
+    })
+    .catch((err) => {
+      mathPluginSetPromise = null
+      throw err
+    })
   return mathPluginSetPromise
 }
 

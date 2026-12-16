@@ -71,25 +71,25 @@ const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
     const scrollTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
     const [isScrolling, setIsScrolling] = React.useState(false)
     React.useEffect(() => () => clearTimeout(scrollTimer.current), [])
-    const [hasFixedHeight, setHasFixedHeight] = React.useState(false)
+    const hasFixedHeight = Boolean(
+      className &&
+        /(?:^|[\s:])(h-\d+|h-\[[\d.]+(?:px|rem|em)\]|min-h-\[[\d.]+(?:px|rem|em)\])(?=$|\s)/.test(
+          className
+        )
+    )
 
     // 合并 ref
     React.useImperativeHandle(ref, () => innerRef.current!)
 
-    // 检测是否设置了固定高度
-    React.useEffect(() => {
-      if (className) {
-        // 检查是否包含固定高度的类（如 h-20, h-[200px], min-h-[xxx] 等）
-        const hasFixedHeightClass =
-          /\b(h-\d+|h-\[[\d.]+(?:px|rem|em)\]|min-h-\[[\d.]+(?:px|rem|em)\])\b/.test(className)
-        setHasFixedHeight(hasFixedHeightClass)
-      }
-    }, [className])
-
     // 自动调整高度函数
     const adjustHeight = React.useCallback(() => {
       const textarea = innerRef.current
-      if (!textarea || !autoResize || hasFixedHeight) return
+      if (!textarea) return
+      if (!autoResize || hasFixedHeight) {
+        textarea.style.height = ''
+        textarea.style.overflowY = ''
+        return
+      }
 
       const scrollContainers = getScrollContainers(textarea)
 

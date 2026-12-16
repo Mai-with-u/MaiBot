@@ -1,10 +1,5 @@
 import { forwardRef, type ReactNode } from 'react'
-import {
-  AnimatePresence,
-  motion,
-  type AnimatePresenceProps,
-  type HTMLMotionProps,
-} from 'motion/react'
+import { AnimatePresence, motion, type HTMLMotionProps } from 'motion/react'
 
 import { useMotion } from '@/lib/motion'
 
@@ -247,11 +242,3 @@ export const MotionStaggerItem = forwardRef<HTMLDivElement, MotionStaggerItemPro
   }
 )
 MotionStaggerItem.displayName = 'MotionStaggerItem'
-
-export type MotionPresenceProps = AnimatePresenceProps & {
-  children?: ReactNode
-}
-
-export function MotionPresence({ children, ...props }: MotionPresenceProps) {
-  return <AnimatePresence {...props}>{children}</AnimatePresence>
-}
