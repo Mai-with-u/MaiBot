@@ -5,11 +5,14 @@ from types import SimpleNamespace
 from typing import Any, Literal, Optional, Protocol, cast
 from unittest.mock import AsyncMock, Mock
 import asyncio
+import gc
+import weakref
 
 import pytest
 
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
+from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import CycleEnd, CycleRuntimeState, MaisakaReasoningEngine, TurnStartContext
@@ -571,3 +574,44 @@ def test_group_scheduler_discards_consumed_pending_window() -> None:
 
     assert scheduler._pending is None
     assert scheduler._last_batch == ([], 0)
+
+
+def test_collect_pending_messages_releases_old_messages_and_resets_group_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("src.maisaka.turn_trigger.messages.get_online_bot_accounts", lambda _platform: set())
+    runtime = MaisakaHeartFlowChatting.__new__(MaisakaHeartFlowChatting)
+    monkeypatch.setattr(MaisakaHeartFlowChatting, "_max_context_size", property(lambda _self: 120))
+    runtime._chat_history = []
+    runtime.log_prefix = "test"
+    runtime._last_processed_index = 0
+    runtime._fixed_message_debouncer = cast(Any, SimpleNamespace(consume=Mock()))
+    scheduler = GroupTurnScheduler(runtime)
+    runtime._message_turn_scheduler = scheduler
+
+    total = MAX_RETAINED_MESSAGE_CACHE_SIZE * 15 + 1
+    first_ts = datetime.fromtimestamp(1000.0, timezone.utc)
+    first_message = SessionMessage(message_id="0", platform="qq", timestamp=first_ts)
+    first_message.received_at = first_ts
+    first_message.message_info = MessageInfo(user_info=UserInfo(user_id="user", user_nickname="user"))
+    runtime.message_cache = [first_message, *(_session_message(str(i), 1000.0 + i) for i in range(1, total))]
+    first_ref = weakref.ref(first_message)
+    del first_message
+
+    assert scheduler._take_new_batch() is True
+    assert scheduler._pending is not None
+    assert len(scheduler._pending.message_ids) == total
+
+    batch = runtime._collect_pending_messages()
+    assert len(batch) == total
+    assert len(runtime.message_cache) == MAX_RETAINED_MESSAGE_CACHE_SIZE
+    assert runtime._last_processed_index == MAX_RETAINED_MESSAGE_CACHE_SIZE
+    assert scheduler._pending is None
+    assert scheduler._last_batch == ([], 0)
+
+    del batch
+    gc.collect()
+    assert first_ref() is None
+
+    runtime.message_cache.append(_session_message("after-prune", 5000.0))
+    assert scheduler._take_new_batch() is True
