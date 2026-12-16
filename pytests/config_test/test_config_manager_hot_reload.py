@@ -5,13 +5,16 @@ from unittest.mock import AsyncMock, Mock
 from watchfiles import Change
 
 import asyncio
+import os
 import pytest
+import threading
 import tomlkit
 
+from src.common.runtime_loop import get_main_loop, set_main_loop
 from src.config.config import CONFIG_VERSION, MODEL_CONFIG_VERSION, ConfigManager
 from src.config.file_watcher import FileChange, FileWatcher, FileWatcherStats
 from src.config.shared_models import CATALOG_VERSION
-from src.config.shared_settings import RETENTION_DEFAULTS
+from src.config.shared_settings import RETENTION_DEFAULTS, shared_settings_path
 
 
 def _bot_config(style: int) -> str:
@@ -361,3 +364,93 @@ async def test_reload_config_model_scope_skips_bot_section_callbacks(monkeypatch
 
     assert notified_all == [1]
     assert notified_webui == []
+
+
+def test_shared_settings_symlink_resolves_bot_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_settings = (real_dir / "config.toml").resolve()
+    real_settings.write_text("", encoding="utf-8")
+    link_dir = tmp_path / "link"
+    try:
+        os.symlink(real_dir, link_dir)
+    except (OSError, NotImplementedError):
+        pytest.skip("当前环境不支持创建目录软链接")
+
+    monkeypatch.setenv("MAIBOT_SHARED_MODEL_CATALOG", str(link_dir / "model_catalog.toml"))
+    resolved = shared_settings_path()
+    assert resolved == real_settings
+    assert ConfigManager._resolve_changed_scopes([FileChange(Change.modified, real_settings)]) == ("bot",)
+
+
+@pytest.mark.asyncio
+async def test_reload_config_converges_to_main_loop_and_forwards_suppression_token(
+    manager: ConfigManager,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.config.config import Config
+
+    main_loop = asyncio.get_running_loop()
+    previous_loop = get_main_loop()
+    observed_loops: list[asyncio.AbstractEventLoop] = []
+    observed_tokens: list[tuple[tuple[str, ...], str | None]] = []
+
+    def fake_load(config_class, path, new_ver, override_repr=False):
+        return (Config() if config_class is Config else manager.get_model_config(), False, "test")
+
+    async def cb_with_token(scopes, *, suppression_token=None):
+        observed_loops.append(asyncio.get_running_loop())
+        observed_tokens.append((tuple(scopes), suppression_token))
+
+    monkeypatch.setattr("src.config.config._load_config_snapshot", fake_load)
+    manager.register_reload_callback(cb_with_token)
+    set_main_loop(main_loop)
+    try:
+        errors: list[BaseException] = []
+        result_holder: list[bool] = []
+
+        def run_from_worker_thread() -> None:
+            worker_loop = asyncio.new_event_loop()
+            try:
+                result = worker_loop.run_until_complete(
+                    manager.reload_config(["bot"], suppression_token="tok-123")
+                )
+                result_holder.append(result)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                worker_loop.close()
+
+        thread = threading.Thread(target=run_from_worker_thread)
+        thread.start()
+        while thread.is_alive():
+            await asyncio.sleep(0.01)
+        thread.join()
+
+        assert not errors
+        assert result_holder == [True]
+        assert observed_loops == [main_loop]
+        assert observed_tokens == [(("bot",), "tok-123")]
+    finally:
+        set_main_loop(previous_loop)
+
+
+def test_write_config_to_file_exposes_a_memorix_web_import_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.config.config import Config, write_config_to_file
+
+    target = tmp_path / "bot_config.toml"
+    cfg = Config()
+    write_config_to_file(cfg, target, CONFIG_VERSION)
+    written = tomlkit.loads(target.read_text(encoding="utf-8"))
+    assert "import" in written["a_memorix"]["web"]
+    assert "import_config" not in written["a_memorix"]["web"]
+
+    def broken_table(_item, override_repr=False):
+        return tomlkit.table()
+
+    monkeypatch.setattr("src.config.config.recursive_parse_item_to_table", broken_table)
+    with pytest.raises(KeyError):
+        write_config_to_file(cfg, target, CONFIG_VERSION)

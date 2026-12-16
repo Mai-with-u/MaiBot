@@ -2,7 +2,7 @@ from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from tomlkit.exceptions import ParseError
-from typing import Any, Callable, List, Mapping, Protocol, Sequence, TypeVar, cast
+from typing import Any, Callable, List, Mapping, Sequence, TypeVar, cast
 
 import asyncio
 import copy
@@ -18,6 +18,7 @@ from src.common.atomic_file import write_private
 from src.common.i18n import t
 from src.common.logger import get_logger
 from src.common.paths import get_instance_root
+from src.common.runtime_loop import run_on_main_loop
 from src.common.version import read_project_version
 from src.desktop_pet.config import DesktopPetConfig
 from src.files.config import FilesConfig
@@ -340,10 +341,13 @@ class ConfigManager:
         """
 
         changed_scopes: list[str] = []
+        shared_path = shared_settings_path()
+        resolved_shared_path = shared_path.resolve() if shared_path is not None else None
         for change in changes:
             file_name = change.path.name
             if (
-                file_name == "bot_config.toml" or change.path == shared_settings_path()
+                file_name == "bot_config.toml"
+                or (resolved_shared_path is not None and change.path.resolve() == resolved_shared_path)
             ) and "bot" not in changed_scopes:
                 changed_scopes.append("bot")
             if file_name in {"model_config.toml", CATALOG_FILENAME} and "model" not in changed_scopes:
@@ -478,30 +482,61 @@ class ConfigManager:
                 return True
         return False
 
+    @staticmethod
+    def _callback_accepts_suppression_token(callback: ConfigReloadCallback) -> bool:
+        """判断回调是否支持显式抑制令牌参数。"""
+
+        try:
+            parameters = inspect.signature(callback).parameters.values()
+        except (TypeError, ValueError):
+            return False
+
+        for parameter in parameters:
+            if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+            if parameter.name == "suppression_token" and parameter.kind in {
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            }:
+                return True
+        return False
+
     async def _invoke_reload_callback(
         self,
         callback: ConfigReloadCallback,
         changed_scopes: Sequence[str],
+        *,
+        suppression_token: str | None = None,
     ) -> None:
         """执行单个配置热重载回调。
 
         Args:
             callback: 要执行的回调对象。
             changed_scopes: 本次热重载命中的配置范围。
+            suppression_token: 显式抑制令牌，透传给支持抑制的回调。
         """
 
+        kwargs: dict[str, Any] = {}
+        if suppression_token is not None and self._callback_accepts_suppression_token(callback):
+            kwargs["suppression_token"] = suppression_token
+
         if self._callback_accepts_scopes(callback):
-            callback_with_scopes = cast(Callable[[Sequence[str]], object], callback)
-            result = callback_with_scopes(changed_scopes)
+            callback_with_scopes = cast(Callable[..., object], callback)
+            result = callback_with_scopes(changed_scopes, **kwargs)
         else:
-            callback_without_scopes = cast(Callable[[], object], callback)
-            result = callback_without_scopes()
+            callback_without_scopes = cast(Callable[..., object], callback)
+            result = callback_without_scopes(**kwargs)
         if inspect.isawaitable(result):
             result = await result
         if result is False:
             raise RuntimeError("配置重载回调返回失败")
 
-    async def _apply_pending_callbacks(self, scopes: Sequence[str]) -> bool:
+    async def _apply_pending_callbacks(
+        self,
+        scopes: Sequence[str],
+        *,
+        suppression_token: str | None = None,
+    ) -> bool:
         """仅在回调执行成功后清除待生效范围，保留失败或因超时中断的通知。"""
 
         success = True
@@ -509,7 +544,11 @@ class ConfigManager:
             if not any(scope in registration.pending_scopes for scope in scopes):
                 continue
             try:
-                await self._invoke_reload_callback(registration.callback, registration.pending_scopes)
+                await self._invoke_reload_callback(
+                    registration.callback,
+                    registration.pending_scopes,
+                    suppression_token=suppression_token,
+                )
             except Exception as exc:
                 success = False
                 logger.exception(
@@ -526,19 +565,38 @@ class ConfigManager:
         *,
         skip_if_unchanged: bool = False,
         changed_sections: Sequence[str] | None = None,
+        suppression_token: str | None = None,
     ) -> bool:
-        """重新加载主配置和模型配置。
+        """重新加载主配置和模型配置，统一收敛至主事件循环执行。
 
         Args:
             changed_scopes: 本次触发热重载的配置范围。
             skip_if_unchanged: 配置文件内容与已加载内容一致时，跳过重复重载。
             changed_sections: 显式请求通知的 bot 配置节名（如
                 ``["chat.reply_timing"]``），与实际变更一起参与回调筛选。
+            suppression_token: 显式回调抑制令牌，用于避免触发方重入自身回调。
 
         Returns:
             bool: 是否重载成功。
         """
 
+        return await run_on_main_loop(
+            self._reload_config_on_main_loop(
+                changed_scopes=changed_scopes,
+                skip_if_unchanged=skip_if_unchanged,
+                changed_sections=changed_sections,
+                suppression_token=suppression_token,
+            )
+        )
+
+    async def _reload_config_on_main_loop(
+        self,
+        changed_scopes: Sequence[str] | None = None,
+        *,
+        skip_if_unchanged: bool = False,
+        changed_sections: Sequence[str] | None = None,
+        suppression_token: str | None = None,
+    ) -> bool:
         normalized_scopes = self._normalize_changed_scopes(changed_scopes)
         if not normalized_scopes:
             logger.debug("配置热重载未命中有效范围，已跳过")
@@ -551,7 +609,10 @@ class ConfigManager:
                     self._config_files_match_loaded_fingerprints, normalized_scopes
                 ):
                     logger.debug("配置文件内容未变化，仅处理尚未生效的回调")
-                    return await self._apply_pending_callbacks(normalized_scopes)
+                    return await self._apply_pending_callbacks(
+                        normalized_scopes,
+                        suppression_token=suppression_token,
+                    )
 
                 global_config_new = self.global_config
                 model_config_new = self.model_config
@@ -611,7 +672,10 @@ class ConfigManager:
                     registration.pending_scopes = tuple(
                         dict.fromkeys((*registration.pending_scopes, *normalized_scopes))
                     )
-            if not await self._apply_pending_callbacks(normalized_scopes):
+            if not await self._apply_pending_callbacks(
+                normalized_scopes,
+                suppression_token=suppression_token,
+            ):
                 return False
             logger.info(t("config.hot_reload_completed"))
             return True
@@ -884,12 +948,9 @@ def write_config_to_file(
         full_config_data["web"].pop("services", None)
 
     if isinstance(config, Config):
-        try:
-            a_memorix_web = full_config_data["a_memorix"]["web"]
-            if "import_config" in a_memorix_web and "import" not in a_memorix_web:
-                a_memorix_web["import"] = a_memorix_web.pop("import_config")
-        except Exception:
-            logger.debug("A_Memorix 配置写出时转换 web.import_config 失败", exc_info=True)
+        a_memorix_web = full_config_data["a_memorix"]["web"]
+        if "import_config" in a_memorix_web and "import" not in a_memorix_web:
+            a_memorix_web["import"] = a_memorix_web.pop("import_config")
 
     if isinstance(config, Config) and shared_settings_path() is not None:
         strip_shared_settings(full_config_data)
@@ -908,10 +969,6 @@ def write_config_to_file(
     return content.encode("utf-8")
 
 
-class _IndexedConfig(Protocol):
-    def __getitem__(self, key: str) -> Any: ...
-
-
 class _ConfigProxy:
     """稳定配置代理，确保热重载后旧导入也能读取最新配置。"""
 
@@ -920,9 +977,6 @@ class _ConfigProxy:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._getter(), name)
-
-    def __getitem__(self, key: str) -> Any:
-        return cast(_IndexedConfig, self._getter())[key]
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "_getter":

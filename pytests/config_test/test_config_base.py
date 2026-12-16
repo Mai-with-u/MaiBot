@@ -520,3 +520,25 @@ class TestConfigBase:
         assert parsed.child.alpha == 42
         assert sorted(attrs.redundant_attributes) == ["extra_nested", "extra_top"]
         assert raw_input == {"beta": "hello", "extra_top": 123, "child": {"alpha": 42, "extra_nested": True}}
+
+    def test_dead_field_docs_cache_and_proxy_indexing_removed(self):
+        import src.config.config as config_module
+
+        assert not hasattr(config_base_module, "_FIELD_DOCS_CACHE")
+        assert not hasattr(config_module, "_IndexedConfig")
+        assert "__getitem__" not in config_module._ConfigProxy.__dict__
+
+        class Probe(ConfigBase):
+            item: int = 1
+            """字段 item"""
+
+        docs = Probe.get_class_field_docs()
+        assert docs == {"item": "字段 item"}
+        assert docs is not Probe.field_docs
+
+        with pytest.raises(AttributeError, match="Methods are not allowed"):
+            class BadProbe(ConfigBase):
+                item: int = 1
+
+                def extra(self) -> None:
+                    return None
