@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -10,6 +10,7 @@ import { ExtraParamsDialog } from '../extra-params-dialog'
 import { FloatingPanel } from '../floating-panel'
 import { KeyValueEditor } from '../key-value-editor'
 import { MultiSelect } from '../multi-select'
+import { Textarea } from '../textarea'
 
 const dndState = vi.hoisted(() => ({
   onDragEnd: undefined as
@@ -832,6 +833,45 @@ describe('KeyValueEditor', () => {
     )
     expect(screen.getByText('自定义占位')).toBeInTheDocument()
     expect(screen.getByText('0 个参数')).toBeInTheDocument()
+  })
+
+  it('JSON 编辑器收到自身变更回流时保留用户输入空白与格式', async () => {
+    function ControlledEditor() {
+      const [val, setVal] = useState<Record<string, unknown>>({})
+      return (
+        <KeyValueEditor
+          value={val}
+          onChange={(next) => setVal({ ...next })}
+        />
+      )
+    }
+    const user = userEvent.setup()
+    render(<ControlledEditor />)
+    await user.click(screen.getByRole('tab', { name: 'JSON 编辑' }))
+    const textarea = screen.getByRole('textbox')
+
+    fireEvent.change(textarea, { target: { value: '{"top_p":0.9}' } })
+    expect(textarea).toHaveValue('{"top_p":0.9}')
+  })
+})
+
+describe('Textarea', () => {
+  it('带 min-h-[...] 或 h-[...] 时首帧即识别为固定高度且不锁死 overflowY: hidden', () => {
+    const { container, rerender } = render(<Textarea className="min-h-[120px]" value="hello" readOnly />)
+    const textarea = container.querySelector('textarea')!
+    expect(textarea.style.overflowY).toBe('')
+    expect(textarea.style.height).toBe('')
+
+    rerender(<Textarea className="h-[200px]" value="hello" readOnly />)
+    expect(textarea.style.overflowY).toBe('')
+    expect(textarea.style.height).toBe('')
+
+    rerender(<Textarea value="hello" readOnly />)
+    expect(textarea.style.overflowY).toBe('hidden')
+
+    rerender(<Textarea value="hello" autoResize={false} readOnly />)
+    expect(textarea.style.overflowY).toBe('')
+    expect(textarea.style.height).toBe('')
   })
 })
 

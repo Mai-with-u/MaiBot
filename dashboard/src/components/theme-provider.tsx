@@ -15,6 +15,7 @@ import {
   saveThemePartial,
 } from '@/lib/theme/storage'
 import { applyThemePipeline, removeCustomCSS } from '@/lib/theme/pipeline'
+import { cleanupUnusedBackgroundAssets } from './asset-provider'
 import {
   applyMillenniumFonts,
   loadMillenniumCjkFont,
@@ -65,13 +66,19 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
   const [dashboardStylePreview, setDashboardStylePreview] = useState<DashboardStyle | null>(null)
   const displayedThemeConfig = useMemo(
     () =>
-      dashboardStylePreview === null
+      dashboardStylePreview === null || dashboardStylePreview === themeConfig.dashboardStyle
         ? themeConfig
         : { ...themeConfig, dashboardStyle: dashboardStylePreview },
     [themeConfig, dashboardStylePreview]
   )
   const [systemThemeTick, setSystemThemeTick] = useState(0)
   const inFlightSavesRef = useRef(0)
+  const themeConfigRef = useRef(themeConfig)
+  const lastAppliedPipelineRef = useRef<{ isDark: boolean; config: UserThemeConfig } | null>(null)
+
+  useEffect(() => {
+    themeConfigRef.current = themeConfig
+  }, [themeConfig])
 
   const resolvedTheme = useMemo<'dark' | 'light'>(() => {
     void systemThemeTick
@@ -104,11 +111,19 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
   }, [themeMode])
 
   useLayoutEffect(() => {
+    const isDark = resolvedTheme === 'dark'
+    if (
+      lastAppliedPipelineRef.current?.isDark === isDark &&
+      lastAppliedPipelineRef.current?.config === displayedThemeConfig
+    ) {
+      return
+    }
+    lastAppliedPipelineRef.current = { isDark, config: displayedThemeConfig }
+
     const root = document.documentElement
     root.classList.remove('light', 'dark')
     root.classList.add(resolvedTheme)
 
-    const isDark = resolvedTheme === 'dark'
     const dashboardStyle = displayedThemeConfig.dashboardStyle ?? DEFAULT_DASHBOARD_STYLE
 
     root.dataset.dashboardStyle = dashboardStyle
@@ -242,7 +257,12 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
   const updateThemeConfig = useCallback(
     (partial: Partial<UserThemeConfig>) => {
       saveThemePartial(partial)
-      setThemeConfig((prev) => ({ ...prev, ...partial }))
+      setThemeConfig((prev) => {
+        const hasChange = (Object.keys(partial) as Array<keyof UserThemeConfig>).some(
+          (key) => !Object.is(prev[key], partial[key])
+        )
+        return hasChange ? { ...prev, ...partial } : prev
+      })
 
       if (partial.dashboardStyle) {
         void persistRemoteWebUIStyle(partial.dashboardStyle)
@@ -252,12 +272,14 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
   )
 
   const resetTheme = useCallback(() => {
+    const previousBackgrounds = themeConfigRef.current.styleBackgroundConfig
     resetThemeToDefault()
     removeCustomCSS()
     setThemeMode(defaultTheme)
     const defaultThemeConfig = loadThemeConfig()
     setThemeConfig(defaultThemeConfig)
     void persistRemoteWebUIStyle(defaultThemeConfig.dashboardStyle)
+    cleanupUnusedBackgroundAssets(previousBackgrounds, defaultThemeConfig.styleBackgroundConfig)
   }, [defaultTheme, persistRemoteWebUIStyle])
 
   const value = useMemo(

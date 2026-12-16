@@ -5,6 +5,48 @@ import { DayButton, DayPicker, getDefaultClassNames } from 'react-day-picker'
 import { cn } from '@/lib/utils'
 import { Button, buttonVariants } from '@/components/ui/button'
 
+type DayPickerComponents = NonNullable<React.ComponentProps<typeof DayPicker>['components']>
+
+const CalendarRoot: NonNullable<DayPickerComponents['Root']> = ({
+  className,
+  rootRef,
+  ...props
+}) => <div data-slot="calendar" ref={rootRef} className={cn(className)} {...props} />
+
+const CalendarChevron: NonNullable<DayPickerComponents['Chevron']> = ({
+  className,
+  orientation,
+  ...props
+}) => {
+  if (orientation === 'left') {
+    return <ChevronLeftIcon className={cn('size-4', className)} {...props} />
+  }
+
+  if (orientation === 'right') {
+    return <ChevronRightIcon className={cn('size-4', className)} {...props} />
+  }
+
+  return <ChevronDownIcon className={cn('size-4', className)} {...props} />
+}
+
+const CalendarWeekNumber: NonNullable<DayPickerComponents['WeekNumber']> = ({
+  children,
+  ...props
+}) => (
+  <td {...props}>
+    <div className="flex size-[var(--cell-size)] items-center justify-center text-center">
+      {children}
+    </div>
+  </td>
+)
+
+const DEFAULT_CALENDAR_COMPONENTS: DayPickerComponents = {
+  Root: CalendarRoot,
+  Chevron: CalendarChevron,
+  DayButton: CalendarDayButton,
+  WeekNumber: CalendarWeekNumber,
+}
+
 function Calendar({
   className,
   classNames,
@@ -18,6 +60,10 @@ function Calendar({
   buttonVariant?: React.ComponentProps<typeof Button>['variant']
 }) {
   const defaultClassNames = getDefaultClassNames()
+  const mergedComponents = React.useMemo(
+    () => (components ? { ...DEFAULT_CALENDAR_COMPONENTS, ...components } : DEFAULT_CALENDAR_COMPONENTS),
+    [components]
+  )
 
   return (
     <DayPicker
@@ -105,33 +151,7 @@ function Calendar({
         hidden: cn('invisible', defaultClassNames.hidden),
         ...classNames,
       }}
-      components={{
-        Root: ({ className, rootRef, ...props }) => {
-          return <div data-slot="calendar" ref={rootRef} className={cn(className)} {...props} />
-        },
-        Chevron: ({ className, orientation, ...props }) => {
-          if (orientation === 'left') {
-            return <ChevronLeftIcon className={cn('size-4', className)} {...props} />
-          }
-
-          if (orientation === 'right') {
-            return <ChevronRightIcon className={cn('size-4', className)} {...props} />
-          }
-
-          return <ChevronDownIcon className={cn('size-4', className)} {...props} />
-        },
-        DayButton: CalendarDayButton,
-        WeekNumber: ({ children, ...props }) => {
-          return (
-            <td {...props}>
-              <div className="flex size-[var(--cell-size)] items-center justify-center text-center">
-                {children}
-              </div>
-            </td>
-          )
-        },
-        ...components,
-      }}
+      components={mergedComponents}
       {...props}
     />
   )

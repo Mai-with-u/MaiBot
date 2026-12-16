@@ -142,20 +142,41 @@ function LoginPanel() {
 
 function UserDirectory({ mapping }: { mapping: boolean }) {
   const runtime = useHostRuntime()
-  const [search, setSearch] = useState('')
+  const queryClient = useQueryClient()
+  const [searchInput, setSearchInput] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(30)
   const [copyError, setCopyError] = useState('')
   const viewport = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (searchInput === debouncedSearch) return
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchInput)
+      setPage(1)
+    }, 280)
+    return () => window.clearTimeout(timer)
+  }, [searchInput, debouncedSearch])
+
+  useEffect(() => {
+    return () => {
+      void queryClient.cancelQueries({
+        queryKey: ['qq-user-directory', runtime.selected_bot_id],
+      })
+    }
+  }, [queryClient, runtime.selected_bot_id])
+
   useEffect(() => {
     if (viewport.current) viewport.current.scrollTop = 0
-  }, [page, search, pageSize])
+  }, [page, debouncedSearch, pageSize])
+
   const users = useQuery({
-    queryKey: ['qq-user-directory', runtime.selected_bot_id, search, page, pageSize, mapping],
+    queryKey: ['qq-user-directory', runtime.selected_bot_id, debouncedSearch, page, pageSize, mapping],
     queryFn: () =>
       getPersonList({
         platform: 'qq',
-        search,
+        search: debouncedSearch,
         page,
         page_size: pageSize,
         exclude_numeric_user_ids: !mapping,
@@ -179,10 +200,9 @@ function UserDirectory({ mapping }: { mapping: boolean }) {
         <Input
           aria-label="搜索用户"
           placeholder="搜索昵称、名称或 ID"
-          value={search}
+          value={searchInput}
           onChange={(event) => {
-            setSearch(event.target.value)
-            setPage(1)
+            setSearchInput(event.target.value)
           }}
           className="max-w-md"
         />

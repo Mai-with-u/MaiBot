@@ -923,6 +923,22 @@ export function LocalCacheTab() {
   const [dataRelativePath, setDataRelativePath] = useState('')
   const [loadingDataEntries, setLoadingDataEntries] = useState(false)
   const [deletingDataPath, setDeletingDataPath] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  const imageListRequestIdRef = useRef<Record<LocalCacheImageTarget, number>>({
+    images: 0,
+    emoji: 0,
+  })
+  const logDirectoriesRequestIdRef = useRef(0)
+  const databaseStatsRequestIdRef = useRef(0)
+  const dataEntriesRequestIdRef = useRef(0)
+  const statsRequestIdRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const refreshImageList = useCallback(
     async (
@@ -930,6 +946,7 @@ export function LocalCacheTab() {
       page: number,
       filters: ImageDateFilters = imageDateFilters[target]
     ) => {
+      const requestId = ++imageListRequestIdRef.current[target]
       setLoadingImageTarget(target)
       try {
         const result = await getLocalCacheImages({
@@ -939,82 +956,109 @@ export function LocalCacheTab() {
           start_date: filters.startDate || undefined,
           end_date: filters.endDate || undefined,
         })
+        if (!mountedRef.current || imageListRequestIdRef.current[target] !== requestId) return
         setImageLists((current) => ({ ...current, [target]: result }))
       } catch (error) {
+        if (!mountedRef.current || imageListRequestIdRef.current[target] !== requestId) return
         toast({
           title: '获取图片列表失败',
           description: error instanceof Error ? error.message : '请稍后重试',
           variant: 'destructive',
         })
       } finally {
-        setLoadingImageTarget(null)
+        if (mountedRef.current && imageListRequestIdRef.current[target] === requestId) {
+          setLoadingImageTarget((current) => (current === target ? null : current))
+        }
       }
     },
     [imageDateFilters, toast]
   )
 
   const refreshLogDirectories = useCallback(async () => {
+    const requestId = ++logDirectoriesRequestIdRef.current
     setLoadingLogDirectories(true)
     try {
-      setLogDirectories(await getLocalCacheLogDirectories())
+      const result = await getLocalCacheLogDirectories()
+      if (!mountedRef.current || logDirectoriesRequestIdRef.current !== requestId) return
+      setLogDirectories(result)
     } catch (error) {
+      if (!mountedRef.current || logDirectoriesRequestIdRef.current !== requestId) return
       toast({
         title: '获取日志文件夹失败',
         description: error instanceof Error ? error.message : '请稍后重试',
         variant: 'destructive',
       })
     } finally {
-      setLoadingLogDirectories(false)
+      if (mountedRef.current && logDirectoriesRequestIdRef.current === requestId) {
+        setLoadingLogDirectories(false)
+      }
     }
   }, [toast])
 
   const refreshDatabaseStats = useCallback(async () => {
+    const requestId = ++databaseStatsRequestIdRef.current
     setLoadingDatabaseStats(true)
     try {
-      setDatabaseStats(await getLocalCacheDatabaseStats())
+      const result = await getLocalCacheDatabaseStats()
+      if (!mountedRef.current || databaseStatsRequestIdRef.current !== requestId) return
+      setDatabaseStats(result)
     } catch (error) {
+      if (!mountedRef.current || databaseStatsRequestIdRef.current !== requestId) return
       toast({
         title: '获取数据库统计失败',
         description: error instanceof Error ? error.message : '请稍后重试',
         variant: 'destructive',
       })
     } finally {
-      setLoadingDatabaseStats(false)
+      if (mountedRef.current && databaseStatsRequestIdRef.current === requestId) {
+        setLoadingDatabaseStats(false)
+      }
     }
   }, [toast])
 
   const refreshDataEntries = useCallback(
     async (relativePath: string) => {
+      const requestId = ++dataEntriesRequestIdRef.current
       setLoadingDataEntries(true)
       try {
         const result = await getLocalCacheDataEntries(relativePath)
+        if (!mountedRef.current || dataEntriesRequestIdRef.current !== requestId) return
         setDataEntries(result)
         setDataRelativePath(result.relative_path)
       } catch (error) {
+        if (!mountedRef.current || dataEntriesRequestIdRef.current !== requestId) return
         toast({
           title: '获取 data 目录失败',
           description: error instanceof Error ? error.message : '请稍后重试',
           variant: 'destructive',
         })
       } finally {
-        setLoadingDataEntries(false)
+        if (mountedRef.current && dataEntriesRequestIdRef.current === requestId) {
+          setLoadingDataEntries(false)
+        }
       }
     },
     [toast]
   )
 
   const refreshStats = useCallback(async () => {
+    const requestId = ++statsRequestIdRef.current
     setIsLoading(true)
     try {
-      setStats(await getLocalCacheStats())
+      const result = await getLocalCacheStats()
+      if (!mountedRef.current || statsRequestIdRef.current !== requestId) return
+      setStats(result)
     } catch (error) {
+      if (!mountedRef.current || statsRequestIdRef.current !== requestId) return
       toast({
         title: '获取本地缓存失败',
         description: error instanceof Error ? error.message : '请稍后重试',
         variant: 'destructive',
       })
     } finally {
-      setIsLoading(false)
+      if (mountedRef.current && statsRequestIdRef.current === requestId) {
+        setIsLoading(false)
+      }
     }
   }, [toast])
 
