@@ -108,19 +108,39 @@ impl SkinCache {
 
     pub fn read(&self, scope: &str, digest: &str, prefetch: bool) -> Option<String> {
         let _guard = self.disk.lock().ok()?;
-        let file = fs::File::open(self.directory.join(format!("{scope}-{digest}"))).ok()?;
+        let path = self.directory.join(format!("{scope}-{digest}"));
+        let file = fs::File::open(&path).ok()?;
         let mut bytes = Vec::new();
         (&file)
             .take(MAX_ASSET_BYTES + 1)
             .read_to_end(&mut bytes)
             .ok()?;
         let mime = Self::validate(&bytes, digest)?;
-        let _ = file.set_modified(SystemTime::now());
+        drop(file);
+        if let Err(error) = Self::touch_modified(&path) {
+            super::report(format!("无法更新皮肤缓存访问时间：{error}"));
+        }
         Some(if prefetch {
             String::new()
         } else {
             format!("data:{mime};base64,{}", STANDARD.encode(bytes))
         })
+    }
+
+    fn touch_modified(path: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .open(path)?
+                .set_modified(SystemTime::now())
+        }
+        #[cfg(not(windows))]
+        {
+            fs::File::open(path)?.set_modified(SystemTime::now())
+        }
     }
 
     pub fn save(&self, scope: &str, digest: &str, url: &str) -> Result<(), String> {
@@ -360,5 +380,27 @@ mod tests {
             .unwrap()
             .starts_with("data:image/png;base64,"));
         fs::remove_file(directory).unwrap();
+    }
+
+    #[test]
+    fn read_refreshes_modified_time_for_lru() {
+        let directory = std::env::temp_dir().join(super::super::id());
+        let scope = "a".repeat(64);
+        let bytes = b"\x89PNG\r\n\x1a\n";
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let url = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
+        let cache = SkinCache::new(directory.clone());
+        cache.save(&scope, &digest, &url).unwrap();
+        let file = directory.join(format!("{scope}-{digest}"));
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(cache.read(&scope, &digest, false), Some(url));
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        assert!(modified > SystemTime::UNIX_EPOCH);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -26,7 +26,67 @@ mod panel_layout;
 
 const PET_WIDTH: f64 = 260.0;
 type WindowResult<T> = Result<T, String>;
-type HitRect = [f64; 5];
+pub type HitRect = [f64; 5];
+
+struct Wake {
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl Wake {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn notify(&self) {
+        let _guard = self.lock.lock();
+        self.cvar.notify_all();
+    }
+}
+
+fn rects_bounds(rects: &[HitRect]) -> Option<[f64; 4]> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut any = false;
+    for &[x, y, width, height, _] in rects {
+        if width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        any = true;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + width);
+        max_y = max_y.max(y + height);
+    }
+    any.then_some([min_x, min_y, max_x, max_y])
+}
+
+#[cfg(any(windows, test))]
+fn pack_rgndata(rects: &mut [[i32; 4]]) -> Vec<i32> {
+    rects.sort_unstable_by_key(|rect| (rect[1], rect[0], rect[3], rect[2]));
+    let mut left = i32::MAX;
+    let mut top = i32::MAX;
+    let mut right = i32::MIN;
+    let mut bottom = i32::MIN;
+    for &[l, t, r, b] in rects.iter() {
+        left = left.min(l);
+        top = top.min(t);
+        right = right.max(r);
+        bottom = bottom.max(b);
+    }
+    let count = rects.len() as i32;
+    let mut words = Vec::with_capacity(8 + rects.len() * 4);
+    words.extend_from_slice(&[32, 1, count, count * 16, left, top, right, bottom]);
+    for &[l, t, r, b] in rects.iter() {
+        words.extend_from_slice(&[l, t, r, b]);
+    }
+    words
+}
 
 /// The bottom-center of the pet viewport, in physical desktop pixels.
 /// Persist separately from Electron's former DIP-based anchor coordinates.
@@ -298,6 +358,7 @@ struct PetState {
     desktop_scale: f64,
     renderer_zoom: f64,
     rects: Vec<HitRect>,
+    rects_bounds: Option<[f64; 4]>,
     monitors: Vec<Area>,
     #[cfg(not(windows))]
     ignored: Option<bool>,
@@ -324,6 +385,7 @@ pub struct PetWindowController {
     viewport: Mutex<Option<panel_layout::Viewport>>,
     dirty: AtomicBool,
     stopped: AtomicBool,
+    wake: Arc<Wake>,
 }
 
 impl PetWindowController {
@@ -353,6 +415,8 @@ impl PetWindowController {
         });
         let area = nearest_area(&areas, anchor).unwrap_or(primary_area);
         let height = (area.height / area.scale).clamp(460.0, 900.0);
+        let initial_rects = vec![[47.0, height - 155.0, 166.0, 139.0, 42.0]];
+        let initial_bounds = rects_bounds(&initial_rects);
         let controller = Arc::new(Self {
             window: window.clone(),
             drag: Mutex::new(None),
@@ -364,7 +428,8 @@ impl PetWindowController {
                 scale: area.scale,
                 desktop_scale: area.scale,
                 renderer_zoom: 1.0,
-                rects: vec![[47.0, height - 155.0, 166.0, 139.0, 42.0]],
+                rects: initial_rects,
+                rects_bounds: initial_bounds,
                 monitors: areas,
                 #[cfg(not(windows))]
                 ignored: None,
@@ -373,6 +438,7 @@ impl PetWindowController {
             viewport: Mutex::new(None),
             dirty: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            wake: Wake::new(),
         });
         controller.place()?;
         #[cfg(windows)]
@@ -383,9 +449,7 @@ impl PetWindowController {
             if let Some(controller) = weak.upgrade() {
                 match event {
                     WindowEvent::Destroyed => controller.stop(),
-                    WindowEvent::ScaleFactorChanged { .. } => {
-                        controller.dirty.store(true, Ordering::Release)
-                    }
+                    WindowEvent::ScaleFactorChanged { .. } => controller.mark_dirty(),
                     _ => {}
                 }
             }
@@ -425,12 +489,33 @@ impl PetWindowController {
                         controller.stop();
                         break;
                     }
+                    let wake = controller.wake.clone();
+                    #[cfg(windows)]
+                    let wait = Duration::from_secs(1).saturating_sub(monitor_check.elapsed());
+                    #[cfg(not(windows))]
+                    let wait = Duration::from_millis(32);
+                    let guard = match wake.lock.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => break,
+                    };
+                    if controller.stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let need_wait = !controller.dirty.load(Ordering::Acquire);
                     drop(controller); // The sleeping worker must not keep a closed controller alive.
-                    thread::sleep(Duration::from_millis(32));
+                    if need_wait {
+                        drop(wake.cvar.wait_timeout(guard, wait));
+                    }
                 }
             })
             .map_err(|error| error.to_string())?;
         Ok(controller)
+    }
+
+    fn mark_dirty(&self) {
+        let _guard = self.wake.lock.lock();
+        self.dirty.store(true, Ordering::Release);
+        self.wake.cvar.notify_all();
     }
 
     fn active(&self) -> WindowResult<()> {
@@ -467,7 +552,7 @@ impl PetWindowController {
 
     #[cfg(not(windows))]
     fn place(&self) -> WindowResult<()> {
-        let (anchor, height, scale, _desktop_scale, _zoom) = {
+        let (anchor, height, _scale, _desktop_scale, _zoom) = {
             let state = lock(&self.state)?;
             (
                 state.anchor,
@@ -530,18 +615,24 @@ impl PetWindowController {
             .collect();
         let gesture = lock(&self.drag)?;
         let mut state = lock(&self.state)?;
-        if state.monitors == areas {
+        let scale_changed = (state.desktop_scale - scale).abs() > f64::EPSILON;
+        if state.monitors == areas && !scale_changed {
             return Ok(());
         }
-        // Preserve freely placed anchors during ordinary use; clamp only when the display layout changes.
-        state.monitors = areas;
-        if gesture.is_some() {
-            state.constrain_on_release = true;
-        } else if state.constrain_anchor()? {
-            self.dirty.store(true, Ordering::Release);
+        if scale_changed {
+            self.mark_dirty();
         }
-        #[cfg(windows)]
-        self.dirty.store(true, Ordering::Release);
+        // Preserve freely placed anchors during ordinary use; clamp only when the display layout changes.
+        if state.monitors != areas {
+            state.monitors = areas;
+            if gesture.is_some() {
+                state.constrain_on_release = true;
+            } else if state.constrain_anchor()? {
+                self.mark_dirty();
+            }
+            #[cfg(windows)]
+            self.mark_dirty();
+        }
         Ok(())
     }
 
@@ -557,22 +648,33 @@ impl PetWindowController {
             let cursor = self.cursor()?;
             let position = native(self.window.inner_position())?;
             let native_scale = native(self.window.scale_factor())?;
-            let scale = desktop_scale(&self.window, native_scale)?;
-            let position = desktop_point(
-                Anchor {
-                    x: position.x as f64,
-                    y: position.y as f64,
-                },
-                native_scale,
-                scale,
-            );
             let ignore = {
                 let gesture = lock(&self.drag)?;
                 let state = lock(&self.state)?;
+                let scale = state.desktop_scale;
+                let position = desktop_point(
+                    Anchor {
+                        x: position.x as f64,
+                        y: position.y as f64,
+                    },
+                    native_scale,
+                    scale,
+                );
                 let css_scale = scale * state.renderer_zoom;
                 let point = pointer_relative_to_window(cursor, position, css_scale);
-                let ignore =
-                    gesture.is_none() && !state.rects.iter().any(|rect| contains(*rect, point));
+                let in_window = point.x >= 0.0
+                    && point.x <= PET_WIDTH
+                    && point.y >= 0.0
+                    && point.y <= state.height;
+                let in_bounds = in_window
+                    && state.rects_bounds.is_some_and(|[min_x, min_y, max_x, max_y]| {
+                        point.x >= min_x
+                            && point.x <= max_x
+                            && point.y >= min_y
+                            && point.y <= max_y
+                    });
+                let ignore = gesture.is_none()
+                    && (!in_bounds || !state.rects.iter().any(|rect| contains(*rect, point)));
                 if state.ignored == Some(ignore) {
                     return Ok(());
                 }
@@ -644,7 +746,7 @@ impl PetWindowController {
         // The bounds and anchor are already committed. A repeated skin notification
         // may be identical, so let the normal placement worker retry on failure.
         self.place()
-            .inspect_err(|_| self.dirty.store(true, Ordering::Release))
+            .inspect_err(|_| self.mark_dirty())
     }
 
     pub fn region(&self, rects: Vec<HitRect>, scale: f64) -> WindowResult<()> {
@@ -652,12 +754,14 @@ impl PetWindowController {
         valid_scale(scale)?;
         validate_rects(&rects)?;
         let native_scale = native(self.window.scale_factor())?;
+        let bounds = rects_bounds(&rects);
         let mut state = lock(&self.state)?;
         state.rects = rects;
+        state.rects_bounds = bounds;
         let zoom = scale / native_scale;
         if state.renderer_zoom != zoom {
             state.renderer_zoom = zoom;
-            self.dirty.store(true, Ordering::Release);
+            self.mark_dirty();
         }
         drop(state);
         #[cfg(windows)]
@@ -693,38 +797,61 @@ impl PetWindowController {
             let state = lock(&self.state)?;
             (state.rects.clone(), state.scale)
         };
+        let mut plain: Vec<[i32; 4]> = Vec::new();
+        let mut rounded: Vec<([i32; 4], i32)> = Vec::new();
+        for [x, y, width, height, corner] in rects {
+            if width == 0.0 || height == 0.0 {
+                continue;
+            }
+            let (left, top, right, bottom) = (
+                (x * scale).floor() as i32,
+                (y * scale).floor() as i32,
+                ((x + width) * scale).ceil() as i32,
+                ((y + height) * scale).ceil() as i32,
+            );
+            if right <= left || bottom <= top {
+                continue;
+            }
+            let diameter = (corner.min(width / 2.0).min(height / 2.0) * 2.0 * scale).round() as i32;
+            if diameter == 0 {
+                plain.push([left, top, right, bottom]);
+            } else {
+                rounded.push(([left, top, right, bottom], diameter));
+            }
+        }
+        let rgndata = (!plain.is_empty()).then(|| pack_rgndata(&mut plain));
         let window = self.window.clone();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         native(self.window.run_on_main_thread(move || {
             use win32::Win32::Graphics::Gdi::{
-                CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
+                CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, ExtCreateRegion,
+                SetWindowRgn, RGNDATA, RGN_OR,
             };
             let result = (|| {
                 let hwnd = win32::Win32::Foundation::HWND(native(window.hwnd())?.0);
                 unsafe {
-                    let combined = CreateRectRgn(0, 0, 0, 0);
+                    let combined = if let Some(data) = rgndata {
+                        ExtCreateRegion(
+                            None,
+                            (data.len() * std::mem::size_of::<i32>()) as u32,
+                            data.as_ptr().cast::<RGNDATA>(),
+                        )
+                    } else {
+                        CreateRectRgn(0, 0, 0, 0)
+                    };
                     if combined.0.is_null() {
                         return Err("无法创建桌宠窗口区域".into());
                     }
-                    for [x, y, width, height, corner] in rects {
-                        if width == 0.0 || height == 0.0 {
-                            continue;
-                        }
-                        let diameter = (corner.min(width / 2.0).min(height / 2.0) * 2.0 * scale)
-                            .round() as i32;
-                        let (left, top, right, bottom) = (
-                            (x * scale).floor() as i32,
-                            (y * scale).floor() as i32,
-                            ((x + width) * scale).ceil() as i32,
-                            ((y + height) * scale).ceil() as i32,
-                        );
+                    for (bounds, diameter) in rounded {
                         // RoundRectRgn drops the last row/column even at radius zero.
-                        // Alpha-region runs can be exactly one pixel tall.
-                        let region = if diameter == 0 {
-                            CreateRectRgn(left, top, right, bottom)
-                        } else {
-                            CreateRoundRectRgn(left, top, right + 1, bottom + 1, diameter, diameter)
-                        };
+                        let region = CreateRoundRectRgn(
+                            bounds[0],
+                            bounds[1],
+                            bounds[2] + 1,
+                            bounds[3] + 1,
+                            diameter,
+                            diameter,
+                        );
                         if region.0.is_null() {
                             let _ = DeleteObject(combined.into());
                             return Err("无法创建桌宠交互区域".into());
@@ -793,7 +920,7 @@ impl PetWindowController {
                 #[cfg(windows)]
                 self.place()?;
                 #[cfg(not(windows))]
-                self.dirty.store(true, Ordering::Release);
+                self.mark_dirty();
                 Ok(())
             },
             send,
@@ -806,7 +933,7 @@ impl PetWindowController {
         let mut state = lock(&self.state)?;
         if state.constrain_on_release {
             if state.constrain_anchor()? {
-                self.dirty.store(true, Ordering::Release);
+                self.mark_dirty();
             }
             state.constrain_on_release = false;
         }
@@ -814,7 +941,9 @@ impl PetWindowController {
     }
 
     pub fn stop(&self) {
+        let _guard = self.wake.lock.lock();
         self.stopped.store(true, Ordering::Release);
+        self.wake.cvar.notify_all();
     }
 }
 
@@ -875,6 +1004,28 @@ mod drag_tests {
             .unwrap();
         assert_eq!(end["type"], "drag_ended");
         assert_eq!(end["gesture_id"], events[0]["gesture_id"]);
+    }
+
+    #[test]
+    fn pack_rgndata_orders_rects_and_computes_bounds() {
+        let mut rects = [[10, 20, 30, 25], [0, 5, 12, 10]];
+        let words = pack_rgndata(&mut rects);
+        assert_eq!(&words[0..8], &[32, 1, 2, 32, 0, 5, 30, 25]);
+        assert_eq!(&words[8..12], &[0, 5, 12, 10]);
+        assert_eq!(&words[12..16], &[10, 20, 30, 25]);
+    }
+
+    #[test]
+    fn rects_bounds_skips_empty_rects_and_computes_envelope() {
+        assert_eq!(rects_bounds(&[[0.0, 0.0, 0.0, 10.0, 0.0]]), None);
+        assert_eq!(
+            rects_bounds(&[
+                [10.0, 20.0, 30.0, 40.0, 0.0],
+                [5.0, 25.0, 10.0, 5.0, 4.0],
+                [100.0, 100.0, 0.0, 10.0, 0.0],
+            ]),
+            Some([5.0, 20.0, 40.0, 60.0])
+        );
     }
 }
 
@@ -940,6 +1091,7 @@ pub struct RecordsWindowController {
     window: WebviewWindow,
     gesture: Mutex<Option<Resize>>,
     stopped: AtomicBool,
+    wake: Arc<Wake>,
 }
 
 impl RecordsWindowController {
@@ -948,12 +1100,13 @@ impl RecordsWindowController {
             window: window.clone(),
             gesture: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            wake: Wake::new(),
         });
         let weak = Arc::downgrade(&controller);
         window.on_window_event(move |event| {
             if let Some(controller) = weak.upgrade() {
                 match event {
-                    WindowEvent::Destroyed => controller.stopped.store(true, Ordering::Release),
+                    WindowEvent::Destroyed => controller.stop(),
                     WindowEvent::Focused(false) => {
                         controller.end();
                     }
@@ -971,6 +1124,25 @@ impl RecordsWindowController {
                 if controller.stopped.load(Ordering::Acquire) {
                     break;
                 }
+                let wake = controller.wake.clone();
+                let wake_guard = match wake.lock.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => break,
+                };
+                let has_gesture = controller
+                    .gesture
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if !has_gesture {
+                    let is_stopped = controller.stopped.load(Ordering::Acquire);
+                    drop(controller);
+                    if !is_stopped {
+                        drop(wake.cvar.wait(wake_guard));
+                    }
+                    continue;
+                }
+                drop(wake_guard);
                 if let Err(error) = controller.resize_step() {
                     if !controller.stopped.load(Ordering::Acquire) {
                         eprintln!("记录窗口缩放失败: {error}");
@@ -982,6 +1154,12 @@ impl RecordsWindowController {
             })
             .map_err(|error| error.to_string())?;
         Ok(controller)
+    }
+
+    fn stop(&self) {
+        let _guard = self.wake.lock.lock();
+        self.stopped.store(true, Ordering::Release);
+        self.wake.cvar.notify_all();
     }
 
     pub fn control(&self, action: &str) -> WindowResult<bool> {
@@ -1054,6 +1232,7 @@ impl RecordsWindowController {
                 height: size.y,
             },
         });
+        self.wake.notify();
         Ok(())
     }
 
@@ -1100,5 +1279,6 @@ impl RecordsWindowController {
             Ok(mut gesture) => *gesture = None,
             Err(error) => eprintln!("记录窗口状态锁已损坏: {error}"),
         }
+        self.wake.notify();
     }
 }

@@ -47,16 +47,47 @@ def validate_chat_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"text": text, "images": normalized}
 
 
-def read_request(directory: Path, request_id: str) -> Dict[str, Any]:
+def _read_request_json(
+    directory: Path,
+    request_id: str,
+    *,
+    prefix: str = "",
+    too_large_message: str,
+    invalid_message: str,
+) -> Dict[str, Any]:
     if not re.fullmatch(r"[0-9a-f]{32}", request_id):
         raise ValueError("无效的桌宠请求 ID")
-    path = directory / f"{request_id}.json"
+    path = directory / f"{prefix}{request_id}.json"
     try:
         if path.stat().st_size > MAX_REQUEST_BYTES:
-            raise ValueError("图文消息过大")
+            raise ValueError(too_large_message)
         request = json.loads(path.read_text("utf-8"))
         if not isinstance(request, dict):
-            raise ValueError("图文请求必须是 JSON 对象")
-        return validate_chat_request(request)
+            raise ValueError(invalid_message)
+        return request
     finally:
         path.unlink(missing_ok=True)
+
+
+def read_request(directory: Path, request_id: str) -> Dict[str, Any]:
+    request = _read_request_json(
+        directory,
+        request_id,
+        too_large_message="图文消息过大",
+        invalid_message="图文请求必须是 JSON 对象",
+    )
+    return validate_chat_request(request)
+
+
+def read_todo_request(directory: Path, request_id: str) -> Dict[str, Any]:
+    """读取大载荷本地待办临时 JSON 文件，并在读取或校验后删除。"""
+    request = _read_request_json(
+        directory,
+        request_id,
+        prefix="todo_",
+        too_large_message="待办请求过大",
+        invalid_message="待办请求必须是 JSON 对象",
+    )
+    if not isinstance(request.get("action"), str):
+        raise ValueError("待办请求缺少有效的 action")
+    return request

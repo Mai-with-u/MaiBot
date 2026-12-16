@@ -1324,20 +1324,31 @@ async fn pet_call(window: WebviewWindow, method: String, args: Vec<Value>) -> Re
         ),
         "explore" => send_event(app, json!({"type":"explore","goal":args.first()})),
         "fit" => {
-            controller.fit(number(&args, 0)?, number(&args, 1)?)?;
+            let scale = number(&args, 0)?;
+            let height = number(&args, 1)?;
+            tauri::async_runtime::spawn_blocking(move || controller.fit(scale, height))
+                .await
+                .map_err(error)??;
             Ok(Value::Null)
         }
         #[cfg(windows)]
         "skin_bounds" => {
-            controller.skin_bounds(number(&args, 0)?, number(&args, 1)?, number(&args, 2)?)?;
+            let left = number(&args, 0)?;
+            let right = number(&args, 1)?;
+            let top = number(&args, 2)?;
+            tauri::async_runtime::spawn_blocking(move || controller.skin_bounds(left, right, top))
+                .await
+                .map_err(error)??;
             Ok(Value::Null)
         }
         "region" => {
-            controller.region(
+            let rects: Vec<windows::HitRect> =
                 serde_json::from_value(args.first().ok_or("缺少窗口区域")?.clone())
-                    .map_err(error)?,
-                number(&args, 1)?,
-            )?;
+                    .map_err(error)?;
+            let scale = number(&args, 1)?;
+            tauri::async_runtime::spawn_blocking(move || controller.region(rects, scale))
+                .await
+                .map_err(error)??;
             Ok(Value::Null)
         }
         "drag_begin" => {
@@ -1589,10 +1600,34 @@ async fn execute(app: &tauri::AppHandle, session: Session, nonce: &str, command:
     }
 }
 
+struct JsonByteBudget {
+    remaining: usize,
+}
+
+impl std::io::Write for JsonByteBudget {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.remaining {
+            self.remaining = 0;
+            return Err(std::io::Error::other("json byte budget exceeded"));
+        }
+        self.remaining -= buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn exceeds_json_limit(value: &Value, limit: usize) -> bool {
+    let mut budget = JsonByteBudget { remaining: limit };
+    serde_json::to_writer(&mut budget, value).is_err()
+}
+
 #[tauri::command]
-async fn transport_message(window: WebviewWindow, nonce: String, payload: Value) -> Reply {
+async fn transport_message(window: WebviewWindow, nonce: String, mut payload: Value) -> Reply {
     let auth = authenticated_window(&window, &nonce)?;
-    if payload.to_string().len() > 65 * 1024 * 1024 {
+    if exceeds_json_limit(&payload, 65 * 1024 * 1024) {
         return Err("传输消息过大".into());
     }
     let app = window.app_handle();
@@ -1662,7 +1697,10 @@ async fn transport_message(window: WebviewWindow, nonce: String, payload: Value)
                 fail_token_discovery(&window, &auth.label, REASON);
                 return Err(REASON.into());
             }
-            let bots = payload["bots"].as_array().ok_or("机器人列表无效")?;
+            let bots = match payload["bots"].take() {
+                Value::Array(bots) => bots,
+                _ => return Err("机器人列表无效".into()),
+            };
             if bots.len() > 1000
                 || bots.iter().any(|bot| {
                     !bot["bot_id"].as_str().is_some_and(|v| hex(v, 32))
@@ -1747,7 +1785,7 @@ async fn transport_message(window: WebviewWindow, nonce: String, payload: Value)
                     .as_mut()
                     .filter(|current| current.label == auth.label)
                     .ok_or("登录已切换")?;
-                current.bots.clone_from(bots);
+                current.bots.clone_from(&bots);
                 let failures = std::mem::take(&mut current.credential_save_failures);
                 if let Some(sender) = state.discovery.take() {
                     let _ = sender.send(Ok(json!({"bots":bots,"credentialSaveFailures":failures})));
@@ -1769,7 +1807,8 @@ async fn transport_message(window: WebviewWindow, nonce: String, payload: Value)
                 .unwrap()
                 .auth
                 .as_mut()
-                .unwrap()
+                .filter(|current| current.label == auth.label)
+                .ok_or("登录已切换")?
                 .connected = false;
             window.show().map_err(error)?;
             // 重新打开同一个登录页，沿用认证缓存；不清 Cookie，也不把密码转交主进程。
@@ -1797,7 +1836,7 @@ async fn transport_message(window: WebviewWindow, nonce: String, payload: Value)
             };
             if let Some(generation) = generation {
                 let handle = app.clone();
-                let text = payload["text"].clone();
+                let text = payload["text"].take();
                 tauri::async_runtime::spawn(async move {
                     let _ = page(
                         &handle,
@@ -1820,7 +1859,7 @@ async fn transport_message(window: WebviewWindow, nonce: String, payload: Value)
             {
                 let pending = state.pending.remove(request).unwrap();
                 let result = if payload["ok"] == true {
-                    Ok(payload["data"].clone())
+                    Ok(payload["data"].take())
                 } else {
                     Err(payload["error"]
                         .as_str()
@@ -1845,7 +1884,7 @@ async fn transport_message(window: WebviewWindow, nonce: String, payload: Value)
                 .filter(|v| v.len() <= 128)
                 .ok_or("指令 ID 无效")?
                 .to_string();
-            let command = payload["command"].clone();
+            let command = payload["command"].take();
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let generation = session.generation.clone();
@@ -2005,7 +2044,35 @@ fn main() {
                         }
                         _ => {
                             if app.get_webview_window("pet").is_some() {
-                                show_pet(app)
+                                let session = app
+                                    .state::<Shared>()
+                                    .lock()
+                                    .unwrap()
+                                    .session
+                                    .clone()
+                                    .filter(|s| s.frontend_ready);
+                                if let Some(session) = session {
+                                    let handle = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let result: Result<(), String> = async {
+                                            #[cfg(windows)]
+                                            let guard = preferences::CHANGES.lock().await;
+                                            let (request, receiver) =
+                                                queue_pet_visibility(&handle, &session, true).await?;
+                                            #[cfg(windows)]
+                                            drop(guard);
+                                            wait_reply(&handle, request, receiver, 15).await?;
+                                            Ok(())
+                                        }
+                                        .await;
+                                        if let Err(e) = result {
+                                            report(e);
+                                        }
+                                    });
+                                    Ok(())
+                                } else {
+                                    show_pet(app)
+                                }
                             } else {
                                 show_login(app)
                             }
@@ -2166,5 +2233,17 @@ mod tests {
             json!(nonce)
         )));
         assert!(guard.contains(&format!("transport?.nonce === {}", json!(nonce))));
+    }
+
+    #[test]
+    fn exceeds_json_limit_matches_serialized_length_without_allocation() {
+        let value = json!({
+            "type": "command",
+            "text": "hello \"world\" \n 测试",
+            "items": [1, 2, true, null, {"nested": "abc"}]
+        });
+        let exact = value.to_string().len();
+        assert!(!exceeds_json_limit(&value, exact));
+        assert!(exceeds_json_limit(&value, exact - 1));
     }
 }

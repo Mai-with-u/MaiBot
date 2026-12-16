@@ -306,14 +306,14 @@ class PetApi:
         self._closing = False
         self._last_message_sound = -1.0
 
-    def _play_message_sound(self, sound: str) -> None:
+    def _play_message_sound(self, sound: Optional[str]) -> None:
         """异步播放轻柔的啵叮提示音，连续分段回复在一秒内只响一次。"""
         if not TYPE_CHECKING or sys.platform == "win32":
             import winsound
         else:
             return
 
-        if sound == "off":
+        if sound in (None, "off"):
             return
         path = SOUND_DIRECTORY / MESSAGE_SOUNDS[sound]
         now = time.monotonic()
@@ -676,7 +676,7 @@ def execute_command(api: PetApi, window: "webview.Window", command: Dict[str, An
         elif command["type"] in {"history", "reply", "notice", "thinking_caption", "thinking", "idle", "failed", "accepted", "buttons", "button_result", "screen_state", "exploration_state", "exploration_result", "exploration_tasks"}:
             window.evaluate_js(f"window.pet.receive({json.dumps(command)})")
             if command["type"] == "reply":
-                api._play_message_sound(command["sound"])
+                api._play_message_sound(command.get("sound"))
         else:
             raise ValueError(f"未知的桌宠指令: {command['type']}")
     except Exception as exc:
@@ -712,7 +712,8 @@ def main() -> None:
     outbox = Outbox()
     args.data_dir.mkdir(parents=True, exist_ok=True)
     args.runtime_dir.mkdir(parents=True, exist_ok=True)
-    api = PetApi(outbox, TodoProxy(outbox.emit), args.data_dir / "window.json", args.runtime_dir / "requests")
+    request_dir = args.runtime_dir / "requests"
+    api = PetApi(outbox, TodoProxy(outbox.emit, request_dir), args.data_dir / "window.json", request_dir)
     window = webview.create_window(
         "MaiBot Desktop Pet",
         url=PAGE.as_uri(),

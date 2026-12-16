@@ -562,3 +562,24 @@ async def test_monitor_serializes_private_round_without_details(monkeypatch, eve
         assert payload["private_screen_tool_names"] == names
         assert MARKER not in repr(payload)
         assert payload["tools"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("side_effect", "expected_msg"),
+    [
+        (TimeoutError(), "桌宠截图识图超时"),
+        (RuntimeError("upstream 502"), "RuntimeError: upstream 502"),
+    ],
+)
+async def test_screen_description_error_preserves_cause_chain(
+    screen, monkeypatch, side_effect, expected_msg,
+) -> None:
+    from src.chat.image_system import image_manager as image_module
+
+    service, _ = screen
+    monkeypatch.setattr(pet_module, "resolve_enable_visual_planner", lambda: False)
+    monkeypatch.setattr(image_module.image_manager, "describe_image", AsyncMock(side_effect=side_effect))
+    with pytest.raises(pet_module.ScreenDescriptionError, match=expected_msg) as raised:
+        await service._deliver_screen(SHOT)
+    assert raised.value.__cause__ is side_effect

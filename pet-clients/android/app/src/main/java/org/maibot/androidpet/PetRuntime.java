@@ -27,7 +27,7 @@ final class PetRuntime {
     PetService service;
     JSONArray bots = new JSONArray();
     String server = "", nonce = "", selected = "", text = "填写 WebUI 地址后连接";
-    boolean authenticated, petReady, connected;
+    boolean authenticated, petReady, connected, petVisible = true, recordsSuspended;
     HttpAuthHandler challenge;
     String challengeHost = "", challengeRealm = "";
 
@@ -86,6 +86,21 @@ final class PetRuntime {
             + method + "(..." + args + ");", null);
     }
     void status(String value) { text = value; refreshActivity(); if (service != null) service.updateNotification(value); }
+    void setPetVisible(boolean visible) {
+        petVisible = visible;
+        applyPetVisibility();
+    }
+    void setRecordsSuspended(boolean suspended) {
+        recordsSuspended = suspended;
+        applyPetVisibility();
+    }
+    private void applyPetVisibility() {
+        boolean effective = petVisible && !recordsSuspended;
+        if (service != null) service.setVisible(effective);
+        if (petReady && pet != null) {
+            dispatch(pet, "visibility:" + J.id(), J.obj("type", "visibility", "visible", effective), false);
+        }
+    }
     void refreshActivity() { if (activity != null) activity.render(); }
     void basicAuth(HttpAuthHandler handler, String host, String realm) {
         if (challenge != null) challenge.cancel();
@@ -147,7 +162,7 @@ final class PetRuntime {
             case "drag_begin": if (service != null) service.dragBegin(); break;
             case "drag_move": if (service != null) service.dragMove(); break;
             case "drag_end": if (service != null) service.dragEnd(); break;
-            case "open_exploration_records": context.startActivity(new Intent(context, RecordsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); break;
+            case "open_exploration_records": context.startActivity(new Intent(context, RecordsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)); break;
             case "copy_panel_content":
                 if (!args.getString(0).equals("text")) throw new IllegalArgumentException("Android 暂只支持复制文字");
                 context.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("麦麦", args.getString(1))); break;
@@ -189,7 +204,10 @@ final class PetRuntime {
                 }
                 if (!petReady || service == null) { transport("commandResult", J.arr(id, null, "悬浮桌宠未启动")); return null; }
                 if (type.equals("hide") || type.equals("show")) {
-                    boolean show = type.equals("show"); service.setVisible(show); action = J.obj("type", "visibility", "visible", show);
+                    petVisible = type.equals("show");
+                    boolean effective = petVisible && !recordsSuspended;
+                    service.setVisible(effective);
+                    action = J.obj("type", "visibility", "visible", effective);
                 }
                 PetWebView target = type.equals("exploration_tasks") && action.optString("request_id").startsWith("records:") ? records : pet;
                 if (target == null) { transport("commandResult", J.arr(id, new JSONObject(), null)); return null; }
@@ -212,7 +230,7 @@ final class PetRuntime {
     }
     void stop() {
         transport("stop", new JSONArray());
-        nonce = J.id(); authenticated = false; connected = false; petReady = false; selected = ""; bots = new JSONArray();
+        nonce = J.id(); authenticated = false; connected = false; petReady = false; petVisible = true; recordsSuspended = false; selected = ""; bots = new JSONArray();
         for (Reply reply : pending.values()) reply.finish(null, "连接已关闭");
         pending.clear(); pageCommands.clear();
         if (challenge != null) challenge.cancel(); challenge = null;

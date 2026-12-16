@@ -95,7 +95,17 @@
   const list = document.getElementById("list"), detail = document.getElementById("detail");
   const status = document.getElementById("status"), search = document.getElementById("search"), filter = document.getElementById("filter");
   const instance = Date.now().toString(36);
-  let api, items = [], selected = "", sequence = 0, latest = "", pending = false, timeout, signature = "";
+  let api, items = [], selected = "", sequence = 0, latest = "", pending = false, timeout, signature = "", pollTimer = 0, lastFetchedAt = 0;
+  const hasActive = () => items.some(item => item.status === "queued" || item.status === "running");
+  function syncPoll() {
+    clearTimeout(pollTimer);
+    pollTimer = 0;
+    if (document.hidden || !hasActive()) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = 0;
+      if (!document.hidden && hasActive()) void refresh();
+    }, 5000);
+  }
   const date = value => new Date(value * 1000).toLocaleString();
   function node(tag, text, className) {
     const element = document.createElement(tag);
@@ -204,28 +214,35 @@
     message("正在刷新…");
     timeout = setTimeout(() => {
       if (latest !== request) return;
-      pending = false; message("读取超时，请检查主程序状态后刷新。", true);
+      pending = false; message("读取超时，请检查主程序状态后刷新。", true); syncPoll();
     }, 10000);
     try { await api.refresh(selected, request); }
     catch (error) {
       if (latest !== request) return;
-      clearTimeout(timeout); pending = false; message(String(error), true);
+      clearTimeout(timeout); pending = false; message(String(error), true); syncPoll();
     }
   }
   window.records = { receive(messageData) {
     if (messageData.request_id !== `records:${latest}`) return;
-    clearTimeout(timeout); pending = false;
-    if (messageData.error) { message(messageData.error, true); return; }
+    clearTimeout(timeout); pending = false; lastFetchedAt = Date.now();
+    if (messageData.error) { message(messageData.error, true); syncPoll(); return; }
     items = messageData.items;
     selected = messageData.selected?.id || "";
     renderList(); renderDetail(messageData.selected);
-    message(`共 ${items.length} 条记录 · 更新于 ${new Date().toLocaleTimeString()} · 每 5 秒自动刷新`);
+    message(`共 ${items.length} 条记录 · 更新于 ${new Date().toLocaleTimeString()}${hasActive() ? " · 每 5 秒自动刷新" : ""}`);
+    syncPoll();
   }};
   search.addEventListener("input", renderList);
   filter.addEventListener("change", renderList);
   document.getElementById("refresh").addEventListener("click", () => refresh(true));
   window.addEventListener("pywebviewready", () => { api = window.pywebview.api; refresh(); });
-  setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) syncPoll();
+    else if (hasActive() || Date.now() - lastFetchedAt > 3000) void refresh();
+  });
+  window.addEventListener("focus", () => {
+    if (!document.hidden && Date.now() - lastFetchedAt > 3000) void refresh();
+  });
 })();
 </script>
 </body>

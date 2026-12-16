@@ -19,13 +19,31 @@
   let loadImage, pixelRatio = 1;
   let loadingTimer;
   let loadingDeadline;
+  let rafId = 0, activeTimer = 0;
   let selected = '', started = performance.now(), flash = null;
   let transitionStarted = null, hasFrame = false;
   const history = new Map();
   let builtinEffectNodes = [];
   const fail = (code, message) => ({error: {code, message}});
   const state = () => ['dragging', 'talking', 'thinking'].find(name => stage.classList.contains(name)) || 'idle';
+  function shouldAnimate() { return Boolean(visible && skin && skin.id !== 'builtin'); }
+  function syncLoop() {
+    if (shouldAnimate()) {
+      if (!rafId) rafId = requestAnimationFrame(tick);
+    } else if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  }
+  function syncPlayback(now) {
+    const current = state();
+    if (active && ['talking', 'dragging'].includes(current)) finish('interrupted', current);
+    if (active && now - active.started >= active.duration_ms) finish('finished', 'completed');
+    if (flash && now >= flash.until) flash = null;
+  }
   function finish(status, reason) {
+    clearTimeout(activeTimer);
+    activeTimer = 0;
     if (!active) return;
     if (skin?.id === 'builtin') builtin.classList.remove(active.animation);
     for (const node of builtinEffectNodes) node.style.animationIterationCount = '';
@@ -118,6 +136,7 @@
     builtin.style.display = skin.id === 'builtin' ? '' : 'none';
     canvas.style.display = skin.id === 'builtin' ? 'none' : 'block';
     render(performance.now(), firstAnimation);
+    syncLoop();
     window.dispatchEvent(new Event('pet-skin-changed'));
     if (prefetchAsset && next.id !== 'builtin') {
       void (async () => {
@@ -135,6 +154,7 @@
     return info();
   }
   function play(owner, name, repeat = 1) {
+    syncPlayback(performance.now());
     if (!visible) return fail('hidden', '桌宠已隐藏');
     if (!skin || !Object.hasOwn(skin.animations, name)) return fail('animation_not_found', '当前皮肤没有此动画');
     if (['talking', 'dragging'].includes(state()) || (active && active.owner !== owner)) return fail('busy', '桌宠正在执行其他动作');
@@ -149,6 +169,9 @@
       const selector = {squish: '#squash', happy: '#squash', shake: '#squash', blink: '.eye-open'}[name];
       builtinEffectNodes = selector ? [...builtin.querySelectorAll(selector)] : [];
       for (const node of builtinEffectNodes) node.style.animationIterationCount = String(repeat);
+      activeTimer = setTimeout(() => {
+        if (active && performance.now() - active.started >= active.duration_ms) finish('finished', 'completed');
+      }, duration);
     }
     return {...active};
   }
@@ -210,10 +233,8 @@
   }
   function render(now, firstAnimation) {
     if (!skin) return;
+    syncPlayback(now);
     const current = state();
-    if (active && ['talking', 'dragging'].includes(current)) finish('interrupted', current);
-    if (active && now - active.started >= active.duration_ms) finish('finished', 'completed');
-    if (flash && now >= flash.until) flash = null;
     if (skin.id === 'builtin' || !visible) return;
     const event = ['talking', 'dragging'].includes(current) ? null : flash;
     const name = firstAnimation || active?.animation || event?.name || skin.states[current];
@@ -281,10 +302,11 @@
     window.dispatchEvent(new Event('pet-skin-frame'));
   }
   function tick(now) {
-    requestAnimationFrame(tick);
+    rafId = 0;
+    if (!shouldAnimate()) return;
     render(now);
+    if (shouldAnimate() && !rafId) rafId = requestAnimationFrame(tick);
   }
-  requestAnimationFrame(tick);
   window.petSkin = {
     install,
     setLoading,
@@ -299,8 +321,14 @@
         flash = {name, started, until: started + skin.animations[name].duration_ms};
       }
     },
-    visibility(value) { visible = value; if (!visible) finish('interrupted', 'hidden'); },
+    visibility(value) {
+      visible = value;
+      if (!visible) finish('interrupted', 'hidden');
+      syncLoop();
+      if (shouldAnimate()) render(performance.now());
+    },
     command(action, args, owner) {
+      syncPlayback(performance.now());
       if (action === 'get_skin') return info();
       if (action === 'list_animations') return {skin: info(), animations: Object.entries(skin?.animations || {}).map(([name, a]) => ({name, duration_ms: a.duration_ms})), events: skin?.events || {}};
       if (action === 'play_animation') return play(owner, args.name, args.repeat);

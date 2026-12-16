@@ -1,13 +1,15 @@
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional, cast
+from typing import Any, Dict, List, Optional, cast
 from unittest.mock import AsyncMock, Mock
 import asyncio
 import json
 
 import pytest
 
-from src.desktop_pet import service as pet_module
+from src.desktop_pet import pet_window, service as pet_module
 from src.desktop_pet.service import DesktopPetService
+from src.desktop_pet.todo_proxy import TodoProxy
 from src.plugin_runtime.capabilities import desktop_pet
 from src.plugin_runtime.host.authorization import AuthorizationManager
 from src.plugin_runtime.host.capability_service import CapabilityService
@@ -277,3 +279,109 @@ async def test_only_owner_chat_updates_thinking_and_caption(monkeypatch):
     assert service.status()["thinking"]
     command.assert_awaited_once_with({"type": "thinking"})
     update.assert_called_once_with(stage)
+
+
+@pytest.mark.asyncio
+async def test_todo_proxy_offloads_large_payload_to_temp_file_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    emitted: List[Dict[str, Any]] = []
+    proxy = TodoProxy(emitted.append, tmp_path)
+    monkeypatch.setattr(pet_module, "get_instance_root", lambda: tmp_path)
+    requests_dir = tmp_path / "temp" / "desktop_pet" / "requests"
+    requests_dir.mkdir(parents=True)
+    proxy_for_service = TodoProxy(emitted.append, requests_dir)
+
+    service = DesktopPetService()
+    monkeypatch.setattr(service, "_command", AsyncMock(side_effect=lambda resp: proxy_for_service.receive(resp)))
+    monkeypatch.setattr(
+        pet_module.schedule_service,
+        "command",
+        AsyncMock(return_value={"item": {"id": "t1", "text": "带图待办"}}),
+    )
+
+    large_image = "data:image/png;base64," + ("A" * 24_000)
+
+    def run_add() -> Dict[str, Any]:
+        return proxy_for_service.add("带图待办", images=[large_image])
+
+    loop = asyncio.get_running_loop()
+    worker = loop.run_in_executor(None, run_add)
+    while not emitted:
+        await asyncio.sleep(0.01)
+    event = emitted.pop(0)
+    assert event["type"] == "todo_request"
+    assert "command" not in event
+    temp_file = requests_dir / f"todo_{event['request_id']}.json"
+    assert temp_file.exists()
+
+    await service._local_todo(event)
+    item = await worker
+    assert item == {"id": "t1", "text": "带图待办"}
+    assert not temp_file.exists()
+
+    # Verify TodoProxy also deletes temp file when emit raises.
+    def failing_emit(_payload: Dict[str, Any]) -> None:
+        raise OSError("broken pipe")
+
+    failing_proxy = TodoProxy(failing_emit, tmp_path)
+    with pytest.raises(OSError, match="broken pipe"):
+        failing_proxy.add("失败", images=[large_image])
+    assert list(tmp_path.glob("todo_*.json")) == []
+    _ = proxy
+
+
+@pytest.mark.asyncio
+async def test_notify_reminder_refresh_todos_and_command_sound_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = DesktopPetService()
+    service._ready = True
+    service._closing = False
+    control = AsyncMock()
+    monkeypatch.setattr(service, "control", control)
+
+    sent: List[Dict[str, Any]] = []
+    service._process = cast(
+        Optional[asyncio.subprocess.Process],
+        SimpleNamespace(stdin=SimpleNamespace(write=lambda data: sent.append(json.loads(data)), drain=AsyncMock())),
+    )
+
+    async def fake_command(cmd: Dict[str, Any]) -> None:
+        # Call real _command up to serialization by spying on sent commands via monkeypatching _pending resolution.
+        sent.append(cmd)
+
+    command_spy = AsyncMock(side_effect=fake_command)
+    monkeypatch.setattr(service, "_command", command_spy)
+
+    await service.notify_reminder("⏰ 提醒：喝水")
+    control.assert_awaited_once_with("show")
+    assert sent[-1] == {
+        "type": "reply",
+        "parts": [{"kind": "text", "text": "⏰ 提醒：喝水"}],
+        "sound": pet_module.global_config.desktop_pet.message_sound,
+    }
+
+    service.refresh_todos()
+    await asyncio.gather(*service._notifications)
+    assert sent[-1] == {"type": "todo_refresh"}
+
+    # Backward compatibility: legacy _command({"type": "reply", ...}) without "sound" still auto-fills sound.
+    service._command = DesktopPetService._command.__get__(service, DesktopPetService)
+    sent.clear()
+    task = asyncio.create_task(service._command({"type": "reply", "parts": [{"kind": "text", "text": "旧提醒"}]}))
+    while not sent:
+        await asyncio.sleep(0.01)
+    assert sent[0]["sound"] == pet_module.global_config.desktop_pet.message_sound
+    service._handle_event({"type": "ack", "id": sent[0]["id"]})
+    await task
+
+    # pet_window.execute_command handles "reply" safely even if "sound" is absent.
+    played: List[Optional[str]] = []
+    fake_api = cast(Any, SimpleNamespace(_play_message_sound=lambda s: played.append(s)))
+    fake_window = cast(Any, SimpleNamespace(evaluate_js=lambda _js: None))
+    ack = pet_window.execute_command(
+        fake_api,
+        fake_window,
+        {"id": "c1", "type": "reply", "parts": [{"kind": "text", "text": "hi"}]},
+    )
+    assert ack == {"type": "ack", "id": "c1"}
+    assert played == [None]

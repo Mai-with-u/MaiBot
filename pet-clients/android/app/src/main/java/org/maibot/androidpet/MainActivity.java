@@ -90,7 +90,7 @@ public final class MainActivity extends Activity {
     }
     private void startPet() {
         try {
-            if (runtime.service != null) { runtime.service.setVisible(true); moveTaskToBack(true); return; }
+            if (runtime.service != null) { runtime.setPetVisible(true); moveTaskToBack(true); return; }
             if (!Settings.canDrawOverlays(this)) {
                 new AlertDialog.Builder(this).setTitle("允许悬浮显示").setMessage("桌宠需要“显示在其他应用上层”权限。授权后回到这里，点击启动。")
                     .setPositiveButton("去授权", (dialog, which) -> startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))))

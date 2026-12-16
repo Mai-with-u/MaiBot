@@ -21,11 +21,17 @@ public final class RecordsActivity extends Activity {
         setContentView(frame);
         page.loadUrl(PetWebView.LOCAL + "/pet/exploration.html");
     }
-    @Override protected void onResume() { super.onResume(); if (runtime != null && runtime.service != null) runtime.service.setVisible(false); }
-    @Override protected void onPause() { if (runtime != null && runtime.service != null) runtime.service.setVisible(true); super.onPause(); }
+    @Override protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (runtime == null || runtime.service == null) finish();
+    }
+    @Override protected void onResume() { super.onResume(); if (runtime != null) runtime.setRecordsSuspended(true); }
+    @Override protected void onPause() { if (runtime != null) runtime.setRecordsSuspended(false); super.onPause(); }
     @Override protected void onDestroy() {
         if (current == this) current = null;
-        if (runtime != null && runtime.records == page) { runtime.records = null; page.destroy(); }
+        if (runtime != null && runtime.records == page) runtime.records = null;
+        if (page != null) { page.destroy(); page = null; }
         super.onDestroy();
     }
 }

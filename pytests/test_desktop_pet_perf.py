@@ -1,6 +1,7 @@
 """桌宠热路径性能契约：非 Windows 可导入、Win32 不启 PowerShell、区域打包、皮肤单趟扫描、静止帧跳过 PNG。"""
 
 from ctypes import wintypes
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -13,7 +14,7 @@ import subprocess
 import pytest
 from PIL import Image
 
-from src.desktop_pet import app_conditions, pet_window, screen, skins
+from src.desktop_pet import app_conditions, exploration, pet_window, screen, skins
 
 
 def _module_level_win32_loads(module_path: Path) -> List[str]:
@@ -224,3 +225,64 @@ def test_identical_desktop_frames_skip_second_png_encode(monkeypatch: pytest.Mon
     second = screen.capture_desktop()
     assert saves == ["PNG"]
     assert second is first
+
+
+def test_screen_timeline_caches_thumbnails_without_redecoding_previous_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    def png_bytes(color: tuple[int, int, int]) -> bytes:
+        buf = BytesIO()
+        Image.new("RGB", (640, 360), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    img1 = Image.new("RGB", (640, 360), (0, 0, 0))
+    img2 = Image.new("RGB", (640, 360), (255, 255, 255))
+    encoder = screen.ScreenshotEncoder()
+    shot1 = encoder.encode(img1, "2026-12-16T00:00:00+00:00")
+    shot2 = encoder.encode(img2, "2026-12-16T00:00:01+00:00")
+    assert len(shot1.thumbnail) == 320 * 180 * 3
+
+    open_calls = 0
+    real_open = screen.Image.open
+
+    def count_open(*args: Any, **kwargs: Any) -> Any:
+        nonlocal open_calls
+        open_calls += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(screen.Image, "open", count_open)
+    timeline = screen.ScreenTimeline()
+    assert timeline.add(shot1, 0.01) is True
+    assert timeline.add(shot2, 0.01) is True
+    assert open_calls == 0
+
+    # Remote frames arriving without precomputed thumbnails decode once on arrival, never on subsequent comparisons.
+    remote1 = screen.DesktopScreenshot(png_bytes((10, 10, 10)), "2026-12-16T00:00:02+00:00", 640, 360, "h1")
+    remote2 = screen.DesktopScreenshot(png_bytes((200, 200, 200)), "2026-12-16T00:00:03+00:00", 640, 360, "h2")
+    remote_timeline = screen.ScreenTimeline()
+    assert remote_timeline.add(remote1, 0.01) is True
+    assert open_calls == 1
+    assert remote_timeline.add(remote2, 0.01) is True
+    assert open_calls == 2
+
+
+def test_exploration_tasks_uses_memory_cache_when_file_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(exploration, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(exploration, "_tasks_cache", None)
+    created = exploration.exploration_tasks("owner-session", "create", goal="探索目标")
+    assert created["status"] == "queued"
+
+    reads = 0
+    real_read_text = Path.read_text
+
+    def spy_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal reads
+        if self.name == "exploration_tasks.json":
+            reads += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    first = exploration.exploration_tasks("owner-session")
+    second = exploration.exploration_tasks("owner-session")
+    assert len(first) == 1 and len(second) == 1
+    assert reads == 0

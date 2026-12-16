@@ -1,10 +1,12 @@
 """本机主屏截图；只在工作线程中捕获和编码，不写截图文件。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from io import BytesIO
 from typing import List, Optional
+
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageGrab
+
 import hashlib
 import sys
 import threading
@@ -17,6 +19,7 @@ class DesktopScreenshot:
     width: int
     height: int
     digest: str
+    thumbnail: bytes = field(default=b"", repr=False, compare=False)
 
 
 SCREEN_ENCODE_MSE_THRESHOLD = 4.0
@@ -60,7 +63,14 @@ class ScreenshotEncoder:
                 buffer = BytesIO()
                 image.save(buffer, format="PNG")
                 data = buffer.getvalue()
-                shot = DesktopScreenshot(data, captured_at, image.width, image.height, hashlib.sha256(data).hexdigest())
+                shot = DesktopScreenshot(
+                    data,
+                    captured_at,
+                    image.width,
+                    image.height,
+                    hashlib.sha256(data).hexdigest(),
+                    thumbnail=thumb.tobytes(),
+                )
                 if self._thumb is not None:
                     self._thumb.close()
                 self._thumb = thumb
@@ -89,18 +99,30 @@ def capture_desktop() -> DesktopScreenshot:
         image.close()
 
 
+def _thumbnail_bytes(shot: DesktopScreenshot) -> bytes:
+    if shot.thumbnail:
+        return shot.thumbnail
+    with Image.open(BytesIO(shot.data)) as source:
+        with source.convert("RGB") as rgb:
+            with rgb.resize(_THUMBNAIL_SIZE, Image.Resampling.BILINEAR) as small:
+                return small.tobytes()
+
+
 def screen_change_ratio(previous: DesktopScreenshot, current: DesktopScreenshot) -> float:
     """在缩略图上计算明显变化的像素比例，过滤光标、时钟等小面积变化。"""
     if (previous.width, previous.height) != (current.width, current.height):
         return 1.0
     if previous.digest == current.digest:
         return 0.0
-    with Image.open(BytesIO(previous.data)) as before, Image.open(BytesIO(current.data)) as after:
-        with before.convert("RGB") as rgb_before, after.convert("RGB") as rgb_after:
-            with rgb_before.resize((320, 180)) as small_before, rgb_after.resize((320, 180)) as small_after:
-                with ImageChops.difference(small_before, small_after) as diff:
-                    with diff.convert("L") as gray:
-                        histogram = gray.histogram()
+    before_bytes = _thumbnail_bytes(previous)
+    after_bytes = _thumbnail_bytes(current)
+    with (
+        Image.frombytes("RGB", _THUMBNAIL_SIZE, before_bytes) as small_before,
+        Image.frombytes("RGB", _THUMBNAIL_SIZE, after_bytes) as small_after,
+        ImageChops.difference(small_before, small_after) as diff,
+        diff.convert("L") as gray,
+    ):
+        histogram = gray.histogram()
     # 单像素亮度差不足 20/255 视为压缩、抗锯齿或轻微动画噪声。
     return sum(histogram[20:]) / (320 * 180)
 
@@ -113,9 +135,21 @@ class ScreenTimeline:
         self.changed = False
 
     def add(self, shot: DesktopScreenshot, threshold: float) -> bool:
-        if self.frames and screen_change_ratio(self.frames[-1], shot) < threshold:
+        cached = (
+            shot
+            if shot.thumbnail
+            else DesktopScreenshot(
+                shot.data,
+                shot.captured_at,
+                shot.width,
+                shot.height,
+                shot.digest,
+                thumbnail=_thumbnail_bytes(shot),
+            )
+        )
+        if self.frames and screen_change_ratio(self.frames[-1], cached) < threshold:
             return False
-        self.frames.append(shot)
+        self.frames.append(cached)
         if len(self.frames) > 6:
             # 保留时间段起点和最近五个变化，舍弃过早的中间帧。
             del self.frames[1]

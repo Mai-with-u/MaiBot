@@ -1,13 +1,26 @@
+from contextlib import contextmanager
+from io import BytesIO
+from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock, Mock
+import asyncio
+import gc
+import inspect
 import json
+import weakref
 
+from PIL import Image
 import pytest
+from fastapi import WebSocket
+from sqlmodel import Session, SQLModel, create_engine
 
 from src.chat.message_receive.chat_manager import chat_manager
+from src.common.database.database_model import ImageType, Images
 from src.core.internal_chat import INTERNAL_CHAT_PLATFORM, INTERNAL_CHAT_USER_ID
+from src.desktop_pet import rendering, remote_server
 from src.desktop_pet.attachments import read_request
 from src.desktop_pet.rendering import render_history_events
-from src.desktop_pet.remote_server import validate_chat_request, validate_event, validate_hello
+from src.desktop_pet.remote_server import RecentRequests, RemotePeer, validate_chat_request, validate_event, validate_hello
 from src.desktop_pet.service import DesktopPetService
 from src.maisaka.monitor import event_store
 
@@ -107,3 +120,124 @@ def test_chat_protocol_reads_only_text_and_images(tmp_path, extra_fields):
     assert validate_chat_request(payload) == expected
     assert read_request(tmp_path, request_id) == expected
     assert not path.exists()
+
+
+def test_history_batches_media_folds_superseded_and_gracefully_handles_missing_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert "src.webui" not in inspect.getsource(rendering)
+
+    img_path = tmp_path / "pic.png"
+    buf = BytesIO()
+    Image.new("RGB", (4, 4), (255, 0, 0)).save(buf, format="PNG")
+    img_path.write_bytes(buf.getvalue())
+
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine, tables=[Images.__table__])
+    with Session(engine) as session:
+        session.add(Images(
+            image_hash="hash-ok", description="ok", full_path=str(img_path), image_type=ImageType.IMAGE,
+        ))
+        session.add(Images(
+            image_hash="hash-missing-file", description="gone", full_path=str(tmp_path / "missing.png"),
+            image_type=ImageType.EMOJI,
+        ))
+        session.commit()
+
+    db_sessions = 0
+
+    @contextmanager
+    def fake_db_session(auto_commit: bool = False):
+        nonlocal db_sessions
+        db_sessions += 1
+        with Session(engine) as session:
+            yield session
+
+    read_calls = 0
+    real_read_bytes = Path.read_bytes
+
+    def spy_read_bytes(self: Path) -> bytes:
+        nonlocal read_calls
+        if self == img_path:
+            read_calls += 1
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(rendering, "get_db_session", fake_db_session)
+    monkeypatch.setattr(rendering, "resolve_stored_image_path", lambda p: Path(p))
+    monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
+
+    events = [
+        {
+            "event": "message.ingested",
+            "data": {"message_id": "m1", "content": "处理中", "media": [{"kind": "image", "hash": "hash-superseded"}]},
+        },
+        {
+            "event": "message.updated",
+            "data": {"message_id": "m1", "content": "第一条", "media": [{"kind": "image", "hash": "hash-ok"}]},
+        },
+        {
+            "event": "message.sent",
+            "data": {
+                "message_id": "m2",
+                "content": "回复",
+                "media": [
+                    {"kind": "image", "hash": "hash-ok"},
+                    {"kind": "emoji", "hash": "hash-missing-file"},
+                    {"kind": "image", "hash": "hash-not-in-db"},
+                ],
+            },
+        },
+    ]
+    items = render_history_events(events)
+    assert db_sessions == 1
+    assert read_calls == 1
+    assert [item["id"] for item in items] == ["m1", "m2"]
+    assert items[0]["parts"][1]["kind"] == "image"
+    assert items[0]["parts"][1]["src"].startswith("data:image/png;base64,")
+    assert items[1]["parts"] == [
+        {"kind": "text", "text": "回复"},
+        items[0]["parts"][1],
+        {"kind": "text", "text": "[表情已失效]"},
+        {"kind": "text", "text": "[图片已失效]"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recent_requests_releases_failed_task_payload_and_expires_actively(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _TrackablePayload(dict):
+        pass
+
+    monkeypatch.setattr(remote_server, "REQUEST_TTL", 0.15)
+    recent = RecentRequests()
+    peer = RemotePeer(cast(WebSocket, object()), "pet-1", {"screen_read": False})
+    peer.skin_assets["abc"] = ("image/png", b"png-bytes")
+    payload = _TrackablePayload({"text": "x" * 1024, "images": []})
+    payload_ref = weakref.ref(payload)
+    peer_ref = weakref.ref(peer)
+    req_id = "b" * 32
+
+    async def fail_op(bound_peer=peer, bound_payload=payload) -> None:
+        _ = (bound_peer, bound_payload)
+        raise ValueError("上游失败")
+
+    with pytest.raises(ValueError, match="上游失败"):
+        await recent.execute("pet-1", "chat", req_id, payload, fail_op)
+    peer.mark_disconnected()
+    assert peer.skin_assets == {}
+    del fail_op, payload, peer
+    # Yield one loop turn so BaseEventLoop._run_once releases the wake handle frame.
+    await asyncio.sleep(0)
+    gc.collect()
+    assert len(recent._entries) == 1
+    assert payload_ref() is None
+    assert peer_ref() is None
+
+    # Cached failure still returns the same error type/message on retry before TTL expires.
+    with pytest.raises(ValueError, match="上游失败"):
+        await recent.execute("pet-1", "chat", req_id, {"text": "x" * 1024, "images": []}, AsyncMock())
+
+    # Active call_later timer removes the entry without needing another execute() call.
+    await asyncio.sleep(0.2)
+    assert len(recent._entries) == 0

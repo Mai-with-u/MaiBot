@@ -38,7 +38,7 @@ public final class PetService extends Service {
         bottom = Math.max(dp(180), getResources().getDisplayMetrics().heightPixels - dp(80));
         frame = new FrameLayout(this); frame.setClipChildren(true);
         params = new WindowManager.LayoutParams(dp(260), dp(180), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT);
         // Android 13+ 可直接设置触摸区域；保持画布固定，避免窗口边界与 WebView
         // 重绘分帧提交，导致展开菜单时桌宠先跳动再回到原位。
@@ -114,8 +114,8 @@ public final class PetService extends Service {
         if (touchRegions) place();
     }
     void region(JSONArray rects) throws Exception {
-        if (rects.length() > 256) throw new IllegalArgumentException("交互区域过多");
-        Region touchable = new Region();
+        if (rects.length() > 32_768) throw new IllegalArgumentException("交互区域过多");
+        Region touchable = touchRegions ? new Region() : null;
         double first = fullHeight / density;
         for (int i = 0; i < rects.length(); i++) {
             JSONArray rect = rects.getJSONArray(i);
@@ -123,12 +123,16 @@ public final class PetService extends Service {
             for (int j = 0; j < 5; j++) if (!Double.isFinite(rect.getDouble(j)) || Math.abs(rect.getDouble(j)) > 10000) throw new IllegalArgumentException("交互坐标无效");
             if (rect.getDouble(2) > 0 && rect.getDouble(3) > 0) {
                 first = Math.min(first, rect.getDouble(1));
-                touchable.op(dp(rect.getDouble(0)), dp(rect.getDouble(1)),
-                    dp(rect.getDouble(0) + rect.getDouble(2)), dp(rect.getDouble(1) + rect.getDouble(3)), Region.Op.UNION);
+                if (touchable != null) {
+                    touchable.op(dp(rect.getDouble(0)), dp(rect.getDouble(1)),
+                        dp(rect.getDouble(0) + rect.getDouble(2)), dp(rect.getDouble(1) + rect.getDouble(3)), Region.Op.UNION);
+                }
             }
         }
         if (touchRegions) {
-            frame.getRootSurfaceControl().setTouchableRegion(touchable);
+            if (frame == null || !frame.isAttachedToWindow()) return;
+            var surface = frame.getRootSurfaceControl();
+            if (surface != null) surface.setTouchableRegion(touchable);
             return;
         }
         int top = Math.max(0, Math.min(fullHeight - dp(1), dp(first)));
@@ -151,9 +155,12 @@ public final class PetService extends Service {
     }
     void focus(boolean editing) {
         if (frame == null || !frame.isAttachedToWindow()) return;
-        if (editing) params.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
-        else {
-            params.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+        int nextFlags = editing
+            ? (params.flags & ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+            : (params.flags | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) & ~WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+        if (nextFlags == params.flags) return;
+        params.flags = nextFlags;
+        if (!editing) {
             getSystemService(InputMethodManager.class).hideSoftInputFromWindow(frame.getWindowToken(), 0);
         }
         windows.updateViewLayout(frame, params);

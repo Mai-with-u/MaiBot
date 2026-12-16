@@ -18,6 +18,7 @@ final class PetWebView extends WebView {
     final PetRuntime runtime;
     private WebMessagePort channel;
     private int document;
+    private boolean destroyed;
 
     @SuppressLint("SetJavaScriptEnabled")
     PetWebView(Context context, PetRuntime runtime, String role) {
@@ -129,5 +130,12 @@ final class PetWebView extends WebView {
     }
     static WebResourceResponse blocked() { return new WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", java.util.Collections.emptyMap(), new ByteArrayInputStream(new byte[0])); }
     void detach() { if (getParent() instanceof android.view.ViewGroup parent) parent.removeView(this); }
-    @Override public void destroy() { document++; if (channel != null) channel.close(); channel = null; detach(); super.destroy(); }
+    @Override public void destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        document++;
+        if (channel != null) { channel.close(); channel = null; }
+        detach();
+        super.destroy();
+    }
 }

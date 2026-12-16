@@ -1,8 +1,10 @@
 """人工发起的探索任务与主人会话私有的候选图式存储。"""
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
+
+import copy
 import hashlib
 import json
 import threading
@@ -14,6 +16,32 @@ from .exploration_results import ExperienceReuse, ExplorationProducts
 
 
 _store_lock = threading.Lock()
+_tasks_cache: Optional[Tuple[Path, int, int, List[Dict[str, Any]]]] = None
+
+
+def _load_tasks_locked(path: Path) -> List[Dict[str, Any]]:
+    global _tasks_cache
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        if _tasks_cache is not None and _tasks_cache[0] == path:
+            _tasks_cache = None
+        return []
+    if _tasks_cache is not None and _tasks_cache[:3] == (path, stat.st_mtime_ns, stat.st_size):
+        return _tasks_cache[3]
+    records = json.loads(path.read_text("utf-8"))
+    _tasks_cache = (path, stat.st_mtime_ns, stat.st_size, records)
+    return records
+
+
+def _save_tasks_locked(path: Path, records: List[Dict[str, Any]]) -> None:
+    global _tasks_cache
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+    stat = path.stat()
+    _tasks_cache = (path, stat.st_mtime_ns, stat.st_size, records)
 
 
 def validate_goal(goal: str) -> str:
@@ -65,7 +93,7 @@ def record_experience_reuse(
     validated = ExperienceReuse.model_validate(report).model_dump()
     path = get_instance_root() / "data" / "desktop_pet" / "exploration_tasks.json"
     with _store_lock:
-        tasks = json.loads(path.read_text("utf-8")) if path.exists() else []
+        tasks = copy.deepcopy(_load_tasks_locked(path))
         task = next((item for item in tasks if item["session_id"] == session_id and item["id"] == task_id), None)
         if task is None:
             raise ValueError("原探索任务不存在或不属于当前会话")
@@ -80,9 +108,7 @@ def record_experience_reuse(
         entry = {"id": uuid4().hex, "reuse_key": reuse_key, "experience_ref": reference,
                  "created_at": time.time(), "report": validated}
         task.setdefault("reuse_records", []).append(entry)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(path)
+        _save_tasks_locked(path, tasks)
         return {"record": entry, "reuse": reuse_summary(task, reference)}
 
 
@@ -93,7 +119,8 @@ def exploration_tasks(
     """只在工作线程调用。状态由明确的上报更新，旧进程的未结束任务显示为中断。"""
     path = get_instance_root() / "data" / "desktop_pet" / "exploration_tasks.json"
     with _store_lock:
-        records = json.loads(path.read_text("utf-8")) if path.exists() else []
+        cached = _load_tasks_locked(path)
+        records = cached if action in {"list", "get"} else copy.deepcopy(cached)
         own = [item for item in records if item["session_id"] == session_id]
         def visible(item: Dict[str, Any]) -> Dict[str, Any]:
             data = dict(item)
@@ -145,8 +172,5 @@ def exploration_tasks(
             raise ValueError("未知探索任务操作")
         item["events"].append({"time": now, "status": item["status"], "text": summary.strip()})
         item["events"] = item["events"][-100:]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(path)
+        _save_tasks_locked(path, records)
         return dict(item)

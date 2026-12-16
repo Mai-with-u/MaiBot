@@ -867,6 +867,7 @@
         updateRegion();
       });
     }
+    syncExplorationPoll();
     if (fromBubble && fromBubble.width && fromBubble.height && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
       const chat = document.getElementById("chat");
       // 从发言气泡的实际位置和尺寸展开聊天，已有发言由同一份聊天记录承接。
@@ -1061,12 +1062,27 @@
     explorationDetail.scrollTop = top;
     updateRegion();
   }
+  let explorationPollTimer = 0;
+  function hasActiveExplorations() {
+    return explorationItems.some(item => item.status === "queued" || item.status === "running");
+  }
+  function syncExplorationPoll() {
+    clearTimeout(explorationPollTimer);
+    explorationPollTimer = 0;
+    if (document.hidden || stage.dataset.mode !== "explore" || !hasActiveExplorations()) return;
+    explorationPollTimer = setTimeout(() => {
+      explorationPollTimer = 0;
+      if (!document.hidden && stage.dataset.mode === "explore" && hasActiveExplorations()) {
+        void refreshExplorations();
+      }
+    }, 3000);
+  }
   async function refreshExplorations(force = false) {
     if (!api || (!force && explorationPendingAt && Date.now() - explorationPendingAt < 10000)) return;
     const request = String(++explorationRequest);
     explorationPendingAt = Date.now();
     try { await api.exploration_tasks(selectedExploration, request); }
-    catch (error) { explorationPendingAt = 0; exploreStatus.textContent = String(error); }
+    catch (error) { explorationPendingAt = 0; exploreStatus.textContent = String(error); syncExplorationPoll(); }
   }
   document.getElementById("explore-refresh").addEventListener("click", () => refreshExplorations(true));
   document.getElementById("explore-open-records").addEventListener("click", async (event) => {
@@ -1077,7 +1093,10 @@
     finally { button.disabled = false; }
   });
   document.getElementById("explore-filter").addEventListener("change", renderExplorationList);
-  setInterval(() => { if (stage.dataset.mode === "explore") refreshExplorations(); }, 3000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && stage.dataset.mode === "explore" && hasActiveExplorations()) void refreshExplorations();
+    else syncExplorationPoll();
+  });
   let explorationTimer = null;
   document.getElementById("explore-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1860,7 +1879,6 @@
           fragment.append(line);
         }
         log.prepend(fragment);
-        trimChatLog();
         historyLoaded = true;
         historyCursors = message.cursors;
         historyHasMore = message.has_more;
@@ -1943,13 +1961,14 @@
       if (message.type === "exploration_tasks") {
         if (message.request_id !== String(explorationRequest)) return;
         explorationPendingAt = 0;
-        if (message.error) { exploreStatus.textContent = message.error; return; }
+        if (message.error) { exploreStatus.textContent = message.error; syncExplorationPoll(); return; }
         explorationItems = message.items;
         if (message.selected) selectedExploration = message.selected.id;
         renderExplorationList();
         renderExplorationDetail(message.selected);
         if (!message.items.length) document.getElementById("explore-create").open = true;
         exploreStatus.textContent = "";
+        syncExplorationPoll();
       } else if (message.type === "exploration_result") {
         clearTimeout(explorationTimer);
         exploreStart.disabled = false;
