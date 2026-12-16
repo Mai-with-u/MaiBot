@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { USER_DATA_MIGRATION_ENABLED } from '@/lib/release-features'
 import { BotUnavailable } from '@/components/bot-unavailable'
 import { UserDataInjection } from '@/components/user-data-injection'
@@ -36,6 +37,20 @@ function BotDataTransferPage({ botAvailable }: { botAvailable: boolean }) {
   const navigate = useNavigate()
   const { flags } = useFeatureFlags()
   const viewModel = useDataTransfer()
+  const [cacheOpen, setCacheOpen] = useState(
+    () => typeof window !== 'undefined' && window.location.hash === '#local-cache'
+  )
+
+  useEffect(() => {
+    const syncHashOpen = () => {
+      if (window.location.hash === '#local-cache') {
+        setCacheOpen(true)
+      }
+    }
+    window.addEventListener('hashchange', syncHashOpen)
+    return () => window.removeEventListener('hashchange', syncHashOpen)
+  }, [])
+
   if (!botAvailable && tab !== 'transfer') return <BotUnavailable />
 
   const pageTabs = (
@@ -93,12 +108,17 @@ function BotDataTransferPage({ botAvailable }: { botAvailable: boolean }) {
             {botAvailable && (
               <>
                 <Separator variant="groove" />
-                <details id="local-cache" className="group">
+                <details
+                  id="local-cache"
+                  className="group"
+                  open={cacheOpen}
+                  onToggle={(event) => setCacheOpen(event.currentTarget.open)}
+                >
                   <summary className="cursor-pointer py-2 text-sm font-medium">
                     本地缓存管理
                   </summary>
                   <div className="pt-4">
-                    <LocalCacheTab />
+                    {tab === 'transfer' && cacheOpen ? <LocalCacheTab /> : null}
                   </div>
                 </details>
               </>

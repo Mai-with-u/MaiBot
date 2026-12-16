@@ -1,6 +1,6 @@
 /* eslint-disable react-refresh/only-export-components -- 本模块同时导出 Item 展示组件及其共享格式化函数。 */
 
-import { type CSSProperties, useEffect, useState } from 'react'
+import { type CSSProperties, memo, useEffect, useMemo, useState } from 'react'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
@@ -783,11 +783,24 @@ export function NaturalLanguageText({
   )
 }
 
-export function ToolCallsCollapsible({ toolCalls }: { toolCalls: unknown[] }) {
-  const displayToolCalls = toolCalls.map(normalizeToolCallForDisplay)
+export const ToolCallsCollapsible = memo(function ToolCallsCollapsible({
+  toolCalls,
+}: {
+  toolCalls: unknown[]
+}) {
+  const [open, setOpen] = useState(false)
+  const [rawOpen, setRawOpen] = useState(false)
+  const displayToolCalls = useMemo(
+    () => (open ? toolCalls.map(normalizeToolCallForDisplay) : []),
+    [open, toolCalls]
+  )
 
   return (
-    <Collapsible className="bg-background/60 mt-2 rounded-md border sm:mt-3">
+    <Collapsible
+      open={open}
+      onOpenChange={setOpen}
+      className="bg-background/60 mt-2 rounded-md border sm:mt-3"
+    >
       <CollapsibleTrigger asChild>
         <button
           type="button"
@@ -798,45 +811,49 @@ export function ToolCallsCollapsible({ toolCalls }: { toolCalls: unknown[] }) {
         </button>
       </CollapsibleTrigger>
       <CollapsibleContent className="border-t">
-        <div className="space-y-2 p-2.5 sm:p-3">
-          {displayToolCalls.map((toolCall, index) => (
-            <div
-              key={`${toolCall.id || toolCall.name}-${index}`}
-              className="bg-background/70 rounded-md border p-2.5"
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge variant="secondary" className="font-mono">
-                  {toolCall.name}
-                </Badge>
-              </div>
-              <pre className="bg-muted/20 mt-2 rounded-md border p-2 font-mono text-xs leading-5 whitespace-pre-wrap">
-                {stringifyStructuredValue(toolCall.arguments)}
-              </pre>
-            </div>
-          ))}
-          <Collapsible className="rounded-md border">
-            <CollapsibleTrigger asChild>
-              <button
-                type="button"
-                className="hover:bg-muted/50 flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors [&[data-state=open]>svg]:rotate-180"
+        {open && (
+          <div className="space-y-2 p-2.5 sm:p-3">
+            {displayToolCalls.map((toolCall, index) => (
+              <div
+                key={`${toolCall.id || toolCall.name}-${index}`}
+                className="bg-background/70 rounded-md border p-2.5"
               >
-                <span>完整工具调用 JSON</span>
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 transition-transform" />
-              </button>
-            </CollapsibleTrigger>
-            <CollapsibleContent className="border-t">
-              <pre className="p-2.5 font-mono text-xs leading-5 whitespace-pre-wrap">
-                {JSON.stringify(toolCalls, null, 2)}
-              </pre>
-            </CollapsibleContent>
-          </Collapsible>
-        </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="secondary" className="font-mono">
+                    {toolCall.name}
+                  </Badge>
+                </div>
+                <pre className="bg-muted/20 mt-2 rounded-md border p-2 font-mono text-xs leading-5 whitespace-pre-wrap">
+                  {stringifyStructuredValue(toolCall.arguments)}
+                </pre>
+              </div>
+            ))}
+            <Collapsible open={rawOpen} onOpenChange={setRawOpen} className="rounded-md border">
+              <CollapsibleTrigger asChild>
+                <button
+                  type="button"
+                  className="hover:bg-muted/50 flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors [&[data-state=open]>svg]:rotate-180"
+                >
+                  <span>完整工具调用 JSON</span>
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 transition-transform" />
+                </button>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="border-t">
+                {rawOpen && (
+                  <pre className="p-2.5 font-mono text-xs leading-5 whitespace-pre-wrap">
+                    {JSON.stringify(toolCalls, null, 2)}
+                  </pre>
+                )}
+              </CollapsibleContent>
+            </Collapsible>
+          </div>
+        )}
       </CollapsibleContent>
     </Collapsible>
   )
-}
+})
 
-export function ContextItemCard({
+export const ContextItemCard = memo(function ContextItemCard({
   item,
   index,
   avatarMap,
@@ -853,10 +870,15 @@ export function ContextItemCard({
     role,
     isBotSelfContextItem(item, botSelfNames)
   )
-  const readableText = getContextItemReadableText(item)
-  const images = getContextItemImages(item)
-  const contentBlocks = getContextItemContentBlocks(item)
-  const toolCalls = getContextItemToolCalls(item)
+  const { readableText, images, contentBlocks, toolCalls } = useMemo(
+    () => ({
+      readableText: getContextItemReadableText(item),
+      images: getContextItemImages(item),
+      contentBlocks: getContextItemContentBlocks(item),
+      toolCalls: getContextItemToolCalls(item),
+    }),
+    [item]
+  )
 
   return (
     <article
@@ -939,16 +961,18 @@ export function ContextItemCard({
           </button>
         </CollapsibleTrigger>
         <CollapsibleContent className="min-w-0 border-t">
-          <pre className="max-h-96 overflow-auto p-2.5 font-mono text-xs leading-5 whitespace-pre-wrap max-lg:max-h-none max-lg:overflow-visible max-lg:break-words lg:max-h-[32rem]">
-            {JSON.stringify(item, null, 2)}
-          </pre>
+          {itemJsonOpen && (
+            <pre className="max-h-96 overflow-auto p-2.5 font-mono text-xs leading-5 whitespace-pre-wrap max-lg:max-h-none max-lg:overflow-visible max-lg:break-words lg:max-h-[32rem]">
+              {JSON.stringify(item, null, 2)}
+            </pre>
+          )}
         </CollapsibleContent>
       </Collapsible>
     </article>
   )
-}
+})
 
-export function ContextItemTimeline({
+export const ContextItemTimeline = memo(function ContextItemTimeline({
   title,
   items,
   avatarMap,
@@ -982,100 +1006,117 @@ export function ContextItemTimeline({
       )}
     </section>
   )
-}
+})
 
-export function ToolDefinitionsCollapsible({ toolDefinitions }: { toolDefinitions: unknown[] }) {
-  const tools = toolDefinitions.map(normalizeToolDefinition)
+function ToolDefinitionCard({ tool }: { tool: ToolDefinitionView }) {
+  const [rawOpen, setRawOpen] = useState(false)
 
   return (
-    <Collapsible className="rounded-md border">
+    <div className="bg-background/60 rounded-md border p-2.5 sm:p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge variant="secondary" className="font-mono">
+          {tool.name}
+        </Badge>
+        <span className="text-muted-foreground text-xs">{tool.type}</span>
+      </div>
+      {tool.description && (
+        <p className="text-foreground mt-2 text-sm leading-6">{tool.description}</p>
+      )}
+
+      {tool.parameters.length > 0 ? (
+        <div className="mt-3 space-y-2">
+          <div className="text-muted-foreground text-xs font-medium">参数</div>
+          <div className="space-y-1.5">
+            {tool.parameters.map((parameter) => (
+              <div key={parameter.name} className="rounded-md border px-2.5 py-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-sm font-semibold">{parameter.name}</span>
+                  <Badge variant="outline" className="px-1.5 py-0 font-mono text-xs">
+                    {parameter.type}
+                  </Badge>
+                  {parameter.required && (
+                    <Badge
+                      variant="outline"
+                      className="border-destructive/50 text-destructive px-1.5 py-0 text-xs"
+                    >
+                      必填
+                    </Badge>
+                  )}
+                </div>
+                {parameter.description && (
+                  <p className="text-muted-foreground mt-1 text-xs leading-5">
+                    {parameter.description}
+                  </p>
+                )}
+                {(parameter.enumValues.length > 0 || parameter.defaultValue) && (
+                  <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                    {parameter.enumValues.length > 0 && (
+                      <span>可选值：{parameter.enumValues.join('、')}</span>
+                    )}
+                    {parameter.defaultValue && <span>默认：{parameter.defaultValue}</span>}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="text-muted-foreground mt-3 text-xs">无参数</div>
+      )}
+
+      <Collapsible open={rawOpen} onOpenChange={setRawOpen} className="mt-3 rounded-md border">
+        <CollapsibleTrigger asChild>
+          <button
+            type="button"
+            className="hover:bg-muted/50 flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors [&[data-state=open]>svg]:rotate-180"
+          >
+            <span>原始定义</span>
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 transition-transform" />
+          </button>
+        </CollapsibleTrigger>
+        <CollapsibleContent className="border-t">
+          {rawOpen && (
+            <pre className="p-2.5 font-mono text-xs leading-5 whitespace-pre-wrap">
+              {JSON.stringify(tool.raw, null, 2)}
+            </pre>
+          )}
+        </CollapsibleContent>
+      </Collapsible>
+    </div>
+  )
+}
+
+export const ToolDefinitionsCollapsible = memo(function ToolDefinitionsCollapsible({
+  toolDefinitions,
+}: {
+  toolDefinitions: unknown[]
+}) {
+  const [open, setOpen] = useState(false)
+  const tools = useMemo(
+    () => (open ? toolDefinitions.map(normalizeToolDefinition) : []),
+    [open, toolDefinitions]
+  )
+
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="rounded-md border">
       <CollapsibleTrigger asChild>
         <button
           type="button"
           className="hover:bg-muted/50 flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-sm transition-colors sm:px-3 [&[data-state=open]>svg]:rotate-180"
         >
-          <span className="font-medium">工具定义 · {tools.length} 个</span>
+          <span className="font-medium">工具定义 · {toolDefinitions.length} 个</span>
           <ChevronDown className="h-4 w-4 shrink-0 transition-transform" />
         </button>
       </CollapsibleTrigger>
       <CollapsibleContent className="border-t">
-        <div className="space-y-2 p-2 sm:p-3">
-          {tools.map((tool, index) => (
-            <div
-              key={`${tool.name}-${index}`}
-              className="bg-background/60 rounded-md border p-2.5 sm:p-3"
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge variant="secondary" className="font-mono">
-                  {tool.name}
-                </Badge>
-                <span className="text-muted-foreground text-xs">{tool.type}</span>
-              </div>
-              {tool.description && (
-                <p className="text-foreground mt-2 text-sm leading-6">{tool.description}</p>
-              )}
-
-              {tool.parameters.length > 0 ? (
-                <div className="mt-3 space-y-2">
-                  <div className="text-muted-foreground text-xs font-medium">参数</div>
-                  <div className="space-y-1.5">
-                    {tool.parameters.map((parameter) => (
-                      <div key={parameter.name} className="rounded-md border px-2.5 py-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-sm font-semibold">{parameter.name}</span>
-                          <Badge variant="outline" className="px-1.5 py-0 font-mono text-xs">
-                            {parameter.type}
-                          </Badge>
-                          {parameter.required && (
-                            <Badge
-                              variant="outline"
-                              className="border-destructive/50 text-destructive px-1.5 py-0 text-xs"
-                            >
-                              必填
-                            </Badge>
-                          )}
-                        </div>
-                        {parameter.description && (
-                          <p className="text-muted-foreground mt-1 text-xs leading-5">
-                            {parameter.description}
-                          </p>
-                        )}
-                        {(parameter.enumValues.length > 0 || parameter.defaultValue) && (
-                          <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
-                            {parameter.enumValues.length > 0 && (
-                              <span>可选值：{parameter.enumValues.join('、')}</span>
-                            )}
-                            {parameter.defaultValue && <span>默认：{parameter.defaultValue}</span>}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <div className="text-muted-foreground mt-3 text-xs">无参数</div>
-              )}
-
-              <Collapsible className="mt-3 rounded-md border">
-                <CollapsibleTrigger asChild>
-                  <button
-                    type="button"
-                    className="hover:bg-muted/50 flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors [&[data-state=open]>svg]:rotate-180"
-                  >
-                    <span>原始定义</span>
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0 transition-transform" />
-                  </button>
-                </CollapsibleTrigger>
-                <CollapsibleContent className="border-t">
-                  <pre className="p-2.5 font-mono text-xs leading-5 whitespace-pre-wrap">
-                    {JSON.stringify(tool.raw, null, 2)}
-                  </pre>
-                </CollapsibleContent>
-              </Collapsible>
-            </div>
-          ))}
-        </div>
+        {open && (
+          <div className="space-y-2 p-2 sm:p-3">
+            {tools.map((tool, index) => (
+              <ToolDefinitionCard key={`${tool.name}-${index}`} tool={tool} />
+            ))}
+          </div>
+        )}
       </CollapsibleContent>
     </Collapsible>
   )
-}
+})

@@ -130,13 +130,15 @@ export function StatisticsPage({
         )}
         {embedded && !toolbarRoot && embeddedToolbar}
 
-        {error && !data ? (
+        {error && (
           <Alert variant="destructive">
             <AlertCircle />
             <AlertTitle>{t('statisticsPage.error.title')}</AlertTitle>
             <AlertDescription>{error || t('statisticsPage.error.description')}</AlertDescription>
           </Alert>
-        ) : loading && !data ? (
+        )}
+
+        {loading && !data ? (
           <StatisticsPageSkeleton />
         ) : data && period ? (
           <Board sections>

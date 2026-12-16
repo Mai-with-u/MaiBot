@@ -5,14 +5,27 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ConfigWidgetsPanel } from './ConfigWidgetsPanel'
 import { getConfigWidgets, invokeConfigWidget } from '@/lib/plugin-api/config'
 import type { ConfigWidgetSnapshot } from '@/lib/plugin-api/types'
+import { unifiedWsClient } from '@/lib/unified-ws'
 
 vi.mock('@/lib/plugin-api/config', () => ({
   getConfigWidgets: vi.fn(),
   invokeConfigWidget: vi.fn(),
 }))
+
+vi.mock('@/lib/unified-ws', () => ({
+  unifiedWsClient: {
+    getStatus: vi.fn(() => 'connected'),
+    onConnectionChange: vi.fn(() => () => {}),
+    addEventListener: vi.fn(() => () => {}),
+    subscribe: vi.fn(async () => ({})),
+    unsubscribe: vi.fn(async () => {}),
+  },
+}))
+
 afterEach(() => {
+  vi.useRealTimers()
   cleanup()
-  vi.resetAllMocks()
+  vi.clearAllMocks()
 })
 
 function snapshot(expiresAt = Date.now() / 1000 + 120): ConfigWidgetSnapshot {
@@ -94,5 +107,67 @@ describe('配置页运行时控件', () => {
     mount()
     expect(await screen.findByText('插件未运行')).toBeInTheDocument()
     expect(screen.queryByAltText('扫码登录')).not.toBeInTheDocument()
+  })
+
+  it('卸载后配对退订 plugin_runtime:main，迟到 resolve 时补退订', async () => {
+    vi.mocked(getConfigWidgets).mockResolvedValue(snapshot())
+    let resolveSubscribe!: (value: Record<string, unknown>) => void
+    vi.mocked(unifiedWsClient.subscribe).mockImplementationOnce(
+      () =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          resolveSubscribe = resolve
+        })
+    )
+
+    const { unmount } = mount()
+    expect(unifiedWsClient.subscribe).toHaveBeenCalledWith('plugin_runtime', 'main')
+
+    unmount()
+    expect(unifiedWsClient.unsubscribe).not.toHaveBeenCalled()
+
+    await act(async () => {
+      resolveSubscribe({})
+      await Promise.resolve()
+    })
+    expect(unifiedWsClient.unsubscribe).toHaveBeenCalledWith('plugin_runtime', 'main')
+
+    vi.clearAllMocks()
+    vi.mocked(getConfigWidgets).mockResolvedValue(snapshot())
+    vi.mocked(unifiedWsClient.subscribe).mockResolvedValueOnce({})
+    const second = mount()
+    await act(async () => {
+      await Promise.resolve()
+    })
+    second.unmount()
+    expect(unifiedWsClient.unsubscribe).toHaveBeenCalledWith('plugin_runtime', 'main')
+  })
+
+  it('按最近到期时间设单次 setTimeout，不在未过期期间每秒重渲染', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-08-06T00:00:00.000Z'))
+    const setIntervalSpy = vi.spyOn(window, 'setInterval')
+    vi.mocked(getConfigWidgets).mockResolvedValue(snapshot(Date.now() / 1000 + 30))
+
+    try {
+      mount()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByAltText('扫码登录')).toBeInTheDocument()
+      expect(setIntervalSpy.mock.calls.some(([, delay]) => delay === 1000)).toBe(false)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000)
+      })
+      expect(screen.getByAltText('扫码登录')).toBeInTheDocument()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_100)
+      })
+      expect(screen.getByText('二维码已过期，请刷新')).toBeInTheDocument()
+      expect(screen.queryByAltText('扫码登录')).not.toBeInTheDocument()
+    } finally {
+      setIntervalSpy.mockRestore()
+    }
   })
 })

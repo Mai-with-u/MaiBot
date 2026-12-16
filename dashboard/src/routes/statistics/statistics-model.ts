@@ -40,15 +40,48 @@ export const OTHER_SERIES_COLOR = 'var(--stats-series-other)'
 /** 失败率达到这一阈值即标为异常 */
 export const FAILURE_RATE_ALERT = 0.05
 
+const numberFormatterCache = new Map<string, Intl.NumberFormat>()
+const dateTimeFormatterCache = new Map<string, Intl.DateTimeFormat>()
+
+function getCachedNumberFormat(
+  key: string,
+  locale: string,
+  options: Intl.NumberFormatOptions
+): Intl.NumberFormat {
+  let formatter = numberFormatterCache.get(key)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, options)
+    numberFormatterCache.set(key, formatter)
+  }
+  return formatter
+}
+
+function getCachedDateTimeFormat(locale: string): Intl.DateTimeFormat {
+  let formatter = dateTimeFormatterCache.get(locale)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+    dateTimeFormatterCache.set(locale, formatter)
+  }
+  return formatter
+}
+
 export function formatNumber(value: number, locale: string, maximumFractionDigits = 2): string {
-  return new Intl.NumberFormat(locale, {
-    notation: Math.abs(value) >= 10_000 ? 'compact' : 'standard',
+  const notation = Math.abs(value) >= 10_000 ? 'compact' : 'standard'
+  return getCachedNumberFormat(`${locale}:${notation}:${maximumFractionDigits}`, locale, {
+    notation,
     maximumFractionDigits,
   }).format(value)
 }
 
 export function formatCurrency(value: number, locale: string, digits = 2): string {
-  return `¥${new Intl.NumberFormat(locale, {
+  return `¥${getCachedNumberFormat(`${locale}:currency:${digits}`, locale, {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   }).format(value)}`
@@ -70,7 +103,7 @@ export function formatDuration(seconds: number, locale: string): string {
   const remainingSeconds = totalSeconds % 60
   const parts: string[] = []
   const formatUnit = (value: number, unit: 'day' | 'hour' | 'minute' | 'second') =>
-    new Intl.NumberFormat(locale, {
+    getCachedNumberFormat(`${locale}:unit:${unit}`, locale, {
       style: 'unit',
       unit,
       unitDisplay: 'narrow',
@@ -85,14 +118,11 @@ export function formatDuration(seconds: number, locale: string): string {
 }
 
 export function formatDateTime(value: string, locale: string): string {
-  return new Date(value).toLocaleString(locale, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  })
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) {
+    return 'Invalid Date'
+  }
+  return getCachedDateTimeFormat(locale).format(date)
 }
 
 /** 相对上一周期的变化率；上一周期为 0 时无法比较，返回 null */

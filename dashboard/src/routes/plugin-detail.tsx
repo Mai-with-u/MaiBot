@@ -282,7 +282,11 @@ export function PluginDetailPage({
       plugin?.changelog,
     ],
     enabled:
-      !!plugin && !deferContent && !pluginQuery.isPlaceholderData && !runtime.installed.isPending,
+      !!plugin &&
+      !deferContent &&
+      !pluginQuery.isPlaceholderData &&
+      !runtime.installed.isPending &&
+      !selectedRelease,
     staleTime: 5 * 60 * 1000,
     queryFn: ({ signal }) =>
       fetchPluginDocument(plugin!.id, 'changelog', { preferLocal: isInstalled, signal }),

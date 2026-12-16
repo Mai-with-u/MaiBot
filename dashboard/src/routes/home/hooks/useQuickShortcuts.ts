@@ -1,15 +1,10 @@
 /**
- * useQuickShortcuts —— 首页快捷菜单领域 hook（页面逻辑下沉）。
+ * useQuickShortcuts —— 首页快捷菜单领域 hook。
  *
- * 收编 index.tsx 的快捷菜单状态机：
- * - quickShortcutIds（localStorage 持久化）、dialog 开关、搜索关键字
- * - 插件快捷入口（pluginShortcuts / isPluginShortcutsLoading + 加载 effect）
- * - quickShortcutOptions / map / selected / filtered 派生态，toggle / reset 操作
- *
- * 设计判断：
- * - 快捷菜单内置项依赖外部交互态（重启、审核器、未审核数量），故由调用方注入
- *   handleRestart / isRestarting / uncheckedCount / onOpenReviewer，hook 负责编排其余全部逻辑。
- * - 插件快捷入口的纯函数 helper（id 编解码、schema 解析等）随 hook 一并下沉。
+ * 按当前已选快捷入口 ID 读取对应元数据，避免默认首页无条件拉取全量配置与插件 Schema：
+ * - quickShortcutIds（localStorage 读取与旧版冗余入口清理）
+ * - 按需加载已选 bot-config 分区与插件快捷入口
+ * - 输出供首页渲染的 selectedQuickShortcuts
  */
 import {
   BookOpen,
@@ -22,7 +17,7 @@ import {
   Settings,
 } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
 
@@ -227,14 +222,16 @@ export function useQuickShortcuts({
   onOpenReviewer,
 }: UseQuickShortcutsParams) {
   const { t } = useTranslation()
-  const [quickShortcutIds, setQuickShortcutIds] = useState<string[]>(loadQuickShortcutIds)
-  const [quickShortcutDialogOpen, setQuickShortcutDialogOpen] = useState(false)
-  const [quickShortcutSearch, setQuickShortcutSearch] = useState('')
+  const [quickShortcutIds] = useState<string[]>(loadQuickShortcutIds)
   const [pluginShortcuts, setPluginShortcuts] = useState<QuickShortcutDefinition[]>([])
-  const [isPluginShortcutsLoading, setIsPluginShortcutsLoading] = useState(false)
+  const needsBotConfigSchema = useMemo(
+    () => quickShortcutIds.some((id) => id.startsWith('route:bot-config:')),
+    [quickShortcutIds]
+  )
   const configSchemaQuery = useQuery({
     queryKey: ['bot-config', 'schema'],
     queryFn: getBotConfigSchema,
+    enabled: needsBotConfigSchema,
     staleTime: Infinity,
   })
   const configShortcuts = useMemo<QuickShortcutDefinition[]>(
@@ -258,13 +255,15 @@ export function useQuickShortcuts({
     const loadPluginShortcuts = async () => {
       const selectedPluginIds = getSelectedPluginIds(quickShortcutIds)
       const selectedPluginTabIds = getSelectedPluginTabIds(quickShortcutIds)
-      if (!quickShortcutDialogOpen && selectedPluginIds.size === 0) {
-        setPluginShortcuts([])
-        setIsPluginShortcutsLoading(false)
+      if (selectedPluginIds.size === 0) {
+        queueMicrotask(() => {
+          if (!cancelled) {
+            setPluginShortcuts((current) => (current.length === 0 ? current : []))
+          }
+        })
         return
       }
 
-      setIsPluginShortcutsLoading(true)
       try {
         const installed = await getInstalledPlugins()
         if (cancelled) {
@@ -275,9 +274,7 @@ export function useQuickShortcuts({
           .filter((plugin) => plugin.disabled !== true && plugin.enabled !== false)
           .filter((plugin, index, all) => index === all.findIndex((item) => item.id === plugin.id))
 
-        const visiblePlugins = quickShortcutDialogOpen
-          ? enabledPlugins
-          : enabledPlugins.filter((plugin) => selectedPluginIds.has(plugin.id))
+        const visiblePlugins = enabledPlugins.filter((plugin) => selectedPluginIds.has(plugin.id))
         const baseShortcuts = visiblePlugins.map((plugin) => buildBasePluginShortcut(plugin, t))
         if (!cancelled) {
           setPluginShortcuts(baseShortcuts)
@@ -311,10 +308,6 @@ export function useQuickShortcuts({
         }
       } catch (error) {
         console.error('加载插件快捷入口失败:', error)
-      } finally {
-        if (!cancelled) {
-          setIsPluginShortcutsLoading(false)
-        }
       }
     }
 
@@ -323,7 +316,7 @@ export function useQuickShortcuts({
     return () => {
       cancelled = true
     }
-  }, [quickShortcutDialogOpen, quickShortcutIds, t])
+  }, [quickShortcutIds, t])
 
   const quickShortcutOptions = useMemo<QuickShortcutDefinition[]>(
     () => [
@@ -394,7 +387,7 @@ export function useQuickShortcuts({
         label: t('home.quickActions.localCache'),
         description: t('home.quickActions.descriptions.localCache'),
         icon: HardDrive,
-        href: '/settings?tab=local-cache',
+        href: '/data-transfer#local-cache',
       },
       {
         id: 'route:model-list',
@@ -438,48 +431,7 @@ export function useQuickShortcuts({
     [quickShortcutIds, quickShortcutMap, t]
   )
 
-  const filteredQuickShortcutOptions = useMemo(() => {
-    const query = quickShortcutSearch.trim().toLowerCase()
-    if (!query) {
-      return quickShortcutOptions
-    }
-
-    return quickShortcutOptions.filter((shortcut) =>
-      `${shortcut.label} ${shortcut.description}`.toLowerCase().includes(query)
-    )
-  }, [quickShortcutOptions, quickShortcutSearch])
-
-  const updateQuickShortcutIds = useCallback((nextIds: string[]) => {
-    const normalizedIds = Array.from(new Set(nextIds))
-    setQuickShortcutIds(normalizedIds)
-    saveQuickShortcutIds(normalizedIds)
-  }, [])
-
-  const toggleQuickShortcut = useCallback(
-    (id: string, checked: boolean) => {
-      updateQuickShortcutIds(
-        checked
-          ? [...quickShortcutIds, id]
-          : quickShortcutIds.filter((shortcutId) => shortcutId !== id)
-      )
-    },
-    [quickShortcutIds, updateQuickShortcutIds]
-  )
-
-  const resetQuickShortcuts = useCallback(() => {
-    updateQuickShortcutIds([...DEFAULT_QUICK_SHORTCUT_IDS])
-  }, [updateQuickShortcutIds])
-
   return {
-    quickShortcutIds,
-    quickShortcutDialogOpen,
-    setQuickShortcutDialogOpen,
-    quickShortcutSearch,
-    setQuickShortcutSearch,
-    isPluginShortcutsLoading,
     selectedQuickShortcuts,
-    filteredQuickShortcutOptions,
-    toggleQuickShortcut,
-    resetQuickShortcuts,
   }
 }

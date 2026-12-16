@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type TransitionEvent,
 } from 'react'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useMotion } from '@/lib/motion'
@@ -111,6 +112,14 @@ const DEFAULT_PLUGIN_MARKET_VIEW_STATE: PluginMarketplaceViewState = {
   searchQuery: '',
   pluginTypeFilter: 'all',
   marketplaceSortBy: 'default',
+}
+
+function isReducedMotionPreferred(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
 }
 
 interface PluginMarketplacePageProps {
@@ -287,6 +296,7 @@ export function PluginMarketplacePage({ embedded = false }: PluginMarketplacePag
   const [deferDetailContent, setDeferDetailContent] = useState(false)
   const previousDetailPluginIdRef = useRef(routeDetailPluginId)
   const pendingDetailNavigationRef = useRef<{ pluginId: string | null } | null>(null)
+  const slideTimerRef = useRef<number | null>(null)
   const marketplacePaneRef = useRef<HTMLDivElement>(null)
   const detailPaneRef = useRef<HTMLDivElement>(null)
   const syncDetailAddress = useCallback(
@@ -301,21 +311,51 @@ export function PluginMarketplacePage({ embedded = false }: PluginMarketplacePag
     },
     [embedded, navigate]
   )
+  const completeSlideTransition = useCallback(() => {
+    if (slideTimerRef.current !== null) {
+      window.clearTimeout(slideTimerRef.current)
+      slideTimerRef.current = null
+    }
+    setDeferDetailContent(false)
+    const pending = pendingDetailNavigationRef.current
+    if (pending) {
+      pendingDetailNavigationRef.current = null
+      syncDetailAddress(pending.pluginId)
+    }
+    if (detailPluginId) {
+      detailPaneRef.current?.focus({ preventScroll: true })
+    } else if (lastDetailPluginId) {
+      marketplacePaneRef.current?.focus({ preventScroll: true })
+    }
+  }, [detailPluginId, lastDetailPluginId, syncDetailAddress])
+
   const setDetailPluginId = useCallback(
     (pluginId: string | null) => {
-      // 先准备滑动状态，避免进入过程中解析文档；返回后保留最近详情以免集中销毁 DOM。
-      setDeferDetailContent(pluginId !== null && motionEnabled)
+      const wasDetailOpen = detailPluginId !== null
+      const nextDetailOpen = pluginId !== null
+      // 仅当列表 <-> 详情发生真实水平位移且未关闭/减弱动效时，才推迟详情重内容并在过渡结束后同步路由。
+      const hasSlideDisplacement =
+        wasDetailOpen !== nextDetailOpen && motionEnabled && !isReducedMotionPreferred()
+
       if (pluginId) setLastDetailPluginId(pluginId)
       setVisibleDetailPluginId(pluginId)
-      // 点击只更新当前视图，路由工作推迟到滑动结束，避免阻塞动画首帧。
-      if (!motionEnabled) syncDetailAddress(pluginId)
-      else pendingDetailNavigationRef.current = { pluginId }
+
+      if (!hasSlideDisplacement) {
+        setDeferDetailContent(false)
+        pendingDetailNavigationRef.current = null
+        syncDetailAddress(pluginId)
+        return
+      }
+
+      setDeferDetailContent(nextDetailOpen)
+      pendingDetailNavigationRef.current = { pluginId }
     },
-    [motionEnabled, syncDetailAddress]
+    [detailPluginId, motionEnabled, syncDetailAddress]
   )
 
   useLayoutEffect(() => {
     if (!motionEnabled) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setDeferDetailContent(false)
       const pending = pendingDetailNavigationRef.current
       if (pending) {
@@ -326,12 +366,34 @@ export function PluginMarketplacePage({ embedded = false }: PluginMarketplacePag
     if (previousDetailPluginIdRef.current === routeDetailPluginId) return
     previousDetailPluginIdRef.current = routeDetailPluginId
     if (detailPluginId === routeDetailPluginId) return
-    // 外部链接、浏览器历史仍可驱动当前视图。
+    // 外部链接、浏览器历史仍可驱动当前视图；详情间直切不发生位移，不能卡在 defer 状态。
+    const wasDetailOpen = detailPluginId !== null
+    const nextDetailOpen = routeDetailPluginId !== null
+    const hasSlideDisplacement =
+      wasDetailOpen !== nextDetailOpen && motionEnabled && !isReducedMotionPreferred()
+
     pendingDetailNavigationRef.current = null
     setVisibleDetailPluginId(routeDetailPluginId)
     if (routeDetailPluginId) setLastDetailPluginId(routeDetailPluginId)
-    setDeferDetailContent(routeDetailPluginId !== null && motionEnabled)
+    setDeferDetailContent(nextDetailOpen && hasSlideDisplacement)
   }, [detailPluginId, motionEnabled, routeDetailPluginId, syncDetailAddress])
+
+  useEffect(() => {
+    if (!deferDetailContent && pendingDetailNavigationRef.current === null) {
+      return
+    }
+    // 兜底定时器：防止无头环境或样式中断时既无 transitionend 也无 transitioncancel 导致死锁
+    slideTimerRef.current = window.setTimeout(() => {
+      slideTimerRef.current = null
+      completeSlideTransition()
+    }, 400)
+    return () => {
+      if (slideTimerRef.current !== null) {
+        window.clearTimeout(slideTimerRef.current)
+        slideTimerRef.current = null
+      }
+    }
+  }, [completeSlideTransition, deferDetailContent, detailPluginId])
 
   const handleDetail = useCallback(
     (plugin: PluginInfo) => setDetailPluginId(plugin.id),
@@ -1382,6 +1444,17 @@ export function PluginMarketplacePage({ embedded = false }: PluginMarketplacePag
     </ScrollArea>
   )
 
+  const handleSlideTransitionFinish = useCallback(
+    (event: TransitionEvent<HTMLDivElement>) => {
+      // React 19 仅对 transitionend 构造 SyntheticTransitionEvent；transitioncancel 时 propertyName 需从 nativeEvent 读取。
+      const propertyName =
+        event.propertyName ?? (event.nativeEvent as { propertyName?: string } | null)?.propertyName
+      if (event.target !== event.currentTarget || propertyName !== 'transform') return
+      completeSlideTransition()
+    },
+    [completeSlideTransition]
+  )
+
   return (
     <div className="relative h-full min-h-0 min-w-0 overflow-hidden max-lg:h-auto max-lg:overflow-x-clip max-lg:overflow-y-visible">
       <div
@@ -1391,20 +1464,8 @@ export function PluginMarketplacePage({ embedded = false }: PluginMarketplacePag
             : 'flex h-full min-h-0 w-full transition-none max-lg:h-auto max-lg:items-start'
         }
         style={{ transform: detailPluginId ? 'translate3d(-100%, 0, 0)' : 'translate3d(0, 0, 0)' }}
-        onTransitionEnd={(event) => {
-          if (event.target !== event.currentTarget || event.propertyName !== 'transform') return
-          setDeferDetailContent(false)
-          const pending = pendingDetailNavigationRef.current
-          if (pending) {
-            pendingDetailNavigationRef.current = null
-            syncDetailAddress(pending.pluginId)
-          }
-          if (detailPluginId) {
-            detailPaneRef.current?.focus({ preventScroll: true })
-          } else if (lastDetailPluginId) {
-            marketplacePaneRef.current?.focus({ preventScroll: true })
-          }
-        }}
+        onTransitionEnd={handleSlideTransitionFinish}
+        onTransitionCancel={handleSlideTransitionFinish}
       >
         <div
           ref={marketplacePaneRef}
