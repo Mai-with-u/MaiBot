@@ -1,14 +1,15 @@
-from contextlib import contextmanager
-from dataclasses import replace
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterator, Mapping, Protocol, Sequence, Tuple, cast
+from typing import Any, Callable, Dict, Iterator, Mapping, Protocol, Sequence, Set, Tuple, cast
 
 import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -56,6 +57,8 @@ LLM_REQUEST_AUDIO_DIR = PROJECT_ROOT / "data" / "prompt_audio"
 REPLAY_SCRIPT_RELATIVE_PATH = Path("scripts") / "replay_llm_request.py"
 REPLAY_SCRIPT_PATH = PROJECT_ROOT / REPLAY_SCRIPT_RELATIVE_PATH
 FILENAME_SAFE_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
+_CACHE_AUDIO_NAME_PATTERN = re.compile(r"[0-9a-f]{64}\.[A-Za-z0-9._-]+")
+_AUDIO_PATH_NAME_PATTERN = re.compile(r"prompt_audio(?:[/\\]|%2[fF]|%5[cC])+([0-9a-f]{64}\.[A-Za-z0-9._-]+)")
 SNAPSHOT_VERSION = 6
 DEFAULT_LLM_REQUEST_SNAPSHOT_LIMIT = 128
 
@@ -63,6 +66,80 @@ logger = get_logger("llm_request_snapshot")
 
 PROMPT_PREVIEW_STORAGE_LOCK = threading.RLock()
 _storage_operation = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotHooks:
+    """外部显示与存储层注入给请求快照模块的回调集合。"""
+
+    resolve_session_dir_name: Callable[[str], str]
+    collect_image_assets: Callable[[], AbstractContextManager[Dict[Path, bytes]]]
+    sanitize_context_items: Callable[..., list[dict[str, Any]]]
+    sanitize_context_item_snapshot: Callable[..., dict[str, Any]]
+    write_record_file: Callable[[Path, str, Dict[Path, bytes]], None]
+    append_record_event: Callable[[Path, str, Dict[Path, bytes]], None]
+    delete_record_files: Callable[[Sequence[Path]], None]
+
+
+_snapshot_hooks_lock = threading.Lock()
+_registered_snapshot_hooks: SnapshotHooks | None = None
+
+
+def register_snapshot_hooks(hooks: SnapshotHooks | None) -> None:
+    """注册或重置快照持久化与脱敏回调；传入 None 时恢复默认适配。"""
+    global _registered_snapshot_hooks
+    with _snapshot_hooks_lock:
+        _registered_snapshot_hooks = hooks
+
+
+@contextmanager
+def use_snapshot_hooks(hooks: SnapshotHooks | None) -> Iterator[None]:
+    """在作用域内临时替换快照回调，退出时恢复先前配置。"""
+    global _registered_snapshot_hooks
+    with _snapshot_hooks_lock:
+        previous = _registered_snapshot_hooks
+        _registered_snapshot_hooks = hooks
+    try:
+        yield
+    finally:
+        with _snapshot_hooks_lock:
+            _registered_snapshot_hooks = previous
+
+
+def _build_default_maisaka_snapshot_hooks() -> SnapshotHooks:
+    """延迟绑定默认 Maisaka 显示/存储层实现，避免模块导入期形成双向依赖环。"""
+    from src.maisaka.display.preview_path_utils import build_preview_chat_dir_name
+    from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
+    from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
+
+    def _delete_record_files(file_paths: Sequence[Path]) -> None:
+        existing_paths = [path for path in file_paths if path.exists() or path.is_symlink()]
+        if not existing_paths:
+            return
+        with timed_prompt_preview_storage_lock("snapshot.batch_delete"):
+            PromptPreviewLogger._ensure_image_index()
+            for file_path in existing_paths:
+                file_path.unlink(missing_ok=True)
+            PromptPreviewLogger._release_record_indexes(existing_paths)
+            PromptPreviewLogger._persist_image_index(force=True)
+
+    return SnapshotHooks(
+        resolve_session_dir_name=build_preview_chat_dir_name,
+        collect_image_assets=PromptPreviewLogger.collect_image_assets,
+        sanitize_context_items=PromptCLIVisualizer.build_structured_context_item_payload,
+        sanitize_context_item_snapshot=PromptCLIVisualizer.sanitize_structured_context_item_snapshot,
+        write_record_file=PromptPreviewLogger.write_record_file,
+        append_record_event=PromptPreviewLogger.append_record_event,
+        delete_record_files=_delete_record_files,
+    )
+
+
+def _get_snapshot_hooks() -> SnapshotHooks:
+    with _snapshot_hooks_lock:
+        registered = _registered_snapshot_hooks
+    if registered is not None:
+        return registered
+    return _build_default_maisaka_snapshot_hooks()
 
 
 @contextmanager
@@ -532,15 +609,19 @@ def serialize_client_request_snapshot(request: ClientRequest) -> dict[str, Any]:
     return serialize_audio_request_snapshot(request)
 
 
-def _build_structured_items(internal_request: dict[str, Any]) -> list[dict[str, Any]]:
+def _build_structured_items(
+    internal_request: dict[str, Any],
+    *,
+    hooks: SnapshotHooks | None = None,
+    audio_assets: Dict[Path, bytes] | None = None,
+) -> list[dict[str, Any]]:
     """把内部请求快照转换成 v5 Item-first 结构化记录。"""
 
-    from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
-
+    active_hooks = hooks or _get_snapshot_hooks()
     request_kind = str(internal_request.get("request_kind") or "")
     if request_kind == "embedding":
         embedding_input = str(internal_request.get("embedding_input") or "")
-        return PromptCLIVisualizer.build_structured_context_item_payload(
+        return active_hooks.sanitize_context_items(
             [ContextItemBuilder().add_text_content(embedding_input).build()],
             keep_base64=False,
         )
@@ -548,6 +629,7 @@ def _build_structured_items(internal_request: dict[str, Any]) -> list[dict[str, 
         audio_reference = _build_audio_reference(
             str(internal_request.get("audio_base64") or ""),
             str((internal_request.get("extra_params") or {}).get("audio_mime_type") or "audio/wav"),
+            audio_assets=audio_assets,
         )
         audio_item = serialize_context_item_snapshot(
             ProviderOpaqueItem(
@@ -563,13 +645,83 @@ def _build_structured_items(internal_request: dict[str, Any]) -> list[dict[str, 
     if not isinstance(raw_items, list):
         return []
     return [
-        PromptCLIVisualizer.sanitize_structured_context_item_snapshot(raw_item, keep_base64=False)
+        active_hooks.sanitize_context_item_snapshot(raw_item, keep_base64=False)
         for raw_item in raw_items
         if isinstance(raw_item, dict)
     ]
 
 
-def _build_audio_reference(audio_base64: str, mime_type: str) -> dict[str, Any]:
+def _write_bytes_atomic(file_path: Path, data: bytes) -> None:
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = file_path.with_name(f".{file_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary_path.write_bytes(data)
+        os.replace(temporary_path, file_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _write_audio_assets(audio_assets: Mapping[Path, bytes]) -> None:
+    for audio_path, audio_bytes in audio_assets.items():
+        if not audio_path.exists():
+            _write_bytes_atomic(audio_path, audio_bytes)
+
+
+def _has_prompt_audio_files() -> bool:
+    if not LLM_REQUEST_AUDIO_DIR.is_dir():
+        return False
+    with os.scandir(LLM_REQUEST_AUDIO_DIR) as entries:
+        return any(
+            entry.is_file(follow_symlinks=False) and _CACHE_AUDIO_NAME_PATTERN.fullmatch(entry.name) is not None
+            for entry in entries
+        )
+
+
+def _cleanup_orphan_prompt_audio() -> int:
+    """按现存快照文件引用清理 data/prompt_audio 中的孤儿音频文件；调用方需持有存储锁。"""
+    if not LLM_REQUEST_AUDIO_DIR.is_dir():
+        return 0
+    with os.scandir(LLM_REQUEST_AUDIO_DIR) as entries:
+        candidates = [
+            Path(entry.path)
+            for entry in entries
+            if entry.is_file(follow_symlinks=False) and _CACHE_AUDIO_NAME_PATTERN.fullmatch(entry.name) is not None
+        ]
+    if not candidates:
+        return 0
+
+    referenced_names: Set[str] = set()
+    if LLM_REQUEST_LOG_DIR.is_dir():
+        directories = [LLM_REQUEST_LOG_DIR]
+        while directories:
+            directory = directories.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        directories.append(Path(entry.path))
+                        continue
+                    if not entry.is_file(follow_symlinks=False) or not entry.name.endswith((".json", ".events.jsonl")):
+                        continue
+                    content = Path(entry.path).read_text(encoding="utf-8")
+                    referenced_names.update(_AUDIO_PATH_NAME_PATTERN.findall(content))
+
+    deleted_count = 0
+    for candidate in candidates:
+        if candidate.name in referenced_names:
+            continue
+        candidate.unlink(missing_ok=True)
+        deleted_count += 1
+    if deleted_count:
+        logger.debug(f"清理孤儿 prompt_audio 文件 {deleted_count} 个")
+    return deleted_count
+
+
+def _build_audio_reference(
+    audio_base64: str,
+    mime_type: str,
+    *,
+    audio_assets: Dict[Path, bytes] | None = None,
+) -> dict[str, Any]:
     """把音频外置到 data/prompt_audio，并返回可重放引用。"""
 
     normalized_mime_type = mime_type.strip().lower() or "audio/wav"
@@ -587,10 +739,12 @@ def _build_audio_reference(audio_base64: str, mime_type: str) -> dict[str, Any]:
         return payload
 
     digest = hashlib.sha256(audio_bytes).hexdigest()
-    LLM_REQUEST_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     audio_path = LLM_REQUEST_AUDIO_DIR / f"{digest}.{_sanitize_filename_component(audio_format)}"
-    if not audio_path.exists():
-        audio_path.write_bytes(audio_bytes)
+    if audio_assets is not None:
+        if not audio_path.exists():
+            audio_assets[audio_path] = audio_bytes
+    elif not audio_path.exists():
+        _write_bytes_atomic(audio_path, audio_bytes)
     payload.update(
         {
             "audio_available": True,
@@ -688,15 +842,13 @@ def record_failed_generation_attempt(
     return attempt
 
 
-def _build_snapshot_path(trace_context: RequestTraceContext) -> Path:
+def _build_snapshot_path(trace_context: RequestTraceContext, *, hooks: SnapshotHooks | None = None) -> Path:
+    active_hooks = hooks or _get_snapshot_hooks()
     if trace_context.session_id:
-        from src.maisaka.display.preview_path_utils import build_preview_chat_dir_name
-
-        session_dir_name = build_preview_chat_dir_name(trace_context.session_id)
+        session_dir_name = active_hooks.resolve_session_dir_name(trace_context.session_id)
     else:
         session_dir_name = "system"
     session_dir = LLM_REQUEST_LOG_DIR / session_dir_name
-    session_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.fromtimestamp(trace_context.started_at)
     file_name = f"{timestamp.strftime('%Y%m%d_%H%M%S_%f')}_{trace_context.request_id}.json"
     return (session_dir / file_name).resolve()
@@ -718,21 +870,40 @@ def _read_snapshot(snapshot_path: Path) -> Tuple[Dict[str, Any], str]:
     return payload, content
 
 
+def _serialize_snapshot_event(event: Dict[str, Any], *, request_id: str) -> str:
+    event_payload = dict(event)
+    event_payload["request_id"] = request_id
+    event_payload["recorded_at"] = datetime.now().isoformat(timespec="seconds")
+    return json.dumps(event_payload, ensure_ascii=False, default=str)
+
+
 def _append_snapshot_event(
-    snapshot_path: Path, event: Dict[str, Any], image_assets: Dict[Path, bytes] | None = None,
+    snapshot_path: Path,
+    event: Dict[str, Any],
+    image_assets: Dict[Path, bytes] | None = None,
+    *,
+    request_id: str | None = None,
+    serialized_event: str | None = None,
+    hooks: SnapshotHooks | None = None,
+    audio_assets: Mapping[Path, bytes] | None = None,
 ) -> None:
     """事件流只追加，不改写快照或已经保存的事件。"""
-    from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
+    active_hooks = hooks or _get_snapshot_hooks()
+    prepared_line = serialized_event
+    if prepared_line is None and request_id:
+        prepared_line = _serialize_snapshot_event(event, request_id=request_id)
 
     with timed_prompt_preview_storage_lock("snapshot.append_event"):
         if not snapshot_path.is_file():
             return
-        payload, _ = _read_snapshot(snapshot_path)
-        event["request_id"] = payload["metadata"]["request_id"]
-        event["recorded_at"] = datetime.now().isoformat(timespec="seconds")
-        PromptPreviewLogger.append_record_event(
+        if prepared_line is None:
+            payload, _ = _read_snapshot(snapshot_path)
+            prepared_line = _serialize_snapshot_event(event, request_id=str(payload["metadata"]["request_id"]))
+        if audio_assets:
+            _write_audio_assets(audio_assets)
+        active_hooks.append_record_event(
             snapshot_path.with_suffix(".events.jsonl"),
-            json.dumps(event, ensure_ascii=False, default=str),
+            prepared_line,
             image_assets if image_assets is not None else {},
         )
 
@@ -800,21 +971,34 @@ def _read_request_snapshot_events(event_path: Path, payload: Dict[str, Any]) -> 
 
 @timed_operation(logger, "snapshot.write_snapshot")
 def _write_snapshot(
-    snapshot_path: Path, payload: dict[str, Any], *, image_assets: Dict[Path, bytes] | None = None
+    snapshot_path: Path,
+    payload: dict[str, Any],
+    *,
+    image_assets: Dict[Path, bytes] | None = None,
+    serialized_content: str | None = None,
+    hooks: SnapshotHooks | None = None,
+    audio_assets: Mapping[Path, bytes] | None = None,
 ) -> None:
     """写入不可变的首次失败快照。"""
 
-    payload["metadata"]["updated_at"] = datetime.now().isoformat(timespec="seconds")
-    from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
+    active_hooks = hooks or _get_snapshot_hooks()
+    if serialized_content is None:
+        payload["metadata"]["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        with log_operation(logger, "snapshot.serialize", path=str(snapshot_path)) as stats:
+            serialized_content = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+            stats["chars"] = len(serialized_content)
 
-    with log_operation(logger, "snapshot.serialize", path=str(snapshot_path)) as stats:
-        content = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
-        stats["chars"] = len(content)
-    PromptPreviewLogger.write_record_file(
+    overwritten = snapshot_path.is_file()
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+    if audio_assets:
+        _write_audio_assets(audio_assets)
+    active_hooks.write_record_file(
         snapshot_path,
-        content,
+        serialized_content,
         image_assets if image_assets is not None else {},
     )
+    if overwritten and _has_prompt_audio_files():
+        _cleanup_orphan_prompt_audio()
 
 
 def build_replay_command(snapshot_path: Path) -> str:
@@ -832,7 +1016,9 @@ def _get_llm_request_snapshot_limit() -> int:
 
 
 @timed_operation(logger, "snapshot.trim_llm_request_snapshots")
-def _trim_llm_request_snapshots() -> None:
+def _trim_llm_request_snapshots(*, hooks: SnapshotHooks | None = None) -> None:
+    if not LLM_REQUEST_LOG_DIR.is_dir():
+        return
     with log_operation(logger, "snapshot.scan", directory=str(LLM_REQUEST_LOG_DIR)) as stats:
         limit = _get_llm_request_snapshot_limit()
         snapshot_files = [file_path for file_path in LLM_REQUEST_LOG_DIR.rglob("*.json") if file_path.is_file()]
@@ -840,15 +1026,98 @@ def _trim_llm_request_snapshots() -> None:
     if len(snapshot_files) <= limit:
         return
 
+    active_hooks = hooks or _get_snapshot_hooks()
     with log_operation(logger, "snapshot.trim") as stats:
         sorted_files = sorted(snapshot_files, key=lambda file_path: file_path.stat().st_mtime)
-        stats["deleted"] = 0
-        for old_file in sorted_files[: len(snapshot_files) - limit]:
-            from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
+        evicted_files = sorted_files[: len(snapshot_files) - limit]
+        files_to_delete: list[Path] = []
+        for old_file in evicted_files:
+            files_to_delete.append(old_file)
+            event_file = old_file.with_suffix(".events.jsonl")
+            if event_file.exists() or event_file.is_symlink():
+                files_to_delete.append(event_file)
+        active_hooks.delete_record_files(files_to_delete)
+        if _has_prompt_audio_files():
+            _cleanup_orphan_prompt_audio()
+        stats["deleted"] = len(evicted_files)
 
-            PromptPreviewLogger.delete_record_file(old_file)
-            PromptPreviewLogger.delete_record_file(old_file.with_suffix(".events.jsonl"))
-            stats["deleted"] += 1
+
+def _compute_snapshot_items_digest(internal_request: dict[str, Any]) -> str:
+    """计算请求正文/媒体项的稳定指纹，供重试增量事件判定是否需重写 request_items。"""
+    request_kind = str(internal_request.get("request_kind") or "")
+    if request_kind == "embedding":
+        basis: Any = ("embedding", internal_request.get("embedding_input"))
+    elif request_kind == "audio_transcription":
+        basis = (
+            "audio_transcription",
+            internal_request.get("audio_base64"),
+            (internal_request.get("extra_params") or {}).get("audio_mime_type"),
+        )
+    elif request_kind == "image_embedding":
+        basis = (
+            "image_embedding",
+            internal_request.get("content_sha256"),
+            internal_request.get("mime_type"),
+            internal_request.get("preprocess_version"),
+        )
+    else:
+        basis = ("response", internal_request.get("context_items"))
+    encoded = json.dumps(basis, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.blake2b(encoded, digest_size=16).hexdigest()
+
+
+def _build_full_snapshot_payload(
+    *,
+    snapshot_path: Path,
+    active_trace_context: RequestTraceContext,
+    api_provider: APIProvider,
+    client_type: str,
+    internal_request: dict[str, Any],
+    model_info: ModelInfo,
+    operation: str,
+    serialized_attempt: dict[str, Any],
+    hooks: SnapshotHooks,
+    audio_assets: Dict[Path, bytes],
+) -> tuple[dict[str, Any], str]:
+    created_at = datetime.fromtimestamp(active_trace_context.started_at).isoformat(timespec="seconds")
+    updated_at = datetime.now().isoformat(timespec="seconds")
+    request_kind = str(internal_request.get("request_kind") or "request")
+    snapshot_payload = {
+        "schema_version": SNAPSHOT_VERSION,
+        "request": {
+            "kind": request_kind,
+            "operation": operation,
+            "request_type": active_trace_context.request_type,
+            "task_name": active_trace_context.task_name,
+        },
+        "metadata": {
+            "client_type": client_type,
+            "created_at": created_at,
+            "model_name": model_info.name,
+            "provider_name": api_provider.name,
+            "request_id": active_trace_context.request_id,
+            "session_id": active_trace_context.session_id,
+            "status": "failed",
+            "updated_at": updated_at,
+        },
+        "presentation": {"output_title": "输出 Items"},
+        "request_items": _build_structured_items(internal_request, hooks=hooks, audio_assets=audio_assets),
+        "output_items": [],
+        "tool_definitions": internal_request.get("tool_options") or [],
+        "request_parameters": _build_request_parameters(internal_request),
+        "model_info": serialize_model_info_snapshot(model_info),
+        "api_provider": serialize_api_provider_snapshot(api_provider),
+        "generation_attempts": [serialized_attempt],
+        "replay": {
+            "command": build_replay_command(snapshot_path),
+            "file_uri": snapshot_path.as_uri(),
+            "script_path": str(REPLAY_SCRIPT_PATH),
+        },
+    }
+    with log_operation(logger, "snapshot.serialize", path=str(snapshot_path)) as stats:
+        serialized_content = json.dumps(snapshot_payload, ensure_ascii=False, indent=2, default=str)
+        stats["chars"] = len(serialized_content)
+    return snapshot_payload, serialized_content
 
 
 @timed_operation(logger, "snapshot.save_failed_request_snapshot")
@@ -857,49 +1126,55 @@ def save_failed_request_snapshot(
     api_provider: APIProvider,
     client_type: str,
     error: Exception,
-    internal_request: dict[str, Any],
+    internal_request: dict[str, Any] | None = None,
+    request: ClientRequest | None = None,
     model_info: ModelInfo,
     operation: str,
     trace_context: RequestTraceContext | None = None,
 ) -> Path | None:
-    """首次失败保存固定快照，后续失败只追加事件。"""
+    """首次失败保存固定快照，后续失败只追加轻量增量事件；脱敏与序列化均在锁外执行。"""
     if request_snapshots_suppressed():
         return None
-    from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
+    if internal_request is None:
+        if request is None:
+            raise ValueError("save_failed_request_snapshot 需要提供 request 或 internal_request")
+        internal_request = serialize_client_request_snapshot(request)
 
+    hooks = _get_snapshot_hooks()
     try:
-        with PromptPreviewLogger.collect_image_assets() as image_assets:
-            active_trace_context = trace_context or RequestTraceContext()
-            generation_attempt = record_failed_generation_attempt(
-                api_provider=api_provider,
-                client_type=client_type,
-                error=error,
-                model_info=model_info,
-                operation=operation,
-                trace_context=active_trace_context,
-            )
-            snapshot_error = cast(_SnapshotCarrier, error)
-            snapshot_error.generation_trace_context = active_trace_context
-            snapshot_error.request_snapshot_attempt = generation_attempt.provider_attempt
-            with timed_prompt_preview_storage_lock("snapshot.save_transaction"):
-                snapshot_path = (
-                    Path(active_trace_context.snapshot_path).resolve()
-                    if active_trace_context.snapshot_path
-                    else _build_snapshot_path(active_trace_context)
-                )
-                active_trace_context.snapshot_path = str(snapshot_path)
+        active_trace_context = trace_context or RequestTraceContext()
+        generation_attempt = record_failed_generation_attempt(
+            api_provider=api_provider,
+            client_type=client_type,
+            error=error,
+            model_info=model_info,
+            operation=operation,
+            trace_context=active_trace_context,
+        )
+        snapshot_error = cast(_SnapshotCarrier, error)
+        snapshot_error.generation_trace_context = active_trace_context
+        snapshot_error.request_snapshot_attempt = generation_attempt.provider_attempt
 
-                with log_operation(logger, "snapshot.build", path=str(snapshot_path)):
-                    request_kind = str(internal_request.get("request_kind") or "request")
+        snapshot_path = (
+            Path(active_trace_context.snapshot_path).resolve()
+            if active_trace_context.snapshot_path
+            else _build_snapshot_path(active_trace_context, hooks=hooks)
+        )
+        active_trace_context.snapshot_path = str(snapshot_path)
+
+        serialized_attempt = serialize_generation_attempt(generation_attempt)
+        items_digest = _compute_snapshot_items_digest(internal_request)
+        follow_up_mode = snapshot_path.is_file()
+
+        audio_assets: Dict[Path, bytes] = {}
+        full_content: str | None = None
+        event_line: str | None = None
+        with hooks.collect_image_assets() as image_assets:
+            with log_operation(logger, "snapshot.build", path=str(snapshot_path)):
+                if follow_up_mode:
                     created_at = datetime.fromtimestamp(active_trace_context.started_at).isoformat(timespec="seconds")
-                    snapshot_payload = {
-                        "schema_version": SNAPSHOT_VERSION,
-                        "request": {
-                            "kind": request_kind,
-                            "operation": operation,
-                            "request_type": active_trace_context.request_type,
-                            "task_name": active_trace_context.task_name,
-                        },
+                    updated_at = datetime.now().isoformat(timespec="seconds")
+                    delta_snapshot: dict[str, Any] = {
                         "metadata": {
                             "client_type": client_type,
                             "created_at": created_at,
@@ -908,30 +1183,92 @@ def save_failed_request_snapshot(
                             "request_id": active_trace_context.request_id,
                             "session_id": active_trace_context.session_id,
                             "status": "failed",
-                            "updated_at": created_at,
+                            "updated_at": updated_at,
                         },
-                        "presentation": {"output_title": "输出 Items"},
-                        "request_items": _build_structured_items(internal_request),
-                        "output_items": [],
-                        "tool_definitions": internal_request.get("tool_options") or [],
                         "request_parameters": _build_request_parameters(internal_request),
                         "model_info": serialize_model_info_snapshot(model_info),
                         "api_provider": serialize_api_provider_snapshot(api_provider),
-                        "generation_attempts": [],
-                        "replay": {
-                            "command": build_replay_command(snapshot_path),
-                            "file_uri": snapshot_path.as_uri(),
-                            "script_path": str(REPLAY_SCRIPT_PATH),
-                        },
+                        "generation_attempts": [serialized_attempt],
                     }
-
-                    snapshot_payload["generation_attempts"] = [serialize_generation_attempt(generation_attempt)]
-                if snapshot_path.exists():
-                    _append_snapshot_event(snapshot_path, {"type": "failed_attempt", "snapshot": snapshot_payload}, image_assets)
+                    if items_digest != active_trace_context.snapshot_items_digest:
+                        delta_snapshot["request_items"] = _build_structured_items(
+                            internal_request, hooks=hooks, audio_assets=audio_assets
+                        )
+                    event_line = _serialize_snapshot_event(
+                        {"type": "failed_attempt", "snapshot": delta_snapshot},
+                        request_id=active_trace_context.request_id,
+                    )
                 else:
-                    _write_snapshot(snapshot_path, snapshot_payload, image_assets=image_assets)
-                _trim_llm_request_snapshots()
-                return snapshot_path
+                    _, full_content = _build_full_snapshot_payload(
+                        snapshot_path=snapshot_path,
+                        active_trace_context=active_trace_context,
+                        api_provider=api_provider,
+                        client_type=client_type,
+                        internal_request=internal_request,
+                        model_info=model_info,
+                        operation=operation,
+                        serialized_attempt=serialized_attempt,
+                        hooks=hooks,
+                        audio_assets=audio_assets,
+                    )
+
+            with timed_prompt_preview_storage_lock("snapshot.save_transaction"):
+                if snapshot_path.is_file():
+                    if event_line is None:
+                        delta_snapshot = {
+                            "metadata": {
+                                "client_type": client_type,
+                                "created_at": datetime.fromtimestamp(active_trace_context.started_at).isoformat(
+                                    timespec="seconds"
+                                ),
+                                "model_name": model_info.name,
+                                "provider_name": api_provider.name,
+                                "request_id": active_trace_context.request_id,
+                                "session_id": active_trace_context.session_id,
+                                "status": "failed",
+                                "updated_at": datetime.now().isoformat(timespec="seconds"),
+                            },
+                            "request_parameters": _build_request_parameters(internal_request),
+                            "model_info": serialize_model_info_snapshot(model_info),
+                            "api_provider": serialize_api_provider_snapshot(api_provider),
+                            "generation_attempts": [serialized_attempt],
+                        }
+                        event_line = _serialize_snapshot_event(
+                            {"type": "failed_attempt", "snapshot": delta_snapshot},
+                            request_id=active_trace_context.request_id,
+                        )
+                    if audio_assets:
+                        _write_audio_assets(audio_assets)
+                    hooks.append_record_event(
+                        snapshot_path.with_suffix(".events.jsonl"),
+                        event_line,
+                        image_assets,
+                    )
+                else:
+                    if full_content is None:
+                        _, full_content = _build_full_snapshot_payload(
+                            snapshot_path=snapshot_path,
+                            active_trace_context=active_trace_context,
+                            api_provider=api_provider,
+                            client_type=client_type,
+                            internal_request=internal_request,
+                            model_info=model_info,
+                            operation=operation,
+                            serialized_attempt=serialized_attempt,
+                            hooks=hooks,
+                            audio_assets=audio_assets,
+                        )
+                    _write_snapshot(
+                        snapshot_path,
+                        {},
+                        image_assets=image_assets,
+                        serialized_content=full_content,
+                        hooks=hooks,
+                        audio_assets=audio_assets,
+                    )
+                _trim_llm_request_snapshots(hooks=hooks)
+        active_trace_context.snapshot_items_digest = items_digest
+        return snapshot_path
     except Exception:
         logger.exception("保存 LLM 失败请求快照时发生异常")
         return None
@@ -958,8 +1295,10 @@ def update_failed_request_attempt(
 
     snapshot_path, attempt_number = _resolve_snapshot_from_exception(exception)
     trace_context = getattr(exception, "generation_trace_context", None)
+    request_id: str | None = None
     if isinstance(trace_context, RequestTraceContext):
         trace_context.replace_attempt_status(attempt_number, status)
+        request_id = trace_context.request_id
     if snapshot_path is None:
         return
     event: Dict[str, Any] = {
@@ -969,7 +1308,13 @@ def update_failed_request_attempt(
     }
     if retry_interval is not None:
         event["retry_interval"] = retry_interval
-    _append_snapshot_event(snapshot_path, event)
+    serialized_event = _serialize_snapshot_event(event, request_id=request_id) if request_id else None
+    _append_snapshot_event(
+        snapshot_path,
+        event,
+        request_id=request_id,
+        serialized_event=serialized_event,
+    )
 
 
 @timed_operation(logger, "snapshot.mark_request_succeeded")
@@ -980,27 +1325,34 @@ def mark_request_succeeded(request: ClientRequest, response: APIResponse) -> Non
     if trace_context is None or not trace_context.snapshot_path:
         return
     snapshot_path = Path(trace_context.snapshot_path).resolve()
-    from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
+    hooks = _get_snapshot_hooks()
 
-    with PromptPreviewLogger.collect_image_assets() as image_assets:
-        event = {
-            "type": "succeeded", "output_items": serialize_context_items_snapshot(response.output_items),
-            "metadata": {"model_name": request.model_info.name,
-                         "provider_name": request.model_info.api_provider, "status": "succeeded_after_retry"},
-            "generation_attempts": [serialize_generation_attempt(trace_context.generation_attempts[-1])]
-                if trace_context.generation_attempts else [],
+    with hooks.collect_image_assets() as image_assets:
+        event: Dict[str, Any] = {
+            "type": "succeeded",
+            "output_items": serialize_context_items_snapshot(response.output_items),
+            "metadata": {
+                "model_name": request.model_info.name,
+                "provider_name": request.model_info.api_provider,
+                "status": "succeeded_after_retry",
+            },
+            "generation_attempts": (
+                [serialize_generation_attempt(trace_context.generation_attempts[-1])]
+                if trace_context.generation_attempts
+                else []
+            ),
         }
         if isinstance(request, ResponseRequest):
-            from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
-
-            event["request_items"] = [
-                PromptCLIVisualizer.sanitize_structured_context_item_snapshot(
-                    serialize_context_item_snapshot(item),
-                    keep_base64=False,
-                )
-                for item in request.context_items
-            ]
-        _append_snapshot_event(snapshot_path, event, image_assets)
+            event["request_items"] = hooks.sanitize_context_items(request.context_items, keep_base64=False)
+        serialized_event = _serialize_snapshot_event(event, request_id=trace_context.request_id)
+        _append_snapshot_event(
+            snapshot_path,
+            event,
+            image_assets,
+            request_id=trace_context.request_id,
+            serialized_event=serialized_event,
+            hooks=hooks,
+        )
 
 
 def attach_request_snapshot(exception: Exception, snapshot_path: Path | None) -> None:

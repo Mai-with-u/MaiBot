@@ -1,10 +1,13 @@
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Dict, List, Literal, Mapping, Set, Tuple, Type, TypeVar
+from typing import Any, AsyncIterator, Callable, ClassVar, Dict, List, Literal, Mapping, Sequence, Set, Tuple, Type, TypeVar
 
 import asyncio
 import copy
 import dataclasses
+import json
+import threading
 import time
 import uuid
 import weakref
@@ -28,8 +31,55 @@ from src.llm_models.payload_content.resp_format import RespFormat
 from src.llm_models.payload_content.tool_option import ToolCall, ToolOption
 from src.plugin_runtime.provider_formats import ProviderFormats
 
+from .embedding_rate_limit import clear_embedding_rate_limits
+
 logger = get_logger("model_client_registry")
 ClientT = TypeVar("ClientT", bound="BaseClient")
+
+
+@dataclass(slots=True)
+class _ClientLifecycle:
+    """跟踪单个客户端实例的在途请求数与延迟关闭状态。"""
+
+    in_flight: int = 0
+    close_requested: bool = False
+    closed: bool = False
+    loop: asyncio.AbstractEventLoop | None = None
+
+
+_CLIENT_LIFECYCLES_LOCK = threading.Lock()
+_CLIENT_LIFECYCLES: weakref.WeakKeyDictionary["BaseClient", _ClientLifecycle] = weakref.WeakKeyDictionary()
+_PENDING_CLOSE_TASKS: Set[asyncio.Task[None]] = set()
+
+
+def _track_close_task(task: asyncio.Task[None]) -> None:
+    """保持关闭任务强引用直到完成，并记录后台关闭异常。"""
+    with _CLIENT_LIFECYCLES_LOCK:
+        _PENDING_CLOSE_TASKS.add(task)
+
+    def _on_done(completed: asyncio.Task[None]) -> None:
+        with _CLIENT_LIFECYCLES_LOCK:
+            _PENDING_CLOSE_TASKS.discard(completed)
+        if not completed.cancelled() and (error := completed.exception()) is not None:
+            logger.warning("关闭已淘汰 LLM 客户端连接池失败", exc_info=(type(error), error, error.__traceback__))
+
+    task.add_done_callback(_on_done)
+
+
+async def _close_client_now(client: "BaseClient") -> None:
+    close_task = asyncio.create_task(client.aclose())
+    _track_close_task(close_task)
+    await asyncio.shield(close_task)
+
+
+def _provider_config_fingerprint(api_provider: APIProvider) -> str:
+    """计算影响客户端实例行为的供应商配置指纹。"""
+    return json.dumps(
+        api_provider.model_dump(mode="json"),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 @dataclass
@@ -275,6 +325,7 @@ class RequestTraceContext:
     # 解析器只保留当前请求最后一次上报的累计值，流中断或解析失败时仍可计费。
     reported_usage: UsageTuple | None = None
     pending_usage: List[AttemptUsage] = field(default_factory=list)
+    snapshot_items_digest: str = field(default="", repr=False)
 
     def finish_attempt_usage(self, model_info: ModelInfo, usage: UsageRecord | None, wait_seconds: float) -> None:
         """每次调用只结算一次，成功时直接复用适配器生成的用量记录。"""
@@ -479,6 +530,30 @@ class BaseClient(ABC):
         """释放客户端持有的连接。默认无连接可关。"""
         return None
 
+    @asynccontextmanager
+    async def use_request_slot(self) -> AsyncIterator[None]:
+        """在途请求期间保活客户端，并在淘汰且在途归零后排空关闭连接池。"""
+        loop = asyncio.get_running_loop()
+        with _CLIENT_LIFECYCLES_LOCK:
+            lifecycle = _CLIENT_LIFECYCLES.get(self)
+            if lifecycle is None:
+                lifecycle = _ClientLifecycle()
+                _CLIENT_LIFECYCLES[self] = lifecycle
+            lifecycle.in_flight += 1
+            if lifecycle.loop is None:
+                lifecycle.loop = loop
+        try:
+            yield
+        finally:
+            should_close = False
+            with _CLIENT_LIFECYCLES_LOCK:
+                lifecycle.in_flight = max(0, lifecycle.in_flight - 1)
+                if lifecycle.close_requested and lifecycle.in_flight == 0 and not lifecycle.closed:
+                    lifecycle.closed = True
+                    should_close = True
+            if should_close:
+                await _close_client_now(self)
+
     @abstractmethod
     async def get_response(self, request: ResponseRequest) -> APIResponse:
         """获取对话响应。
@@ -577,10 +652,16 @@ class ClientRegistry:
         """没有运行中事件循环时创建的客户端，按 APIProvider.name 复用。"""
         self._owner_client_types: Dict[str, Set[str]] = {}
         """插件 ID -> 该插件拥有的 client_type 集合。"""
+        self._cache_lock = threading.RLock()
         self._cache_generation = 0
+        self._provider_generations: Dict[str, int] = {}
+        self._provider_last_fingerprints: Dict[str, str] = {}
+        self._client_fingerprints: weakref.WeakKeyDictionary[BaseClient, str] = weakref.WeakKeyDictionary()
         self._client_initializations: Dict[
-            Tuple[asyncio.AbstractEventLoop, str, int, int], asyncio.Task[BaseClient]
+            Tuple[asyncio.AbstractEventLoop, str, int, int, int], asyncio.Task[BaseClient]
         ] = {}
+        # ConfigManager 仅将 sections 参数用于 bot 配置节并在 model 重载时跳过带 sections 的回调；
+        # 因此不传 sections，改为在回调内部按 changed_scopes == "model" 过滤。
         config_manager.register_reload_callback(self.clear_client_instance_cache)
 
     def register_client_class(self, client_type: str) -> Callable[[Type[ClientT]], Type[ClientT]]:
@@ -755,69 +836,131 @@ class ClientRegistry:
         except RuntimeError:
             return None
 
-    def _lookup_cached_client(self, provider_name: str) -> BaseClient | None:
+    def _lookup_cached_client(
+        self,
+        provider_name: str,
+        expected_fingerprint: str | None = None,
+    ) -> BaseClient | None:
         loop = self._running_loop()
-        if loop is None:
-            return self._sync_client_cache.get(provider_name)
-        bucket = self.client_instance_cache.get(loop)
-        if bucket is None:
-            return None
-        return bucket.get(provider_name)
+        with self._cache_lock:
+            if loop is None:
+                cached = self._sync_client_cache.get(provider_name)
+            else:
+                bucket = self.client_instance_cache.get(loop)
+                cached = None if bucket is None else bucket.get(provider_name)
+            if cached is None:
+                return None
+            if expected_fingerprint is not None:
+                cached_fingerprint = self._client_fingerprints.get(cached)
+                if cached_fingerprint is not None and cached_fingerprint != expected_fingerprint:
+                    return None
+            return cached
 
-    def _store_cached_client(self, provider_name: str, client: BaseClient) -> None:
+    def _store_cached_client(
+        self,
+        provider_name: str,
+        client: BaseClient,
+        fingerprint: str | None = None,
+    ) -> None:
         loop = self._running_loop()
-        if loop is None:
-            self._sync_client_cache[provider_name] = client
-            return
-        bucket = self.client_instance_cache.get(loop)
-        if bucket is None:
-            bucket = {}
-            self.client_instance_cache[loop] = bucket
-        bucket[provider_name] = client
+        with self._cache_lock:
+            if loop is None:
+                self._sync_client_cache[provider_name] = client
+            else:
+                bucket = self.client_instance_cache.get(loop)
+                if bucket is None:
+                    bucket = {}
+                    self.client_instance_cache[loop] = bucket
+                bucket[provider_name] = client
+            if fingerprint is not None:
+                self._client_fingerprints[client] = fingerprint
+                self._provider_last_fingerprints[provider_name] = fingerprint
 
     def _schedule_client_aclose(self, loop: asyncio.AbstractEventLoop | None, client: BaseClient) -> None:
-        """只在循环仍在运行且未关闭时调度 aclose，避免 Event loop is closed。"""
+        """只在循环仍在运行且未关闭时在循环线程内建协程，避免跨线程 TOCTOU 泄露未 await 协程。"""
         if loop is None:
             return
-        running = loop.is_running()
-        closed = loop.is_closed()
-        if not running or closed:
+        if not loop.is_running() or loop.is_closed():
             return
-        loop.call_soon_threadsafe(loop.create_task, client.aclose())
 
-    def _take_cached_clients(
+        def _start_aclose() -> None:
+            if loop.is_closed():
+                return
+            task = loop.create_task(client.aclose())
+            _track_close_task(task)
+
+        try:
+            loop.call_soon_threadsafe(_start_aclose)
+        except RuntimeError:
+            return
+
+    def _take_cached_clients_locked(
         self,
-        predicate: Callable[[BaseClient], bool] | None = None,
+        predicate: Callable[[str, BaseClient], bool] | None = None,
     ) -> List[Tuple[asyncio.AbstractEventLoop | None, BaseClient]]:
         removed: List[Tuple[asyncio.AbstractEventLoop | None, BaseClient]] = []
         empty_loops: List[asyncio.AbstractEventLoop] = []
+        evicted_providers: Set[str] = set()
         for loop, bucket in list(self.client_instance_cache.items()):
             stale_names = [
                 provider_name
-                for provider_name, client in bucket.items()
-                if predicate is None or predicate(client)
+                for provider_name, client in list(bucket.items())
+                if predicate is None or predicate(provider_name, client)
             ]
             for provider_name in stale_names:
                 removed.append((loop, bucket.pop(provider_name)))
+                evicted_providers.add(provider_name)
             if not bucket:
                 empty_loops.append(loop)
         for loop in empty_loops:
             self.client_instance_cache.pop(loop, None)
         stale_sync_names = [
             provider_name
-            for provider_name, client in self._sync_client_cache.items()
-            if predicate is None or predicate(client)
+            for provider_name, client in list(self._sync_client_cache.items())
+            if predicate is None or predicate(provider_name, client)
         ]
         for provider_name in stale_sync_names:
             removed.append((None, self._sync_client_cache.pop(provider_name)))
+            evicted_providers.add(provider_name)
+        for provider_name in evicted_providers:
+            self._provider_generations[provider_name] = self._provider_generations.get(provider_name, 0) + 1
+            self._provider_last_fingerprints.pop(provider_name, None)
         return removed
+
+    def _is_client_stale_locked(
+        self,
+        provider_name: str,
+        client: BaseClient,
+        active_fingerprints: Mapping[str, str],
+    ) -> bool:
+        target_fingerprint = active_fingerprints.get(provider_name)
+        if target_fingerprint is None:
+            return True
+        cached_fingerprint = self._client_fingerprints.get(client)
+        if cached_fingerprint is None:
+            provider = getattr(client, "api_provider", None)
+            if not isinstance(provider, APIProvider):
+                return True
+            cached_fingerprint = _provider_config_fingerprint(provider)
+        return cached_fingerprint != target_fingerprint
 
     def _release_cached_clients(
         self,
         clients: List[Tuple[asyncio.AbstractEventLoop | None, BaseClient]],
     ) -> None:
         for loop, client in clients:
-            self._schedule_client_aclose(loop, client)
+            should_schedule = False
+            with _CLIENT_LIFECYCLES_LOCK:
+                lifecycle = _CLIENT_LIFECYCLES.get(client)
+                if lifecycle is None:
+                    lifecycle = _ClientLifecycle(loop=loop)
+                    _CLIENT_LIFECYCLES[client] = lifecycle
+                lifecycle.close_requested = True
+                if lifecycle.in_flight == 0 and not lifecycle.closed:
+                    lifecycle.closed = True
+                    should_schedule = True
+            if should_schedule:
+                self._schedule_client_aclose(loop, client)
 
     def clear_client_instance_cache_by_client_type(self, client_type: str) -> None:
         """清理指定客户端类型对应的客户端实例缓存。
@@ -829,9 +972,10 @@ class ClientRegistry:
         if not normalized_client_type:
             return
 
-        removed = self._take_cached_clients(
-            lambda client: client.api_provider.client_type == normalized_client_type
-        )
+        with self._cache_lock:
+            removed = self._take_cached_clients_locked(
+                lambda _name, client: client.api_provider.client_type == normalized_client_type
+            )
         self._release_cached_clients(removed)
 
     def get_client_class(self, client_type: str) -> Type[BaseClient]:
@@ -880,22 +1024,65 @@ class ClientRegistry:
             raise KeyError(f"'{api_provider.client_type}' 类型的 Client 未注册")
 
         # 异步 HTTP 连接在实际请求时绑定循环，同一调用方循环内按 Provider 复用。
-        cached = self._lookup_cached_client(api_provider.name)
+        provider_fingerprint = _provider_config_fingerprint(api_provider)
+        cached = self._lookup_cached_client(api_provider.name, expected_fingerprint=provider_fingerprint)
         if cached is not None:
             return cached
-        if registration := self.client_registry.get(api_provider.client_type):
+        with self._cache_lock:
+            generation = self._cache_generation
+            provider_generation = self._provider_generations.get(api_provider.name, 0)
+            registration = self.client_registry.get(api_provider.client_type)
+        if registration is not None:
             client = self._build_prepared_client(api_provider, registration)
-            self._store_cached_client(api_provider.name, client)
+            with self._cache_lock:
+                if (
+                    generation == self._cache_generation
+                    and provider_generation == self._provider_generations.get(api_provider.name, 0)
+                    and self.client_registry.get(api_provider.client_type) is registration
+                ):
+                    self._store_cached_client(api_provider.name, client, fingerprint=provider_fingerprint)
             return client
         raise KeyError(f"'{api_provider.client_type}' 类型的 Client 未注册")
 
-    def clear_client_instance_cache(self) -> None:
-        """清空客户端实例缓存。"""
-        # 正在初始化的旧配置实例仍可服务原请求，但不能重新填入新配置缓存。
-        self._cache_generation += 1
-        removed = self._take_cached_clients()
+    def clear_client_instance_cache(self, changed_scopes: Sequence[str] | None = None) -> None:
+        """清空客户端实例缓存；按配置变更范围与供应商配置指纹精准淘汰。"""
+        if changed_scopes is not None and "model" not in changed_scopes:
+            return
+
+        active_fingerprints: Dict[str, str] | None = None
+        if changed_scopes is not None:
+            model_config = getattr(config_manager, "model_config", None)
+            api_providers = getattr(model_config, "api_providers", None) if model_config is not None else None
+            if isinstance(api_providers, Sequence):
+                active_fingerprints = {
+                    provider.name: _provider_config_fingerprint(provider)
+                    for provider in api_providers
+                    if isinstance(provider, APIProvider)
+                }
+
+        with self._cache_lock:
+            if active_fingerprints is None:
+                # 正在初始化的旧配置实例仍可服务原请求，但不能重新填入新配置缓存。
+                self._cache_generation += 1
+                self._provider_last_fingerprints.clear()
+                removed = self._take_cached_clients_locked()
+            else:
+                for provider_name, last_fp in list(self._provider_last_fingerprints.items()):
+                    if active_fingerprints.get(provider_name) != last_fp:
+                        self._provider_generations[provider_name] = (
+                            self._provider_generations.get(provider_name, 0) + 1
+                        )
+                        self._provider_last_fingerprints.pop(provider_name, None)
+                removed = self._take_cached_clients_locked(
+                    lambda provider_name, client: self._is_client_stale_locked(
+                        provider_name, client, active_fingerprints
+                    )
+                )
+
+        clear_embedding_rate_limits()
         self._release_cached_clients(removed)
-        logger.info("检测到配置重载，已清空LLM客户端实例缓存")
+        if active_fingerprints is None or removed:
+            logger.info(f"检测到配置重载，已清理LLM客户端实例缓存（淘汰 {len(removed)} 个）")
 
     @staticmethod
     def _build_prepared_client(api_provider: APIProvider, registration: ClientProviderRegistration) -> BaseClient:
@@ -911,45 +1098,58 @@ class ClientRegistry:
 
         validate_provider_for_request(api_provider)
         loop = asyncio.get_running_loop()
-        if cached := self._lookup_cached_client(api_provider.name):
+        provider_fingerprint = _provider_config_fingerprint(api_provider)
+        if cached := self._lookup_cached_client(api_provider.name, expected_fingerprint=provider_fingerprint):
             return cached
 
         # 新增供应商或配置热重载可能首次导入 SDK，不能在事件循环中导入。
-        generation = self._cache_generation
+        with self._cache_lock:
+            generation = self._cache_generation
+            provider_generation = self._provider_generations.get(api_provider.name, 0)
+            self._provider_last_fingerprints.setdefault(api_provider.name, provider_fingerprint)
+
         await asyncio.to_thread(ensure_client_type_loaded, api_provider.client_type)
-        registration = self.client_registry.get(api_provider.client_type)
-        if registration is None:
-            raise KeyError(f"'{api_provider.client_type}' 类型的 Client 未注册")
-        if generation == self._cache_generation and (cached := self._lookup_cached_client(api_provider.name)):
-            return cached
+        with self._cache_lock:
+            registration = self.client_registry.get(api_provider.client_type)
+            if registration is None:
+                raise KeyError(f"'{api_provider.client_type}' 类型的 Client 未注册")
+            if (
+                generation == self._cache_generation
+                and provider_generation == self._provider_generations.get(api_provider.name, 0)
+                and (cached := self._lookup_cached_client(api_provider.name, expected_fingerprint=provider_fingerprint))
+            ):
+                return cached
 
-        initialization_key = (loop, api_provider.name, id(registration), generation)
-        task = self._client_initializations.get(initialization_key)
-        if task is None:
+            initialization_key = (loop, api_provider.name, id(registration), generation, provider_generation)
+            task = self._client_initializations.get(initialization_key)
+            if task is None:
 
-            async def initialize() -> BaseClient:
-                if registration.builtin:
-                    client = await asyncio.to_thread(self._build_prepared_client, api_provider, registration)
-                else:
-                    # 插件代理的工厂可能需要当前循环；宿主内不执行第三方 SDK 的构造。
-                    client = registration.factory(api_provider)
-                if (
-                    generation == self._cache_generation
-                    and self.client_registry.get(api_provider.client_type) is registration
-                ):
-                    self._store_cached_client(api_provider.name, client)
-                return client
+                async def initialize() -> BaseClient:
+                    if registration.builtin:
+                        client = await asyncio.to_thread(self._build_prepared_client, api_provider, registration)
+                    else:
+                        # 插件代理的工厂可能需要当前循环；宿主内不执行第三方 SDK 的构造。
+                        client = registration.factory(api_provider)
+                    with self._cache_lock:
+                        if (
+                            generation == self._cache_generation
+                            and provider_generation == self._provider_generations.get(api_provider.name, 0)
+                            and self.client_registry.get(api_provider.client_type) is registration
+                        ):
+                            self._store_cached_client(api_provider.name, client, fingerprint=provider_fingerprint)
+                    return client
 
-            task = asyncio.create_task(initialize(), name=f"llm.client_initialize:{api_provider.client_type}")
-            self._client_initializations[initialization_key] = task
+                task = asyncio.create_task(initialize(), name=f"llm.client_initialize:{api_provider.client_type}")
+                self._client_initializations[initialization_key] = task
 
-            def finish(completed: asyncio.Task[BaseClient]) -> None:
-                self._client_initializations.pop(initialization_key, None)
-                # 所有调用方均被取消时，也完整记录后台初始化异常。
-                if not completed.cancelled() and (error := completed.exception()) is not None:
-                    logger.error("LLM 客户端初始化失败", exc_info=(type(error), error, error.__traceback__))
+                def finish(completed: asyncio.Task[BaseClient]) -> None:
+                    with self._cache_lock:
+                        self._client_initializations.pop(initialization_key, None)
+                    # 所有调用方均被取消时，也完整记录后台初始化异常。
+                    if not completed.cancelled() and (error := completed.exception()) is not None:
+                        logger.error("LLM 客户端初始化失败", exc_info=(type(error), error, error.__traceback__))
 
-            task.add_done_callback(finish)
+                task.add_done_callback(finish)
 
         # 同一循环的并发请求共享初始化；取消单个请求不能取消其他请求使用的客户端。
         return await asyncio.shield(task)

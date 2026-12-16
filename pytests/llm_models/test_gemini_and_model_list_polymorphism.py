@@ -138,3 +138,109 @@ def test_model_list_response_parsing_polymorphism() -> None:
         {"id": "gemini-3-flash", "name": "Gemini 3 Flash", "owned_by": "google"},
         {"id": "gemini-pro", "name": "gemini-pro", "owned_by": "google"},
     ]
+
+
+def test_gemini_http_options_bind_shared_ssl_and_disable_sdk_retries() -> None:
+    from src.common.http_client import get_shared_ssl_context
+    from src.llm_models.model_client.gemini_client import _build_http_options
+
+    provider = APIProvider(
+        name="gem",
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        api_key="gk",
+        client_type="gemini",
+        timeout=30,
+    )
+    options = _build_http_options(provider)
+    shared_ssl = get_shared_ssl_context()
+    assert options.client_args is not None and options.client_args["verify"] is shared_ssl
+    assert options.async_client_args is not None
+    assert options.async_client_args["ssl"] is shared_ssl
+    assert options.async_client_args["verify"] is shared_ssl
+    assert options.retry_options is not None and options.retry_options.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_gemini_maps_aiohttp_errors_and_closes_stream_on_interrupt() -> None:
+    import asyncio
+    import base64
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import aiohttp
+
+    from src.config.model_configs import ModelInfo
+    from src.llm_models.exceptions import NetworkConnectionError, ReqAbortException
+    from src.llm_models.model_client.base_client import (
+        AudioTranscriptionRequest,
+        EmbeddingRequest,
+        ResponseRequest,
+    )
+    from src.llm_models.payload_content.context_item import ContextItemBuilder
+
+    provider = APIProvider(name="gem", base_url="https://example.invalid", api_key="gk", client_type="gemini")
+    client = GeminiClient.__new__(GeminiClient)
+    client.api_provider = provider
+    model = ModelInfo(name="g", model_identifier="gemini-2.5-flash", api_provider="gem", model_type="llm")
+
+    # aiohttp.ClientError 在 response/embedding/audio 三条链路均映射为可重试 NetworkConnectionError
+    client.client = SimpleNamespace(  # type: ignore[assignment]
+        aio=SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=AsyncMock(side_effect=aiohttp.ServerDisconnectedError()),
+                embed_content=AsyncMock(side_effect=aiohttp.ClientPayloadError("truncated")),
+            )
+        )
+    )
+    with pytest.raises(NetworkConnectionError):
+        await client.get_response(
+            ResponseRequest(model_info=model, context_items=[ContextItemBuilder().add_text_content("hi").build()])
+        )
+    with pytest.raises(NetworkConnectionError):
+        await client.get_embedding(EmbeddingRequest(model_info=model, embedding_input="hi"))
+    with pytest.raises(NetworkConnectionError):
+        await client.get_audio_transcriptions(
+            AudioTranscriptionRequest(model_info=model, audio_base64=base64.b64encode(b"wav").decode("ascii"))
+        )
+
+    # 流式同 tick 打开 + 中断时仍必须关闭流且可打断静默流
+    class _StalledStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(10)
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream_obj = _StalledStream()
+    open_future: asyncio.Future[_StalledStream] = asyncio.get_running_loop().create_future()
+    interrupt_flag = asyncio.Event()
+
+    async def fake_generate_stream(**_kwargs: Any):
+        return await open_future
+
+    client.client = SimpleNamespace(  # type: ignore[assignment]
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=fake_generate_stream))
+    )
+    stream_model = model.model_copy(update={"force_stream_mode": True})
+    req_task = asyncio.create_task(
+        client.get_response(
+            ResponseRequest(
+                model_info=stream_model,
+                context_items=[ContextItemBuilder().add_text_content("hi").build()],
+                interrupt_flag=interrupt_flag,
+            )
+        )
+    )
+    await asyncio.sleep(0)
+    open_future.set_result(stream_obj)
+    interrupt_flag.set()
+    with pytest.raises(ReqAbortException):
+        await req_task
+    assert stream_obj.closed is True

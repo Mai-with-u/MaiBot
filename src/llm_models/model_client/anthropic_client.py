@@ -347,7 +347,8 @@ async def _collect_stream(
             # 收完累计用量和结束原因后再解析参数，截断时优先报告服务端的停止原因。
             if message.get("stop_reason") in COMPLETE_STOP_REASONS:
                 for index, chunks in tool_inputs.items():
-                    blocks[index]["input"] = json.loads("".join(chunks))
+                    raw_input = "".join(chunks).strip()
+                    blocks[index]["input"] = json.loads(raw_input) if raw_input else {}
             message["content"] = [blocks[index] for index in sorted(blocks)]
             return message
         elif kind == "error":

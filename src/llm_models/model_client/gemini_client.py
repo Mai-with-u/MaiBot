@@ -26,6 +26,7 @@ from google.genai.types import (
     HarmBlockThreshold,
     HarmCategory,
     HttpOptions,
+    HttpRetryOptions,
     Part,
     SafetySetting,
     ThinkingConfig,
@@ -33,6 +34,7 @@ from google.genai.types import (
     ToolConfig,
 )
 
+import aiohttp
 import asyncio
 import base64
 import binascii
@@ -76,6 +78,7 @@ from src.llm_models.payload_content.tool_option import ToolCall, ToolOption
 from .adapter_base import (
     AdapterClient,
     await_task_with_interrupt,
+    run_stream_with_interrupt,
 )
 from .base_client import (
     APIResponse,
@@ -744,7 +747,8 @@ def _build_http_options(api_provider: APIProvider) -> HttpOptions:
     ssl_context = get_shared_ssl_context()
     http_options_payload: Dict[str, Any] = {
         "client_args": {"verify": ssl_context},
-        "async_client_args": {"verify": ssl_context},
+        "async_client_args": {"verify": ssl_context, "ssl": ssl_context},
+        "retry_options": HttpRetryOptions(attempts=1),
     }
     if api_provider.timeout is not None:
         http_options_payload["timeout"] = int(api_provider.timeout * 1000)
@@ -1052,22 +1056,25 @@ class GeminiClient(AdapterClient):
                     function_calling_config=FunctionCallingConfig(mode=FunctionCallingConfigMode.NONE)
                 )
             if model_info.force_stream_mode:
-                stream_task: asyncio.Task[AsyncIterator[GenerateContentResponse]] = asyncio.create_task(
-                    self.client.aio.models.generate_content_stream(
+                def _close_stream(stream: AsyncIterator[GenerateContentResponse]) -> Any:
+                    closer = getattr(stream, "aclose", None)
+                    return closer() if callable(closer) else None
+
+                response, usage_record = await run_stream_with_interrupt(
+                    lambda: self.client.aio.models.generate_content_stream(
                         model=model_identifier,
                         contents=contents,
                         config=generation_config,
-                    )
-                )
-                raw_response_stream = cast(
-                    AsyncIterator[GenerateContentResponse],
-                    await await_task_with_interrupt(stream_task, request.interrupt_flag),
-                )
-                response, usage_record = await _default_stream_response_handler(
-                    raw_response_stream,
+                    ),
+                    lambda raw_response_stream: _default_stream_response_handler(
+                        raw_response_stream,
+                        request.interrupt_flag,
+                        logical_turn_id=request.logical_turn_id,
+                        trace_context=request.trace_context,
+                    ),
+                    _close_stream,
                     request.interrupt_flag,
-                    logical_turn_id=request.logical_turn_id,
-                    trace_context=request.trace_context,
+                    consume_closes_stream=True,
                 )
             else:
                 completion_task: asyncio.Task[GenerateContentResponse] = asyncio.create_task(
@@ -1101,7 +1108,7 @@ class GeminiClient(AdapterClient):
             raise RespNotOkException(status_code, str(exc)) from exc
         except (UnknownFunctionCallArgumentError, UnsupportedFunctionError, FunctionInvocationError) as exc:
             raise RespParseException(None, f"Gemini 工具调用参数错误: {exc}") from exc
-        except (httpx.RequestError, OSError, TimeoutError) as exc:
+        except (aiohttp.ClientError, httpx.RequestError, OSError, TimeoutError) as exc:
             raise NetworkConnectionError(str(exc)) from exc
 
     async def _execute_embedding_request(
@@ -1130,7 +1137,7 @@ class GeminiClient(AdapterClient):
         except (ClientError, ServerError) as exc:
             status_code = int(exc.code or 500)
             raise RespNotOkException(status_code, str(exc)) from exc
-        except (httpx.RequestError, OSError, TimeoutError) as exc:
+        except (aiohttp.ClientError, httpx.RequestError, OSError, TimeoutError) as exc:
             raise NetworkConnectionError(str(exc)) from exc
 
         if not raw_response.embeddings:
@@ -1206,7 +1213,7 @@ class GeminiClient(AdapterClient):
         except (ClientError, ServerError) as exc:
             status_code = int(exc.code or 500)
             raise RespNotOkException(status_code, str(exc)) from exc
-        except (httpx.RequestError, OSError, TimeoutError) as exc:
+        except (aiohttp.ClientError, httpx.RequestError, OSError, TimeoutError) as exc:
             raise NetworkConnectionError(str(exc)) from exc
 
         return response, usage_record

@@ -47,7 +47,7 @@ from src.llm_models.payload_content.tool_option import (
     ToolOption,
 )
 
-from .adapter_base import await_task_with_interrupt
+from .adapter_base import await_task_with_interrupt, run_stream_with_interrupt
 from .base_client import (
     APIResponse,
     GenerationTrace,
@@ -652,8 +652,11 @@ class OpenAIResponsesClient(OpenaiClient):
 
     supports_reasoning_continuation: ClassVar[bool] = True
 
-    async def get_response(self, request: ResponseRequest) -> APIResponse:
-        """执行 Responses API 请求并返回统一响应。"""
+    async def _execute_response_request(
+        self,
+        request: ResponseRequest,
+    ) -> Tuple[APIResponse, UsageTuple | None]:
+        """执行 Responses API 请求并返回统一响应及使用量元组。"""
 
         model_info = request.model_info
         try:
@@ -687,30 +690,50 @@ class OpenAIResponsesClient(OpenaiClient):
             if store is not False:
                 raise ValueError("openai_responses 当前固定使用 store=false")
 
-            request_task = asyncio.create_task(
-                self.client.responses.create(
-                    model=model_info.model_identifier,
-                    input=cast(Any, input_items),
-                    tools=cast(Any, tools) if tools else omit,
-                    text=cast(Any, text_config) if text_config else omit,
-                    max_output_tokens=max_output_tokens if max_output_tokens is not None else omit,
-                    temperature=temperature if temperature is not None else omit,
-                    store=store,
-                    stream=bool(model_info.force_stream_mode),
-                    extra_headers=self._build_request_headers(request_overrides.extra_headers),
-                    extra_query=request_overrides.extra_query or None,
-                    extra_body=extra_body or None,
-                )
-            )
-            raw_response = await await_task_with_interrupt(request_task, request.interrupt_flag)
             if model_info.force_stream_mode:
-                completed_response = await _consume_response_stream(
-                    cast(AsyncStream[ResponseStreamEvent], raw_response),
+                completed_response = await run_stream_with_interrupt(
+                    lambda: self.client.responses.create(
+                        model=model_info.model_identifier,
+                        input=cast(Any, input_items),
+                        tools=cast(Any, tools) if tools else omit,
+                        text=cast(Any, text_config) if text_config else omit,
+                        max_output_tokens=max_output_tokens if max_output_tokens is not None else omit,
+                        temperature=temperature if temperature is not None else omit,
+                        store=store,
+                        stream=True,
+                        extra_headers=self._build_request_headers(request_overrides.extra_headers),
+                        extra_query=request_overrides.extra_query or None,
+                        extra_body=extra_body or None,
+                    ),
+                    lambda raw_response: _consume_response_stream(
+                        cast(AsyncStream[ResponseStreamEvent], raw_response),
+                        request.interrupt_flag,
+                        request.trace_context,
+                    ),
+                    lambda raw_response: cast(AsyncStream[ResponseStreamEvent], raw_response).close(),
                     request.interrupt_flag,
-                    request.trace_context,
+                    consume_closes_stream=True,
                 )
             else:
-                completed_response = cast(Response, raw_response)
+                request_task = asyncio.create_task(
+                    self.client.responses.create(
+                        model=model_info.model_identifier,
+                        input=cast(Any, input_items),
+                        tools=cast(Any, tools) if tools else omit,
+                        text=cast(Any, text_config) if text_config else omit,
+                        max_output_tokens=max_output_tokens if max_output_tokens is not None else omit,
+                        temperature=temperature if temperature is not None else omit,
+                        store=store,
+                        stream=False,
+                        extra_headers=self._build_request_headers(request_overrides.extra_headers),
+                        extra_query=request_overrides.extra_query or None,
+                        extra_body=extra_body or None,
+                    )
+                )
+                completed_response = cast(
+                    Response,
+                    await await_task_with_interrupt(request_task, request.interrupt_flag),
+                )
 
             response, usage_record = _parse_completed_response(
                 completed_response,
@@ -733,7 +756,7 @@ class OpenAIResponsesClient(OpenaiClient):
                 "text": text_config,
                 "tools": tools,
             }
-            return self._attach_usage_record(response, model_info, usage_record)
+            return response, usage_record
         except APIConnectionError as exc:
             raise NetworkConnectionError(str(exc)) from exc
         except APIStatusError as exc:

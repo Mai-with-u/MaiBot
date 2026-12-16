@@ -9,7 +9,6 @@ from openai.types.chat import (
     ChatCompletion,
     ChatCompletionAssistantMessageParam,
     ChatCompletionChunk,
-    ChatCompletionContentPartImageParam,
     ChatCompletionContentPartParam,
     ChatCompletionContentPartTextParam,
     ChatCompletionMessageFunctionToolCallParam,
@@ -44,7 +43,7 @@ from src.llm_models.openai_compat import (
     build_openai_compatible_client_config,
     normalize_openai_relative_endpoint,
     split_openai_request_overrides,
-    validate_image_embedding_transport,
+    validate_image_embedding_transport_async,
 )
 from src.llm_models.payload_content.context_item import (
     PROVIDER_REPLAY_SCHEMA_VERSION,
@@ -79,6 +78,7 @@ from src.llm_models.payload_content.tool_option import (
 from .adapter_base import (
     AdapterClient,
     await_task_with_interrupt,
+    run_stream_with_interrupt,
 )
 from .asr_audio import transcription_filename
 from .base_client import (
@@ -222,28 +222,6 @@ def _build_text_content_part(text: str) -> ChatCompletionContentPartTextParam:
     return {
         "type": "text",
         "text": text,
-    }
-
-
-def _build_image_content_part(part: ContextImagePart) -> ChatCompletionContentPartImageParam:
-    """构建图片内容片段。
-
-    Args:
-        part: 内部图片片段。
-
-    Returns:
-        ChatCompletionContentPartImageParam: OpenAI 兼容的图片片段。
-    """
-    normalized_image = _normalize_image_part_for_openai(part)
-    if normalized_image is None:
-        raise ValueError("图片数据无效，无法构建图片消息片段")
-
-    image_format, image_base64 = normalized_image
-    return {
-        "type": "image_url",
-        "image_url": {
-            "url": f"data:image/{image_format};base64,{image_base64}",
-        },
     }
 
 
@@ -1361,8 +1339,6 @@ class OpenaiClient(AdapterClient):
     client: AsyncOpenAI
     reasoning_parse_mode: ReasoningParseMode
     chat_dialect: OpenAIChatDialectSpec
-    reasoning_keys: Tuple[str, ...]
-    reasoning_key: str
     tool_argument_parse_mode: ToolArgumentParseMode
 
     def __init__(self, api_provider: APIProvider) -> None:
@@ -1375,8 +1351,6 @@ class OpenaiClient(AdapterClient):
         client_config = build_openai_compatible_client_config(api_provider)
         self.reasoning_parse_mode = ReasoningParseMode(api_provider.reasoning_parse_mode)
         self.chat_dialect = resolve_openai_chat_dialect(client_config.base_url)
-        self.reasoning_keys = self.chat_dialect.reasoning_keys
-        self.reasoning_key = self.reasoning_keys[0]
         self.tool_argument_parse_mode = ToolArgumentParseMode(api_provider.tool_argument_parse_mode)
         default_headers = _canonicalize_authorization_header(client_config.default_headers)
         # api_key 为空表示鉴权不交给 SDK（none/header/query 或自定义 Bearer 前缀）；
@@ -1533,8 +1507,8 @@ class OpenaiClient(AdapterClient):
                 sent_extra_body = extra_body or None
 
                 if model_info.force_stream_mode:
-                    stream_task: asyncio.Task[AsyncStream[ChatCompletionChunk]] = asyncio.create_task(
-                        self.client.chat.completions.create(
+                    parsed_response, parsed_usage = await run_stream_with_interrupt(
+                        lambda: self.client.chat.completions.create(
                             model=model_info.model_identifier,
                             messages=messages_payload,
                             tools=tools_payload or omit,
@@ -1545,14 +1519,8 @@ class OpenaiClient(AdapterClient):
                             extra_headers=self._build_request_headers(request_overrides.extra_headers),
                             extra_query=request_overrides.extra_query or None,
                             extra_body=sent_extra_body,
-                        )
-                    )
-                    raw_response = cast(
-                        AsyncStream[ChatCompletionChunk],
-                        await await_task_with_interrupt(stream_task, request.interrupt_flag),
-                    )
-                    try:
-                        parsed_response, parsed_usage = await _default_stream_response_handler(
+                        ),
+                        lambda raw_response: _default_stream_response_handler(
                             raw_response,
                             request.interrupt_flag,
                             reasoning_parse_mode=self.reasoning_parse_mode,
@@ -1562,10 +1530,11 @@ class OpenaiClient(AdapterClient):
                             max_tokens=effective_max_tokens,
                             trace_context=request.trace_context,
                             reasoning_scope=reasoning_scope,
-                        )
-                    finally:
-                        # 包括取消路径，及时关闭连接，不保留已失效的响应流。
-                        await raw_response.close()
+                        ),
+                        lambda raw_response: raw_response.close(),
+                        request.interrupt_flag,
+                        consume_closes_stream=False,
+                    )
                     return parsed_response, parsed_usage, sent_extra_body
 
                 completion_task: asyncio.Task[ChatCompletion] = asyncio.create_task(
@@ -1651,43 +1620,45 @@ class OpenaiClient(AdapterClient):
         显式配置 `image_embedding_input` / `image_embedding_body` 时走 OpenAI 兼容模板协议；
         否则可按 `embedding_protocol` 或官方百炼/豆包/硅基流动地址自动匹配对应协议。
         """
-
-        extra_params = {
-            key: value
-            for key, value in request.extra_params.items()
-            if key not in TEXT_EMBEDDING_ONLY_EXTRA_KEYS
-            and key not in ASR_ONLY_EXTRA_KEYS
-            and key not in TTS_ONLY_EXTRA_KEYS
-            and key not in CHAT_DIALECT_EXTRA_KEYS
-            and key not in REPLYER_METADATA_EXTRA_KEYS
-        }
-        embedding_protocol = normalize_protocol_name(
-            extra_params.pop("embedding_protocol", None),
-            param_name="embedding_protocol",
-        )
-        if "image_embedding_input" in extra_params or "image_embedding_body" in extra_params:
-            if embedding_protocol is not None and embedding_protocol != "openai":
-                raise ValueError("image_embedding_input/image_embedding_body 不能与原生 embedding_protocol 同时配置")
-            return await self._get_openai_compatible_image_embedding(request, extra_params)
-        if embedding_protocol is not None and embedding_protocol != "openai":
-            resolved_protocol = self._resolve_explicit_native_embedding_protocol(embedding_protocol)
-            return await self._get_native_image_embedding(request, resolved_protocol, extra_params=extra_params)
-        if embedding_protocol is None:
-            native_protocol = resolve_native_embedding_protocol(self.api_provider.base_url)
-            if native_protocol is not None:
-                return await self._get_native_image_embedding(request, native_protocol, extra_params=extra_params)
-        compatible_input = resolve_compatible_image_embedding_input(self.api_provider.base_url)
-        if compatible_input is not None:
-            extra_params["image_embedding_input"] = compatible_input
-            response = await self._get_openai_compatible_image_embedding(request, extra_params)
-            response.request_protocol_hash = build_compatible_image_embedding_fingerprint(
-                compatible_input, request.extra_params
+        async with self.use_request_slot():
+            extra_params = {
+                key: value
+                for key, value in request.extra_params.items()
+                if key not in TEXT_EMBEDDING_ONLY_EXTRA_KEYS
+                and key not in ASR_ONLY_EXTRA_KEYS
+                and key not in TTS_ONLY_EXTRA_KEYS
+                and key not in CHAT_DIALECT_EXTRA_KEYS
+                and key not in REPLYER_METADATA_EXTRA_KEYS
+            }
+            embedding_protocol = normalize_protocol_name(
+                extra_params.pop("embedding_protocol", None),
+                param_name="embedding_protocol",
             )
-            return response
-        raise ValueError(
-            "图片嵌入必须配置 Provider 对应的 embedding_protocol（如 dashscope、ark）"
-            "或 image_embedding_input / image_embedding_body"
-        )
+            if "image_embedding_input" in extra_params or "image_embedding_body" in extra_params:
+                if embedding_protocol is not None and embedding_protocol != "openai":
+                    raise ValueError(
+                        "image_embedding_input/image_embedding_body 不能与原生 embedding_protocol 同时配置"
+                    )
+                return await self._get_openai_compatible_image_embedding(request, extra_params)
+            if embedding_protocol is not None and embedding_protocol != "openai":
+                resolved_protocol = self._resolve_explicit_native_embedding_protocol(embedding_protocol)
+                return await self._get_native_image_embedding(request, resolved_protocol, extra_params=extra_params)
+            if embedding_protocol is None:
+                native_protocol = resolve_native_embedding_protocol(self.api_provider.base_url)
+                if native_protocol is not None:
+                    return await self._get_native_image_embedding(request, native_protocol, extra_params=extra_params)
+            compatible_input = resolve_compatible_image_embedding_input(self.api_provider.base_url)
+            if compatible_input is not None:
+                extra_params["image_embedding_input"] = compatible_input
+                response = await self._get_openai_compatible_image_embedding(request, extra_params)
+                response.request_protocol_hash = build_compatible_image_embedding_fingerprint(
+                    compatible_input, request.extra_params
+                )
+                return response
+            raise ValueError(
+                "图片嵌入必须配置 Provider 对应的 embedding_protocol（如 dashscope、ark）"
+                "或 image_embedding_input / image_embedding_body"
+            )
 
     async def _get_openai_compatible_image_embedding(
         self,
@@ -1697,7 +1668,7 @@ class OpenaiClient(AdapterClient):
         """调用 OpenAI 兼容的图片嵌入扩展协议（模板由 extra_params 提供）。"""
 
         model_info = request.model_info
-        validate_image_embedding_transport(self.api_provider.base_url)
+        await validate_image_embedding_transport_async(self.api_provider.base_url)
         input_template = extra_params.pop("image_embedding_input", None)
         body_template = extra_params.pop("image_embedding_body", None)
         encoded = base64.b64encode(request.image_bytes).decode("ascii")
@@ -1754,7 +1725,7 @@ class OpenaiClient(AdapterClient):
         """
 
         model_info = request.model_info
-        validate_image_embedding_transport(self.api_provider.base_url)
+        await validate_image_embedding_transport_async(self.api_provider.base_url)
         native_request = build_native_image_embedding_request(
             protocol,
             base_url=self.api_provider.base_url,
@@ -2021,28 +1992,29 @@ class OpenaiClient(AdapterClient):
         extra_params: Mapping[str, Any] | None = None,
     ) -> SpeechAudio:
         """按注册预设或声明式 `extra_params` 合成整段正文。"""
-        tts_request = build_openai_tts_request(
-            base_url=self.api_provider.base_url,
-            model=model,
-            text=text,
-            voice_id=voice_id,
-            extra_params=extra_params,
-        )
-        speech_headers = self._build_request_headers(tts_request.extra_headers)
-        options: RequestOptions = {}
-        if speech_headers:
-            options["headers"] = speech_headers
-        if tts_request.extra_query:
-            options["params"] = tts_request.extra_query
-        response = await self.client.post(
-            tts_request.endpoint,
-            cast_to=Response,
-            body=tts_request.body,
-            options=options,
-        )
-        audio = response.content
-        validate_tts_audio_response(model, audio, tts_request.media_type)
-        return SpeechAudio(audio, tts_request.media_type)
+        async with self.use_request_slot():
+            tts_request = build_openai_tts_request(
+                base_url=self.api_provider.base_url,
+                model=model,
+                text=text,
+                voice_id=voice_id,
+                extra_params=extra_params,
+            )
+            speech_headers = self._build_request_headers(tts_request.extra_headers)
+            options: RequestOptions = {}
+            if speech_headers:
+                options["headers"] = speech_headers
+            if tts_request.extra_query:
+                options["params"] = tts_request.extra_query
+            response = await self.client.post(
+                tts_request.endpoint,
+                cast_to=Response,
+                body=tts_request.body,
+                options=options,
+            )
+            audio = response.content
+            validate_tts_audio_response(model, audio, tts_request.media_type)
+            return SpeechAudio(audio, tts_request.media_type)
 
     async def _execute_audio_transcription_request(
         self,

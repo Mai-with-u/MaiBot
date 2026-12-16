@@ -68,3 +68,36 @@ def test_allows_public_http_when_enforcement_disabled(monkeypatch: pytest.Monkey
     _force_resolved_addresses(monkeypatch, {IPv4Address("93.184.216.34")})
 
     validate_image_embedding_transport("http://example.com/v1")
+
+
+@pytest.mark.asyncio
+async def test_async_transport_validation_offloads_dns_and_disk_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import threading
+
+    from src.llm_models.openai_compat import validate_image_embedding_transport_async
+
+    calling_threads: list[int] = []
+    main_thread = threading.get_ident()
+
+    def record_enforce(_flag: object) -> bool:
+        calling_threads.append(threading.get_ident())
+        return True
+
+    def record_resolve(_host: str, _port: int) -> Set[IPv4Address]:
+        calling_threads.append(threading.get_ident())
+        return {IPv4Address("172.18.0.5")}
+
+    monkeypatch.setattr(network_security, "_should_enforce_public_network", record_enforce)
+    monkeypatch.setattr(network_security, "_resolve_ip_addresses", record_resolve)
+
+    # localhost 与私有 IP 字面量快速放行，不触发读盘和 DNS
+    await validate_image_embedding_transport_async("http://localhost:8090/v1")
+    await validate_image_embedding_transport_async("http://127.0.0.1:8090/v1")
+    assert calling_threads == []
+
+    # 非 IP 域名必须进入 asyncio.to_thread，不能在事件循环线程直接阻塞
+    await validate_image_embedding_transport_async("http://internal-vision.local:8090/v1")
+    assert len(calling_threads) == 2
+    assert all(thread_id != main_thread for thread_id in calling_threads)
+    await asyncio.sleep(0)

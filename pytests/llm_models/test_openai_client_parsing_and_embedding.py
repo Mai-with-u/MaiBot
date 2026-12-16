@@ -462,3 +462,187 @@ async def test_image_embedding_error_mentions_embedding_protocol_and_template(
         message = str(exc_info.value)
         assert "embedding_protocol" in message
         assert "image_embedding_input" in message
+
+
+@pytest.mark.asyncio
+async def test_openai_and_responses_streams_close_on_same_tick_or_stalled_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from src.llm_models.exceptions import ReqAbortException
+    from src.llm_models.model_client.base_client import ResponseRequest
+    from src.llm_models.model_client.openai_responses_client import OpenAIResponsesClient
+    from src.llm_models.payload_content.context_item import ContextItemBuilder
+
+    class _FakeStream:
+        def __init__(self, first_chunk: Any = None) -> None:
+            self.closed = False
+            self._first_chunk = first_chunk
+            self._yielded = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._first_chunk is not None and not self._yielded:
+                self._yielded = True
+                return self._first_chunk
+            await asyncio.sleep(10)
+            raise StopAsyncIteration
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(500))) as http_client:
+        monkeypatch.setattr(
+            "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient",
+            lambda **kwargs: http_client,
+        )
+        provider = APIProvider(name="oai", base_url="https://api.openai.com/v1", api_key="test-key")
+        openai_client = OpenaiClient(provider)
+        responses_client = OpenAIResponsesClient(provider)
+
+        # 1) OpenaiClient: 收到部分正文后在静默流等待中被中断，应释放流且保留 partial_output
+        chunk = SimpleNamespace(
+            model="gpt-4o",
+            usage=None,
+            choices=[SimpleNamespace(delta=ChoiceDelta.model_construct(content="半截回复"), finish_reason=None)],
+        )
+        stalled_openai_stream = _FakeStream(first_chunk=chunk)
+        openai_flag = asyncio.Event()
+
+        async def _fake_chat_create(**_kwargs: Any):
+            return stalled_openai_stream
+
+        monkeypatch.setattr(openai_client.client.chat.completions, "create", _fake_chat_create)
+        stream_model = ModelInfo(
+            name="m", model_type="llm", model_identifier="gpt-4o", api_provider="oai", force_stream_mode=True
+        )
+        req_task = asyncio.create_task(
+            openai_client.get_response(
+                ResponseRequest(
+                    model_info=stream_model,
+                    context_items=[ContextItemBuilder().add_text_content("hi").build()],
+                    interrupt_flag=openai_flag,
+                )
+            )
+        )
+        await asyncio.sleep(0.02)
+        openai_flag.set()
+        with pytest.raises(ReqAbortException) as abort_exc:
+            await req_task
+        assert stalled_openai_stream.closed is True
+        assert abort_exc.value.partial_output is not None
+        assert abort_exc.value.partial_output.content == "半截回复"
+
+        # 2) OpenAIResponsesClient: 开流与中断同 tick 完成时，仍必须关闭流
+        responses_stream = _FakeStream()
+        open_fut: asyncio.Future[_FakeStream] = asyncio.get_running_loop().create_future()
+        resp_flag = asyncio.Event()
+
+        async def _fake_resp_create(**_kwargs: Any):
+            return await open_fut
+
+        monkeypatch.setattr(responses_client.client.responses, "create", _fake_resp_create)
+        resp_task = asyncio.create_task(
+            responses_client.get_response(
+                ResponseRequest(
+                    model_info=stream_model,
+                    context_items=[ContextItemBuilder().add_text_content("hi").build()],
+                    interrupt_flag=resp_flag,
+                )
+            )
+        )
+        await asyncio.sleep(0)
+        open_fut.set_result(responses_stream)
+        resp_flag.set()
+        with pytest.raises(ReqAbortException):
+            await resp_task
+        assert responses_stream.closed is True
+
+
+@pytest.mark.asyncio
+async def test_responses_client_uses_adapter_skeleton_for_generation_trace_and_turn_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.llm_models.model_client.base_client import ResponseRequest
+    from src.llm_models.model_client.openai_responses_client import OpenAIResponsesClient
+    from src.llm_models.payload_content.context_item import ContextItemBuilder
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(500))) as http_client:
+        monkeypatch.setattr(
+            "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient",
+            lambda **kwargs: http_client,
+        )
+        provider = APIProvider(
+            name="resp-p", base_url="https://api.openai.com/v1", api_key="test-key", client_type="openai_responses"
+        )
+        client = OpenAIResponsesClient(provider)
+
+        async def _fake_create(**_kwargs: Any) -> Dict[str, Any]:
+            return {
+                "id": "resp_123",
+                "status": "completed",
+                "model": "gpt-5",
+                "output": [
+                    {
+                        "type": "message",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "收到"}],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 25,
+                    "total_tokens": 125,
+                    "input_tokens_details": {"cached_tokens": 40},
+                },
+            }
+
+        monkeypatch.setattr(client.client.responses, "create", _fake_create)
+        response = await client.get_response(
+            ResponseRequest(
+                model_info=ModelInfo(name="r", model_type="llm", model_identifier="gpt-5", api_provider="resp-p"),
+                context_items=[ContextItemBuilder().add_text_content("hi").build()],
+                logical_turn_id="turn-xyz",
+            )
+        )
+        assert response.generation_trace is not None
+        assert response.generation_trace.response_id == "resp_123"
+        assert response.generation_trace.prompt_tokens == 100
+        assert response.generation_trace.completion_tokens == 25
+        assert response.generation_trace.total_tokens == 125
+        assert response.generation_trace.prompt_cache_hit_tokens == 40
+        assert response.generation_trace.prompt_cache_miss_tokens == 60
+        assert response.output_items[0].meta.logical_turn_id == "turn-xyz"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_empty_input_json_delta_falls_back_to_empty_object() -> None:
+    from src.llm_models.model_client import anthropic_client
+
+    async def events():
+        yield {"type": "message_start", "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}}
+        yield {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "name": "ping", "input": {}}}
+        yield {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": ""}}
+        yield {"type": "content_block_stop", "index": 0}
+        yield {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}}
+        yield {"type": "message_stop"}
+
+    message = await anthropic_client._collect_stream(events())
+    assert message["content"][0]["input"] == {}
+
+
+def test_dead_code_removed_from_openai_client_and_context_protocol() -> None:
+    from src.llm_models.model_client import openai_client as openai_client_module
+    from src.llm_models.payload_content import context_protocol
+
+    assert not hasattr(openai_client_module, "_build_image_content_part")
+    assert not hasattr(OpenaiClient, "reasoning_keys")
+    assert not hasattr(OpenaiClient, "reasoning_key")
+    assert not hasattr(context_protocol, "prune_context_items_for_history")
+    assert not hasattr(context_protocol, "select_context_items_with_protocol_closure")
+    assert not hasattr(context_protocol.ContextProtocolMode, "HISTORY")
+    assert hasattr(context_protocol, "validate_context_items")
+    assert hasattr(context_protocol, "analyze_context_item_relations")

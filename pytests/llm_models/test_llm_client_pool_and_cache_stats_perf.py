@@ -302,3 +302,190 @@ def test_normalize_context_images_truncates_before_pil(monkeypatch: pytest.Monke
     kept = normalize_context_images([compliant], max_images=0, max_side=100, min_side=1)
     assert opened == []
     assert kept[0] is compliant
+
+
+def test_image_normalizer_peeks_header_before_digest_and_enforces_byte_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.llm_models import image_normalizer
+
+    with image_normalizer._image_part_cache_lock:
+        image_normalizer._image_part_cache.clear()
+        image_normalizer._image_part_cache_bytes = 0
+
+    digest_calls: list[int] = []
+    real_digest = image_normalizer._fast_digest
+
+    def tracking_digest(value: str) -> str:
+        digest_calls.append(len(value))
+        return real_digest(value)
+
+    monkeypatch.setattr(image_normalizer, "_fast_digest", tracking_digest)
+
+    # 合规图片在头探测命中后直接透传，不拷贝哈希也不写入缓存
+    compliant = ContextImagePart("png", _png((20, 20), "green"))
+    assert image_normalizer.normalize_image_part(compliant, max_side=100, min_side=1) == [compliant]
+    assert digest_calls == []
+    assert len(image_normalizer._image_part_cache) == 0
+
+    # 需要缩图的非透传图片按字节预算 LRU 淘汰
+    first = ContextImagePart("png", _png((80, 80), "red"))
+    second = ContextImagePart("png", _png((80, 80), "blue"))
+    out1 = image_normalizer.normalize_image_part(first, max_side=24, min_side=1)
+    assert len(out1) == 1
+    first_bytes = sum(len(item.image_base64) for item in out1)
+    assert image_normalizer._image_part_cache_bytes == first_bytes
+    budget = first_bytes + 16
+    monkeypatch.setattr(image_normalizer, "_IMAGE_PART_CACHE_MAX_BYTES", budget)
+
+    out2 = image_normalizer.normalize_image_part(second, max_side=24, min_side=1)
+    assert len(out2) == 1
+    assert 0 < image_normalizer._image_part_cache_bytes <= budget
+    assert len(image_normalizer._image_part_cache) == 1
+    assert image_normalizer._cache_get((real_digest(first.image_base64), "png", 24, 1)) is None
+
+    # 单条目自身超出字节预算时直接跳过缓存，不污染现有缓存
+    monkeypatch.setattr(image_normalizer, "_IMAGE_PART_CACHE_MAX_BYTES", 8)
+    third = ContextImagePart("png", _png((80, 80), "yellow"))
+    assert len(image_normalizer.normalize_image_part(third, max_side=24, min_side=1)) == 1
+    assert image_normalizer._cache_get((real_digest(third.image_base64), "png", 24, 1)) is None
+    assert len(image_normalizer._image_part_cache) == 1
+
+
+@pytest.mark.asyncio
+async def test_client_registry_reload_filters_scope_fingerprint_and_drains_inflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import warnings
+
+    from src.config.model_configs import APIProvider
+    from src.llm_models.model_client.base_client import _CLIENT_LIFECYCLES, _CLIENT_LIFECYCLES_LOCK
+
+    registry = ClientRegistry()
+    try:
+        loop = asyncio.get_running_loop()
+        p_keep = APIProvider(name="keep-p", base_url="https://keep.invalid/v1", api_key="k1")
+        p_change = APIProvider(name="change-p", base_url="https://change.invalid/v1", api_key="k1")
+
+        keep_client = _ClosableClient()
+        keep_client.api_provider = p_keep
+        change_client = _ClosableClient()
+        change_client.api_provider = p_change
+        registry._store_cached_client("keep-p", keep_client, fingerprint=None)
+        registry._store_cached_client("change-p", change_client, fingerprint=None)
+
+        model_cfg = type(
+            "FakeModelCfg",
+            (),
+            {
+                "api_providers": [
+                    p_keep,
+                    p_change.model_copy(update={"api_key": "k2"}),
+                ]
+            },
+        )()
+        monkeypatch.setattr(config_manager, "model_config", model_cfg)
+
+        # 仅 bot 配置重载时不得淘汰或关闭任何 LLM 客户端
+        registry.clear_client_instance_cache(("bot",))
+        await asyncio.sleep(0)
+        assert not keep_client.closed
+        assert not change_client.closed
+        assert set(registry.client_instance_cache[loop].keys()) == {"keep-p", "change-p"}
+
+        # 模拟 change_client 存在在途请求：淘汰后等待在途结束再关闭
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _inflight() -> None:
+            async with change_client.use_request_slot():
+                entered.set()
+                await release.wait()
+
+        inflight_task = asyncio.create_task(_inflight())
+        await entered.wait()
+
+        registry.clear_client_instance_cache(("model",))
+        await asyncio.sleep(0)
+        # keep_client 指纹未变保留在缓存中，change_client 已出队但因在途尚未关闭
+        assert "keep-p" in registry.client_instance_cache[loop]
+        assert "change-p" not in registry.client_instance_cache[loop]
+        assert not keep_client.closed
+        assert not change_client.closed
+        with _CLIENT_LIFECYCLES_LOCK:
+            assert _CLIENT_LIFECYCLES[change_client].in_flight == 1
+
+        release.set()
+        await inflight_task
+        assert change_client.closed
+        assert change_client.close_calls == 1
+
+        # 已关闭循环调度的 aclose 不得创建未 await 的协程
+        closed_loop = asyncio.new_event_loop()
+        closed_loop.close()
+        stale_client = _ClosableClient()
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            registry._schedule_client_aclose(closed_loop, stale_client)
+        assert not any("never awaited" in str(w.message) for w in recorded)
+    finally:
+        config_manager.unregister_reload_callback(registry.clear_client_instance_cache)
+
+
+@pytest.mark.asyncio
+async def test_embedding_rate_limit_window_clamp_recovery_and_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.llm_models.model_client import embedding_rate_limit as erl
+
+    now = 1000.0
+    monkeypatch.setattr(erl.time, "monotonic", lambda: now)
+
+    limiter = erl.EmbeddingRateLimit()
+    gen0, _ = await limiter.wait()
+    # 空闲 600s 后窗口内仅剩最新时间戳，触发 429 时回退最小减速间隔而非锁死为 600s
+    now += 600.0
+    gen1, _ = await limiter.wait()
+    limiter.reduce(gen1)
+    assert gen1 == gen0
+    assert limiter.interval == erl.MIN_REDUCED_INTERVAL * 2
+    assert limiter.halvings == 1
+
+    # 极端高频突发时受 MIN_REDUCED_INTERVAL 下限约束
+    fast_limiter = erl.EmbeddingRateLimit()
+    g_fast0, _ = await fast_limiter.wait()
+    now += 0.001
+    await fast_limiter.wait()
+    fast_limiter.reduce(g_fast0)
+    assert fast_limiter.interval == erl.MIN_REDUCED_INTERVAL
+
+    # 窗口内间隔 50s 触发 429 应受 MAX_REDUCED_INTERVAL 上限约束
+    clamped = erl.EmbeddingRateLimit()
+    g_clamp0, _ = await clamped.wait()
+    now += 50.0
+    await clamped.wait()
+    clamped.reduce(g_clamp0)
+    assert clamped.halvings == 1
+    assert clamped.interval == erl.MAX_REDUCED_INTERVAL
+    g_clamp1 = clamped._generation
+    now += clamped.interval
+    await clamped.wait()
+    clamped.reduce(g_clamp1)
+    assert clamped.halvings == 2
+    assert clamped.interval == erl.MAX_REDUCED_INTERVAL
+
+    # 连续成功达阈值可恢复一档，随后冷却时间到期完全恢复至 0
+    gen_active = clamped._generation
+    for _ in range(erl.RECOVERY_SUCCESS_THRESHOLD):
+        clamped.record_success(gen_active)
+    assert clamped.halvings == 1
+    assert clamped.interval == erl.MAX_REDUCED_INTERVAL / 2
+
+    now += erl.RECOVERY_COOLDOWN_SECONDS
+    await clamped.wait()
+    assert clamped.halvings == 0
+    assert clamped.interval == 0.0
+
+    # 配置重载应清空全局限流器映射
+    erl.get_embedding_rate_limit("p", "https://e.invalid", "m")
+    assert erl._limits
+    erl.clear_embedding_rate_limits()
+    assert erl._limits == {}

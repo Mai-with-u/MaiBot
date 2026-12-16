@@ -1,5 +1,7 @@
 """验证模型调用的重试上限、截断处理与逐次用量统计。"""
 
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Dict, Tuple, cast
 from unittest.mock import AsyncMock, Mock
@@ -8,10 +10,14 @@ from openai.types.chat import ChatCompletion
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from PIL import Image
 
+import asyncio
 import base64
 import httpx
 import io
+import json
+import os
 import pytest
+import threading
 
 from src.config.model_configs import APIProvider, ModelInfo, ReasoningParseMode, TaskConfig, ToolArgumentParseMode
 from src.llm_models import utils, utils_model
@@ -544,3 +550,224 @@ def test_openai_client_rejects_invalid_parse_mode() -> None:
     provider2.tool_argument_parse_mode = cast(Any, "invalid_mode")
     with pytest.raises(ValueError):
         OpenaiClient(provider2)
+
+
+@pytest.mark.asyncio
+async def test_execute_request_always_releases_usage_penalty_on_non_attempt_exception(
+    model_call: ModelCall,
+) -> None:
+    orchestrator, _, _, _ = model_call
+
+    def failing_factory(_client: Any) -> Any:
+        raise ValueError("不受支持的图片格式")
+
+    with pytest.raises(ValueError, match="不受支持的图片格式"):
+        await orchestrator.generate_response_with_context_async(failing_factory)
+
+    assert orchestrator.model_usage["test-model"] == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_serialization_runs_inside_to_thread_and_uses_injected_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.llm_models import request_snapshot
+    from src.llm_models.model_client.base_client import AudioTranscriptionRequest
+
+    main_thread = threading.get_ident()
+    serialize_threads: list[int] = []
+    real_serialize = request_snapshot.serialize_client_request_snapshot
+
+    def tracking_serialize(req: Any) -> Dict[str, Any]:
+        serialize_threads.append(threading.get_ident())
+        return real_serialize(req)
+
+    monkeypatch.setattr(request_snapshot, "serialize_client_request_snapshot", tracking_serialize)
+
+    log_dir = tmp_path / "llm_error"
+    audio_dir = tmp_path / "prompt_audio"
+    monkeypatch.setattr(request_snapshot, "LLM_REQUEST_LOG_DIR", log_dir)
+    monkeypatch.setattr(request_snapshot, "LLM_REQUEST_AUDIO_DIR", audio_dir)
+
+    written_files: list[Path] = []
+    appended_lines: list[str] = []
+    deleted_batches: list[list[Path]] = []
+    sanitize_lock_states: list[bool] = []
+
+    @contextmanager
+    def fake_collect():
+        yield {}
+
+    def fake_sanitize(item: Dict[str, Any], *, keep_base64: bool = False) -> Dict[str, Any]:
+        del keep_base64
+        # 脱敏必须在存储锁外执行
+        sanitize_lock_states.append(request_snapshot._storage_operation != "")
+        return dict(item)
+
+    def fake_write(file_path: Path, content: str, _assets: Dict[Path, bytes]) -> None:
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(content, encoding="utf-8")
+        written_files.append(file_path)
+
+    def fake_append(file_path: Path, line: str, _assets: Dict[Path, bytes]) -> None:
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        with file_path.open("a", encoding="utf-8") as stream:
+            stream.write(line + "\n")
+        appended_lines.append(line)
+
+    def fake_delete(paths: Any) -> None:
+        batch = list(paths)
+        deleted_batches.append(batch)
+        for path in batch:
+            path.unlink(missing_ok=True)
+
+    hooks = request_snapshot.SnapshotHooks(
+        resolve_session_dir_name=lambda sid: sid,
+        collect_image_assets=fake_collect,
+        sanitize_context_items=lambda items, keep_base64=False: [
+            fake_sanitize({"item_type": type(i).__name__}, keep_base64=keep_base64) for i in items
+        ],
+        sanitize_context_item_snapshot=fake_sanitize,
+        write_record_file=fake_write,
+        append_record_event=fake_append,
+        delete_record_files=fake_delete,
+    )
+
+    provider = APIProvider(name="p", base_url="https://example.invalid/v1", api_key="k", max_retry=2)
+    model = ModelInfo(name="m", api_provider="p", model_identifier="m", model_type="llm")
+    trace_ctx = RequestTraceContext(request_id="req1", session_id="s1", task_name="replyer")
+
+    with request_snapshot.use_snapshot_hooks(hooks):
+        # 1) 验证 save_failed_request_snapshot 在线程内执行 serialize_client_request_snapshot，且脱敏在锁外
+        req = ResponseRequest(
+            model_info=model,
+            context_items=[ContextItemBuilder().add_text_content("hello").build()],
+            trace_context=trace_ctx,
+        )
+        path1 = await asyncio.to_thread(
+            request_snapshot.save_failed_request_snapshot,
+            api_provider=provider,
+            client_type="openai",
+            error=RespNotOkException(500, "err1"),
+            request=req,
+            model_info=model,
+            operation="response",
+            trace_context=trace_ctx,
+        )
+        assert path1 is not None and path1.is_file()
+        assert serialize_threads and all(tid != main_thread for tid in serialize_threads)
+        assert sanitize_lock_states == [False]
+
+        # 2) 重试同输入失败应追加轻量事件，不重读主 JSON 也不复写 request_items/tool_definitions
+        read_spy = Mock(side_effect=AssertionError("不应重读原始快照 JSON"))
+        monkeypatch.setattr(request_snapshot, "_read_snapshot", read_spy)
+        trace_ctx.attempt = 2
+        await asyncio.to_thread(
+            request_snapshot.save_failed_request_snapshot,
+            api_provider=provider,
+            client_type="openai",
+            error=RespNotOkException(500, "err2"),
+            request=req,
+            model_info=model,
+            operation="response",
+            trace_context=trace_ctx,
+        )
+        read_spy.assert_not_called()
+        assert len(appended_lines) == 1
+        delta_event = json.loads(appended_lines[0])
+        assert delta_event["type"] == "failed_attempt"
+        assert "request_items" not in delta_event["snapshot"]
+        assert "tool_definitions" not in delta_event["snapshot"]
+
+        # 3) 音频快照淘汰时应批量删除并清理不再被引用的 prompt_audio 文件
+        old_trace = RequestTraceContext(request_id="req-audio-old", session_id="s1", started_at=100.0)
+        old_audio_req = AudioTranscriptionRequest(
+            model_info=model,
+            audio_base64=base64.b64encode(b"old-audio-bytes").decode("ascii"),
+            trace_context=old_trace,
+        )
+        old_path = await asyncio.to_thread(
+            request_snapshot.save_failed_request_snapshot,
+            api_provider=provider,
+            client_type="openai",
+            error=RespNotOkException(500, "audio-err"),
+            request=old_audio_req,
+            model_info=model,
+            operation="audio_transcription",
+            trace_context=old_trace,
+        )
+        assert old_path is not None and old_path.exists()
+        assert len(list(audio_dir.glob("*"))) == 1
+        os.utime(old_path, (100.0, 100.0))
+
+        monkeypatch.setattr(request_snapshot, "_get_llm_request_snapshot_limit", lambda: 1)
+        new_trace = RequestTraceContext(request_id="req-newest", session_id="s1")
+        new_req = ResponseRequest(
+            model_info=model,
+            context_items=[ContextItemBuilder().add_text_content("newest").build()],
+            trace_context=new_trace,
+        )
+        new_path = await asyncio.to_thread(
+            request_snapshot.save_failed_request_snapshot,
+            api_provider=provider,
+            client_type="openai",
+            error=RespNotOkException(500, "new-err"),
+            request=new_req,
+            model_info=model,
+            operation="response",
+            trace_context=new_trace,
+        )
+        assert new_path is not None and new_path.exists()
+        assert not old_path.exists()
+        assert any(old_path in batch for batch in deleted_batches)
+        assert not list(audio_dir.glob("*"))
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_supports_injected_event_hooks_and_snapshot_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    retry_events: list[Dict[str, Any]] = []
+    error_events: list[Dict[str, Any]] = []
+
+    async def on_retry(**kwargs: Any) -> None:
+        retry_events.append(kwargs)
+
+    async def on_error(**kwargs: Any) -> None:
+        error_events.append(kwargs)
+
+    task = TaskConfig(model_list=["test-model"])
+    provider = APIProvider(name="provider", base_url="https://example.invalid", max_retry=2, retry_interval=1)
+    model = ModelInfo(name="test-model", api_provider=provider.name, model_identifier="model", model_type="llm")
+    client = AsyncMock()
+    client.get_response.side_effect = [
+        RespNotOkException(500, "boom-1"),
+        _response("ok", 50),
+    ]
+
+    monkeypatch.setattr(utils_model.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(LLMOrchestrator, "_get_task_config_or_raise", lambda self: task)
+    monkeypatch.setattr(TempMethodsLLMUtils, "get_model_info_by_name", lambda name: model)
+    monkeypatch.setattr(TempMethodsLLMUtils, "get_provider_by_name", lambda name: provider)
+    monkeypatch.setattr(utils_model.client_registry, "get_client_class_instance_async", AsyncMock(return_value=client))
+    monkeypatch.setattr(utils_model.llm_usage_recorder, "record_usage_to_database", Mock())
+    monkeypatch.setattr("src.services.model_task_usage_service.record_model_task_usage", Mock())
+    monkeypatch.setattr(utils_model, "has_request_snapshot", lambda error: True)
+    monkeypatch.setattr(utils_model, "update_failed_request_attempt", Mock())
+    monkeypatch.setattr(utils_model, "mark_request_succeeded", Mock())
+
+    orchestrator = LLMOrchestrator(
+        "planner",
+        request_type="custom.non_maisaka",
+        session_id="chat-1",
+        event_hooks=utils_model.LLMEventHooks(on_retry=on_retry, on_error=on_error),
+        capture_request_snapshot=True,
+        verbose_request_logging=False,
+    )
+    result = await orchestrator.generate_response_async("hi")
+    await asyncio.sleep(0)
+    assert result.request_snapshot is not None
+    assert len(retry_events) == 1
+    assert retry_events[0]["request_type"] == "custom.non_maisaka"
+    assert error_events == []

@@ -3,6 +3,8 @@ from ipaddress import ip_address
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+import asyncio
+
 from src.common import network_security
 from src.config.model_configs import APIProvider, OpenAICompatibleAuthType
 
@@ -68,6 +70,17 @@ def normalize_openai_relative_endpoint(raw_path: Any, *, param_name: str) -> str
     return normalized
 
 
+def _is_always_allowed_http_target(host: str) -> bool:
+    """判断 HTTP 目标是否为无需读盘或 DNS 解析即可放行的本机/内网字面量地址。"""
+    if host.lower() == "localhost":
+        return True
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_private or address.is_link_local
+
+
 def validate_image_embedding_transport(base_url: str) -> None:
     """图片二进制只通过 HTTPS，或本机与内网私网 HTTP 地址发送。
 
@@ -79,16 +92,14 @@ def validate_image_embedding_transport(base_url: str) -> None:
         return
     host = parsed.hostname or ""
     if parsed.scheme == "http" and host:
-        if not network_security._should_enforce_public_network(None):
+        if _is_always_allowed_http_target(host):
             return
-        if host.lower() == "localhost":
+        if not network_security._should_enforce_public_network(None):
             return
         try:
             address = ip_address(host)
         except ValueError:
             address = None
-        if address is not None and (address.is_loopback or address.is_private or address.is_link_local):
-            return
         if address is None:
             resolved_addresses = network_security._resolve_ip_addresses(host, parsed.port or 80)
             if resolved_addresses and all(
@@ -96,6 +107,17 @@ def validate_image_embedding_transport(base_url: str) -> None:
             ):
                 return
     raise ValueError("公网图片嵌入服务必须使用 HTTPS；仅本机或内网私网地址允许 HTTP，请修改 Provider 地址")
+
+
+async def validate_image_embedding_transport_async(base_url: str) -> None:
+    """异步校验图片嵌入传输安全性，避免配置读盘与 DNS 解析阻塞事件循环。"""
+    parsed = urlsplit(normalize_openai_base_url(base_url))
+    if parsed.scheme == "https" and parsed.hostname:
+        return
+    host = parsed.hostname or ""
+    if parsed.scheme == "http" and host and _is_always_allowed_http_target(host):
+        return
+    await asyncio.to_thread(validate_image_embedding_transport, base_url)
 
 
 def _build_auth_header_value(prefix: str, api_key: str) -> str:

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -12,6 +13,7 @@ import inspect
 import json
 import random
 import re
+import threading
 import time
 import traceback
 import uuid
@@ -62,7 +64,6 @@ from src.llm_models.request_snapshot import (
     has_request_snapshot,
     mark_request_succeeded,
     save_failed_request_snapshot,
-    serialize_client_request_snapshot,
     update_failed_request_attempt,
 )
 from src.llm_models.utils import compress_messages, llm_usage_recorder
@@ -90,6 +91,58 @@ _REQUEST_OPERATIONS: Dict[type[ClientRequest], str] = {
     ImageEmbeddingRequest: "image_embedding",
     AudioTranscriptionRequest: "audio_transcription",
 }
+DEFAULT_SNAPSHOT_CAPTURE_REQUEST_TYPES: frozenset[str] = frozenset(
+    {"maisaka.planner", "maisaka.context_compaction"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LLMEventHooks:
+    """外部监控层注入给 LLM 编排器的重试/失败通知回调。"""
+
+    on_retry: Callable[..., Awaitable[None]] | None = None
+    on_error: Callable[..., Awaitable[None]] | None = None
+
+
+_orchestrator_hooks_lock = threading.Lock()
+_registered_event_hooks: LLMEventHooks | None = None
+_registered_snapshot_capture_predicate: Callable[[str, str], bool] | None = None
+
+
+def register_llm_event_hooks(hooks: LLMEventHooks | None) -> None:
+    """注册或重置 LLM 重试/失败监控回调；传入 None 时恢复默认懒绑定。"""
+    global _registered_event_hooks
+    with _orchestrator_hooks_lock:
+        _registered_event_hooks = hooks
+
+
+def register_snapshot_capture_predicate(predicate: Callable[[str, str], bool] | None) -> None:
+    """注册成功请求快照保留判定回调 ``(task_name, request_type) -> bool``。"""
+    global _registered_snapshot_capture_predicate
+    with _orchestrator_hooks_lock:
+        _registered_snapshot_capture_predicate = predicate
+
+
+def _build_default_maisaka_event_hooks() -> LLMEventHooks:
+    from src.maisaka.monitor.events import emit_llm_error, emit_llm_retry
+
+    return LLMEventHooks(on_retry=emit_llm_retry, on_error=emit_llm_error)
+
+
+def _get_llm_event_hooks() -> LLMEventHooks:
+    with _orchestrator_hooks_lock:
+        registered = _registered_event_hooks
+    if registered is not None:
+        return registered
+    return _build_default_maisaka_event_hooks()
+
+
+def _should_capture_request_snapshot(task_name: str, request_type: str) -> bool:
+    with _orchestrator_hooks_lock:
+        predicate = _registered_snapshot_capture_predicate
+    if predicate is not None:
+        return bool(predicate(task_name, request_type))
+    return request_type in DEFAULT_SNAPSHOT_CAPTURE_REQUEST_TYPES
 
 
 class RequestType(Enum):
@@ -112,17 +165,36 @@ class LLMExecutionResult:
 class LLMOrchestrator:
     """LLM 编排调度器。"""
 
-    def __init__(self, task_name: str, request_type: str = "", session_id: str = "") -> None:
+    _event_hooks: LLMEventHooks | None = None
+    _capture_request_snapshot: bool | None = None
+    _verbose_request_logging: bool | None = None
+
+    def __init__(
+        self,
+        task_name: str,
+        request_type: str = "",
+        session_id: str = "",
+        *,
+        event_hooks: LLMEventHooks | None = None,
+        capture_request_snapshot: bool | None = None,
+        verbose_request_logging: bool | None = None,
+    ) -> None:
         """初始化 LLM 请求调度器。
 
         Args:
             task_name: 任务配置名称，对应 `model_task_config` 下的字段名。
             request_type: 当前请求的业务类型标识。
             session_id: 当前请求归属的真实聊天流 ID；非聊天上下文为空。
+            event_hooks: 可选的监控事件回调集合，未指定时使用注册/默认回调。
+            capture_request_snapshot: 是否在成功响应上保留请求快照，未指定时由注册判定回调决定。
+            verbose_request_logging: 是否输出请求级调试日志，未指定时按 request_type 是否非空判断。
         """
         self.task_name = task_name.strip()
         self.request_type = request_type
         self.session_id = str(session_id or "").strip()
+        self._event_hooks = event_hooks
+        self._capture_request_snapshot = capture_request_snapshot
+        self._verbose_request_logging = verbose_request_logging
         self.model_for_task = self._get_task_config_or_raise()
         self.model_usage: Dict[str, Tuple[int, int, int]] = {
             model: (0, 0, 0) for model in self.model_for_task.model_list
@@ -228,6 +300,19 @@ class LLMOrchestrator:
         """根据上游返回的 data URI 上限，计算压缩重试的安全目标值。"""
         return max(1, limit_bytes - min(DATA_URI_RETRY_MARGIN_BYTES, limit_bytes // 4))
 
+    def _should_capture_snapshot(self) -> bool:
+        if self._capture_request_snapshot is not None:
+            return self._capture_request_snapshot
+        return _should_capture_request_snapshot(self.task_name, self.request_type)
+
+    def _should_verbose_log_request(self) -> bool:
+        if self._verbose_request_logging is not None:
+            return self._verbose_request_logging
+        return bool(self.request_type)
+
+    def _resolve_event_hooks(self) -> LLMEventHooks:
+        return self._event_hooks if self._event_hooks is not None else _get_llm_event_hooks()
+
     def _schedule_llm_retry_event(
         self,
         *,
@@ -242,12 +327,13 @@ class LLMOrchestrator:
         session_id = self._resolve_effective_session_id()
         if not session_id:
             return
+        callback = self._resolve_event_hooks().on_retry
+        if callback is None:
+            return
 
         try:
-            from src.maisaka.monitor.events import emit_llm_retry
-
             asyncio.get_running_loop().create_task(
-                emit_llm_retry(
+                callback(
                     session_id=session_id,
                     task_name=self.task_name,
                     request_type=self.request_type,
@@ -272,12 +358,13 @@ class LLMOrchestrator:
         session_id = self._resolve_effective_session_id()
         if not session_id:
             return
+        callback = self._resolve_event_hooks().on_error
+        if callback is None:
+            return
 
         try:
-            from src.maisaka.monitor.events import emit_llm_error
-
             asyncio.get_running_loop().create_task(
-                emit_llm_error(
+                callback(
                     session_id=session_id,
                     task_name=self.task_name,
                     request_type=self.request_type,
@@ -503,7 +590,9 @@ class LLMOrchestrator:
         model_info = request.model_info
         api_provider = TempMethodsLLMUtils.get_provider_by_name(model_info.api_provider)
         client = await client_registry.get_client_class_instance_async(api_provider)
-        response = await self._attempt_request_on_model_with_timeout(api_provider, client, request, model_info.name)
+        slot_cm = client.use_request_slot() if isinstance(client, BaseClient) else nullcontext()
+        async with slot_cm:
+            response = await self._attempt_request_on_model_with_timeout(api_provider, client, request, model_info.name)
         return self._build_generation_result(response, model_info.name)
 
     async def get_embedding(self, embedding_input: str, *, session_id: str = "") -> LLMEmbeddingResult:
@@ -970,7 +1059,7 @@ class LLMOrchestrator:
             active_request.retry_handled_externally = True
 
         async def ensure_attempt_snapshot(error: Exception) -> None:
-            """单点落盘所有客户端失败快照，避免各客户端重复拼装。"""
+            """单点落盘所有客户端失败快照，在工作线程内序列化并写入磁盘。"""
             if has_request_snapshot(error):
                 return
             snapshot_path = await asyncio.to_thread(
@@ -978,7 +1067,7 @@ class LLMOrchestrator:
                 api_provider=api_provider,
                 client_type=api_provider.client_type,
                 error=error,
-                internal_request=serialize_client_request_snapshot(active_request),
+                request=active_request,
                 model_info=model_info,
                 operation=_REQUEST_OPERATIONS[type(active_request)],
                 trace_context=active_request.trace_context,
@@ -1021,9 +1110,7 @@ class LLMOrchestrator:
                 )
                 if active_request.trace_context is not None and active_request.trace_context.snapshot_path:
                     await asyncio.to_thread(mark_request_succeeded, active_request, response)
-                if isinstance(active_request, ResponseRequest) and self.request_type in {
-                    "maisaka.planner", "maisaka.context_compaction",
-                }:
+                if isinstance(active_request, ResponseRequest) and self._should_capture_snapshot():
                     # 包括图片重试后的实际输入；禁止用初始请求冒充最终成功请求。
                     response.request_snapshot = await asyncio.to_thread(active_request.detached_snapshot)
                 return response
@@ -1191,7 +1278,7 @@ class LLMOrchestrator:
                 api_provider=api_provider,
                 client_type=api_provider.client_type,
                 error=timeout_error,
-                internal_request=serialize_client_request_snapshot(request),
+                request=request,
                 model_info=request.model_info,
                 operation="task.hard_timeout",
                 trace_context=request.trace_context,
@@ -1260,80 +1347,90 @@ class LLMOrchestrator:
                 exclude_models=failed_models_this_request,
                 model_name=model_name,
             )
-            if request_type == RequestType.RESPONSE and force_stream_mode:
-                # 请求级副本也覆盖重试及候选模型切换，避免改变其他任务的流式设置。
-                model_info = model_info.model_copy(update={"force_stream_mode": True})
-            last_model_name = model_info.name
-            trace_context.model_attempt = 0
-            context_items: List[ContextItem] = []
-            request: ClientRequest | None = None
+            selected_model_name = model_info.name
+            penalty_delta = 0
             try:
-                if context_factory:
-                    parameter_count = len(inspect.signature(context_factory).parameters)
-                    if parameter_count >= 2:
-                        context_result = context_factory(client, model_info)
-                    else:
-                        context_result = context_factory(client)
-                    if inspect.isawaitable(context_result):
-                        context_items = await context_result
-                    else:
-                        context_items = context_result
-                if request_type == RequestType.RESPONSE and context_items:
-                    # 图片解码、缩放及切图在线程池执行，避免阻塞 Bot 或 WebUI 事件循环。
-                    context_items = await asyncio.to_thread(
-                        normalize_context_images,
-                        context_items,
-                        max_images=model_info.max_images,
-                        max_side=model_info.image_max_side,
-                        min_side=model_info.image_min_side,
+                if request_type == RequestType.RESPONSE and force_stream_mode:
+                    # 请求级副本也覆盖重试及候选模型切换，避免改变其他任务的流式设置。
+                    model_info = model_info.model_copy(update={"force_stream_mode": True})
+                last_model_name = selected_model_name
+                trace_context.model_attempt = 0
+                context_items: List[ContextItem] = []
+                request: ClientRequest | None = None
+                slot_cm = client.use_request_slot() if isinstance(client, BaseClient) else nullcontext()
+                async with slot_cm:
+                    if context_factory:
+                        parameter_count = len(inspect.signature(context_factory).parameters)
+                        if parameter_count >= 2:
+                            context_result = context_factory(client, model_info)
+                        else:
+                            context_result = context_factory(client)
+                        if inspect.isawaitable(context_result):
+                            context_items = await context_result
+                        else:
+                            context_items = context_result
+                    if request_type == RequestType.RESPONSE and context_items:
+                        # 图片解码、缩放及切图在线程池执行，避免阻塞 Bot 或 WebUI 事件循环。
+                        context_items = await asyncio.to_thread(
+                            normalize_context_images,
+                            context_items,
+                            max_images=model_info.max_images,
+                            max_side=model_info.image_max_side,
+                            min_side=model_info.image_min_side,
+                        )
+                    request = self._build_client_request(
+                        request_type=request_type,
+                        model_info=model_info,
+                        context_items=context_items,
+                        tool_options=tool_options,
+                        response_format=response_format,
+                        interrupt_flag=interrupt_flag,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        embedding_input=embedding_input,
+                        image_bytes=image_bytes,
+                        image_mime_type=image_mime_type,
+                        image_preprocess_version=image_preprocess_version,
+                        audio_base64=audio_base64,
+                        trace_context=trace_context,
                     )
-                request = self._build_client_request(
-                    request_type=request_type,
-                    model_info=model_info,
-                    context_items=context_items,
-                    tool_options=tool_options,
-                    response_format=response_format,
-                    interrupt_flag=interrupt_flag,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    embedding_input=embedding_input,
-                    image_bytes=image_bytes,
-                    image_mime_type=image_mime_type,
-                    image_preprocess_version=image_preprocess_version,
-                    audio_base64=audio_base64,
-                    trace_context=trace_context,
-                )
-                if self.request_type.startswith("maisaka."):
-                    logger.debug(
-                        f"LLMOrchestrator[{self.request_type}] 正在向模型 model={model_info.name} 发送请求 "
-                        f"(tool_options={len(tool_options or [])})"
+                    if self._should_verbose_log_request():
+                        logger.debug(
+                            f"LLMOrchestrator[{self.request_type}] 正在向模型 model={selected_model_name} 发送请求 "
+                            f"(tool_options={len(tool_options or [])})"
+                        )
+                    response = await self._attempt_request_on_model_with_timeout(
+                        api_provider,
+                        client,
+                        request,
+                        selected_model_name,
                     )
-                response = await self._attempt_request_on_model_with_timeout(
-                    api_provider,
-                    client,
-                    request,
-                    model_info.name,
-                )
-                if self.request_type.startswith("maisaka."):
-                    logger.debug(f"LLMOrchestrator[{self.request_type}] 模型 model={model_info.name} 已返回 API 响应")
-                self._adjust_model_usage(model_info.name, usage_penalty_delta=-1)
-                return LLMExecutionResult(api_response=response, model_info=model_info)
+                    if self._should_verbose_log_request():
+                        logger.debug(
+                            f"LLMOrchestrator[{self.request_type}] 模型 model={selected_model_name} 已返回 API 响应"
+                        )
+                    return LLMExecutionResult(api_response=response, model_info=model_info)
 
             except (OperationAbortedError, asyncio.CancelledError) as e:
-                self._adjust_model_usage(model_info.name, usage_penalty_delta=-1)
-                if self.request_type.startswith("maisaka."):
+                if self._should_verbose_log_request():
                     logger.debug(
-                        f"LLMOrchestrator[{self.request_type}] 模型 model={model_info.name} 的请求已被外部信号中断"
+                        f"LLMOrchestrator[{self.request_type}] 模型 model={selected_model_name} 的请求已被外部信号中断"
                     )
                 raise e
 
             except ModelAttemptFailed as e:
                 last_exception = e.original_exception or e
-                logger.warning(f"模型 '{model_info.name}' 尝试失败，切换到下一个模型。原因: {e}")
-                self._adjust_model_usage(model_info.name, penalty_delta=1, usage_penalty_delta=-1)
-                failed_models_this_request.add(model_info.name)
+                logger.warning(f"模型 '{selected_model_name}' 尝试失败，切换到下一个模型。原因: {e}")
+                penalty_delta = 1
+                failed_models_this_request.add(selected_model_name)
                 if model_index < max_attempts - 1:
                     await asyncio.to_thread(update_failed_request_attempt, last_exception, status="switching_model")
+            finally:
+                self._adjust_model_usage(
+                    selected_model_name,
+                    penalty_delta=penalty_delta,
+                    usage_penalty_delta=-1,
+                )
 
         logger.error(f"所有 {max_attempts} 个模型均尝试失败。")
         if last_exception:

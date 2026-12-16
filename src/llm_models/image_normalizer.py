@@ -30,11 +30,14 @@ MODEL_IMAGE_SPLIT_RATIO = 3
 MODEL_IMAGE_OVERLAP = 24
 MODEL_IMAGE_MAX_SEGMENTS = 16
 _IMAGE_HEADER_B64_CHARS = 512
+_IMAGE_DIGEST_CHUNK_CHARS = 65536
 _IMAGE_PART_CACHE_MAX = 128
+_IMAGE_PART_CACHE_MAX_BYTES = 32 * 1024 * 1024
 _IMAGE_OMITTED_TEXT = "[图片因模型数量限制已省略]"
 _PASSTHROUGH_FORMATS = {"jpeg", "png", "webp"}
 _ImageCacheKey = Tuple[str, str, int, int]
-_image_part_cache: "OrderedDict[_ImageCacheKey, Tuple[ContextImagePart, ...]]" = OrderedDict()
+_image_part_cache: "OrderedDict[_ImageCacheKey, Tuple[int, Tuple[ContextImagePart, ...]]]" = OrderedDict()
+_image_part_cache_bytes = 0
 _image_part_cache_lock = Lock()
 logger = get_logger("model_image_normalizer")
 
@@ -48,7 +51,13 @@ def _resize_image(image: Image.Image, scale: float) -> Image.Image:
 
 
 def _fast_digest(image_base64: str) -> str:
-    return hashlib.blake2b(image_base64.encode("utf-8"), digest_size=16).hexdigest()
+    hasher = hashlib.blake2b(digest_size=16)
+    if len(image_base64) <= _IMAGE_DIGEST_CHUNK_CHARS:
+        hasher.update(image_base64.encode("utf-8"))
+    else:
+        for offset in range(0, len(image_base64), _IMAGE_DIGEST_CHUNK_CHARS):
+            hasher.update(image_base64[offset : offset + _IMAGE_DIGEST_CHUNK_CHARS].encode("utf-8"))
+    return hasher.hexdigest()
 
 
 def _cache_get(key: _ImageCacheKey) -> List[ContextImagePart] | None:
@@ -57,15 +66,23 @@ def _cache_get(key: _ImageCacheKey) -> List[ContextImagePart] | None:
         if cached is None:
             return None
         _image_part_cache.move_to_end(key)
-        return list(cached)
+        return list(cached[1])
 
 
 def _cache_put(key: _ImageCacheKey, parts: List[ContextImagePart]) -> List[ContextImagePart]:
+    entry_bytes = sum(len(item.image_base64) for item in parts)
+    if entry_bytes > _IMAGE_PART_CACHE_MAX_BYTES:
+        return parts
     with _image_part_cache_lock:
-        _image_part_cache[key] = tuple(parts)
-        _image_part_cache.move_to_end(key)
-        while len(_image_part_cache) > _IMAGE_PART_CACHE_MAX:
-            _image_part_cache.popitem(last=False)
+        global _image_part_cache_bytes
+        previous = _image_part_cache.pop(key, None)
+        if previous is not None:
+            _image_part_cache_bytes -= previous[0]
+        _image_part_cache[key] = (entry_bytes, tuple(parts))
+        _image_part_cache_bytes += entry_bytes
+        while len(_image_part_cache) > _IMAGE_PART_CACHE_MAX or _image_part_cache_bytes > _IMAGE_PART_CACHE_MAX_BYTES:
+            _, (evicted_bytes, _) = _image_part_cache.popitem(last=False)
+            _image_part_cache_bytes -= evicted_bytes
     return parts
 
 
@@ -203,21 +220,21 @@ def normalize_image_part(
 
     超限动图使用首帧，PNG 等图片保留透明通道。尺寸合规的图片保持原始数据。
     """
+    header = _peek_image_header(part.image_base64)
+    if header is not None and header[0] in _PASSTHROUGH_FORMATS and _within_limits(header[1], header[2], max_side, min_side):
+        return [_passthrough_part(part, header[0])]
+
     cache_key = (_fast_digest(part.image_base64), part.normalized_image_format, max_side, min_side)
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
-
-    header = _peek_image_header(part.image_base64)
-    if header is not None and header[0] in _PASSTHROUGH_FORMATS and _within_limits(header[1], header[2], max_side, min_side):
-        return _cache_put(cache_key, [_passthrough_part(part, header[0])])
 
     try:
         image_bytes = base64.b64decode(part.image_base64, validate=True)
         image = Image.open(BytesIO(image_bytes))
     except (binascii.Error, ValueError, UnidentifiedImageError, OSError):
         # 无效图片仍交给原有客户端校验逻辑处理，尺寸处理不改变其既有行为。
-        return _cache_put(cache_key, [part])
+        return [part]
 
     with image:
         detected = (image.format or "").upper()
@@ -229,7 +246,7 @@ def normalize_image_part(
                 return _cache_put(cache_key, [_png_part_from_frame(frame)])
 
         if detected in {"JPEG", "PNG", "WEBP"} and _within_limits(long_side, short_side, max_side, min_side):
-            return _cache_put(cache_key, [_passthrough_part(part, detected.lower())])
+            return [_passthrough_part(part, detected.lower())]
 
         image.seek(0)
         frame = image.copy()

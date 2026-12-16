@@ -21,7 +21,6 @@ class ContextProtocolMode(str, Enum):
 
     REQUEST_CONTEXT = "request_context"
     MODEL_OUTPUT = "model_output"
-    HISTORY = "history"
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,65 +178,9 @@ def validate_context_items(
         raise ValueError(f"Context Items 存在未回答 function call: {list(report.unanswered_call_ids)}")
 
 
-def prune_context_items_for_history(
-    items: Sequence[ContextItem],
-    *,
-    pending_call_ids: Iterable[str] = (),
-) -> tuple[Tuple[ContextItem, ...], ContextRelationReport]:
-    """按 HISTORY 规则删除非法完整 turn，并严格校验保留结果。"""
-
-    pending_calls = tuple(pending_call_ids)
-    report = analyze_context_item_relations(items, pending_call_ids=pending_calls)
-    invalid_turn_ids = set(report.invalid_turn_ids)
-    retained_items = tuple(
-        item for item in items if item.meta.logical_turn_id not in invalid_turn_ids
-    )
-    validate_context_items(
-        retained_items,
-        ContextProtocolMode.HISTORY,
-        pending_call_ids=pending_calls,
-    )
-    return retained_items, report
-
-
-def select_context_items_with_protocol_closure(
-    items: Sequence[ContextItem],
-    selected_item_ids: Iterable[str],
-    *,
-    pending_call_ids: Iterable[str] = (),
-) -> Tuple[ContextItem, ...]:
-    """扩展所选工具 turn，并从历史选择结果删除非法 turn。"""
-
-    selected = set(selected_item_ids)
-    known_ids = {item.meta.item_id for item in items}
-    unknown_ids = selected - known_ids
-    if unknown_ids:
-        raise KeyError(f"未知 Context Item: {sorted(unknown_ids)}")
-
-    tool_turn_ids = {
-        item.meta.logical_turn_id
-        for item in items
-        if isinstance(item, (FunctionCallItem, FunctionCallOutputItem)) and item.meta.logical_turn_id
-    }
-    for turn_id in tool_turn_ids:
-        turn_item_ids = {item.meta.item_id for item in items if item.meta.logical_turn_id == turn_id}
-        if selected & turn_item_ids:
-            selected.update(turn_item_ids)
-
-    report = analyze_context_item_relations(items, pending_call_ids=pending_call_ids)
-    invalid_turn_ids = set(report.invalid_turn_ids)
-    return tuple(
-        item
-        for item in items
-        if item.meta.item_id in selected and item.meta.logical_turn_id not in invalid_turn_ids
-    )
-
-
 __all__ = [
     "ContextProtocolMode",
     "ContextRelationReport",
     "analyze_context_item_relations",
-    "prune_context_items_for_history",
-    "select_context_items_with_protocol_closure",
     "validate_context_items",
 ]
