@@ -9,9 +9,11 @@
 """
 
 from contextlib import AsyncExitStack
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -20,6 +22,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Set,
@@ -120,13 +123,7 @@ class PluginRuntimeManager(
         self._owns_plugin_file_watcher: bool = False
         self._plugin_source_watcher_subscription_id: Optional[str] = None
         self._plugin_config_watcher_subscriptions: Dict[str, Tuple[Path, str]] = {}
-        self._plugin_path_cache: Dict[str, Path] = {}
-        self._manifest_validator: ManifestValidator = ManifestValidator(
-            validate_python_package_dependencies=False,
-            log_errors=False,
-            log_compat_warnings=False,
-            force_plugin_compatibility=is_force_plugin_compatibility_enabled(),
-        )
+        self._plugin_path_cache: Mapping[str, Path] = MappingProxyType({})
         self._plugin_dependency_pipeline: PluginDependencyPipeline = PluginDependencyPipeline()
         self._blocked_plugin_reasons: Dict[str, str] = {}
         self._adapter_migration_errors: Dict[str, str] = {}
@@ -1028,7 +1025,7 @@ class PluginRuntimeManager(
             self._stop_pending = False
         finally:
             self._offline_adapter_plugin_ids.clear()
-            self._plugin_path_cache.clear()
+            self._plugin_path_cache = MappingProxyType({})
             self._notify_status_changed()
 
     async def _stop_plugin_updates(self) -> None:
@@ -1853,10 +1850,20 @@ class PluginRuntimeManager(
         self._plugin_source_watcher_subscription_id = subscription_id
         await self._refresh_plugin_config_watch_subscriptions()
 
+    @staticmethod
+    def _create_manifest_validator() -> ManifestValidator:
+        """按次构建 Manifest 校验器并动态读取兼容策略，避免跨线程共享可变 errors/warnings。"""
+        return ManifestValidator(
+            validate_python_package_dependencies=False,
+            log_errors=False,
+            log_compat_warnings=False,
+            force_plugin_compatibility=is_force_plugin_compatibility_enabled(),
+        )
+
     async def _stop_plugin_file_watcher(self) -> None:
         """停止插件文件监视器，并清理所有已注册订阅。"""
         if self._plugin_file_watcher is None:
-            self._plugin_path_cache.clear()
+            self._plugin_path_cache = MappingProxyType({})
             self._owns_plugin_file_watcher = False
             return
         for _plugin_id, (_config_path, subscription_id) in list(self._plugin_config_watcher_subscriptions.items()):
@@ -1869,7 +1876,7 @@ class PluginRuntimeManager(
             await self._plugin_file_watcher.stop()
         self._plugin_file_watcher = None
         self._owns_plugin_file_watcher = False
-        self._plugin_path_cache.clear()
+        self._plugin_path_cache = MappingProxyType({})
 
     def _iter_plugin_dirs(self) -> Iterable[Path]:
         """两个 Runner 共用第三方插件根目录，按注册顺序只扫描一次。"""
@@ -1902,7 +1909,7 @@ class PluginRuntimeManager(
         Returns:
             Optional[str]: 解析成功时返回插件 ID，否则返回 ``None``。
         """
-        return self._manifest_validator.read_plugin_id_from_plugin_path(plugin_path)
+        return self._create_manifest_validator().read_plugin_id_from_plugin_path(plugin_path)
 
     def _iter_discovered_plugin_paths(self, plugin_dirs: Iterable[Path]) -> Iterable[Tuple[str, Path]]:
         """迭代目录中可解析到的插件 ID 与实际目录路径。
@@ -1918,7 +1925,7 @@ class PluginRuntimeManager(
                 yield plugin_id, plugin_path
 
     def _get_plugin_path_for_supervisor(
-        self, supervisor: "PluginSupervisor", plugin_id: str, path_cache: Optional[Dict[str, Path]] = None,
+        self, supervisor: "PluginSupervisor", plugin_id: str, path_cache: Optional[Mapping[str, Path]] = None,
     ) -> Optional[Path]:
         """为指定 Supervisor 定位某个插件的实际目录。
 
@@ -1948,7 +1955,7 @@ class PluginRuntimeManager(
                 continue
             if not self._supervisor_accepts_plugin_path(supervisor, plugin_path):
                 continue
-            cache[plugin_id] = plugin_path
+            self._plugin_path_cache = MappingProxyType({**self._plugin_path_cache, plugin_id: plugin_path})
             return plugin_path
 
         return None
@@ -1966,7 +1973,7 @@ class PluginRuntimeManager(
         ):
             return True
 
-        manifest = self._manifest_validator.load_from_plugin_path(resolved_plugin_path, require_entrypoint=True)
+        manifest = self._create_manifest_validator().load_from_plugin_path(resolved_plugin_path, require_entrypoint=True)
         if manifest is None:
             return False
 
@@ -1991,7 +1998,7 @@ class PluginRuntimeManager(
         # 避免插件重载/注销时改变正在遍历的字典。
         plugin_dirs = list(self._iter_plugin_dirs())
         registered_plugin_ids = [(supervisor, supervisor.get_loaded_plugin_ids()) for supervisor in self.supervisors]
-        path_cache = self._plugin_path_cache.copy()
+        path_cache = dict(self._plugin_path_cache)
         catalog_entries = self._plugin_catalog.entries_for_roots(plugin_dirs)
 
         def scan_paths() -> Tuple[Dict[str, Path], Dict[str, Path]]:
@@ -1999,7 +2006,8 @@ class PluginRuntimeManager(
             configs = {plugin_id: self._resolve_plugin_config_path(plugin_id, path) for plugin_id, path in paths.items()}
             return paths, configs
 
-        self._plugin_path_cache, desired_config_paths = await asyncio.to_thread(scan_paths)
+        new_path_cache, desired_config_paths = await asyncio.to_thread(scan_paths)
+        self._plugin_path_cache = MappingProxyType(new_path_cache)
 
         for plugin_id, (_old_path, subscription_id) in list(self._plugin_config_watcher_subscriptions.items()):
             if desired_config_paths.get(plugin_id) == self._plugin_config_watcher_subscriptions[plugin_id][0]:
@@ -2150,6 +2158,15 @@ class PluginRuntimeManager(
         """判断某个文件路径是否落在指定插件根目录内。"""
         plugin_root = plugin_dir.resolve()
         return path == plugin_root or path.is_relative_to(plugin_root)
+
+    def get_cached_plugin_config(self, plugin_id: str) -> Optional[Dict[str, Any]]:
+        """优先读取主程序持有的纯内存插件配置快照，避免热路径同步扫盘。"""
+        if (applied := self._applied_plugin_configs.get(plugin_id)) is not None:
+            return deepcopy(applied)
+        catalog_entry = self._plugin_catalog.get_entry_by_plugin_id(plugin_id)
+        if catalog_entry is not None and catalog_entry.config is not None:
+            return deepcopy(dict(catalog_entry.config))
+        return None
 
     def _load_plugin_config_for_supervisor(self, supervisor: Any, plugin_id: str) -> Dict[str, Any]:
         """从给定插件目录集合中读取目标插件的配置内容。"""

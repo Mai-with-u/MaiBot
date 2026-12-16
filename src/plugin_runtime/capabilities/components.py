@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
@@ -34,6 +35,12 @@ class RuntimeComponentCapabilityMixin:
 
         @staticmethod
         def _resolve_plugin_config_path(plugin_id: str, plugin_path: Path) -> Path: ...
+
+        async def apply_plugin_config(
+            self,
+            plugin_id: str,
+            write_config: Optional[Callable[[], Awaitable[None]]] = None,
+        ) -> str: ...
 
         async def load_plugin_globally(self, plugin_id: str, reason: str = "manual") -> bool: ...
 
@@ -439,7 +446,7 @@ class RuntimeComponentCapabilityMixin:
     async def update_plugin_config_value(
         self, target_plugin_id: str, key: str, value: Any
     ) -> Dict[str, Any]:
-        """更新插件配置项并通知插件运行时。供本体命令在权限校验后调用。"""
+        """更新插件配置项并委托 apply_plugin_config 串行落盘与热更新。供本体命令在权限校验后调用。"""
         target_plugin_id = target_plugin_id.strip()
         key = key.strip()
         if not target_plugin_id or not key:
@@ -456,31 +463,36 @@ class RuntimeComponentCapabilityMixin:
             return {"success": False, "error": f"未找到插件目录: {target_plugin_id}"}
 
         config_path = self._resolve_plugin_config_path(target_plugin_id, plugin_path)
-        config_data = await asyncio.to_thread(self._load_component_plugin_config, config_path)
-        try:
+
+        async def _write_updated_config() -> None:
+            config_data = await asyncio.to_thread(self._load_component_plugin_config, config_path)
             self._set_nested_plugin_config_value(config_data, key, value)
             validated_config = await self.validate_plugin_config(target_plugin_id, config_data)
             if isinstance(validated_config, dict):
                 config_data = validated_config
+            try:
+                await asyncio.to_thread(config_path.parent.mkdir, parents=True, exist_ok=True)
+                await asyncio.to_thread(save_toml_with_format, config_data, str(config_path))
+            except Exception as exc:
+                logger.error(f"插件 {target_plugin_id} 配置写入失败: {exc}", exc_info=True)
+                raise RuntimeError(f"配置写入失败: {exc}") from exc
+
+        try:
+            apply_status = await self.apply_plugin_config(target_plugin_id, write_config=_write_updated_config)
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
         except Exception as exc:
             logger.error(f"插件 {target_plugin_id} 配置更新失败: {exc}", exc_info=True)
             return {"success": False, "error": str(exc)}
 
-        try:
-            await asyncio.to_thread(config_path.parent.mkdir, parents=True, exist_ok=True)
-            await asyncio.to_thread(save_toml_with_format, config_data, str(config_path))
-        except Exception as exc:
-            logger.error(f"插件 {target_plugin_id} 配置写入失败: {exc}", exc_info=True)
-            return {"success": False, "error": f"配置写入失败: {exc}"}
+        if apply_status == "config_error":
+            return {"success": False, "error": "插件配置校验失败，未能成功应用"}
 
-        delivered = await self.notify_plugin_config_updated(target_plugin_id, config_data=config_data)
         return {
             "success": True,
             "plugin_name": target_plugin_id,
             "key": key,
-            "hot_updated": delivered,
+            "hot_updated": apply_status == "success",
         }
 
     @staticmethod

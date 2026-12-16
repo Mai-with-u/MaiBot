@@ -94,6 +94,7 @@ from .builtin_tool_blocks import (
     SetBuiltinToolBlockRequest,
 )
 from .capability_service import CapabilityService
+from .circuit_breaker import get_plugin_circuit_breaker
 from .component_registry import ComponentRegistry
 from .event_dispatcher import EventDispatcher
 from .hook_spec_registry import HookSpecRegistry
@@ -220,6 +221,7 @@ class PluginRunnerSupervisor:
         # 注册早于 on_load 完成；只在 Runner 确认加载成功后才开始累计使用时长。
         self._usage_loaded_plugin_ids: Set[str] = set()
         self._message_gateway_states: Dict[str, Dict[str, _MessageGatewayRuntimeState]] = {}
+        self._gateway_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
         self.runtime_status_badges = RuntimeStatusBadges(self._notify_status_changed)
         self._external_available_plugins: Dict[str, str] = {}
         self._blocked_plugin_reasons: Dict[str, str] = {}
@@ -553,6 +555,7 @@ class PluginRunnerSupervisor:
         unloaded_set = set(unloaded_plugins)
         for plugin_id in unloaded_set:
             self.runtime_status_badges.remove(plugin_id)
+        get_plugin_circuit_breaker().reset_plugins(unloaded_set)
         self._usage_loaded_plugin_ids.difference_update(unloaded_set)
         self._plugin_recovery_targets.difference_update(unloaded_set)
         self._runner_load_result = RunnerReadyPayload(
@@ -1215,7 +1218,7 @@ class PluginRunnerSupervisor:
         return envelope.make_response(payload={"accepted": True, "plugin_id": payload.plugin_id})
 
     async def _handle_register_plugin(self, envelope: Envelope) -> Envelope:
-        """处理插件组件注册请求。
+        """处理插件组件注册请求（全量预校验后清理旧网关驱动，再无 await 原子提交）。
 
         Args:
             envelope: RPC 请求信封。
@@ -1229,9 +1232,6 @@ class PluginRunnerSupervisor:
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
 
         granted_capabilities = self._build_granted_capabilities(payload)
-        if granted_capabilities:
-            self._authorization.register_plugin(payload.plugin_id, granted_capabilities)
-
         runtime_components, api_components = self._split_component_declarations(payload.components)
         if payload.webui is not None:
             # WebUI 只能绑定本次注册中明确存在的静态 API，不能借短名解析到其它插件。
@@ -1247,9 +1247,12 @@ class PluginRunnerSupervisor:
                             ErrorCode.E_BAD_PAYLOAD.value,
                             f"WebUI 页面 {page.id} 引用了未注册的静态 API: {binding.api}@{binding.version}",
                         )
+
         should_sync_llm_providers = bool(payload.llm_providers) or payload.plugin_id in self._registered_plugins
+        prepared_provider_registrations: List[Any] = []
         if should_sync_llm_providers:
-            from src.llm_models.model_client.base_client import client_registry
+            from src.llm_models.model_client.base_client import ClientProviderRegistration, client_registry
+            from src.llm_models.model_client.plugin_client import PluginLLMClient
 
             try:
                 client_registry.validate_plugin_provider_replacement(
@@ -1266,12 +1269,30 @@ class PluginRunnerSupervisor:
                         "llm_provider_count": len(payload.llm_providers),
                     },
                 )
+            prepared_provider_registrations = [
+                ClientProviderRegistration(
+                    client_type=provider.client_type,
+                    factory=partial(
+                        PluginLLMClient,
+                        supervisor=self,
+                        plugin_id=payload.plugin_id,
+                        client_type=provider.client_type,
+                        formats=provider.formats,
+                    ),
+                    owner_plugin_id=payload.plugin_id,
+                    version=provider.version,
+                    description=provider.description or provider.name,
+                    formats=provider.formats,
+                )
+                for provider in payload.llm_providers
+            ]
 
         try:
-            registered_count = self._component_registry.register_plugin_components(
+            prepared_components = self._component_registry.prepare_plugin_components(
                 payload.plugin_id,
                 runtime_components,
             )
+            prepared_apis = self._api_registry.prepare_plugin_apis(payload.plugin_id, api_components)
         except Exception as exc:
             self._logger.error(f"插件 {payload.plugin_id} 组件注册失败: {exc}")
             return envelope.make_error_response(
@@ -1283,35 +1304,47 @@ class PluginRunnerSupervisor:
                 },
             )
 
-        self._api_registry.remove_apis_by_plugin(payload.plugin_id)
-        registered_api_count = self._api_registry.register_plugin_apis(payload.plugin_id, api_components)
+        was_running = self._running
         await self._unregister_all_message_gateway_drivers_for_plugin(payload.plugin_id)
-        if should_sync_llm_providers:
-            from src.llm_models.model_client.base_client import ClientProviderRegistration, client_registry
-            from src.llm_models.model_client.plugin_client import PluginLLMClient
-
-            client_registry.replace_plugin_providers(
-                payload.plugin_id,
-                [
-                    ClientProviderRegistration(
-                        client_type=provider.client_type,
-                        factory=partial(
-                            PluginLLMClient,
-                            supervisor=self,
-                            plugin_id=payload.plugin_id,
-                            client_type=provider.client_type,
-                            formats=provider.formats,
-                        ),
-                        owner_plugin_id=payload.plugin_id,
-                        version=provider.version,
-                        description=provider.description or provider.name,
-                        formats=provider.formats,
-                    )
-                    for provider in payload.llm_providers
-                ],
+        if (was_running and not self._running) or self._stop_pending or is_shutdown_requested():
+            return envelope.make_error_response(
+                ErrorCode.E_SHUTTING_DOWN.value,
+                f"Supervisor 正在停止，拒绝完成插件 {payload.plugin_id} 注册",
             )
+
+        # 原子提交阶段：先校验提交全局 LLM Provider，再同步切换各宿主注册表，中间无任何 await
+        if bool(payload.llm_providers) or payload.plugin_id in self._registered_plugins:
+            from src.llm_models.model_client.base_client import client_registry
+
+            try:
+                client_registry.replace_plugin_providers(
+                    payload.plugin_id,
+                    prepared_provider_registrations,
+                )
+            except Exception as exc:
+                self._logger.error(f"插件 {payload.plugin_id} LLM Provider 提交失败: {exc}")
+                return envelope.make_error_response(
+                    ErrorCode.E_BAD_PAYLOAD.value,
+                    str(exc),
+                    details={
+                        "plugin_id": payload.plugin_id,
+                        "llm_provider_count": len(payload.llm_providers),
+                    },
+                )
+
+        if granted_capabilities:
+            self._authorization.register_plugin(payload.plugin_id, granted_capabilities)
+        else:
+            self._authorization.revoke_permission_token(payload.plugin_id)
+
+        registered_count = self._component_registry.commit_plugin_components(
+            payload.plugin_id,
+            prepared_components,
+        )
+        registered_api_count = self._api_registry.commit_plugin_apis(payload.plugin_id, prepared_apis)
         self._registered_plugins[payload.plugin_id] = payload
         self._message_gateway_states[payload.plugin_id] = {}
+        get_plugin_circuit_breaker().reset_plugin(payload.plugin_id)
         self._notify_status_changed()
 
         return envelope.make_response(
@@ -1353,9 +1386,11 @@ class PluginRunnerSupervisor:
         removed_registration = self._registered_plugins.pop(payload.plugin_id, None) is not None
         self._usage_loaded_plugin_ids.discard(payload.plugin_id)
         self._builtin_tool_blocks.remove_plugin(payload.plugin_id)
-        await self._unregister_all_message_gateway_drivers_for_plugin(payload.plugin_id)
         self._message_gateway_states.pop(payload.plugin_id, None)
         self.runtime_status_badges.remove(payload.plugin_id)
+        get_plugin_circuit_breaker().reset_plugin(payload.plugin_id)
+        await self._unregister_all_message_gateway_drivers_for_plugin(payload.plugin_id)
+        self._prune_gateway_locks(plugin_id=payload.plugin_id)
         self._notify_status_changed()
 
         return envelope.make_response(
@@ -1577,16 +1612,63 @@ class PluginRunnerSupervisor:
             else:
                 platform_io_manager.unregister_driver(driver_id)
 
+    def _get_gateway_lock(self, plugin_id: str, gateway_name: str) -> asyncio.Lock:
+        """获取按插件与网关名隔离的异步状态锁。"""
+        key = (plugin_id, gateway_name)
+        lock = self._gateway_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._gateway_locks[key] = lock
+        return lock
+
+    def _prune_gateway_locks(self, plugin_id: Optional[str] = None) -> None:
+        """清理不再处于锁定状态的网关锁，避免长期运行后积压键。"""
+        for key in list(self._gateway_locks.keys()):
+            if plugin_id is not None and key[0] != plugin_id:
+                continue
+            if not self._gateway_locks[key].locked():
+                self._gateway_locks.pop(key, None)
+
+    def _is_gateway_registration_current(
+        self,
+        plugin_id: str,
+        gateway_name: str,
+        expected_registration: Optional[RegisterPluginPayload],
+        expected_gateway_entry: Any,
+        was_running: bool,
+    ) -> bool:
+        """在异步恢复点后复核插件和网关注册身份是否仍然有效且未发生替换。"""
+        if (was_running and not self._running) or self._stop_pending or is_shutdown_requested():
+            return False
+        if self._registered_plugins.get(plugin_id) is not expected_registration:
+            return False
+        return self._resolve_message_gateway_entry(plugin_id, gateway_name) is expected_gateway_entry
+
     async def _unregister_all_message_gateway_drivers_for_plugin(self, plugin_id: str) -> None:
-        """注销指定插件的全部消息网关驱动。
+        """按网关锁串行注销指定插件关联的全部消息网关驱动。
 
         Args:
             plugin_id: 插件 ID。
         """
 
-        gateway_names = list(self._message_gateway_states.get(plugin_id, {}).keys())
-        for gateway_name in gateway_names:
-            await self._unregister_message_gateway_driver(plugin_id, gateway_name)
+        gateway_names: Set[str] = set(self._message_gateway_states.get(plugin_id, {}).keys())
+        gateway_names.update(
+            entry.name
+            for entry in self._component_registry.get_message_gateways(plugin_id=plugin_id, enabled_only=False)
+        )
+        gateway_names.update(
+            gateway_name for lock_plugin_id, gateway_name in list(self._gateway_locks.keys()) if lock_plugin_id == plugin_id
+        )
+        for gateway_name in sorted(gateway_names):
+            async with self._get_gateway_lock(plugin_id, gateway_name):
+                await self._unregister_message_gateway_driver(plugin_id, gateway_name)
+
+    async def _unregister_all_message_gateway_drivers(self) -> None:
+        """注销当前 Supervisor 已知全部插件的消息网关驱动。"""
+        plugin_ids: Set[str] = set(self._message_gateway_states.keys()) | set(self._registered_plugins.keys())
+        plugin_ids.update(plugin_id for plugin_id, _ in list(self._gateway_locks.keys()))
+        for plugin_id in sorted(plugin_ids):
+            await self._unregister_all_message_gateway_drivers_for_plugin(plugin_id)
 
     def _build_message_gateway_route_key(
         self,
@@ -1798,34 +1880,82 @@ class PluginRunnerSupervisor:
                 f"插件 {envelope.plugin_id} 未声明消息网关 {payload.gateway_name or '<auto>'}",
             )
 
+        gateway_lock = self._get_gateway_lock(envelope.plugin_id, gateway_entry.name)
         try:
-            if payload.ready:
-                protocol = payload.metadata.get("protocol")
-                if "protocol" in payload.metadata and not isinstance(protocol, str):
-                    raise ValueError("消息网关运行时 protocol 必须是字符串")
-                route_key = self._build_message_gateway_route_key(gateway_entry, payload)
-                if route_key.account_id:
-                    await asyncio.to_thread(
-                        record_adapter_account,
-                        AdapterAccountIdentity(
-                            platform=route_key.platform,
-                            account_id=route_key.account_id,
-                            adapter_id=self._build_message_gateway_driver_id(envelope.plugin_id, gateway_entry.name),
-                            plugin_id=envelope.plugin_id,
-                            gateway_name=gateway_entry.name,
-                        ),
-                        BOT_ACCOUNT_SOURCE_READY,
+            async with gateway_lock:
+                was_running = self._running
+                expected_registration = self._registered_plugins.get(envelope.plugin_id)
+                current_entry = self._resolve_message_gateway_entry(envelope.plugin_id, gateway_entry.name)
+                if current_entry is None:
+                    return envelope.make_error_response(
+                        ErrorCode.E_METHOD_NOT_ALLOWED.value,
+                        f"插件 {envelope.plugin_id} 未声明消息网关 {gateway_entry.name}",
                     )
-                await self._register_message_gateway_driver(
-                    envelope.plugin_id, gateway_entry, route_key, protocol=protocol
+
+                if payload.ready:
+                    protocol = payload.metadata.get("protocol")
+                    if "protocol" in payload.metadata and not isinstance(protocol, str):
+                        raise ValueError("消息网关运行时 protocol 必须是字符串")
+                    route_key = self._build_message_gateway_route_key(current_entry, payload)
+                    if route_key.account_id:
+                        await asyncio.to_thread(
+                            record_adapter_account,
+                            AdapterAccountIdentity(
+                                platform=route_key.platform,
+                                account_id=route_key.account_id,
+                                adapter_id=self._build_message_gateway_driver_id(
+                                    envelope.plugin_id, current_entry.name
+                                ),
+                                plugin_id=envelope.plugin_id,
+                                gateway_name=current_entry.name,
+                            ),
+                            BOT_ACCOUNT_SOURCE_READY,
+                        )
+                        if not self._is_gateway_registration_current(
+                            envelope.plugin_id,
+                            current_entry.name,
+                            expected_registration,
+                            current_entry,
+                            was_running,
+                        ):
+                            return envelope.make_error_response(
+                                ErrorCode.E_SHUTTING_DOWN.value,
+                                f"插件 {envelope.plugin_id} 消息网关 {current_entry.name} 注册状态已变更，放弃驱动挂载",
+                            )
+                    await self._register_message_gateway_driver(
+                        envelope.plugin_id, current_entry, route_key, protocol=protocol
+                    )
+                    if not self._is_gateway_registration_current(
+                        envelope.plugin_id,
+                        current_entry.name,
+                        expected_registration,
+                        current_entry,
+                        was_running,
+                    ):
+                        await self._unregister_message_gateway_driver(envelope.plugin_id, current_entry.name)
+                        return envelope.make_error_response(
+                            ErrorCode.E_SHUTTING_DOWN.value,
+                            f"插件 {envelope.plugin_id} 消息网关 {current_entry.name} 在挂接驱动期间已卸载，已回滚驱动",
+                        )
+                else:
+                    await self._unregister_message_gateway_driver(envelope.plugin_id, current_entry.name)
+                    if not self._is_gateway_registration_current(
+                        envelope.plugin_id,
+                        current_entry.name,
+                        expected_registration,
+                        current_entry,
+                        was_running,
+                    ):
+                        return envelope.make_error_response(
+                            ErrorCode.E_SHUTTING_DOWN.value,
+                            f"插件 {envelope.plugin_id} 消息网关 {current_entry.name} 注册状态已变更",
+                        )
+
+                runtime_state, route_key_dict = self._apply_message_gateway_state(
+                    plugin_id=envelope.plugin_id,
+                    gateway_entry=current_entry,
+                    payload=payload,
                 )
-            else:
-                await self._unregister_message_gateway_driver(envelope.plugin_id, gateway_entry.name)
-            runtime_state, route_key_dict = self._apply_message_gateway_state(
-                plugin_id=envelope.plugin_id,
-                gateway_entry=gateway_entry,
-                payload=payload,
-            )
         except Exception as exc:
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
 
@@ -2135,8 +2265,7 @@ class PluginRunnerSupervisor:
             finally:
                 self._stderr_drain_task = None
 
-        for plugin_id in list(self._message_gateway_states.keys()):
-            await self._unregister_all_message_gateway_drivers_for_plugin(plugin_id)
+        await self._unregister_all_message_gateway_drivers()
         self._clear_runner_state()
         self._runner_process = None
 
@@ -2331,7 +2460,15 @@ class PluginRunnerSupervisor:
             return False
 
         if self._restart_count >= self._max_restart_attempts:
-            self._logger.error(f"Runner 自动重启次数已达上限，停止重启。reason={reason}")
+            self._logger.error(f"Runner 自动重启次数已达上限，停止重启并清理状态。reason={reason}")
+            try:
+                await self._shutdown_runner(reason=f"restart_budget_exhausted:{reason}")
+            except Exception as exc:
+                self._logger.error(f"重启上限收尾关闭 Runner 失败: {exc}", exc_info=True)
+            await self._unregister_all_message_gateway_drivers()
+            self._clear_runner_state()
+            self._startup_failure_reason = f"Runner 自动重启次数已达上限: {reason}"
+            self._notify_status_changed()
             return False
 
         self._plugin_recovery_targets.update(
@@ -2341,7 +2478,16 @@ class PluginRunnerSupervisor:
         self._restart_count += 1
         self._logger.warning(f"准备重启 Runner，第 {self._restart_count} 次，reason={reason}")
 
-        await self._shutdown_runner(reason=reason)
+        try:
+            await self._shutdown_runner(reason=reason)
+        except Exception as exc:
+            await self._unregister_all_message_gateway_drivers()
+            self._clear_runner_state()
+            self._startup_failure_reason = f"{type(exc).__name__}: {exc}"
+            self._notify_status_changed()
+            self._logger.error(f"关闭旧 Runner 失败，终止本轮重启: {exc}", exc_info=True)
+            return False
+
         if not self._running or is_shutdown_requested():
             self._logger.info(f"关停流程已开始，取消 Runner 重启: reason={reason}")
             return False
@@ -2358,7 +2504,12 @@ class PluginRunnerSupervisor:
                 return False
             recovered = self._validate_plugin_recovery(payload)
         except Exception as exc:
-            await self._shutdown_runner(reason="restart_failed")
+            try:
+                await self._shutdown_runner(reason="restart_failed")
+            except Exception as shutdown_exc:
+                self._logger.error(f"Runner 重启失败后清理异常: {shutdown_exc}", exc_info=True)
+                await self._unregister_all_message_gateway_drivers()
+                self._clear_runner_state()
             self._startup_failure_reason = f"{type(exc).__name__}: {exc}"
             self._notify_status_changed()
             self._logger.error(f"Runner 重启失败: {exc}", exc_info=True)
@@ -2373,6 +2524,14 @@ class PluginRunnerSupervisor:
 
     def _clear_runner_state(self) -> None:
         """清理单轮 Runner 注册状态，保留尚未完成的插件恢复目标。"""
+        owned_plugin_ids: Set[str] = (
+            set(self._registered_plugins.keys())
+            | set(self._usage_loaded_plugin_ids)
+            | set(self._runner_load_result.loaded_plugins)
+            | set(self._runner_load_result.failed_plugins)
+            | set(self._message_gateway_states.keys())
+        )
+        get_plugin_circuit_breaker().reset_plugins(owned_plugin_ids)
         if any(registration.llm_providers for registration in self._registered_plugins.values()):
             from src.llm_models.model_client.base_client import client_registry
 
@@ -2386,6 +2545,7 @@ class PluginRunnerSupervisor:
         self._usage_loaded_plugin_ids.clear()
         self._builtin_tool_blocks.clear()
         self._message_gateway_states.clear()
+        self._prune_gateway_locks()
         self.runtime_status_badges.clear()
         self._runner_ready_events = asyncio.Event()
         self._runner_load_result = RunnerReadyPayload()

@@ -26,13 +26,21 @@ from src.common.data_models.message_component_data_model import (
 from src.common.database import database
 from src.common.database.database_model import BinaryData
 from src.common.utils.utils_file import FileUtils
-from src.plugin_runtime.host.circuit_breaker import CircuitBreaker
+from src.plugin_runtime.host.api_registry import APIRegistry
+from src.plugin_runtime.host.circuit_breaker import CircuitBreaker, get_plugin_circuit_breaker
 from src.plugin_runtime.host.component_registry import ComponentRegistry
 from src.plugin_runtime.host.event_dispatcher import EventDispatcher
 from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult, HookDispatcher
 from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.host.rpc_server import RPCServer
 from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
+from src.plugin_runtime.protocol.envelope import (
+    ComponentDeclaration,
+    Envelope,
+    MessageType,
+    RegisterPluginPayload,
+    UnregisterPluginPayload,
+)
 from src.plugin_runtime.transport.base import Connection, TransportServer
 from src.services import send_service
 
@@ -93,7 +101,6 @@ def test_cleared_image_binary_is_not_reread_from_disk(monkeypatch: pytest.Monkey
     payload = PluginMessageUtils._session_message_to_dict(
         message,
         include_binary_data=True,
-        reload_cleared_binary=False,
     )
 
     assert component.binary_data == b""
@@ -313,3 +320,320 @@ async def test_process_voice_component_clears_binary(tmp_path: Path, monkeypatch
         assert FileUtils.read_voice(expected_hash) == b"voice-bytes"
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_register_plugin_prevalidates_atomically_and_resets_circuit_breaker() -> None:
+    """插件注册预校验失败时不污染旧组件/API/授权，成功注册或注销后重置熔断状态。"""
+
+    supervisor = PluginRunnerSupervisor()
+    plugin_id = "demo.atomic"
+    breaker = get_plugin_circuit_breaker()
+    breaker.reset_plugin(plugin_id)
+    try:
+        valid_payload = RegisterPluginPayload(
+            plugin_id=plugin_id,
+            capabilities_required=["config.get_plugin"],
+            components=[
+                ComponentDeclaration(
+                    name="cmd", component_type="COMMAND", plugin_id=plugin_id, metadata={"command_pattern": "^/ping$"}
+                ),
+                ComponentDeclaration(name="api_v1", component_type="API", plugin_id=plugin_id, metadata={"version": "1"}),
+            ],
+        )
+        ok_resp = await supervisor._handle_register_plugin(
+            Envelope(
+                request_id=1,
+                message_type=MessageType.REQUEST,
+                method="plugin.register_components",
+                plugin_id=plugin_id,
+                payload=valid_payload.model_dump(),
+            )
+        )
+        assert ok_resp.error is None and ok_resp.payload["accepted"] is True
+
+        for _ in range(3):
+            permit = breaker.try_acquire(plugin_id, f"{plugin_id}.cmd", "hook:test")
+            breaker.record_failure(permit, "boom")
+        assert plugin_id in breaker.get_plugin_statuses()
+
+        # 构造一个含非法组件声明（重复 REPLY_EXTENSION）的二次注册包，验证预校验失败后旧组件、API 和授权保持不变。
+        invalid_payload = RegisterPluginPayload(
+            plugin_id=plugin_id,
+            capabilities_required=["send_text"],
+            components=[
+                ComponentDeclaration(name="rep", component_type="REPLY_EXTENSION", plugin_id=plugin_id, metadata={}),
+                ComponentDeclaration(name="rep", component_type="REPLY_EXTENSION", plugin_id=plugin_id, metadata={}),
+                ComponentDeclaration(name="api_v2", component_type="API", plugin_id=plugin_id, metadata={"version": "2"}),
+            ],
+        )
+        fail_resp = await supervisor._handle_register_plugin(
+            Envelope(
+                request_id=2,
+                message_type=MessageType.REQUEST,
+                method="plugin.register_components",
+                plugin_id=plugin_id,
+                payload=invalid_payload.model_dump(),
+            )
+        )
+        assert fail_resp.error is not None
+        assert supervisor.component_registry.get_component(f"{plugin_id}.cmd") is not None
+        assert supervisor.api_registry.get_api(plugin_id, "api_v1") is not None
+        assert supervisor.api_registry.get_api(plugin_id, "api_v2") is None
+        assert supervisor.authorization_manager.check_capability(plugin_id, "config.get_plugin")
+
+        # 再次合法注册及显式注销均会清理该插件熔断态。
+        ok_resp2 = await supervisor._handle_register_plugin(
+            Envelope(
+                request_id=3,
+                message_type=MessageType.REQUEST,
+                method="plugin.register_components",
+                plugin_id=plugin_id,
+                payload=valid_payload.model_dump(),
+            )
+        )
+        assert ok_resp2.error is None
+        assert plugin_id not in breaker.get_plugin_statuses()
+
+        for _ in range(3):
+            permit = breaker.try_acquire(plugin_id, f"{plugin_id}.cmd", "hook:test")
+            breaker.record_failure(permit, "boom")
+        assert plugin_id in breaker.get_plugin_statuses()
+        unreg_resp = await supervisor._handle_unregister_plugin(
+            Envelope(
+                request_id=4,
+                message_type=MessageType.REQUEST,
+                method="plugin.unregister",
+                plugin_id=plugin_id,
+                payload=UnregisterPluginPayload(plugin_id=plugin_id, reason="test").model_dump(),
+            )
+        )
+        assert unreg_resp.error is None
+        assert plugin_id not in breaker.get_plugin_statuses()
+    finally:
+        breaker.reset_plugin(plugin_id)
+
+
+@pytest.mark.asyncio
+async def test_update_message_gateway_state_rolls_back_driver_on_concurrent_unregister(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """消息网关挂载期间遭遇并发注销，await 返回后必须复核身份并立刻回滚驱动。"""
+
+    supervisor = PluginRunnerSupervisor()
+    plugin_id = "demo.gateway"
+    reg_payload = RegisterPluginPayload(
+        plugin_id=plugin_id,
+        plugin_type="adapter",
+        components=[
+            ComponentDeclaration(
+                name="gw",
+                component_type="MESSAGE_GATEWAY",
+                plugin_id=plugin_id,
+                metadata={"platform": "qq", "protocol": "onebot", "route_type": "duplex"},
+            )
+        ],
+    )
+    reg_resp = await supervisor._handle_register_plugin(
+        Envelope(
+            request_id=1,
+            message_type=MessageType.REQUEST,
+            method="plugin.register_components",
+            plugin_id=plugin_id,
+            payload=reg_payload.model_dump(),
+        )
+    )
+    assert reg_resp.error is None
+
+    in_register = asyncio.Event()
+    unregistered_drivers: list[tuple[str, str]] = []
+
+    async def fake_register_driver(*_args: object, **_kwargs: object) -> None:
+        in_register.set()
+        await asyncio.sleep(0.05)
+
+    async def fake_unregister_driver(pid: str, gateway_name: str) -> None:
+        unregistered_drivers.append((pid, gateway_name))
+
+    monkeypatch.setattr(supervisor, "_register_message_gateway_driver", fake_register_driver)
+    monkeypatch.setattr(supervisor, "_unregister_message_gateway_driver", fake_unregister_driver)
+
+    state_task = asyncio.create_task(
+        supervisor._handle_update_message_gateway_state(
+            Envelope(
+                request_id=2,
+                message_type=MessageType.REQUEST,
+                method="plugin.update_message_gateway_state",
+                plugin_id=plugin_id,
+                payload={"gateway_name": "gw", "ready": True, "platform": "qq"},
+            )
+        )
+    )
+    await asyncio.wait_for(in_register.wait(), timeout=2.0)
+
+    unreg_task = asyncio.create_task(
+        supervisor._handle_unregister_plugin(
+            Envelope(
+                request_id=3,
+                message_type=MessageType.REQUEST,
+                method="plugin.unregister",
+                plugin_id=plugin_id,
+                payload=UnregisterPluginPayload(plugin_id=plugin_id, reason="unload").model_dump(),
+            )
+        )
+    )
+    state_resp, unreg_resp = await asyncio.gather(state_task, unreg_task)
+    assert unreg_resp.error is None
+    assert state_resp.error is not None
+    assert (plugin_id, "gw") in unregistered_drivers
+    assert plugin_id not in supervisor._message_gateway_states
+
+
+def test_replace_plugin_dynamic_apis_skips_offlined_and_bounds_tombstones() -> None:
+    """重复替换动态 API 不得覆盖既有 offline_reason 或重复累加下线数，且墓碑受 LRU 上限裁剪。"""
+
+    registry = APIRegistry(max_offline_tombstones=2)
+    registry.replace_plugin_dynamic_apis(
+        "demo",
+        [
+            ComponentDeclaration(name="a", component_type="API", plugin_id="demo", metadata={}),
+            ComponentDeclaration(name="b", component_type="API", plugin_id="demo", metadata={}),
+            ComponentDeclaration(name="c", component_type="API", plugin_id="demo", metadata={}),
+        ],
+    )
+    _, offlined_first = registry.replace_plugin_dynamic_apis(
+        "demo",
+        [ComponentDeclaration(name="b", component_type="API", plugin_id="demo", metadata={})],
+        offline_reason="first-reason",
+    )
+    assert offlined_first == 2
+
+    # 再次刷新，已下线的 a/c 不应被重新计数或覆写原因。
+    _, offlined_second = registry.replace_plugin_dynamic_apis(
+        "demo",
+        [ComponentDeclaration(name="b", component_type="API", plugin_id="demo", metadata={})],
+        offline_reason="second-reason",
+    )
+    assert offlined_second == 0
+    offlined_a = registry.get_api("demo", "a", enabled_only=False)
+    assert offlined_a is not None
+    assert offlined_a.offline_reason == "first-reason"
+
+    # 再下线 b，触发 max_offline_tombstones=2 的 LRU 淘汰（最早下线的 a 被驱逐）。
+    _, offlined_third = registry.replace_plugin_dynamic_apis("demo", [], offline_reason="third-reason")
+    assert offlined_third == 1
+    assert registry.get_api("demo", "a", enabled_only=False) is None
+    assert len(registry.get_apis(plugin_id="demo", enabled_only=False)) == 2
+
+
+def test_loader_purges_pep420_namespace_subpackages_and_failed_imports(tmp_path: Path) -> None:
+    """purge_plugin_modules 须清理 PEP 420 命名空间子包，且失败导入必须彻底清理。"""
+    import sys
+    from src.plugin_runtime.runner.plugin_loader import PluginLoader
+
+    plugin_dir = tmp_path / "ns_plugin"
+    ns_dir = plugin_dir / "ns_pkg"
+    ns_dir.mkdir(parents=True)
+    (plugin_dir / "_manifest.json").write_text(
+        '{"manifest_version":2,"id":"demo.ns","name":"NS","version":"1.0.0",'
+        '"description":"ns","author":{"name":"MaiBot","url":"https://example.com"},'
+        '"license":"GPL-v3.0-or-later","urls":{"repository":"https://example.com/repo"},'
+        '"host_application":{"min_version":"1.0.0","max_version":"9.9.9"},'
+        '"sdk":{"min_version":"2.0.0","max_version":"9.9.9"},'
+        '"capabilities":[],"i18n":{"default_locale":"zh-CN","supported_locales":["zh-CN"]}}',
+        encoding="utf-8",
+    )
+    (plugin_dir / "plugin.py").write_text("from . import ns_pkg\nraise RuntimeError('import boom')\n", encoding="utf-8")
+
+    loader = PluginLoader(host_version="1.0.0")
+    candidates, _ = loader.discover_candidates([str(tmp_path)])
+    with pytest.raises(RuntimeError, match="import boom"):
+        loader.load_candidate("demo.ns", candidates["demo.ns"])
+
+    safe_name = loader._build_safe_module_name("demo.ns")
+    assert safe_name not in sys.modules
+    assert f"{safe_name}.ns_pkg" not in sys.modules
+
+
+@pytest.mark.asyncio
+async def test_runner_cold_inspect_acquires_lock_and_reload_recovers_on_load_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """冷加载配置检视持有生命周期锁且仅匹配目标插件；reload 时 load_candidate 异常不跳过回滚。"""
+    from src.plugin_runtime.runner.runner_main import PluginActivationStatus, PluginRunner
+
+    target_dir = tmp_path / "plug_a"
+    other_dir = tmp_path / "plug_b"
+    target_dir.mkdir()
+    other_dir.mkdir()
+    (target_dir / "_manifest.json").write_text(
+        '{"manifest_version":2,"id":"demo.a","name":"A","version":"1.0.0",'
+        '"description":"a","author":{"name":"MaiBot","url":"https://example.com"},'
+        '"license":"GPL-v3.0-or-later","urls":{"repository":"https://example.com/repo"},'
+        '"host_application":{"min_version":"1.0.0","max_version":"9.9.9"},'
+        '"sdk":{"min_version":"2.0.0","max_version":"9.9.9"},'
+        '"capabilities":[],"i18n":{"default_locale":"zh-CN","supported_locales":["zh-CN"]}}',
+        encoding="utf-8",
+    )
+    (target_dir / "plugin.py").write_text("def create_plugin():\n    return object()\n", encoding="utf-8")
+    (other_dir / "_manifest.json").write_text("invalid json", encoding="utf-8")
+    (other_dir / "plugin.py").write_text("", encoding="utf-8")
+
+    runner = PluginRunner("unused", "token", [str(tmp_path)])
+    await runner._lifecycle_lock.acquire()
+    task = asyncio.create_task(
+        runner._handle_inspect_plugin_config(
+            Envelope(
+                request_id=1,
+                message_type=MessageType.REQUEST,
+                method="plugin.inspect_config",
+                plugin_id="demo.a",
+                payload={"use_provided_config": True, "config_data": {}},
+            )
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    runner._lifecycle_lock.release()
+    resp = await asyncio.wait_for(task, timeout=2.0)
+    assert resp.error is None and resp.payload["success"] is True
+
+    # _reload_plugins_by_ids 遇 load_candidate 异常必须记入 failed_plugins 并执行回滚。
+    monkeypatch.setattr(runner._loader, "load_candidate", lambda *_args, **_kwargs: (_ for _ in ()).throw(SyntaxError("bad")))
+    result = await runner._reload_plugins_by_ids(["demo.a"], reason="test")
+    assert result.success is False
+    assert "SyntaxError" in result.failed_plugins["demo.a"]
+
+    # 未注册成功前不调用 on_unload；schema 方法异常不再被静默吞掉。
+    class _BrokenSchemaPlugin:
+        def get_webui_config_schema(self, **_kwargs: object) -> dict:
+            raise ValueError("schema broken")
+
+    unloaded_called = False
+
+    async def _fail_on_unload(_meta: object) -> None:
+        nonlocal unloaded_called
+        unloaded_called = True
+
+    monkeypatch.setattr(runner, "_invoke_plugin_on_unload", _fail_on_unload)
+    monkeypatch.setattr(runner, "_deactivate_plugin", AsyncMock())
+    monkeypatch.setattr(runner._loader, "purge_plugin_modules", lambda *_args: [])
+    candidate = runner._loader.discover_candidate_for_plugin([str(tmp_path)], "demo.a")[0]
+    assert candidate is not None
+    meta = SimpleNamespace(
+        plugin_id="demo.a",
+        plugin_dir=str(target_dir),
+        instance=_BrokenSchemaPlugin(),
+        manifest=candidate[1],
+        version="1.0.0",
+        load_error="",
+        config_error="",
+    )
+    with pytest.raises(ValueError, match="schema broken"):
+        runner._get_plugin_config_schema(meta)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(runner, "_bootstrap_plugin", AsyncMock(return_value=True))
+    monkeypatch.setattr(runner, "_register_plugin", AsyncMock(return_value=False))
+    status = await runner._activate_plugin(meta)  # type: ignore[arg-type]
+    assert status == PluginActivationStatus.FAILED
+    assert unloaded_called is False

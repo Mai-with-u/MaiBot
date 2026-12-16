@@ -10,7 +10,7 @@
 """
 
 from collections.abc import Mapping
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
@@ -469,7 +469,13 @@ class PluginRunner:
             if str(plugin_id or "").strip() and str(reason or "").strip()
         }
 
-        self._rpc_client: RPCClient = RPCClient(host_address, session_token)
+        self._shutting_down: bool = False
+        self._shutdown_event: asyncio.Event = asyncio.Event()
+        self._rpc_client: RPCClient = RPCClient(
+            host_address,
+            session_token,
+            disconnect_callback=self._wake_shutdown_waiter,
+        )
         self._loader: PluginLoader = PluginLoader(
             host_version=os.getenv(ENV_HOST_VERSION, ""),
             plugin_type_filter=plugin_type_filter,
@@ -480,11 +486,11 @@ class PluginRunner:
         )
         self._loader.set_blocked_plugin_reasons(self._blocked_plugin_reasons)
         self._start_time: float = time.monotonic()
-        self._shutting_down: bool = False
         self._lifecycle_lock: asyncio.Lock = asyncio.Lock()
         self._config_widget_locks: Dict[str, asyncio.Lock] = {}
         self._desktop_pet_button_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
         self._inflight_rpcs: Dict[int, InFlightRPC] = {}
+        self._debug_tasks: Set[asyncio.Task[None]] = set()
         self._plugin_tasks = PluginTaskRegistry()
 
         # IPC 日志 Handler：握手成功后安装，将所有 stdlib logging 转发到 Host
@@ -538,13 +544,29 @@ class PluginRunner:
         logger.debug("Runner 开始关停")
         await self._uninstall_log_handler()
         await self._rpc_client.disconnect()
+        pending_debug_tasks = [task for task in tuple(self._debug_tasks) if not task.done()]
+        if pending_debug_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*pending_debug_tasks, return_exceptions=True)
         logger.debug("Runner 已退出")
+
+    def _wake_shutdown_waiter(self) -> None:
+        """唤醒关停等待协程。"""
+        self._shutdown_event.set()
+
+    def _request_shutdown(self) -> None:
+        """标记 Runner 进入关停态并唤醒等待循环。"""
+        self._shutting_down = True
+        self._shutdown_event.set()
 
     async def _wait_for_shutdown(self) -> None:
         """维持 Runner 生命周期，直到宿主关停、连接断开或进程任务取消。"""
         with contextlib.suppress(asyncio.CancelledError):
             while not self._shutting_down and self._rpc_client.is_connected:
-                await asyncio.sleep(1.0)
+                self._shutdown_event.clear()
+                if self._shutting_down or not self._rpc_client.is_connected:
+                    break
+                await self._shutdown_event.wait()
 
     async def _initialize_plugins(
         self, plugins: List[PluginMeta], *, max_concurrency: int = _PLUGIN_STARTUP_CONCURRENCY,
@@ -781,7 +803,13 @@ class PluginRunner:
             return
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(self._write_debug_event(event, payload))
+            task = loop.create_task(
+                self._write_debug_event(event, payload),
+                context=Context(),
+                name="PluginRunner.debug_event",
+            )
+            self._debug_tasks.add(task)
+            task.add_done_callback(self._debug_tasks.discard)
         except RuntimeError:
             self._write_debug_event_sync(event, payload)
 
@@ -1209,15 +1237,7 @@ class PluginRunner:
             Tuple[Optional[PluginCandidate], Optional[str]]: 候选插件与错误信息。
         """
 
-        candidates, duplicate_candidates = self._loader.discover_candidates(self._plugin_dirs)
-        if plugin_id in duplicate_candidates:
-            conflict_paths = ", ".join(str(path) for path in duplicate_candidates[plugin_id])
-            return None, f"检测到重复插件 ID: {conflict_paths}"
-
-        candidate = candidates.get(plugin_id)
-        if candidate is None:
-            return None, f"未找到插件: {plugin_id}"
-        return candidate, None
+        return self._loader.discover_candidate_for_plugin(self._plugin_dirs, plugin_id)
 
     def _resolve_plugin_meta_for_config_request(
         self,
@@ -1521,11 +1541,7 @@ class PluginRunner:
 
         if not hasattr(instance, "get_default_config"):
             return {}
-        try:
-            default_config = cast(_ConfigAwarePlugin, instance).get_default_config()
-        except Exception as exc:
-            logger.warning(f"读取插件默认配置失败: {exc}")
-            return {}
+        default_config = cast(_ConfigAwarePlugin, instance).get_default_config()
         return default_config if isinstance(default_config, dict) else {}
 
     @staticmethod
@@ -1542,17 +1558,13 @@ class PluginRunner:
         instance = meta.instance
         if not hasattr(instance, "get_webui_config_schema"):
             return {}
-        try:
-            schema = cast(_ConfigAwarePlugin, instance).get_webui_config_schema(
-                plugin_id=meta.plugin_id,
-                plugin_name=meta.manifest.name,
-                plugin_version=meta.version,
-                plugin_description=meta.manifest.description,
-                plugin_author=meta.manifest.author.name,
-            )
-        except Exception as exc:
-            logger.warning(f"构造插件配置 Schema 失败: {exc}")
-            return {}
+        schema = cast(_ConfigAwarePlugin, instance).get_webui_config_schema(
+            plugin_id=meta.plugin_id,
+            plugin_name=meta.manifest.name,
+            plugin_version=meta.version,
+            plugin_description=meta.manifest.description,
+            plugin_author=meta.manifest.author.name,
+        )
         return schema if isinstance(schema, dict) else {}
 
     def _release_desktop_pet_button_locks(
@@ -1700,12 +1712,17 @@ class PluginRunner:
         """初始化失败后的停止错误归属当前插件，保留实例供后续清理，不中断其他插件启动。"""
         try:
             await self._stop_plugin_tasks(meta.plugin_id)
-            await self._invoke_plugin_on_unload(meta)
-            await self._plugin_tasks.cancel_and_wait(meta.plugin_id)
+            if registered:
+                await self._invoke_plugin_on_unload(meta)
+                await self._plugin_tasks.cancel_and_wait(meta.plugin_id)
         except Exception as exc:
             meta.load_error = f"{meta.load_error}；初始化失败后的清理未完成: {exc}"
-            self._loader.set_loaded_plugin(meta)
+            if registered:
+                self._loader.set_loaded_plugin(meta)
             logger.error(f"插件 {meta.plugin_id} {meta.load_error}", exc_info=True)
+            if not registered:
+                await self._deactivate_plugin(meta)
+                self._loader.purge_plugin_modules(meta.plugin_id, meta.plugin_dir)
             return
         if registered:
             await self._unregister_plugin(meta.plugin_id, reason="on_load_failed")
@@ -2032,7 +2049,12 @@ class PluginRunner:
             if candidate is None:
                 continue
 
-            meta = self._loader.load_candidate(load_plugin_id, candidate)
+            try:
+                meta = self._loader.load_candidate(load_plugin_id, candidate)
+            except Exception as exc:
+                logger.error(f"插件 {load_plugin_id} 模块重新加载失败: {exc}", exc_info=True)
+                failed_plugins[load_plugin_id] = f"{type(exc).__name__}: {exc}"
+                continue
             if meta is None:
                 failed_plugins[load_plugin_id] = "插件模块加载失败"
                 continue
@@ -2462,12 +2484,19 @@ class PluginRunner:
         # 与初始化、重载和卸载使用同一生命周期锁，不能清理到一半又注册新插件。
         async with self._lifecycle_lock:
             plugin_ids = list(self._loader.list_plugins())
+            unload_order = self._build_unload_order(set(plugin_ids))
             self._plugin_tasks.begin_stop(plugin_ids)
-            for plugin_id in plugin_ids:
-                meta = self._loader.get_plugin(plugin_id)
-                if meta is not None:
-                    await self._unload_plugin(meta, reason="runner_shutdown")
-            self._shutting_down = True
+            try:
+                for plugin_id in unload_order:
+                    meta = self._loader.get_plugin(plugin_id)
+                    if meta is None:
+                        continue
+                    try:
+                        await self._unload_plugin(meta, reason="runner_shutdown")
+                    except Exception as exc:
+                        logger.error(f"关停期间卸载插件 {plugin_id} 失败: {exc}", exc_info=True)
+            finally:
+                self._request_shutdown()
         return envelope.make_response(payload={"acknowledged": True})
 
     @_managed_plugin_request
@@ -2578,6 +2607,73 @@ class PluginRunner:
             if lock is not None:
                 lock.release()
 
+    async def _run_config_inspection(
+        self,
+        plugin_id: str,
+        *,
+        config_data: Optional[Dict[str, Any]],
+        use_provided_config: bool,
+        suppress_errors: bool,
+        enforce_version: bool,
+    ) -> Tuple[Optional[InspectPluginConfigResultPayload], Optional[str]]:
+        """在生命周期锁保护下执行已加载或冷加载插件的配置解析/校验。"""
+        async with self._lifecycle_lock:
+            loaded_meta = self._loader.get_plugin(plugin_id)
+            if loaded_meta is not None:
+                if use_provided_config:
+                    return (
+                        self._inspect_plugin_config(
+                            loaded_meta,
+                            config_data=config_data,
+                            use_provided_config=True,
+                            suppress_errors=suppress_errors,
+                            enforce_version=enforce_version,
+                        ),
+                        None,
+                    )
+                try:
+                    disk_config = await asyncio.to_thread(self._load_plugin_config, loaded_meta.plugin_dir)
+                except (ValueError, OSError) as exc:
+                    if not suppress_errors:
+                        raise
+                    return InspectPluginConfigResultPayload(success=True, config_error=str(exc), enabled=False), None
+                return (
+                    self._inspect_plugin_config(
+                        loaded_meta,
+                        config_data=disk_config,
+                        use_provided_config=True,
+                        suppress_errors=suppress_errors,
+                        enforce_version=enforce_version,
+                    ),
+                    None,
+                )
+
+            def _inspect_cold() -> Tuple[Optional[InspectPluginConfigResultPayload], Optional[str]]:
+                candidate, error_message = self._resolve_plugin_candidate(plugin_id)
+                if candidate is None:
+                    return None, error_message
+                try:
+                    temp_meta = self._loader.load_candidate(plugin_id, candidate, for_config_request=True)
+                except Exception as exc:
+                    return None, str(exc)
+                if temp_meta is None:
+                    return None, "插件模块加载失败"
+                try:
+                    return (
+                        self._inspect_plugin_config(
+                            temp_meta,
+                            config_data=config_data,
+                            use_provided_config=use_provided_config,
+                            suppress_errors=suppress_errors,
+                            enforce_version=enforce_version,
+                        ),
+                        None,
+                    )
+                finally:
+                    self._loader.purge_plugin_modules(plugin_id, temp_meta.plugin_dir)
+
+            return await asyncio.to_thread(_inspect_cold)
+
     async def _handle_inspect_plugin_config(self, envelope: Envelope) -> Envelope:
         """处理插件配置元数据解析请求。
 
@@ -2594,16 +2690,9 @@ class PluginRunner:
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
 
         plugin_id = envelope.plugin_id
-        meta, is_temporary_meta, error_message = self._resolve_plugin_meta_for_config_request(plugin_id)
-        if meta is None:
-            return envelope.make_error_response(
-                ErrorCode.E_PLUGIN_NOT_FOUND.value,
-                error_message or f"未找到插件: {plugin_id}",
-            )
-
         try:
-            result = self._inspect_plugin_config(
-                meta,
+            result, error_message = await self._run_config_inspection(
+                plugin_id,
                 config_data=payload.config_data,
                 use_provided_config=payload.use_provided_config,
                 suppress_errors=True,
@@ -2611,10 +2700,12 @@ class PluginRunner:
             )
         except Exception as exc:
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
-        finally:
-            if is_temporary_meta:
-                self._loader.purge_plugin_modules(plugin_id, meta.plugin_dir)
 
+        if result is None:
+            return envelope.make_error_response(
+                ErrorCode.E_PLUGIN_NOT_FOUND.value,
+                error_message or f"未找到插件: {plugin_id}",
+            )
         return envelope.make_response(payload=result.model_dump())
 
     async def _handle_validate_plugin_config(self, envelope: Envelope) -> Envelope:
@@ -2633,16 +2724,9 @@ class PluginRunner:
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
 
         plugin_id = envelope.plugin_id
-        meta, is_temporary_meta, error_message = self._resolve_plugin_meta_for_config_request(plugin_id)
-        if meta is None:
-            return envelope.make_error_response(
-                ErrorCode.E_PLUGIN_NOT_FOUND.value,
-                error_message or f"未找到插件: {plugin_id}",
-            )
-
         try:
-            inspection_result = self._inspect_plugin_config(
-                meta,
+            inspection_result, error_message = await self._run_config_inspection(
+                plugin_id,
                 config_data=payload.config_data,
                 use_provided_config=True,
                 suppress_errors=False,
@@ -2650,9 +2734,12 @@ class PluginRunner:
             )
         except Exception as exc:
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
-        finally:
-            if is_temporary_meta:
-                self._loader.purge_plugin_modules(plugin_id, meta.plugin_dir)
+
+        if inspection_result is None:
+            return envelope.make_error_response(
+                ErrorCode.E_PLUGIN_NOT_FOUND.value,
+                error_message or f"未找到插件: {plugin_id}",
+            )
 
         result = ValidatePluginConfigResultPayload(
             success=True,
@@ -2794,7 +2881,7 @@ async def _async_main() -> None:
     # 注册信号处理
     def _mark_runner_shutting_down() -> None:
         """标记 Runner 即将进入关停流程。"""
-        runner._shutting_down = True
+        runner._request_shutdown()
 
     _install_shutdown_signal_handlers(_mark_runner_shutting_down)
 

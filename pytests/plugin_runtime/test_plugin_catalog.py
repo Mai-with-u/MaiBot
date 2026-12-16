@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import asyncio
@@ -238,3 +239,61 @@ async def test_metadata_watcher_tracks_directory_move_and_stops_cleanly(tmp_path
     finally:
         await catalog.stop()
     assert catalog._watcher is None
+
+
+@pytest.mark.asyncio
+async def test_component_query_get_plugin_config_reads_memory_snapshot_without_disk_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.plugin_runtime.component_query import ComponentQueryService
+    from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
+    from src.plugin_runtime.protocol.envelope import RegisterPluginPayload
+
+    _write_plugin(tmp_path, "demo", "test.demo")
+    (tmp_path / "demo" / "config.toml").write_text('[plugin]\nenabled = true\nthreshold = 42\n', encoding="utf-8")
+
+    manager = PluginRuntimeManager()
+    manager._plugin_catalog._roots = {tmp_path: False}
+    await manager._plugin_catalog.refresh()
+
+    supervisor = PluginRunnerSupervisor(plugin_dirs=[tmp_path])
+    supervisor._registered_plugins["test.demo"] = RegisterPluginPayload(plugin_id="test.demo")
+    manager._third_party_supervisor = supervisor
+
+    monkeypatch.setattr(
+        manager,
+        "_load_plugin_config_for_supervisor",
+        Mock(side_effect=AssertionError("热路径读取配置不应落盘")),
+    )
+    query = ComponentQueryService()
+    monkeypatch.setattr(query, "_get_runtime_manager", lambda: manager)
+
+    first = query.get_plugin_config("test.demo")
+    assert first == {"plugin": {"enabled": True, "threshold": 42}}
+    assert first is not None
+    first["plugin"]["threshold"] = 999
+
+    second = query.get_plugin_config("test.demo")
+    assert second == {"plugin": {"enabled": True, "threshold": 42}}
+
+
+def test_custom_page_document_revision_cached_during_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.plugin_runtime import webui_schema
+    from src.plugin_runtime.webui_schema import CustomPage
+
+    calls = 0
+    orig_sha256 = webui_schema.hashlib.sha256
+
+    def counting_sha256(data: bytes) -> Any:
+        nonlocal calls
+        calls += 1
+        return orig_sha256(data)
+
+    monkeypatch.setattr(webui_schema.hashlib, "sha256", counting_sha256)
+    page = CustomPage(id="panel", title="Panel", mode="custom", entry="index.html", document="<h1>hi</h1>")
+    assert calls == 1
+    first_rev = page.document_revision
+    second_rev = page.document_revision
+    assert first_rev == second_rev
+    assert calls == 1

@@ -565,3 +565,31 @@ async def test_host_requires_declared_market_capability(catalog, monkeypatch):
     search_call = search.await_args
     assert search_call is not None
     assert search_call.args[0].query == "语音"
+
+
+def test_market_cache_reuses_etag_and_overwrites_source_slot(monkeypatch: pytest.MonkeyPatch):
+    cache = MarketCache()
+    payload = '{"same": true}'
+    first_val, first_meta = cache.get("k", lambda: payload, ttl=60)
+    second_val, second_meta = cache.get("k", lambda: '{"same": true}', ttl=60, force_refresh=True)
+    assert first_val == second_val == payload
+    assert second_meta["etag"] == first_meta["etag"]
+
+    changed_val, changed_meta = cache.get("k", lambda: '{"same": false}', ttl=60, force_refresh=True)
+    assert changed_val == '{"same": false}'
+    assert changed_meta["etag"] != first_meta["etag"]
+
+    with service._parsed_catalog_lock:
+        saved = dict(service._parsed_catalogs)
+        service._parsed_catalogs.clear()
+    try:
+        key = ("src-a", "github:prefix")
+        service._store_parsed_catalog(key, "d1", "v1", [{"id": "a"}], frozenset({"a"}))
+        service._store_parsed_catalog(key, "d2", "v2", [{"id": "b"}], frozenset({"b"}))
+        assert service._load_parsed_catalog(key, "d1", "v1") is None
+        assert service._load_parsed_catalog(key, "d2", "v2") == ([{"id": "b"}], frozenset({"b"}))
+        assert len(service._parsed_catalogs) == 1
+    finally:
+        with service._parsed_catalog_lock:
+            service._parsed_catalogs.clear()
+            service._parsed_catalogs.update(saved)

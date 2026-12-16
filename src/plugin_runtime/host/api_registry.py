@@ -1,5 +1,6 @@
 """Host 侧插件 API 动态注册表。"""
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -62,6 +63,9 @@ class APIEntry:
         )
 
 
+_DEFAULT_MAX_OFFLINE_TOMBSTONES = 128
+
+
 class APIRegistry:
     """Host 侧插件 API 动态注册表。
 
@@ -69,13 +73,15 @@ class APIRegistry:
     维护面向 API 调用场景的专用索引。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_offline_tombstones: int = _DEFAULT_MAX_OFFLINE_TOMBSTONES) -> None:
         """初始化 API 注册表。"""
 
         self._apis: Dict[str, APIEntry] = {}
         self._by_full_name: Dict[str, List[APIEntry]] = {}
         self._by_plugin: Dict[str, List[APIEntry]] = {}
         self._by_name: Dict[str, List[APIEntry]] = {}
+        self._max_offline_tombstones = max(int(max_offline_tombstones), 0)
+        self._offline_tombstones: OrderedDict[str, None] = OrderedDict()
 
     def clear(self) -> None:
         """清空全部 API 注册状态。"""
@@ -84,6 +90,7 @@ class APIRegistry:
         self._by_full_name.clear()
         self._by_plugin.clear()
         self._by_name.clear()
+        self._offline_tombstones.clear()
 
     @staticmethod
     def _is_api_component(component_type: Any) -> bool:
@@ -139,11 +146,25 @@ class APIRegistry:
             logger.warning(f"API {entry.registry_key} 已存在，覆盖旧条目")
             self._remove_entry(existing_entry)
 
+        self._offline_tombstones.pop(entry.registry_key, None)
         self._apis[entry.registry_key] = entry
         self._by_full_name.setdefault(entry.full_name, []).append(entry)
         self._by_plugin.setdefault(entry.plugin_id, []).append(entry)
         self._by_name.setdefault(entry.name, []).append(entry)
         return True
+
+    def _evict_offline_tombstones_if_needed(self) -> None:
+        """按 LRU 淘汰超出容量上限的动态 API 下线墓碑。"""
+        while len(self._offline_tombstones) > self._max_offline_tombstones:
+            oldest_key, _ = self._offline_tombstones.popitem(last=False)
+            stale_entry = self._apis.get(oldest_key)
+            if stale_entry is not None and stale_entry.dynamic and not stale_entry.enabled:
+                self._remove_entry(stale_entry)
+
+    def _touch_offline_tombstone(self, entry: APIEntry) -> None:
+        """刷新已下线动态 API 墓碑的 LRU 访问位置。"""
+        if entry.dynamic and not entry.enabled and entry.registry_key in self._offline_tombstones:
+            self._offline_tombstones.move_to_end(entry.registry_key)
 
     def register_api(self, name: str, plugin_id: str, metadata: Dict[str, Any]) -> bool:
         """注册单个 API 条目。"""
@@ -156,6 +177,41 @@ class APIRegistry:
         entry = APIEntry.from_metadata(name=normalized_name, plugin_id=plugin_id, metadata=metadata)
         return self._register_entry(entry)
 
+    def prepare_plugin_apis(
+        self,
+        plugin_id: str,
+        components: Sequence[ComponentDeclaration | Dict[str, Any]],
+    ) -> List[APIEntry]:
+        """在提交前构并校验插件声明的全部 API 条目（两阶段提交第一阶段）。"""
+        prepared_entries: List[APIEntry] = []
+        for component in components:
+            if isinstance(component, ComponentDeclaration):
+                if not self._is_api_component(component.component_type):
+                    continue
+                raw_name = component.name
+                raw_metadata = dict(component.metadata)
+            else:
+                if not self._is_api_component(component.get("component_type")):
+                    continue
+                raw_name = str(component.get("name", "") or "")
+                raw_metadata = dict(component.get("metadata", {})) if isinstance(component.get("metadata"), dict) else {}
+
+            normalized_name = str(raw_name or "").strip()
+            if not normalized_name:
+                logger.warning(f"插件 {plugin_id} 存在空 API 名称声明，已忽略")
+                continue
+            prepared_entries.append(APIEntry.from_metadata(name=normalized_name, plugin_id=plugin_id, metadata=raw_metadata))
+        return prepared_entries
+
+    def commit_plugin_apis(self, plugin_id: str, entries: Sequence[APIEntry]) -> int:
+        """以预先构建好的 API 条目替换插件当前已注册的全部 API（两阶段提交第二阶段）。"""
+        self.remove_apis_by_plugin(plugin_id)
+        count = 0
+        for entry in entries:
+            if self._register_entry(entry):
+                count += 1
+        return count
+
     def register_plugin_apis(
         self,
         plugin_id: str,
@@ -163,22 +219,11 @@ class APIRegistry:
     ) -> int:
         """批量注册某个插件声明的全部 API。"""
 
+        prepared_entries = self.prepare_plugin_apis(plugin_id, components)
         count = 0
-        for component in components:
-            if isinstance(component, ComponentDeclaration):
-                if not self._is_api_component(component.component_type):
-                    continue
-                if self.register_api(name=component.name, plugin_id=plugin_id, metadata=component.metadata):
-                    count += 1
-            else:
-                if not self._is_api_component(component.get("component_type")):
-                    continue
-                if self.register_api(
-                    name=str(component.get("name", "") or ""),
-                    plugin_id=plugin_id,
-                    metadata=component.get("metadata", {}) if isinstance(component.get("metadata"), dict) else {},
-                ):
-                    count += 1
+        for entry in prepared_entries:
+            if self._register_entry(entry):
+                count += 1
         return count
 
     def replace_plugin_dynamic_apis(
@@ -221,18 +266,22 @@ class APIRegistry:
 
         offlined_count = 0
         for entry in list(self._by_plugin.get(plugin_id, [])):
-            if not entry.dynamic or entry.registry_key in desired_registry_keys:
+            if not entry.dynamic or entry.registry_key in desired_registry_keys or not entry.enabled:
                 continue
             entry.enabled = False
             entry.offline_reason = normalized_offline_reason
             entry.metadata["offline_reason"] = normalized_offline_reason
+            self._offline_tombstones[entry.registry_key] = None
+            self._offline_tombstones.move_to_end(entry.registry_key)
             offlined_count += 1
 
+        self._evict_offline_tombstones_if_needed()
         return registered_count, offlined_count
 
     def _remove_entry(self, entry: APIEntry) -> None:
         """从全部索引中移除单个 API 条目。"""
 
+        self._offline_tombstones.pop(entry.registry_key, None)
         self._apis.pop(entry.registry_key, None)
 
         full_name_entries = self._by_full_name.get(entry.full_name)
@@ -283,6 +332,7 @@ class APIRegistry:
                 return None
             if enabled_only and not self.check_api_enabled(entry, session_id):
                 return None
+            self._touch_offline_tombstone(entry)
             return entry
 
         candidates = list(self._by_full_name.get(normalized_full_name, []))
@@ -375,6 +425,7 @@ class APIRegistry:
         else:
             entry.enabled = enabled
             if enabled:
+                self._offline_tombstones.pop(entry.registry_key, None)
                 entry.offline_reason = ""
                 entry.metadata.pop("offline_reason", None)
         return True

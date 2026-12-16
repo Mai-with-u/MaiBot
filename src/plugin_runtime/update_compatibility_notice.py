@@ -4,10 +4,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
 
+import asyncio
 import json
 
 from src.common.logger import get_logger
-from src.common.version import PROJECT_ROOT
+from src.common.paths import third_party_plugin_root
 from src.plugin_runtime.runner.manifest_validator import VersionComparator, is_reserved_plugin_directory
 
 
@@ -87,17 +88,18 @@ def _parse_plugin_descriptor(
 def find_plugins_made_incompatible(
     from_version: str,
     current_version: str,
-    plugins_dir: Path = PROJECT_ROOT / "plugins",
+    plugins_dir: Optional[Path] = None,
 ) -> List[IncompatiblePluginNotice]:
     """查找旧版兼容、升级到当前版本后不再兼容的已安装插件。"""
 
-    if not plugins_dir.is_dir():
+    resolved_plugins_dir = third_party_plugin_root() if plugins_dir is None else plugins_dir
+    if not resolved_plugins_dir.is_dir():
         return []
 
     try:
-        plugin_paths = sorted(plugins_dir.iterdir(), key=lambda path: path.name.casefold())
+        plugin_paths = sorted(resolved_plugins_dir.iterdir(), key=lambda path: path.name.casefold())
     except OSError as exc:
-        logger.error(f"扫描已安装插件失败: {plugins_dir}, error={exc}")
+        logger.error(f"扫描已安装插件失败: {resolved_plugins_dir}, error={exc}")
         return []
 
     incompatible_plugins: List[IncompatiblePluginNotice] = []
@@ -211,12 +213,17 @@ async def _fetch_marketplace_plugins() -> List[Dict[str, Any]]:
 async def collect_update_incompatible_plugins(
     from_version: str,
     current_version: str,
-    plugins_dir: Path = PROJECT_ROOT / "plugins",
+    plugins_dir: Optional[Path] = None,
     marketplace_loader: Optional[MarketplaceLoader] = None,
 ) -> List[IncompatiblePluginNotice]:
     """收集更新导致的不兼容插件，并检查插件市场中的兼容更新。"""
 
-    incompatible_plugins = find_plugins_made_incompatible(from_version, current_version, plugins_dir)
+    incompatible_plugins = await asyncio.to_thread(
+        find_plugins_made_incompatible,
+        from_version,
+        current_version,
+        plugins_dir,
+    )
     if not incompatible_plugins:
         return []
 

@@ -28,7 +28,14 @@ from src.plugin_runtime.protocol.envelope import (
     RequestIdGenerator,
 )
 from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
-from src.plugin_runtime.transport.base import Connection, TransportServer
+from src.plugin_runtime.protocol.send_queue import (
+    QueuedSendItem,
+    consume_future_exception,
+    enqueue_send,
+    fail_queued_sends,
+    run_send_loop,
+)
+from src.plugin_runtime.transport.base import Connection, ConnectionClosed, TransportServer
 
 _DEFAULT_LOGGER_NAME = "plugin_runtime.host.rpc_server"
 
@@ -71,7 +78,7 @@ class RPCServer:
         self._pending_request_metadata: Dict[int, Dict[str, Any]] = {}
 
         # 发送队列（背压控制）
-        self._send_queue: Optional[asyncio.Queue[Tuple[Connection, bytes, asyncio.Future[None], Optional[float]]]] = None
+        self._send_queue: Optional[asyncio.Queue[QueuedSendItem]] = None
         self._send_worker_task: Optional[asyncio.Task[None]] = None
 
         # 运行状态
@@ -157,10 +164,16 @@ class RPCServer:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._send_worker_task
             self._send_worker_task = None
+        self._send_queue = None
 
-        # 取消后台任务
-        for task in tuple(self._tasks):
+        # 取消后台任务并等待其收尾释放引用
+        current_task = asyncio.current_task()
+        pending_tasks = [task for task in tuple(self._tasks) if task is not current_task]
+        for task in pending_tasks:
             task.cancel()
+        if pending_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
         self._tasks.clear()
 
         # 关闭连接
@@ -226,21 +239,16 @@ class RPCServer:
             "started_at_monotonic": time.monotonic(),
             "payload_summary": self._summarize_payload(payload),
         }
-        send_completed = False
-
         try:
             # 发送请求
             data = self._codec.encode_envelope(envelope)
             await self._enqueue_send(conn, data, deadline=deadline)
-            send_completed = True
 
             # 等待响应
             return await asyncio.wait_for(future, timeout=max(0.0, deadline - loop.time()))
         except asyncio.TimeoutError:
             self._pending_requests.pop(request_id, None)
             self._pending_request_metadata.pop(request_id, None)
-            if not send_completed:
-                await self._close_timed_out_send_connection(conn, f"请求 {method} 发送超时 ({timeout_ms}ms)")
             raise RPCError(ErrorCode.E_TIMEOUT, f"请求 {method} 超时 ({timeout_ms}ms)") from None
         except Exception as e:
             if isinstance(e, RPCError):
@@ -251,6 +259,8 @@ class RPCServer:
             self._pending_request_metadata.pop(request_id, None)
             if not future.done():
                 future.cancel()
+            else:
+                consume_future_exception(future)
 
     # ============ 内部方法 ============
     # ========= 发送循环 =========
@@ -259,54 +269,27 @@ class RPCServer:
         if self._send_queue is None:
             raise RuntimeError("没有消息队列")
 
-        while True:
-            try:
-                conn, data, send_future, deadline = await self._send_queue.get()
-            except asyncio.CancelledError:
-                break
-
-            try:
-                if send_future.done():
-                    continue
-                if conn.is_closed:
-                    raise RPCError(ErrorCode.E_PLUGIN_CRASHED, "Runner 未连接")
-                if deadline is None:
-                    await conn.send_frame(data)
-                else:
-                    remaining = deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0:
-                        raise RPCError(ErrorCode.E_TIMEOUT, "请求在发送排队阶段超时")
-                    try:
-                        await asyncio.wait_for(conn.send_frame(data), timeout=remaining)
-                    except asyncio.TimeoutError:
-                        await self._close_timed_out_send_connection(conn, "Runner 发送帧超时，连接已关闭")
-                        raise RPCError(ErrorCode.E_TIMEOUT, "请求发送帧超时，连接已关闭") from None
-                if not send_future.done():
-                    send_future.set_result(None)
-            except asyncio.CancelledError:
-                if not send_future.done():
-                    send_future.set_exception(RPCError(ErrorCode.E_TIMEOUT, "服务器关闭"))
-                raise
-            except Exception as e:
-                send_error = RPCError.from_exception(e, {ConnectionError: ErrorCode.E_PLUGIN_CRASHED})
-                if not send_future.done():
-                    send_future.set_exception(send_error)
-            finally:
-                self._send_queue.task_done()
+        await run_send_loop(
+            self._send_queue,
+            disconnected_code=ErrorCode.E_PLUGIN_CRASHED,
+            disconnected_message="Runner 未连接",
+            cancel_error_code=ErrorCode.E_TIMEOUT,
+            cancel_message="服务器关闭",
+            frame_timeout_reason="Runner 发送帧超时，连接已关闭",
+            on_frame_timeout=self._close_timed_out_send_connection,
+            connection_error_code=ErrorCode.E_PLUGIN_CRASHED,
+        )
 
     # ====== 发送循环方法 ======
     async def _handle_connection(self, conn: Connection) -> None:
         """处理新的 Runner 连接"""
         self._logger.debug("收到 Runner 连接")
         try:
-            async with self._connection_lock:
-                self.clear_handshake_state()
-                success = await self._handle_handshake(conn)
-                if not success:
-                    await conn.close()
-                    return
-                self._logger.debug("Runner staged 握手成功")
-                self._connection = conn
+            success = await self._handle_handshake(conn, claim_connection=True)
+            if not success:
+                await conn.close()
+                return
+            self._logger.debug("Runner staged 握手成功")
         except Exception as e:
             self._logger.error(f"握手失败: {type(e).__name__}: {e}", exc_info=True)
             await conn.close()
@@ -328,9 +311,9 @@ class RPCServer:
                 if self._connection_lost_callback is not None:
                     self._connection_lost_callback()
 
-    async def _handle_handshake(self, conn: Connection) -> bool:
-        """处理 runner.hello 握手"""
-        # 接收握手请求
+    async def _handle_handshake(self, conn: Connection, *, claim_connection: bool = False) -> bool:
+        """处理 runner.hello 握手；握手 I/O 不持有连接锁，避免慢连接或恶意连接阻塞锁。"""
+        # 接收握手请求（无锁等待对端首帧）
         data = await asyncio.wait_for(conn.recv_frame(), timeout=30.0)
         envelope = self._codec.decode_envelope(data)
         if envelope.method != "runner.hello":
@@ -354,26 +337,44 @@ class RPCServer:
             await conn.send_frame(self._codec.encode_envelope(resp))
             return False
 
-        # 若已有活跃连接，直接拒绝新的握手，避免后来的连接抢占当前通道。
-        if self.is_connected:
+        sdk_out_of_range = not self._check_sdk_version(hello.sdk_version)
+
+        # 仅在检查并登记连接指针的瞬间持有 _connection_lock，锁内不做任何网络等待
+        already_connected = False
+        rejection_reason = "已有活跃 Runner 连接，拒绝新的握手"
+        async with self._connection_lock:
+            if self.is_connected:
+                already_connected = True
+                self._last_handshake_rejection_reason = rejection_reason
+            else:
+                self.clear_handshake_state()
+                if claim_connection:
+                    self._connection = conn
+
+        if already_connected:
             self._logger.warning("拒绝新的 Runner 连接：已有活跃连接")
-            self._last_handshake_rejection_reason = "已有活跃 Runner 连接，拒绝新的握手"
-            resp_payload = HelloResponsePayload(accepted=False, reason=self._last_handshake_rejection_reason)
+            resp_payload = HelloResponsePayload(accepted=False, reason=rejection_reason)
             resp = envelope.make_response(payload=resp_payload.model_dump())
             await conn.send_frame(self._codec.encode_envelope(resp))
             return False
 
         # SDK 范围仅作提示，不阻止已经通过身份校验的 Runner 连接。
-        if not self._check_sdk_version(hello.sdk_version):
+        if sdk_out_of_range:
             self._logger.warning(
                 f"SDK 版本 {hello.sdk_version} 不在支持范围 [{MIN_SDK_VERSION}, {MAX_SDK_VERSION}]，已放行"
             )
 
-        # 发送响应
-        self.clear_handshake_state()
+        # 发送响应；若写入握手确认帧失败，回滚刚登记的连接指针
         resp_payload = HelloResponsePayload(accepted=True, host_version=self._host_version)
         resp = envelope.make_response(payload=resp_payload.model_dump())
-        await conn.send_frame(self._codec.encode_envelope(resp))
+        try:
+            await conn.send_frame(self._codec.encode_envelope(resp))
+        except BaseException:
+            if claim_connection:
+                async with self._connection_lock:
+                    if self._connection is conn:
+                        self._connection = None
+            raise
         return True
 
     def _check_sdk_version(self, sdk_version: str) -> bool:
@@ -434,28 +435,38 @@ class RPCServer:
             else:
                 pending_future.set_result(envelope)
 
+    async def _send_response_safely(self, conn: Connection, response: Envelope) -> None:
+        """在连接仍可用时安全发送响应，连接已断开时不触发二次异常写。"""
+        if conn.is_closed:
+            return
+        try:
+            await self._enqueue_send(conn, self._codec.encode_envelope(response))
+        except (ConnectionError, ConnectionClosed):
+            return
+        except RPCError as exc:
+            if exc.code in {ErrorCode.E_PLUGIN_CRASHED, ErrorCode.E_SHUTTING_DOWN}:
+                return
+            self._logger.warning(f"发送 RPC 响应失败 ({response.method}): {exc}")
+
     async def _handle_request(self, envelope: Envelope, conn: Connection) -> None:
         """处理来自 Runner 的请求（通常是能力调用 cap.*）"""
         target_method = envelope.method
         handler = self._method_handlers.get(target_method)
         if not handler:
-            error_response = envelope.make_error_response(
+            response = envelope.make_error_response(
                 ErrorCode.E_METHOD_NOT_ALLOWED.value,
                 f"未注册的方法: {envelope.method}",
             )
-            await conn.send_frame(self._codec.encode_envelope(error_response))
-            return
+        else:
+            try:
+                response = await handler(envelope)
+            except RPCError as e:
+                response = envelope.make_error_response(e.code.value, e.message, e.details)
+            except Exception as e:
+                self._logger.error(f"处理请求 {envelope.method} 异常: {e}", exc_info=True)
+                response = envelope.make_error_response(ErrorCode.E_UNKNOWN.value, str(e))
 
-        try:
-            response = await handler(envelope)
-            await conn.send_frame(self._codec.encode_envelope(response))
-        except RPCError as e:
-            error_resp = envelope.make_error_response(e.code.value, e.message, e.details)
-            await conn.send_frame(self._codec.encode_envelope(error_resp))
-        except Exception as e:
-            self._logger.error(f"处理请求 {envelope.method} 异常: {e}", exc_info=True)
-            error_resp = envelope.make_error_response(ErrorCode.E_UNKNOWN.value, str(e))
-            await conn.send_frame(self._codec.encode_envelope(error_resp))
+        await self._send_response_safely(conn, response)
 
     async def _handle_broadcast(self, envelope: Envelope) -> None:
         if handler := self._method_handlers.get(envelope.method):
@@ -479,22 +490,7 @@ class RPCServer:
         return aborted_request_count
 
     def _fail_queued_sends(self, error_code: ErrorCode, message: str) -> int:
-        if self._send_queue is None:
-            return 0
-
-        failed_count = 0
-        while True:
-            try:
-                _conn, _data, send_future, _deadline = self._send_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-
-            if not send_future.done():
-                send_future.set_exception(RPCError(error_code, message))
-                failed_count += 1
-            self._send_queue.task_done()
-
-        return failed_count
+        return fail_queued_sends(self._send_queue, error_code, message)
 
     async def _close_timed_out_send_connection(self, conn: Connection, reason: str) -> None:
         """关闭发送阶段超时的连接，防止半帧残留在流中。"""
@@ -508,6 +504,7 @@ class RPCServer:
             await conn.close()
         if should_notify_lost:
             self._fail_pending_requests(ErrorCode.E_PLUGIN_CRASHED, reason)
+            self._fail_queued_sends(ErrorCode.E_PLUGIN_CRASHED, reason)
             if self._connection_lost_callback is not None:
                 self._connection_lost_callback()
 
@@ -519,35 +516,17 @@ class RPCServer:
         deadline: Optional[float] = None,
     ) -> None:
         """通过发送队列串行发送消息，提供真实背压与发送超时预算。"""
-        if conn.is_closed:
-            raise RPCError(ErrorCode.E_PLUGIN_CRASHED, "Runner 未连接")
-
-        if self._send_queue is None:
-            if deadline is None:
-                await conn.send_frame(data)
-                return
-            loop = asyncio.get_running_loop()
-            await asyncio.wait_for(conn.send_frame(data), timeout=max(0.0, deadline - loop.time()))
-            return
-
-        loop = asyncio.get_running_loop()
-        send_future: asyncio.Future[None] = loop.create_future()
-
-        try:
-            self._send_queue.put_nowait((conn, data, send_future, deadline))
-        except asyncio.QueueFull:
-            raise RPCError(ErrorCode.E_BACK_PRESSURE, "发送队列已满") from None
-
-        if deadline is None:
-            await send_future
-            return
-
-        try:
-            await asyncio.wait_for(send_future, timeout=max(0.0, deadline - loop.time()))
-        except BaseException:
-            if not send_future.done():
-                send_future.cancel()
-            raise
+        await enqueue_send(
+            self._send_queue,
+            conn,
+            data,
+            deadline=deadline,
+            disconnected_code=ErrorCode.E_PLUGIN_CRASHED,
+            disconnected_message="Runner 未连接",
+            on_direct_frame_timeout=self._close_timed_out_send_connection,
+            direct_timeout_reason="Runner 发送帧超时，连接已关闭",
+            direct_cancel_reason="Runner 直写帧期间被取消，连接已关闭",
+        )
 
 
 def _parse_version_tuple(version: str) -> Tuple[int, int, int]:

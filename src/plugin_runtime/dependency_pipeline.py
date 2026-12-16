@@ -90,13 +90,20 @@ class PluginDependencyPipeline:
         """
 
         self._project_root: Path = project_root or get_instance_root()
-        self._manifest_validator: ManifestValidator = ManifestValidator(
+        self._force_plugin_compatibility: Optional[bool] = force_plugin_compatibility
+
+    def _create_manifest_validator(self) -> ManifestValidator:
+        """按次实例化 ManifestValidator，动态读取兼容性开关且不跨次共享可变错误态。"""
+        return ManifestValidator(
             project_root=self._project_root,
             validate_python_package_dependencies=False,
             log_errors=False,
             log_compat_warnings=False,
-            force_plugin_compatibility=(is_force_plugin_compatibility_enabled()
-                                        if force_plugin_compatibility is None else force_plugin_compatibility),
+            force_plugin_compatibility=(
+                is_force_plugin_compatibility_enabled()
+                if self._force_plugin_compatibility is None
+                else self._force_plugin_compatibility
+            ),
         )
 
     async def execute(
@@ -194,20 +201,22 @@ class PluginDependencyPipeline:
             Dict[str, PluginManifest]: 以插件 ID 为键的 Manifest 映射。
         """
 
+        validator = self._create_manifest_validator()
         manifests: Dict[str, PluginManifest] = {}
-        for _plugin_path, manifest in self._manifest_validator.iter_plugin_manifests(plugin_dirs, enabled_only=True):
+        for _plugin_path, manifest in validator.iter_plugin_manifests(plugin_dirs, enabled_only=True):
             manifests[manifest.id] = manifest
         return manifests
 
     def collect_declared_requirements(self, plugin_dirs: Iterable[Path]) -> List[Dict[str, Any]]:
         """宿主读取全部已启用插件的声明，包括已安装和互相冲突的依赖，不能按安装计划过滤。"""
+        validator = self._create_manifest_validator()
         result: List[Dict[str, Any]] = []
-        for _, manifest in self._manifest_validator.iter_plugin_manifests(plugin_dirs, enabled_only=True):
+        for _, manifest in validator.iter_plugin_manifests(plugin_dirs, enabled_only=True):
             for dependency in manifest.python_package_dependencies:
-                specifier = self._manifest_validator.build_specifier_set(dependency.version_spec)
+                specifier = validator.build_specifier_set(dependency.version_spec)
                 if specifier is None:
                     raise ValueError(f"{manifest.id}: 无效依赖约束 {dependency.name}{dependency.version_spec}")
-                installed = self._manifest_validator.get_installed_package_version(dependency.name)
+                installed = validator.get_installed_package_version(dependency.name)
                 result.append({
                     "requirement": f"{dependency.name}{dependency.version_spec}", "package": dependency.name,
                     "plugin_ids": [manifest.id], "installed_version": installed,
@@ -225,12 +234,13 @@ class PluginDependencyPipeline:
             Dict[str, str]: 需要被阻止加载的插件及原因。
         """
 
-        host_requirements = self._manifest_validator.load_host_dependency_requirements()
+        validator = self._create_manifest_validator()
+        host_requirements = validator.load_host_dependency_requirements()
         blocked_plugin_reasons: Dict[str, str] = {}
 
         for manifest in manifests.values():
             for dependency in manifest.python_package_dependencies:
-                package_specifier = self._manifest_validator.build_specifier_set(dependency.version_spec)
+                package_specifier = validator.build_specifier_set(dependency.version_spec)
                 if package_specifier is None:
                     self._append_block_reason(
                         blocked_plugin_reasons,
@@ -239,7 +249,7 @@ class PluginDependencyPipeline:
                     )
                     continue
 
-                installed = self._manifest_validator.get_installed_package_version(dependency.name)
+                installed = validator.get_installed_package_version(dependency.name)
                 if installed is not None:
                     if not package_specifier.contains(installed, prereleases=True):
                         self._append_block_reason(
@@ -253,7 +263,7 @@ class PluginDependencyPipeline:
                 if host_requirement is None:
                     continue
 
-                if self._manifest_validator.requirements_may_overlap(
+                if validator.requirements_may_overlap(
                     host_requirement.specifier,
                     package_specifier,
                 ):
@@ -287,20 +297,21 @@ class PluginDependencyPipeline:
         """
 
         blocked_by_plugin_conflicts: Dict[str, str] = {}
+        validator = self._create_manifest_validator()
         dependency_usages = self._collect_package_usages(manifests, blocked_plugin_reasons)
 
         for _package_name, usages in dependency_usages.items():
             display_package_name = usages[0].package_name
-            if self._manifest_validator.get_installed_package_version(display_package_name) is not None:
+            if validator.get_installed_package_version(display_package_name) is not None:
                 continue
             for index, left_usage in enumerate(usages):
                 for right_usage in usages[index + 1 :]:
-                    left_specifier = self._manifest_validator.build_specifier_set(left_usage.version_spec)
-                    right_specifier = self._manifest_validator.build_specifier_set(right_usage.version_spec)
+                    left_specifier = validator.build_specifier_set(left_usage.version_spec)
+                    right_specifier = validator.build_specifier_set(right_usage.version_spec)
                     if left_specifier is None or right_specifier is None:
                         continue
 
-                    if self._manifest_validator.requirements_may_overlap(left_specifier, right_specifier):
+                    if validator.requirements_may_overlap(left_specifier, right_specifier):
                         continue
 
                     left_reason = (
@@ -363,6 +374,7 @@ class PluginDependencyPipeline:
             Tuple[CombinedPackageRequirement, ...]: 需要补装的缺失依赖列表。
         """
 
+        validator = self._create_manifest_validator()
         combined_requirements: List[CombinedPackageRequirement] = []
         dependency_usages = self._collect_package_usages(manifests, blocked_plugin_reasons)
 
@@ -370,7 +382,7 @@ class PluginDependencyPipeline:
             merged_specifier_text = self._merge_specifier_texts([usage.version_spec for usage in usages])
             package_name = usages[0].package_name
             requirement_text = f"{package_name}{merged_specifier_text}"
-            installed_version = self._manifest_validator.get_installed_package_version(package_name)
+            installed_version = validator.get_installed_package_version(package_name)
             if installed_version is not None:
                 continue
 

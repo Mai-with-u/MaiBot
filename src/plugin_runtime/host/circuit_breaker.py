@@ -1,7 +1,7 @@
 """插件运行时熔断器。"""
 
 from dataclasses import dataclass
-from typing import Any, Dict, Literal
+from typing import Any, Dict, Iterable, Literal
 
 import time
 
@@ -190,6 +190,21 @@ class PluginCircuitBreaker:
             return
         state.cooldown_level = 0
         state.last_recovered_at = 0.0
+
+    def reset_plugin(self, plugin_id: str) -> bool:
+        """清除单个插件的熔断状态与冷却计数，防止卸载/重装后沿用历史惩罚。"""
+        normalized_plugin_id = str(plugin_id or "").strip()
+        if not normalized_plugin_id:
+            return False
+        return self._states.pop(normalized_plugin_id, None) is not None
+
+    def reset_plugins(self, plugin_ids: Iterable[str]) -> int:
+        """批量清除一组插件的熔断状态。"""
+        removed = 0
+        for plugin_id in plugin_ids:
+            if self.reset_plugin(plugin_id):
+                removed += 1
+        return removed
 
     def get_plugin_statuses(self) -> Dict[str, Dict[str, Any]]:
         """返回当前存在熔断状态的插件快照。"""

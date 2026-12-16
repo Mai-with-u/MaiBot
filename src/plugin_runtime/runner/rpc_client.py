@@ -19,6 +19,13 @@ from src.plugin_runtime.protocol.envelope import (
     RequestIdGenerator,
 )
 from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
+from src.plugin_runtime.protocol.send_queue import (
+    QueuedSendItem,
+    consume_future_exception,
+    enqueue_send,
+    fail_queued_sends,
+    run_send_loop,
+)
 from src.plugin_runtime.transport.base import Connection, ConnectionClosed
 from src.plugin_runtime.transport.factory import create_transport_client
 
@@ -51,6 +58,8 @@ class RPCClient:
         host_address: str,
         session_token: str,
         codec: Optional[MsgPackCodec] = None,
+        send_queue_size: int = 128,
+        disconnect_callback: Optional[Callable[[], None]] = None,
     ) -> None:
         """初始化 RPC 客户端。
 
@@ -58,19 +67,35 @@ class RPCClient:
             host_address: Host 的 IPC 地址。
             session_token: 握手用会话令牌。
             codec: 可选的编解码器实现。
+            send_queue_size: 有界发送队列容量。
+            disconnect_callback: 连接断开时的通知回调。
         """
         self._host_address: str = host_address
         self._session_token: str = session_token
         self._codec: MsgPackCodec = codec or MsgPackCodec()
+        self._send_queue_size: int = send_queue_size
+        self._disconnect_callback: Optional[Callable[[], None]] = disconnect_callback
 
         self._id_gen = RequestIdGenerator()
         self._connection: Optional[Connection] = None
+        self._connection_lock: asyncio.Lock = asyncio.Lock()
         self._runner_id: str = str(uuid.uuid4())
         self._method_handlers: Dict[str, MethodHandler] = {}
         self._pending_requests: Dict[int, asyncio.Future[Envelope]] = {}
+        self._send_queue: Optional[asyncio.Queue[QueuedSendItem]] = None
+        self._send_worker_task: Optional[asyncio.Task[None]] = None
         self._running: bool = False
         self._recv_task: Optional[asyncio.Task[None]] = None
         self._background_tasks: Set[asyncio.Task[Any]] = set()
+
+    def set_disconnect_callback(self, callback: Optional[Callable[[], None]]) -> None:
+        """设置或替换连接断开时的通知回调。"""
+        self._disconnect_callback = callback
+
+    def _notify_disconnect(self) -> None:
+        """触发连接断开通知回调。"""
+        if self._disconnect_callback is not None:
+            self._disconnect_callback()
 
     @property
     def is_connected(self) -> bool:
@@ -124,13 +149,17 @@ class RPCClient:
             payload=hello.model_dump(),
         )
 
-        with diagnostic_stage("runner.send_hello"):
-            await connection.send_frame(self._codec.encode_envelope(envelope))
+        try:
+            with diagnostic_stage("runner.send_hello"):
+                await connection.send_frame(self._codec.encode_envelope(envelope))
 
-        with diagnostic_stage("runner.wait_hello_response:timeout=30s"):
-            resp_data = await asyncio.wait_for(connection.recv_frame(), timeout=30.0)
-        response = self._codec.decode_envelope(resp_data)
-        resp_payload = HelloResponsePayload.model_validate(response.payload)
+            with diagnostic_stage("runner.wait_hello_response:timeout=30s"):
+                resp_data = await asyncio.wait_for(connection.recv_frame(), timeout=30.0)
+            response = self._codec.decode_envelope(resp_data)
+            resp_payload = HelloResponsePayload.model_validate(response.payload)
+        except Exception:
+            await self.disconnect()
+            raise
 
         if not resp_payload.accepted:
             logger.error(f"握手被拒绝: {resp_payload.reason}")
@@ -139,6 +168,8 @@ class RPCClient:
 
         logger.info(f"握手成功: host_version={resp_payload.host_version}")
         self._running = True
+        self._send_queue = asyncio.Queue(maxsize=self._send_queue_size)
+        self._send_worker_task = asyncio.create_task(self._send_loop(), name="RPCClient.send")
         self._recv_task = asyncio.create_task(self._recv_loop(), name="RPCClient.recv")
         return True
 
@@ -149,13 +180,27 @@ class RPCClient:
                 future.set_exception(RPCError(code, message))
         self._pending_requests.clear()
 
+    def _fail_queued_sends(self, code: ErrorCode, message: str) -> int:
+        """失败并清空发送队列中的待发送请求。"""
+        return fail_queued_sends(self._send_queue, code, message)
+
     async def disconnect(self) -> None:
         """断开与 Host 的连接并清理状态。"""
-        self._running = False
-        connection = self._connection
-        self._connection = None
+        async with self._connection_lock:
+            self._running = False
+            connection = self._connection
+            self._connection = None
 
         self._fail_pending_requests(ErrorCode.E_SHUTTING_DOWN, "连接已关闭")
+        self._fail_queued_sends(ErrorCode.E_SHUTTING_DOWN, "连接已关闭")
+
+        send_task = self._send_worker_task
+        self._send_worker_task = None
+        if send_task is not None and send_task is not asyncio.current_task():
+            send_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await send_task
+        self._send_queue = None
 
         recv_task = self._recv_task
         self._recv_task = None
@@ -176,6 +221,7 @@ class RPCClient:
         if connection is not None:
             with contextlib.suppress(Exception):
                 await connection.close()
+        self._notify_disconnect()
 
     async def send_request(
         self,
@@ -214,49 +260,19 @@ class RPCClient:
         encoded = self._codec.encode_envelope(envelope)
         future: asyncio.Future[Envelope] = loop.create_future()
         self._pending_requests[request_id] = future
-        send_completed = False
 
         try:
-            await asyncio.wait_for(
-                connection.send_frame(encoded),
-                timeout=max(0.0, deadline - loop.time()),
-            )
-            send_completed = True
+            await self._enqueue_send(connection, encoded, deadline=deadline)
             return await asyncio.wait_for(
                 future,
                 timeout=max(0.0, deadline - loop.time()),
             )
         except asyncio.TimeoutError:
             self._pending_requests.pop(request_id, None)
-            if not send_completed:
-                if self._connection is connection:
-                    self._running = False
-                    self._connection = None
-                self._fail_pending_requests(
-                    ErrorCode.E_SHUTTING_DOWN,
-                    f"Host 发送超时，连接已关闭 ({timeout_ms}ms)",
-                )
-                with contextlib.suppress(Exception):
-                    await connection.close()
             raise RPCError(ErrorCode.E_TIMEOUT, f"请求 {method} 超时 ({timeout_ms}ms)") from None
-        except asyncio.CancelledError:
-            self._pending_requests.pop(request_id, None)
-            if not send_completed:
-                if self._connection is connection:
-                    self._running = False
-                    self._connection = None
-                self._fail_pending_requests(ErrorCode.E_SHUTTING_DOWN, "请求发送阶段被取消，连接已关闭")
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(connection.close())
-            raise
         except (ConnectionError, ConnectionClosed) as exc:
             self._pending_requests.pop(request_id, None)
-            if self._connection is connection:
-                self._running = False
-                self._connection = None
-            self._fail_pending_requests(ErrorCode.E_SHUTTING_DOWN, "Host 连接已断开")
-            with contextlib.suppress(Exception):
-                await connection.close()
+            await self._close_timed_out_send_connection(connection, "Host 连接已断开")
             raise RPCError(ErrorCode.E_SHUTTING_DOWN, f"Host 连接已断开: {exc}") from exc
         except Exception as exc:
             if isinstance(exc, RPCError):
@@ -267,6 +283,8 @@ class RPCClient:
             self._pending_requests.pop(request_id, None)
             if not future.done():
                 future.cancel()
+            else:
+                consume_future_exception(future)
 
     async def send_event(
         self,
@@ -293,7 +311,59 @@ class RPCClient:
             plugin_id=plugin_id,
             payload=payload or {},
         )
-        await connection.send_frame(self._codec.encode_envelope(envelope))
+        await self._enqueue_send(connection, self._codec.encode_envelope(envelope))
+
+    async def _send_loop(self) -> None:
+        """后台发送循环：串行消费发送队列，隔离各插件发送写锁与超时。"""
+        if self._send_queue is None:
+            raise RuntimeError("没有消息队列")
+
+        await run_send_loop(
+            self._send_queue,
+            disconnected_code=ErrorCode.E_SHUTTING_DOWN,
+            disconnected_message="未连接到 Host",
+            cancel_error_code=ErrorCode.E_SHUTTING_DOWN,
+            cancel_message="连接已关闭",
+            frame_timeout_reason="Host 发送帧超时，连接已关闭",
+            on_frame_timeout=self._close_timed_out_send_connection,
+            connection_error_code=ErrorCode.E_SHUTTING_DOWN,
+        )
+
+    async def _close_timed_out_send_connection(self, connection: Connection, reason: str) -> None:
+        """关闭发送帧超时或已损坏的连接，防止半帧残留在流中。"""
+        should_notify = False
+        async with self._connection_lock:
+            if self._connection is connection:
+                self._running = False
+                self._connection = None
+                should_notify = True
+        if should_notify:
+            self._fail_pending_requests(ErrorCode.E_SHUTTING_DOWN, reason)
+            self._fail_queued_sends(ErrorCode.E_SHUTTING_DOWN, reason)
+        with contextlib.suppress(Exception):
+            await connection.close()
+        if should_notify:
+            self._notify_disconnect()
+
+    async def _enqueue_send(
+        self,
+        connection: Connection,
+        data: bytes,
+        *,
+        deadline: Optional[float] = None,
+    ) -> None:
+        """通过有界发送队列串行发送帧，确保单条排队超时或取消不拆共享连接。"""
+        await enqueue_send(
+            self._send_queue,
+            connection,
+            data,
+            deadline=deadline,
+            disconnected_code=ErrorCode.E_SHUTTING_DOWN,
+            disconnected_message="未连接到 Host",
+            on_direct_frame_timeout=self._close_timed_out_send_connection,
+            direct_timeout_reason="Host 发送帧超时，连接已关闭",
+            direct_cancel_reason="请求发送阶段被取消，连接已关闭",
+        )
 
     async def _recv_loop(self) -> None:
         """持续接收 Host 发来的消息并分发。"""
@@ -327,13 +397,19 @@ class RPCClient:
                 elif envelope.is_broadcast():
                     self._track_background_task(asyncio.create_task(self._handle_broadcast(envelope)))
         finally:
-            if self._connection is connection:
-                self._running = False
-                self._connection = None
-            self._fail_pending_requests(ErrorCode.E_SHUTTING_DOWN, disconnect_reason)
+            should_fail_pending = False
+            async with self._connection_lock:
+                if self._connection is connection:
+                    self._running = False
+                    self._connection = None
+                    should_fail_pending = True
+            if should_fail_pending:
+                self._fail_pending_requests(ErrorCode.E_SHUTTING_DOWN, disconnect_reason)
+                self._fail_queued_sends(ErrorCode.E_SHUTTING_DOWN, disconnect_reason)
             if connection is not None:
                 with contextlib.suppress(Exception):
                     await connection.close()
+            self._notify_disconnect()
 
     def _handle_response(self, envelope: Envelope) -> None:
         """处理 Host 返回的响应。
@@ -353,8 +429,14 @@ class RPCClient:
         """在连接仍可用时发送响应，对端已断开时静默跳过。"""
         if connection.is_closed:
             return
-        with contextlib.suppress(ConnectionError, ConnectionClosed):
-            await connection.send_frame(self._codec.encode_envelope(response))
+        try:
+            await self._enqueue_send(connection, self._codec.encode_envelope(response))
+        except (ConnectionError, ConnectionClosed):
+            return
+        except RPCError as exc:
+            if exc.code in {ErrorCode.E_SHUTTING_DOWN, ErrorCode.E_PLUGIN_CRASHED}:
+                return
+            logger.warning(f"发送 RPC 响应失败 ({response.method}): {exc}")
 
     async def _handle_request(self, envelope: Envelope) -> None:
         """处理 Host 发来的请求。

@@ -67,8 +67,6 @@ class PluginMessageUtils:
     def _message_sequence_to_dict(
         message_sequence: MessageSequence,
         include_binary_data: bool = True,
-        *,
-        reload_cleared_binary: bool = False,
     ) -> List[Dict[str, Any]]:
         """将消息组件序列转换为插件运行时使用的字典结构。
 
@@ -82,7 +80,6 @@ class PluginMessageUtils:
             PluginMessageUtils._component_to_dict(
                 component,
                 include_binary_data=include_binary_data,
-                reload_cleared_binary=reload_cleared_binary,
             )
             for component in message_sequence.components
         ]
@@ -91,8 +88,6 @@ class PluginMessageUtils:
     def _component_to_dict(
         component: StandardMessageComponents,
         include_binary_data: bool = True,
-        *,
-        reload_cleared_binary: bool = False,
     ) -> Dict[str, Any]:
         """将单个消息组件转换为插件运行时字典结构。
 
@@ -111,14 +106,8 @@ class PluginMessageUtils:
                 "data": component.content,
                 "hash": component.binary_hash,
             }
-            if include_binary_data and (
-                binary_data_base64 := PluginMessageUtils._binary_component_to_base64(
-                    component,
-                    "image",
-                    reload_cleared_binary=reload_cleared_binary,
-                )
-            ):
-                serialized["binary_data_base64"] = binary_data_base64
+            if include_binary_data and component.binary_data:
+                serialized["binary_data_base64"] = base64.b64encode(component.binary_data).decode("utf-8")
             return serialized
 
         if isinstance(component, EmojiComponent):
@@ -127,14 +116,8 @@ class PluginMessageUtils:
                 "data": component.content,
                 "hash": component.binary_hash,
             }
-            if include_binary_data and (
-                binary_data_base64 := PluginMessageUtils._binary_component_to_base64(
-                    component,
-                    "emoji",
-                    reload_cleared_binary=reload_cleared_binary,
-                )
-            ):
-                serialized["binary_data_base64"] = binary_data_base64
+            if include_binary_data and component.binary_data:
+                serialized["binary_data_base64"] = base64.b64encode(component.binary_data).decode("utf-8")
             return serialized
 
         if isinstance(component, VoiceComponent):
@@ -179,7 +162,6 @@ class PluginMessageUtils:
                     PluginMessageUtils._forward_component_to_dict(
                         item,
                         include_binary_data=include_binary_data,
-                        reload_cleared_binary=reload_cleared_binary,
                     )
                     for item in component.forward_components
                 ],
@@ -188,51 +170,9 @@ class PluginMessageUtils:
         return {"type": "dict", "data": component.data}
 
     @staticmethod
-    def _binary_component_to_base64(
-        component: Any,
-        image_type: str,
-        *,
-        reload_cleared_binary: bool = False,
-    ) -> Optional[str]:
-        """将图片或表情组件转换为 Base64。已清空的字节默认不再读盘回填。"""
-
-        if component.binary_data:
-            return base64.b64encode(component.binary_data).decode("utf-8")
-        if component.binary_data == b"" and not reload_cleared_binary:
-            return None
-
-        binary_hash = str(component.binary_hash or "").strip()
-        if not binary_hash:
-            return ""
-
-        try:
-            from sqlmodel import select
-
-            from src.common.database.database import get_db_session
-            from src.common.database.database_model import Images, ImageType
-            from src.common.utils.image_path import resolve_stored_image_path
-
-            target_image_type = ImageType.IMAGE if image_type == "image" else ImageType.EMOJI
-            with get_db_session(auto_commit=False) as db:
-                statement = select(Images).filter_by(image_hash=binary_hash, image_type=target_image_type).limit(1)
-                image_record = db.exec(statement).first()
-            if image_record is None or image_record.no_file_flag:
-                return ""
-
-            image_path = resolve_stored_image_path(image_record.full_path)
-            if not image_path.is_file():
-                return ""
-            return base64.b64encode(image_path.read_bytes()).decode("utf-8")
-        except Exception as exc:
-            logger.debug(f"通过 hash 加载历史媒体失败: type={image_type} hash={binary_hash} error={exc}")
-            return ""
-
-    @staticmethod
     def _forward_component_to_dict(
         component: ForwardComponent,
         include_binary_data: bool = True,
-        *,
-        reload_cleared_binary: bool = False,
     ) -> Dict[str, Any]:
         """将单个转发节点组件转换为字典结构。
 
@@ -251,7 +191,6 @@ class PluginMessageUtils:
                 PluginMessageUtils._component_to_dict(
                     item,
                     include_binary_data=include_binary_data,
-                    reload_cleared_binary=reload_cleared_binary,
                 )
                 for item in component.content
             ],
@@ -449,7 +388,6 @@ class PluginMessageUtils:
         session_message: SessionMessage,
         *,
         include_binary_data: bool = True,
-        reload_cleared_binary: bool = False,
     ) -> MessageDict:
         """
         将 SessionMessage 对象转换为字典格式（复用 MessageSequence.to_dict 方法）
@@ -457,7 +395,6 @@ class PluginMessageUtils:
         Args:
             session_message: SessionMessage 对象
             include_binary_data: 是否附带二进制的 Base64。
-            reload_cleared_binary: 为 False 时，已清空的 binary_data 不再读盘回填。
 
         Returns:
             字典格式的消息
@@ -473,7 +410,6 @@ class PluginMessageUtils:
             raw_message=PluginMessageUtils._message_sequence_to_dict(
                 session_message.raw_message,
                 include_binary_data=include_binary_data,
-                reload_cleared_binary=reload_cleared_binary,
             ),
             is_mentioned=session_message.is_mentioned,
             is_at=session_message.is_at,

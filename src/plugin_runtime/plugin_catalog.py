@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import asyncio
 import json
@@ -36,6 +37,7 @@ class PluginCatalogEntry:
     metadata_error: str
     release: Optional[Dict[str, Any]]
     has_entrypoint: bool = True
+    config: Optional[Mapping[str, Any]] = None
 
     @property
     def group_name(self) -> str:
@@ -81,17 +83,21 @@ def _read_entry(path: Path, root: Path, builtin: bool) -> Optional[PluginCatalog
         return None
     plugin_id = str(manifest["id"]).strip()
     enabled: Optional[bool] = True
+    config_snapshot: Optional[Mapping[str, Any]] = MappingProxyType({})
     errors: List[str] = []
     try:
         config_path = _resource_path(path, "config.toml")
         if config_path.is_file():
             with config_path.open("rb") as handle:
                 config = tomllib.load(handle)
+            if isinstance(config, dict):
+                config_snapshot = MappingProxyType(dict(config))
             section = config.get("plugin", {})
             if isinstance(section, dict) and "enabled" in section:
                 enabled = parse_plugin_enabled(section["enabled"])
     except (OSError, ValueError) as exc:
         enabled = None
+        config_snapshot = None
         errors.append(f"读取插件 {plugin_id} 启用配置失败：{exc}")
     release = None
     try:
@@ -104,7 +110,17 @@ def _read_entry(path: Path, root: Path, builtin: bool) -> Optional[PluginCatalog
     except (OSError, ValueError) as exc:
         errors.append(f"读取插件 {plugin_id} 安装记录失败：{exc}")
     has_entrypoint = (path / "plugin.py").is_file()
-    return PluginCatalogEntry(plugin_id, path, manifest, builtin, enabled, "; ".join(errors), release, has_entrypoint)
+    return PluginCatalogEntry(
+        plugin_id,
+        path,
+        manifest,
+        builtin,
+        enabled,
+        "; ".join(errors),
+        release,
+        has_entrypoint,
+        config_snapshot,
+    )
 
 
 class PluginCatalog:
@@ -147,6 +163,15 @@ class PluginCatalog:
         if not requested_roots.issubset(self._roots):
             return None
         return tuple(entry for entry in self._entries.values() if entry.path.parent in requested_roots)
+
+    def get_entry_by_plugin_id(self, plugin_id: str) -> Optional[PluginCatalogEntry]:
+        """当目录索引可用时，从纯内存快照按插件 ID 获取条目，不触碰文件系统。"""
+        if not self.is_initialized:
+            return None
+        for entry in self._entries.values():
+            if entry.plugin_id == plugin_id:
+                return entry
+        return None
 
     @property
     def entries(self) -> Tuple[PluginCatalogEntry, ...]:

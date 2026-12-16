@@ -1,6 +1,7 @@
 from collections import Counter
 from pathlib import Path
 from threading import Event
+from types import MappingProxyType
 from unittest.mock import Mock
 
 import asyncio
@@ -48,7 +49,7 @@ async def test_watch_scan_uses_snapshot_during_plugin_registration_changes(tmp_p
     watcher = Mock()
     manager._plugin_file_watcher = watcher
     original_paths = {plugin_id: tmp_path / plugin_id for plugin_id in ("first", "second")}
-    manager._plugin_path_cache.update(original_paths)
+    manager._plugin_path_cache = MappingProxyType(original_paths)
     supervisor._registered_plugins.update({
         plugin_id: RegisterPluginPayload(plugin_id=plugin_id) for plugin_id in original_paths
     })
@@ -70,7 +71,7 @@ async def test_watch_scan_uses_snapshot_during_plugin_registration_changes(tmp_p
         # 文件扫描暂停期间模拟主循环注销旧插件、注册新插件以及清理路径缓存。
         supervisor._registered_plugins.clear()
         supervisor._registered_plugins["new"] = RegisterPluginPayload(plugin_id="new")
-        manager._plugin_path_cache.clear()
+        manager._plugin_path_cache = MappingProxyType({})
         release.set()
         await asyncio.wait_for(refresh, timeout=3.0)
 
@@ -78,7 +79,7 @@ async def test_watch_scan_uses_snapshot_during_plugin_registration_changes(tmp_p
         assert set(manager._plugin_config_watcher_subscriptions) == {"first", "second"}
 
         # 下一轮刷新应取得新名单，并移除旧插件的监听。
-        manager._plugin_path_cache["new"] = tmp_path / "new"
+        manager._plugin_path_cache = MappingProxyType({**manager._plugin_path_cache, "new": tmp_path / "new"})
         await manager._refresh_plugin_config_watch_subscriptions()
         assert manager._plugin_path_cache == {"new": tmp_path / "new"}
         assert set(manager._plugin_config_watcher_subscriptions) == {"new"}

@@ -554,18 +554,6 @@ class ComponentQueryService:
             payload["user_id"] = user_id
         if platform:
             payload["platform"] = platform
-
-        anchor_message = context.metadata.get("anchor_message")
-        message_info = getattr(anchor_message, "message_info", None)
-        group_info = getattr(message_info, "group_info", None)
-        user_info = getattr(message_info, "user_info", None)
-
-        anchor_group_id = str(getattr(group_info, "group_id", "") or "").strip()
-        anchor_user_id = str(getattr(user_info, "user_id", "") or "").strip()
-        if anchor_group_id:
-            payload["group_id"] = anchor_group_id
-        if anchor_user_id:
-            payload["user_id"] = anchor_user_id
         return payload
 
     @staticmethod
@@ -809,20 +797,8 @@ class ComponentQueryService:
         tool_infos = self._collect_unique_component_infos(ComponentType.TOOL)
         return {name: info for name, info in tool_infos.items() if isinstance(info, ToolInfo) and info.enabled}
 
-    def get_components_by_type(self, component_type: ComponentType) -> Dict[str, ComponentInfo]:
-        """获取某类组件的全部信息。
-
-        Args:
-            component_type: 组件类型。
-
-        Returns:
-            Dict[str, ComponentInfo]: 组件名到组件信息的映射。
-        """
-
-        return self._collect_unique_component_infos(component_type)
-
     def get_plugin_config(self, plugin_name: str) -> Optional[dict]:
-        """读取指定插件的配置文件内容。
+        """读取指定插件的配置文件内容（优先命中纯内存快照，避免热路径同步读盘）。
 
         Args:
             plugin_name: 插件名称。
@@ -841,61 +817,14 @@ class ComponentQueryService:
         if supervisor is None:
             return None
 
+        if (cached_config := runtime_manager.get_cached_plugin_config(plugin_name)) is not None:
+            return cached_config
+
         try:
             return runtime_manager._load_plugin_config_for_supervisor(supervisor, plugin_name)
         except Exception as exc:
             logger.error(f"读取插件 {plugin_name} 配置失败: {exc}", exc_info=True)
             return None
-
-    def get_plugin_default_config(self, plugin_name: str) -> Optional[dict]:
-        """获取指定插件注册时上报的默认配置。
-
-        Args:
-            plugin_name: 插件名称。
-
-        Returns:
-            Optional[dict]: 默认配置字典；未找到时返回 ``None``。
-        """
-
-        runtime_manager = self._get_runtime_manager()
-        try:
-            supervisor = runtime_manager._get_supervisor_for_plugin(plugin_name)
-        except RuntimeError as exc:
-            logger.error(f"读取插件默认配置失败: {exc}")
-            return None
-
-        if supervisor is None:
-            return None
-
-        registration = supervisor._registered_plugins.get(plugin_name)
-        if registration is None:
-            return None
-        return dict(registration.default_config)
-
-    def get_plugin_config_schema(self, plugin_name: str) -> Optional[dict]:
-        """获取指定插件注册时上报的配置 Schema。
-
-        Args:
-            plugin_name: 插件名称。
-
-        Returns:
-            Optional[dict]: 配置 Schema；未找到时返回 ``None``。
-        """
-
-        runtime_manager = self._get_runtime_manager()
-        try:
-            supervisor = runtime_manager._get_supervisor_for_plugin(plugin_name)
-        except RuntimeError as exc:
-            logger.error(f"读取插件配置 Schema 失败: {exc}")
-            return None
-
-        if supervisor is None:
-            return None
-
-        registration = supervisor._registered_plugins.get(plugin_name)
-        if registration is None:
-            return None
-        return dict(registration.config_schema)
 
     def list_hook_specs(self) -> list[dict[str, Any]]:
         """返回当前运行时公开的 Hook 规格清单。

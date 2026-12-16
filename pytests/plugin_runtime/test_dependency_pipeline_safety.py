@@ -64,13 +64,13 @@ async def test_disabled_plugin_is_skipped_before_manifest_and_dependency_analysi
     )
     (enabled_dir / "plugin.py").write_text("", encoding="utf-8")
     pipeline = PluginDependencyPipeline(project_root=tmp_path)
-    original_load = pipeline._manifest_validator.load_from_plugin_path
+    original_load = ManifestValidator.load_from_plugin_path
 
-    def load_manifest(path: Path, require_entrypoint: bool = True) -> Optional[PluginManifest]:
+    def load_manifest(self: ManifestValidator, path: Path, require_entrypoint: bool = True) -> Optional[PluginManifest]:
         assert path != disabled_dir
-        return original_load(path, require_entrypoint=require_entrypoint)
+        return original_load(self, path, require_entrypoint=require_entrypoint)
 
-    monkeypatch.setattr(pipeline._manifest_validator, "load_from_plugin_path", load_manifest)
+    monkeypatch.setattr(ManifestValidator, "load_from_plugin_path", load_manifest)
     monkeypatch.setattr(ManifestValidator, "get_installed_package_version", lambda self, name: None)
     installer = AsyncMock(return_value=(True, ""))
     monkeypatch.setattr(pipeline, "install_requirements", installer)
@@ -259,3 +259,34 @@ async def test_transitive_dependency_preserves_installed_package(
         text=True,
     )
     assert check.stdout.splitlines() == ["13.0.0", str(expected_success)]
+
+
+@pytest.mark.asyncio
+async def test_dependency_pipeline_dynamic_compatibility_and_update_notice_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.plugin_runtime import dependency_pipeline as pipeline_mod
+    from src.plugin_runtime import update_compatibility_notice as notice_mod
+
+    flag = False
+    monkeypatch.setattr(pipeline_mod, "is_force_plugin_compatibility_enabled", lambda: flag)
+    pipeline = PluginDependencyPipeline(project_root=tmp_path)
+    assert pipeline._create_manifest_validator()._force_plugin_compatibility is False
+    flag = True
+    assert pipeline._create_manifest_validator()._force_plugin_compatibility is True
+
+    # update_compatibility_notice 默认根目录动态读取 third_party_plugin_root()，并在线程池扫描。
+    plugins_root = tmp_path / "dynamic_plugins"
+    bad_plugin = plugins_root / "old_plugin"
+    bad_plugin.mkdir(parents=True)
+    (bad_plugin / "_manifest.json").write_text(
+        '{"manifest_version":2,"id":"old.plugin","name":"Old","version":"1.0.0",'
+        '"host_application":{"min_version":"1.0.0","max_version":"1.5.0"}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(notice_mod, "third_party_plugin_root", lambda: plugins_root)
+    notices = await notice_mod.collect_update_incompatible_plugins(
+        "1.4.0", "2.0.0", marketplace_loader=AsyncMock(return_value=[])
+    )
+    assert len(notices) == 1
+    assert notices[0].plugin_id == "old.plugin"

@@ -34,7 +34,7 @@ from .sources import download_source, fetch_information_file, load_source_settin
 logger = get_logger("plugin_market")
 _PARSED_CATALOG_LIMIT = 8
 _parsed_catalog_lock = RLock()
-_parsed_catalogs: "OrderedDict[Tuple[str, str, str], Tuple[List[Dict[str, Any]], FrozenSet[str]]]" = OrderedDict()
+_parsed_catalogs: "OrderedDict[Tuple[str, str], Tuple[str, str, List[Dict[str, Any]], FrozenSet[str]]]" = OrderedDict()
 
 
 def _payload_token(cache_meta: Dict[str, Any], payload: str) -> str:
@@ -51,21 +51,32 @@ def _download_source_token() -> str:
     return f"{source.id}:{source.clone_prefix}"
 
 
-def _load_parsed_catalog(key: Tuple[str, str, str]) -> Optional[Tuple[List[Dict[str, Any]], FrozenSet[str]]]:
+def _load_parsed_catalog(
+    source_key: Tuple[str, str],
+    details_token: str,
+    versions_token: str,
+) -> Optional[Tuple[List[Dict[str, Any]], FrozenSet[str]]]:
     with _parsed_catalog_lock:
-        entry = _parsed_catalogs.get(key)
+        entry = _parsed_catalogs.get(source_key)
         if entry is None:
             return None
-        _parsed_catalogs.move_to_end(key)
-        return entry
+        cached_details_token, cached_versions_token, plugins, indexed_ids = entry
+        if cached_details_token != details_token or cached_versions_token != versions_token:
+            return None
+        _parsed_catalogs.move_to_end(source_key)
+        return plugins, indexed_ids
 
 
 def _store_parsed_catalog(
-    key: Tuple[str, str, str], plugins: List[Dict[str, Any]], indexed_ids: FrozenSet[str]
+    source_key: Tuple[str, str],
+    details_token: str,
+    versions_token: str,
+    plugins: List[Dict[str, Any]],
+    indexed_ids: FrozenSet[str],
 ) -> None:
     with _parsed_catalog_lock:
-        _parsed_catalogs[key] = (plugins, indexed_ids)
-        _parsed_catalogs.move_to_end(key)
+        _parsed_catalogs[source_key] = (details_token, versions_token, plugins, indexed_ids)
+        _parsed_catalogs.move_to_end(source_key)
         while len(_parsed_catalogs) > _PARSED_CATALOG_LIMIT:
             _parsed_catalogs.popitem(last=False)
 
@@ -205,8 +216,8 @@ async def _snapshot_with_index(
     )
     details_token = _payload_token(details["cache"], details["data"])
     versions_token = _payload_token(versions["cache"], versions["data"])
-    cache_key = (details_token, versions_token, await asyncio.to_thread(_download_source_token))
-    cached = _load_parsed_catalog(cache_key)
+    source_key = (source, await asyncio.to_thread(_download_source_token))
+    cached = _load_parsed_catalog(source_key, details_token, versions_token)
     if cached is None:
         def parse() -> Tuple[List[Dict[str, Any]], FrozenSet[str]]:
             index = parse_release_index(versions["data"])
@@ -216,7 +227,7 @@ async def _snapshot_with_index(
             return _catalog(items, index), frozenset(entry.id for entry in index.plugins)
 
         plugins, indexed_ids = await asyncio.to_thread(parse)
-        _store_parsed_catalog(cache_key, plugins, indexed_ids)
+        _store_parsed_catalog(source_key, details_token, versions_token, plugins, indexed_ids)
     else:
         plugins, indexed_ids = cached
     return plugins, {

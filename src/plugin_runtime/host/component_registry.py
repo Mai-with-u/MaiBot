@@ -795,26 +795,12 @@ class ComponentRegistry:
         self._add_component_entry(component)
         return True
 
-    def register_plugin_components(
+    def prepare_plugin_components(
         self,
         plugin_id: str,
         components: Sequence[ComponentDeclaration | Dict[str, Any]],
-    ) -> int:
-        """批量替换一个插件的组件集合。
-
-        该方法会先完整校验所有组件声明，只有全部通过后才会替换旧组件，
-        从而避免插件进入半注册状态。
-
-        Args:
-            plugin_id: 插件 ID。
-            components: 强类型 ``ComponentDeclaration`` 或组件声明字典序列。
-
-        Returns:
-            int: 实际注册的组件数量。
-
-        Raises:
-            ComponentRegistrationError: 任一组件声明不合法时抛出。
-        """
+    ) -> List[ComponentEntry]:
+        """校验并构造一个插件的全部待注册组件（两阶段提交第一阶段，不改动状态）。"""
 
         prepared_components: List[ComponentEntry] = []
         for component_data in components:
@@ -856,10 +842,42 @@ class ComponentRegistry:
             ):
                 raise ComponentRegistrationError(f"回复扩展组件名称重复：{component.full_name}")
             names[component.full_name] = component
+        return prepared_components
+
+    def commit_plugin_components(
+        self,
+        plugin_id: str,
+        prepared_components: Sequence[ComponentEntry],
+    ) -> int:
+        """用预校验后的组件集合原子替换指定插件的已注册组件（两阶段提交第二阶段）。"""
         self.remove_components_by_plugin(plugin_id)
         for component in prepared_components:
             self._add_component_entry(component)
         return len(prepared_components)
+
+    def register_plugin_components(
+        self,
+        plugin_id: str,
+        components: Sequence[ComponentDeclaration | Dict[str, Any]],
+    ) -> int:
+        """批量替换一个插件的组件集合。
+
+        该方法会先完整校验所有组件声明，只有全部通过后才会替换旧组件，
+        从而避免插件进入半注册状态。
+
+        Args:
+            plugin_id: 插件 ID。
+            components: 强类型 ``ComponentDeclaration`` 或组件声明字典序列。
+
+        Returns:
+            int: 实际注册的组件数量。
+
+        Raises:
+            ComponentRegistrationError: 任一组件声明不合法时抛出。
+        """
+
+        prepared_components = self.prepare_plugin_components(plugin_id, components)
+        return self.commit_plugin_components(plugin_id, prepared_components)
 
     def remove_components_by_plugin(self, plugin_id: str) -> int:
         """移除某个插件的所有组件，返回移除数量。

@@ -94,6 +94,8 @@ class PluginLoader:
         """
         self._loaded_plugins: Dict[str, PluginMeta] = {}
         self._failed_plugins: Dict[str, str] = {}
+        self._host_version = host_version
+        self._force_plugin_compatibility = force_plugin_compatibility
         self._manifest_validator = ManifestValidator(
             host_version=host_version,
             force_plugin_compatibility=force_plugin_compatibility,
@@ -201,6 +203,73 @@ class PluginLoader:
                 candidates[plugin_id] = candidate
 
         return candidates, duplicate_candidates
+
+    def discover_candidate_for_plugin(
+        self,
+        plugin_dirs: List[str],
+        plugin_id: str,
+    ) -> Tuple[Optional[PluginCandidate], Optional[str]]:
+        """按目标插件 ID 定向定位候选插件目录，跳过无关插件目录与全量校验。"""
+        target_plugin_id = str(plugin_id or "").strip()
+        if not target_plugin_id:
+            return None, "插件 ID 不能为空"
+
+        validator = ManifestValidator(
+            host_version=self._host_version,
+            force_plugin_compatibility=self._force_plugin_compatibility,
+        )
+        matched_dirs: List[Path] = []
+        matched_candidate: Optional[PluginCandidate] = None
+        last_error: Optional[str] = None
+
+        for base_dir_str in plugin_dirs:
+            base_dir = Path(base_dir_str)
+            if not base_dir.is_dir():
+                continue
+
+            for plugin_dir in sorted(
+                entry for entry in base_dir.iterdir() if entry.is_dir() and not is_reserved_plugin_directory(entry)
+            ):
+                plugin_path = plugin_dir / "plugin.py"
+                if not plugin_path.is_file():
+                    continue
+
+                manifest_data, _read_error = self._read_raw_manifest(plugin_dir)
+                if manifest_data is None:
+                    continue
+                raw_plugin_id = str(manifest_data.get("id") or "").strip()
+                if raw_plugin_id != target_plugin_id:
+                    continue
+
+                raw_plugin_type = self._extract_raw_plugin_type(manifest_data)
+                if not self._raw_plugin_type_matches_filter(plugin_dir, raw_plugin_type):
+                    continue
+
+                matched_dirs.append(plugin_dir)
+                manifest = validator.parse_manifest(
+                    manifest_data,
+                    source=target_plugin_id,
+                    skip_runtime_validation=is_plugin_disabled(plugin_dir),
+                )
+                if manifest is None:
+                    errors = "; ".join(validator.errors)
+                    last_error = f"manifest 校验失败: {errors}" if errors else "manifest 校验失败"
+                    continue
+
+                if not self._plugin_type_matches_filter(plugin_dir, manifest):
+                    matched_dirs.pop()
+                    continue
+
+                matched_candidate = (plugin_dir, manifest, plugin_path)
+
+        if len(matched_dirs) > 1:
+            conflict_paths = ", ".join(str(path) for path in matched_dirs)
+            return None, f"检测到重复插件 ID: {conflict_paths}"
+        if matched_candidate is not None:
+            return matched_candidate, None
+        if last_error is not None:
+            return None, last_error
+        return None, f"未找到插件: {target_plugin_id}"
 
     def _discover_single_candidate(self, plugin_dir: Path) -> Optional[Tuple[str, PluginCandidate]]:
         """发现并校验单个插件目录，单次读取 ``_manifest.json`` 复用原始字典。"""
@@ -371,23 +440,35 @@ class PluginLoader:
         synthetic_module_name = self._build_safe_module_name(plugin_id)
 
         for module_name, module in list(sys.modules.items()):
-            if module_name == synthetic_module_name:
+            if module_name == synthetic_module_name or module_name.startswith(f"{synthetic_module_name}."):
                 removed_modules.append(module_name)
                 sys.modules.pop(module_name, None)
                 continue
 
             module_file = getattr(module, "__file__", None)
-            if module_file is None:
+            if module_file is not None:
+                try:
+                    module_path = Path(module_file).resolve()
+                except Exception:
+                    continue
+                if module_path.is_relative_to(plugin_path):
+                    removed_modules.append(module_name)
+                    sys.modules.pop(module_name, None)
                 continue
 
-            try:
-                module_path = Path(module_file).resolve()
-            except Exception:
+            # PEP 420 命名空间子包的 __file__ 为 None，通过 __path__ 检查是否位于插件目录内
+            module_paths = getattr(module, "__path__", None)
+            if module_paths is None:
                 continue
-
-            if module_path.is_relative_to(plugin_path):
-                removed_modules.append(module_name)
-                sys.modules.pop(module_name, None)
+            for entry in list(module_paths):
+                try:
+                    resolved_entry = Path(entry).resolve()
+                except Exception:
+                    continue
+                if resolved_entry.is_relative_to(plugin_path):
+                    removed_modules.append(module_name)
+                    sys.modules.pop(module_name, None)
+                    break
 
         importlib.invalidate_caches()
         return removed_modules
@@ -629,10 +710,11 @@ class PluginLoader:
                             manifest=manifest,
                         )
         except Exception:
-            sys.modules.pop(module_name, None)
+            self.purge_plugin_modules(plugin_id, str(plugin_dir))
             raise
 
         logger.error(f"插件 {plugin_id} 缺少 create_plugin 工厂函数且未检测到旧版 BasePlugin")
+        self.purge_plugin_modules(plugin_id, str(plugin_dir))
         return None
 
     @staticmethod

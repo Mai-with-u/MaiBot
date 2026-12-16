@@ -50,7 +50,11 @@ class MarketCache:
                     value = loader()
                     # TTL 从拉取完成时计算，慢请求不消耗缓存有效期。
                     with self._lock:
-                        etag = self._allocate_etag()
+                        existing_entry = self._entries.get(key)
+                        if existing_entry is not None and existing_entry[1] == value:
+                            etag = existing_entry[2]
+                        else:
+                            etag = self._allocate_etag()
                         entry = (time.monotonic(), value, etag)
                         if self._pending.get(key) is pending:
                             self._entries[key] = entry

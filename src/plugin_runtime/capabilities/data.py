@@ -4,11 +4,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import asyncio
+import contextlib
 import random
 import re
 import time
 
 from src.common.logger import get_logger
+from src.plugin_runtime.transport.base import MAX_FRAME_SIZE
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
@@ -28,6 +30,9 @@ _UNREADY_EMOJI_SEMANTIC_MATCH_MESSAGES = (
 def _is_unready_emoji_semantic_match(exc: ValueError) -> bool:
     """语义索引或 Embedding 尚未就绪时才允许回退编辑距离。"""
     return str(exc) in _UNREADY_EMOJI_SEMANTIC_MATCH_MESSAGES
+
+
+_EMOJI_GET_ALL_FRAME_BUDGET_BYTES = MAX_FRAME_SIZE - 512 * 1024
 
 
 class RuntimeDataCapabilityMixin:
@@ -721,9 +726,15 @@ class RuntimeDataCapabilityMixin:
 
             include_bytes = bool(args.get("include_binary_data") or args.get("include_bytes"))
             emojis_source = list(emoji_manager.emojis)
+            truncated = False
+
+            def _estimate_payload_bytes(item: Dict[str, str]) -> int:
+                return sum(len(k.encode("utf-8")) + len(v.encode("utf-8")) + 6 for k, v in item.items()) + 16
 
             def build() -> List[Dict[str, str]]:
+                nonlocal truncated
                 emojis: List[Dict[str, str]] = []
+                used_bytes = 256
                 for emoji in emojis_source:
                     emotion = self._normalize_emoji_tags(emoji) or "随机表情"
                     if not include_bytes:
@@ -741,11 +752,24 @@ class RuntimeDataCapabilityMixin:
                     if not serialized["emotion"]:
                         serialized["emotion"] = "随机表情"
                     serialized["hash"] = emoji.file_hash or ""
+                    item_bytes = _estimate_payload_bytes(serialized)
+                    if used_bytes + item_bytes > _EMOJI_GET_ALL_FRAME_BUDGET_BYTES:
+                        truncated = True
+                        logger.warning(
+                            f"[cap.emoji.get_all] 响应达到帧预算上限 "
+                            f"({used_bytes}/{_EMOJI_GET_ALL_FRAME_BUDGET_BYTES} bytes)，"
+                            f"已提前截断并仅返回 {len(emojis)}/{len(emojis_source)} 个表情包"
+                        )
+                        break
+                    used_bytes += item_bytes
                     emojis.append(serialized)
                 return emojis
 
             emojis = await asyncio.to_thread(build) if include_bytes else build()
-            return {"success": True, "emojis": emojis}
+            response: Dict[str, Any] = {"success": True, "emojis": emojis}
+            if truncated:
+                response["truncated"] = True
+            return response
         except Exception as e:
             logger.error(f"[cap.emoji.get_all] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
@@ -775,16 +799,20 @@ class RuntimeDataCapabilityMixin:
         if not emoji_base64:
             return {"success": False, "error": "缺少必要参数 emoji_base64"}
 
+        temp_file_path: Optional[Path] = None
+        keep_temp_file = False
         try:
             from src.common.utils.utils_image import ImageUtils
 
             count_before = len(emoji_manager.emojis)
 
             def prepare() -> Optional[Path]:
-                temp_file_path = self._build_emoji_temp_path()
-                if not ImageUtils.base64_to_image(emoji_base64, str(temp_file_path)):
+                candidate_path = self._build_emoji_temp_path()
+                if not ImageUtils.base64_to_image(emoji_base64, str(candidate_path)):
+                    with contextlib.suppress(OSError):
+                        candidate_path.unlink(missing_ok=True)
                     return None
-                return temp_file_path
+                return candidate_path
 
             temp_file_path = await asyncio.to_thread(prepare)
             if temp_file_path is None:
@@ -810,6 +838,7 @@ class RuntimeDataCapabilityMixin:
                     "hash": None,
                 }
 
+            keep_temp_file = True
             count_after = len(emoji_manager.emojis)
             replaced = count_after <= count_before
             new_emoji = next(
@@ -833,6 +862,10 @@ class RuntimeDataCapabilityMixin:
         except Exception as e:
             logger.error(f"[cap.emoji.register] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
+        finally:
+            if temp_file_path is not None and not keep_temp_file:
+                with contextlib.suppress(OSError):
+                    await asyncio.to_thread(temp_file_path.unlink, missing_ok=True)
 
     async def _cap_emoji_delete(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
         from src.emoji_system.emoji_manager import emoji_manager

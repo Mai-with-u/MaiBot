@@ -1,7 +1,7 @@
 """插件 WebUI 协议：共享 API 边界，分别定义简单组件页面与隔离 HTML 页面。"""
 
 from pathlib import Path, PureWindowsPath
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 import hashlib
@@ -437,10 +437,11 @@ class CustomPage(Page):
     uploads: Dict[Identifier, ImageUpload] = Field(default_factory=dict)
     # Runner 在线程读取产物；Host 保存已校验快照，不开放插件文件目录。
     document: str = Field(min_length=1)
+    _document_revision: str = PrivateAttr(default="")
 
     @property
     def document_revision(self) -> str:
-        return hashlib.sha256(self.document.encode("utf-8")).hexdigest()
+        return self._document_revision
 
     @model_validator(mode="after")
     def validate_page(self) -> "CustomPage":
@@ -453,6 +454,7 @@ class CustomPage(Page):
             parameter = binding.parameters.get("upload_id") if binding is not None else None
             if parameter is None or parameter.type != "string" or not parameter.required:
                 raise ValueError("图片上传必须绑定接受必填字符串 upload_id 的 action")
+        self._document_revision = hashlib.sha256(self.document.encode("utf-8")).hexdigest()
         return self
 
 
