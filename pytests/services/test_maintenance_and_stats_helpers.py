@@ -1,13 +1,22 @@
-from datetime import datetime
+from datetime import datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, List
+from unittest.mock import AsyncMock
 
+import asyncio
 import pytest
-from sqlmodel import Session, create_engine
+from PIL import Image
+from sqlalchemy import event
+from sqlmodel import Session, SQLModel, create_engine
 
+from src.common.database.database_model import Messages, OnlineTime
 from src.prompt.prompt_manager import Prompt, PromptManager
 from src.services import image_path_maintenance_service as image_maint
+from src.services import statistics_service
 from src.services import tool_record_cleanup_service as tool_cleanup
+from src.services.html_render_service import HTMLRenderService, HtmlRenderRequest
 from src.services.maintenance_task_store import load_maintenance_task_state, save_maintenance_task_state
 from src.services.statistics_usage_rules import merge_time_intervals, sum_merged_interval_seconds
 
@@ -176,3 +185,249 @@ async def test_prompt_manager_readonly_render_and_trimmed_write_api():
     manager.load_prompts()
     assert isinstance(manager.prompts, dict)
     assert SimpleNamespace(loaded=manager._loaded_from_files).loaded is True
+
+
+def _png_bytes() -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (2, 2), color=(255, 0, 0)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_html_render_waits_for_active_renders_to_drain_before_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = HTMLRenderService()
+    config = SimpleNamespace(
+        enabled=True,
+        concurrency_limit=2,
+        render_timeout_sec=5.0,
+        restart_after_render_count=2,
+    )
+    monkeypatch.setattr(service, "_get_render_config", lambda: config)
+    monkeypatch.setattr(service, "_configure_page", AsyncMock())
+    png = _png_bytes()
+    monkeypatch.setattr(service, "_capture_image", AsyncMock(return_value=png))
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    third_waiting = asyncio.Event()
+    active_browsers: List[int] = []
+    reset_calls_during_active: List[int] = []
+    browser_seq = 0
+
+    class FakeContext:
+        async def new_page(self) -> SimpleNamespace:
+            return SimpleNamespace()
+
+        async def close(self) -> None:
+            return None
+
+    class FakeBrowser:
+        def __init__(self, seq: int) -> None:
+            self.seq = seq
+            self.connected = True
+
+        def is_connected(self) -> bool:
+            return self.connected
+
+        async def new_context(self, **_kwargs: Any) -> FakeContext:
+            active_browsers.append(self.seq)
+            if self.seq == 1 and len(active_browsers) == 1:
+                first_started.set()
+                await release_first.wait()
+            return FakeContext()
+
+    async def fake_ensure(_cfg: Any) -> FakeBrowser:
+        nonlocal browser_seq
+        if service._browser is None:
+            browser_seq += 1
+            service._browser = FakeBrowser(browser_seq)
+        return service._browser
+
+    async def fake_reset(restart_playwright: bool = False) -> None:
+        del restart_playwright
+        reset_calls_during_active.append(service._active_renders)
+        if service._browser is not None:
+            service._browser.connected = False
+        service._browser = None
+
+    monkeypatch.setattr(service, "_ensure_browser", fake_ensure)
+    monkeypatch.setattr(service, "reset_browser", fake_reset)
+
+    task1 = asyncio.create_task(service.render_html_to_png(HtmlRenderRequest(html="<p>1</p>")))
+    await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+    # 在途期间完成 2 次渲染达到 restart_after_render_count=2，不应关闭仍在使用的浏览器。
+    await service.render_html_to_png(HtmlRenderRequest(html="<p>2</p>"))
+    await service.render_html_to_png(HtmlRenderRequest(html="<p>3</p>"))
+    assert service._restart_pending is True
+    assert reset_calls_during_active == []
+    assert service._active_renders == 1
+
+    # 第四个请求在 _restart_pending 期间排队等待，待第一个请求完成后再以新浏览器执行。
+    async def run_fourth() -> Any:
+        third_waiting.set()
+        return await service.render_html_to_png(HtmlRenderRequest(html="<p>4</p>"))
+
+    task4 = asyncio.create_task(run_fourth())
+    await asyncio.wait_for(third_waiting.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+    assert reset_calls_during_active == []
+
+    release_first.set()
+    await asyncio.gather(task1, task4)
+    # task1 收尾触发第 2 次累计重建，task4（第 4 次渲染）再次命中周期 2，两次均在 _active_renders == 0 时重建。
+    assert reset_calls_during_active == [0, 0]
+    assert active_browsers == [1, 1, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_statistics_single_flight_and_usage_hourly_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = statistics_service.build_empty_dashboard_statistics()
+    monkeypatch.setattr(statistics_service, "get_cached_dashboard_statistics", lambda _hours: None)
+    monkeypatch.setattr(statistics_service, "store_dashboard_statistics_cache", lambda *_args, **_kwargs: None)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    compute_calls = 0
+
+    async def slow_compute(hours: int = 24, **_kwargs: Any) -> Any:
+        nonlocal compute_calls
+        compute_calls += 1
+        assert hours == 24
+        entered.set()
+        await release.wait()
+        return data
+
+    monkeypatch.setattr(statistics_service, "compute_dashboard_statistics", slow_compute)
+
+    first = asyncio.create_task(statistics_service.get_dashboard_statistics(24))
+    second = asyncio.create_task(statistics_service.get_dashboard_statistics(24))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert await second is data
+    assert compute_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_compute_dashboard_statistics_auto_refreshes_usage_hourly(monkeypatch: pytest.MonkeyPatch) -> None:
+    refreshed: List[tuple[float, bool]] = []
+    seen_usage_hourly: List[Any] = []
+    marker_state = SimpleNamespace(ready=False, cursor=0)
+
+    def fake_refresh(*, time_budget_seconds: float = 20.0, wait_for_lock: bool = True) -> Any:
+        refreshed.append((time_budget_seconds, wait_for_lock))
+        return marker_state
+
+    def fake_window(_start: datetime, _end: datetime, _inclusive: bool, usage_hourly: Any) -> None:
+        seen_usage_hourly.append(usage_hourly)
+        return None
+
+    monkeypatch.setattr("src.services.statistics_usage_hourly.refresh_usage_hourly", fake_refresh)
+    monkeypatch.setattr(statistics_service, "_window_usage_items", fake_window)
+    monkeypatch.setattr(
+        statistics_service,
+        "get_summary_statistics",
+        AsyncMock(return_value=statistics_service.build_empty_dashboard_statistics().summary),
+    )
+    monkeypatch.setattr(statistics_service, "get_model_statistics", AsyncMock(return_value=[]))
+    monkeypatch.setattr(statistics_service, "get_hourly_statistics", AsyncMock(return_value=[]))
+    monkeypatch.setattr(statistics_service, "get_hourly_online_seconds", AsyncMock(return_value={}))
+    monkeypatch.setattr(statistics_service, "get_daily_statistics", AsyncMock(return_value=[]))
+    monkeypatch.setattr(statistics_service, "get_recent_activity", AsyncMock(return_value=[]))
+
+    await statistics_service.compute_dashboard_statistics(hours=24)
+    assert len(refreshed) == 1
+    assert refreshed[0][1] is False
+    assert seen_usage_hourly == [marker_state]
+
+
+def test_apply_summary_activity_uses_and_filter_and_single_message_query(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'stats.db'}")
+    SQLModel.metadata.create_all(engine, tables=[OnlineTime.__table__, Messages.__table__])
+    start = datetime(2026, 12, 1, 10, 0, 0)
+    end = datetime(2026, 12, 1, 12, 0, 0)
+
+    with Session(engine) as session:
+        session.add_all(
+            [
+                OnlineTime(
+                    timestamp=start,
+                    duration_minutes=60,
+                    start_timestamp=start - timedelta(minutes=30),
+                    end_timestamp=start + timedelta(minutes=30),
+                ),
+                OnlineTime(
+                    timestamp=start - timedelta(hours=2),
+                    duration_minutes=60,
+                    start_timestamp=start - timedelta(hours=3),
+                    end_timestamp=start - timedelta(hours=1),
+                ),
+                Messages(
+                    message_id="m1",
+                    timestamp=start + timedelta(minutes=10),
+                    platform="qq",
+                    user_id="u1",
+                    user_nickname="u1",
+                    session_id="s1",
+                    raw_content=b"",
+                ),
+                Messages(
+                    message_id="m2",
+                    timestamp=start + timedelta(minutes=20),
+                    platform="qq",
+                    user_id="u2",
+                    user_nickname="u2",
+                    session_id="s1",
+                    reply_to="m1",
+                    raw_content=b"",
+                ),
+                Messages(
+                    message_id="notice",
+                    timestamp=start + timedelta(minutes=25),
+                    platform="qq",
+                    user_id="u2",
+                    user_nickname="u2",
+                    session_id="s1",
+                    reply_to="m1",
+                    raw_content=b"",
+                ),
+            ]
+        )
+        session.commit()
+
+    @contextmanager
+    def session_factory(auto_commit: bool = False):
+        del auto_commit
+        with Session(engine, expire_on_commit=False) as session:
+            yield session
+
+    monkeypatch.setattr(statistics_service, "get_db_session", session_factory)
+
+    executed_sql: List[str] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        executed_sql.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        summary = statistics_service.build_empty_dashboard_statistics().summary
+        statistics_service._apply_summary_activity(summary, start, end)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+        engine.dispose()
+
+    assert summary.online_time == 1800.0
+    assert summary.total_messages == 2
+    assert summary.total_replies == 1
+    online_queries = [sql for sql in executed_sql if "online_time" in sql]
+    message_queries = [sql for sql in executed_sql if "mai_messages" in sql]
+    assert len(online_queries) == 1 and " OR " not in online_queries[0].upper()
+    assert len(message_queries) == 1

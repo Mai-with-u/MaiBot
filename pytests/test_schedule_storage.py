@@ -597,3 +597,13 @@ async def test_condition_timeout_has_a_failed_receipt(
     stored = ScheduleRepository(tmp_path).list(True, "owner")[0]
     assert stored["status"] == "failed"
     assert stored["error"] == "TimeoutError"
+
+
+def test_readonly_list_for_missing_session_does_not_cache_empty_store(tmp_path: Path) -> None:
+    repository = ScheduleRepository(tmp_path)
+    assert repository.list(session_id="never-scheduled") == []
+    assert "never-scheduled" not in repository._stores
+    assert not (tmp_path / "never-scheduled.json").exists()
+    assert repository.due_sessions(None) == ([], [])
+    with pytest.raises(ValueError):
+        repository.list(session_id="../escape")

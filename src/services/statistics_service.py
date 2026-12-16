@@ -1,8 +1,9 @@
 from datetime import datetime, timedelta
-from sqlalchemy import case, desc, func, or_
+from sqlalchemy import case, desc, func
 from sqlmodel import col, select
 from threading import Lock
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, cast
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Tuple, cast
+from weakref import WeakKeyDictionary
 
 import asyncio
 
@@ -15,7 +16,7 @@ from .statistics_usage_rules import (
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Messages, ModelUsage, OnlineTime, ToolRecord
 from src.common.logger import get_logger
-from src.common.message_repository import count_messages, message_time_expression
+from src.common.message_repository import message_time_expression
 from src.webui.schemas.statistics import (
     DashboardData,
     DetailedStatisticsData,
@@ -32,6 +33,11 @@ DEFAULT_DASHBOARD_CACHE_HOURS = (24, 168, 720)
 _SPARSE_TIME_SERIES_FIELDS = ("hourly_data", "daily_data")
 MODEL_USAGE_BATCH_SIZE = 1000
 _dashboard_cache_write_lock = Lock()
+_dashboard_inflight_by_loop: WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    Dict[Tuple[int, bool], asyncio.Task[DashboardData]],
+] = WeakKeyDictionary()
+_DASHBOARD_USAGE_HOURLY_BUDGET_SECONDS = 2.0
 
 
 def _select(*entities: Any) -> Any:
@@ -99,6 +105,26 @@ def _usage_totals(items: list[Any]) -> dict[str, Any]:
     return totals
 
 
+def _resolve_window_usage_items(start_time: datetime, end_time: datetime, end_inclusive: bool, usage_hourly: Any):
+    """未传入小时汇总状态时先短暂增量刷新，再在就绪时按小时汇总读取窗口用量。"""
+    if usage_hourly is None:
+        from src.services.statistics_usage_hourly import refresh_usage_hourly
+
+        usage_hourly = refresh_usage_hourly(
+            time_budget_seconds=_DASHBOARD_USAGE_HOURLY_BUDGET_SECONDS,
+            wait_for_lock=False,
+        )
+    return _window_usage_items(start_time, end_time, end_inclusive, usage_hourly)
+
+
+async def _load_and_cache_dashboard_statistics(hours: int, *, use_cache: bool) -> DashboardData:
+    generated_at = datetime.now()
+    data = await compute_dashboard_statistics(hours=hours, generated_at=generated_at)
+    if use_cache:
+        await asyncio.to_thread(store_dashboard_statistics_cache, {hours: data}, generated_at=generated_at, merge=True)
+    return data
+
+
 async def get_dashboard_statistics(hours: int = 24, *, use_cache: bool = True) -> DashboardData:
     """获取 WebUI 仪表盘统计数据。"""
     if use_cache:
@@ -106,11 +132,22 @@ async def get_dashboard_statistics(hours: int = 24, *, use_cache: bool = True) -
         if cached_data is not None:
             return cached_data
 
-    generated_at = datetime.now()
-    data = await compute_dashboard_statistics(hours=hours, generated_at=generated_at)
-    if use_cache:
-        await asyncio.to_thread(store_dashboard_statistics_cache, {hours: data}, generated_at=generated_at, merge=True)
-    return data
+    loop = asyncio.get_running_loop()
+    inflight = _dashboard_inflight_by_loop.setdefault(loop, {})
+    key = (hours, use_cache)
+    task = inflight.get(key)
+    if task is None or task.done():
+        task = loop.create_task(_load_and_cache_dashboard_statistics(hours, use_cache=use_cache))
+        inflight[key] = task
+
+        def _cleanup_inflight(completed: asyncio.Task[DashboardData]) -> None:
+            if inflight.get(key) is completed:
+                inflight.pop(key, None)
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(_cleanup_inflight)
+    return await asyncio.shield(task)
 
 
 def build_empty_dashboard_statistics() -> DashboardData:
@@ -148,7 +185,7 @@ async def compute_dashboard_statistics(
     """获取 WebUI 仪表盘统计数据；小时汇总就绪时用量部分读汇总，结果与直接查明细一致。"""
     now = generated_at or datetime.now()
     start_time = now - timedelta(hours=hours)
-    usage_items = await asyncio.to_thread(_window_usage_items, start_time, now, True, usage_hourly)
+    usage_items = await asyncio.to_thread(_resolve_window_usage_items, start_time, now, True, usage_hourly)
 
     summary = await get_summary_statistics(start_time, now, usage_items=usage_items)
     model_stats = await get_model_statistics(start_time, now, usage_items=usage_items)
@@ -217,6 +254,10 @@ async def refresh_dashboard_statistics_cache(
     hours_values: tuple[int, ...] = DEFAULT_DASHBOARD_CACHE_HOURS, *, usage_hourly: Any = None,
 ) -> None:
     """刷新 WebUI 仪表盘统计数据快照。"""
+    if usage_hourly is None:
+        from src.services.statistics_usage_hourly import refresh_usage_hourly
+
+        usage_hourly = await asyncio.to_thread(refresh_usage_hourly)
     generated_at = datetime.now()
     cache_entries: Dict[int, DashboardData] = {}
     for hours in hours_values:
@@ -449,30 +490,36 @@ def _apply_summary_usage(summary: StatisticsSummary, result: Any) -> None:
 
 
 def _apply_summary_activity(summary: StatisticsSummary, start_time: datetime, end_time: datetime) -> None:
+    time_expr = message_time_expression("statistics_time")
     with get_db_session(auto_commit=False) as session:
-        statement = select(OnlineTime).where(
-            or_(
-                col(OnlineTime.start_timestamp) >= start_time,
+        online_records = session.exec(
+            select(OnlineTime.start_timestamp, OnlineTime.end_timestamp).where(
+                col(OnlineTime.start_timestamp) <= end_time,
                 col(OnlineTime.end_timestamp) >= start_time,
             )
-        )
-        online_records = session.exec(statement).all()
+        ).all()
+        counts = session.exec(
+            _select(
+                func.count().label("total_messages"),
+                func.coalesce(
+                    func.sum(case((col(Messages.reply_to).is_not(None), 1), else_=0)),
+                    0,
+                ).label("total_replies"),
+            ).where(
+                col(Messages.message_id) != "notice",
+                time_expr >= start_time,
+                time_expr <= end_time,
+            )
+        ).first()
 
     summary.online_time = sum_merged_interval_seconds(
-        ((record.start_timestamp, record.end_timestamp) for record in online_records),
+        online_records,
         start_time=start_time,
         end_time=end_time,
     )
-
-    summary.total_messages = count_messages(
-        start_time=start_time.timestamp(), end_time=end_time.timestamp(), time_field="statistics_time"
-    )
-    summary.total_replies = count_messages(
-        start_time=start_time.timestamp(),
-        end_time=end_time.timestamp(),
-        has_reply_to=True,
-        time_field="statistics_time",
-    )
+    if counts is not None:
+        summary.total_messages = int(counts[0] or 0)
+        summary.total_replies = int(counts[1] or 0)
 
     if summary.online_time > 0:
         online_hours = summary.online_time / 3600.0

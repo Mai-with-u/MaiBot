@@ -158,10 +158,13 @@ class MigrationStore:
             if name not in names:
                 continue
             table = self._table(conn, name)
-            rows = [
-                dict(row) for row in conn.execute(select(table).where(table.c[scope].in_([source, target]))).mappings()
-            ]
-            rows.sort(key=dumps)
+            order_columns = tuple(table.primary_key.columns)
+            statement = select(table).where(table.c[scope].in_([source, target]))
+            if order_columns:
+                statement = statement.order_by(*order_columns)
+            rows = [dict(row) for row in conn.execute(statement).mappings()]
+            if not order_columns:
+                rows.sort(key=dumps)
             data["tables"][name] = rows
         table = self._table(conn, "jargons")
         if "scope_kind" in table.c:
@@ -181,7 +184,10 @@ class MigrationStore:
                 for row in conn.execute(select(table).order_by(table.c.id)).mappings()
                 if {source, target}.intersection(json.loads(row["session_id_dict"]))
             ]
-        ledger = [dict(row) for row in conn.execute(select(copies)).mappings()]
+        ledger = [
+            dict(row)
+            for row in conn.execute(select(copies).where(copies.c.target.in_([source, target]))).mappings()
+        ]
         data["ledger"] = ledger
         self._attach_lookup_indexes(data)
         for name in ("expressions", "jargons", "learned_commands"):

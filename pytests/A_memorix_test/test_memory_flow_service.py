@@ -328,8 +328,6 @@ async def test_person_fact_writeback_uses_resolved_person_id(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_person_fact_writeback_marks_verified_user_statement_stable(monkeypatch):
-    from src.services import person_fact_verifier
-
     stored_payloads: list[dict[str, object]] = []
     user_message = SimpleNamespace(
         message_id="user-1",
@@ -360,8 +358,6 @@ async def test_person_fact_writeback_marks_verified_user_statement_stable(monkey
     monkeypatch.setattr(memory_flow_module, "find_messages", lambda **kwargs: [user_message])
     monkeypatch.setattr(memory_flow_module, "is_bot_self", lambda platform, user_id: False)
     monkeypatch.setattr(memory_flow_module, "get_person_id", lambda platform, user_id: "person-target")
-    monkeypatch.setattr(person_fact_verifier, "find_messages", lambda **kwargs: [user_message])
-    monkeypatch.setattr(person_fact_verifier, "get_person_id", lambda platform, user_id: "person-target")
 
     message = SimpleNamespace(
         processed_plain_text="我记住了。",
