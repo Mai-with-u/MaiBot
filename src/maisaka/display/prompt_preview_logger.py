@@ -557,9 +557,15 @@ class PromptPreviewLogger:
             return len(paths)
 
     @classmethod
+    def _get_overflow_trim_threshold(cls, max_preview_groups: int) -> int:
+        # 保留适度滞回余量，批量清理溢出文件，避免每写一条就触发扫描删文件。
+        trim_margin = max(1, min(32, max_preview_groups // 4))
+        return max_preview_groups + trim_margin
+
+    @classmethod
     @timed_operation(logger, "preview.trim_overflow")
     def _trim_overflow(cls, chat_dir: Path) -> None:
-        """超过阈值时删除多出来的预览文件，最终恰好保留阈值数量。
+        """超过滞回阈值时批量删除多出来的预览文件，最终恰好保留限制数量。
 
         文件名就是毫秒时间戳，按文件名排序等价于按时间排序，因此不需要为每个
         文件查询修改时间；os.scandir 的 DirEntry 已带类型信息，也无需额外 stat。
@@ -567,14 +573,15 @@ class PromptPreviewLogger:
 
         with log_operation(logger, "preview.scan_overflow", directory=str(chat_dir)) as stats:
             max_preview_groups = cls._get_max_preview_groups_per_chat()
+            trim_threshold = cls._get_overflow_trim_threshold(max_preview_groups)
             try:
                 with os.scandir(chat_dir) as entries:
                     names = [entry.name for entry in entries if entry.is_file() and entry.name.endswith(".json")]
             except FileNotFoundError:
                 return
 
-            stats.update(files=len(names), limit=max_preview_groups)
-        if len(names) <= max_preview_groups:
+            stats.update(files=len(names), limit=max_preview_groups, threshold=trim_threshold)
+        if len(names) <= trim_threshold:
             return
 
         cls._ensure_image_index()
@@ -587,7 +594,7 @@ class PromptPreviewLogger:
                 except FileNotFoundError:
                     pass
             cls._release_record_indexes(removed_paths)
-            cls._persist_image_index(force=True)
+            cls._persist_image_index()
 
     @classmethod
     def _get_max_preview_groups_per_chat(cls) -> int:

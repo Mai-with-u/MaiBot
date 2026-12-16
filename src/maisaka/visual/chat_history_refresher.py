@@ -212,6 +212,9 @@ def log_pending_image_recognition_before_text_planner(
         for component in image_components
         if _image_is_pending(component, records.get(component.binary_hash))
     }
+    for stale_hash in [h for h in _PLANNER_PENDING_IMAGE_HASHES if not _is_active_image_recognition(h)]:
+        _PLANNER_PENDING_IMAGE_HASHES.discard(stale_hash)
+
     pending_count = len(pending_image_hashes)
     if pending_count <= 0:
         return 0
@@ -356,14 +359,20 @@ def _collect_visual_components(
             _collect_visual_components(forward_component.content, image_components, emoji_components)
 
 
+def _is_active_image_recognition(image_hash: str) -> bool:
+    from src.chat.image_system.image_manager import image_manager
+
+    return image_manager.is_description_task_active(image_hash)
+
+
 def _image_is_pending(component: ImageComponent, view: Optional[_ImageRecordView]) -> bool:
     if not component.binary_hash:
         return False
-    if view is not None and not view.no_file_flag and not view.vlm_processed:
-        return True
-    if component.binary_data and not _cached_description(view, require_processed=True):
-        return True
-    return False
+    if _cached_description(view, require_processed=True):
+        return False
+    if not _is_active_image_recognition(component.binary_hash):
+        return False
+    return (view is not None and not view.no_file_flag and not view.vlm_processed) or bool(component.binary_data) or True
 
 
 def _cached_description(view: Optional[_ImageRecordView], *, require_processed: bool) -> str:
@@ -462,16 +471,35 @@ def schedule_background_image_recognition(
         return
 
     try:
-        asyncio.get_running_loop().create_task(
-            _recognize_background_images(readable_images, log_prefix=log_prefix, source_label=source_label)
-        )
+        loop = asyncio.get_running_loop()
     except RuntimeError:
         logger.debug(f"{log_prefix} 当前无运行中的事件循环，跳过后台识图调度: {source_label}")
+        return
+
+    from src.chat.image_system.image_manager import image_manager
+
+    tracked_hashes = [image.binary_hash for image in readable_images if image.binary_hash]
+    for image_hash in tracked_hashes:
+        image_manager.mark_recognition_active(image_hash)
+    try:
+        loop.create_task(
+            _recognize_background_images(
+                readable_images,
+                tracked_hashes=tracked_hashes,
+                log_prefix=log_prefix,
+                source_label=source_label,
+            )
+        )
+    except Exception:
+        for image_hash in tracked_hashes:
+            image_manager.unmark_recognition_active(image_hash)
+        raise
 
 
 async def _recognize_background_images(
     images: list[ImageComponent],
     *,
+    tracked_hashes: Sequence[str] = (),
     log_prefix: str,
     source_label: str,
 ) -> None:
@@ -479,17 +507,23 @@ async def _recognize_background_images(
 
     from src.chat.image_system.image_manager import image_manager
 
-    for image in images:
-        try:
-            await image_manager.get_image_description(
-                image_hash=image.binary_hash,
-                image_bytes=image.binary_data,
-                wait_for_build=False,
-            )
-        except Exception as exc:
-            logger.debug(
-                f"{log_prefix} 调度图片识别失败: {source_label} image_hash={image.binary_hash} error={exc}"
-            )
+    try:
+        for image in images:
+            try:
+                await image_manager.get_image_description(
+                    image_hash=image.binary_hash,
+                    image_bytes=image.binary_data,
+                    wait_for_build=False,
+                )
+            except Exception as exc:
+                logger.debug(
+                    f"{log_prefix} 调度图片识别失败: {source_label} image_hash={image.binary_hash} error={exc}"
+                )
+    finally:
+        for image_hash in tracked_hashes:
+            image_manager.unmark_recognition_active(image_hash)
+            if not image_manager.is_description_task_active(image_hash):
+                log_tracked_image_recognition_completed(image_hash)
 
 
 def _should_refresh_image_component(component: ImageComponent) -> bool:

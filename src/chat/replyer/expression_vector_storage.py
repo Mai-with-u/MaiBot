@@ -1,5 +1,6 @@
 """表达索引的有界数组操作和不可变 NPY 代存储。"""
 
+from collections import OrderedDict
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Protocol, Set, Tuple, Union, cast
@@ -84,7 +85,23 @@ class RowMatrix:
 
     def __getitem__(self, key: Any) -> np.ndarray:
         if isinstance(key, (int, np.integer)):
-            return self.rows[key]
+            return self.rows[int(key)]
+        if isinstance(key, slice):
+            selected = self.rows[key]
+            if not selected:
+                return np.empty((0, self.shape[1]), dtype=self.dtype)
+            return np.stack(selected)
+        if isinstance(key, np.ndarray) and key.ndim == 1 and key.dtype.kind in ("i", "u"):
+            if len(key) == 0:
+                return np.empty((0, self.shape[1]), dtype=self.dtype)
+            return np.stack([self.rows[int(index)] for index in key])
+        if isinstance(key, list) and all(
+            isinstance(index, (int, np.integer)) and not isinstance(index, (bool, np.bool_))
+            for index in key
+        ):
+            if not key:
+                return np.empty((0, self.shape[1]), dtype=self.dtype)
+            return np.stack([self.rows[int(index)] for index in key])
         indices = np.arange(self.shape[0])[key]
         if len(indices) == 0:
             return np.empty((0, self.shape[1]), dtype=self.dtype)
@@ -250,10 +267,69 @@ def retire_generation(path: Path) -> None:
     _mapping_lifecycle.retire(path)
 
 
+_VALIDATED_ARRAY_CACHE_MAX_ENTRIES = 64
+_ValidatedArraySignature = Tuple[int, int, int, str, Tuple[int, ...]]
+_validated_array_cache: OrderedDict[Path, _ValidatedArraySignature] = OrderedDict()
+_validated_array_cache_lock = threading.Lock()
+
+
+def _make_array_signature(stat_result: os.stat_result, array: np.ndarray) -> _ValidatedArraySignature:
+    return (
+        stat_result.st_ino,
+        stat_result.st_mtime_ns,
+        stat_result.st_size,
+        array.dtype.str,
+        tuple(int(dim) for dim in array.shape),
+    )
+
+
+def _is_validated_array_cached(file_path: Path, signature: _ValidatedArraySignature) -> bool:
+    with _validated_array_cache_lock:
+        cached = _validated_array_cache.get(file_path)
+        if cached != signature:
+            return False
+        _validated_array_cache.move_to_end(file_path)
+        return True
+
+
+def _record_validated_array(file_path: Path, signature: _ValidatedArraySignature) -> None:
+    with _validated_array_cache_lock:
+        _validated_array_cache[file_path] = signature
+        _validated_array_cache.move_to_end(file_path)
+        while len(_validated_array_cache) > _VALIDATED_ARRAY_CACHE_MAX_ENTRIES:
+            _validated_array_cache.popitem(last=False)
+
+
+def _evict_validated_array_cache(file_path: Path) -> None:
+    resolved = file_path.resolve()
+    with _validated_array_cache_lock:
+        _validated_array_cache.pop(resolved, None)
+
+
+def _validate_base_array(array: np.ndarray, file_path: Path, stat_result: os.stat_result) -> None:
+    signature = _make_array_signature(stat_result, array)
+    if _is_validated_array_cached(file_path, signature):
+        return
+    # 初次或文件元信息变更时分块验证，校验后缓存元信息避免重复全盘扫描。
+    for part in blocks(*array.shape):
+        batch = array[part]
+        norms = np.einsum("ij,ij->i", batch, batch)
+        if not np.all(np.isfinite(norms)) or not np.allclose(norms, 1, rtol=1e-4, atol=1e-5):
+            raise ValueError("表达向量文件存在无效或未归一化行")
+    _record_validated_array(file_path, signature)
+
+
+def _validate_delta_array(delta: np.ndarray, file_path: Path, stat_result: os.stat_result) -> None:
+    signature = _make_array_signature(stat_result, delta)
+    if _is_validated_array_cached(file_path, signature):
+        return
+    if not np.isfinite(delta).all() or not np.allclose(np.einsum("ij,ij->i", delta, delta), 1, rtol=1e-4, atol=1e-5):
+        raise ValueError("表达增量包含非法向量")
+    _record_validated_array(file_path, signature)
+
+
 def load_array(path: Path, key: str) -> VectorMatrix:
-    # 读取清单到登记全部映射为一个区间，防止 base 打开后、delta 打开前被回收。
-    with generation_guard():
-        return _load_array(path, key)
+    return _load_array(path, key)
 
 
 def _load_array(path: Path, key: str) -> VectorMatrix:
@@ -262,34 +338,40 @@ def _load_array(path: Path, key: str) -> VectorMatrix:
             result = normalize(archive[key], repair=not key.startswith("cluster_centers"))
             result.flags.writeable = False
             return result
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    if manifest.get("format") != "expression-npy-v1":
-        raise ValueError("未知表达向量存储格式")
-    entry = manifest["arrays"][key]
-    name = entry["file"]
-    if Path(name).name != name or not name.startswith("expression-array-"):
-        raise ValueError("表达向量文件路径非法")
-    array = _mapping_lifecycle.open(path.parent / name)
+    # 仅在读取清单并登记根映射引用计数时持有代锁，随后释放锁再执行范数校验与行视图组装。
+    with generation_guard():
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if manifest.get("format") != "expression-npy-v1":
+            raise ValueError("未知表达向量存储格式")
+        entry = manifest["arrays"][key]
+        name = entry["file"]
+        if Path(name).name != name or not name.startswith("expression-array-"):
+            raise ValueError("表达向量文件路径非法")
+        base_path = (path.parent / name).resolve()
+        array = _mapping_lifecycle.open(base_path)
+        base_stat = base_path.stat()
+        delta_path: Optional[Path] = None
+        delta: Optional[np.ndarray] = None
+        delta_stat: Optional[os.stat_result] = None
+        if "delta_file" in entry:
+            delta_name = entry["delta_file"]
+            if Path(delta_name).name != delta_name or not delta_name.startswith("expression-array-"):
+                raise ValueError("表达增量文件路径非法")
+            delta_path = (path.parent / delta_name).resolve()
+            delta = _mapping_lifecycle.open(delta_path)
+            delta_stat = delta_path.stat()
+
     if array.dtype != np.float32 or list(array.shape) != entry.get("base_shape", entry["shape"]) or array.ndim != 2:
         raise ValueError("表达向量文件形状或类型不匹配")
-    # 每次加载验证分块，不把未校验的磁盘内容当作可信归一化矩阵。
-    for part in blocks(*array.shape):
-        batch = array[part]
-        norms = np.einsum("ij,ij->i", batch, batch)
-        if not np.all(np.isfinite(norms)) or not np.allclose(norms, 1, rtol=1e-4, atol=1e-5):
-            raise ValueError("表达向量文件存在无效或未归一化行")
-    if "delta_file" in entry:
-        delta_name = entry["delta_file"]
-        if Path(delta_name).name != delta_name or not delta_name.startswith("expression-array-"):
-            raise ValueError("表达增量文件路径非法")
-        delta = _mapping_lifecycle.open(path.parent / delta_name)
+    _validate_base_array(array, base_path, base_stat)
+    if delta is not None:
+        assert delta_path is not None and delta_stat is not None
         indices = entry["delta_indices"]
         if delta.dtype != np.float32 or delta.shape != (len(indices), array.shape[1]):
             raise ValueError("表达增量文件形状或类型非法")
         if len(set(indices)) != len(indices) or any(i < 0 or i >= entry["shape"][0] for i in indices):
             raise ValueError("表达增量行号非法")
-        if not np.isfinite(delta).all() or not np.allclose(np.einsum("ij,ij->i", delta, delta), 1, rtol=1e-4, atol=1e-5):
-            raise ValueError("表达增量包含非法向量")
+        _validate_delta_array(delta, delta_path, delta_stat)
         replacements = dict(zip(indices, delta, strict=True))
         rows = []
         for i in range(entry["shape"][0]):
@@ -439,7 +521,9 @@ def _remove_generation(path: Path, *, keep: AbstractSet[str] = frozenset()) -> b
             if Path(name).name != name or not name.startswith("expression-array-"):
                 raise ValueError("表达向量清理路径非法")
             try:
-                (path.parent / name).unlink(missing_ok=True)
+                target_path = path.parent / name
+                target_path.unlink(missing_ok=True)
+                _evict_validated_array_cache(target_path)
             except OSError as exc:
                 pending = True
                 _log_cleanup_error("表达向量旧代保留待清理", path.parent / name, exc)
@@ -491,6 +575,7 @@ def _cleanup_retired(directory: Path) -> None:
                     and not _mapping_lifecycle.references.get(candidate.resolve(), 0)):
                 try:
                     candidate.unlink()
+                    _evict_validated_array_cache(candidate)
                 except OSError as exc:
                     _log_cleanup_error("表达未引用数组清理失败，下次重试", candidate, exc)
     except (OSError, ValueError, KeyError):

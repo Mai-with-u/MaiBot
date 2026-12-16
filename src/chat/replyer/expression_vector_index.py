@@ -22,7 +22,21 @@ from src.common.paths import get_instance_root
 from src.common.logger import get_logger
 from src.config.config import config_manager
 
-from .expression_vector_storage import VectorMatrix, blocks, cleanup_migration_backup, cleanup_retired, generation_files, generation_guard, load_array, normalize, remove_generation, retire_generation, stack_rows, write_arrays
+from .expression_vector_storage import (
+    BLOCK_BYTES,
+    VectorMatrix,
+    blocks,
+    cleanup_migration_backup,
+    cleanup_retired,
+    generation_files,
+    generation_guard,
+    load_array,
+    normalize,
+    remove_generation,
+    retire_generation,
+    stack_rows,
+    write_arrays,
+)
 
 logger = get_logger("expression_vector_index")
 PROJECT_ROOT = get_instance_root()
@@ -625,6 +639,7 @@ def _load_mutable_index_payload(index_path: Path) -> dict[str, Any] | None:
 # 判断复用同一份数据；TTL 很短，且补充新表达本就是按周期进行的，不影响时效性。
 _EXPRESSION_ROWS_TTL_SECONDS = 5.0
 _expression_rows_cache: tuple[float, List[tuple[Any, ...]]] | None = None
+_expression_rows_cache_epoch = 0
 _expression_rows_cache_lock = threading.Lock()
 
 
@@ -638,6 +653,7 @@ def _load_expression_rows_snapshot() -> List[tuple[Any, ...]]:
         cached = _expression_rows_cache
         if cached is not None and now - cached[0] < _EXPRESSION_ROWS_TTL_SECONDS:
             return cached[1]
+        read_epoch = _expression_rows_cache_epoch
 
     from sqlalchemy import select as select_columns
     from sqlmodel import col
@@ -663,15 +679,18 @@ def _load_expression_rows_snapshot() -> List[tuple[Any, ...]]:
 
     materialized = [tuple(row) for row in rows]
     with _expression_rows_cache_lock:
-        _expression_rows_cache = (now, materialized)
+        # 写锁期间若已发生显式失效，则放弃回写这次读取期间的旧快照，防止覆盖最新状态。
+        if _expression_rows_cache_epoch == read_epoch:
+            _expression_rows_cache = (now, materialized)
     return materialized
 
 
 def _invalidate_expression_rows_snapshot() -> None:
     """丢弃行快照，供明确需要立刻读到最新数据的场景使用。"""
 
-    global _expression_rows_cache
+    global _expression_rows_cache, _expression_rows_cache_epoch
     with _expression_rows_cache_lock:
+        _expression_rows_cache_epoch += 1
         _expression_rows_cache = None
 
 
@@ -1122,6 +1141,7 @@ class ExpressionVectorIndex:
             profile_vectors[legacy_marker] = _load_npz_array(vectors_path, "vectors")
             profile_cluster_centers[legacy_marker] = _load_npz_array(vectors_path, "cluster_centers")
 
+        is_validated_storage = vectors_path.suffix == ".json"
         expressions: List[IndexedExpression] = []
         invalid_vector_rows = 0
         for index, raw_expression in enumerate(payload.get("expressions") or []):
@@ -1150,7 +1170,7 @@ class ExpressionVectorIndex:
                 if invalid_vector_rows > max(1, len(payload.get("expressions", [])) // 100):
                     raise ValueError("表达索引越界引用超过恢复上限")
                 continue
-            if not np.isfinite(profile_vectors_for_marker[vector_index]).all():
+            if not is_validated_storage and not np.isfinite(profile_vectors_for_marker[vector_index]).all():
                 logger.warning("跳过表达索引坏向量: id=%s profile=%s row=%s", expression_id, profile_marker, vector_index)
                 continue
             centers = profile_cluster_centers[profile_marker]
@@ -1352,30 +1372,6 @@ class ExpressionVectorIndex:
             "vector_index": int(vector_index),
             "cluster_id": int(cluster_id),
         }
-
-    @staticmethod
-    def _load_raw_index_expressions(index_path: Path) -> Dict[int, dict[str, Any]]:
-        """读取索引 JSON 中的表达元数据，用于判断历史表达是否需要补建。"""
-
-        if not index_path.exists():
-            return {}
-
-        payload = _load_index_payload(index_path)
-        if payload is None:
-            return {}
-        payload_version = int(payload.get("version") or 0)
-        if payload_version < 1 or payload_version > VECTOR_INDEX_VERSION:
-            raise ValueError(f"表达向量索引版本不匹配: {payload.get('version')!r}")
-
-        indexed_by_id: Dict[int, dict[str, Any]] = {}
-        for raw_expression in payload.get("expressions") or []:
-            if not isinstance(raw_expression, dict):
-                continue
-            expression_id = int(raw_expression.get("id") or 0)
-            if expression_id <= 0:
-                continue
-            indexed_by_id[expression_id] = raw_expression
-        return indexed_by_id
 
     @staticmethod
     def _load_embedding_failure_records(payload: dict[str, Any] | None) -> Dict[int, dict[str, Any]]:
@@ -1642,16 +1638,6 @@ class ExpressionVectorIndex:
         return normalize_text(raw_expression.get("fingerprint")) == expected_fingerprint
 
     @staticmethod
-    def _select_nearest_cluster(vector: np.ndarray, cluster_centers: np.ndarray) -> int:
-        """根据当前聚类中心给新增/更新表达分配最近簇。"""
-
-        labels = ExpressionVectorIndex._select_nearest_clusters(
-            vector.reshape(1, -1),
-            cluster_centers,
-        )
-        return int(labels[0])
-
-    @staticmethod
     def _select_nearest_clusters(
         vectors: VectorMatrix,
         cluster_centers: np.ndarray,
@@ -1808,39 +1794,6 @@ class ExpressionVectorIndex:
             for cluster_id in np.unique(batch_labels):
                 sums[cluster_id] += batch[batch_labels == cluster_id].sum(axis=0, dtype=np.float64)
         return l2_normalize((sums / counts[:, None]).astype(np.float32))
-
-    @staticmethod
-    def _rebuild_cluster_centers(
-        vectors: VectorMatrix,
-        raw_expressions: Sequence[dict[str, Any]],
-        previous_cluster_centers: np.ndarray,
-    ) -> np.ndarray:
-        """根据当前表达标签重算中心，空簇保留旧中心。"""
-
-        if vectors.size == 0:
-            return np.empty((0, 0), dtype=np.float32)
-
-        members_by_cluster: Dict[int, List[int]] = {}
-        for index, raw_expression in enumerate(raw_expressions):
-            cluster_id = int(raw_expression.get("cluster_id") or 0)
-            members_by_cluster.setdefault(cluster_id, []).append(index)
-        max_expression_cluster_id = max(members_by_cluster, default=0)
-        cluster_count = max(max_expression_cluster_id + 1, int(previous_cluster_centers.shape[0] or 0), 1)
-        centers: List[np.ndarray] = []
-        for cluster_id in range(cluster_count):
-            member_indices = members_by_cluster.get(cluster_id, [])
-            if member_indices:
-                center = vectors[member_indices].mean(axis=0)
-                norm = float(np.linalg.norm(center))
-                if norm <= 0:
-                    raise ValueError(f"表达向量索引聚类 {cluster_id} 中心向量为零")
-                centers.append((center / norm).astype(np.float32))
-                continue
-            if cluster_id < previous_cluster_centers.shape[0]:
-                centers.append(previous_cluster_centers[cluster_id].astype(np.float32))
-            else:
-                centers.append(vectors[0].astype(np.float32))
-        return np.vstack(centers).astype(np.float32)
 
     @staticmethod
     def _build_cluster_summaries(raw_expressions: Sequence[dict[str, Any]]) -> List[dict[str, Any]]:
@@ -2613,6 +2566,7 @@ class ExpressionVectorIndex:
         if profile_generation != self._profile_generation:
             # 切换配置期间完成的旧模型请求交给新一轮补建重新处理。
             return None
+        _invalidate_expression_rows_snapshot()
         current_fingerprints = self._load_current_expression_fingerprints()
         current_items: List[ExpressionVectorIndexUpsertItem] = []
         current_vectors: List[np.ndarray] = []
@@ -2963,6 +2917,7 @@ class ExpressionVectorIndex:
         profile_generation: int,
     ) -> bool:
         """在线程中完成追平检查和稳定化，包括向量加载、聚类、JSON 与文件发布。"""
+        _invalidate_expression_rows_snapshot()
         selection = self._load_history_backfill_items(index_path=index_path, profile=profile, batch_size=1)
         if selection.items:
             return False
@@ -3314,11 +3269,17 @@ class ExpressionVectorIndex:
         if not pool_candidates:
             return []
 
-        unit_scores = profile_vectors @ query_vector
+        pool_indices = [candidate.index for candidate in pool_candidates]
+        row_step = max(1, BLOCK_BYTES // max(4, profile_vectors.shape[1] * 4))
+        item_similarities: List[float] = []
+        for start in range(0, len(pool_indices), row_step):
+            batch_indices = pool_indices[start : start + row_step]
+            batch_scores = np.asarray(profile_vectors[batch_indices], dtype=np.float32) @ query_vector
+            item_similarities.extend(float(score) for score in batch_scores)
+
         scored_candidates: List[dict[str, Any]] = []
         total_weight = VECTOR_ITEM_WEIGHT + VECTOR_CLUSTER_WEIGHT
-        for candidate in pool_candidates:
-            item_similarity = float(unit_scores[candidate.index])
+        for candidate, item_similarity in zip(pool_candidates, item_similarities, strict=True):
             cluster_similarity = float(cluster_scores[candidate.cluster_id])
             score = (
                 item_similarity * VECTOR_ITEM_WEIGHT

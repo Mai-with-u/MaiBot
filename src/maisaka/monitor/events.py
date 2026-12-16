@@ -3,7 +3,6 @@
 通过统一 WebSocket 将 MaiSaka 推理引擎各阶段状态实时推送给前端监控界面。
 """
 
-from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Set
 import asyncio
 import json
@@ -14,7 +13,7 @@ from src.common.logger import get_logger
 from src.common.runtime_loop import run_on_main_loop
 from src.maisaka.context.usage import ContextSectionUsage
 from src.maisaka.display.display_utils import format_tool_call_for_display
-from src.maisaka.utils.tool_record_payload import normalize_tool_record_value
+from src.maisaka.utils.tool_record_payload import sanitize_tool_record_value
 
 logger = get_logger("maisaka_monitor")
 
@@ -45,30 +44,6 @@ def _get_broadcast_locks() -> _BroadcastLocks:
     return locks
 
 
-def _extract_text_content(content: Any) -> Optional[str]:
-    """从消息内容中提取纯文本表示。"""
-
-    if content is None:
-        return None
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        text_parts: List[str] = []
-        for block in content:
-            if isinstance(block, dict):
-                block_type = block.get("type", "")
-                if block_type == "text":
-                    text_parts.append(str(block.get("text", "")))
-                elif block_type == "image_url":
-                    text_parts.append("[图片，识别中.....]")
-                else:
-                    text_parts.append(f"[{block_type}]")
-            elif isinstance(block, str):
-                text_parts.append(block)
-        return "\n".join(text_parts) if text_parts else None
-    return str(content)
-
-
 def _normalize_tool_call_arguments(arguments: Any) -> tuple[Any, Optional[str]]:
     """标准化工具调用参数，兼容 JSON 字符串和对象。"""
 
@@ -78,8 +53,8 @@ def _normalize_tool_call_arguments(arguments: Any) -> tuple[Any, Optional[str]]:
             parsed_arguments = json.loads(arguments) if arguments.strip() else {}
         except json.JSONDecodeError:
             return {}, raw_arguments
-        return normalize_tool_record_value(parsed_arguments), raw_arguments
-    return normalize_tool_record_value(arguments or {}), None
+        return sanitize_tool_record_value(parsed_arguments), raw_arguments
+    return sanitize_tool_record_value(arguments or {}), None
 
 
 def _serialize_single_tool_call(tool_call: Any) -> Dict[str, Any]:
@@ -104,44 +79,6 @@ def _serialize_tool_calls(tool_calls: List[Any]) -> List[Dict[str, Any]]:
     """将工具调用列表标准化为可传输字典列表。"""
 
     return [_serialize_single_tool_call(tool_call) for tool_call in tool_calls]
-
-
-def _serialize_message(message: Any) -> Dict[str, Any]:
-    """将单条消息序列化为可通过 WebSocket 传输的字典。"""
-
-    if isinstance(message, dict):
-        serialized: Dict[str, Any] = {
-            "role": str(message.get("role", "unknown")),
-            "content": _extract_text_content(message.get("content")),
-        }
-        if message.get("tool_call_id"):
-            serialized["tool_call_id"] = str(message["tool_call_id"])
-        if message.get("tool_calls"):
-            serialized["tool_calls"] = _serialize_tool_calls(message["tool_calls"])
-        return serialized
-
-    raw_role = getattr(message, "role", "unknown")
-    role_str = str(raw_role.value) if isinstance(raw_role, Enum) else str(raw_role)
-
-    serialized = {
-        "role": role_str,
-        "content": _extract_text_content(getattr(message, "content", None)),
-    }
-    tool_call_id = getattr(message, "tool_call_id", None)
-    if tool_call_id:
-        serialized["tool_call_id"] = str(tool_call_id)
-
-    tool_calls = getattr(message, "tool_calls", None)
-    if tool_calls:
-        serialized["tool_calls"] = _serialize_tool_calls(tool_calls)
-
-    return serialized
-
-
-def _serialize_messages(messages: List[Any]) -> List[Dict[str, Any]]:
-    """批量序列化消息列表。"""
-
-    return [_serialize_message(message) for message in messages]
 
 
 def _enrich_session_identity(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -178,7 +115,7 @@ def _serialize_tool_results(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                if tool.get("session_id") else {}),
             "tool_call_id": str(tool.get("tool_call_id", "")),
             "tool_name": str(tool.get("tool_name", "")),
-            "tool_args": normalize_tool_record_value(tool.get("tool_args", {})),
+            "tool_args": sanitize_tool_record_value(tool.get("tool_args", {})),
             "tool_call_source": str(tool.get("tool_call_source", "")),
             "tool_call_source_label": str(tool.get("tool_call_source_label", "")),
             "success": bool(tool.get("success", False)),
@@ -186,30 +123,33 @@ def _serialize_tool_results(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             "stop_after_execution": bool(tool.get("stop_after_execution", False)),
             "duration_ms": float(tool.get("duration_ms", 0.0) or 0.0),
             "summary": str(tool.get("summary", "")),
-            "reply_schedule": normalize_tool_record_value(tool.get("reply_schedule")),
-            "reply_supplement": normalize_tool_record_value(tool.get("reply_supplement")),
+            "reply_schedule": sanitize_tool_record_value(tool.get("reply_schedule")),
+            "reply_supplement": sanitize_tool_record_value(tool.get("reply_supplement")),
         }
         detail = tool.get("detail")
         for key in ("started_at", "ended_at"):
             if key in tool:
                 serialized_tool[key] = float(tool[key])
         if tool.get("images"):
-            serialized_tool["images"] = normalize_tool_record_value(tool["images"])
+            serialized_tool["images"] = sanitize_tool_record_value(tool["images"])
         if isinstance(detail, dict):
             metrics = detail.get("metrics")
             if isinstance(metrics, dict) and metrics.get("model_name"):
-                # 模型名属于卡片摘要，增量传输裁掉 detail 后仍需保留。
+                # 模型名属于卡片摘要，不保留完整 detail 时仍需提取。
                 serialized_tool["model_name"] = str(metrics["model_name"]).strip()
+        if serialized_tool["tool_name"] == "reply":
+            if "reply_text" in tool:
+                serialized_tool["reply_text"] = str(tool["reply_text"] or "")
+            elif isinstance(detail, dict):
+                serialized_tool["reply_text"] = str(detail.get("output_text") or "")
         prompt_html_uri = str(tool.get("prompt_html_uri") or "").strip()
         if not prompt_html_uri and isinstance(detail, dict):
             prompt_html_uri = str(detail.get("prompt_html_uri") or "").strip()
         if prompt_html_uri:
             serialized_tool["prompt_html_uri"] = prompt_html_uri
-        if detail is not None:
-            serialized_tool["detail"] = normalize_tool_record_value(detail)
         if serialized_tool["tool_name"] == "tool_search" and serialized_tool["success"]:
-            serialized_tool["matched_tool_names"] = normalize_tool_record_value(tool["matched_tool_names"])
-            serialized_tool["newly_discovered_tool_names"] = normalize_tool_record_value(
+            serialized_tool["matched_tool_names"] = sanitize_tool_record_value(tool["matched_tool_names"])
+            serialized_tool["newly_discovered_tool_names"] = sanitize_tool_record_value(
                 tool["newly_discovered_tool_names"]
             )
         serialized_tools.append(serialized_tool)
@@ -229,12 +169,12 @@ def _serialize_native_tool_calls(tool_calls: List[Any]) -> List[Dict[str, Any]]:
             details = tool_call.get("details", [])
             source_count = tool_call.get("source_count", 0)
         else:
-            tool_type = getattr(tool_call, "tool_type", "")
-            call_id = getattr(tool_call, "call_id", "")
-            status = getattr(tool_call, "status", "")
-            action_type = getattr(tool_call, "action_type", "")
-            details = getattr(tool_call, "details", [])
-            source_count = getattr(tool_call, "source_count", 0)
+            tool_type = tool_call.tool_type
+            call_id = tool_call.call_id
+            status = tool_call.status
+            action_type = tool_call.action_type
+            details = tool_call.details
+            source_count = tool_call.source_count
         serialized_calls.append(
             {
                 "tool_type": str(tool_type),
@@ -269,7 +209,6 @@ def _serialize_request_block(
         return None
 
     return {
-        "messages": _serialize_messages(list(messages or [])),
         "selected_history_count": int(selected_history_count or 0),
         "tool_count": int(tool_count or 0),
         "context_sections": _serialize_context_sections(context_sections),
@@ -586,8 +525,8 @@ async def emit_message_ingested(
         "platform": platform,
         "user_id": user_id,
         "group_id": group_id,
-        "reply_to": normalize_tool_record_value(reply_to) if reply_to else None,
-        "media": normalize_tool_record_value(media) if media else [],
+        "reply_to": sanitize_tool_record_value(reply_to) if reply_to else None,
+        "media": sanitize_tool_record_value(media) if media else [],
         "timestamp": timestamp,
         "received_at": received_at,
     })
@@ -618,8 +557,8 @@ async def emit_message_sent(
         "platform": platform,
         "user_id": user_id,
         "group_id": group_id,
-        "reply_to": normalize_tool_record_value(reply_to) if reply_to else None,
-        "media": normalize_tool_record_value(media) if media else [],
+        "reply_to": sanitize_tool_record_value(reply_to) if reply_to else None,
+        "media": sanitize_tool_record_value(media) if media else [],
         "timestamp": timestamp,
     })
 
@@ -650,8 +589,8 @@ async def emit_message_updated(
         "platform": platform,
         "user_id": user_id,
         "group_id": group_id,
-        "reply_to": normalize_tool_record_value(reply_to) if reply_to else None,
-        "media": normalize_tool_record_value(media) if media else [],
+        "reply_to": sanitize_tool_record_value(reply_to) if reply_to else None,
+        "media": sanitize_tool_record_value(media) if media else [],
         "timestamp": timestamp,
         "received_at": received_at,
     })
@@ -732,7 +671,7 @@ async def emit_planner_snapshot(
         "active_tool_call_id": active_tool_call_id,
         "interrupted": planner_interrupted,
         "final_state": {
-            "time_records": normalize_tool_record_value(time_records or {}),
+            "time_records": sanitize_tool_record_value(time_records or {}),
             "agent_state": agent_state,
             "end_reason": end_reason,
             "end_detail": end_detail,

@@ -15,6 +15,12 @@ import time
 from src.common.database.database import get_db_session
 from src.common.database.database_model import ImageType, Images, MaisakaMonitorEventRecord
 from src.common.logger import get_logger
+from src.maisaka.utils.tool_record_payload import (
+    EXPLICIT_MEDIA_KEYS,
+    build_omitted_media_marker,
+    is_inline_media_data_uri,
+    is_large_base64_blob,
+)
 from .planner_delta import PLANNER_EVENTS
 from .voice_media import VOICE_MEDIA_SCHEMA_VERSION, restore_legacy_voice_media
 
@@ -300,6 +306,10 @@ def _record_to_replay_event(record: MaisakaMonitorEventRecord) -> dict[str, Any]
 
 
 def _sanitize_payload_value(value: Any, media: _MediaItems) -> Any:
+    if isinstance(value, str):
+        if is_inline_media_data_uri(value) or is_large_base64_blob(value):
+            return build_omitted_media_marker(value)
+        return value
     if isinstance(value, dict):
         return _sanitize_payload_dict(value, media)
     if isinstance(value, (list, tuple)):
@@ -311,7 +321,7 @@ def _sanitize_payload_dict(value: dict[Any, Any], media: _MediaItems) -> dict[st
     cleaned: dict[str, Any] = {}
     for raw_key, raw_item in value.items():
         key = str(raw_key)
-        if key == "data_url":
+        if key == "data_url" or (key in EXPLICIT_MEDIA_KEYS and isinstance(raw_item, str)):
             continue
         cleaned[key] = _sanitize_payload_value(raw_item, media)
 

@@ -120,3 +120,85 @@ async def test_actual_tool_media_index_still_resolves():
     ))
     resolved = await resolve_context_image(chat, source)
     assert resolved.binary_data == image.binary_data
+
+
+@pytest.mark.asyncio
+async def test_failed_and_cancelled_vlm_cleanup_wakes_waiters_and_avoids_stale_wait(monkeypatch):
+    import asyncio
+    import time
+    from src.chat.image_system import image_manager as image_manager_module
+    from src.maisaka.visual import chat_history_refresher as refresher
+
+    manager = image_manager_module.ImageManager()
+    monkeypatch.setattr(image_manager_module, "image_manager", manager)
+    monkeypatch.setattr(refresher.config_manager, "is_vlm_task_configured", lambda: True)
+
+    image_hash = "failed-vlm-hash"
+    refresher._PLANNER_PENDING_IMAGE_HASHES.discard(image_hash)
+
+    # 无活跃识图任务时，即使 DB 标记未处理也必须直接判定非 pending，避免每轮空等 32s。
+    component = ImageComponent(binary_hash=image_hash, binary_data=b"abc")
+    view = refresher._ImageRecordView(description="", vlm_processed=False, no_file_flag=False)
+    assert refresher._image_is_pending(component, view) is False
+
+    # 有活跃后台任务时判定为 pending，任务异常失败与取消后都必须在 finally 清理并唤醒等待者。
+    async def fail_job() -> str:
+        raise RuntimeError("vlm failed")
+
+    failed_task = asyncio.create_task(fail_job())
+    manager._pending_description_tasks[image_hash] = failed_task
+    refresher._PLANNER_PENDING_IMAGE_HASHES.add(image_hash)
+    wake_event = asyncio.Event()
+    refresher.subscribe_image_recognition_wake(wake_event)
+    try:
+        assert refresher._image_is_pending(component, view) is True
+        try:
+            await failed_task
+        except RuntimeError:
+            pass
+        manager._finalize_description_build(image_hash, failed_task)
+        assert manager.is_description_task_active(image_hash) is False
+        assert image_hash not in refresher._PLANNER_PENDING_IMAGE_HASHES
+        assert wake_event.is_set() is True
+    finally:
+        refresher.unsubscribe_image_recognition_wake(wake_event)
+
+    # 取消同样应在 finally 中唤醒并清除。
+    async def hang_job() -> str:
+        await asyncio.sleep(10)
+        return ""
+
+    cancelled_task = asyncio.create_task(hang_job())
+    cancelled_hash = "cancelled-vlm-hash"
+    manager._pending_description_tasks[cancelled_hash] = cancelled_task
+    refresher._PLANNER_PENDING_IMAGE_HASHES.add(cancelled_hash)
+    wake_event_2 = asyncio.Event()
+    refresher.subscribe_image_recognition_wake(wake_event_2)
+    try:
+        cancelled_task.cancel()
+        try:
+            await cancelled_task
+        except asyncio.CancelledError:
+            pass
+        manager._finalize_description_build(cancelled_hash, cancelled_task)
+        assert manager.is_description_task_active(cancelled_hash) is False
+        assert cancelled_hash not in refresher._PLANNER_PENDING_IMAGE_HASHES
+        assert wake_event_2.is_set() is True
+    finally:
+        refresher.unsubscribe_image_recognition_wake(wake_event_2)
+
+    # 失败后刷新器不会空等超时预算。
+    monkeypatch.setattr(refresher, "_load_image_record_views", lambda hashes, _t: {image_hash: view})
+    started = time.monotonic()
+    await refresher.refresh_and_wait_visual_placeholders(
+        get_history=lambda: [
+            InternalContextMessage(
+                raw_message=MessageSequence([component]),
+                visible_text="",
+                timestamp=datetime.now(),
+            )
+        ],
+        refresh_once=lambda: asyncio.sleep(0, result=0),
+        wait_seconds=5.0,
+    )
+    assert time.monotonic() - started < 1.0

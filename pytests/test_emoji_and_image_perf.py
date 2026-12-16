@@ -293,3 +293,212 @@ def test_gif_2_static_image_keeps_distinct_frames_at_target_height():
     assert isinstance(right, tuple)
     assert left[0] > left[2]
     assert right[2] > right[0]
+
+
+@pytest.mark.asyncio
+async def test_ensure_image_saved_offloads_format_naming_and_model_to_single_worker(monkeypatch, tmp_path):
+    import threading
+    from src.chat.image_system import image_manager as image_module
+    from src.common.data_models.image_data_model import BaseImageDataModel
+
+    image_dir = tmp_path / "images"
+    image_dir.mkdir()
+    monkeypatch.setattr(image_module, "IMAGE_DIR", image_dir)
+
+    main_tid = threading.get_ident()
+    save_threads: list[int] = []
+    manager = image_module.ImageManager()
+
+    class _EmptyResult:
+        @staticmethod
+        def first():
+            return None
+
+    class _EmptySession:
+        def __init__(self) -> None:
+            self.record = None
+
+        def exec(self, _statement):
+            return _EmptyResult()
+
+        def add(self, record) -> None:
+            self.record = record
+
+        def flush(self) -> None:
+            if self.record is not None and self.record.id is None:
+                self.record.id = 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(image_module, "get_db_session", lambda *_args, **_kwargs: _EmptySession())
+    monkeypatch.setattr(
+        "src.common.data_models.image_data_model.serialize_stored_image_path",
+        lambda path: str(path),
+    )
+
+    async def fail_calc(_self):
+        raise AssertionError("ensure_image_saved 不应在事件循环调用 calculate_hash_format")
+
+    monkeypatch.setattr(BaseImageDataModel, "calculate_hash_format", fail_calc)
+    original_save_sync = manager._save_image_sync
+
+    def tracked_save_sync(hash_str: str, image_bytes: bytes):
+        save_threads.append(threading.get_ident())
+        return original_save_sync(hash_str, image_bytes)
+
+    monkeypatch.setattr(manager, "_save_image_sync", tracked_save_sync)
+
+    payload = _png_bytes((22, 44, 66))
+    expected_hash = hashlib.sha256(payload).hexdigest()
+    saved = await manager.ensure_image_saved(payload)
+    assert len(save_threads) == 1
+    assert save_threads[0] != main_tid
+    assert saved.file_hash == expected_hash
+    assert saved.image_format == "png"
+    assert saved.full_path.name == f"{expected_hash}.png"
+    assert saved.full_path.exists()
+    assert saved.image_bytes == b""
+
+
+def test_image_cache_cleanup_uses_short_projection_off_pool_and_ignores_emoji(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta
+    from sqlalchemy import create_engine
+    from sqlmodel import SQLModel, Session
+    from src.chat.image_system import image_cache_cleanup as cleanup_module
+    from src.common.database.database_model import ImageType, Images
+
+    image_dir = tmp_path / "images"
+    emoji_dir = tmp_path / "emojis"
+    image_dir.mkdir()
+    emoji_dir.mkdir()
+
+    now = datetime.now()
+    old_ts = now - timedelta(days=20)
+    fresh_ts = now - timedelta(days=1)
+
+    expired_img = image_dir / "expired.png"
+    expired_img.write_bytes(b"123456")
+    fresh_img = image_dir / "fresh.png"
+    fresh_img.write_bytes(b"abcdef")
+    restored_img = image_dir / "restored.png"
+    restored_img.write_bytes(b"restored")
+    orphan_img = image_dir / "orphan.png"
+    orphan_img.write_bytes(b"orphan")
+    emoji_img = emoji_dir / "emoji.png"
+    emoji_img.write_bytes(b"emoji")
+
+    import os
+    old_epoch = old_ts.timestamp()
+    os.utime(orphan_img, (old_epoch, old_epoch))
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'cleanup.db'}")
+    SQLModel.metadata.tables["images"].create(engine)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                Images(
+                    image_hash="h_expired",
+                    description="",
+                    image_type=ImageType.IMAGE,
+                    full_path=str(expired_img),
+                    no_file_flag=False,
+                    last_used_time=old_ts,
+                ),
+                Images(
+                    image_hash="h_fresh",
+                    description="",
+                    image_type=ImageType.IMAGE,
+                    full_path=str(fresh_img),
+                    no_file_flag=False,
+                    last_used_time=fresh_ts,
+                ),
+                Images(
+                    image_hash="h_restored",
+                    description="",
+                    image_type=ImageType.IMAGE,
+                    full_path=str(restored_img),
+                    no_file_flag=True,
+                    last_used_time=fresh_ts,
+                ),
+                Images(
+                    image_hash="h_delete_rec",
+                    description="",
+                    image_type=ImageType.IMAGE,
+                    full_path=str(image_dir / "gone.png"),
+                    no_file_flag=True,
+                    last_used_time=old_ts,
+                ),
+                Images(
+                    image_hash="h_emoji",
+                    description="",
+                    image_type=ImageType.EMOJI,
+                    full_path=str(emoji_img),
+                    no_file_flag=False,
+                    last_used_time=old_ts,
+                ),
+            ]
+        )
+        session.commit()
+
+    open_sessions = 0
+    session_opens = 0
+    resolve_calls = 0
+
+    class _TrackedSession:
+        def __init__(self, *, auto_commit: bool = True) -> None:
+            self._auto_commit = auto_commit
+            self._session = Session(engine)
+
+        def __enter__(self):
+            nonlocal open_sessions, session_opens
+            open_sessions += 1
+            session_opens += 1
+            return self._session.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            nonlocal open_sessions
+            try:
+                if exc_type is None and self._auto_commit:
+                    self._session.commit()
+            finally:
+                open_sessions -= 1
+                self._session.__exit__(exc_type, exc, tb)
+            return False
+
+    def tracked_resolve(path_text: str):
+        nonlocal resolve_calls
+        assert open_sessions == 0
+        resolve_calls += 1
+        return Path(path_text).resolve()
+
+    monkeypatch.setattr(cleanup_module, "IMAGE_DIR", image_dir)
+    monkeypatch.setattr(cleanup_module, "get_db_session", lambda auto_commit=True: _TrackedSession(auto_commit=auto_commit))
+    monkeypatch.setattr(cleanup_module, "resolve_stored_image_path", tracked_resolve)
+
+    config = SimpleNamespace(
+        enabled=True,
+        check_interval_hours=1.0,
+        image_file_retention_days=7,
+        no_file_result_retention_days=7,
+    )
+    result = cleanup_module.run_image_cache_cleanup(config)
+    engine.dispose()
+
+    assert result.removed_files == 1
+    assert result.removed_bytes == 6
+    assert result.marked_no_file_records == 1
+    assert result.restored_file_flags == 1
+    assert result.removed_records == 1
+    assert result.removed_orphan_files == 1
+    assert result.removed_orphan_bytes == 6
+    assert session_opens == 2  # 1 短投影查询 + 1 短批写提交
+    assert resolve_calls == 4  # 每条 IMAGE 记录仅 1 次 resolve
+    assert not expired_img.exists()
+    assert not orphan_img.exists()
+    assert fresh_img.exists()
+    assert restored_img.exists()
+    assert emoji_img.exists()

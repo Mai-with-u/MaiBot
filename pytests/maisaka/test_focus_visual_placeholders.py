@@ -178,15 +178,19 @@ async def test_focus_group_waits_and_refreshes_image_placeholder_before_planner(
     )
 
     async def complete_vlm_shortly() -> None:
-        await asyncio.sleep(0.05)
-        image_views[image_hash] = _ImageRecordView(
-            description="一只趴在键盘上的橘猫",
-            vlm_processed=True,
-            no_file_flag=False,
-        )
-        log_tracked_image_recognition_completed(image_hash)
+        try:
+            await asyncio.sleep(0.05)
+            image_views[image_hash] = _ImageRecordView(
+                description="一只趴在键盘上的橘猫",
+                vlm_processed=True,
+                no_file_flag=False,
+            )
+        finally:
+            image_manager_module.image_manager._pending_description_tasks.pop(image_hash, None)
+            log_tracked_image_recognition_completed(image_hash)
 
     vlm_task = asyncio.create_task(complete_vlm_shortly())
+    monkeypatch.setitem(image_manager_module.image_manager._pending_description_tasks, image_hash, vlm_task)
     try:
         await group._run_turn()
     finally:

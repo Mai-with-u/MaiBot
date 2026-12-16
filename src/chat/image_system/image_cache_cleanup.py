@@ -3,8 +3,9 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, Sequence
 
+from sqlalchemy import delete, update
 from sqlmodel import col, select
 
 import asyncio
@@ -30,6 +31,7 @@ _CACHE_IMAGE_EXTENSIONS = {
 }
 _DISABLED_POLL_SECONDS = 300
 _CLEANUP_BATCH_SIZE = 1000
+_WRITE_CHUNK_SIZE = 500
 
 
 class ImageCacheCleanupConfigLike(Protocol):
@@ -37,6 +39,15 @@ class ImageCacheCleanupConfigLike(Protocol):
     check_interval_hours: float
     image_file_retention_days: int
     no_file_result_retention_days: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ImageCleanupRow:
+    id: int
+    full_path: str
+    no_file_flag: bool
+    last_used_time: datetime | None
+    record_time: datetime | None
 
 
 @dataclass
@@ -69,8 +80,8 @@ def _interval_seconds(config: ImageCacheCleanupConfigLike) -> float:
     return max(float(config.check_interval_hours or 0) * 3600.0, 60.0)
 
 
-def _record_reference_time(record: Images, fallback: datetime) -> datetime:
-    return record.last_used_time or record.record_time or fallback
+def _row_reference_time(row: _ImageCleanupRow, fallback: datetime) -> datetime:
+    return row.last_used_time or row.record_time or fallback
 
 
 def _resolve_path(path_text: str | None) -> Path | None:
@@ -82,98 +93,51 @@ def _resolve_path(path_text: str | None) -> Path | None:
         return None
 
 
-def _resolve_cache_image_path(path_text: str | None, image_root: Path | None = None) -> Path | None:
-    path = _resolve_path(path_text)
+def _is_cache_image_path(path: Path | None, image_root: Path) -> bool:
     if path is None or path.suffix.lower() not in _CACHE_IMAGE_EXTENSIONS:
-        return None
-
-    root = image_root if image_root is not None else IMAGE_DIR.resolve()
+        return False
     try:
-        path.relative_to(root)
+        path.relative_to(image_root)
     except (OSError, RuntimeError, ValueError):
-        return None
-    return path
+        return False
+    return True
 
 
-def _record_file_exists(record: Images) -> bool:
-    path = _resolve_path(record.full_path)
-    return path is not None and path.is_file()
+def _load_image_cleanup_rows() -> list[_ImageCleanupRow]:
+    """短投影读取全部普通图片记录，查询完毕立即归还数据库连接。"""
+    with get_db_session(auto_commit=False) as session:
+        statement = select(
+            col(Images.id),
+            col(Images.full_path),
+            col(Images.no_file_flag),
+            col(Images.last_used_time),
+            col(Images.record_time),
+        ).where(col(Images.image_type) == ImageType.IMAGE)
+        return [
+            _ImageCleanupRow(
+                id=int(row_id),
+                full_path=full_path,
+                no_file_flag=bool(no_file_flag),
+                last_used_time=last_used_time,
+                record_time=record_time,
+            )
+            for row_id, full_path, no_file_flag, last_used_time, record_time in session.exec(statement).all()
+            if row_id is not None
+        ]
 
 
-def _cleanup_tracked_image_files(
+def _cleanup_orphan_image_files(
     *,
-    now: datetime,
+    tracked_cache_paths: set[Path],
+    image_root: Path,
     cutoff_time: datetime,
     batch_size: int,
-) -> ImageCacheCleanupResult:
-    result = ImageCacheCleanupResult()
-    processed_records = 0
-    image_root = IMAGE_DIR.resolve()
-
-    with get_db_session() as session:
-        statement = select(Images).where(
-            col(Images.image_type) == ImageType.IMAGE,
-            col(Images.no_file_flag).is_(False),
-        )
-        for record in session.exec(statement).yield_per(100):
-            if processed_records >= batch_size:
-                break
-
-            cache_path = _resolve_cache_image_path(record.full_path, image_root)
-            file_exists = _record_file_exists(record)
-
-            if not file_exists:
-                record.no_file_flag = True
-                session.add(record)
-                result.marked_no_file_records += 1
-                processed_records += 1
-                continue
-
-            if _record_reference_time(record, now) > cutoff_time:
-                continue
-            if cache_path is None:
-                result.skipped_outside_cache_files += 1
-                logger.debug(f"跳过不在图片缓存目录内的图片文件清理: {record.full_path}")
-                continue
-
-            try:
-                file_size = cache_path.stat().st_size
-                cache_path.unlink()
-            except OSError as exc:
-                logger.warning(f"清理图片缓存文件失败: {cache_path}, error={exc}")
-                continue
-
-            record.no_file_flag = True
-            session.add(record)
-            result.removed_files += 1
-            result.removed_bytes += file_size
-            result.marked_no_file_records += 1
-            processed_records += 1
-
-    return result
-
-
-def _get_tracked_cache_paths() -> set[Path]:
-    paths: set[Path] = set()
-    image_root = IMAGE_DIR.resolve()
-    with get_db_session(auto_commit=False) as session:
-        statement = select(Images.full_path).where(col(Images.image_type) == ImageType.IMAGE)
-        for full_path in session.exec(statement).all():
-            cache_path = _resolve_cache_image_path(full_path, image_root)
-            if cache_path is not None:
-                paths.add(cache_path)
-    return paths
-
-
-def _cleanup_orphan_image_files(*, cutoff_time: datetime, batch_size: int) -> ImageCacheCleanupResult:
-    result = ImageCacheCleanupResult()
+    result: ImageCacheCleanupResult,
+) -> None:
     if not IMAGE_DIR.exists() or not IMAGE_DIR.is_dir():
-        return result
+        return
 
-    tracked_paths = _get_tracked_cache_paths()
     cutoff_timestamp = cutoff_time.timestamp()
-    image_root = IMAGE_DIR.resolve()
-
     for file_path in IMAGE_DIR.rglob("*"):
         if result.removed_orphan_files >= batch_size:
             break
@@ -188,7 +152,7 @@ def _cleanup_orphan_image_files(*, cutoff_time: datetime, batch_size: int) -> Im
             logger.warning(f"读取孤立图片缓存文件失败: {file_path}, error={exc}")
             continue
 
-        if resolved_path in tracked_paths or file_stat.st_mtime > cutoff_timestamp:
+        if resolved_path in tracked_cache_paths or file_stat.st_mtime > cutoff_timestamp:
             continue
 
         try:
@@ -200,73 +164,114 @@ def _cleanup_orphan_image_files(*, cutoff_time: datetime, batch_size: int) -> Im
         result.removed_orphan_files += 1
         result.removed_orphan_bytes += file_stat.st_size
 
-    return result
 
-
-def _cleanup_no_file_results(
+def _apply_cleanup_mutations(
     *,
-    now: datetime,
-    cutoff_time: datetime,
-    batch_size: int,
-) -> ImageCacheCleanupResult:
-    result = ImageCacheCleanupResult()
-    processed_records = 0
+    mark_no_file_ids: Sequence[int],
+    restore_file_ids: Sequence[int],
+    delete_record_ids: Sequence[int],
+) -> None:
+    """短事务批量提交图片缓存状态更新与过期无文件记录删除。"""
+    if not mark_no_file_ids and not restore_file_ids and not delete_record_ids:
+        return
 
     with get_db_session() as session:
-        statement = select(Images).where(col(Images.image_type) == ImageType.IMAGE)
-        for record in session.exec(statement).yield_per(100):
-            if processed_records >= batch_size:
-                break
-
-            if _record_file_exists(record):
-                if record.no_file_flag:
-                    record.no_file_flag = False
-                    session.add(record)
-                    result.restored_file_flags += 1
-                    processed_records += 1
-                continue
-
-            if not record.no_file_flag:
-                record.no_file_flag = True
-                session.add(record)
-                result.marked_no_file_records += 1
-                processed_records += 1
-                continue
-
-            if _record_reference_time(record, now) > cutoff_time:
-                continue
-
-            session.delete(record)
-            result.removed_records += 1
-            processed_records += 1
-
-    return result
-
-
-def _merge_results(target: ImageCacheCleanupResult, source: ImageCacheCleanupResult) -> ImageCacheCleanupResult:
-    target.removed_files += source.removed_files
-    target.removed_bytes += source.removed_bytes
-    target.marked_no_file_records += source.marked_no_file_records
-    target.removed_orphan_files += source.removed_orphan_files
-    target.removed_orphan_bytes += source.removed_orphan_bytes
-    target.removed_records += source.removed_records
-    target.restored_file_flags += source.restored_file_flags
-    target.skipped_outside_cache_files += source.skipped_outside_cache_files
-    return target
+        for start in range(0, len(mark_no_file_ids), _WRITE_CHUNK_SIZE):
+            chunk = mark_no_file_ids[start : start + _WRITE_CHUNK_SIZE]
+            session.execute(
+                update(Images)
+                .where(col(Images.image_type) == ImageType.IMAGE, col(Images.id).in_(chunk))
+                .values(no_file_flag=True)
+            )
+        for start in range(0, len(restore_file_ids), _WRITE_CHUNK_SIZE):
+            chunk = restore_file_ids[start : start + _WRITE_CHUNK_SIZE]
+            session.execute(
+                update(Images)
+                .where(col(Images.image_type) == ImageType.IMAGE, col(Images.id).in_(chunk))
+                .values(no_file_flag=False)
+            )
+        for start in range(0, len(delete_record_ids), _WRITE_CHUNK_SIZE):
+            chunk = delete_record_ids[start : start + _WRITE_CHUNK_SIZE]
+            session.execute(
+                delete(Images).where(col(Images.image_type) == ImageType.IMAGE, col(Images.id).in_(chunk))
+            )
 
 
 def run_image_cache_cleanup(config: ImageCacheCleanupConfigLike) -> ImageCacheCleanupResult:
-    """执行一次图片缓存清理。"""
+    """执行一次图片缓存清理：短投影读取 → 释池后单次 resolve 清理文件 → 短批写提交。"""
     now = datetime.now()
     file_cutoff = now - timedelta(days=max(1, int(config.image_file_retention_days or 1)))
-    result = _cleanup_tracked_image_files(now=now, cutoff_time=file_cutoff, batch_size=_CLEANUP_BATCH_SIZE)
-
-    _merge_results(result, _cleanup_orphan_image_files(cutoff_time=file_cutoff, batch_size=_CLEANUP_BATCH_SIZE))
-
     result_cutoff = now - timedelta(days=max(1, int(config.no_file_result_retention_days or 1)))
-    _merge_results(
-        result,
-        _cleanup_no_file_results(now=now, cutoff_time=result_cutoff, batch_size=_CLEANUP_BATCH_SIZE),
+    rows = _load_image_cleanup_rows()
+
+    result = ImageCacheCleanupResult()
+    image_root = IMAGE_DIR.resolve()
+    tracked_cache_paths: set[Path] = set()
+    mark_no_file_ids: list[int] = []
+    restore_file_ids: list[int] = []
+    delete_record_ids: list[int] = []
+    tracked_batch = 0
+    result_batch = 0
+
+    for row in rows:
+        resolved_path = _resolve_path(row.full_path)
+        is_cache_path = _is_cache_image_path(resolved_path, image_root)
+        if is_cache_path and resolved_path is not None:
+            tracked_cache_paths.add(resolved_path)
+
+        file_exists = resolved_path is not None and resolved_path.is_file()
+        if file_exists:
+            if row.no_file_flag:
+                if result_batch < _CLEANUP_BATCH_SIZE:
+                    restore_file_ids.append(row.id)
+                    result.restored_file_flags += 1
+                    result_batch += 1
+                continue
+
+            if tracked_batch >= _CLEANUP_BATCH_SIZE or _row_reference_time(row, now) > file_cutoff:
+                continue
+            if not is_cache_path or resolved_path is None:
+                result.skipped_outside_cache_files += 1
+                logger.debug(f"跳过不在图片缓存目录内的图片文件清理: {row.full_path}")
+                continue
+            try:
+                file_size = resolved_path.stat().st_size
+                resolved_path.unlink()
+            except OSError as exc:
+                logger.warning(f"清理图片缓存文件失败: {resolved_path}, error={exc}")
+                continue
+
+            mark_no_file_ids.append(row.id)
+            result.removed_files += 1
+            result.removed_bytes += file_size
+            result.marked_no_file_records += 1
+            tracked_batch += 1
+            continue
+
+        if not row.no_file_flag:
+            if tracked_batch < _CLEANUP_BATCH_SIZE or result_batch < _CLEANUP_BATCH_SIZE:
+                mark_no_file_ids.append(row.id)
+                result.marked_no_file_records += 1
+                tracked_batch += 1
+                result_batch += 1
+            continue
+
+        if result_batch < _CLEANUP_BATCH_SIZE and _row_reference_time(row, now) <= result_cutoff:
+            delete_record_ids.append(row.id)
+            result.removed_records += 1
+            result_batch += 1
+
+    _cleanup_orphan_image_files(
+        tracked_cache_paths=tracked_cache_paths,
+        image_root=image_root,
+        cutoff_time=file_cutoff,
+        batch_size=_CLEANUP_BATCH_SIZE,
+        result=result,
+    )
+    _apply_cleanup_mutations(
+        mark_no_file_ids=mark_no_file_ids,
+        restore_file_ids=restore_file_ids,
+        delete_record_ids=delete_record_ids,
     )
 
     if result.changed or result.skipped_outside_cache_files:

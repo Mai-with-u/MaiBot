@@ -123,10 +123,11 @@ class HeuristicMemoryInjector:
             self.clear_session_reference(session.session_id)
             return ""
 
+        active_person_ids = await asyncio.to_thread(self._collect_active_person_ids, recent_messages)
         context = HeuristicMemoryContext(
             session=session,
             recent_messages=recent_messages,
-            active_person_ids=self._collect_active_person_ids(recent_messages),
+            active_person_ids=active_person_ids,
             total_message_count=total_message_count,
         )
         try:
@@ -191,12 +192,15 @@ class HeuristicMemoryInjector:
             return
         self._states.pop(normalized_session_id, None)
 
-    async def _build_chat_impression(self, context: HeuristicMemoryContext) -> str:
-        prompt = load_prompt(
+    def _build_chat_impression_prompt(self, context: HeuristicMemoryContext) -> str:
+        return load_prompt(
             "heuristic_memory_impression",
             chat_identity=self._format_chat_identity(context.session),
             message_window=self._format_message_window(context.recent_messages),
         )
+
+    async def _build_chat_impression(self, context: HeuristicMemoryContext) -> str:
+        prompt = await asyncio.to_thread(self._build_chat_impression_prompt, context)
         result = await self._impression_client.generate_response(prompt)
         return str(result.response or "").strip()
 

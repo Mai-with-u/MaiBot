@@ -492,7 +492,13 @@ class PromptCLIVisualizer:
         return bool(global_config.debug.keep_prompt_preview_json_base64)
 
     @classmethod
-    def _build_structured_image_reference(cls, image_format: str, image_base64: str) -> dict[str, Any]:
+    def _build_structured_image_reference(
+        cls,
+        image_format: str,
+        image_base64: str,
+        *,
+        persist_image_assets: bool = True,
+    ) -> dict[str, Any]:
         """构建结构化 JSON 中的图片引用，避免默认写入大块 base64。"""
 
         normalized_format = cls._normalize_image_format(image_format) or "bin"
@@ -503,6 +509,9 @@ class PromptCLIVisualizer:
             "size_bytes": approx_size,
             "base64_omitted": True,
         }
+        if not persist_image_assets:
+            payload["image_available"] = False
+            return payload
 
         path_result = cls._build_image_file_link(normalized_format, image_base64)
         if path_result is None:
@@ -525,13 +534,23 @@ class PromptCLIVisualizer:
         item: dict[str, Any],
         image_format: str,
         image_base64: str,
+        *,
+        persist_image_assets: bool = True,
     ) -> dict[str, Any]:
         sanitized_item = {
-            key: cls._sanitize_structured_value(value, keep_base64=False)
+            key: cls._sanitize_structured_value(
+                value,
+                keep_base64=False,
+                persist_image_assets=persist_image_assets,
+            )
             for key, value in item.items()
             if key not in {"base64", "image_base64", "image_url"}
         }
-        image_reference = cls._build_structured_image_reference(image_format, image_base64)
+        image_reference = cls._build_structured_image_reference(
+            image_format,
+            image_base64,
+            persist_image_assets=persist_image_assets,
+        )
         embedded_image_reference = {
             key: value for key, value in image_reference.items() if key not in {"type", "image_format"}
         }
@@ -545,7 +564,13 @@ class PromptCLIVisualizer:
         return sanitized_item
 
     @classmethod
-    def _sanitize_structured_value(cls, value: Any, *, keep_base64: bool) -> Any:
+    def _sanitize_structured_value(
+        cls,
+        value: Any,
+        *,
+        keep_base64: bool,
+        persist_image_assets: bool = True,
+    ) -> Any:
         if keep_base64:
             return value
 
@@ -554,22 +579,49 @@ class PromptCLIVisualizer:
             if image_pair is None:
                 return value
             image_format, image_base64 = image_pair
-            return cls._build_structured_image_reference(image_format, image_base64)
+            return cls._build_structured_image_reference(
+                image_format,
+                image_base64,
+                persist_image_assets=persist_image_assets,
+            )
 
         image_pair = cls._extract_image_pair(value)
         if image_pair is not None:
             image_format, image_base64 = image_pair
-            return cls._build_structured_image_reference(image_format, image_base64)
+            return cls._build_structured_image_reference(
+                image_format,
+                image_base64,
+                persist_image_assets=persist_image_assets,
+            )
 
         if isinstance(value, dict):
             image_dict_pair = cls._extract_image_dict_pair(value)
             if image_dict_pair is not None:
                 image_format, image_base64 = image_dict_pair
-                return cls._build_structured_image_content_part(value, image_format, image_base64)
-            return {key: cls._sanitize_structured_value(item, keep_base64=False) for key, item in value.items()}
+                return cls._build_structured_image_content_part(
+                    value,
+                    image_format,
+                    image_base64,
+                    persist_image_assets=persist_image_assets,
+                )
+            return {
+                key: cls._sanitize_structured_value(
+                    item,
+                    keep_base64=False,
+                    persist_image_assets=persist_image_assets,
+                )
+                for key, item in value.items()
+            }
 
         if isinstance(value, list):
-            return [cls._sanitize_structured_value(item, keep_base64=False) for item in value]
+            return [
+                cls._sanitize_structured_value(
+                    item,
+                    keep_base64=False,
+                    persist_image_assets=persist_image_assets,
+                )
+                for item in value
+            ]
 
         return value
 
@@ -700,6 +752,7 @@ class PromptCLIVisualizer:
         items: Sequence[Any],
         *,
         keep_base64: bool,
+        persist_image_assets: bool = True,
     ) -> list[dict[str, Any]]:
         """构建 Item-first 结构化记录；图片只在持久化边界替换为安全引用。"""
 
@@ -715,7 +768,11 @@ class PromptCLIVisualizer:
                 and isinstance(item.get("meta"), Mapping)
             ):
                 structured_items.append(
-                    cls.sanitize_structured_context_item_snapshot(item, keep_base64=keep_base64)
+                    cls.sanitize_structured_context_item_snapshot(
+                        item,
+                        keep_base64=keep_base64,
+                        persist_image_assets=persist_image_assets,
+                    )
                 )
                 continue
 
@@ -723,6 +780,7 @@ class PromptCLIVisualizer:
                 cls.sanitize_structured_context_item_snapshot(
                     serialize_context_item_snapshot(normalized_item),
                     keep_base64=keep_base64,
+                    persist_image_assets=persist_image_assets,
                 )
                 for normalized_item in cls._normalize_context_items([item])
             )
@@ -734,10 +792,15 @@ class PromptCLIVisualizer:
         item: Mapping[str, Any],
         *,
         keep_base64: bool,
+        persist_image_assets: bool = True,
     ) -> dict[str, Any]:
         """在持久化边界安全处理一个已经序列化的 Context Item。"""
 
-        sanitized_item = cls._sanitize_structured_value(dict(item), keep_base64=keep_base64)
+        sanitized_item = cls._sanitize_structured_value(
+            dict(item),
+            keep_base64=keep_base64,
+            persist_image_assets=persist_image_assets,
+        )
         if not isinstance(sanitized_item, dict):
             raise TypeError("Context Item 快照清理后必须保持字典结构")
         return sanitized_item
@@ -795,6 +858,7 @@ class PromptCLIVisualizer:
         attempt: GenerationAttemptInput,
         *,
         keep_base64: bool = False,
+        persist_image_assets: bool = True,
     ) -> dict[str, Any]:
         """把 Attempt DTO 或已有 v6 快照规范化为 JSON-safe 结构。"""
 
@@ -809,6 +873,7 @@ class PromptCLIVisualizer:
                 sanitized_attempt["request_items"] = cls.build_structured_context_item_payload(
                     request_items,
                     keep_base64=keep_base64,
+                    persist_image_assets=persist_image_assets,
                 )
             elif request_items is not None:
                 sanitized_attempt["request_items"] = cls._sanitize_provider_response_value(
@@ -819,6 +884,7 @@ class PromptCLIVisualizer:
                 sanitized_attempt["output_items"] = cls.build_structured_context_item_payload(
                     output_items,
                     keep_base64=keep_base64,
+                    persist_image_assets=persist_image_assets,
                 )
             elif output_items is not None:
                 sanitized_attempt["output_items"] = cls._sanitize_provider_response_value(

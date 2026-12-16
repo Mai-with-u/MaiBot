@@ -505,3 +505,182 @@ def test_scratch_mapping_waits_for_last_view(monkeypatch):
     with lifecycle.condition:
         assert lifecycle.condition.wait_for(lambda: path not in lifecycle.temporary, timeout=5)
     assert mapping.closed and not path.exists()
+
+
+def test_row_matrix_direct_indexing_avoids_arange(monkeypatch):
+    rows = [np.full(4, float(i), dtype=np.float32) for i in range(6)]
+    matrix = storage.RowMatrix(rows)
+
+    def fail_arange(*_args, **_kwargs):
+        raise AssertionError("RowMatrix 直接下标分支不应分配 np.arange")
+
+    monkeypatch.setattr(storage.np, "arange", fail_arange)
+    assert np.allclose(matrix[2], rows[2])
+    assert np.allclose(matrix[1:4], np.stack(rows[1:4]))
+    assert np.allclose(matrix[0:0], np.empty((0, 4), dtype=np.float32))
+    assert np.allclose(matrix[[5, 1, 3]], np.stack([rows[5], rows[1], rows[3]]))
+    assert matrix[[]].shape == (0, 4)
+    assert np.allclose(matrix[np.array([4, 0], dtype=np.int64)], np.stack([rows[4], rows[0]]))
+    assert matrix[np.array([], dtype=np.int64)].shape == (0, 4)
+
+
+def test_score_indexed_candidates_only_dots_pool_candidates(component):
+    service = component.ExpressionVectorIndex()
+    rows = [
+        storage.normalize(np.eye(4, dtype=np.float32)[i % 4].reshape(1, -1))[0]
+        for i in range(20)
+    ]
+
+    class _SpyRowMatrix(storage.RowMatrix):
+        def __init__(self, data):
+            super().__init__(data)
+            self.requested_keys: list[Any] = []
+
+        def __getitem__(self, key: Any) -> np.ndarray:
+            self.requested_keys.append(key)
+            return super().__getitem__(key)
+
+        def __matmul__(self, other: np.ndarray) -> np.ndarray:
+            raise AssertionError("不应整库矩阵乘法打分")
+
+    vectors = _SpyRowMatrix(rows)
+    centers = np.eye(4, dtype=np.float32)[:2]
+    candidates = [
+        component.IndexedExpression(
+            id=i + 1,
+            situation=f"sit-{i}",
+            style=f"sty-{i}",
+            count=1,
+            fingerprint=str(i),
+            embedding_profile_marker="p",
+            embedding_model="test",
+            embedding_dimension=4,
+            cluster_id=0 if i in (2, 7) else 1,
+            index=i,
+        )
+        for i in range(20)
+    ]
+
+    matches = service._score_indexed_candidates(
+        indexed_candidates=candidates,
+        query_embedding=[1.0, 0.0, 0.0, 0.0],
+        profile_vectors=vectors,
+        profile_cluster_centers=centers,
+        candidate_pool_size=2,
+        cluster_pool_size=1,
+    )
+    assert len(matches) == 2
+    assert vectors.requested_keys[0] == [2, 7]
+
+
+def test_dead_index_helpers_removed_and_snapshot_epoch_prevents_stale_cache(component, monkeypatch):
+    import sys
+    import threading
+    from types import ModuleType
+
+    assert not hasattr(component.ExpressionVectorIndex, "_load_raw_index_expressions")
+    assert not hasattr(component.ExpressionVectorIndex, "_select_nearest_cluster")
+    assert not hasattr(component.ExpressionVectorIndex, "_rebuild_cluster_centers")
+
+    entered_db = threading.Event()
+    release_db = threading.Event()
+    call_count = 0
+
+    class _ExecResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return self._rows
+
+    class _FakeSession:
+        def exec(self, _stmt):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                entered_db.set()
+                assert release_db.wait(timeout=3)
+                return _ExecResult([(1, "old", "s", 1, None, True, "")])
+            return _ExecResult([(2, "new", "s2", 2, None, True, "")])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    fake_db = ModuleType("src.common.database.database")
+    fake_db.__dict__["get_db_session"] = lambda **_kw: _FakeSession()
+    fake_models = ModuleType("src.common.database.database_model")
+    fake_models.__dict__["Expression"] = type(
+        "Expression",
+        (),
+        {key: None for key in ("id", "situation", "style", "count", "session_id", "checked", "modified_by")},
+    )
+    fake_sqlalchemy = ModuleType("sqlalchemy")
+    fake_sqlalchemy.__dict__["select"] = lambda *cols: SimpleNamespace(order_by=lambda *_a: cols)
+    fake_sqlmodel = ModuleType("sqlmodel")
+    fake_sqlmodel.__dict__["col"] = lambda field: field
+
+    monkeypatch.setitem(sys.modules, "src.common.database.database", fake_db)
+    monkeypatch.setitem(sys.modules, "src.common.database.database_model", fake_models)
+    monkeypatch.setitem(sys.modules, "sqlalchemy", fake_sqlalchemy)
+    monkeypatch.setitem(sys.modules, "sqlmodel", fake_sqlmodel)
+
+    from types import SimpleNamespace
+
+    component._invalidate_expression_rows_snapshot()
+    reader_result: list[Any] = []
+
+    def reader() -> None:
+        reader_result.append(component._load_expression_rows_snapshot())
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert entered_db.wait(timeout=3)
+    component._invalidate_expression_rows_snapshot()
+    release_db.set()
+    thread.join(timeout=3)
+
+    assert reader_result == [[(1, "old", "s", 1, None, True, "")]]
+    assert component._expression_rows_cache is None
+    assert component._load_expression_rows_snapshot() == [(2, "new", "s2", 2, None, True, "")]
+
+
+def test_load_array_validates_outside_guard_and_caches_metadata(monkeypatch, tmp_path):
+    storage._validated_array_cache.clear()
+    base = np.asarray(storage.normalize(np.random.default_rng(7).normal(size=(24, 8)).astype(np.float32)))
+    manifest = storage.write_arrays(tmp_path, {"vectors": base})
+
+    lock_states: list[bool] = []
+    original_validate = storage._validate_base_array
+    validate_calls = 0
+
+    def tracked_validate(array: np.ndarray, file_path: Path, stat_result: Any) -> None:
+        nonlocal validate_calls
+        validate_calls += 1
+        assert not storage.generation_guard()._is_owned()  # type: ignore[attr-defined]
+        lock_states.append(False)
+        original_validate(array, file_path, stat_result)
+
+    monkeypatch.setattr(storage, "_validate_base_array", tracked_validate)
+    first = storage.load_array(manifest, "vectors")
+    second = storage.load_array(manifest, "vectors")
+    assert lock_states == [False, False]
+    assert validate_calls == 2
+    assert np.allclose(first, second)
+
+    # 恢复原实现校验真实缓存命中不会重复扫描数组块。
+    monkeypatch.undo()
+    blocks_calls = 0
+    original_blocks = storage.blocks
+
+    def spy_blocks(*args, **kwargs):
+        nonlocal blocks_calls
+        blocks_calls += 1
+        return original_blocks(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "blocks", spy_blocks)
+    third = storage.load_array(manifest, "vectors")
+    assert blocks_calls == 0
+    assert np.allclose(first, third)

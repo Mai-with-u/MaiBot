@@ -42,9 +42,10 @@ def build_monitor_message_content(
             if body_text or has_media:
                 return body_text
         except Exception as exc:
-            logger.debug(
+            logger.warning(
                 f"{log_prefix} 构造监控消息正文失败: "
-                f"message_id={message.message_id} error={exc}"
+                f"message_id={message.message_id} error={exc}",
+                exc_info=True,
             )
 
     plain_text = (message.processed_plain_text or "").strip()
@@ -56,9 +57,10 @@ def build_monitor_message_content(
 
         return build_visible_text_from_sequence(message.raw_message).strip()
     except Exception as exc:
-        logger.debug(
+        logger.warning(
             f"{log_prefix} 构造监控消息可见文本失败: "
-            f"message_id={message.message_id} error={exc}"
+            f"message_id={message.message_id} error={exc}",
+            exc_info=True,
         )
         return ""
 
@@ -75,7 +77,7 @@ def build_monitor_message_media(message: SessionMessage, *, log_prefix: str = ""
     try:
         default_original = resolve_enable_visual_planner()
     except Exception as exc:
-        logger.debug(f"{log_prefix} 解析监控媒体默认展示模式失败: {exc}")
+        logger.warning(f"{log_prefix} 解析监控媒体默认展示模式失败: {exc}", exc_info=True)
         default_original = False
 
     media_items: list[dict[str, Any]] = []
@@ -119,12 +121,12 @@ def build_monitor_reply_preview(
         if not isinstance(component, ReplyComponent):
             continue
 
-        target_message_id = str(component.target_message_id or "").strip()
-        target_content = str(component.target_message_content or "").strip()
+        target_message_id = component.target_message_id.strip()
+        target_content = (component.target_message_content or "").strip()
         target_sender = (
-            str(component.target_message_sender_cardname or "").strip()
-            or str(component.target_message_sender_nickname or "").strip()
-            or str(component.target_message_sender_id or "").strip()
+            (component.target_message_sender_cardname or "").strip()
+            or (component.target_message_sender_nickname or "").strip()
+            or (component.target_message_sender_id or "").strip()
         )
         if not target_content and target_message_id:
             target_message = find_source_message_by_id(target_message_id)

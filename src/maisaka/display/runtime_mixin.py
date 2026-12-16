@@ -34,6 +34,7 @@ class MaisakaRuntimeDisplayMixin:
     """Rich terminal rendering and runtime log helpers."""
 
     session_id: str
+    session_name: str
     log_prefix: str
     _max_internal_rounds: int
     _chat_history: List[LLMContextMessage]
@@ -67,7 +68,7 @@ class MaisakaRuntimeDisplayMixin:
             return
 
         body_lines = scope_lines if scope_lines is not None else [
-            f"聊天流名称：{getattr(self, 'session_name', self.session_id)}",
+            f"聊天流名称：{self.session_name}",
             f"聊天流ID：{self.session_id}",
             f"外部查看频率：{self._format_reply_frequency_for_display(self._get_effective_reply_frequency())}",
         ]

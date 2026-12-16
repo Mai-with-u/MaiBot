@@ -198,7 +198,8 @@ async def build_person_profile_injection_messages(
     if not memory_config.plugin.enabled or not integration_config.enable_person_profile_injection:
         return []
 
-    candidates = collect_person_profile_candidates(
+    candidates = await asyncio.to_thread(
+        collect_person_profile_candidates,
         anchor_message,
         pending_messages,
         max_profiles=integration_config.person_profile_injection_max_profiles,

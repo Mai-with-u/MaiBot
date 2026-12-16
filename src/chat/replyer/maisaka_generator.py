@@ -758,10 +758,10 @@ class MaisakaReplyGenerator:
 
     def _persist_reply_preview(
         self, result: ReplyGenerationResult, *, stream_id: Optional[str], reply_reason: str
-    ) -> None:
-        """在持久化边界统一收集图片，返回给监控的数据不携带大块图片编码。"""
+    ) -> bool:
+        """在开启推理落盘时保存 HTML/JSON 预览，并同步写入脱敏后的图片引用。"""
         if not global_config.debug.save_maisaka_reasoning or request_snapshots_suppressed():
-            return
+            return False
         if result.request_messages or result.output_items or result.generation_attempts:
             # 同一次保存收集请求和输出图片，监控结果只保留已提交保存的图片引用。
             preview = PromptCLIVisualizer.build_prompt_preview_access(
@@ -780,6 +780,33 @@ class MaisakaReplyGenerator:
             sanitized_attempts = preview.payload.get("generation_attempts")
             if isinstance(sanitized_attempts, list):
                 result.generation_attempts = sanitized_attempts
+            return True
+        return False
+
+    @staticmethod
+    def _sanitize_reply_snapshots(result: ReplyGenerationResult) -> None:
+        """在不落盘 HTML 的路径上独立脱敏回复快照，避免原始媒体编码进入监控详情。"""
+        if result.request_messages:
+            result.request_messages = PromptCLIVisualizer.build_structured_context_item_payload(
+                result.request_messages,
+                keep_base64=False,
+                persist_image_assets=False,
+            )
+        if result.output_items:
+            result.output_items = PromptCLIVisualizer.build_structured_context_item_payload(
+                result.output_items,
+                keep_base64=False,
+                persist_image_assets=False,
+            )
+        if result.generation_attempts:
+            result.generation_attempts = [
+                PromptCLIVisualizer._build_generation_attempt_payload(
+                    attempt,
+                    keep_base64=False,
+                    persist_image_assets=False,
+                )
+                for attempt in result.generation_attempts
+            ]
 
     @staticmethod
     async def _persist_super_creative_stage(
@@ -900,8 +927,25 @@ class MaisakaReplyGenerator:
         log_reply: bool = True,
     ) -> Tuple[bool, ReplyGenerationResult]:
         async def finalize(success_value: bool) -> Tuple[bool, ReplyGenerationResult]:
-            if not result.prompt_html_uri and global_config.debug.save_maisaka_reasoning:
-                await asyncio.to_thread(self._persist_reply_preview, result, stream_id=stream_id, reply_reason=reply_reason)
+            if request_snapshots_suppressed():
+                result.request_messages = []
+                result.output_items = []
+                result.generation_attempts = []
+                result.prompt_html_uri = ""
+                result.completion.request_prompt = ""
+            else:
+                persisted = False
+                if not result.prompt_html_uri and global_config.debug.save_maisaka_reasoning:
+                    persisted = (
+                        await asyncio.to_thread(
+                            self._persist_reply_preview,
+                            result,
+                            stream_id=stream_id,
+                            reply_reason=reply_reason,
+                        )
+                    ) is True
+                if not persisted and (result.request_messages or result.output_items or result.generation_attempts):
+                    await asyncio.to_thread(self._sanitize_reply_snapshots, result)
             result.monitor_detail = build_reply_monitor_detail(result)
             return success_value, result
 

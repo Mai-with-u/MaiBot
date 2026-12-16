@@ -5,8 +5,11 @@ from typing import Dict, Optional, Set
 import asyncio
 import base64
 import hashlib
+import io
+import os
 import weakref
 
+from PIL import Image as PILImage
 from sqlalchemy import update
 from sqlmodel import col, select
 
@@ -33,6 +36,27 @@ def _ensure_image_dir_exists() -> None:
     IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _detect_image_format(image_bytes: bytes) -> str:
+    """在工作线程中识别图片格式，返回小写格式名。"""
+    try:
+        with PILImage.open(io.BytesIO(image_bytes)) as img:
+            if not img.format:
+                raise ValueError("无法识别图片格式")
+            return img.format.lower()
+    except Exception as exc:
+        logger.error(f"[获取图片格式] 读取图片格式时发生错误: {exc}")
+        raise exc
+
+
+def _notify_tracked_image_recognition_completed(image_hash: str) -> None:
+    try:
+        from src.maisaka.visual.chat_history_refresher import log_tracked_image_recognition_completed
+
+        log_tracked_image_recognition_completed(image_hash)
+    except Exception as exc:
+        logger.warning(f"通知 MaiSaka 图片识别完成状态失败，image_hash={image_hash}: {exc}", exc_info=True)
+
+
 vlm = LLMServiceClient(task_name="vlm", request_type="image")
 
 
@@ -47,11 +71,40 @@ class ImageManager:
         """初始化图片管理器。"""
         _ensure_image_dir_exists()
         self._pending_description_tasks: Dict[str, asyncio.Task[str]] = {}
+        self._active_recognition_counts: Dict[str, int] = {}
         self._description_sync_tasks: Set[asyncio.Task[None]] = set()
         self._vlm_semaphore = asyncio.Semaphore(4)
         self._save_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
         logger.info("图片管理器初始化完成")
+
+    def mark_recognition_active(self, image_hash: str) -> None:
+        """登记正在进行保存或准备调度的活跃识图哈希。"""
+        normalized_hash = image_hash.strip()
+        if not normalized_hash:
+            return
+        self._active_recognition_counts[normalized_hash] = self._active_recognition_counts.get(normalized_hash, 0) + 1
+
+    def unmark_recognition_active(self, image_hash: str) -> None:
+        """释放活跃识图哈希登记。"""
+        normalized_hash = image_hash.strip()
+        if not normalized_hash:
+            return
+        remaining = self._active_recognition_counts.get(normalized_hash, 0) - 1
+        if remaining > 0:
+            self._active_recognition_counts[normalized_hash] = remaining
+        else:
+            self._active_recognition_counts.pop(normalized_hash, None)
+
+    def is_description_task_active(self, image_hash: str) -> bool:
+        """判断指定图片哈希是否仍有活跃的识图或预处理任务。"""
+        normalized_hash = image_hash.strip()
+        if not normalized_hash:
+            return False
+        pending_task = self._pending_description_tasks.get(normalized_hash)
+        if pending_task is not None and not pending_task.done():
+            return True
+        return self._active_recognition_counts.get(normalized_hash, 0) > 0
 
     async def shutdown(self) -> None:
         """等待描述构建及其派生的记忆同步任务完成。"""
@@ -119,10 +172,37 @@ class ImageManager:
         if image_bytes:
             # 描述可以比缓存文件保留更久，命中描述不能跳过文件恢复。
             # 保存失败必须上抛，调用方才能保留原始字节，避免误认为图片已持久化。
-            saved_image = await self.ensure_image_saved(image_bytes)
-            hash_str = saved_image.file_hash
-            if saved_image.vlm_processed and saved_image.description:
-                return saved_image.description
+            tracked_hash = str(image_hash or "").strip()
+            if tracked_hash:
+                self.mark_recognition_active(tracked_hash)
+            try:
+                saved_image = await self.ensure_image_saved(image_bytes)
+                hash_str = saved_image.file_hash
+                if hash_str and hash_str != tracked_hash:
+                    if tracked_hash:
+                        self.unmark_recognition_active(tracked_hash)
+                    tracked_hash = hash_str
+                    self.mark_recognition_active(tracked_hash)
+                if saved_image.vlm_processed and saved_image.description:
+                    return saved_image.description
+                if not config_manager.is_vlm_task_configured():
+                    logger.info("未配置 VLM 模型，跳过图片识别")
+                    return ""
+                if not wait_for_build:
+                    self._schedule_description_build(hash_str, saved_image.full_path)
+                    return ""
+                logger.info(f"图片描述未找到，哈希值: {hash_str}，准备生成新描述")
+                try:
+                    image = await self.build_image_description(image_bytes, saved_image=saved_image)
+                    return image.description
+                except Exception as e:
+                    logger.error(f"生成图片描述时发生错误: {e}")
+                    return ""
+            finally:
+                if tracked_hash:
+                    self.unmark_recognition_active(tracked_hash)
+                    if not self.is_description_task_active(tracked_hash):
+                        _notify_tracked_image_recognition_completed(tracked_hash)
         elif image_hash:
             try:
                 record = await asyncio.to_thread(self._get_image_record, image_hash)
@@ -137,22 +217,6 @@ class ImageManager:
             return ""
         else:
             raise ValueError("必须提供图片哈希值或图片字节数据")
-
-        if not config_manager.is_vlm_task_configured():
-            logger.info("未配置 VLM 模型，跳过图片识别")
-            return ""
-        if not wait_for_build:
-            self._schedule_description_build(hash_str, saved_image.full_path)
-            return ""
-        logger.info(f"图片描述未找到，哈希值: {hash_str}，准备生成新描述")
-        if image_bytes is None:
-            raise ValueError("图片字节缺失")
-        try:
-            image = await self.build_image_description(image_bytes, saved_image=saved_image)
-            return image.description
-        except Exception as e:
-            logger.error(f"生成图片描述时发生错误: {e}")
-            return ""
 
     def _schedule_description_build(self, image_hash: str, file_path: Path) -> None:
         """调度图片描述后台构建任务。
@@ -203,11 +267,19 @@ class ImageManager:
             image_hash: 图片哈希值。
             task: 已完成的后台任务。
         """
+        description = ""
         self._pending_description_tasks.pop(image_hash, None)
         try:
             description = task.result()
+        except asyncio.CancelledError:
+            logger.debug(f"图片描述后台任务已取消，哈希值: {image_hash}")
         except Exception as exc:
             logger.debug(f"图片描述后台任务结束时捕获异常，哈希值: {image_hash}，错误: {exc}")
+        finally:
+            if not self.is_description_task_active(image_hash):
+                _notify_tracked_image_recognition_completed(image_hash)
+
+        if not description:
             return
 
         async def sync_description_to_memory(desc: str) -> None:
@@ -224,19 +296,12 @@ class ImageManager:
             except Exception as exc:
                 logger.warning(f"同步图片描述到记忆失败，哈希值: {image_hash}，错误: {exc}")
 
-        if description and is_image_memory_enabled():
+        if is_image_memory_enabled():
             sync_task = asyncio.create_task(
                 sync_description_to_memory(description), name=f"A_Memorix.image_description.{image_hash[:12]}"
             )
             self._description_sync_tasks.add(sync_task)
             sync_task.add_done_callback(self._description_sync_tasks.discard)
-
-        try:
-            from src.maisaka.visual.chat_history_refresher import log_tracked_image_recognition_completed
-
-            log_tracked_image_recognition_completed(image_hash)
-        except Exception as exc:
-            logger.debug(f"通知 MaiSaka 图片识别完成状态失败，image_hash={image_hash}: {exc}")
 
     def get_image_from_db(self, image_hash: str) -> Optional[MaiImage]:
         """
@@ -309,29 +374,57 @@ class ImageManager:
             logger.error(f"查询图片记录时发生错误: {e}")
             raise
 
+    def _save_image_sync(self, hash_str: str, image_bytes: bytes) -> MaiImage:
+        """在单次工作线程调用内完成判重、格式识别、落盘命名、MaiImage 构造与入库。"""
+        existing = self._touch_existing_image(hash_str)
+        if existing is not None:
+            existing.image_bytes = b""
+            return existing
+
+        logger.debug(f"图片不存在或文件缺失，准备保存图片文件，哈希值: {hash_str}")
+        _ensure_image_dir_exists()
+        image_format = _detect_image_format(image_bytes)
+        target_path = IMAGE_DIR / f"{hash_str}.{image_format}"
+        final_path: Optional[Path] = None
+
+        if target_path.exists():
+            existing_file_hash = hashlib.sha256(target_path.read_bytes()).hexdigest()
+            if existing_file_hash == hash_str:
+                logger.info(f"[初始化] {target_path.name} 已存在且内容一致，复用已有文件")
+                final_path = target_path
+            else:
+                index = 1
+                candidate = target_path
+                while candidate.exists():
+                    candidate = target_path.with_name(f"{target_path.stem}_{hash_str[:8]}_{index}{target_path.suffix}")
+                    index += 1
+                logger.warning(f"[初始化] {target_path.name} 已存在且内容不同，改为保存到 {candidate.name}")
+                final_path = candidate
+        else:
+            final_path = target_path
+
+        if not final_path.exists():
+            tmp_path = IMAGE_DIR / f".{hash_str}.{os.getpid()}.{id(image_bytes)}.tmp"
+            try:
+                tmp_path.write_bytes(image_bytes)
+                os.replace(tmp_path, final_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+
+        mai_image = MaiImage(full_path=final_path, image_bytes=b"")
+        mai_image.file_hash = hash_str
+        mai_image.image_format = image_format
+        if not self._upsert_saved_image_record(mai_image):
+            raise RuntimeError(f"保存图片记录到数据库失败: {hash_str}")
+        return mai_image
+
     async def ensure_image_saved(self, image_bytes: bytes) -> MaiImage:
         """先保存图片记录，确保后续可以按哈希回填图片内容。"""
         hash_str = await asyncio.to_thread(_sha256_hex, image_bytes)
         save_lock = self._image_save_lock(hash_str)
         async with save_lock:
-            existing = await asyncio.to_thread(self._touch_existing_image, hash_str)
-            if existing is not None:
-                existing.image_bytes = b""
-                return existing
-
-            logger.debug(f"图片不存在或文件缺失，准备保存图片文件，哈希值: {hash_str}")
-            tmp_file_path = IMAGE_DIR / f"{hash_str}.tmp"
-            await asyncio.to_thread(tmp_file_path.write_bytes, image_bytes)
-            mai_image = MaiImage(full_path=tmp_file_path, image_bytes=image_bytes)
-            try:
-                await mai_image.calculate_hash_format()
-            except Exception:
-                await asyncio.to_thread(tmp_file_path.unlink, missing_ok=True)
-                raise
-            if not await asyncio.to_thread(self._upsert_saved_image_record, mai_image):
-                raise RuntimeError(f"保存图片记录到数据库失败: {hash_str}")
-            mai_image.image_bytes = b""
-            return mai_image
+            return await asyncio.to_thread(self._save_image_sync, hash_str, image_bytes)
 
     def _upsert_saved_image_record(self, image: MaiImage) -> bool:
         """保存图片记录，或在文件被清理后恢复同 hash 记录的文件状态。"""

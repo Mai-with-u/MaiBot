@@ -10,21 +10,35 @@ IDENTITY_FIELDS = {"session_id", "run_id", "cycle_id"}
 
 
 def project_planner_snapshot(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """监控只传展示字段；完整请求和工具详情保留在账本与推理记录中。"""
+    """监控只传展示字段；兼容旧账本事件中可能残留的 messages 与 detail。"""
+
+    request = payload.get("request")
+    request_has_messages = isinstance(request, dict) and "messages" in request
+    tools = payload.get("tools") or []
+    has_legacy_detail = any(isinstance(tool, dict) and "detail" in tool for tool in tools)
+    if not request_has_messages and not has_legacy_detail:
+        return payload
 
     projected = dict(payload)
-    request = payload.get("request")
-    if request is not None:
+    if request_has_messages:
         projected["request"] = {key: value for key, value in request.items() if key != "messages"}
-    projected["tools"] = [
-        {
-            **{key: value for key, value in tool.items() if key != "detail"},
-            # 回复正文属于展示内容，裁掉完整详情时仍需保留。
-            **({"reply_text": tool["detail"].get("output_text", "")}
-               if tool.get("tool_name") == "reply" and isinstance(tool.get("detail"), dict) else {}),
-        }
-        for tool in payload["tools"]
-    ]
+    if has_legacy_detail:
+        projected_tools = []
+        for tool in tools:
+            if isinstance(tool, dict) and "detail" in tool:
+                projected_tool = {key: value for key, value in tool.items() if key != "detail"}
+                detail = tool["detail"]
+                # 兼容旧账本记录：回复正文属于展示内容，裁掉完整详情时仍需保留。
+                if (
+                    tool.get("tool_name") == "reply"
+                    and "reply_text" not in projected_tool
+                    and isinstance(detail, dict)
+                ):
+                    projected_tool["reply_text"] = detail.get("output_text", "")
+                projected_tools.append(projected_tool)
+            else:
+                projected_tools.append(tool)
+        projected["tools"] = projected_tools
     return projected
 
 
