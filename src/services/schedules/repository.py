@@ -114,8 +114,15 @@ class ScheduleRepository:
         logger.info("旧日程已按会话迁移到 %s，原文件备份为 %s", self.directory, backup)
 
     def list(self, include_completed: bool = False, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        stores = [self._session_store(session_id)] if session_id is not None else list(self._stores.values())
-        return [item for store in stores for item in store.list(include_completed)]
+        if session_id is not None:
+            store = self._stores.get(session_id)
+            if store is not None:
+                return store.list(include_completed)
+            path = schedule_path(self.directory, session_id)
+            if not path.exists():
+                return []
+            return read_schedule_items(self.directory, session_id=session_id, include_completed=include_completed)
+        return [item for store in self._stores.values() for item in store.list(include_completed)]
 
     def store(self, session_id: str) -> TodoStore:
         """投递只访问已加载的会话，按会话文件独立提交。"""

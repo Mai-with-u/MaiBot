@@ -31,7 +31,7 @@ from src.common.database.sharing_models import (
 
 CAPABILITIES = {"expression": "表达", "jargon": "黑话", "memory": "记忆"}
 COLORS = ("#39845A", "#397FAE", "#B97132", "#9863A5", "#B45C6E", "#438E91")
-_lock = RLock()
+_write_lock = RLock()
 _snapshot: Optional[List[Dict[str, Any]]] = None
 
 
@@ -104,7 +104,7 @@ def _read_groups(session: Session) -> List[Dict[str, Any]]:
 
 def refresh() -> None:
     """外部事务更新成员关系后重新加载共享范围。"""
-    with _lock:
+    with _write_lock:
         _load_snapshot()
 
 
@@ -112,7 +112,9 @@ def initialize() -> None:
     """由宿主在线程池初始化；整个旧配置导入及完成标记一次事务提交。"""
     from src.config.config import global_config
 
-    with _lock:
+    if _snapshot is not None:
+        return
+    with _write_lock:
         if _snapshot is not None:
             return
         with get_db_session() as session:
@@ -202,7 +204,10 @@ def initialize() -> None:
 def list_groups() -> List[Dict[str, Any]]:
     """同步管理端调用，可初始化数据库；返回副本，避免调用方修改运行时快照。"""
     initialize()
-    return json.loads(json.dumps(_snapshot))
+    snapshot = _snapshot
+    if snapshot is None:
+        raise RuntimeError("相通组服务尚未初始化")
+    return json.loads(json.dumps(snapshot))
 
 
 def resolved_members(group: Dict[str, Any]) -> Set[str]:
@@ -224,12 +229,17 @@ def resolved_members(group: Dict[str, Any]) -> Set[str]:
     return ids
 
 
-def _compute_scope(session_id: str, capability: str) -> Tuple[Set[str], bool]:
+def _compute_scope(
+    session_id: str,
+    capability: str,
+    snapshot: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Set[str], bool]:
     result = {session_id}
     global_scope = False
-    if _snapshot is None:
+    current_snapshot = _snapshot if snapshot is None else snapshot
+    if current_snapshot is None:
         raise RuntimeError("相通组服务尚未初始化")
-    for group in _snapshot:
+    for group in current_snapshot:
         if not group["enabled"] or not group["capabilities"].get(capability, False):
             continue
         all_chats = any(rule == {"platform": "*", "item_id": "*", "rule_type": "all"} for rule in group["rules"])
@@ -244,14 +254,14 @@ def _compute_scope(session_id: str, capability: str) -> Tuple[Set[str], bool]:
 def resolve_scope(session_id: Optional[str], capability: str) -> Tuple[Set[str], bool]:
     if not session_id:
         return set(), False
-    with _lock:
-        return _compute_scope(session_id, capability)
+    snapshot = _snapshot
+    return _compute_scope(session_id, capability, snapshot)
 
 
 @contextmanager
 def stable_jargon_membership() -> Iterator[None]:
     """让新线索在线程池等候正在提交的组变更，然后按已提交的成员关系归属。"""
-    with _lock:
+    with _write_lock:
         yield
 
 
@@ -339,7 +349,7 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
     from src.chat.message_receive.chat_manager import chat_manager
 
     initialize()
-    with _lock:
+    with _write_lock:
         with get_db_session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             groups = _read_groups(session)
@@ -433,7 +443,7 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
 
 def delete_group(group_id: str, revision: int) -> None:
     initialize()
-    with _lock:
+    with _write_lock:
         with get_db_session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             group = session.get(SharingGroup, group_id)

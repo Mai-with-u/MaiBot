@@ -2,16 +2,21 @@
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Iterator, List, Tuple
+from types import SimpleNamespace
+from typing import Any, BinaryIO, Dict, Iterator, List, Tuple
 
 from fastapi import FastAPI
+from sqlalchemy import event
 from sqlmodel import SQLModel, create_engine
 from starlette.types import Message, Scope
 
 import asyncio
+import json
 import pytest
 import threading
+import time
 
+from src.common import runtime_loop
 from src.files.config import FilesConfig
 from src.files.http import router
 from src.files.service import FileService
@@ -142,3 +147,140 @@ async def test_cancel_during_open_releases_reader_before_first_header(
     with pytest.raises(asyncio.CancelledError):
         await transfer
     assert (await asyncio.to_thread(service.store.get, ref, "chat")).open_readers == service._active_readers == 0
+
+
+@pytest.mark.asyncio
+async def test_file_service_resolve_url_and_send_bridges_to_main_loop(
+    download: Download,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _app, service, ref, _scope = download
+    main_loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    observed_loops: Dict[str, asyncio.AbstractEventLoop] = {}
+
+    def run_main_loop() -> None:
+        asyncio.set_event_loop(main_loop)
+        ready.set()
+        main_loop.run_forever()
+
+    thread = threading.Thread(target=run_main_loop, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=5)
+
+    try:
+        runtime_loop.set_main_loop(main_loop)
+        caller_loop = asyncio.get_running_loop()
+        assert caller_loop is not main_loop
+
+        async def fake_invoke_api(**_kwargs: Any) -> SimpleNamespace:
+            observed_loops["resolve_url"] = asyncio.get_running_loop()
+            return SimpleNamespace(error="", payload={"success": True, "result": {"url": "https://example.com/a.txt"}})
+
+        fake_driver = SimpleNamespace(
+            descriptor=SimpleNamespace(plugin_id="p1", account_id="acc", scope="sc", platform="qq")
+        )
+        fake_supervisor = SimpleNamespace(
+            api_registry=SimpleNamespace(get_api=lambda *_args, **_kwargs: SimpleNamespace(handler_name="resolve")),
+            invoke_api=fake_invoke_api,
+        )
+        monkeypatch.setattr(
+            "src.platform_io.get_platform_io_manager",
+            lambda: SimpleNamespace(driver_registry={"drv": fake_driver}),
+        )
+        monkeypatch.setattr(
+            "src.plugin_runtime.integration.get_plugin_runtime_manager",
+            lambda: SimpleNamespace(supervisors=[fake_supervisor]),
+        )
+
+        url = await service.resolve_url(
+            {"driver_id": "drv", "plugin_id": "p1", "account_id": "acc", "scope": "sc", "platform": "qq"}
+        )
+        assert url == "https://example.com/a.txt"
+        assert observed_loops["resolve_url"] is main_loop
+
+        monkeypatch.setattr(FileService, "require_session", staticmethod(lambda sid: SimpleNamespace(session_id=sid)))
+
+        async def fake_custom_to_stream(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+            observed_loops["send"] = asyncio.get_running_loop()
+            return SimpleNamespace(message_id="msg-1")
+
+        monkeypatch.setattr("src.services.send_service.custom_to_stream_with_message", fake_custom_to_stream)
+        sent = await service.send(ref, "chat")
+        assert sent["status"] == "sent"
+        assert sent["message_id"] == "msg-1"
+        assert observed_loops["send"] is main_loop
+    finally:
+        runtime_loop.set_main_loop(None)
+        main_loop.call_soon_threadsafe(main_loop.stop)
+        thread.join(timeout=5)
+        main_loop.close()
+
+
+@pytest.mark.asyncio
+async def test_file_store_list_skips_bindings_for_non_admin_and_read_text_throttles_writes(
+    download: Download,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _app, service, ref, _scope = download
+    store = service.store
+    executed_sql: List[str] = []
+
+    def capture_sql(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        executed_sql.append(statement)
+
+    event.listen(store.engine, "before_cursor_execute", capture_sql)
+    try:
+        user_items = store.list("chat", admin=False)
+        assert len(user_items) == 1
+        assert "session_ids" not in user_items[0]
+        assert sum("file_bindings" in sql for sql in executed_sql) == 1
+
+        executed_sql.clear()
+        admin_items = store.list("chat", admin=True)
+        assert admin_items[0]["session_ids"] == ["chat"]
+        assert sum("file_bindings" in sql for sql in executed_sql) == 2
+
+        executed_sql.clear()
+        await service.ensure(ref, "chat")
+        assert not any(sql.lstrip().upper().startswith(("UPDATE", "INSERT", "BEGIN IMMEDIATE")) for sql in executed_sql)
+
+        original_read_bytes = store.read_bytes
+        read_calls = 0
+
+        def counting_read_bytes(*args: Any, **kwargs: Any) -> bytes:
+            nonlocal read_calls
+            read_calls += 1
+            return original_read_bytes(*args, **kwargs)
+
+        monkeypatch.setattr(store, "read_bytes", counting_read_bytes)
+
+        first = service.read_text(ref, "chat", offset=0, limit=3)
+        assert first["text"] == "abc"
+        assert first["next_offset"] == 3
+        assert read_calls == 1
+
+        executed_sql.clear()
+        second = service.read_text(ref, "chat", offset=3, limit=3)
+        assert second["text"] == "def"
+        assert second["total_characters"] == 6
+        assert read_calls == 1
+        assert not any(sql.lstrip().upper().startswith(("UPDATE", "INSERT", "BEGIN IMMEDIATE")) for sql in executed_sql)
+
+        # 原文件被覆盖后缓存自动失效并重新校验。
+        store.path(ref).write_bytes(b"corrupted")
+        with pytest.raises(RuntimeError, match="校验失败"):
+            service.read_text(ref, "chat", offset=0, limit=3)
+        assert read_calls == 2
+
+        # 超过节流窗口后允许刷新 accessed_at。
+        with store.transaction() as session:
+            asset = store._get(session, ref, "chat", False)
+            stale_at = time.time() - 600
+            asset.accessed_at = stale_at
+            session.add(asset)
+        await service.ensure(ref, "chat")
+        assert store.get(ref, "chat").accessed_at > stale_at
+        assert json.loads(json.dumps(user_items))[0]["file_ref"] == ref
+    finally:
+        event.remove(store.engine, "before_cursor_execute", capture_sql)
