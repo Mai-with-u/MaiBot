@@ -34,6 +34,11 @@ class BaseMessageComponentModel(ABC):
         return deepcopy(self)
 
 
+def _encode_base64_ascii(binary_data: bytes) -> str:
+    """将二进制数据编码为 ASCII Base64 字符串。"""
+    return base64.b64encode(binary_data).decode("ascii")
+
+
 class ByteComponent:
     def __init__(
         self,
@@ -99,7 +104,8 @@ class ImageComponent(BaseMessageComponentModel, ByteComponent):
     async def to_seg(self) -> Seg:
         if not self.binary_data:
             await self.load_image_binary()
-        return Seg(type="image", data=base64.b64encode(self.binary_data).decode())
+        encoded = await asyncio.to_thread(_encode_base64_ascii, self.binary_data)
+        return Seg(type="image", data=encoded)
 
 
 class EmojiComponent(BaseMessageComponentModel, ByteComponent):
@@ -138,7 +144,8 @@ class EmojiComponent(BaseMessageComponentModel, ByteComponent):
     async def to_seg(self) -> Seg:
         if not self.binary_data:
             await self.load_emoji_binary()
-        return Seg(type="emoji", data=base64.b64encode(self.binary_data).decode())
+        encoded = await asyncio.to_thread(_encode_base64_ascii, self.binary_data)
+        return Seg(type="emoji", data=encoded)
 
 
 class VoiceComponent(BaseMessageComponentModel, ByteComponent):
@@ -160,7 +167,7 @@ class VoiceComponent(BaseMessageComponentModel, ByteComponent):
     async def to_seg(self) -> Seg:
         if not self.binary_data:
             await self.load_voice_binary()
-        encoded = await asyncio.to_thread(lambda: base64.b64encode(self.binary_data).decode("ascii"))
+        encoded = await asyncio.to_thread(_encode_base64_ascii, self.binary_data)
         return Seg(type="voice", data=encoded)
 
 
@@ -531,8 +538,7 @@ class MessageSequence:
         elif isinstance(item, DictComponent):
             return {"type": "dict", "data": item.data}
         else:
-            logger.warning(f"Unofficial component type: {type(item)}, defaulting to DictComponent")
-            return {"type": "dict", "data": item.data}
+            raise TypeError(f"不支持的消息组件类型: {type(item).__name__}")
 
     @staticmethod
     def _ensure_binary_component_content(item: ByteComponent, fallback_text: str) -> str:

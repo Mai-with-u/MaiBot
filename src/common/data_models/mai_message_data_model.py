@@ -21,6 +21,7 @@ from src.common.utils.utils_message import MessageUtils
 from . import BaseDatabaseDataModel
 
 if TYPE_CHECKING:
+    from src.chat.message_receive.message import SessionMessage
     from src.platform_io.types import RouteKey
 
 
@@ -148,16 +149,23 @@ class MaiMessage(BaseDatabaseDataModel[Messages]):
     ):
         """从 maim_message.MessageBase 创建 MaiMessage，可显式传入原消息的路由归属。"""
         msg_info = message.message_info
-        assert msg_info, "MessageBase 的 message_info 不能为空"
+        if not msg_info:
+            raise ValueError("MessageBase 的 message_info 不能为空")
 
         platform = msg_info.platform
-        assert isinstance(platform, str)
+        if not isinstance(platform, str) or not platform:
+            raise ValueError("MessageBase 的 platform 必须是非空字符串")
 
-        msg_id = str(msg_info.message_id)
+        raw_msg_id = msg_info.message_id
+        if raw_msg_id is None:
+            raise ValueError("MessageBase 的 message_id 不能为空")
+        msg_id = str(raw_msg_id)
+        if not msg_id.strip():
+            raise ValueError("MessageBase 的 message_id 不能为空")
+
         timestamp = msg_info.time
-        assert isinstance(msg_id, str)
-        assert msg_id
-        assert timestamp
+        if timestamp is None:
+            raise ValueError("MessageBase 的 time 不能为空")
 
         obj = cls(
             message_id=msg_id,
@@ -168,9 +176,12 @@ class MaiMessage(BaseDatabaseDataModel[Messages]):
         obj.raw_message = MessageUtils.from_maim_message_segments_to_MaiSeq(message)
 
         usr_info = msg_info.user_info
-        assert usr_info
-        assert isinstance(usr_info.user_id, str)
-        assert isinstance(usr_info.user_nickname, str)
+        if not usr_info:
+            raise ValueError("MessageBase 的 user_info 不能为空")
+        if not isinstance(usr_info.user_id, str):
+            raise ValueError("UserInfo 的 user_id 必须是字符串")
+        if not isinstance(usr_info.user_nickname, str):
+            raise ValueError("UserInfo 的 user_nickname 必须是字符串")
         user_info = UserInfo(
             user_id=usr_info.user_id,
             user_nickname=usr_info.user_nickname,
@@ -179,9 +190,11 @@ class MaiMessage(BaseDatabaseDataModel[Messages]):
 
         if msg_info.group_info:
             grp_info = msg_info.group_info
-            assert isinstance(grp_info.group_id, str)
-            assert isinstance(grp_info.group_name, str)
-            group_info = GroupInfo(group_id=grp_info.group_id, group_name=grp_info.group_name)
+            if not isinstance(grp_info.group_id, str):
+                raise ValueError("GroupInfo 的 group_id 必须是字符串")
+            if grp_info.group_name is not None and not isinstance(grp_info.group_name, str):
+                raise ValueError("GroupInfo 的 group_name 必须是字符串或 None")
+            group_info = GroupInfo(group_id=grp_info.group_id, group_name=grp_info.group_name or "")
         else:
             group_info = None
 
@@ -189,10 +202,9 @@ class MaiMessage(BaseDatabaseDataModel[Messages]):
         obj.message_info = MessageInfo(user_info=user_info, group_info=group_info, additional_config=add_cfg)
         if route_key is None:
             # 暂时兼容 maim_message 的旧归属格式；下个版本移除旧字段读取。
-            from src.chat.message_receive.message import SessionMessage
             from src.platform_io.route_key_factory import RouteKeyFactory
 
-            route_key = RouteKeyFactory.from_session_message(cast(SessionMessage, obj))
+            route_key = RouteKeyFactory.from_session_message(cast("SessionMessage", obj))
         obj.account_id = route_key.account_id
         obj.scope = route_key.scope
         return obj

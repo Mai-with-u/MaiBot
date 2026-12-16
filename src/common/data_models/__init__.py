@@ -11,11 +11,14 @@ T = TypeVar("T", bound="SQLModel")
 
 
 class BaseDataModel:
+    __slots__ = ()
+
     def deepcopy(self):
         return copy.deepcopy(self)
 
 
 class BaseDatabaseDataModel(ABC, Generic[T], BaseDataModel):
+    __slots__ = ()
     @classmethod
     @abstractmethod
     def from_db_instance(cls, db_record: T) -> Self:

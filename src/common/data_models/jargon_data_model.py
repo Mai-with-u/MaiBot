@@ -4,11 +4,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple, TypedDict
 import json
 
 from src.common.database.database_model import Jargon, JargonCreatedBy
-from src.common.logger import get_logger
 
 from . import BaseDatabaseDataModel
-
-logger = get_logger("jargon_data_model")
 
 
 class JargonEvidenceMessageRef(TypedDict):
@@ -110,18 +107,17 @@ class MaiJargon(BaseDatabaseDataModel[Jargon]):
     @classmethod
     def from_db_instance(cls, db_record: Jargon) -> "MaiJargon":
         """从数据库模型创建 MaiJargon 实例。"""
-        json_list: Dict[str, int] = {}
-        try:
-            # 解析存储的字符串为字典
-            json_list = json.loads(db_record.session_id_dict)
-        except Exception as e:
-            logger.error(f"Error parsing session_id_list: {e}")
+        parsed_session_id_dict = json.loads(db_record.session_id_dict)
+        if not isinstance(parsed_session_id_dict, dict):
+            raise ValueError(
+                f"Jargon.session_id_dict 必须是 JSON 对象，实际得到: {type(parsed_session_id_dict).__name__}"
+            )
         result = cls(
             item_id=db_record.id,
             content=db_record.content,
             meaning=db_record.meaning,
             evidence_messages=db_record.evidence_messages,
-            session_id_list=json_list,
+            session_id_list=parsed_session_id_dict,
             count=db_record.count,
             is_jargon=db_record.is_jargon,
             is_complete=db_record.is_complete,

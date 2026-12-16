@@ -1,6 +1,6 @@
 """v37 schema 升级到 v38：拆分回复请求指纹与稳定 Prompt 版本指纹。"""
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import json
 
@@ -11,6 +11,7 @@ from .models import MigrationExecutionContext
 from .schema import SQLiteSchemaInspector
 
 logger = get_logger("database_migration")
+_MIGRATION_BATCH_SIZE = 100
 
 
 def migrate_v37_to_v38(context: MigrationExecutionContext) -> None:
@@ -39,42 +40,64 @@ def migrate_v37_to_v38(context: MigrationExecutionContext) -> None:
             "ADD COLUMN request_fingerprint VARCHAR(64) NOT NULL DEFAULT ''"
         )
 
-    rows = connection.exec_driver_sql(
-        "SELECT effect_id, request_fingerprint, prompt_fingerprint, record_json FROM maisaka_reply_effects"
-    ).mappings().all()
+    last_effect_id: Optional[str] = None
     migrated_count = 0
-    for row in rows:
-        record_payload = _load_record_payload(str(row["record_json"] or "{}"))
-        reply_payload = record_payload.get("reply")
-        reply_payload = reply_payload if isinstance(reply_payload, dict) else {}
-        metadata = reply_payload.get("reply_metadata")
-        metadata = metadata if isinstance(metadata, dict) else {}
-        _, calculated_request_fingerprint, prompt_version_fingerprint = extract_generation_fingerprints(metadata)
-        existing_request_fingerprint = str(row["request_fingerprint"] or "")
-        if existing_request_fingerprint:
-            request_fingerprint = existing_request_fingerprint
-            prompt_version_fingerprint = str(row["prompt_fingerprint"] or "")
+    while True:
+        if last_effect_id is None:
+            rows = (
+                connection.exec_driver_sql(
+                    "SELECT effect_id, request_fingerprint, prompt_fingerprint, record_json "
+                    "FROM maisaka_reply_effects ORDER BY effect_id LIMIT ?",
+                    (_MIGRATION_BATCH_SIZE,),
+                )
+                .mappings()
+                .all()
+            )
         else:
-            request_fingerprint = str(row["prompt_fingerprint"] or "") or calculated_request_fingerprint
+            rows = (
+                connection.exec_driver_sql(
+                    "SELECT effect_id, request_fingerprint, prompt_fingerprint, record_json "
+                    "FROM maisaka_reply_effects WHERE effect_id > ? ORDER BY effect_id LIMIT ?",
+                    (last_effect_id, _MIGRATION_BATCH_SIZE),
+                )
+                .mappings()
+                .all()
+            )
+        if not rows:
+            break
+        for row in rows:
+            record_payload = _load_record_payload(str(row["record_json"] or "{}"))
+            reply_payload = record_payload.get("reply")
+            reply_payload = reply_payload if isinstance(reply_payload, dict) else {}
+            metadata = reply_payload.get("reply_metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
+            _, calculated_request_fingerprint, prompt_version_fingerprint = extract_generation_fingerprints(metadata)
+            existing_request_fingerprint = str(row["request_fingerprint"] or "")
+            if existing_request_fingerprint:
+                request_fingerprint = existing_request_fingerprint
+                prompt_version_fingerprint = str(row["prompt_fingerprint"] or "")
+            else:
+                request_fingerprint = str(row["prompt_fingerprint"] or "") or calculated_request_fingerprint
 
-        reply_payload["request_fingerprint"] = request_fingerprint
-        reply_payload["prompt_fingerprint"] = prompt_version_fingerprint
-        record_payload["reply"] = reply_payload
-        connection.exec_driver_sql(
-            """
-            UPDATE maisaka_reply_effects
-            SET request_fingerprint = ?, prompt_fingerprint = ?, record_json = ?
-            WHERE effect_id = ?
-            """,
-            (
-                request_fingerprint,
-                prompt_version_fingerprint,
-                json.dumps(record_payload, ensure_ascii=False, default=str),
-                str(row["effect_id"]),
-            ),
-        )
-        migrated_count += 1
-        context.advance_progress(records=1, item_name=str(row["effect_id"]))
+            reply_payload["request_fingerprint"] = request_fingerprint
+            reply_payload["prompt_fingerprint"] = prompt_version_fingerprint
+            record_payload["reply"] = reply_payload
+            connection.exec_driver_sql(
+                """
+                UPDATE maisaka_reply_effects
+                SET request_fingerprint = ?, prompt_fingerprint = ?, record_json = ?
+                WHERE effect_id = ?
+                """,
+                (
+                    request_fingerprint,
+                    prompt_version_fingerprint,
+                    json.dumps(record_payload, ensure_ascii=False, default=str),
+                    str(row["effect_id"]),
+                ),
+            )
+            migrated_count += 1
+            context.advance_progress(records=1, item_name=str(row["effect_id"]))
+        last_effect_id = str(rows[-1]["effect_id"])
 
     connection.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_reply_effect_request_fingerprint "

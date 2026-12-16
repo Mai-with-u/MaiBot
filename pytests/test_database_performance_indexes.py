@@ -222,3 +222,152 @@ def test_image_writeback_journal_reuses_connection_and_purges_old_done_rows(
     assert connect_count == 1
     done_ids = {item["message_id"] for item in journal.list_jobs("done", 25, 0)["items"]}
     assert done_ids == {"fresh"}
+
+
+def test_redundant_indexes_removed_from_models_and_v65_migration(tmp_path: Path) -> None:
+    from sqlalchemy import inspect as sa_inspect
+    from sqlmodel import SQLModel
+
+    from src.common.database import database_model  # noqa: F401
+    from src.common.database.migrations import create_database_migration_bootstrapper
+    from src.common.database.migrations.builtin import V64_SCHEMA_VERSION, V65_SCHEMA_VERSION
+
+    fresh_engine = _make_engine(tmp_path / "fresh.sqlite3")
+    SQLModel.metadata.create_all(fresh_engine)
+    inspector = sa_inspect(fresh_engine)
+    message_indexes = {idx["name"] for idx in inspector.get_indexes("mai_messages")}
+    tool_indexes = {idx["name"] for idx in inspector.get_indexes("tool_records")}
+    with fresh_engine.connect() as conn:
+        jargon_indexes = {
+            row[0]
+            for row in conn.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='jargons'"
+            ).all()
+        }
+    assert "ix_mai_messages_session_id" not in message_indexes
+    assert "ix_mai_messages_session_id_timestamp" in message_indexes
+    assert "ix_tool_records_session_id" not in tool_indexes
+    assert "ix_tool_records_tool_name" not in tool_indexes
+    assert {"ix_tool_records_session_timestamp", "ix_tool_records_tool_name_timestamp"} <= tool_indexes
+    assert "ix_jargons_content" not in jargon_indexes
+    assert "ix_jargon_term" in jargon_indexes
+    fresh_engine.dispose()
+
+    legacy_engine = _make_engine(tmp_path / "v64.sqlite3")
+    with legacy_engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE mai_messages (id INTEGER PRIMARY KEY, session_id TEXT, timestamp DATETIME)")
+        conn.exec_driver_sql("CREATE TABLE tool_records (id INTEGER PRIMARY KEY, session_id TEXT, tool_name TEXT, timestamp DATETIME)")
+        conn.exec_driver_sql("CREATE TABLE jargons (id INTEGER PRIMARY KEY, content TEXT)")
+        conn.exec_driver_sql("CREATE INDEX ix_mai_messages_session_id ON mai_messages (session_id)")
+        conn.exec_driver_sql("CREATE INDEX ix_tool_records_session_id ON tool_records (session_id)")
+        conn.exec_driver_sql("CREATE INDEX ix_tool_records_tool_name ON tool_records (tool_name)")
+        conn.exec_driver_sql("CREATE INDEX ix_jargons_content ON jargons (content)")
+        conn.exec_driver_sql(f"PRAGMA user_version = {V64_SCHEMA_VERSION}")
+
+    bootstrapper = create_database_migration_bootstrapper(legacy_engine)
+    bootstrapper.manager.migrate()
+    with legacy_engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == V65_SCHEMA_VERSION
+    legacy_inspector = sa_inspect(legacy_engine)
+    assert "ix_mai_messages_session_id" not in {i["name"] for i in legacy_inspector.get_indexes("mai_messages")}
+    assert "ix_mai_messages_session_id_timestamp" in {i["name"] for i in legacy_inspector.get_indexes("mai_messages")}
+    assert "ix_tool_records_session_id" not in {i["name"] for i in legacy_inspector.get_indexes("tool_records")}
+    assert "ix_tool_records_tool_name" not in {i["name"] for i in legacy_inspector.get_indexes("tool_records")}
+    assert "ix_jargons_content" not in {i["name"] for i in legacy_inspector.get_indexes("jargons")}
+    legacy_engine.dispose()
+
+
+def test_ensure_runtime_indexes_restores_busy_timeout_rolls_back_and_narrows_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    engine = _make_engine(tmp_path / "tx.sqlite3")
+    _create_schema(engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_mai_messages_session_id_timestamp ON mai_messages (session_id, timestamp DESC)"
+        )
+    monkeypatch.setattr(database_module, "engine", engine)
+
+    # 1. 成功重建后，连接池连接的 busy_timeout 必须恢复 15000，且二次检查不打开写事务。
+    assert database_module.ensure_runtime_performance_indexes() is True
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 15000
+
+    # 2. 模拟重建过程中非锁类 OperationalError：回滚 DROP INDEX 且必须向上抛出，busy_timeout 仍还原。
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX ix_mai_messages_session_id_timestamp")
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_mai_messages_session_id_timestamp ON mai_messages (session_id, timestamp DESC)"
+        )
+
+    real_begin = engine.begin
+
+    class _FailingConnection:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def exec_driver_sql(self, statement: str, *args, **kwargs):
+            if "CREATE INDEX IF NOT EXISTS ix_mai_messages_session_id_timestamp" in statement:
+                raise OperationalError(statement, {}, Exception("database or disk is full"))
+            return self._inner.exec_driver_sql(statement, *args, **kwargs)
+
+    class _WrappingBegin:
+        def __init__(self) -> None:
+            self._cm = real_begin()
+
+        def __enter__(self):
+            return _FailingConnection(self._cm.__enter__())
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._cm.__exit__(exc_type, exc, tb)
+
+    monkeypatch.setattr(engine, "begin", _WrappingBegin)
+    with pytest.raises(OperationalError, match="disk is full"):
+        database_module.ensure_runtime_performance_indexes()
+    # 旧索引必须因 BEGIN IMMEDIATE 回滚而保留，且 busy_timeout 还原为 15000。
+    assert "DESC" in _index_sql(engine, "ix_mai_messages_session_id_timestamp")
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 15000
+
+    # 3. 锁占用 OperationalError 仅返回 False 并告警，不崩溃。
+    class _LockedBegin:
+        def __enter__(self):
+            raise OperationalError("BEGIN IMMEDIATE", {}, Exception("database is locked"))
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(engine, "begin", _LockedBegin)
+    assert database_module.ensure_runtime_performance_indexes() is False
+    engine.dispose()
+
+
+def test_transactional_migration_rolls_back_ddl_on_failure(tmp_path: Path) -> None:
+    from src.common.database.migrations.exceptions import DatabaseMigrationExecutionError
+    from src.common.database.migrations.manager import DatabaseMigrationManager
+    from src.common.database.migrations.models import MigrationStep
+    from src.common.database.migrations.registry import MigrationRegistry
+
+    engine = _make_engine(tmp_path / "ddl_rollback.sqlite3")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE sample (id INTEGER PRIMARY KEY, old_col TEXT)")
+        conn.exec_driver_sql("PRAGMA user_version = 1")
+
+    def failing_ddl_step(ctx) -> None:
+        ctx.connection.exec_driver_sql("ALTER TABLE sample DROP COLUMN old_col")
+        raise RuntimeError("mid-step failure")
+
+    registry = MigrationRegistry([
+        MigrationStep(version_from=1, version_to=2, name="v1_to_v2", description="test", handler=failing_ddl_step)
+    ])
+    manager = DatabaseMigrationManager(engine=engine, registry=registry)
+    with pytest.raises(DatabaseMigrationExecutionError):
+        manager.migrate(target_version=2)
+
+    with engine.connect() as conn:
+        cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(sample)").all()]
+        assert cols == ["id", "old_col"]
+        assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == 1
+    engine.dispose()

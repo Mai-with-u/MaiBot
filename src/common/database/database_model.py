@@ -50,7 +50,10 @@ class JargonCreatedBy(str, Enum):
 
 class Messages(SQLModel, table=True):
     __tablename__ = "mai_messages"  # type: ignore
-    __table_args__ = (Index("ix_mai_messages_platform_message_id", "platform", "message_id"),)
+    __table_args__ = (
+        Index("ix_mai_messages_platform_message_id", "platform", "message_id"),
+        Index("ix_mai_messages_session_id_timestamp", "session_id", "timestamp"),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)  # 自增主键
 
@@ -74,7 +77,7 @@ class Messages(SQLModel, table=True):
     is_at: bool = Field(default=False)  # 被at
 
     # 消息内部元数据
-    session_id: str = Field(index=True, max_length=255)  # 聊天会话id
+    session_id: str = Field(max_length=255)  # 聊天会话id
     reply_to: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 回复的消息id
     is_emoji: bool = Field(default=False)  # 是否为表情包消息
     is_picture: bool = Field(default=False)  # 是否为图片消息
@@ -193,16 +196,20 @@ class ToolRecord(SQLModel, table=True):
     """存储工具调用记录"""
 
     __tablename__ = "tool_records"  # type: ignore
+    __table_args__ = (
+        Index("ix_tool_records_session_timestamp", "session_id", "timestamp"),
+        Index("ix_tool_records_tool_name_timestamp", "tool_name", "timestamp"),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)  # 自增主键
 
     # 元信息
     tool_id: str = Field(index=True, max_length=255)  # 工具调用ID
     timestamp: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime, index=True))  # 记录时间戳
-    session_id: str = Field(index=True, max_length=255)  # 对应的 ChatSession session_id
+    session_id: str = Field(max_length=255)  # 对应的 ChatSession session_id
 
     # 调用信息
-    tool_name: str = Field(index=True, max_length=255)  # 工具名称
+    tool_name: str = Field(max_length=255)  # 工具名称
     tool_reasoning: Optional[str] = Field(default=None)  # 工具调用推理过程
     tool_data: Optional[str] = Field(default=None)  # 工具数据，JSON格式存储
 
@@ -439,7 +446,7 @@ class Jargon(SQLModel, table=True):
               unique=True, sqlite_where=text("archived = 0")),
     )
 
-    content: str = Field(index=True, max_length=255)  # 黑话内容
+    content: str = Field(max_length=255)  # 黑话内容
     evidence_messages: Optional[str] = Field(
         default=None, sa_column=Column(Text, nullable=True)
     )  # 黑话证据消息引用，格式为[[{"platform": "...", "message_id": "..."}]]

@@ -4,6 +4,8 @@ from string import Formatter
 from threading import RLock
 from typing import Any
 
+import asyncio
+
 from src.common.i18n import get_locale
 from src.common.i18n.loaders import DEFAULT_LOCALE, normalize_locale
 from src.common.logger import get_logger
@@ -43,8 +45,8 @@ def _get_prompt_locale_from_path(prompt_path: Path) -> str | None:
 
 def _iter_active_custom_prompt_dirs() -> list[Path]:
     prompt_dirs = [
-        CUSTOM_PROMPTS_DIR / DEFAULT_LOCALE,
         CUSTOM_PROMPTS_DIR / _normalize_prompt_locale(),
+        CUSTOM_PROMPTS_DIR / DEFAULT_LOCALE,
         CUSTOM_PROMPTS_DIR,
     ]
     return list(dict.fromkeys(prompt_dirs))
@@ -106,11 +108,16 @@ class PromptManager:
     def get_prompt(self, prompt_name: str) -> Prompt:
         """获取指定名称的 Prompt 实例克隆。"""
         self._reload_if_prompt_cache_changed(prompt_name)
-        if prompt_name not in self.prompts:
+        prompts = self.prompts
+        if prompt_name not in prompts:
             raise KeyError(f"Prompt name '{prompt_name}' 不存在")
-        prompt = self.prompts[prompt_name].clone()
+        prompt = prompts[prompt_name].clone()
         prompt.mark_as_cloned()
         return prompt
+
+    async def get_prompt_async(self, prompt_name: str) -> Prompt:
+        """异步获取指定名称的 Prompt 实例克隆，将可能触发的磁盘热重载卸载到工作线程。"""
+        return await asyncio.to_thread(self.get_prompt, prompt_name)
 
     async def render_prompt(self, prompt: Prompt) -> str:
         """渲染通过 get_prompt 获取的 Prompt 实例。"""
@@ -135,7 +142,7 @@ class PromptManager:
         rendered_fields: dict[str, str] = {}
         for field_name in field_block:
             if field_name in self.prompts:
-                nested_prompt = self.get_prompt(field_name)
+                nested_prompt = await self.get_prompt_async(field_name)
                 merged_context = additional_construction_function_dict | prompt.prompt_render_context
                 rendered_fields[field_name] = await self._render(
                     nested_prompt,
@@ -167,6 +174,8 @@ class PromptManager:
     def load_prompts(self) -> None:
         """只读加载全部 Prompt 模板，优先加载自定义目录下的覆盖文件。"""
         with self._reload_lock:
+            # 读盘前捕获目标版本，避免读盘期间的新写入被旧快照标为最新版本而跳过重载。
+            target_revision = get_prompt_cache_revision()
             loaded_prompts: dict[str, Prompt] = {}
 
             def add_loaded_prompt(prompt: Prompt) -> None:
@@ -207,16 +216,19 @@ class PromptManager:
                         raise
             self.prompts = loaded_prompts
             self._loaded_from_files = True
-            self._loaded_cache_revision = get_prompt_cache_revision()
+            self._loaded_cache_revision = target_revision
 
     def _reload_if_prompt_cache_changed(self, requested_prompt_name: str) -> None:
         if not self._loaded_from_files:
             return
         if self._loaded_cache_revision == get_prompt_cache_revision():
             return
-        previous_templates = {prompt_name: prompt.template for prompt_name, prompt in self.prompts.items()}
-        self.load_prompts()
-        current_templates = {prompt_name: prompt.template for prompt_name, prompt in self.prompts.items()}
+        with self._reload_lock:
+            if not self._loaded_from_files or self._loaded_cache_revision == get_prompt_cache_revision():
+                return
+            previous_templates = {prompt_name: prompt.template for prompt_name, prompt in self.prompts.items()}
+            self.load_prompts()
+            current_templates = {prompt_name: prompt.template for prompt_name, prompt in self.prompts.items()}
         changed_prompt_names = sorted(
             prompt_name
             for prompt_name in set(previous_templates) | set(current_templates)

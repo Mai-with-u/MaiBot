@@ -3,7 +3,7 @@
 from typing import List, Optional, Sequence, Tuple, Type, cast
 from uuid import uuid4
 
-from sqlalchemy import Table, exists, inspect, literal, select, union_all
+from sqlalchemy import Table, exists, func, inspect, literal, select, union_all
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import aliased
 import json
@@ -42,38 +42,23 @@ def read_jargons(*, representative: bool = False, chats: Optional[Sequence[str]]
         "revision": literal(0),
     }
     if representative:
-        # 代表行和外层过滤都会判断“尚未实体化”。先物化一次，避免 SQLite 把同一谓词执行两遍。
-        eligible = (
+        overrides = {
+            **shared_overrides,
+            "id": virtual_id,
+            "scope_id": member.c.chat,
+        }
+        ranked = (
             select(
-                member.c.end_id.label("end_id"),
-                member.c.shift.label("shift"),
-                member.c.snapshot.label("snapshot"),
-                member.c.chat.label("chat"),
-                source.c.id.label("frozen_id"),
+                *(overrides.get(column.name, column).label(column.name) for column in source.c),
+                func.row_number()
+                .over(partition_by=source.c.id, order_by=member.c.end_id)
+                .label("_rep_rank"),
             )
             .select_from(source.join(member, member.c.snapshot == source.c.scope_id))
             .where(source.c.scope_kind == "snapshot", member_filter, available)
-            .cte("eligible_snapshot_members")
-            .prefix_with("MATERIALIZED")
+            .subquery()
         )
-        first_end = (
-            select(eligible.c.end_id)
-            .where(eligible.c.frozen_id == source.c.id)
-            .order_by(eligible.c.end_id)
-            .limit(1)
-            .correlate(source)
-            .scalar_subquery()
-        )
-        overrides = {
-            **shared_overrides,
-            "id": -(eligible.c.shift + source.c.id),
-            "scope_id": eligible.c.chat,
-        }
-        inherited = (
-            select(*(overrides.get(column.name, column).label(column.name) for column in source.c))
-            .select_from(source.join(eligible, eligible.c.frozen_id == source.c.id))
-            .where(source.c.scope_kind == "snapshot", eligible.c.end_id == first_end)
-        )
+        inherited = select(*(ranked.c[column.name] for column in source.c)).where(ranked.c._rep_rank == 1)
     else:
         overrides = {
             **shared_overrides,

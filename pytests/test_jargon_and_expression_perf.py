@@ -153,12 +153,14 @@ async def test_learned_expression_style_is_cleaned_once(monkeypatch: pytest.Monk
     engine.dispose()
 
 
-def test_representative_snapshot_cte_is_materialized() -> None:
+def test_representative_snapshot_uses_window_without_materialized_cte() -> None:
     model = read_jargons(representative=True, chats=["chat-a"])
     sql = str(select(model).compile(dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True}))
     normalized = sql.lower()
-    assert "as materialized" in normalized
-    assert normalized.count("eligible_snapshot_members") >= 2
+    assert "as materialized" not in normalized
+    assert "eligible_snapshot_members" not in normalized
+    assert "row_number() over" in normalized
+    assert "limit 1" not in normalized
 
 
 def test_jargon_automaton_cache_matches_exactly_and_stays_fast(monkeypatch: pytest.MonkeyPatch) -> None:

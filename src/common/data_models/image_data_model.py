@@ -58,8 +58,7 @@ class BaseImageDataModel(BaseDatabaseDataModel[Images]):
 
     def _rename_file_to_match_format(self) -> None:
         """修正文件扩展名，并处理目标文件已存在的冲突。"""
-        new_file_name = ".".join(self.file_name.split(".")[:-1] + [self.image_format])
-        new_full_path = self.dir_path / new_file_name
+        new_full_path = self.full_path.with_suffix(f".{self.image_format}")
         if new_full_path == self.full_path:
             return
 
@@ -121,12 +120,12 @@ class BaseImageDataModel(BaseDatabaseDataModel[Images]):
             logger.error(f"[获取图片格式] 读取图片格式时发生错误: {exc}")
             raise exc
 
-    async def calculate_hash_format(self) -> None:
-        """计算图片哈希和实际格式，并在需要时修正扩展名；读取或识别失败直接抛错。"""
+    def _calculate_hash_format_sync(self) -> None:
+        """同步读取文件、计算哈希与图片格式，并在需要时修正扩展名。"""
         logger.debug(f"[初始化] 计算 {self.file_name} 的哈希值...")
         if self.image_bytes is None:
             logger.debug(f"[初始化] 正在读取文件: {self.full_path}")
-            image_bytes = await asyncio.to_thread(self.read_image_bytes, self.full_path)
+            image_bytes = self.read_image_bytes(self.full_path)
         else:
             image_bytes = self.image_bytes
 
@@ -135,10 +134,10 @@ class BaseImageDataModel(BaseDatabaseDataModel[Images]):
         logger.debug(f"[初始化] {self.file_name} 计算哈希值成功: {self.file_hash}")
 
         logger.debug(f"[初始化] 读取 {self.file_name} 的图片格式...")
-        self.image_format = await asyncio.to_thread(self.get_image_format, image_bytes)
+        self.image_format = self.get_image_format(image_bytes)
         logger.debug(f"[初始化] {self.file_name} 读取图片格式成功: {self.image_format}")
 
-        file_ext = self.file_name.split(".")[-1].lower()
+        file_ext = self.full_path.suffix.removeprefix(".").lower()
         if file_ext != self.image_format:
             log_message = f"[初始化] {self.file_name} 文件扩展名与实际格式不符: ext`{file_ext}`!=`{self.image_format}`"
             if file_ext == "tmp":
@@ -146,6 +145,10 @@ class BaseImageDataModel(BaseDatabaseDataModel[Images]):
             else:
                 logger.warning(log_message)
             self._rename_file_to_match_format()
+
+    async def calculate_hash_format(self) -> None:
+        """计算图片哈希和实际格式，并在需要时修正扩展名；读取或识别失败直接抛错。"""
+        await asyncio.to_thread(self._calculate_hash_format_sync)
 
 
 class MaiEmoji(BaseImageDataModel):

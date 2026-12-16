@@ -126,6 +126,8 @@ class DatabaseMigrationManager:
                 with self.progress_reporter_factory() as progress_reporter:
                     if step.transactional:
                         with self.engine.begin() as connection:
+                            # pysqlite 默认隐式事务不会在 DDL 前发送 BEGIN，显式开启以保证回滚完整。
+                            connection.exec_driver_sql("BEGIN IMMEDIATE")
                             execution_context = self._build_execution_context(
                                 connection=connection,
                                 current_version=current_version,

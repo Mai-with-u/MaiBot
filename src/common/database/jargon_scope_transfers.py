@@ -133,14 +133,6 @@ def inherit_scope_members(db: Connection, group: str, chats: List[str], joining:
         ("group",),
     )
     db.exec_driver_sql(
-        """INSERT INTO jargon_evidence_links
-        SELECT d.id, e.record_id FROM jargon_transfers t JOIN jargons s ON s.id=t.source
-        JOIN jargons d ON d.archived=0 AND d.scope_kind=? AND d.scope_id=t.target
-            AND lower(trim(d.content))=lower(trim(s.content))
-        JOIN jargon_evidence_links e ON e.jargon_id=t.source""",
-        ("group",),
-    )
-    db.exec_driver_sql(
         """INSERT OR IGNORE INTO jargon_evidence_links (jargon_id, record_id)
         SELECT g.id, e.record_id FROM jargon_join_sources s
         JOIN jargons g ON g.scope_kind='group' AND g.scope_id=? AND g.archived=0
