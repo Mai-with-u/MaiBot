@@ -246,13 +246,6 @@ class ChatConfigUtils:
         )
 
     @staticmethod
-    def target_matches_session_with_wildcards(
-        target_item: TargetItem, session_id: str, is_group_chat: Optional[bool] = None
-    ) -> bool:
-        """判断配置目标是否命中当前聊天流，允许 platform/item_id 使用 * 通配。"""
-        return ChatConfigUtils.target_matches_session(target_item, session_id, is_group_chat)
-
-    @staticmethod
     def find_private_reply_pause_rule(session_id: Optional[str]) -> Optional[PrivateReplyPauseRule]:
         """只匹配已存在私聊的具体平台和用户，不使用旧频率规则。"""
         if not session_id:
