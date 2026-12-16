@@ -1,5 +1,6 @@
 """推理过程日志浏览接口。"""
 
+from dataclasses import dataclass
 from functools import lru_cache
 from html import unescape
 from pathlib import Path
@@ -23,6 +24,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
 
 from src.common.paths import get_instance_root
+from src.common.runtime_loop import run_on_main_loop
 from src.common.data_models.llm_service_data_models import LLMServiceRequest
 from src.common.database.database import get_db_session
 from src.common.database.database_model import ChatSession, Messages
@@ -241,11 +243,30 @@ def _read_optional_text(file_path: Path, read_size: int | None = None) -> str | 
         return None
 
 
-def _is_legacy_jargon_learning_update_file(file_path: Path) -> bool:
-    content_head = _read_optional_text(file_path, 2048)
-    if content_head is None:
-        return False
+@lru_cache(maxsize=4096)
+def _cached_is_legacy_jargon_learning_update_file(file_path_str: str, mtime_ns: int, size: int) -> bool:
+    """按路径与文件签名缓存旧版黑话更新日志判别结果，读失败时不缓存。"""
+
+    del mtime_ns, size
+    with Path(file_path_str).open("r", encoding="utf-8", errors="replace") as file:
+        content_head = file.read(2048)
     return '"record_type"' in content_head and '"jargon_learning_update"' in content_head
+
+
+def _is_legacy_jargon_learning_update_file(
+    file_path: Path,
+    *,
+    mtime_ns: int | None = None,
+    size: int | None = None,
+) -> bool:
+    try:
+        if mtime_ns is None or size is None:
+            file_stat = file_path.stat()
+            mtime_ns = file_stat.st_mtime_ns
+            size = file_stat.st_size
+        return _cached_is_legacy_jargon_learning_update_file(str(file_path), mtime_ns, size)
+    except OSError:
+        return False
 
 
 class ReasoningPromptStageInfo(BaseModel):
@@ -324,18 +345,6 @@ class ReasoningToolCallRecord(BaseModel):
     stage: str
     session: str
     stem: str
-
-
-class ReasoningToolCallRecordsResponse(BaseModel):
-    """工具调用推理记录查找响应。"""
-
-    records: list[ReasoningToolCallRecord] = Field(default_factory=list)
-
-
-class ReasoningToolCallSourceResponse(BaseModel):
-    """发起某次工具调用的推理记录查找响应。"""
-
-    record: ReasoningToolCallRecord | None = None
 
 
 class ReasoningPromptStagesResponse(BaseModel):
@@ -479,49 +488,102 @@ def _latest_replyer_expressions(session_id: str) -> tuple[list[str], int | None]
     return [], None
 
 
-@router.get("/active-context", response_model=ChatActiveContextResponse)
-def get_chat_active_context(session_id: str = Query(..., min_length=1)):
-    """读取运行中聊天流的滚动状态摘要、黑话，以及可用表达方式。"""
+@dataclass(frozen=True)
+class _ActiveContextSnapshot:
+    """运行态上下文内存快照，仅在主事件循环采集后跨线程传递不可变数据。"""
 
-    from src.chat.heart_flow.heartflow_manager import heartflow_manager
-    from src.maisaka.context.messages import ReferenceMessage, ReferenceMessageType
+    runtime_active: bool
+    memory: Tuple[str, ...] = ()
+    jargon: Tuple[Tuple[str, str], ...] = ()
+    tools: Tuple[str, ...] = ()
+
+
+async def _snapshot_focus_active_context(scope_id: str) -> _ActiveContextSnapshot:
     from src.maisaka.context.compaction import ContextSummaryMessage
+    from src.maisaka.focus import focus_mode_manager
 
-    if session_id.startswith("focus:"):
-        from src.maisaka.focus import focus_mode_manager
+    group = focus_mode_manager.groups.get(scope_id)
+    if group is None:
+        return _ActiveContextSnapshot(runtime_active=False)
 
-        group = focus_mode_manager.groups.get(session_id.removeprefix("focus:"))
-        return ChatActiveContextResponse(
-            memory=[message.processed_plain_text for message in group.history
-                    if isinstance(message, ContextSummaryMessage)] if group is not None else [],
-            expressions=[], jargon=[],
-            tools=list(group._service._active_tool_names) if group is not None else [],
-            runtime_active=group is not None, replyer_timestamp=None,
-        )
+    return _ActiveContextSnapshot(
+        runtime_active=True,
+        memory=tuple(
+            message.processed_plain_text
+            for message in group.history
+            if isinstance(message, ContextSummaryMessage)
+        ),
+        tools=tuple(group._service._active_tool_names),
+    )
 
-    chat_manager = _get_chat_manager()
-    if chat_manager.get_existing_session_by_session_id(session_id) is None:
-        raise HTTPException(status_code=404, detail="聊天流不存在")
+
+async def _snapshot_chat_active_context(session_id: str) -> _ActiveContextSnapshot:
+    from src.chat.heart_flow.heartflow_manager import heartflow_manager
+    from src.maisaka.context.compaction import ContextSummaryMessage
+    from src.maisaka.context.messages import ReferenceMessage, ReferenceMessageType
+
     runtime = heartflow_manager.heartflow_chat_list.get(session_id)
-    history = list(runtime._chat_history) if runtime is not None else []
-    summary_history = runtime._focus_group.history if runtime is not None and runtime._focus_group is not None else history
-    memory = [message.processed_plain_text for message in summary_history if isinstance(message, ContextSummaryMessage)]
-    jargon_by_name: dict[str, str] = {}
+    if runtime is None:
+        return _ActiveContextSnapshot(runtime_active=False)
+
+    focus_group = runtime._focus_group
+    history = tuple(runtime._chat_history)
+    summary_history = tuple(focus_group.history) if focus_group is not None else history
+    memory = tuple(
+        message.processed_plain_text
+        for message in summary_history
+        if isinstance(message, ContextSummaryMessage)
+    )
+    jargon_by_name: Dict[str, str] = {}
     for message in history:
         if isinstance(message, ReferenceMessage) and message.reference_type == ReferenceMessageType.JARGON:
             for name, meaning in message.jargon_entries:
                 jargon_by_name[name] = meaning
-    expressions, replyer_timestamp = _latest_replyer_expressions(session_id) if runtime is not None else ([], None)
-    tool_names = list(runtime._chat_loop_service._active_tool_names) if runtime is not None else []
+    return _ActiveContextSnapshot(
+        runtime_active=True,
+        memory=memory,
+        jargon=tuple(jargon_by_name.items()),
+        tools=tuple(runtime._chat_loop_service._active_tool_names),
+    )
+
+
+@router.get("/active-context", response_model=ChatActiveContextResponse)
+async def get_chat_active_context(session_id: str = Query(..., min_length=1)) -> ChatActiveContextResponse:
+    """读取运行中聊天流的滚动状态摘要、黑话，以及可用表达方式。"""
+
+    if session_id.startswith("focus:"):
+        snapshot = await run_on_main_loop(
+            _snapshot_focus_active_context(session_id.removeprefix("focus:"))
+        )
+        return ChatActiveContextResponse(
+            memory=list(snapshot.memory),
+            expressions=[],
+            jargon=[],
+            tools=list(snapshot.tools),
+            runtime_active=snapshot.runtime_active,
+            replyer_timestamp=None,
+        )
+
+    chat_manager = _get_chat_manager()
+    session = await asyncio.to_thread(chat_manager.get_existing_session_by_session_id, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="聊天流不存在")
+
+    snapshot = await run_on_main_loop(_snapshot_chat_active_context(session_id))
+    expressions, replyer_timestamp = (
+        await asyncio.to_thread(_latest_replyer_expressions, session_id)
+        if snapshot.runtime_active
+        else ([], None)
+    )
 
     return ChatActiveContextResponse(
-        memory=memory,
+        memory=list(snapshot.memory),
         expressions=expressions,
         jargon=[
-            ChatActiveJargonEntry(name=name, meaning=meaning) for name, meaning in jargon_by_name.items()
+            ChatActiveJargonEntry(name=name, meaning=meaning) for name, meaning in snapshot.jargon
         ],
-        tools=tool_names,
-        runtime_active=runtime is not None,
+        tools=list(snapshot.tools),
+        runtime_active=snapshot.runtime_active,
         replyer_timestamp=replyer_timestamp,
     )
 
@@ -1862,7 +1924,9 @@ def _collect_prompt_file_records_for_session(
             if (
                 stage_name == "jargon_learning_update"
                 and file_suffix == ".json"
-                and _is_legacy_jargon_learning_update_file(file_path)
+                and _is_legacy_jargon_learning_update_file(
+                    file_path, mtime_ns=stat.st_mtime_ns, size=stat.st_size,
+                )
             ):
                 continue
             stem = file_path.stem
@@ -2063,6 +2127,24 @@ def _record_version_paths(record: Dict[str, Any]) -> List[str]:
     return paths
 
 
+def _normalize_prompt_hydration_flags(
+    stage_name: str,
+    *,
+    include_previews: bool,
+    include_action_preview: bool,
+    include_output_preview: bool,
+) -> Tuple[bool, bool, bool]:
+    """将各阶段等价或无关的摘要开关折叠为单一缓存键，避免浏览切筛选时重复缓存。"""
+
+    if stage_name in REPLY_OUTPUT_STAGES or stage_name == "expression_selector":
+        return (False, False, include_previews or include_output_preview)
+    if stage_name in {"jargon_learning_update", "planner"}:
+        return (False, include_previews or include_action_preview, False)
+    if stage_name == "llm_error":
+        return (False, False, False)
+    return (include_previews, False, False)
+
+
 def _hydrate_cached_stage_prompt_file_record(
     record: Dict[str, Any],
     *,
@@ -2070,13 +2152,19 @@ def _hydrate_cached_stage_prompt_file_record(
     include_action_preview: bool,
     include_output_preview: bool,
 ) -> ReasoningPromptFile:
+    normalized_previews, normalized_action, normalized_output = _normalize_prompt_hydration_flags(
+        str(record.get("stage") or ""),
+        include_previews=include_previews,
+        include_action_preview=include_action_preview,
+        include_output_preview=include_output_preview,
+    )
     return _cached_stage_prompt_file_record(
         str(PROMPT_LOG_ROOT),
         _freeze_record_fields(record),
         _prompt_file_versions(_record_version_paths(record)),
-        include_previews,
-        include_action_preview,
-        include_output_preview,
+        normalized_previews,
+        normalized_action,
+        normalized_output,
     )
 
 
@@ -2087,18 +2175,17 @@ def _prompt_file_for_record(
     include_action_preview: bool = False,
     include_output_preview: bool = False,
 ) -> ReasoningPromptFile:
-    if record.get("stage") in NORMAL_REPLY_STAGES:
-        return _hydrate_cached_stage_prompt_file_record(
-            record,
-            include_previews=include_previews or include_output_preview,
-            include_action_preview=False,
-            include_output_preview=False,
-        )
-    return _hydrate_cached_stage_prompt_file_record(
-        record,
+    normalized_previews, normalized_action, normalized_output = _normalize_prompt_hydration_flags(
+        str(record.get("stage") or ""),
         include_previews=include_previews,
         include_action_preview=include_action_preview,
         include_output_preview=include_output_preview,
+    )
+    return _hydrate_cached_stage_prompt_file_record(
+        record,
+        include_previews=normalized_previews,
+        include_action_preview=normalized_action,
+        include_output_preview=normalized_output,
     )
 
 
@@ -2213,15 +2300,18 @@ def clear_reasoning_prompt_stage(stage: str):
     """清空指定类型的推理过程日志。"""
 
     stage_name = _resolve_stage_name(stage)
-    stage_dir = (PROMPT_LOG_ROOT / stage_name).resolve()
-    if not stage_dir.is_relative_to(PROMPT_LOG_ROOT):
-        raise HTTPException(status_code=400, detail="无效的推理过程类型")
-    if not stage_dir.exists():
-        return ReasoningPromptClearStageResponse(stage=stage_name, deleted_files=0)
-    if not stage_dir.is_dir():
-        raise HTTPException(status_code=400, detail="推理过程路径不是目录")
+    stage_dirs: List[Path] = []
+    for storage_name in _stage_storage_names(stage_name):
+        stage_dir = (PROMPT_LOG_ROOT / storage_name).resolve()
+        if not stage_dir.is_relative_to(PROMPT_LOG_ROOT):
+            raise HTTPException(status_code=400, detail="无效的推理过程类型")
+        if not stage_dir.exists():
+            continue
+        if not stage_dir.is_dir():
+            raise HTTPException(status_code=400, detail="推理过程路径不是目录")
+        stage_dirs.append(stage_dir)
 
-    deleted_files = PromptPreviewLogger.clear_stage(stage_dir)
+    deleted_files = sum(PromptPreviewLogger.clear_stage(stage_dir) for stage_dir in stage_dirs)
     return ReasoningPromptClearStageResponse(stage=stage_name, deleted_files=deleted_files)
 
 
@@ -2354,12 +2444,12 @@ def _find_tool_call_record_stem(session_dir: Path, source_timestamp: int, pendin
     return found
 
 
-def find_reasoning_tool_call_records(
+def _find_tool_call_records(
     session: str,
-    source_stage: str = "planner",
-    source_stem: str = "",
-    call_id: tuple[str, ...] = (),
-) -> ReasoningToolCallRecordsResponse:
+    source_stage: str,
+    source_stem: str,
+    call_id: tuple[str, ...],
+) -> List[ReasoningToolCallRecord]:
     """查找一次请求输出的工具调用里，哪些工具（如 reply）留有自己的推理过程记录。"""
 
     if not _is_safe_name(session):
@@ -2367,9 +2457,9 @@ def find_reasoning_tool_call_records(
     normalized_source_stage = _resolve_stage_name(source_stage)
     pending_call_ids = {item.strip() for item in call_id if item.strip()}
     if not pending_call_ids or not source_stem.isdigit():
-        return ReasoningToolCallRecordsResponse()
+        return []
 
-    records: list[ReasoningToolCallRecord] = []
+    records: List[ReasoningToolCallRecord] = []
     for stage_name in _list_stage_names():
         if stage_name == normalized_source_stage or not pending_call_ids:
             continue
@@ -2381,7 +2471,7 @@ def find_reasoning_tool_call_records(
             records.append(ReasoningToolCallRecord(call_id=found_call_id, stage=stage_name, session=session, stem=stem))
         pending_call_ids -= found.keys()
 
-    return ReasoningToolCallRecordsResponse(records=records)
+    return records
 
 
 def _payload_outputs_tool_call(payload: dict[str, Any], call_id: str) -> bool:
@@ -2414,31 +2504,6 @@ def _find_tool_call_source_stem(session_dir: Path, tool_timestamp: int, call_id:
         if _payload_outputs_tool_call(_load_prompt_json(file_path), call_id):
             return str(stem)
     return None
-
-
-def find_reasoning_tool_call_source(
-    session: str,
-    stage: str,
-    stem: str,
-    call_id: str,
-) -> ReasoningToolCallSourceResponse:
-    """从工具自己的推理记录（如回复器）反查发起这次调用的推理记录（通常是规划器）。"""
-
-    if not _is_safe_name(session):
-        raise HTTPException(status_code=400, detail="会话名称不合法")
-    tool_stage = _resolve_stage_name(stage)
-    normalized_call_id = call_id.strip()
-    if not normalized_call_id or not stem.isdigit():
-        return ReasoningToolCallSourceResponse()
-
-    tool_file = PROMPT_LOG_ROOT / tool_stage / session / f"{stem}.json"
-    metadata = None
-    if tool_file.is_file():
-        payload, _ = _read_selected_snapshot(tool_file)
-        metadata = payload.get("metadata")
-    return ReasoningToolCallSourceResponse(
-        record=_tool_call_source(session, tool_stage, stem, normalized_call_id, metadata)
-    )
 
 
 def _tool_call_source(
@@ -2477,30 +2542,24 @@ def _tool_call_source(
     return None
 
 
-def list_related_reasoning_records(session: str, stage: str, stem: str) -> ReasoningToolCallRecordsResponse:
-    """读取同轮次的小型关联索引；旧记录沿用精确的工具调用关联，不按时间猜配。"""
-    if not _is_safe_name(session) or not _is_safe_name(stage) or not stem.isdigit():
-        raise HTTPException(status_code=400, detail="推理记录标识不合法")
-    payload, _ = _read_selected_snapshot(_resolve_prompt_log_path(f"{stage}/{session}/{stem}.json", {".json"}))
-    return ReasoningToolCallRecordsResponse(records=_related_records(session, stage, stem, payload))
-
-
 def _related_records(
     session: str, stage: str, stem: str, payload: Dict[str, Any],
 ) -> List[ReasoningToolCallRecord]:
     records = [ReasoningToolCallRecord(call_id="", stage=stage, session=session, stem=stem)]
     metadata = payload.get("metadata")
     trace_id = metadata.get("reasoning_trace_id") if isinstance(metadata, dict) else None
+    indexed = False
     if isinstance(trace_id, str) and re.fullmatch(r"[0-9a-f]{32}", trace_id):
         for related_stage, related_session, related_stem in find_reasoning_steps(PROMPT_LOG_ROOT, trace_id, session):
             if (
                 _is_safe_name(related_stage) and related_session == session and related_stem.isdigit()
                 and (PROMPT_LOG_ROOT / related_stage / session / f"{related_stem}.json").is_file()
             ):
+                indexed = True
                 records.append(ReasoningToolCallRecord(
                     call_id="", stage=related_stage, session=session, stem=related_stem,
                 ))
-    if all(record.stage == stage and record.session == session and record.stem == stem for record in records):
+    if not indexed:
         request = payload.get("request")
         selection_reason = request.get("selection_reason", "") if isinstance(request, dict) else ""
         call_match = re.search(r"调用\s*ID[:：]\s*([\w-]+)", str(selection_reason))
@@ -2515,9 +2574,9 @@ def _related_records(
             and isinstance(item.get("tool_call"), dict) and item["tool_call"].get("call_id")
         )
         if call_ids:
-            records.extend(find_reasoning_tool_call_records(
+            records.extend(_find_tool_call_records(
                 session=session, source_stage=stage, source_stem=stem, call_id=call_ids,
-            ).records)
+            ))
     unique = {(record.stage, record.session, record.stem): record for record in records}
     return sorted(unique.values(), key=lambda record: (int(record.stem), record.stage))
 
