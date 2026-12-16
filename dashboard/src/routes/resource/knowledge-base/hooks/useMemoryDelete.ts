@@ -153,6 +153,8 @@ export function useMemoryDelete({
     queryFn: () => getMemoryDeleteOperations(DELETE_OPERATION_FETCH_LIMIT),
     enabled: active,
   })
+  const { refetch: refetchSources } = sourcesQuery
+  const { refetch: refetchOperations } = operationsQuery
 
   const memorySources = useMemo(() => sourcesQuery.data?.items ?? [], [sourcesQuery.data?.items])
   const deleteOperations = useMemo(
@@ -169,16 +171,16 @@ export function useMemoryDelete({
 
   const refreshDeleteData = useCallback(async () => {
     await Promise.all([
-      sourcesQuery.refetch(),
-      operationsQuery.refetch(),
+      refetchSources(),
+      refetchOperations(),
       queryClient.invalidateQueries({ queryKey: ['memory-delete', 'operation'] }),
     ])
-  }, [operationsQuery, queryClient, sourcesQuery])
+  }, [queryClient, refetchOperations, refetchSources])
 
   // 仅刷新来源列表：供外部领域（如纠错回退）在写操作后同步来源，原页面回退时只重拉 sources
   const refreshSources = useCallback(async () => {
-    await sourcesQuery.refetch()
-  }, [sourcesQuery])
+    await refetchSources()
+  }, [refetchSources])
 
   // 默认落在第一个有独立标签页的类别，页面不再提供「全部」入口
   const [sourceKindFilter, setSourceKindFilter] = useState<string>(
@@ -408,6 +410,12 @@ export function useMemoryDelete({
     },
   })
 
+  const {
+    submit: submitPendingDelete,
+    confirm: confirmPendingDelete,
+    cancel: cancelPendingDelete,
+  } = pendingOp
+
   const openDeletePreview = useCallback(
     async (
       request: MemoryDeleteRequestPayload,
@@ -419,7 +427,7 @@ export function useMemoryDelete({
       setDeleteResult(null)
       setDeletePreviewError(null)
       // 暂存待删请求并打开对话框，随后异步拉取预览
-      pendingOp.submit(request)
+      submitPendingDelete(request)
       setDeleteDialogOpen(true)
       setDeletePreviewLoading(true)
       try {
@@ -431,7 +439,7 @@ export function useMemoryDelete({
         setDeletePreviewLoading(false)
       }
     },
-    [pendingOp]
+    [submitPendingDelete]
   )
 
   const openSourceDeletePreview = useCallback(async () => {
@@ -462,12 +470,12 @@ export function useMemoryDelete({
    */
   const executePendingDelete = useCallback(
     async (reason: string = '') => {
-      await pendingOp.confirm((request) => ({
+      await confirmPendingDelete((request) => ({
         ...request,
         reason: reason.trim() || request.reason || 'knowledge_base_source_delete',
       }))
     },
-    [pendingOp]
+    [confirmPendingDelete]
   )
 
   const restoreDeleteOperation = useCallback(
@@ -486,7 +494,7 @@ export function useMemoryDelete({
           description: `删除操作 ${operationId} 已恢复`,
         })
         setDeleteDialogOpen(false)
-        pendingOp.cancel()
+        cancelPendingDelete()
         setDeletePreview(null)
         setDeleteResult(null)
         setDeletePreviewError(null)
@@ -513,14 +521,14 @@ export function useMemoryDelete({
         setDeleteRestoring(false)
       }
     },
-    [pendingOp, queryClient, refreshDeleteData, toast]
+    [cancelPendingDelete, queryClient, refreshDeleteData, toast]
   )
 
   const closeDeleteDialog = useCallback(
     (open: boolean) => {
       if (!open) {
         setDeleteDialogOpen(false)
-        pendingOp.cancel()
+        cancelPendingDelete()
         setDeletePreview(null)
         setDeleteResult(null)
         setDeletePreviewError(null)
@@ -528,7 +536,7 @@ export function useMemoryDelete({
       }
       setDeleteDialogOpen(true)
     },
-    [pendingOp]
+    [cancelPendingDelete]
   )
 
   const selectedOperationResolved = useMemo(() => {
@@ -548,11 +556,17 @@ export function useMemoryDelete({
     string,
     unknown
   >
-  const selectedOperationCounts =
-    (selectedOperationSummaryResolved.counts as Record<string, number> | undefined) ?? {}
-  const selectedOperationSources = Array.isArray(selectedOperationSummaryResolved.sources)
-    ? selectedOperationSummaryResolved.sources.map((item) => String(item)).filter(Boolean)
-    : []
+  const selectedOperationSources = useMemo(
+    () =>
+      Array.isArray(selectedOperationSummaryResolved.sources)
+        ? selectedOperationSummaryResolved.sources.map((item) => String(item)).filter(Boolean)
+        : [],
+    [selectedOperationSummaryResolved.sources]
+  )
+  const selectedOperationCountsResolved = useMemo(
+    () => (selectedOperationSummaryResolved.counts as Record<string, number> | undefined) ?? {},
+    [selectedOperationSummaryResolved.counts]
+  )
   // 用 useMemo 稳定数组引用，避免每次渲染产生新数组而触发下游 useMemo 失效（exhaustive-deps）
   const selectedOperationItems = useMemo(
     () => (Array.isArray(selectedOperationResolved?.items) ? selectedOperationResolved.items : []),
@@ -590,58 +604,104 @@ export function useMemoryDelete({
     }
   }, [selectedOperationItemPage, selectedOperationItemPageCount])
 
-  return {
-    sourceKindFilter,
-    setSourceKindFilter,
-    sourceSearch,
-    setSourceSearch,
-    selectedSources,
-    setSelectedSources,
-    filteredSources,
-    openDeletePreview,
-    openSourceDeletePreview,
-    toggleSourceSelection,
-    refreshSources,
-    sourceNameBySource,
-    operationSearch,
-    setOperationSearch,
-    operationModeFilter,
-    setOperationModeFilter,
-    operationStatusFilter,
-    setOperationStatusFilter,
-    filteredDeleteOperations,
-    deleteOperations,
-    operationPage,
-    setOperationPage,
-    deleteOperationPageCount,
-    pagedDeleteOperations,
-    selectedDeleteOperation,
-    selectedOperationId,
-    setSelectedOperationId,
-    restoreDeleteOperation,
-    deleteRestoring,
-    selectedOperationCounts,
-    selectedOperationDetailLoading,
-    selectedOperationDetailError,
-    selectedOperationSources,
-    selectedOperationItems,
-    filteredSelectedOperationItems,
-    selectedOperationItemSearch,
-    setSelectedOperationItemSearch,
-    selectedOperationItemPage,
-    setSelectedOperationItemPage,
-    selectedOperationItemPageCount,
-    pagedSelectedOperationItems,
-    deleteDialogOpen,
-    closeDeleteDialog,
-    deleteDialogTitle,
-    deleteDialogDescription,
-    deletePreview,
-    deletePreviewError,
-    deletePreviewLoading,
-    deleteExecuting,
-    deleteResult,
-    executePendingDelete,
-    deleteErrorText,
-  }
+  return useMemo(
+    () => ({
+      sourceKindFilter,
+      setSourceKindFilter,
+      sourceSearch,
+      setSourceSearch,
+      selectedSources,
+      setSelectedSources,
+      filteredSources,
+      openDeletePreview,
+      openSourceDeletePreview,
+      toggleSourceSelection,
+      refreshSources,
+      sourceNameBySource,
+      operationSearch,
+      setOperationSearch,
+      operationModeFilter,
+      setOperationModeFilter,
+      operationStatusFilter,
+      setOperationStatusFilter,
+      filteredDeleteOperations,
+      deleteOperations,
+      operationPage,
+      setOperationPage,
+      deleteOperationPageCount,
+      pagedDeleteOperations,
+      selectedDeleteOperation,
+      selectedOperationId,
+      setSelectedOperationId,
+      restoreDeleteOperation,
+      deleteRestoring,
+      selectedOperationCounts: selectedOperationCountsResolved,
+      selectedOperationDetailLoading,
+      selectedOperationDetailError,
+      selectedOperationSources,
+      selectedOperationItems,
+      filteredSelectedOperationItems,
+      selectedOperationItemSearch,
+      setSelectedOperationItemSearch,
+      selectedOperationItemPage,
+      setSelectedOperationItemPage,
+      selectedOperationItemPageCount,
+      pagedSelectedOperationItems,
+      deleteDialogOpen,
+      closeDeleteDialog,
+      deleteDialogTitle,
+      deleteDialogDescription,
+      deletePreview,
+      deletePreviewError,
+      deletePreviewLoading,
+      deleteExecuting,
+      deleteResult,
+      executePendingDelete,
+      deleteErrorText,
+    }),
+    [
+      closeDeleteDialog,
+      deleteDialogDescription,
+      deleteDialogOpen,
+      deleteDialogTitle,
+      deleteErrorText,
+      deleteExecuting,
+      deleteOperationPageCount,
+      deleteOperations,
+      deletePreview,
+      deletePreviewError,
+      deletePreviewLoading,
+      deleteRestoring,
+      deleteResult,
+      executePendingDelete,
+      filteredDeleteOperations,
+      filteredSelectedOperationItems,
+      filteredSources,
+      openDeletePreview,
+      openSourceDeletePreview,
+      operationModeFilter,
+      operationPage,
+      operationSearch,
+      operationStatusFilter,
+      pagedDeleteOperations,
+      pagedSelectedOperationItems,
+      refreshSources,
+      restoreDeleteOperation,
+      selectedDeleteOperation,
+      selectedOperationCountsResolved,
+      selectedOperationDetailError,
+      selectedOperationDetailLoading,
+      selectedOperationId,
+      selectedOperationItemPage,
+      selectedOperationItemPageCount,
+      selectedOperationItemSearch,
+      selectedOperationItems,
+      selectedOperationSources,
+      selectedSources,
+      sourceKindFilter,
+      sourceNameBySource,
+      sourceSearch,
+      toggleSourceSelection,
+    ]
+  )
 }

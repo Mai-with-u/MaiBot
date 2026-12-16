@@ -102,8 +102,9 @@ function renderQueue(options: Partial<UseImportQueueOptions> = {}) {
       wrapper,
       initialProps: {
         active: options.active ?? true,
+        detailOpen: options.detailOpen,
         buildRetryOverrides: options.buildRetryOverrides,
-      },
+      } as UseImportQueueOptions,
     }),
   }
 }
@@ -400,6 +401,31 @@ describe('useImportQueue 取消与重试', () => {
         variant: 'destructive',
       })
     )
+  })
+
+  it('detailOpen=false 时跳过详情与切片查询，打开后单次触发加载', async () => {
+    const { result, rerender } = renderQueue({ active: true, detailOpen: false })
+    await waitForSelectedTask(result, 'task-1')
+    expect(memoryApi.getMemoryImportTask).not.toHaveBeenCalled()
+    expect(memoryApi.getMemoryImportTaskChunks).not.toHaveBeenCalled()
+
+    rerender({ active: true, detailOpen: true })
+    await waitFor(() => expect(memoryApi.getMemoryImportTask).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(memoryApi.getMemoryImportTaskChunks).toHaveBeenCalledTimes(1))
+  })
+
+  it('无活跃任务（全部完成）时停止队列轮询 refetchInterval=false', async () => {
+    vi.mocked(memoryApi.getMemoryImportTasks).mockResolvedValue({
+      success: true,
+      items: [makeTask({ task_id: 'done-1', status: 'completed' })],
+    })
+    vi.mocked(memoryApi.getMemoryImportSettings).mockResolvedValue({
+      success: true,
+      settings: { poll_interval_ms: 1500 },
+    })
+    const { queryClient, result } = renderQueue()
+    await waitForSelectedTask(result, 'done-1')
+    await waitFor(() => expect(getTasksRefetchInterval(queryClient)).toBe(false))
   })
 
   it('afterCreated 会静默刷新队列并选中新建任务', async () => {

@@ -47,6 +47,9 @@ interface JargonEntry {
   toggleExpanded: () => void
 }
 
+const getJargonKey = (entry: JargonEntry) => String(entry.jargon.id)
+const estimateJargonSize = (entry: JargonEntry) => entry.visibleVersions.length * 64
+
 interface JargonListProps {
   jargons: Jargon[]
   loading: boolean
@@ -417,8 +420,8 @@ export function JargonList({
             <VirtualList
               className="[scrollbar-gutter:stable]"
               items={entries}
-              getKey={(entry) => String(entry.jargon.id)}
-              estimateSize={(entry) => entry.visibleVersions.length * 64}
+              getKey={getJargonKey}
+              estimateSize={estimateJargonSize}
               renderItem={(entry) => (
                 <table
                   data-dashboard-table="true"
@@ -461,18 +464,19 @@ export function JargonList({
         )}
       </DataPanel>
 
-      {/* 移动端卡片视图 */}
-      <div className="min-w-0 space-y-2 md:hidden">
-        {loading ? (
-          <div className="text-muted-foreground py-8 text-center">
-            <ThinkingIllustration size="sm" className="mx-auto" />
-          </div>
-        ) : jargons.length === 0 ? (
-          <div className="text-muted-foreground py-8 text-center">暂无数据 {emptyAction}</div>
-        ) : (
-          entries.map(({ jargon, visibleVersions, toggle }) => (
-            <div
-              key={jargon.id}
+      {/* 移动端卡片视图：桌面固定视口下隐藏，避免额外 DOM 渲染开销 */}
+      {!fixedViewport && (
+        <div className="min-w-0 space-y-2 md:hidden">
+          {loading ? (
+            <div className="text-muted-foreground py-8 text-center">
+              <ThinkingIllustration size="sm" className="mx-auto" />
+            </div>
+          ) : jargons.length === 0 ? (
+            <div className="text-muted-foreground py-8 text-center">暂无数据 {emptyAction}</div>
+          ) : (
+            entries.map(({ jargon, visibleVersions, toggle }) => (
+              <div
+                key={jargon.id}
               className="min-w-0 space-y-2 overflow-hidden rounded-lg border bg-transparent p-3"
             >
               <div className="flex items-start gap-2.5">
@@ -536,9 +540,10 @@ export function JargonList({
                 </Button>
               </div>
             </div>
-          ))
-        )}
-      </div>
+            ))
+          )}
+        </div>
+      )}
 
       {/* 分页 */}
       <DataPagination

@@ -238,7 +238,9 @@ export function ExpressionManagementPage({
   }
 
   // 审核（单条 / 批量）：写成功后 invalidate 重新拉取（服务端为准）
-  const { toggleReviewStatus, batchReviewStatus } = useExpressionReview({ onChanged: refreshAll })
+  const { toggleReviewStatus, batchReviewStatus, isBatchPending } = useExpressionReview({
+    onChanged: refreshAll,
+  })
 
   // 当前选中的具体聊天（用于导入清除与作用域指示）
   const currentChat =
@@ -768,6 +770,7 @@ export function ExpressionManagementPage({
         <Button
           variant="outline"
           size="xs"
+          disabled={isBatchPending}
           onClick={() => batchReviewStatus(Array.from(list.selectedIds), true)}
         >
           <Star className="h-3 w-3" />
@@ -776,6 +779,7 @@ export function ExpressionManagementPage({
         <Button
           variant="outline"
           size="xs"
+          disabled={isBatchPending}
           onClick={() => batchReviewStatus(Array.from(list.selectedIds), false)}
         >
           <StarOff className="h-3 w-3" />

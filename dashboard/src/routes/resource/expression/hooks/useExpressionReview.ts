@@ -10,13 +10,16 @@
  * 注意行为变化：原页面用 applyReviewStatusUpdates 做乐观本地过滤（把不再匹配
  * reviewFilter 的项即时移出列表）。改为 invalidate 后变为重新拉取（服务端为准）。
  */
-import { useCallback } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 
 import { useToast } from '@/hooks/use-toast'
 
 import { updateExpressionReviewStatus } from '@/lib/expression-api'
 
 import type { Expression } from '@/types/expression'
+
+/** 批量审核请求最大并发数，避免大选区同时发出过多请求 */
+const BATCH_REVIEW_CONCURRENCY = 4
 
 export interface UseExpressionReviewOptions {
   /** 写成功后回调（页面接 list.invalidate()），刷新列表 + 统计 */
@@ -28,12 +31,15 @@ export interface UseExpressionReviewResult {
   toggleReviewStatus: (expression: Expression) => Promise<void>
   /** 批量审核状态设置（approved=true 设为通过，false 取消通过） */
   batchReviewStatus: (expressionIds: number[], approved: boolean) => Promise<void>
+  /** 是否有批量审核请求正在执行 */
+  isBatchPending: boolean
 }
 
 export function useExpressionReview({
   onChanged,
 }: UseExpressionReviewOptions): UseExpressionReviewResult {
   const { toast } = useToast()
+  const [isBatchPending, setIsBatchPending] = useState(false)
 
   const toggleReviewStatus = useCallback(
     async (expression: Expression) => {
@@ -60,15 +66,23 @@ export function useExpressionReview({
 
   const batchReviewStatus = useCallback(
     async (expressionIds: number[], approved: boolean) => {
-      if (expressionIds.length === 0) {
+      if (expressionIds.length === 0 || isBatchPending) {
         return
       }
 
+      setIsBatchPending(true)
       try {
-        // 用 allSettled 而非 all：单条失败不应中断其余项，仍需汇总成功/失败数
-        const results = await Promise.allSettled(
-          expressionIds.map((expressionId) => updateExpressionReviewStatus(expressionId, approved))
-        )
+        // 用 allSettled 而非 all：单条失败不应中断其余项，仍需汇总成功/失败数；按 4 并发分批执行
+        const results: Array<
+          PromiseSettledResult<Awaited<ReturnType<typeof updateExpressionReviewStatus>>>
+        > = []
+        for (let start = 0; start < expressionIds.length; start += BATCH_REVIEW_CONCURRENCY) {
+          const chunk = expressionIds.slice(start, start + BATCH_REVIEW_CONCURRENCY)
+          const settled = await Promise.allSettled(
+            chunk.map((expressionId) => updateExpressionReviewStatus(expressionId, approved))
+          )
+          results.push(...settled)
+        }
         const updatedCount = results.filter((result) => result.status === 'fulfilled').length
         const failedCount = results.length - updatedCount
 
@@ -90,13 +104,19 @@ export function useExpressionReview({
           description: error instanceof Error ? error.message : '无法批量更新表达方式审核状态',
           variant: 'destructive',
         })
+      } finally {
+        setIsBatchPending(false)
       }
     },
-    [onChanged, toast]
+    [isBatchPending, onChanged, toast]
   )
 
-  return {
-    toggleReviewStatus,
-    batchReviewStatus,
-  }
+  return useMemo(
+    () => ({
+      toggleReviewStatus,
+      batchReviewStatus,
+      isBatchPending,
+    }),
+    [batchReviewStatus, isBatchPending, toggleReviewStatus]
+  )
 }

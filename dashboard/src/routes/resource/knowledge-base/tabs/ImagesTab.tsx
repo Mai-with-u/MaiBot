@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import type { CSSProperties } from 'react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -132,7 +132,7 @@ interface ImagesTabProps {
   toolbarTarget?: HTMLElement | null
 }
 
-export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
+export const ImagesTab = memo(function ImagesTab({ toolbarTarget }: ImagesTabProps) {
   const { toast } = useToast()
   const [status, setStatus] = useState<MemoryImageStatusPayload | null>(null)
   const [items, setItems] = useState<MemoryImageAssetPayload[]>([])
@@ -150,34 +150,60 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
   const [error, setError] = useState('')
   const [maintenanceOpen, setMaintenanceOpen] = useState(false)
   const detailRequestIdRef = useRef(0)
+  const pageRequestIdRef = useRef(0)
+  const selectedIdRef = useRef('')
+  const metadataLoadedRef = useRef(false)
 
-  const loadPage = useCallback(async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const [statusPayload, listPayload, chatList] = await Promise.all([
-        getMemoryImageStatus(),
-        getMemoryImages(PAGE_SIZE, offset, chatId),
-        getMemoryImageChats(),
-      ])
-      setStatus(statusPayload)
-      setChatOptions(chatList)
-      const nextItems = listPayload.items ?? []
-      setItems(nextItems)
-      setSelectedId((current) => {
-        if (current && !nextItems.some((item) => item.asset_id === current)) {
+  useEffect(() => {
+    selectedIdRef.current = selectedId
+  }, [selectedId])
+
+  const loadPage = useCallback(
+    async (options?: { refreshMetadata?: boolean }) => {
+      const requestId = ++pageRequestIdRef.current
+      const shouldLoadMetadata = Boolean(options?.refreshMetadata) || !metadataLoadedRef.current
+      setLoading(true)
+      setError('')
+      try {
+        let listPayload: Awaited<ReturnType<typeof getMemoryImages>>
+        if (shouldLoadMetadata) {
+          const [statusPayload, nextListPayload, chatList] = await Promise.all([
+            getMemoryImageStatus(),
+            getMemoryImages(PAGE_SIZE, offset, chatId),
+            getMemoryImageChats(),
+          ])
+          if (requestId !== pageRequestIdRef.current) return
+          metadataLoadedRef.current = true
+          setStatus(statusPayload)
+          setChatOptions(chatList)
+          listPayload = nextListPayload
+        } else {
+          listPayload = await getMemoryImages(PAGE_SIZE, offset, chatId)
+          if (requestId !== pageRequestIdRef.current) return
+        }
+        const nextItems = listPayload.items ?? []
+        setItems(nextItems)
+        const currentSelectedId = selectedIdRef.current
+        if (currentSelectedId && !nextItems.some((item) => item.asset_id === currentSelectedId)) {
+          detailRequestIdRef.current += 1
+          selectedIdRef.current = ''
+          setSelectedId('')
           setDetail(null)
           setDetailOpen(false)
-          return ''
         }
-        return current
-      })
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '图片记忆加载失败')
-    } finally {
-      setLoading(false)
-    }
-  }, [offset, chatId])
+      } catch (reason) {
+        if (requestId !== pageRequestIdRef.current) return
+        setError(reason instanceof Error ? reason.message : '图片记忆加载失败')
+      } finally {
+        if (requestId === pageRequestIdRef.current) {
+          setLoading(false)
+        }
+      }
+    },
+    [offset, chatId]
+  )
+
+  const refreshPage = useCallback(() => loadPage({ refreshMetadata: true }), [loadPage])
 
   useEffect(() => {
     void loadPage()
@@ -185,6 +211,7 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
 
   const selectAsset = useCallback(async (assetId: string) => {
     const requestId = ++detailRequestIdRef.current
+    selectedIdRef.current = assetId
     setSelectedId(assetId)
     setEditingObservationId('')
     setObservationText('')
@@ -212,6 +239,7 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
   useEffect(
     () => () => {
       detailRequestIdRef.current += 1
+      pageRequestIdRef.current += 1
     },
     []
   )
@@ -231,10 +259,15 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
     }
     toast({ title: result.asset_released ? '图片记录及独占资产已删除' : '图片出现记录已删除' })
     if (result.asset_released) {
+      detailRequestIdRef.current += 1
+      selectedIdRef.current = ''
+      setSelectedId('')
+      setDetail(null)
       setDetailOpen(false)
+    } else if (selectedId) {
+      await selectAsset(selectedId)
     }
-    if (selectedId) await selectAsset(selectedId)
-    await loadPage()
+    await loadPage({ refreshMetadata: true })
   }
 
   const saveObservation = async (occurrenceId: string, observationId: string, text: string) => {
@@ -286,7 +319,7 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
       variant="outline"
       size="sm"
       className="shrink-0"
-      onClick={() => void loadPage()}
+      onClick={() => void refreshPage()}
       disabled={loading}
     >
       <RefreshCw className={cn('h-4 w-4', loading && 'animate-spin')} />
@@ -677,10 +710,10 @@ export function ImagesTab({ toolbarTarget }: ImagesTabProps) {
             </DialogDescription>
           </DialogHeader>
           <DialogBody>
-            <ImageMaintenancePanel status={status} onRefresh={loadPage} />
+            <ImageMaintenancePanel status={status} onRefresh={refreshPage} />
           </DialogBody>
         </DialogContent>
       </Dialog>
     </TabsContent>
   )
-}
+})
