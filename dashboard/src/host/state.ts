@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
 
-import { controlHostBot, listHostBots, type BotAction, type HostBot, type HostBotList } from './api'
+import type { BotAction, HostBot, HostBotList } from './api'
 
 export interface HostMode {
   host: boolean
@@ -158,30 +158,21 @@ export function usePendingBotActions(): Readonly<Record<string, BotAction>> {
   return useSyncExternalStore(subscribePendingActions, getPendingBotActions, getPendingBotActions)
 }
 
-/** 串行保护单个 Bot 的启停/重启操作，并在结束后统一刷新宿主 Bot 列表。 */
-export async function runBotAction(
-  botId: string,
-  action: BotAction,
-  options?: { onRefreshError?: (reason: unknown) => void }
-): Promise<HostBot | null> {
-  if (botId in pendingActions) return null
+/** 尝试标记单个 Bot 进入在途操作；若已有同类操作进行中则返回 false。 */
+export function tryStartBotAction(botId: string, action: BotAction): boolean {
+  if (botId in pendingActions) return false
   pendingActions = { ...pendingActions, [botId]: action }
   notifyPendingActions()
-  try {
-    return await controlHostBot(botId, action)
-  } finally {
-    try {
-      await listHostBots()
-    } catch (reason) {
-      reportHostListError(reason)
-      options?.onRefreshError?.(reason)
-    } finally {
-      const next = { ...pendingActions }
-      delete next[botId]
-      pendingActions = next
-      notifyPendingActions()
-    }
-  }
+  return true
+}
+
+/** 结束单个 Bot 的在途操作并通知订阅者。 */
+export function finishBotAction(botId: string): void {
+  if (!(botId in pendingActions)) return
+  const next = { ...pendingActions }
+  delete next[botId]
+  pendingActions = next
+  notifyPendingActions()
 }
 
 /** 只订阅当前选中的 Bot ID。 */
