@@ -6,6 +6,7 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import asyncio
 import hashlib
 import json
 import re
@@ -15,6 +16,8 @@ import zipfile
 import numpy as np
 
 from ...storage.knowledge_types import resolve_stored_knowledge_type
+from ...storage.paragraph_reads import SCOPE_BUCKET
+from ...utils.async_work import cancellation_safe_to_thread
 from ...utils.hash import compute_hash, normalize_text
 from .base import KernelServiceBase
 
@@ -250,7 +253,9 @@ class MemoryBundleAdminService(KernelServiceBase):
         if act == "export":
             return await self._export_bundle(kwargs)
         if act == "inspect":
-            loaded = self._load_bundle(self._resolve_bundle_path(str(kwargs.get("path", "") or "")))
+            loaded = await cancellation_safe_to_thread(
+                self._load_bundle, self._resolve_bundle_path(str(kwargs.get("path", "") or "")),
+            )
             image_runtime = self._image_runtime()
             current = image_runtime.status() if image_runtime is not None else {}
             declared = loaded["manifest"].get("image_embedding_fingerprint")
@@ -266,7 +271,9 @@ class MemoryBundleAdminService(KernelServiceBase):
             async with self._storage_cleanup_lock:
                 return await self._import_bundle(kwargs)
         if act == "list":
-            return self._list_installed(limit=max(1, min(200, int(kwargs.get("limit", 50) or 50))))
+            return await cancellation_safe_to_thread(
+                self._list_installed, limit=max(1, min(200, int(kwargs.get("limit", 50) or 50))),
+            )
         if act == "resolve_file":
             path = self._resolve_bundle_path(str(kwargs.get("file_name", "") or ""), bundles_only=True)
             return {"success": True, "path": str(path), "file_name": path.name}
@@ -316,7 +323,7 @@ class MemoryBundleAdminService(KernelServiceBase):
         resolved_values: List[str] = []
 
         if selector_type == "all":
-            rows = self.metadata_store.query(
+            rows = await cancellation_safe_to_thread(self.metadata_store.query,
                 """
                 SELECT * FROM paragraphs
                 WHERE COALESCE(is_deleted, 0) = 0
@@ -334,7 +341,7 @@ class MemoryBundleAdminService(KernelServiceBase):
             for batch in _batched(resolved_values):
                 placeholders = ",".join("?" for _ in batch)
                 rows.extend(
-                    self.metadata_store.query(
+                    await cancellation_safe_to_thread(self.metadata_store.query,
                         f"""
                         SELECT * FROM paragraphs
                         WHERE COALESCE(is_deleted, 0) = 0 AND source IN ({placeholders})
@@ -348,14 +355,7 @@ class MemoryBundleAdminService(KernelServiceBase):
             if not chat_id:
                 raise ValueError("chat 选择器缺少 chat_id")
             resolved_values = [chat_id]
-            candidates = self.metadata_store.query(
-                """
-                SELECT * FROM paragraphs
-                WHERE COALESCE(is_deleted, 0) = 0
-                ORDER BY created_at ASC, hash ASC
-                """
-            )
-            rows = [row for row in candidates if self._paragraph_matches_chat(row, chat_id)]
+            rows = await cancellation_safe_to_thread(self._select_chat_paragraphs, chat_id)
         elif selector_type == "package":
             token = str(
                 selector.get("installation_id") or selector.get("package_id") or selector.get("value") or ""
@@ -363,7 +363,7 @@ class MemoryBundleAdminService(KernelServiceBase):
             if not token:
                 raise ValueError("package 选择器缺少 installation_id 或 package_id")
             resolved_values = [token]
-            rows = self.metadata_store.query(
+            rows = await cancellation_safe_to_thread(self.metadata_store.query,
                 """
                 SELECT DISTINCT p.*
                 FROM paragraphs AS p
@@ -386,9 +386,9 @@ class MemoryBundleAdminService(KernelServiceBase):
                 if not re.fullmatch(r"[0-9A-Za-z_-]+", task_id):
                     raise ValueError("导入任务 ID 格式无效")
                 report_path = Path(self.data_dir) / "imports" / "reports" / f"{task_id}_summary.json"
-                if report_path.is_file():
+                if await cancellation_safe_to_thread(report_path.is_file):
                     try:
-                        report_payload = json.loads(report_path.read_text(encoding="utf-8"))
+                        report_payload = json.loads(await cancellation_safe_to_thread(report_path.read_text, encoding="utf-8"))
                     except (OSError, json.JSONDecodeError) as exc:
                         raise ValueError("导入任务历史报告无法读取") from exc
                     task = report_payload if isinstance(report_payload, dict) else None
@@ -410,7 +410,7 @@ class MemoryBundleAdminService(KernelServiceBase):
             for batch in _batched(resolved_values):
                 placeholders = ",".join("?" for _ in batch)
                 rows.extend(
-                    self.metadata_store.query(
+                    await cancellation_safe_to_thread(self.metadata_store.query,
                         f"""
                         SELECT * FROM paragraphs
                         WHERE COALESCE(is_deleted, 0) = 0 AND source IN ({placeholders})
@@ -430,6 +430,26 @@ class MemoryBundleAdminService(KernelServiceBase):
             "values": resolved_values,
             "precision": precision,
         }
+
+    def _select_chat_paragraphs(self, chat_id: str) -> List[Dict[str, Any]]:
+        with self.metadata_store.transaction():
+            # 来源和元数据可分别指向不同聊天。旧来源允许标识前后带空白。
+            sources = [
+                row["source"] for row in self.metadata_store.query("SELECT DISTINCT source FROM paragraphs")
+                if self._paragraph_matches_chat(row, chat_id)
+            ]
+            candidates = self.metadata_store.query(
+                f"""
+                SELECT hash, source, metadata FROM paragraphs
+                WHERE ({SCOPE_BUCKET}) IN (?, '') AND COALESCE(is_deleted, 0) = 0
+                UNION ALL
+                SELECT hash, source, metadata FROM paragraphs
+                WHERE source IN (SELECT value FROM json_each(?)) AND COALESCE(is_deleted, 0) = 0
+                """,
+                (chat_id, json.dumps(sources)),
+            )
+            hashes = [row["hash"] for row in candidates if self._paragraph_matches_chat(row, chat_id)]
+            return self._query_by_values("paragraphs", "hash", hashes)
 
     @staticmethod
     def _paragraph_matches_chat(row: Dict[str, Any], chat_id: str) -> bool:
@@ -467,7 +487,9 @@ class MemoryBundleAdminService(KernelServiceBase):
             )
         return rows
 
-    def _collect_related_rows(self, paragraphs: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    def _collect_related_rows(
+        self, paragraphs: List[Dict[str, Any]], *, full_state: bool = True,
+    ) -> Dict[str, List[Dict[str, Any]]]:
         paragraph_hashes = [str(row["hash"]) for row in paragraphs]
         paragraph_set = set(paragraph_hashes)
         paragraph_entities = self._query_by_values("paragraph_entities", "paragraph_hash", paragraph_hashes)
@@ -500,6 +522,22 @@ class MemoryBundleAdminService(KernelServiceBase):
             )
         entities = list({str(row.get("hash", "")): row for row in entities if row.get("hash")}.values())
         entity_hashes = [str(row["hash"]) for row in entities]
+
+        knowledge_tables = {
+            "paragraphs": paragraphs,
+            "entities": sorted(entities, key=lambda row: str(row.get("hash", ""))),
+            "relations": sorted(relations, key=lambda row: str(row.get("hash", ""))),
+            "paragraph_entities": sorted(
+                paragraph_entities,
+                key=lambda row: (str(row.get("paragraph_hash", "")), str(row.get("entity_hash", ""))),
+            ),
+            "paragraph_relations": sorted(
+                paragraph_relations,
+                key=lambda row: (str(row.get("paragraph_hash", "")), str(row.get("relation_hash", ""))),
+            ),
+        }
+        if not full_state:
+            return knowledge_tables
 
         episode_links = self._query_by_values("episode_paragraphs", "paragraph_hash", paragraph_hashes)
         candidate_episode_ids = list(
@@ -578,18 +616,8 @@ class MemoryBundleAdminService(KernelServiceBase):
         deleted_relations = self._query_by_values("deleted_relations", "source_paragraph", paragraph_hashes)
 
         return {
-            "paragraphs": paragraphs,
-            "entities": sorted(entities, key=lambda row: str(row.get("hash", ""))),
-            "relations": sorted(relations, key=lambda row: str(row.get("hash", ""))),
+            **knowledge_tables,
             "deleted_relations": sorted(deleted_relations, key=lambda row: str(row.get("hash", ""))),
-            "paragraph_entities": sorted(
-                paragraph_entities,
-                key=lambda row: (str(row.get("paragraph_hash", "")), str(row.get("entity_hash", ""))),
-            ),
-            "paragraph_relations": sorted(
-                paragraph_relations,
-                key=lambda row: (str(row.get("paragraph_hash", "")), str(row.get("relation_hash", ""))),
-            ),
             "external_memory_refs": sorted(external_refs, key=lambda row: str(row.get("external_id", ""))),
             "episodes": sorted(episodes, key=lambda row: str(row.get("episode_id", ""))),
             "episode_paragraphs": sorted(
@@ -668,6 +696,29 @@ class MemoryBundleAdminService(KernelServiceBase):
                 }
             )
         return docs
+
+    def _restore_document_metadata_for_export(
+        self, docs: List[Dict[str, Any]], selector: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        token = str(selector.get("installation_id") or selector.get("package_id") or selector.get("value") or "")
+        rows = self.metadata_store.query(
+            """SELECT m.*, p.package_id FROM knowledge_package_paragraphs m
+               JOIN knowledge_packages p ON m.installation_id = p.installation_id
+               WHERE p.installation_id = ? OR p.package_id = ? ORDER BY m.installation_id, m.doc_id""",
+            (token, token),
+        )
+        by_hash: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            by_hash.setdefault(row["paragraph_hash"], []).append(row)
+        exported = []
+        for doc in docs:
+            mappings = by_hash.get(str(doc["id"]), [])
+            for index, mapping in enumerate(mappings):
+                item = {**doc, "id": f"{doc['id']}:{index}" if len(mappings) > 1 else doc["id"]}
+                item["a_memorix"] = {**doc["a_memorix"], "source": "", "metadata": {}}
+                item.update(json.loads(mapping["document_metadata_json"] or "{}"))
+                exported.append(item)
+        return exported
 
     def _export_vector_member(
         self,
@@ -765,6 +816,16 @@ class MemoryBundleAdminService(KernelServiceBase):
         else:
             paragraphs, resolved_selector = await self._select_paragraphs(selector)
 
+        return await cancellation_safe_to_thread(
+            self._write_export_bundle, payload, content_level, selector, paragraphs, resolved_selector,
+        )
+
+    def _write_export_bundle(
+        self, payload: Dict[str, Any], content_level: str, selector: Dict[str, Any],
+        paragraphs: List[Dict[str, Any]], resolved_selector: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """在同一工作线程读取导出数据并完成压缩写入。"""
+        selector_type = resolved_selector["type"]
         selected_occurrences = self._select_image_occurrence_ids(
             selector=selector, paragraph_ids=[str(row["hash"]) for row in paragraphs],
         ) if bool(payload.get("include_images", True)) else []
@@ -786,8 +847,11 @@ class MemoryBundleAdminService(KernelServiceBase):
                 }[target_type]
                 paragraph_ids.update(str(row["paragraph_hash"]) for row in self._query_by_values(table, column, [target_id]))
         paragraphs = [row for row in self._query_by_values("paragraphs", "hash", sorted(paragraph_ids)) if not row.get("is_deleted")]
-        state_tables = self._collect_related_rows(paragraphs)
+        state_tables = self._collect_related_rows(paragraphs, full_state=content_level == "full")
         docs = self._build_knowledge_docs(state_tables)
+        if selector_type == "package":
+            # 已安装包的出处以逐段映射为准，不从共享段落的单值元数据反推。
+            docs = self._restore_document_metadata_for_export(docs, selector)
         knowledge = {
             "format": "lpmm_openie",
             "format_version": 1,
@@ -1255,6 +1319,7 @@ class MemoryBundleAdminService(KernelServiceBase):
             "entities": entities,
             "triples": triples,
             "extension": dict(extension),
+            "document_metadata": MemoryBundleAdminService._document_metadata(doc),
         }
 
     def _insert_knowledge_docs(
@@ -1579,6 +1644,24 @@ class MemoryBundleAdminService(KernelServiceBase):
                 inserted[table] = count
         return inserted, resources
 
+    @staticmethod
+    def _document_metadata(doc: Dict[str, Any]) -> Dict[str, Any]:
+        """出处属于安装映射，避免相同正文覆盖其他包的来源。"""
+        extension = doc.get("a_memorix", {})
+        extension = extension if isinstance(extension, dict) else {}
+        metadata = doc.get("metadata", extension.get("metadata", {}))
+        metadata = metadata if isinstance(metadata, dict) else {}
+        result = {}
+        for key in ("original_source", "document_id", "section_path", "chunk_index"):
+            value = doc.get(key, extension.get(key, metadata.get(key)))
+            if key == "original_source" and value is None:
+                value = doc.get("source", extension.get("source"))
+                if isinstance(value, str) and value.startswith("knowledge_pack:"):
+                    value = None
+            if value is not None:
+                result[key] = value
+        return result
+
     def _register_installation(
         self,
         manifest: Dict[str, Any],
@@ -1590,6 +1673,7 @@ class MemoryBundleAdminService(KernelServiceBase):
         mappings: Sequence[Tuple[str, str]],
         resources: Sequence[Dict[str, Any]],
         status: str = "installed",
+        document_metadata: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         package = manifest["package"]
         now = time.time()
@@ -1621,10 +1705,13 @@ class MemoryBundleAdminService(KernelServiceBase):
             cursor.executemany(
                 """
                 INSERT OR REPLACE INTO knowledge_package_paragraphs (
-                    installation_id, doc_id, paragraph_hash
-                ) VALUES (?, ?, ?)
+                    installation_id, doc_id, paragraph_hash, document_metadata_json
+                ) VALUES (?, ?, ?, ?)
                 """,
-                [(installation_id, doc_id, paragraph_hash) for doc_id, paragraph_hash in mappings],
+                [(installation_id, doc_id, paragraph_hash,
+                  json.dumps(document_metadata[doc_id], ensure_ascii=False)
+                  if document_metadata and doc_id in document_metadata else None)
+                 for doc_id, paragraph_hash in mappings],
             )
             resource_ownership: Dict[Tuple[str, str], int] = {}
             for resource in resources:
@@ -1780,6 +1867,10 @@ class MemoryBundleAdminService(KernelServiceBase):
                 mappings=valid_mappings,
                 resources=resources,
                 status="installing",
+                document_metadata={
+                    str(doc.get("doc_id") or f"doc-{index}"): doc["document_metadata"]
+                    for index, doc in enumerate(normalized_docs)
+                },
             )
 
         return valid_mappings, paragraph_hashes, entity_hashes, relation_hashes, inserted
@@ -1873,8 +1964,8 @@ class MemoryBundleAdminService(KernelServiceBase):
             raise ValueError("当前运行时未启用图片记忆，无法安装含图片的记忆包")
 
         valid_mappings, paragraph_hashes, entity_hashes, relation_hashes, inserted = (
-            self._install_bundle_metadata(
-                loaded,
+            await asyncio.to_thread(
+                self._install_bundle_metadata, loaded,
                 normalized_docs,
                 package_id=package_id,
                 installation_id=installation_id,
