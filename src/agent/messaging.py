@@ -1,5 +1,6 @@
 """独立 Agent 与 IM 共用的适配层：真实会话查询、传话和图片引用。"""
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from uuid import uuid4
 
@@ -8,11 +9,16 @@ import json
 import time
 
 from src.chat.message_receive.chat_manager import BotChatSession, chat_manager
-from src.common.data_models.message_component_data_model import ImageComponent
+from src.common.data_models.message_component_data_model import ImageComponent, ReplyComponent
+from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 
 if TYPE_CHECKING:
     from .service import AgentService
+
+logger = get_logger("agent_messaging")
+
+MAX_IMAGE_FALLBACK_SCAN_MESSAGES = 200
 
 
 def resolve_chat(session_id: str) -> BotChatSession:
@@ -51,6 +57,16 @@ async def recent(target: str, limit: int) -> Dict[str, Any]:
     return {"name": chat_manager.get_session_name(target), "messages": await asyncio.to_thread(query)}
 
 
+def _extract_reply_target_ids(components: Sequence[object]) -> List[str]:
+    targets: List[str] = []
+    for component in components:
+        if isinstance(component, ReplyComponent):
+            target_id = component.target_message_id.strip()
+            if target_id and target_id not in targets:
+                targets.append(target_id)
+    return targets
+
+
 async def source_images(caller: str) -> Dict[str, List[ImageComponent]]:
     from src.chat.heart_flow.heartflow_manager import heartflow_manager
     from src.maisaka.context.message_id_alias import to_display_message_id
@@ -63,12 +79,82 @@ async def source_images(caller: str) -> Dict[str, List[ImageComponent]]:
         if not isinstance(message, ContentContextMessage):
             continue
         media = collect_image_components(message.media_sequence.components)
+        if not media:
+            raw_msg = getattr(message, "raw_message", None)
+            raw_components = getattr(raw_msg, "components", None)
+            if isinstance(raw_components, Sequence):
+                media = collect_image_components(raw_components)
         if media and message.message_id:
             available[message.message_id] = media
             available[to_display_message_id(message.message_id)] = media
         for image in media:
-            available[image.binary_hash] = [image]
+            if image.binary_hash:
+                available[image.binary_hash] = [image]
     return available
+
+
+async def resolve_chat_source_image(caller: str, reference: str) -> List[ImageComponent]:
+    """在当前聊天作用域内从持久化历史回溯图片，兜底上下文压缩后被裁出内存历史的消息。"""
+    chat_id = caller.strip()
+    ref = reference.strip()
+    if not chat_id or not ref:
+        return []
+
+    def _lookup_sync() -> List[ImageComponent]:
+        from src.maisaka.context.message_id_alias import to_display_message_id
+        from src.maisaka.visual.chat_history_refresher import collect_image_components
+        from src.services import message_service
+
+        def _images_from_session_message(msg: Any, *, follow_reply: bool = True) -> List[ImageComponent]:
+            raw_msg = getattr(msg, "raw_message", None)
+            comps = getattr(raw_msg, "components", None)
+            if not isinstance(comps, Sequence):
+                return []
+            found = collect_image_components(comps)
+            if found or not follow_reply:
+                return found
+            own_id = str(getattr(msg, "message_id", "") or "").strip()
+            for reply_id in _extract_reply_target_ids(comps):
+                if reply_id == own_id:
+                    continue
+                quoted = message_service.get_message_by_id(reply_id, chat_id=chat_id)
+                if quoted is not None:
+                    quoted_imgs = _images_from_session_message(quoted, follow_reply=False)
+                    if quoted_imgs:
+                        return quoted_imgs
+            return []
+
+        direct = message_service.get_message_by_id(ref, chat_id=chat_id)
+        if direct is not None:
+            direct_imgs = _images_from_session_message(direct, follow_reply=True)
+            if direct_imgs:
+                return direct_imgs
+
+        recent_msgs = message_service.get_messages_by_time_in_chat(
+            chat_id,
+            0.0,
+            time.time(),
+            limit=MAX_IMAGE_FALLBACK_SCAN_MESSAGES,
+            limit_mode="latest",
+        )
+        for msg in reversed(recent_msgs):
+            msg_id = str(getattr(msg, "message_id", "") or "").strip()
+            if msg_id and (msg_id != ref or direct is None):
+                if msg_id == ref or to_display_message_id(msg_id) == ref:
+                    imgs = _images_from_session_message(msg, follow_reply=True)
+                    if imgs:
+                        return imgs
+            imgs = _images_from_session_message(msg, follow_reply=False)
+            for img in imgs:
+                if img.binary_hash and img.binary_hash == ref:
+                    return [img]
+        return []
+
+    try:
+        return await asyncio.to_thread(_lookup_sync)
+    except Exception:  # noqa: BLE001
+        logger.warning("回溯当前聊天历史图片失败: caller=%s ref=%s", chat_id, ref, exc_info=True)
+        return []
 
 
 async def tell(
