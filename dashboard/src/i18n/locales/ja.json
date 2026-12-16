@@ -645,7 +645,7 @@
       "scopeShared": "共有",
       "concurrencyBadge": "同時実行 {{active}}/{{max}}",
       "planTitle": "実行計画",
-      "tokensBadge": "{{count}} tokens",
+      "tokensBadge": "{{formattedCount}} tokens",
       "permissionRequests": "承認待ちの権限リクエスト",
       "permissionTitle": "ツール権限の承認",
       "allowOnce": "今回のみ許可",

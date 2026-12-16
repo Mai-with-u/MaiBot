@@ -10,6 +10,9 @@ vi.mock('react-i18next', () => {
     if (opts && 'active' in opts && 'max' in opts) {
       return `${key} ${String(opts.active)}/${String(opts.max)}`
     }
+    if (opts && 'formattedCount' in opts) {
+      return `${key} ${String(opts.formattedCount)}`
+    }
     if (opts && 'count' in opts) {
       return `${key} ${String(opts.count)}`
     }
