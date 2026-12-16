@@ -1,6 +1,6 @@
 """独立 Agent 与 IM 共用的适配层：真实会话查询、传话和图片引用。"""
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 from uuid import uuid4
 
 import asyncio
@@ -8,11 +8,14 @@ import json
 import time
 
 from src.chat.message_receive.chat_manager import BotChatSession, chat_manager
-from src.common.data_models.message_component_data_model import ImageComponent
+from src.chat.message_receive.message import SessionMessage
+from src.common.data_models.message_component_data_model import ImageComponent, ReplyComponent
 from src.common.prompt_i18n import load_prompt
 
 if TYPE_CHECKING:
     from .service import AgentService
+
+MAX_IMAGE_FALLBACK_SCAN_MESSAGES = 200
 
 
 def resolve_chat(session_id: str) -> BotChatSession:
@@ -51,6 +54,16 @@ async def recent(target: str, limit: int) -> Dict[str, Any]:
     return {"name": chat_manager.get_session_name(target), "messages": await asyncio.to_thread(query)}
 
 
+def _extract_reply_target_ids(components: Sequence[object]) -> List[str]:
+    targets: List[str] = []
+    for component in components:
+        if isinstance(component, ReplyComponent):
+            target_id = component.target_message_id.strip()
+            if target_id and target_id not in targets:
+                targets.append(target_id)
+    return targets
+
+
 async def source_images(caller: str) -> Dict[str, List[ImageComponent]]:
     from src.chat.heart_flow.heartflow_manager import heartflow_manager
     from src.maisaka.context.message_id_alias import to_display_message_id
@@ -67,8 +80,62 @@ async def source_images(caller: str) -> Dict[str, List[ImageComponent]]:
             available[message.message_id] = media
             available[to_display_message_id(message.message_id)] = media
         for image in media:
-            available[image.binary_hash] = [image]
+            if image.binary_hash:
+                available[image.binary_hash] = [image]
     return available
+
+
+async def resolve_chat_source_image(caller: str, reference: str) -> List[ImageComponent]:
+    """在当前聊天作用域内从持久化历史回溯图片，覆盖上下文压缩后离开内存历史的消息。"""
+    chat_id = caller.strip()
+    ref = reference.strip()
+    if not chat_id or not ref:
+        return []
+
+    def _lookup_sync() -> List[ImageComponent]:
+        from src.maisaka.context.message_id_alias import to_display_message_id
+        from src.maisaka.visual.chat_history_refresher import collect_image_components
+        from src.services import message_service
+
+        def _images_from_session_message(msg: SessionMessage, *, follow_reply: bool = True) -> List[ImageComponent]:
+            comps = msg.raw_message.components
+            found = collect_image_components(comps)
+            if found or not follow_reply:
+                return found
+            own_id = msg.message_id.strip()
+            for reply_id in _extract_reply_target_ids(comps):
+                if reply_id == own_id:
+                    continue
+                quoted = message_service.get_message_by_id(reply_id, chat_id=chat_id)
+                if quoted is not None:
+                    quoted_imgs = _images_from_session_message(quoted, follow_reply=False)
+                    if quoted_imgs:
+                        return quoted_imgs
+            return []
+
+        direct = message_service.get_message_by_id(ref, chat_id=chat_id)
+        if direct is not None:
+            return _images_from_session_message(direct, follow_reply=True)
+
+        recent_msgs = message_service.get_messages_by_time_in_chat(
+            chat_id,
+            0.0,
+            time.time(),
+            limit=MAX_IMAGE_FALLBACK_SCAN_MESSAGES,
+            limit_mode="latest",
+        )
+        for msg in reversed(recent_msgs):
+            msg_id = msg.message_id.strip()
+            if msg_id and to_display_message_id(msg_id) == ref:
+                imgs = _images_from_session_message(msg, follow_reply=True)
+                if imgs:
+                    return imgs
+            for img in _images_from_session_message(msg, follow_reply=False):
+                if img.binary_hash and img.binary_hash == ref:
+                    return [img]
+        return []
+
+    return await asyncio.to_thread(_lookup_sync)
 
 
 async def tell(
