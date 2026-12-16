@@ -29,7 +29,7 @@ from src.common.network_security import validate_public_url
 from src.common.prompt_i18n import load_prompt
 from src.common.runtime_loop import run_on_main_loop
 from src.config.config import MODEL_CONFIG_PATH
-from src.config.model_configs import APIProvider, ModelInfo, TaskConfig
+from src.config.model_configs import APIProvider, ModelInfo, OpenAICompatibleAuthType, TaskConfig
 from src.config.shared_models import read_effective_config
 from src.llm_models.exceptions import LLMRequestError, RespNotOkException
 from src.llm_models.model_client import (
@@ -278,29 +278,48 @@ async def _test_configured_model(
     )
     start_time = time.time()
     try:
-        client = await asyncio.to_thread(client_registry.get_client_class_instance, provider, force_new=True)
-        async with aclosing(client):
-            orchestrator = _SingleModelTestOrchestrator(model, client, replyer_test=replyer_test)
-            if model.model_type != "llm":
-                return await _test_embedding_model(orchestrator, model_name, test_kind, start_time)
-            context_factory = (
+        if not is_client_type_loaded(provider.client_type):
+            await asyncio.to_thread(ensure_client_type_loaded, provider.client_type)
+        registration = client_registry.client_registry.get(provider.client_type)
+        is_plugin_provider = registration is not None and not registration.builtin
+        context_factory = (
+            (
                 await asyncio.to_thread(_build_replyer_test_context_factory)
                 if replyer_test
                 else _build_model_test_context_factory(visual_enabled)
             )
-            result = await orchestrator.generate_response_with_context_async(
-                context_factory=context_factory,
-                max_tokens=512,
-                tools=None if replyer_test else _build_model_test_tools(),
-            )
-        latency_ms = round((time.time() - start_time) * 1000, 2)
-        return _build_model_test_response(
-            model_name=model_name,
-            visual_tested=visual_enabled,
-            latency_ms=latency_ms,
-            result=result,
-            test_kind=test_kind,
+            if model.model_type == "llm"
+            else None
         )
+
+        async def execute_test() -> ModelTestResponse:
+            client = (
+                client_registry.get_client_class_instance(provider, force_new=True)
+                if is_plugin_provider
+                else await asyncio.to_thread(client_registry.get_client_class_instance, provider, force_new=True)
+            )
+            async with aclosing(client):
+                orchestrator = _SingleModelTestOrchestrator(model, client, replyer_test=replyer_test)
+                if model.model_type != "llm":
+                    return await _test_embedding_model(orchestrator, model_name, test_kind, start_time)
+                assert context_factory is not None
+                result = await orchestrator.generate_response_with_context_async(
+                    context_factory=context_factory,
+                    max_tokens=512,
+                    tools=None if replyer_test else _build_model_test_tools(),
+                )
+            latency_ms = round((time.time() - start_time) * 1000, 2)
+            return _build_model_test_response(
+                model_name=model_name,
+                visual_tested=visual_enabled,
+                latency_ms=latency_ms,
+                result=result,
+                test_kind=test_kind,
+            )
+
+        if is_plugin_provider:
+            return await run_on_main_loop(execute_test())
+        return await execute_test()
     except HTTPException:
         raise
     except Exception as e:
@@ -729,10 +748,12 @@ async def get_models_by_url(
 
 
 async def _test_provider_connection(
-    base_url: str,
-    api_key: Optional[str],
-    client_type: str,
-):
+    base_url: str = "",
+    api_key: Optional[str] = None,
+    client_type: str = "openai",
+    *,
+    provider: Optional[APIProvider] = None,
+) -> Dict[str, Any]:
     """
     测试提供商连接状态
 
@@ -746,18 +767,28 @@ async def _test_provider_connection(
     - latency_ms: 响应延迟（毫秒）
     - error: 错误信息（如果有）
     """
-    import time
-
-    base_url = _normalize_url(base_url)
-    if not base_url:
+    raw_base_url = provider.base_url if provider is not None else base_url
+    normalized_base_url = _normalize_url(raw_base_url)
+    if not normalized_base_url:
         raise HTTPException(status_code=400, detail="base_url 不能为空")
 
     try:
-        base_url = validate_public_url(base_url, require_public_network=False)
+        validated_base_url = validate_public_url(normalized_base_url, require_public_network=False)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    result = {
+    resolved_provider = (
+        provider.model_copy(update={"base_url": validated_base_url})
+        if provider is not None
+        else APIProvider(
+            name="webui-connection-test",
+            base_url=validated_base_url,
+            api_key=api_key or "",
+            client_type=client_type,
+        )
+    )
+
+    result: Dict[str, Any] = {
         "network_ok": False,
         "api_key_valid": None,
         "latency_ms": None,
@@ -765,50 +796,42 @@ async def _test_provider_connection(
         "http_status": None,
     }
 
-    # 第一步：测试网络连通性
-    try:
-        start_time = time.time()
-        # 复用共享 SSLContext，避免连接测试新建客户端时重新加载整套 CA 证书（实测约 5s/次）
-        async with httpx.AsyncClient(
-            verify=await get_shared_ssl_context_async(), timeout=10.0, follow_redirects=False
-        ) as client:
+    # 复用共享 SSLContext 与单一连接客户端，避免重复加载 CA 证书及重复建连
+    async with httpx.AsyncClient(
+        verify=await get_shared_ssl_context_async(),
+        timeout=httpx.Timeout(15.0, connect=10.0),
+        follow_redirects=False,
+    ) as client:
+        # 第一步：测试网络连通性
+        try:
+            start_time = time.time()
             # 尝试 GET 请求 base_url（不需要 API Key）
-            response = await client.get(base_url)
+            response = await client.get(resolved_provider.base_url)
             latency = (time.time() - start_time) * 1000
 
             result["network_ok"] = True
             result["latency_ms"] = round(latency, 2)
             result["http_status"] = response.status_code
 
-    except httpx.ConnectError as e:
-        result["error"] = f"连接失败：无法连接到服务器 ({str(e)})"
-        return result
-    except httpx.TimeoutException:
-        result["error"] = "连接超时：服务器响应时间过长"
-        return result
-    except httpx.RequestError as e:
-        result["error"] = f"请求错误：{str(e)}"
-        return result
-    except Exception as e:
-        result["error"] = f"未知错误：{str(e)}"
-        return result
+        except httpx.ConnectError as e:
+            result["error"] = f"连接失败：无法连接到服务器 ({str(e)})"
+            return result
+        except httpx.TimeoutException:
+            result["error"] = "连接超时：服务器响应时间过长"
+            return result
+        except httpx.RequestError as e:
+            result["error"] = f"请求错误：{str(e)}"
+            return result
+        except Exception as e:
+            result["error"] = f"未知错误：{str(e)}"
+            return result
 
-    # 第二步：如果提供了 API Key，验证其有效性
-    if api_key:
-        try:
-            start_time = time.time()
-            # 复用共享 SSLContext，避免校验 API Key 新建客户端时重新加载整套 CA 证书（实测约 5s/次）
-            async with httpx.AsyncClient(
-                verify=await get_shared_ssl_context_async(), timeout=15.0, follow_redirects=False
-            ) as client:
-                client_cls = await client_registry.resolve_client_class_async(client_type)
-                provider = APIProvider(
-                    name="webui-connection-test",
-                    base_url=base_url,
-                    api_key=api_key,
-                    client_type=client_type,
-                )
-                request_spec = client_cls.build_model_list_request(provider, "/models")
+        # 第二步：如果提供了 API Key，按已保存配置透传鉴权方式、自定义头与查询参数验证有效性
+        if resolved_provider.api_key.strip() and resolved_provider.auth_type != OpenAICompatibleAuthType.NONE.value:
+            try:
+                client_cls = await client_registry.resolve_client_class_async(resolved_provider.client_type)
+                endpoint = resolved_provider.model_list_endpoint.strip() or "/models"
+                request_spec = client_cls.build_model_list_request(resolved_provider, endpoint)
                 headers = {"Content-Type": "application/json", **request_spec.headers}
                 response = await client.get(
                     request_spec.url,
@@ -825,10 +848,10 @@ async def _test_provider_connection(
                     # 其他状态码，可能是端点不支持，但 Key 可能是有效的
                     result["api_key_valid"] = None
 
-        except Exception as e:
-            # API Key 验证失败不影响网络连通性结果
-            logger.warning(f"API Key 验证失败: {e}")
-            result["api_key_valid"] = None
+            except Exception as e:
+                # API Key 验证失败不影响网络连通性结果
+                logger.warning(f"API Key 验证失败: {e}")
+                result["api_key_valid"] = None
 
     return result
 
@@ -841,16 +864,18 @@ async def test_provider_connection_by_name(
     通过提供商名称测试连接（从配置文件读取信息）
     """
     config = await _read_model_config()
-    provider = _get_provider_config(config, provider_name)
-    base_url = provider.get("base_url", "")
-    api_key = provider.get("api_key", "")
-    client_type = provider.get("client_type", "openai")
+    provider_config = _get_provider_config(config, provider_name)
+    try:
+        provider = APIProvider.model_validate(provider_config)
+    except ValidationError as exc:
+        detail = "；".join(item["msg"] for item in exc.errors(include_input=False, include_context=False))
+        raise HTTPException(status_code=400, detail=f"API 提供商配置无效：{detail}") from exc
 
-    if not base_url:
+    if not provider.base_url:
         raise HTTPException(status_code=400, detail="提供商配置缺少 base_url")
 
     provider_models = [model for model in config.get("models", []) if model.get("api_provider") == provider_name]
-    dedicated = select_dedicated_replyer_test_model(base_url, provider_models)
+    dedicated = select_dedicated_replyer_test_model(provider.base_url, provider_models)
     if dedicated is not None:
         profile_spec, selected_model = dedicated
         if selected_model is None:
@@ -858,7 +883,7 @@ async def test_provider_connection_by_name(
                 status_code=400,
                 detail=profile_spec.dedicated_connection_test_empty_error or "请先为专用回复服务添加一个回复模型",
             )
-        result = await _test_configured_model(selected_model, provider)
+        result = await _test_configured_model(selected_model, provider_config)
         return {
             "network_ok": result.success,
             "api_key_valid": result.success,
@@ -868,8 +893,4 @@ async def test_provider_connection_by_name(
         }
 
     # 调用测试接口
-    return await _test_provider_connection(
-        base_url=base_url,
-        api_key=api_key if api_key else None,
-        client_type=client_type,
-    )
+    return await _test_provider_connection(provider=provider)

@@ -1,9 +1,11 @@
 """插件配置相关 WebUI 路由。"""
 
+from collections.abc import Collection
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 import asyncio
+import copy
 
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import TypeAdapter
@@ -54,20 +56,118 @@ def _to_builtin_data(obj: Any) -> Any:
     return obj
 
 
-def _merge_plugin_config_patch(base_config: Dict[str, Any], patch_config: Dict[str, Any]) -> Dict[str, Any]:
-    """以现有配置为基线合并本次插件配置改动。
+def _merge_plugin_config_patch(
+    base_config: Dict[str, Any],
+    patch_config: Dict[str, Any],
+    *,
+    replace_paths: Collection[Tuple[str, ...]] = (),
+) -> Dict[str, Any]:
+    """以现有配置为基线合并本次插件配置改动，对动态映射路径同步删键。
 
     Args:
         base_config: 当前完整配置。
         patch_config: 本次提交的局部配置改动。
+        replace_paths: 需整表同步替换的动态映射路径集合。
 
     Returns:
         Dict[str, Any]: 合并后的完整配置。
     """
 
     merged_config = cast(Dict[str, Any], _to_builtin_data(base_config))
-    deep_merge(merged_config, patch_config)
+    replace_set = frozenset(replace_paths)
+    if not replace_set:
+        deep_merge(merged_config, patch_config)
+        return merged_config
+
+    def merge_into(dst: Dict[str, Any], src: Dict[str, Any], current_path: Tuple[str, ...]) -> None:
+        for key, value in src.items():
+            child_path = (*current_path, str(key))
+            if child_path in replace_set:
+                dst[key] = copy.deepcopy(value)
+            elif key in dst and isinstance(dst[key], dict) and isinstance(value, dict):
+                merge_into(dst[key], value, child_path)
+            else:
+                dst[key] = copy.deepcopy(value)
+
+    merge_into(merged_config, patch_config, ())
     return merged_config
+
+
+def _collect_plugin_replace_paths(
+    runtime_snapshot: InspectPluginConfigResultPayload,
+    virtual_general_fields: List[str],
+) -> Tuple[Tuple[str, ...], ...]:
+    """从插件配置 Schema 收集动态字典映射字段在 config.toml 中的路径。"""
+
+    sections = runtime_snapshot.config_schema.get("sections")
+    if not isinstance(sections, dict):
+        return ()
+
+    virtual_general_set = set(virtual_general_fields)
+    paths: List[Tuple[str, ...]] = []
+    for section_key, section_schema in sections.items():
+        if not isinstance(section_schema, dict):
+            continue
+        fields = section_schema.get("fields")
+        if not isinstance(fields, dict):
+            continue
+        section_name = str(section_schema.get("name") or section_key)
+        is_virtual_general = bool(virtual_general_set) and section_name == _SDK_VIRTUAL_GENERAL_SECTION_NAME
+        section_prefix = () if is_virtual_general else tuple(part for part in section_name.split(".") if part)
+        for field_key, field_schema in fields.items():
+            if not isinstance(field_schema, dict):
+                continue
+            field_name = str(field_schema.get("name") or field_key)
+            if field_schema.get("type") not in {"object", "dict"}:
+                continue
+            if is_virtual_general and field_name == _PLUGIN_RESERVED_SECTION_NAME:
+                continue
+            paths.append((*section_prefix, field_name))
+    return tuple(dict.fromkeys(paths))
+
+
+async def _set_plugin_enabled_on_disk(
+    plugin_id: str,
+    plugin_path: Path,
+    config_path: Path,
+    *,
+    enabled: Optional[bool] = None,
+    backup: bool = False,
+) -> Tuple[bool, Dict[str, Any]]:
+    """更新磁盘上的 plugin.enabled 开关，不触发冷导入。"""
+
+    def save_enabled() -> Tuple[bool, Dict[str, Any]]:
+        raw_config = _load_plugin_raw_config_from_disk(plugin_id, plugin_path)
+        document = tomlkit.parse(raw_config)
+        plugin_section = document.get(_PLUGIN_RESERVED_SECTION_NAME)
+        if plugin_section is None:
+            document[_PLUGIN_RESERVED_SECTION_NAME] = tomlkit.table()
+        elif not isinstance(plugin_section, dict):
+            raise ValueError("插件配置 plugin 必须为 TOML 表")
+        plugin_config = cast(Any, document[_PLUGIN_RESERVED_SECTION_NAME])
+        current_enabled = _PLUGIN_ENABLED_VALIDATOR.validate_python(plugin_config.get("enabled", True))
+        target_enabled = (not current_enabled) if enabled is None else enabled
+        plugin_config["enabled"] = target_enabled
+        if backup:
+            backup_path = backup_file(config_path, "backup")
+            if backup_path is not None:
+                logger.info(f"已备份配置文件: {backup_path}")
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        save_toml_with_format(document, str(config_path))
+        return target_enabled, cast(Dict[str, Any], _to_builtin_data(document))
+
+    return await asyncio.to_thread(save_enabled)
+
+
+def _build_config_apply_note(runtime_status: str) -> str:
+    """将插件运行时应用状态转换为面向前端的说明文案。"""
+
+    return {
+        "pending_dependencies": "宿主正在准备插件依赖，完成后自动恢复",
+        "config_error": "配置仍有错误，插件业务暂停",
+        "stopped": "运行时尚未启动",
+        "inactive": "插件已禁用，配置已保存",
+    }.get(runtime_status, "配置已同步到插件运行时")
 
 
 def _get_virtual_general_field_names(runtime_snapshot: InspectPluginConfigResultPayload) -> List[str]:
@@ -400,41 +500,90 @@ async def update_plugin_config(
 
     logger.info(f"更新插件配置: {plugin_id}")
 
+    from src.plugin_runtime.integration import get_plugin_runtime_manager
+
     try:
         plugin_path = await asyncio.to_thread(find_plugin_path_by_id, plugin_id)
         if plugin_path is None:
             raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
 
-        config_data = request.config or {}
-        if isinstance(config_data, dict):
-            config_patch = normalize_dotted_keys(config_data)
+        config_path = get_plugin_config_path(plugin_id, plugin_path)
+        replace_paths: Tuple[Tuple[str, ...], ...] = ()
+        config_data: Dict[str, Any] = {}
+
+        if request.config is not None:
+            config_patch = normalize_dotted_keys(request.config)
             runtime_snapshot = await _inspect_plugin_config_via_runtime(plugin_id)
             if runtime_snapshot.config_error:
                 raise HTTPException(status_code=400, detail=runtime_snapshot.config_error)
+            virtual_general_fields = _get_virtual_general_field_names(runtime_snapshot)
             # 表单根级字段需还原回根级，否则会被模型校验丢弃。
-            if _get_virtual_general_field_names(runtime_snapshot):
+            if virtual_general_fields:
                 _unfold_virtual_general_into_root(config_patch)
-            config_data = _merge_plugin_config_patch(dict(runtime_snapshot.normalized_config), config_patch)
-            config_data = await _validate_plugin_config_via_runtime(plugin_id, config_data)
+            if request.enabled is not None:
+                plugin_patch = config_patch.get(_PLUGIN_RESERVED_SECTION_NAME)
+                if plugin_patch is None:
+                    config_patch[_PLUGIN_RESERVED_SECTION_NAME] = {"enabled": request.enabled}
+                elif isinstance(plugin_patch, dict):
+                    plugin_patch["enabled"] = request.enabled
+                else:
+                    raise ValueError("插件配置 plugin 必须为 TOML 表")
+            replace_paths = _collect_plugin_replace_paths(runtime_snapshot, virtual_general_fields)
+            merged_config = _merge_plugin_config_patch(
+                dict(runtime_snapshot.normalized_config),
+                config_patch,
+                replace_paths=replace_paths,
+            )
+            config_data = await _validate_plugin_config_via_runtime(plugin_id, merged_config)
+            if request.enabled is not None:
+                plugin_section = config_data.get(_PLUGIN_RESERVED_SECTION_NAME)
+                if plugin_section is None:
+                    config_data[_PLUGIN_RESERVED_SECTION_NAME] = {"enabled": request.enabled}
+                elif isinstance(plugin_section, dict):
+                    plugin_section["enabled"] = request.enabled
 
-        config_path = get_plugin_config_path(plugin_id, plugin_path)
+        async def write_config() -> None:
+            nonlocal config_data
+            if request.config is not None:
+                def save_structured() -> None:
+                    backup_path = backup_file(config_path, "backup")
+                    if backup_path is not None:
+                        logger.info(f"已备份配置文件: {backup_path}")
+                    config_path.parent.mkdir(parents=True, exist_ok=True)
+                    save_toml_with_format(config_data, str(config_path), replace_paths=replace_paths)
 
-        def save() -> None:
-            backup_path = backup_file(config_path, "backup")
-            if backup_path is not None:
-                logger.info(f"已备份配置文件: {backup_path}")
-            config_path.parent.mkdir(parents=True, exist_ok=True)
-            save_toml_with_format(config_data, str(config_path))
+                await asyncio.to_thread(save_structured)
+                return
 
-        await asyncio.to_thread(save)
-        logger.info(f"已更新插件配置: {plugin_id}")
-        return {"success": True, "message": "配置已保存", "note": "配置更改将自动热更新到对应插件", "config": config_data}
+            # 仅更新 enabled 时直接读写磁盘，避免启用缺包插件前先冷导入其代码。
+            assert request.enabled is not None
+            _, config_data = await _set_plugin_enabled_on_disk(
+                plugin_id,
+                plugin_path,
+                config_path,
+                enabled=request.enabled,
+                backup=True,
+            )
+
+        runtime_status = await run_on_main_loop(
+            get_plugin_runtime_manager().apply_plugin_config(plugin_id, write_config)
+        )
+        logger.info(f"已更新插件配置: {plugin_id}，运行时状态：{runtime_status}")
+        return {
+            "success": True,
+            "message": "配置已保存",
+            "runtime_status": runtime_status,
+            "note": _build_config_apply_note(runtime_status),
+            "config": config_data,
+        }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=f"插件状态同步失败：{exc}") from exc
 
 
 @router.post("/config/{plugin_id}/reset")
-def reset_plugin_config(plugin_id: str) -> Dict[str, Any]:
+async def reset_plugin_config(plugin_id: str) -> Dict[str, Any]:
     """重置插件配置文件。
 
     Args:
@@ -446,17 +595,39 @@ def reset_plugin_config(plugin_id: str) -> Dict[str, Any]:
 
     logger.info(f"重置插件配置: {plugin_id}")
 
-    plugin_path = find_plugin_path_by_id(plugin_id)
+    from src.plugin_runtime.integration import get_plugin_runtime_manager
+
+    plugin_path = await asyncio.to_thread(find_plugin_path_by_id, plugin_id)
     if plugin_path is None:
         raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
 
     config_path = get_plugin_config_path(plugin_id, plugin_path)
-    if not config_path.exists():
+    if not await asyncio.to_thread(config_path.exists):
         return {"success": True, "message": "配置文件不存在，无需重置"}
 
-    backup_path = backup_file(config_path, "reset", move_file=True)
+    backup_path: Optional[Path] = None
+
+    async def reset_config_file() -> None:
+        nonlocal backup_path
+        backup_path = await asyncio.to_thread(backup_file, config_path, "reset", True)
+
+    try:
+        runtime_status = await run_on_main_loop(
+            get_plugin_runtime_manager().apply_plugin_config(plugin_id, reset_config_file)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=f"插件状态同步失败：{exc}") from exc
+
     logger.info(f"已重置插件配置: {plugin_id}，备份: {backup_path}")
-    return {"success": True, "message": "配置已重置，运行时将自动刷新为默认配置", "backup": str(backup_path)}
+    return {
+        "success": True,
+        "message": "配置已重置",
+        "runtime_status": runtime_status,
+        "note": _build_config_apply_note(runtime_status),
+        "backup": str(backup_path) if backup_path is not None else "",
+    }
 
 
 @router.post("/config/{plugin_id}/toggle")
@@ -484,23 +655,7 @@ async def toggle_plugin(plugin_id: str) -> Dict[str, Any]:
                 raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
             config_path = get_plugin_config_path(plugin_id, plugin_path)
             # 开关是宿主保留配置，直接读写磁盘，避免启用缺包插件前先冷导入其代码。
-            raw_config = await asyncio.to_thread(_load_plugin_raw_config_from_disk, plugin_id, plugin_path)
-            config = await asyncio.to_thread(tomlkit.parse, raw_config)
-            plugin_section = config.get("plugin")
-            if plugin_section is None:
-                config["plugin"] = tomlkit.table()
-            elif not isinstance(plugin_section, dict):
-                raise ValueError("插件配置 plugin 必须为 TOML 表")
-            plugin_config = cast(Any, config["plugin"])
-            current_enabled = _PLUGIN_ENABLED_VALIDATOR.validate_python(plugin_config.get("enabled", True))
-            new_enabled = not current_enabled
-            plugin_config["enabled"] = new_enabled
-
-            def save() -> None:
-                config_path.parent.mkdir(parents=True, exist_ok=True)
-                save_toml_with_format(config, str(config_path))
-
-            await asyncio.to_thread(save)
+            new_enabled, _ = await _set_plugin_enabled_on_disk(plugin_id, plugin_path, config_path)
 
         runtime_status = await run_on_main_loop(
             get_plugin_runtime_manager().apply_plugin_config(plugin_id, write_config)

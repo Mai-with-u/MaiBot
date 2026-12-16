@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from fastapi import APIRouter, HTTPException, Request
 from pathlib import Path
 from threading import Lock
-from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import asyncio
 import shutil
@@ -16,11 +16,13 @@ from src.webui.services.git_mirror_service import clone_repository, finish_plugi
 
 from .progress import update_progress
 from .release_install import (
+    _check_tree,
     build_plugin_work_path,
     commit_plugin_candidate,
     install_release,
     read_release_receipt,
     replace_plugin_directory,
+    run_stopped_plugin_update,
     stop_plugin_runtime,
 )
 from .schemas import InstallPluginRequest, UninstallPluginRequest, UpdatePluginRequest
@@ -123,8 +125,6 @@ def _operation_error_message(detail: object) -> str:
 
 async def _install_or_update_plugin(request: InstallPluginRequest | UpdatePluginRequest) -> Dict[str, Any]:
     """同一次解析决定互斥目录与安装版本，登记 ID 和 manifest ID 共用锁。"""
-    from src.plugin_runtime.integration import get_plugin_runtime_manager
-
     plugin_id = validate_plugin_id(request.plugin_id)
     updating = isinstance(request, UpdatePluginRequest)
     operation = "update" if updating else "install"
@@ -155,7 +155,7 @@ async def _install_or_update_plugin(request: InstallPluginRequest | UpdatePlugin
     async with _exclusive_plugin_operation(plugin_id, operation) as (paths, installed):
         try:
             if isinstance(request, UpdatePluginRequest):
-                result = await _update_from_branch(request, installed)
+                result = await _update_from_branch(request, installed, plugin_paths=paths)
                 message = f"成功更新 {result['plugin_name']}: {result['old_version']} → {result['new_version']}"
             else:
                 if installed is not None:
@@ -174,21 +174,15 @@ async def _install_or_update_plugin(request: InstallPluginRequest | UpdatePlugin
                 raise
             raise HTTPException(status_code=500, detail=error) from exc
 
-        async def refresh_and_report() -> Dict[str, Any]:
-            progress_message = message
-            try:
-                await run_on_main_loop(get_plugin_runtime_manager().refresh_plugin_catalog(paths))
-            except Exception as exc:
-                warning = f"插件目录索引刷新失败：{exc}"
-                logger.exception(f"{plugin_id} {warning}")
-                result["warnings"] = [warning]
-                progress_message = f"{message}；{warning}"
+        async def report_success() -> Dict[str, Any]:
+            warnings = result.get("warnings")
+            progress_message = f"{message}；{warnings[0]}" if warnings else message
             await update_progress(
                 stage="success", progress=100, message=progress_message, operation=operation, plugin_id=plugin_id,
             )
             return result
 
-        return await finish_plugin_update(refresh_and_report())
+        return await finish_plugin_update(report_success())
 
 
 def _require_manifest_plugin_id(manifest: Dict[str, Any]) -> str:
@@ -260,27 +254,46 @@ def _install_residue(paths: List[Path]) -> Optional[Path]:
     raise HTTPException(status_code=409, detail="插件目标目录已存在，请先处理现有目录")
 
 
+async def _run_catalog_safe_file_update(
+    manager: Any,
+    plugin_id: str,
+    plugin_paths: List[Path],
+    operation: Callable[[], Awaitable[None]],
+) -> Optional[str]:
+    """在文件更新锁内执行替换；若替换和运行时激活/恢复已成功，目录刷新失败仅记告警。"""
+    operation_completed = False
+
+    async def guarded_operation() -> None:
+        nonlocal operation_completed
+        await operation()
+        operation_completed = True
+
+    try:
+        await run_on_main_loop(manager.run_plugin_file_update(guarded_operation, plugin_paths=plugin_paths))
+    except Exception as exc:
+        if not operation_completed:
+            raise
+        warning = f"插件目录索引刷新失败：{exc}"
+        logger.exception(f"{plugin_id} {warning}")
+        return warning
+    return None
+
+
 async def _clone_branch(
     request: InstallPluginRequest | UpdatePluginRequest,
     target: Path,
     previous: Optional[Path],
     expected_id: str,
-) -> Tuple[Dict[str, Any], Path]:
-    """分支安装和非 Git 更新先校验候选目录，确认身份后再移入原有配置。"""
+    plugin_paths: Optional[List[Path]] = None,
+) -> Tuple[Dict[str, Any], Path, Optional[str]]:
+    """分支安装和非 Git 更新先无锁克隆校验，再停运并在文件锁内原子切换目录。"""
+    from src.plugin_runtime.integration import get_plugin_runtime_manager
+
     updating = isinstance(request, UpdatePluginRequest)
     operation = "update" if updating else "install"
     repo_url, owner, repo = parse_repository_url(request.repository_url)
     candidate = await asyncio.to_thread(build_plugin_work_path, target, ".update_tmp")
-
-    def validate_and_replace() -> Tuple[Dict[str, Any], Path]:
-        manifest = _validate_branch_manifest(candidate, expected_id, installing=not updating)
-        if previous is not None:
-            if not updating and not is_plugin_install_residue(previous):
-                raise HTTPException(status_code=409, detail="下载期间插件目标目录已改变")
-            _restore_known_user_files(previous, candidate)
-        backup = build_plugin_work_path(target, ".update_backups")
-        replace_plugin_directory(candidate, target, previous, backup)
-        return manifest, backup
+    resolved_paths = plugin_paths or [target]
 
     await update_progress(
         stage="loading", progress=15, message=f"准备克隆仓库: {owner}/{repo}",
@@ -296,7 +309,57 @@ async def _clone_branch(
         operation=operation,
         plugin_id=request.plugin_id,
     )
-    return await commit_plugin_candidate(candidate, asyncio.to_thread(validate_and_replace))
+
+    try:
+        manifest = await asyncio.to_thread(_validate_branch_manifest, candidate, expected_id, installing=not updating)
+    except Exception:
+        if await asyncio.to_thread(candidate.exists):
+            await asyncio.to_thread(remove_tree, candidate)
+        raise
+
+    manager = get_plugin_runtime_manager()
+    backup_path: Optional[Path] = None
+
+    def swap_directories() -> Path:
+        if previous is not None:
+            if not updating and not is_plugin_install_residue(previous):
+                raise HTTPException(status_code=409, detail="下载期间插件目标目录已改变")
+            _restore_known_user_files(previous, candidate)
+        backup = build_plugin_work_path(target, ".update_backups")
+        replace_plugin_directory(candidate, target, previous, backup)
+        return backup
+
+    async def replace_and_reload() -> None:
+        nonlocal backup_path
+        if updating and previous is not None:
+            await asyncio.to_thread(_check_tree, previous)
+
+            async def swap_existing() -> None:
+                nonlocal backup_path
+                backup_path = await asyncio.to_thread(swap_directories)
+
+            await run_stopped_plugin_update(
+                expected_id,
+                reason="branch_update",
+                operation=swap_existing,
+                manager=manager,
+            )
+            return
+
+        backup_path = await asyncio.to_thread(swap_directories)
+        try:
+            await manager.activate_installed_plugin(expected_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=f"插件文件已安装，但运行时加载失败：{exc}") from exc
+
+    async def commit_with_runtime() -> Tuple[Dict[str, Any], Path, Optional[str]]:
+        refresh_warning = await _run_catalog_safe_file_update(
+            manager, request.plugin_id, resolved_paths, replace_and_reload,
+        )
+        assert backup_path is not None
+        return manifest, backup_path, refresh_warning
+
+    return await commit_plugin_candidate(candidate, commit_with_runtime())
 
 
 async def _update_non_git_plugin(
@@ -304,10 +367,13 @@ async def _update_non_git_plugin(
     plugin_path: Path,
     old_manifest: Dict[str, Any],
     request: UpdatePluginRequest,
+    plugin_paths: Optional[List[Path]] = None,
 ) -> Dict[str, Any]:
     old_manifest_id = _require_manifest_plugin_id(old_manifest)
-    new_manifest, backup_path = await _clone_branch(request, plugin_path, plugin_path, old_manifest_id)
-    return {
+    new_manifest, backup_path, refresh_warning = await _clone_branch(
+        request, plugin_path, plugin_path, old_manifest_id, plugin_paths=plugin_paths,
+    )
+    result: Dict[str, Any] = {
         "success": True,
         "message": "插件更新成功",
         "plugin_id": plugin_id,
@@ -317,6 +383,9 @@ async def _update_non_git_plugin(
         "update_mode": "reinstall_from_backup",
         "backup_path": str(backup_path),
     }
+    if refresh_warning is not None:
+        result["warnings"] = [refresh_warning]
+    return result
 
 
 @router.post("/install")
@@ -328,8 +397,8 @@ async def _install_from_branch(request: InstallPluginRequest, paths: List[Path])
     plugin_id = request.plugin_id
     target = paths[0]
     previous = await asyncio.to_thread(_install_residue, paths)
-    manifest, _ = await _clone_branch(request, target, previous, plugin_id)
-    return {
+    manifest, _, refresh_warning = await _clone_branch(request, target, previous, plugin_id, plugin_paths=paths)
+    result: Dict[str, Any] = {
         "success": True,
         "message": "插件安装成功",
         "plugin_id": plugin_id,
@@ -337,6 +406,9 @@ async def _install_from_branch(request: InstallPluginRequest, paths: List[Path])
         "version": manifest["version"],
         "path": str(target),
     }
+    if refresh_warning is not None:
+        result["warnings"] = [refresh_warning]
+    return result
 
 
 @router.post("/uninstall")
@@ -422,7 +494,13 @@ async def update_plugin(
                 await task
 
 
-async def _update_from_branch(request: UpdatePluginRequest, plugin_path: Optional[Path]) -> Dict[str, Any]:
+async def _update_from_branch(
+    request: UpdatePluginRequest,
+    plugin_path: Optional[Path],
+    plugin_paths: Optional[List[Path]] = None,
+) -> Dict[str, Any]:
+    from src.plugin_runtime.integration import get_plugin_runtime_manager
+
     plugin_id = request.plugin_id
     if plugin_path is None:
         raise HTTPException(status_code=404, detail="插件未安装")
@@ -436,7 +514,7 @@ async def _update_from_branch(request: UpdatePluginRequest, plugin_path: Optiona
         operation="update", plugin_id=plugin_id,
     )
     if not await asyncio.to_thread((plugin_path / ".git").is_dir):
-        return await _update_non_git_plugin(plugin_id, plugin_path, manifest, request)
+        return await _update_non_git_plugin(plugin_id, plugin_path, manifest, request, plugin_paths=plugin_paths)
 
     await update_progress(
         stage="loading", progress=30, message="正在通过 Git 拉取新版本...", operation="update", plugin_id=plugin_id
@@ -446,19 +524,41 @@ async def _update_from_branch(request: UpdatePluginRequest, plugin_path: Optiona
         urls = manifest.get("urls")
         source_url = urls.get("repository") if isinstance(urls, dict) else None
         source_url = source_url or manifest.get("repository_url")
-    result = await pull_repository(
-        repository_path=plugin_path,
-        branch=request.branch,
-        remote_url=source_url,
-        force=request.force,
-        expected_commit=request.expected_commit,
+
+    runtime_plugin_id = _require_manifest_plugin_id(manifest)
+    resolved_paths = plugin_paths or [plugin_path]
+    manager = get_plugin_runtime_manager()
+    pull_result: Optional[Dict[str, Any]] = None
+
+    async def stop_pull_and_resume() -> None:
+        async def pull_only() -> None:
+            nonlocal pull_result
+            pull_result = await pull_repository(
+                repository_path=plugin_path,
+                branch=request.branch,
+                remote_url=source_url,
+                force=request.force,
+                expected_commit=request.expected_commit,
+            )
+
+        await run_stopped_plugin_update(
+            runtime_plugin_id,
+            reason="branch_update",
+            operation=pull_only,
+            manager=manager,
+            failure_prefix="Git 更新失败",
+        )
+
+    refresh_warning = await finish_plugin_update(
+        _run_catalog_safe_file_update(manager, plugin_id, resolved_paths, stop_pull_and_resume)
     )
+    assert pull_result is not None
 
     # Git 写入前已校验固定提交的插件 ID，版本与名称也取自同一份清单。
-    new_manifest = result["manifest"]
+    new_manifest = pull_result["manifest"]
     new_version = str(new_manifest.get("version", "unknown"))
     logger.info(f"成功更新插件: {plugin_id} {old_version} → {new_version}")
-    return {
+    response_payload: Dict[str, Any] = {
         "success": True,
         "message": "插件更新成功",
         "plugin_id": plugin_id,
@@ -466,8 +566,11 @@ async def _update_from_branch(request: UpdatePluginRequest, plugin_path: Optiona
         "old_version": old_version,
         "new_version": new_version,
         "update_mode": "git_pull",
-        "backup_path": result.get("backup_path"),
+        "backup_path": pull_result.get("backup_path"),
     }
+    if refresh_warning is not None:
+        response_payload["warnings"] = [refresh_warning]
+    return response_payload
 
 
 @router.get("/installed")

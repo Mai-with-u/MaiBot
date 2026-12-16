@@ -3,7 +3,7 @@
 from fastapi import HTTPException
 from packaging.version import Version
 from pathlib import Path
-from typing import Any, Coroutine, Dict, List, Optional, Tuple, TypeVar
+from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Tuple, TypeVar
 from uuid import uuid4
 
 import asyncio
@@ -195,21 +195,21 @@ def replace_existing_code(target: Path, candidate: Path, backup: Path) -> None:
         raise
 
 
-async def stop_plugin_runtime(plugin_id: str, *, reason: str) -> List[str]:
+async def stop_plugin_runtime(plugin_id: str, *, reason: str, manager: Any = None) -> List[str]:
     """在主循环的插件文件锁内停止已加载的插件，由 Runner 决定卸载顺序。"""
     from src.plugin_runtime.integration import get_plugin_runtime_manager
 
-    manager = get_plugin_runtime_manager()
+    runtime_manager = manager if manager is not None else get_plugin_runtime_manager()
     stopped: List[str] = []
-    for supervisor in manager.supervisors:
+    for supervisor in runtime_manager.supervisors:
         loaded = supervisor.get_loaded_plugin_ids()
         if plugin_id not in loaded:
             continue
         targets = {plugin_id}
         if reason == "uninstall":
             # 永久删除时沿用同一 Runner 的反向依赖联动，先停依赖方。
-            dependencies = manager._build_registered_dependency_map()
-            targets = manager._collect_reverse_dependents(targets, {key: dependencies[key] for key in loaded})
+            dependencies = runtime_manager._build_registered_dependency_map()
+            targets = runtime_manager._collect_reverse_dependents(targets, {key: dependencies[key] for key in loaded})
         result = await supervisor.unload_plugins(sorted(targets), reason=reason)
         if not result.success:
             raise HTTPException(status_code=409, detail=f"停止插件失败：{result.failed_plugins}")
@@ -217,17 +217,50 @@ async def stop_plugin_runtime(plugin_id: str, *, reason: str) -> List[str]:
     return stopped
 
 
-async def _resume_runtime(plugin_ids: List[str]) -> None:
+async def _resume_runtime(plugin_ids: List[str], *, reason: str = "release_update", manager: Any = None) -> None:
     if not plugin_ids:
         return
     from src.common.runtime_loop import run_on_main_loop
     from src.plugin_runtime.integration import get_plugin_runtime_manager
 
+    runtime_manager = manager if manager is not None else get_plugin_runtime_manager()
     success = await run_on_main_loop(
-        get_plugin_runtime_manager().reload_plugins_globally(plugin_ids, reason="release_update")
+        runtime_manager.reload_plugins_globally(plugin_ids, reason=reason)
     )
     if not success:
         raise HTTPException(status_code=409, detail="版本文件已替换，但插件重新加载失败，请检查插件运行日志")
+
+
+async def run_stopped_plugin_update(
+    plugin_id: str,
+    *,
+    reason: str,
+    operation: Callable[[], Awaitable[None]],
+    manager: Any = None,
+    failure_prefix: str = "版本替换失败",
+) -> List[str]:
+    """先停运已加载插件并执行更新回调，退出时始终尝试恢复先前停运的插件。"""
+    stopped: List[str] = []
+    failure: Optional[Exception] = None
+    try:
+        stopped = await stop_plugin_runtime(plugin_id, reason=reason, manager=manager)
+        await operation()
+    except Exception as exc:
+        failure = exc
+        raise
+    finally:
+        if stopped:
+            try:
+                await _resume_runtime(stopped, reason=reason, manager=manager)
+            except Exception as resume_error:
+                if failure is not None:
+                    detail = failure.detail if isinstance(failure, HTTPException) else str(failure)
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"{failure_prefix}：{detail}；恢复插件运行也失败：{resume_error}",
+                    ) from failure
+                raise
+    return stopped
 
 
 async def install_release(

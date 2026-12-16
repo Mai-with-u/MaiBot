@@ -1,6 +1,6 @@
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class GitStatusResponse(BaseModel):
@@ -40,6 +40,12 @@ class UpdatePluginRequest(BaseModel):
 class UpdatePluginConfigRequest(BaseModel):
     enabled: Optional[bool] = None
     config: Optional[Dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def ensure_payload_present(self) -> "UpdatePluginConfigRequest":
+        if self.enabled is None and self.config is None:
+            raise ValueError("enabled 和 config 不能同时为空")
+        return self
 
 
 class UpdatePluginRawConfigRequest(BaseModel):
