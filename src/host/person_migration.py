@@ -10,11 +10,15 @@ from pydantic import BaseModel, Field
 import asyncio
 import json
 
+from src.common.logger import get_logger
 from src.services.person_migration_plan import dumps, loads
 from src.services.person_migration_service import _atomic_write, execute, preview
 
 from .maintenance import HostMaintenance
 from .registry import BotRecord
+
+
+logger = get_logger("host.person_migration")
 
 
 class ConfirmRequest(BaseModel):
@@ -78,71 +82,89 @@ def register_person_migration(app: FastAPI, maintenance: HostMaintenance, requir
             raise HTTPException(409, str(exc)) from exc
 
     async def operation(bot_id: str, action: str, request: Any) -> Dict[str, Any]:
-        if maintenance.busy:
-            raise HTTPException(409, "宿主正在执行其他维护操作")
-        async with maintenance._lock:
-            bot = await bot_for(bot_id)
-            if blocker := await supervisor._bot_operation_blocker(bot):
-                raise HTTPException(409, blocker)
-            root = bot.directory
-            state = await asyncio.to_thread(_read, root)
-            if action == "execute" and state.get("kind", "union") != "injection":
-                raise HTTPException(410, "Union 身份迁移已停用，请取消旧预览")
-            if action != "preview" and (not state or state["preview_id"] != request.preview_id or state["status"] != "preview"):
-                raise HTTPException(409, "预览不存在、已执行或已取消，请刷新")
-            if action == "preview":
-                if state.get("status") == "preview" and state.get("kind", "union") != "injection":
-                    raise HTTPException(409, "请先完成或取消旧迁移预览")
-                if (request.source != request.source.strip() or request.target != request.target.strip()
-                        or request.source == request.target):
-                    raise HTTPException(422, "来源和目标须为不同的用户 ID，且不能包含首尾空白")
-                try:
-                    plan = await asyncio.to_thread(preview, root, "qq", request.source, request.target,
-                                                   decisions=request.decisions)
-                    state = {"preview_id": uuid4().hex, "status": "preview", "kind": "injection",
-                             "plan": plan}
+        try:
+            async with maintenance.exclusive_operation():
+                bot = await bot_for(bot_id)
+                if blocker := await supervisor.operation_blocker(bot):
+                    raise HTTPException(409, blocker)
+                root = bot.directory
+                state = await asyncio.to_thread(_read, root)
+                if action == "execute" and state.get("kind", "union") != "injection":
+                    raise HTTPException(410, "Union 身份迁移已停用，请取消旧预览")
+                if action != "preview" and (not state or state["preview_id"] != request.preview_id or state["status"] != "preview"):
+                    raise HTTPException(409, "预览不存在、已执行或已取消，请刷新")
+                if action == "preview":
+                    if state.get("status") == "preview" and state.get("kind", "union") != "injection":
+                        raise HTTPException(409, "请先完成或取消旧迁移预览")
+                    if (request.source != request.source.strip() or request.target != request.target.strip()
+                            or request.source == request.target):
+                        raise HTTPException(422, "来源和目标须为不同的用户 ID，且不能包含首尾空白")
+                    try:
+                        plan = await asyncio.to_thread(preview, root, "qq", request.source, request.target,
+                                                       decisions=request.decisions)
+                        state = {"preview_id": uuid4().hex, "status": "preview", "kind": "injection",
+                                 "plan": plan}
+                        await asyncio.to_thread(_save, root, state)
+                        return _public(state)
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        raise HTTPException(409, str(exc)) from exc
+                if action == "cancel":
+                    state.update(status="cancelled")
+                    state.pop("plan", None)
                     await asyncio.to_thread(_save, root, state)
                     return _public(state)
+                if "plan" not in state or not state["plan"]["ready"]:
+                    raise HTTPException(409, "请先完成预览和冲突选择")
+                def run() -> Dict[str, Any]:
+                    try:
+                        state["record"] = str(execute(state["plan"], expected_root=root))
+                    except ValueError:
+                        identity = state["plan"]["identity"]
+                        state["plan"] = preview(root, identity["platform"], identity["source"], identity["target"])
+                        state["preview_id"] = uuid4().hex
+                        _save(root, state)
+                        raise
+                    state["status"] = "completed"
+                    del state["plan"]
+                    _save(root, state)
+                    return _public(state)
+
+                task = asyncio.create_task(asyncio.to_thread(run))
+                try:
+                    return await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await task
+                    raise
                 except (ValueError, RuntimeError, OSError) as exc:
                     raise HTTPException(409, str(exc)) from exc
-            if action == "cancel":
-                state.update(status="cancelled")
-                state.pop("plan", None)
-                await asyncio.to_thread(_save, root, state)
-                return _public(state)
-            if "plan" not in state or not state["plan"]["ready"]:
-                raise HTTPException(409, "请先完成预览和冲突选择")
-            def run() -> Dict[str, Any]:
-                try:
-                    state["record"] = str(execute(state["plan"], expected_root=root))
-                except ValueError:
-                    identity = state["plan"]["identity"]
-                    state["plan"] = preview(root, identity["platform"], identity["source"], identity["target"])
-                    state["preview_id"] = uuid4().hex
-                    _save(root, state)
-                    raise
-                state["status"] = "completed"
-                del state["plan"]
-                _save(root, state)
-                return _public(state)
-
-            task = asyncio.create_task(asyncio.to_thread(run))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
-            except (ValueError, RuntimeError, OSError) as exc:
-                raise HTTPException(409, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     # 路由任务独立于浏览器连接，客户端离开不会中断数据库事务。
     tasks: Set[asyncio.Task[Dict[str, Any]]] = set()
 
     async def dispatch(bot_id: str, action: str, request: Any) -> Dict[str, Any]:
+        detached = False
         task = asyncio.create_task(operation(bot_id, action, request))
         tasks.add(task)
-        task.add_done_callback(tasks.discard)
-        return await asyncio.shield(task)
+
+        def on_done(finished: asyncio.Task[Dict[str, Any]]) -> None:
+            tasks.discard(finished)
+            if finished.cancelled():
+                return
+            exc = finished.exception()
+            if exc is not None and detached:
+                if isinstance(exc, HTTPException):
+                    logger.warning("后台人物迁移请求失败 (bot_id=%s, action=%s): %s", bot_id, action, exc.detail)
+                else:
+                    logger.exception("后台人物迁移请求异常 (bot_id=%s, action=%s)", bot_id, action, exc_info=exc)
+
+        task.add_done_callback(on_done)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            detached = True
+            raise
 
     @app.post(prefix + "/execute", dependencies=[Depends(require_session)])
     async def execute_route(bot_id: str, request: ConfirmRequest) -> Dict[str, Any]:

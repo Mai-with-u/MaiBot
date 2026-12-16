@@ -34,8 +34,8 @@ def main(root: Path, *, host_only: bool = False) -> int:
     def stop(signum, _frame) -> None:
         nonlocal interrupted
         interrupted = True
-        # Ctrl+C 会由终端同时送达子进程；SIGTERM 需要转发。
-        if signum == signal.SIGTERM and child is not None and child.poll() is None:
+        # Ctrl+C 会由终端同时送达子进程；SIGTERM 仅在 bootstrap 阶段转发，更新阶段必须由 updater 原子收尾。
+        if stage == "bootstrap" and signum == signal.SIGTERM and child is not None and child.poll() is None:
             child.terminate()
 
     signals = [signal.SIGINT, signal.SIGTERM]

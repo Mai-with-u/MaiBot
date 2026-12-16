@@ -5,18 +5,24 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
-from fastapi import Response
+from fastapi import HTTPException, Response
 from fastapi.testclient import TestClient
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+
+from unittest.mock import AsyncMock, Mock
 
 import asyncio
 
 import pytest
 import tomlkit
 
-from src.host.anti_crawler import AntiCrawlerMiddleware
+from src.host.anti_crawler import AntiCrawlerMiddleware, ClientIPResolver
 from src.host.config import HostConfig
 from src.host.layout import Workspace
 from src.host.maintenance import HostMaintenance
+from src.host.proxy import BotProxy
 from src.host.registry import Registry
 from src.chat.message_receive.message import SessionMessage
 from src.host.supervisor import BotSupervisor
@@ -193,3 +199,145 @@ def test_in_flight_sends_rejects_duplicate_and_releases_cancelled_send() -> None
 
     asyncio.run(send_cancelled())
     assert (cancelled_message.message_id, cancel_driver.driver_id) not in cancel_manager._in_flight_sends
+
+
+def test_client_ip_resolver_strips_trusted_proxies_from_right_to_left() -> None:
+    resolver = ClientIPResolver("10.0.0.0/8, 127.0.0.1", trust_xff=True)
+
+    def make_request(client_host: str, headers: list[tuple[bytes, bytes]]) -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/test",
+                "headers": headers,
+                "query_string": b"",
+                "client": (client_host, 12345),
+            }
+        )
+
+    assert resolver.get_client_ip(
+        make_request("10.0.0.1", [(b"x-forwarded-for", b"127.0.0.1, 203.0.113.5, 10.0.0.2")])
+    ) == "203.0.113.5"
+    assert resolver.get_client_ip(
+        make_request(
+            "10.0.0.1",
+            [(b"x-forwarded-for", b"127.0.0.1"), (b"x-forwarded-for", b"203.0.113.9, 10.0.0.2")],
+        )
+    ) == "203.0.113.9"
+    assert resolver.get_client_ip(
+        make_request("10.0.0.1", [(b"x-forwarded-for", b"127.0.0.1, invalid-ip, 10.0.0.2")])
+    ) == "10.0.0.2"
+    assert resolver.get_client_ip(
+        make_request("10.0.0.1", [(b"x-forwarded-for", b"127.0.0.1, invalid-ip"), (b"x-real-ip", b"127.0.0.1")])
+    ) == "10.0.0.1"
+    assert resolver.get_client_ip(
+        make_request("8.8.8.8", [(b"x-forwarded-for", b"127.0.0.1")])
+    ) == "8.8.8.8"
+
+
+def test_anti_crawler_scanner_headers_merged_detection() -> None:
+    async def app(_scope, _receive, _send) -> None:
+        return None
+
+    middleware = AntiCrawlerMiddleware(
+        app,
+        mode="strict",
+        allowed_ips="",
+        get_client_ip=lambda _request: "203.0.113.10",
+        is_authenticated=lambda _request: False,
+    )
+
+    def make_request(headers: list[tuple[bytes, bytes]]) -> Request:
+        return Request({"type": "http", "method": "GET", "path": "/api/test", "headers": headers, "query_string": b""})
+
+    assert middleware._detect_asset_scanner(make_request([(b"x-scan", b"nmap/7.9")])) == (True, "nmap")
+    assert middleware._detect_asset_scanner(make_request([(b"x-scan", b"Shodan/1.0")])) == (True, "shodan")
+    assert middleware._detect_asset_scanner(make_request([(b"x-originating-ip", b"1.2.3.4")])) == (
+        True,
+        "unknown_scanner",
+    )
+    assert middleware._detect_asset_scanner(make_request([(b"x-originating-ip", b"")])) == (False, None)
+
+
+def test_host_app_uses_pure_asgi_with_outermost_cors(tmp_path: Path) -> None:
+    config = HostConfig(webui_enabled=False, anti_crawler_mode="strict", allowed_ips="")
+    workspace = Workspace(tmp_path, Registry(tmp_path), config)
+    supervisor = BotSupervisor(workspace, public_base_url=config.local_base_url())
+    app = create_host_app(supervisor, HostMaintenance(supervisor), None, None, asyncio.Event(), config=config)
+
+    stack = app.build_middleware_stack()
+    layers = []
+    cur = stack
+    while cur is not None:
+        layers.append(type(cur))
+        cur = getattr(cur, "app", None)
+    assert BaseHTTPMiddleware not in layers
+    user_layers = [cls for cls in layers if cls in {CORSMiddleware, AntiCrawlerMiddleware} or cls.__name__ == "_RequestProtectionMiddleware"]
+    assert user_layers[0] is CORSMiddleware
+    assert user_layers[1] is AntiCrawlerMiddleware
+
+    with TestClient(app) as client:
+        preflight = client.options(
+            "/api/host/selection",
+            headers={
+                "Origin": "http://localhost:7999",
+                "Access-Control-Request-Method": "POST",
+                "User-Agent": "sqlmap/1.8",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers["access-control-allow-origin"] == "http://localhost:7999"
+
+        crawler_blocked = client.get(
+            "/api/test",
+            headers={"Origin": "http://localhost:7999", "User-Agent": "sqlmap/1.8"},
+        )
+        assert crawler_blocked.status_code == 403
+        assert crawler_blocked.headers["access-control-allow-origin"] == "http://localhost:7999"
+
+        host_blocked = client.post(
+            "/api/host/selection",
+            headers={"Origin": "http://localhost:7999", "User-Agent": "Mozilla/5.0"},
+        )
+        assert host_blocked.status_code == 403
+        assert host_blocked.headers["access-control-allow-origin"] == "http://localhost:7999"
+
+
+@pytest.mark.asyncio
+async def test_bot_proxy_closes_upstream_on_header_or_ws_accept_failure(tmp_path: Path) -> None:
+    workspace = Workspace(tmp_path, Registry(tmp_path), HostConfig())
+    supervisor = BotSupervisor(workspace, public_base_url="http://localhost")
+    proxy = BotProxy(supervisor, sessions=None)
+    bot_id = "a" * 32
+
+    upstream_http = Mock(status=302, headers={"location": "https://evil.example/steal"})
+    upstream_http.close = Mock()
+    client = SimpleNamespace(request=AsyncMock(return_value=upstream_http))
+    proxy._client = AsyncMock(return_value=client)  # type: ignore[method-assign]
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/test",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await proxy._forward_http(request, bot_id, "api/test")
+    assert exc_info.value.status_code == 502
+    upstream_http.close.assert_called_once_with()
+
+    upstream_ws = SimpleNamespace(close=AsyncMock())
+    ws_client = SimpleNamespace(ws_connect=AsyncMock(return_value=upstream_ws))
+    proxy._client = AsyncMock(return_value=ws_client)  # type: ignore[method-assign]
+    proxy.is_authenticated = Mock(return_value=True)  # type: ignore[method-assign]
+    websocket = SimpleNamespace(
+        scope={"query_string": b""},
+        headers={},
+        accept=AsyncMock(side_effect=RuntimeError("accept failed")),
+    )
+    with pytest.raises(RuntimeError, match="accept failed"):
+        await proxy.websocket(websocket, bot_id, "api/ws")  # type: ignore[arg-type]
+    upstream_ws.close.assert_awaited_once_with()

@@ -9,7 +9,9 @@ from urllib.parse import urlsplit
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.cors import CORSMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import asyncio
 import os
@@ -60,6 +62,47 @@ class UpdateRequest(BaseModel):
     target: str = Field(min_length=1, max_length=100)
 
 
+class _RequestProtectionMiddleware:
+    """纯 ASGI 请求保护与安全响应头中间件，避免 BaseHTTPMiddleware 请求体包装开销。"""
+
+    def __init__(self, app: ASGIApp, *, stopping: asyncio.Event) -> None:
+        self.app = app
+        self._stopping = stopping
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                if path.startswith("/api/"):
+                    # 头像、表情、壁纸和构建产物若已声明缓存则保留；其余接口默认不缓存。
+                    headers.setdefault("Cache-Control", "no-store")
+                headers["Referrer-Policy"] = "no-referrer"
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+            await send(message)
+
+        if path.startswith("/api/"):
+            method = scope.get("method", "GET")
+            if method not in {"GET", "HEAD", "OPTIONS"}:
+                host_operation = path.startswith("/api/host/") and "/proxy/" not in path
+                if host_operation and Headers(scope=scope).get("x-maibot-host") != "1":
+                    response = JSONResponse(status_code=403, content={"detail": "缺少管理请求标识"})
+                    await response(scope, receive, send_with_headers)
+                    return
+            if self._stopping.is_set():
+                response = JSONResponse(status_code=503, content={"detail": "宿主正在关闭"})
+                await response(scope, receive, send_with_headers)
+                return
+
+        await self.app(scope, receive, send_with_headers)
+
+
 def create_host_app(
     supervisor: BotSupervisor, maintenance: HostMaintenance,
     sessions: Optional[HostSessions], credentials: Optional[HostCredentials],
@@ -68,45 +111,29 @@ def create_host_app(
 ) -> FastAPI:
     """WebUI 关闭时只提供文件传输，不影响适配器下载文件。"""
     proxy = BotProxy(supervisor, sessions)
+    supervisor.add_endpoint_release_listener(proxy.close_bot)
     workspace = supervisor.workspace
     get_client_ip = ClientIPResolver(config.trusted_proxies, config.trust_xff).get_client_ip
 
     app = FastAPI(title="MaiBot WebUI", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.bot_proxy = proxy
+    # Starlette 的 add_middleware 采用头插法：后注册的中间件在最外层。
+    app.add_middleware(_RequestProtectionMiddleware, stopping=stopping)
+    app.add_middleware(
+        AntiCrawlerMiddleware, mode=config.anti_crawler_mode, allowed_ips=config.allowed_ips,
+        get_client_ip=get_client_ip,
+        is_authenticated=proxy.is_authenticated,
+    )
     app.add_middleware(
         CORSMiddleware, allow_origins=list(_DEVELOPMENT_ORIGINS), allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "X-MaiBot-Host", "Range", "Accept"],
         expose_headers=["Content-Disposition", "Content-Range"],
     )
-    app.add_middleware(
-        AntiCrawlerMiddleware, mode=config.anti_crawler_mode, allowed_ips=config.allowed_ips,
-        get_client_ip=get_client_ip,
-        is_authenticated=proxy.is_authenticated,
-    )
 
     @app.get("/robots.txt", include_in_schema=False)
     def robots_txt() -> Response:
         return create_robots_txt_response()
-
-    @app.middleware("http")
-    async def protect_requests(request: Request, call_next: Any) -> Response:
-        path = request.url.path
-        if path.startswith("/api/"):
-            if request.method not in {"GET", "HEAD", "OPTIONS"}:
-                host_operation = path.startswith("/api/host/") and "/proxy/" not in path
-                if host_operation and request.headers.get("x-maibot-host") != "1":
-                    return JSONResponse(status_code=403, content={"detail": "缺少管理请求标识"})
-            if stopping.is_set():
-                return JSONResponse(status_code=503, content={"detail": "宿主正在关闭"})
-        response = await call_next(request)
-        if path.startswith("/api/"):
-            # 头像、表情、壁纸和构建产物若已声明缓存则保留；其余接口默认不缓存。
-            response.headers.setdefault("Cache-Control", "no-store")
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        return response
 
     register_maim_gateway(app, supervisor)
     if not config.webui_enabled or sessions is None or credentials is None:

@@ -1,8 +1,11 @@
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, FastAPI
 from fastapi.testclient import TestClient
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import asyncio
 import os
 import pytest
 import zipfile
@@ -258,3 +261,69 @@ def test_host_register_data_transfer_router_skips_cleanup_on_polling(monkeypatch
     deleted = client.delete(f"{base}/jobs/{job_id}")
     assert deleted.status_code == 200 and deleted.json() == {"success": True}
     assert cleanup_calls == after_create + 1
+
+
+@pytest.mark.asyncio
+async def test_interrupted_upload_cleans_partial_zip_job_and_closes_stream(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / "project"
+    transfer_dir = tmp_path / "transfer"
+    for dirname in ("config", "data"):
+        (project_root / dirname).mkdir(parents=True)
+    service = TransferService(project_root, transfer_dir, "1.3.20")
+
+    closed = False
+
+    class FailingUpload:
+        filename = "backup.zip"
+
+        async def read(self, _size: int) -> bytes:
+            return b""
+
+        async def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    async def broken_save(_file, target_path: Path) -> None:
+        target_path.write_bytes(b"partial-zip")
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(service, "_save_upload_file", broken_save)
+    with pytest.raises(asyncio.CancelledError):
+        await service.create_data_import(
+            BackgroundTasks(),
+            file=FailingUpload(),  # type: ignore[arg-type]
+        )
+    assert closed is True
+    assert service._jobs == {}
+    assert list(transfer_dir.iterdir()) == []
+
+
+def test_data_transfer_filters_pending_and_removed_archived_bots(tmp_path: Path, monkeypatch) -> None:
+    from src.host.data_transfer import register_data_transfer
+
+    bot_root = tmp_path / "bots" / ("a" * 32)
+    (bot_root / "config").mkdir(parents=True)
+    (bot_root / "data").mkdir(parents=True)
+    registry = Registry(tmp_path)
+    registry.create()
+    bot = registry.add_bot("demo", bot_root, owned=True, initialization="initialized", bot_id=bot_root.name)
+    workspace = SimpleNamespace(registry=registry, host_directory=tmp_path / "host")
+    maintenance = SimpleNamespace(supervisor=SimpleNamespace(workspace=workspace), transfer_data=AsyncMock())
+    monkeypatch.setattr("src.host.data_transfer.portable_config", lambda *_args: ([], set()))
+
+    app = FastAPI()
+    register_data_transfer(app, maintenance, lambda: None)  # type: ignore[arg-type]
+    client = TestClient(app)
+
+    base = f"/api/host/bots/{bot.bot_id}/proxy/api/webui/data-transfer"
+    assert client.get(f"{base}/exports").status_code == 200
+
+    archive_journal = tmp_path / "host" / "archives" / bot.bot_id / "record.json"
+    archive_journal.parent.mkdir(parents=True)
+    archive_journal.write_text("{}", encoding="utf-8")
+    blocked = client.get(f"{base}/exports")
+    assert blocked.status_code == 409
+
+    registry.remove_bot(bot.bot_id)
+    removed = client.get(f"{base}/exports")
+    assert removed.status_code == 404

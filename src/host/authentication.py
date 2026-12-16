@@ -86,14 +86,16 @@ class HostCredentials:
 
 
 class LoginAttempts:
-    """认证失败限流；不信任浏览器传来的转发 IP。"""
+    """认证失败限流；由可信代理解析器提取客户端真实 IP。"""
 
     def __init__(self) -> None:
         self._failures: Dict[str, Tuple[int, float]] = {}
 
-    def blocked(self, address: str) -> bool:
-        now = time.monotonic()
+    def _prune_expired(self, now: float) -> None:
         self._failures = {key: entry for key, entry in self._failures.items() if entry[1] > now}
+
+    def blocked(self, address: str) -> bool:
+        self._prune_expired(time.monotonic())
         entry = self._failures.get(address)
         return entry is not None and entry[0] >= 5
 
@@ -101,7 +103,9 @@ class LoginAttempts:
         if success:
             self._failures.pop(address, None)
             return
+        now = time.monotonic()
+        self._prune_expired(now)
         if len(self._failures) >= 2048 and address not in self._failures:
             raise ValueError("登录请求过多，请稍后再试")
-        count, deadline = self._failures.get(address, (0, time.monotonic() + 600))
+        count, deadline = self._failures.get(address, (0, now + 600))
         self._failures[address] = (count + 1, deadline)

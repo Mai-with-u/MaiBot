@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 import sqlite3
 import time
 
-from src.host.authentication import HostCredentials
+from src.host.anti_crawler import ClientIPResolver
+from src.host.authentication import HostCredentials, LoginAttempts
 from src.host.sessions import HostSessions
 from src.host.webui_auth import register_host_auth
 
@@ -97,3 +98,37 @@ def test_seven_day_cookie_is_not_renewed_by_auth_check_and_logout_revokes_it(tmp
         response = client.get("/api/webui/auth/check")
         assert not response.json()["authenticated"]
         assert "set-cookie" not in response.headers
+
+
+def test_login_attempts_cannot_be_bypassed_by_spoofed_xff(tmp_path, monkeypatch):
+    credentials = fixed_credentials(tmp_path)
+    sessions = HostSessions(tmp_path, credentials=credentials)
+    resolver = ClientIPResolver("10.0.0.0/8", trust_xff=True)
+    app = FastAPI()
+    register_host_auth(app, sessions, credentials, lambda: None, resolver.get_client_ip)
+
+    with TestClient(app, client=("10.0.0.1", 12345)) as client:
+        for index in range(5):
+            response = client.post(
+                "/api/webui/auth/verify",
+                json={"token": "wrong-token"},
+                headers={"X-Forwarded-For": f"127.0.0.{index + 1}, 203.0.113.42"},
+            )
+            assert response.status_code == 200
+            assert response.json()["valid"] is False
+
+        blocked = client.post(
+            "/api/webui/auth/verify",
+            json={"token": credentials.token},
+            headers={"X-Forwarded-For": "127.0.0.99, 203.0.113.42"},
+        )
+        assert blocked.status_code == 429
+
+    attempts = LoginAttempts()
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    for index in range(2048):
+        attempts.record(f"198.51.100.{index}", False)
+    clock[0] += 601.0
+    attempts.record("192.0.2.1", False)
+    assert len(attempts._failures) == 1

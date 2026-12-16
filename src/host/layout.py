@@ -1,8 +1,9 @@
 """工作区布局：首次启动判定新旧用户，之后以注册表为准。"""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Dict, Iterator, List, Literal, Optional
 from uuid import uuid4
 
 import json
@@ -77,46 +78,65 @@ def moved_target(directory: Path) -> str:
     return ""
 
 
-def open_workspace(root: Path) -> Workspace:
+def list_workspace_bots(root: Path) -> List[BotRecord]:
+    """只读列出工作区中已登记的 Bot，不获取写锁且不自动建库。"""
+    root = root.expanduser().resolve()
+    if target := moved_target(root):
+        raise RuntimeError(f"此目录的 Bot 已移动到宿主工作区，请在新位置启动：{target}")
+    return Registry(root).list_bots()
+
+
+def _open_workspace_under_lease(root: Path) -> Workspace:
+    registry = Registry(root)
+    if not registry.exists():
+        if (root / _BOT_CONFIG).is_file():
+            _adopt_in_place(root, registry)
+        else:
+            _create_fresh(root, registry)
+    from .bot_operations import recover_archives
+
+    workspace = Workspace(root=root, registry=registry, config=load_host_config(root))
+    recover_archives(workspace)
+    from .transfer_storage import recover_import
+
+    webui_migration_error = ""
+    # 已开始归档的目录可能只剩部分文件，保留登记供重试，启动迁移只处理其余实例。
+    bots = [bot for bot in registry.list_bots() if not workspace.archive_pending(bot.bot_id)]
+    for bot in bots:
+        if pending_import_error(bot):
+            with ProcessLease(instance_lock_path(bot.directory)), ProcessLease(workspace.host_directory / "model-config.lock"):
+                recover_import(bot, workspace.host_directory)
+        credentials = root / "host" / "webui.json" if bot.directory == root else None
+        try:
+            migrate_legacy_webui_data(bot.directory, credentials)
+        except (OSError, ValueError):
+            legacy = bot.directory / "data" / "webui.json"
+            logger.exception(f"旧版 WebUI 设置迁移失败，已保留原文件：{legacy}")
+            if credentials is not None and not credentials.exists():
+                webui_migration_error = f"旧版 WebUI 凭据未能迁移，请检查宿主日志：{legacy}"
+    from .workspace_migration import migrate_workspace_config
+
+    migrate_workspace_config(root, bots)
+    return Workspace(
+        root=root, registry=registry, config=load_host_config(root), webui_migration_error=webui_migration_error,
+    )
+
+
+@contextmanager
+def open_workspace_locked(root: Path) -> Iterator[Workspace]:
+    """在持有宿主 run.lock 租约期间打开工作区并执行离线写操作。"""
     root = root.expanduser().resolve()
     if target := moved_target(root):
         raise RuntimeError(f"此目录的 Bot 已移动到宿主工作区，请在新位置启动：{target}")
     (root / "host").mkdir(parents=True, exist_ok=True)
     # 运行中的宿主持有同一租约；恢复与迁移不能触碰它正在写入的文件。
     with ProcessLease(root / "host" / "run.lock"):
-        registry = Registry(root)
-        if not registry.exists():
-            if (root / _BOT_CONFIG).is_file():
-                _adopt_in_place(root, registry)
-            else:
-                _create_fresh(root, registry)
-        from .bot_operations import recover_archives
+        yield _open_workspace_under_lease(root)
 
-        workspace = Workspace(root=root, registry=registry, config=load_host_config(root))
-        recover_archives(workspace)
-        from .transfer_storage import recover_import
 
-        webui_migration_error = ""
-        # 已开始归档的目录可能只剩部分文件，保留登记供重试，启动迁移只处理其余实例。
-        bots = [bot for bot in registry.list_bots() if not workspace.archive_pending(bot.bot_id)]
-        for bot in bots:
-            if pending_import_error(bot):
-                with ProcessLease(instance_lock_path(bot.directory)), ProcessLease(workspace.host_directory / "model-config.lock"):
-                    recover_import(bot, workspace.host_directory)
-            credentials = root / "host" / "webui.json" if bot.directory == root else None
-            try:
-                migrate_legacy_webui_data(bot.directory, credentials)
-            except (OSError, ValueError):
-                legacy = bot.directory / "data" / "webui.json"
-                logger.exception(f"旧版 WebUI 设置迁移失败，已保留原文件：{legacy}")
-                if credentials is not None and not credentials.exists():
-                    webui_migration_error = f"旧版 WebUI 凭据未能迁移，请检查宿主日志：{legacy}"
-        from .workspace_migration import migrate_workspace_config
-
-        migrate_workspace_config(root, bots)
-        return Workspace(
-            root=root, registry=registry, config=load_host_config(root), webui_migration_error=webui_migration_error,
-        )
+def open_workspace(root: Path) -> Workspace:
+    with open_workspace_locked(root) as workspace:
+        return workspace
 
 
 def migrate_legacy_webui_data(directory: Path, credentials: Optional[Path]) -> None:

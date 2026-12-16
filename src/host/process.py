@@ -117,13 +117,8 @@ class ManagedProcess:
         decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True)
         line_start = True
 
-        def forward(final: bool = False) -> int:
-            nonlocal offset, line_start
-            with log_path.open("rb") as handle:
-                handle.seek(offset)
-                chunk = handle.read(65536)
-            offset += len(chunk)
-            text = decoder.decode(chunk, final=final and not chunk)
+        def emit(text: str) -> None:
+            nonlocal line_start
             if prefix and text:
                 parts = []
                 for part in text.splitlines(keepends=True):
@@ -136,23 +131,52 @@ class ManagedProcess:
                     text = text.encode(sys.stdout.encoding, errors="backslashreplace").decode(sys.stdout.encoding)
                 sys.stdout.write(text)
                 sys.stdout.flush()
-            return len(chunk)
+
+        def forward(final: bool = False) -> int:
+            nonlocal offset
+            total_read = 0
+            try:
+                with log_path.open("rb") as handle:
+                    handle.seek(offset)
+                    while True:
+                        chunk = handle.read(65536)
+                        if not chunk:
+                            break
+                        offset += len(chunk)
+                        total_read += len(chunk)
+                        emit(decoder.decode(chunk, final=False))
+                        if not final:
+                            break
+            except FileNotFoundError:
+                if not final:
+                    return 0
+            if final:
+                emit(decoder.decode(b"", final=True))
+            return total_read
 
         signature: Optional[Tuple[int, int]] = None
         while True:
             finished = self.returncode is not None
             current = await asyncio.to_thread(file_signature, log_path)
+            if current is None:
+                if finished:
+                    await asyncio.to_thread(forward, True)
+                    return
+                signature = None
+                await asyncio.sleep(IDLE_POLL_SECONDS)
+                continue
             if signature is not None and current == signature:
                 if finished:
                     await asyncio.to_thread(forward, True)
                     return
                 await asyncio.sleep(IDLE_POLL_SECONDS)
                 continue
-            signature = current
             size = await asyncio.to_thread(forward, finished)
-            if finished and not size:
+            if finished:
                 return
             if not size:
+                # 仅在读到当前 EOF 时提交文件签名，避免 >64KB 输出被误判为空闲而滞留。
+                signature = current
                 await asyncio.sleep(0.1)
 
     @staticmethod
@@ -193,6 +217,12 @@ class ManagedProcess:
     def _record_forced(self, message: str) -> None:
         self.forced = True
         self.stop_error = message if self.stop_error is None else f"{self.stop_error}; {message}"
+
+    def _request_stop(self) -> None:
+        with self._tree_lock:
+            if self._tree_closed:
+                return
+            request_process_stop(self._process)
 
     def _terminate_tree(self) -> None:
         with self._tree_lock:
@@ -259,7 +289,7 @@ class ManagedProcess:
         async with self._stop_lock:
             if self.returncode is None:
                 try:
-                    await asyncio.to_thread(request_process_stop, self._process)
+                    await asyncio.to_thread(self._request_stop)
                 except (BrokenPipeError, OSError) as exc:
                     if self.returncode is None:
                         self._record_forced(f"停止控制管道不可用: {exc}")

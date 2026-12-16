@@ -6,6 +6,7 @@ from typing import Tuple
 from unittest.mock import AsyncMock, Mock
 
 import json
+import os
 import pytest
 import zipfile
 
@@ -229,3 +230,39 @@ async def test_pending_import_blocks_person_migration(host) -> None:
         response = await client.post(url, json={"preview_id": "a" * 32})
     assert response.status_code == 409, response.text
     assert "未完成的数据导入" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_import_archive_uses_os_replace_and_cleans_staging_dirs(
+    host, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, bot, service, _ = host
+    replace_calls = []
+    original_replace = os.replace
+
+    def spy_replace(src, dst):
+        replace_calls.append((Path(src), Path(dst)))
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(transfer_storage.os, "replace", spy_replace)
+    assert await _import(service, ("a",)) == "completed"
+
+    data_import_root = bot.directory / "temp" / "data-import"
+    work_dirs = [path for path in data_import_root.iterdir() if path.is_dir()]
+    assert len(work_dirs) == 1
+    work = work_dirs[0]
+    assert not (work / "incoming").exists()
+    assert not (work / "catalog-merge").exists()
+    assert not (work / "prepared").exists()
+    assert (work / "backup-manifest.json").is_file()
+    assert any(src.parent.name == "data" and dst.parent.name == "prepared" for src, dst in replace_calls)
+
+    bad_job = service._new_job("import")
+    bad_archive = service._TRANSFER_TEMP_DIR / f"{bad_job.job_id}-upload.zip"
+    (bot.directory / "data" / "dir_conflict").mkdir()
+    with zipfile.ZipFile(bad_archive, "w") as output:
+        output.writestr("manifest.json", json.dumps({"format": "maibot-data-archive", "format_version": 1}))
+        output.writestr("data/dir_conflict", b"file-into-dir")
+    await service._execute(service._run_import_job, bad_job.job_id, bad_archive, {"data"})
+    assert bad_job.status == "failed"
+    assert [path for path in data_import_root.iterdir() if path.is_dir()] == [work]

@@ -1,15 +1,22 @@
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Tuple
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
+import subprocess
+import sys
+
 import pytest
 
 from src.common.runtime_context import RESTART_EXIT_CODE
-from src.host.config import HostConfig
+from src.host import control as host_control
+from src.host.config import HostConfig, save_host_config
 from src.host.layout import Workspace
 from src.host.maintenance import HostMaintenance
 from src.host.process import ManagedProcess
+from src.host.proxy import BotProxy
 from src.host.registry import BotRecord, Registry
 from src.host.supervisor import BotShutdownError, BotSupervisor, _Runtime
 
@@ -147,3 +154,162 @@ async def test_cancelled_maintenance_only_resumes_cleanly_stopped_bots(host, mon
     assert await supervisor._resume_task == []
     assert not supervisor._maintenance
     assert first.status == "failed" and second.status == "running"
+
+
+@pytest.mark.asyncio
+async def test_managed_process_request_stop_skips_closed_tree_without_value_error() -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    managed = ManagedProcess(process, None)
+    try:
+        assert process.stdin is not None
+        process.stdin.close()
+        managed._cleanup_tree()
+        managed._request_stop()
+        assert await asyncio.wait_for(managed.wait(), timeout=5) is not None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_relay_console_flushes_over_64kb_and_handles_missing_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log_path = tmp_path / "worker.log"
+    payload = ("A" * 70_000) + "\n" + ("B" * 30_000) + "\n"
+    log_path.write_bytes(payload.encode("utf-8"))
+    captured = StringIO()
+    monkeypatch.setattr(sys, "stdout", captured)
+
+    fake_proc = SimpleNamespace(returncode=None, pid=999, poll=lambda: fake_proc.returncode)
+    managed = object.__new__(ManagedProcess)
+    managed._process = fake_proc  # type: ignore[assignment]
+
+    async def stop_later() -> None:
+        await asyncio.sleep(0.15)
+        fake_proc.returncode = 0
+
+    stopper = asyncio.create_task(stop_later())
+    await asyncio.wait_for(managed._relay_console(log_path, 0, "[b] "), timeout=3)
+    await stopper
+    output = captured.getvalue()
+    assert output.count("[b] ") == 2
+    assert "A" * 70_000 in output
+    assert "B" * 30_000 in output
+
+    missing_proc = SimpleNamespace(returncode=0, pid=1000, poll=lambda: 0)
+    missing_managed = object.__new__(ManagedProcess)
+    missing_managed._process = missing_proc  # type: ignore[assignment]
+    await asyncio.wait_for(missing_managed._relay_console(tmp_path / "missing.log", 0, "[m] "), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_supervisor_releases_proxy_sessions_on_stop_crash_and_archive(host, monkeypatch: pytest.MonkeyPatch) -> None:
+    supervisor, bot = host
+    proxy = BotProxy(supervisor, sessions=None)
+    supervisor.add_endpoint_release_listener(proxy.close_bot)
+    fake_session = SimpleNamespace(closed=False, close=AsyncMock())
+    proxy._clients[(bot.bot_id, "ep-1")] = fake_session  # type: ignore[assignment]
+
+    runtime = await supervisor._runtime(bot.bot_id)
+    runtime.process = _process(0)
+    runtime.endpoint = "ep-1"
+    monkeypatch.setattr("src.host.supervisor.release_endpoint", Mock())
+    await supervisor.stop(bot.bot_id)
+    fake_session.close.assert_awaited_once_with()
+    assert not proxy._clients
+
+    fake_session_2 = SimpleNamespace(closed=False, close=AsyncMock())
+    proxy._clients[(bot.bot_id, "ep-2")] = fake_session_2  # type: ignore[assignment]
+    runtime.process = _process(1)
+    runtime.endpoint = "ep-2"
+    runtime.status = "running"
+    await supervisor._watch(runtime, runtime.process)
+    fake_session_2.close.assert_awaited_once_with()
+
+    fake_session_3 = SimpleNamespace(closed=False, close=AsyncMock())
+    proxy._clients[(bot.bot_id, "ep-3")] = fake_session_3  # type: ignore[assignment]
+    monkeypatch.setattr("src.host.bot_operations.archive_bot", lambda *_args: {"archived": True})
+    await supervisor.manage(bot.bot_id, "archive")
+    fake_session_3.close.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_run_host_begins_closing_before_maintenance_finish_and_awaits_starter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    save_host_config(tmp_path, HostConfig(webui_enabled=False, anti_crawler_mode="false"))
+    registry = Registry(tmp_path)
+    registry.create()
+    bot = registry.add_bot("starter-bot", tmp_path / "bot", owned=False, initialization="initialized")
+    registry.set_desired_state(bot.bot_id, "running")
+    workspace = Workspace(tmp_path, registry, HostConfig(webui_enabled=False, anti_crawler_mode="false"))
+
+    starter_started = asyncio.Event()
+    starter_cancelled_and_cleaned = False
+    closing_seen_in_finish = None
+
+    async def fake_start_desired(self, *, exclude=None):
+        nonlocal starter_cancelled_and_cleaned
+        starter_started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            starter_cancelled_and_cleaned = True
+            raise
+        return []
+
+    class FakeWebUI:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.management = False
+            self.credentials = None
+            self.task = None
+
+        async def start(self) -> None:
+            self.task = asyncio.create_task(asyncio.sleep(10))
+
+        async def close(self) -> None:
+            if self.task is not None and not self.task.done():
+                self.task.cancel()
+                await asyncio.gather(self.task, return_exceptions=True)
+
+    class FakeServer:
+        async def start(self, _handler) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    observed_controls = []
+    original_init = host_control.HostControl.__init__
+
+    def capture_control(self, supervisor) -> None:
+        original_init(self, supervisor)
+        observed_controls.append(self)
+
+        async def fake_finish() -> None:
+            nonlocal closing_seen_in_finish
+            closing_seen_in_finish = supervisor._closing
+            assert starter_cancelled_and_cleaned is True
+
+        self.maintenance.finish = fake_finish  # type: ignore[method-assign]
+
+    monkeypatch.setattr(BotSupervisor, "start_desired", fake_start_desired)
+    monkeypatch.setattr(host_control, "HostWebUI", FakeWebUI)
+    monkeypatch.setattr(host_control, "create_transport_server", lambda _ep: FakeServer())
+    monkeypatch.setattr(host_control, "allocate_endpoint", lambda _name: "fake-endpoint")
+    monkeypatch.setattr(host_control.HostControl, "__init__", capture_control)
+
+    async def trigger_stop() -> None:
+        await starter_started.wait()
+        observed_controls[0].stopping.set()
+
+    stop_trigger = asyncio.create_task(trigger_stop())
+    assert await host_control.run_host(workspace, upgrade_confirmed=set(), host_only=False) is False
+    await stop_trigger
+    assert closing_seen_in_finish is True
+    assert starter_cancelled_and_cleaned is True

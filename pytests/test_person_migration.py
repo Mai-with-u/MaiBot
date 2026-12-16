@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -263,12 +264,17 @@ async def test_host_manual_preview_cancel_execute_and_duplicate(instance: Path) 
     runtime = SimpleNamespace(lock=asyncio.Lock())
     supervisor = SimpleNamespace(
         workspace=SimpleNamespace(registry=SimpleNamespace(get_bot=lambda _: SimpleNamespace(directory=instance))),
-        _bot_operation_blocker=AsyncMock(return_value=None),
+        operation_blocker=AsyncMock(return_value=None),
         status=AsyncMock(return_value={"desired_state": "running"}),
         stop=AsyncMock(return_value={"status": "stopped"}), start=AsyncMock(),
         _runtime=AsyncMock(return_value=runtime),
     )
-    maintenance = SimpleNamespace(supervisor=supervisor, busy=False, _lock=asyncio.Lock())
+
+    @asynccontextmanager
+    async def exclusive_operation():
+        yield
+
+    maintenance = SimpleNamespace(supervisor=supervisor, busy=False, exclusive_operation=exclusive_operation)
     app = FastAPI()
 
     async def authenticated() -> None:
@@ -352,13 +358,21 @@ async def test_online_execute_rechecks_affected_data(instance: Path, change: str
         conn.execute("INSERT INTO unrelated VALUES (1, 'before')")
     supervisor = SimpleNamespace(
         workspace=SimpleNamespace(registry=SimpleNamespace(get_bot=lambda _: SimpleNamespace(directory=instance))),
-        _bot_operation_blocker=AsyncMock(return_value=None),
+        operation_blocker=AsyncMock(return_value=None),
         status=AsyncMock(return_value={"desired_state": "running"}),
         stop=AsyncMock(return_value={"status": "stopped"}), start=AsyncMock(),
         _runtime=AsyncMock(return_value=SimpleNamespace(lock=asyncio.Lock())),
     )
+
+    @asynccontextmanager
+    async def exclusive_operation():
+        yield
+
     app = FastAPI()
-    maintenance = cast(HostMaintenance, SimpleNamespace(supervisor=supervisor, busy=False, _lock=asyncio.Lock()))
+    maintenance = cast(
+        HostMaintenance,
+        SimpleNamespace(supervisor=supervisor, busy=False, exclusive_operation=exclusive_operation),
+    )
     register_person_migration(app, maintenance, lambda: None)
     url = "/api/host/bots/bot/proxy/api/webui/person-migrations/user-injection"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -490,3 +504,59 @@ def test_current_memory_moves_without_rewriting_history(instance: Path) -> None:
         assert conn.execute("SELECT COUNT(*) FROM fact_claims WHERE scope_id=?", (target,)).fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM person_profile_snapshots WHERE person_id=?", (target,)).fetchone()[0] == 1
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+@pytest.mark.asyncio
+async def test_detached_person_migration_task_retrieves_background_exception(instance: Path) -> None:
+    from fastapi import FastAPI
+
+    from src.host.person_migration import register_person_migration
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def exclusive_operation():
+        started.set()
+        await release.wait()
+        raise RuntimeError("background migration failure")
+        yield
+
+    supervisor = SimpleNamespace(
+        workspace=SimpleNamespace(registry=SimpleNamespace(get_bot=lambda _: SimpleNamespace(directory=instance))),
+        operation_blocker=AsyncMock(return_value=None),
+    )
+    maintenance = cast(HostMaintenance, SimpleNamespace(supervisor=supervisor, busy=False, exclusive_operation=exclusive_operation))
+    app = FastAPI()
+    register_person_migration(app, maintenance, lambda: None)
+
+    route = next(item for item in app.routes if getattr(item, "path", "").endswith("/preview"))
+    unretrieved: List[BaseException] = []
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+
+    def capture_unhandled(curr_loop: asyncio.AbstractEventLoop, context: Dict[str, Any]) -> None:
+        if "exception" in context:
+            unretrieved.append(context["exception"])
+        if previous_handler is not None:
+            previous_handler(curr_loop, context)
+
+    loop.set_exception_handler(capture_unhandled)
+    try:
+        endpoint = route.endpoint
+        request = SimpleNamespace(source="old", target="new", decisions={})
+        call = asyncio.create_task(endpoint("bot", request))
+        await started.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        release.set()
+        await asyncio.sleep(0.05)
+        import gc
+
+        gc.collect()
+        await asyncio.sleep(0.01)
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+    assert unretrieved == []

@@ -1,7 +1,7 @@
 """宿主运行主流程与本机控制通道；CLI 经进程间通道联系活着的宿主，从不按 PID 结束进程。"""
 
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 from uuid import uuid4
 
 import asyncio
@@ -112,6 +112,8 @@ async def run_host(workspace: Workspace, *, upgrade_confirmed: set[str], host_on
         loop = asyncio.get_running_loop()
         previous_handlers: Dict[int, Any] = {}
         console_task: Optional[asyncio.Task[None]] = None
+        starter: Optional[asyncio.Task[Any]] = None
+        stop_task: Optional[asyncio.Task[bool]] = None
         try:
             await server.start(control.handle)
             await webui.start()
@@ -133,7 +135,7 @@ async def run_host(workspace: Workspace, *, upgrade_confirmed: set[str], host_on
                 console_task = asyncio.create_task(HostConsole(supervisor, control.stopping).run())
             stop_task = asyncio.create_task(control.stopping.wait())
             assert webui.task is not None
-            pending = {stop_task, webui.task}
+            pending: Set[asyncio.Task[Any]] = {stop_task, webui.task}
             if console_task is not None:
                 pending.add(console_task)
             if starter is not None:
@@ -143,9 +145,11 @@ async def run_host(workspace: Workspace, *, upgrade_confirmed: set[str], host_on
                 if starter is not None and starter in done:
                     for failure in starter.result():
                         print(f"Bot 启动失败 {failure}", file=sys.stderr, flush=True)
+                    starter = None
                 if console_task is not None and console_task in done:
                     # EOF / exit() 只关闭终端；异常不能成为无人读取的后台任务错误。
                     await console_task
+                    console_task = None
                 if stop_task in done or webui.task in done:
                     break
             if webui.task in done:
@@ -153,9 +157,13 @@ async def run_host(workspace: Workspace, *, upgrade_confirmed: set[str], host_on
                 raise RuntimeError("宿主 WebUI 意外退出")
         finally:
             control.stopping.set()
-            if console_task is not None:
-                console_task.cancel()
-                await asyncio.gather(console_task, return_exceptions=True)
+            supervisor.begin_closing()
+            tasks_to_stop = [task for task in (console_task, starter, stop_task) if task is not None]
+            for task in tasks_to_stop:
+                if not task.done():
+                    task.cancel()
+            if tasks_to_stop:
+                await asyncio.gather(*tasks_to_stop, return_exceptions=True)
             await asyncio.to_thread(descriptor_path.unlink, missing_ok=True)
             await server.stop()
             await control.maintenance.finish()

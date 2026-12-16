@@ -1,14 +1,23 @@
 """在新解释器中验证安装版入口的实例目录初始化顺序。"""
 
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import List
 
+import argparse
+import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
 
 import pytest
+
+from src.common.process_lease import ProcessLease
+from src.host.config import HostConfig, save_host_config
+from src.host.registry import Registry
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -104,3 +113,104 @@ def test_launcher_supplies_directory_to_start_update_and_restart(
     assert launcher.main(tmp_path, host_only=host_only) == 0
     assert stages == ["bootstrap", "updater", "bootstrap"]
     assert os.environ.get("MAIBOT_INSTANCE_DIR") == previous_directory
+
+
+def test_host_list_is_readonly_and_create_bot_holds_process_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from src.host import cli, layout
+
+    uninitialized = tmp_path / "empty"
+    uninitialized.mkdir()
+    parser = argparse.ArgumentParser()
+    MockError = type("ParserExit", (Exception,), {})
+
+    def raise_parser_error(message: str) -> None:
+        raise MockError(message)
+
+    monkeypatch.setattr(parser, "error", raise_parser_error)
+    with pytest.raises(MockError):
+        cli.run_host_command(argparse.Namespace(directory=uninitialized, host_command="list"), parser)
+    assert not (uninitialized / "host").exists()
+
+    workspace_root = tmp_path / "workspace"
+    (workspace_root / "host").mkdir(parents=True)
+    save_host_config(workspace_root, HostConfig())
+    registry = Registry(workspace_root)
+    registry.create()
+    bot_dir = workspace_root / "bots" / "demo"
+    (bot_dir / "config").mkdir(parents=True)
+    (bot_dir / "config" / "bot_config.toml").write_text("[inner]\n", encoding="utf-8")
+    (bot_dir / "config" / "model_config.toml").write_text("[inner]\n", encoding="utf-8")
+    bot = registry.add_bot("Demo", bot_dir, owned=True, initialization="initialized")
+
+    with ProcessLease(workspace_root / "host" / "run.lock"):
+        assert cli.run_host_command(argparse.Namespace(directory=workspace_root, host_command="list"), parser) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert [item["bot_id"] for item in payload] == [bot.bot_id]
+
+        with pytest.raises(MockError, match="租约"):
+            cli.run_host_command(
+                argparse.Namespace(directory=workspace_root, host_command="create-bot", name="Blocked"),
+                parser,
+            )
+
+    def assert_lease_held_during_create(workspace, name):
+        with pytest.raises(RuntimeError, match="租约"):
+            ProcessLease(workspace.root / "host" / "run.lock").__enter__()
+        return bot
+
+    monkeypatch.setattr(layout, "create_bot", assert_lease_held_during_create)
+    assert cli.run_host_command(
+        argparse.Namespace(directory=workspace_root, host_command="create-bot", name="Created"),
+        parser,
+    ) == 0
+
+
+def test_launcher_does_not_terminate_updater_on_sigterm_and_updater_shields_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.host import launcher, updater
+
+    terminated: List[str] = []
+
+    class FakeChild:
+        def __init__(self, stage: str, code: int) -> None:
+            self.stage = stage
+            self.code = code
+
+        def poll(self):
+            return None
+
+        def terminate(self) -> None:
+            terminated.append(self.stage)
+
+        def wait(self) -> int:
+            if self.stage == "updater":
+                handler = signal.getsignal(signal.SIGTERM)
+                assert callable(handler)
+                handler(signal.SIGTERM, None)
+            return self.code
+
+    def fake_popen(cmd, **_kwargs):
+        if "src.host.bootstrap" in cmd:
+            return FakeChild("bootstrap", launcher.UPDATE_REQUESTED)
+        return FakeChild("updater", 0)
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
+    assert launcher.main(tmp_path) == 130
+    assert terminated == []
+
+    def fake_apply_update(_logger, _root):
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        handler(signal.SIGTERM, None)
+        return SimpleNamespace(rollback_error="", success=True, stage="done", rolled_back=False, error="")
+
+    monkeypatch.setattr("src.common.self_update.apply_pending_update", fake_apply_update)
+    monkeypatch.setattr(updater, "ensure_other_instances_stopped", lambda *_args: None)
+    (tmp_path / "locks").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(updater, "update_environment", lambda: SimpleNamespace(locks=tmp_path / "locks"))
+    monkeypatch.setattr(updater, "register_host_instance", lambda _root: nullcontext())
+    (tmp_path / "host").mkdir(parents=True, exist_ok=True)
+    assert updater.main(tmp_path) == 130

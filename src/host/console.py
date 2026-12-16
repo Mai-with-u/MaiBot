@@ -31,6 +31,7 @@ class HostConsole:
         self.bot_id: Optional[str] = None
         self.bot_name = "未选择 Bot"
         self._commands: List[str] = []
+        self._target_selected = asyncio.Event()
 
     @staticmethod
     def _input_enabled(bot: Dict[str, Any]) -> bool:
@@ -70,6 +71,7 @@ class HostConsole:
     def _set_target(self, bot: Dict[str, Any]) -> None:
         self.bot_id, self.bot_name = bot["bot_id"], bot["name"]
         self._commands = []
+        self._target_selected.set()
         print(f"终端目标：{self.bot_name}（{self.bot_id}）", flush=True)
 
     async def handle(self, text: str) -> bool:
@@ -94,6 +96,29 @@ class HostConsole:
     async def _select_default(self, enabled: List[Dict[str, Any]], session: PromptSession[str]) -> None:
         """启动与终端并行运行，等待唯一可用的运行实例，不覆盖手动选择。"""
         enabled_ids = {bot["bot_id"] for bot in enabled}
+        if isinstance(self.supervisor, BotSupervisor):
+            version = self.supervisor.state_version()
+            while self.bot_id is None and not self.stopping.is_set():
+                running = self.supervisor.running_snapshots()
+                if len(running) == 1 and running[0]["bot_id"] in enabled_ids and self.bot_id is None:
+                    self._set_target(running[0])
+                    session.app.invalidate()
+                    return
+                stop_wait = asyncio.create_task(self.stopping.wait())
+                target_wait = asyncio.create_task(self._target_selected.wait())
+                change_wait = asyncio.create_task(self.supervisor.wait_state_changed(version))
+                waiters = {stop_wait, target_wait, change_wait}
+                try:
+                    done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for task in waiters:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*waiters, return_exceptions=True)
+                if change_wait in done and not change_wait.cancelled():
+                    version = change_wait.result()
+            return
+
         while self.bot_id is None and not self.stopping.is_set():
             running = [bot for bot in await self.supervisor.statuses() if bot["status"] == "running"]
             if len(running) == 1 and running[0]["bot_id"] in enabled_ids and self.bot_id is None:

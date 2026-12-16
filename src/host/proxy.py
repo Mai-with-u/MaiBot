@@ -6,6 +6,7 @@ from urllib.parse import quote, urljoin, urlsplit
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, WSMsgType
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 from yarl import URL
 
 import asyncio
@@ -81,6 +82,20 @@ def _response_headers(headers: Mapping[str, str], bot_id: str) -> Dict[str, str]
         if resolved.fragment:
             result["Location"] += "#" + resolved.fragment
     return result
+
+
+class _UpstreamStreamingResponse(StreamingResponse):
+    """即使响应流尚未开始迭代或发送阶段提前中断，也确保关闭上游连接。"""
+
+    def __init__(self, content: AsyncIterator[bytes], *, upstream: Any, status_code: int, headers: Mapping[str, str]) -> None:
+        super().__init__(content, status_code=status_code, headers=headers)
+        self._upstream = upstream
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._upstream.close()
 
 
 _POOL_LIMIT = 64
@@ -167,18 +182,25 @@ class BotProxy:
             upstream = await client.request(
                 request.method, target, headers=_request_headers(request.headers), data=body, allow_redirects=False,
             )
-            response_headers = _response_headers(upstream.headers, bot_id)
         except (ClientError, TimeoutError) as exc:
             raise HTTPException(502, "无法连接此 Bot，请检查启动状态和日志") from exc
 
-        async def response_body() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in upstream.content.iter_any():
-                    yield chunk
-            finally:
-                upstream.close()
+        try:
+            response_headers = _response_headers(upstream.headers, bot_id)
 
-        return StreamingResponse(response_body(), status_code=upstream.status, headers=response_headers)
+            async def response_body() -> AsyncIterator[bytes]:
+                try:
+                    async for chunk in upstream.content.iter_any():
+                        yield chunk
+                finally:
+                    upstream.close()
+
+            return _UpstreamStreamingResponse(
+                response_body(), upstream=upstream, status_code=upstream.status, headers=response_headers,
+            )
+        except BaseException:
+            upstream.close()
+            raise
 
     async def websocket(self, websocket: WebSocket, bot_id: str, path: str) -> None:
         try:
@@ -200,7 +222,11 @@ class BotProxy:
             await websocket.accept()
             await websocket.close(code=1013, reason="Bot WebSocket 尚未就绪")
             return
-        await websocket.accept()
+        try:
+            await websocket.accept()
+        except BaseException:
+            await upstream.close()
+            raise
         await self._relay(websocket, upstream)
 
     async def _relay(self, websocket: WebSocket, upstream: Any) -> None:

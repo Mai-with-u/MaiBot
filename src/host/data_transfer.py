@@ -2,7 +2,7 @@
 
 from functools import partial
 from threading import Lock
-from typing import Annotated, Callable, Dict, List
+from typing import Annotated, Any, Callable, Dict, List
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -10,9 +10,16 @@ from fastapi.responses import FileResponse
 from src.common.paths import SOURCE_ROOT
 from src.common.version import read_project_version
 
+from .layout import Workspace
 from .maintenance import HostMaintenance
 from .transfer_service import DataExportRequest, DataTransferJobResponse, TransferService
 from .transfer_storage import import_archive, portable_config
+
+
+def _is_archive_pending(workspace: Any, bot_id: str) -> bool:
+    if isinstance(workspace, Workspace):
+        return workspace.archive_pending(bot_id)
+    return (workspace.host_directory / "archives" / bot_id / "record.json").is_file()
 
 
 def register_data_transfer(app: FastAPI, maintenance: HostMaintenance, require_session: Callable) -> None:
@@ -25,7 +32,14 @@ def register_data_transfer(app: FastAPI, maintenance: HostMaintenance, require_s
         try:
             bot = workspace.registry.get_bot(bot_id)
         except (ValueError, KeyError) as exc:
+            with services_lock:
+                services.pop(bot_id, None)
             raise HTTPException(status_code=404, detail="未找到 Bot") from exc
+
+        if _is_archive_pending(workspace, bot_id):
+            with services_lock:
+                services.pop(bot_id, None)
+            raise HTTPException(status_code=409, detail="Bot 存在未完成的归档，请先重试归档")
 
         created = False
         with services_lock:
@@ -42,6 +56,12 @@ def register_data_transfer(app: FastAPI, maintenance: HostMaintenance, require_s
                 services[bot_id] = service
                 created = True
         if created:
+            active_ids = {
+                item.bot_id for item in workspace.registry.list_bots() if not _is_archive_pending(workspace, item.bot_id)
+            }
+            with services_lock:
+                for stale_id in [cached_id for cached_id in services if cached_id not in active_ids]:
+                    services.pop(stale_id, None)
             service.cleanup_transfer_temp_files()
         return service
 

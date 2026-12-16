@@ -340,15 +340,15 @@ class TransferService:
     def _new_job(self, kind: Literal["export", "import"]) -> _TransferJob:
         self._TRANSFER_TEMP_DIR.mkdir(parents=True, exist_ok=True)
         job = _TransferJob(job_id=uuid.uuid4().hex, kind=kind)
-        self._jobs[job.job_id] = job
+        with self._temp_cleanup_lock:
+            self._jobs[job.job_id] = job
         return job
 
-
     def _get_job_or_404(self, job_id: str, kind: Literal["export", "import"] | None = None) -> _TransferJob:
-        if job_id not in self._jobs and kind == "export":
-            with self._temp_cleanup_lock:
+        with self._temp_cleanup_lock:
+            if job_id not in self._jobs and kind == "export":
                 self._restore_export_history()
-        job = self._jobs.get(job_id)
+            job = self._jobs.get(job_id)
         if job is None or (kind is not None and job.kind != kind):
             raise HTTPException(status_code=404, detail="未找到指定的数据迁移任务")
         return job
@@ -677,31 +677,39 @@ class TransferService:
         import_logs: bool = Form(False),
     ) -> DataTransferJobResponse:
         """上传 MaiBot 数据压缩包并创建导入任务。"""
-        filename = file.filename or ""
-        if not filename.lower().endswith(".zip"):
-            raise HTTPException(status_code=400, detail="请上传 .zip 格式的数据包")
+        try:
+            filename = file.filename or ""
+            if not filename.lower().endswith(".zip"):
+                raise HTTPException(status_code=400, detail="请上传 .zip 格式的数据包")
 
-        enabled_parts = {
-            part
-            for part, enabled in {
-                "config": import_config,
-                "data": import_data,
-                "plugins": import_plugins,
-                "logs": import_logs,
-            }.items()
-            if enabled
-        }
-        if not enabled_parts:
-            raise HTTPException(status_code=400, detail="请至少选择一个导入范围")
+            enabled_parts = {
+                part
+                for part, enabled in {
+                    "config": import_config,
+                    "data": import_data,
+                    "plugins": import_plugins,
+                    "logs": import_logs,
+                }.items()
+                if enabled
+            }
+            if not enabled_parts:
+                raise HTTPException(status_code=400, detail="请至少选择一个导入范围")
 
-        await asyncio.to_thread(self.cleanup_transfer_temp_files)
-        job = self._new_job("import")
-        upload_path = self._TRANSFER_TEMP_DIR / f"{job.job_id}-upload.zip"
-        await self._save_upload_file(file, upload_path)
-        await file.close()
+            await asyncio.to_thread(self.cleanup_transfer_temp_files)
+            job = await asyncio.to_thread(self._new_job, "import")
+            upload_path = self._TRANSFER_TEMP_DIR / f"{job.job_id}-upload.zip"
+            try:
+                await self._save_upload_file(file, upload_path)
+            except BaseException:
+                with self._temp_cleanup_lock:
+                    self._jobs.pop(job.job_id, None)
+                await asyncio.to_thread(upload_path.unlink, missing_ok=True)
+                raise
 
-        background_tasks.add_task(self._execute, self._run_import_job, job.job_id, upload_path, enabled_parts)
-        return job.to_response()
+            background_tasks.add_task(self._execute, self._run_import_job, job.job_id, upload_path, enabled_parts)
+            return job.to_response()
+        finally:
+            await file.close()
 
 
     def delete_data_transfer_job(self, job_id: str) -> dict[str, bool]:

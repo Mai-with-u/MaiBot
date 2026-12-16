@@ -2,6 +2,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock, Mock
 
+import asyncio
+
 import pytest
 
 from src.host.config import HostConfig
@@ -154,6 +156,60 @@ async def test_failure_after_entering_maintenance_is_propagated(host, monkeypatc
     for _ in range(2):
         with pytest.raises(RuntimeError, match="installer failed"):
             await maintenance.prepare_start_dependencies(targets)
+    assert await maintenance.prepare_start_dependencies([bots["healthy"].bot_id]) == {}
     with pytest.raises(RuntimeError, match="installer failed"):
-        await maintenance.prepare_start_dependencies([bots["healthy"].bot_id])
+        await maintenance.prepare_start_dependencies([bots["missing"].bot_id])
     install.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_start_desired_disables_nested_resume_and_serializes_concurrent_calls(host, monkeypatch):
+    maintenance, bots, declarations = host
+    supervisor = maintenance.supervisor
+    declarations["missing"] = [_dependency("extension", None)]
+    for bot in bots.values():
+        supervisor.workspace.registry.set_desired_state(bot.bot_id, "running")
+
+    async def install(_, requirements):
+        declarations["missing"] = [_dependency("extension", "2", satisfied=True)]
+        return True, ""
+
+    monkeypatch.setattr(PluginDependencyPipeline, "resolve_requirements", AsyncMock(return_value=(True, "")))
+    monkeypatch.setattr(PluginDependencyPipeline, "install_requirements", install)
+    leave_calls = []
+    original_leave = supervisor.leave_maintenance
+
+    def spy_leave(*, exclude=None, resume=True):
+        leave_calls.append(resume)
+        return original_leave(exclude=exclude, resume=resume)
+
+    monkeypatch.setattr(supervisor, "leave_maintenance", spy_leave)
+    scan = AsyncMock(wraps=maintenance.analyze_plugin_dependencies)
+    monkeypatch.setattr(maintenance, "analyze_plugin_dependencies", scan)
+
+    started_order = []
+    first_bot_started = asyncio.Event()
+    release_first_bot = asyncio.Event()
+
+    async def spawn(runtime):
+        started_order.append(runtime.bot.bot_id)
+        runtime.status = "running"
+        if len(started_order) == 1:
+            first_bot_started.set()
+            await release_first_bot.wait()
+        runtime.settled.set()
+
+    monkeypatch.setattr(supervisor, "_spawn", spawn)
+
+    first_task = asyncio.create_task(supervisor.start_desired())
+    await first_bot_started.wait()
+    second_task = asyncio.create_task(supervisor.start_desired())
+    await asyncio.sleep(0.05)
+    assert len(started_order) == 1
+    release_first_bot.set()
+
+    assert await first_task == []
+    assert await second_task == []
+    assert leave_calls == [False]
+    assert supervisor._resume_task is None
+    assert scan.await_count >= 1

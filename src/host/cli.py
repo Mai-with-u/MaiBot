@@ -67,21 +67,24 @@ def run_host_command(args: argparse.Namespace, parser: argparse.ArgumentParser) 
                 action = "install_plugin_dependencies" if args.install else "plugin_dependencies"
             print(json.dumps(asyncio.run(control_request(root, action, bot_id)), ensure_ascii=False, indent=2))
             return 0
-        from .layout import create_bot, open_workspace
-
-        workspace = open_workspace(root)
         if args.host_command == "list":
-            print(json.dumps([_record_payload(bot) for bot in workspace.registry.list_bots()], ensure_ascii=False, indent=2))
-        elif args.host_command == "create-bot":
-            print(json.dumps(_record_payload(create_bot(workspace, args.name)), ensure_ascii=False, indent=2))
-        else:
-            from .adopt import adopt, undo
+            from .layout import list_workspace_bots
 
-            if args.undo_bot_id is not None:
-                undo(workspace, args.undo_bot_id)
-                print(f"已撤销 {args.undo_bot_id}")
+            print(json.dumps([_record_payload(bot) for bot in list_workspace_bots(root)], ensure_ascii=False, indent=2))
+            return 0
+        from .layout import create_bot, open_workspace_locked
+
+        with open_workspace_locked(root) as workspace:
+            if args.host_command == "create-bot":
+                print(json.dumps(_record_payload(create_bot(workspace, args.name)), ensure_ascii=False, indent=2))
             else:
-                print(json.dumps(_record_payload(adopt(workspace, args.source, args.mode, args.name)), ensure_ascii=False, indent=2))
+                from .adopt import adopt, undo
+
+                if args.undo_bot_id is not None:
+                    undo(workspace, args.undo_bot_id)
+                    print(f"已撤销 {args.undo_bot_id}")
+                else:
+                    print(json.dumps(_record_payload(adopt(workspace, args.source, args.mode, args.name)), ensure_ascii=False, indent=2))
     except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
     return 0

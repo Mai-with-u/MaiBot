@@ -1,10 +1,11 @@
 """宿主维护：修改所有 Bot 共用的 Python 环境前先停止全部 Bot，完成后按期望状态恢复。"""
 
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
 
 import asyncio
 import json
@@ -65,16 +66,20 @@ class HostMaintenance:
             "blocker_messages": [check.local.get_blocker_message(code) for code in check.blockers],
         }
 
-    async def manage_bot(self, bot_id: str, action: str, name: str = "") -> Dict[str, Any]:
+    @asynccontextmanager
+    async def exclusive_operation(self) -> AsyncIterator[None]:
+        """获取宿主维护独占锁，防止与更新或其他维护操作并发。"""
         if self.busy:
             raise RuntimeError("宿主正在执行其他维护操作")
         async with self._lock:
+            yield
+
+    async def manage_bot(self, bot_id: str, action: str, name: str = "") -> Dict[str, Any]:
+        async with self.exclusive_operation():
             return await self.supervisor.manage(bot_id, action, name)
 
     async def create_bot(self, name: str) -> BotRecord:
-        if self.busy:
-            raise RuntimeError("宿主正在执行其他维护操作")
-        async with self._lock:
+        async with self.exclusive_operation():
             return await asyncio.to_thread(create_workspace_bot, self.supervisor.workspace, name)
 
     async def transfer_data(self, bot_id: str, operation: Any, *args: Any, importing: bool = False) -> None:
@@ -91,7 +96,7 @@ class HostMaintenance:
             # 导出失败或导入已完整回滚时仍按期望恢复，异常停机和未完成的事务保留现场。
             if not shutdown_failed:
                 bot = await asyncio.to_thread(self.supervisor.workspace.registry.get_bot, bot_id)
-                if self.supervisor.should_resume(bot) and not await self.supervisor._bot_operation_blocker(bot):
+                if self.supervisor.should_resume(bot) and not await self.supervisor.operation_blocker(bot):
                     await self.supervisor.start(bot_id)
 
     async def prepare_update(self, target: str) -> Dict[str, Any]:
@@ -146,7 +151,9 @@ class HostMaintenance:
     async def prepare_plugin_dependencies(self) -> Dict[str, Any]:
         return await self.install_plugin_dependencies(automatic=True)
 
-    async def prepare_start_dependencies(self, bot_ids: Sequence[str]) -> Dict[str, str]:
+    async def prepare_start_dependencies(
+        self, bot_ids: Sequence[str], *, resume_after_install: bool = True,
+    ) -> Dict[str, str]:
         """一次检查本轮启动目标；仅需补包或有版本冲突的实例受联合解析结果影响。"""
         async with self._lock:
             if self.update_requested:
@@ -159,7 +166,12 @@ class HostMaintenance:
                 if bot["bot_id"] in targets and not unsatisfied.isdisjoint(bot["requirements"])
             ]
             try:
-                await self._apply_dependency_report(report, automatic=True, allow_install=bool(affected))
+                await self._apply_dependency_report(
+                    report,
+                    automatic=True,
+                    allow_install=bool(affected),
+                    resume_after_install=resume_after_install,
+                )
             except _DependencyPlanError as exc:
                 return {bot_id: str(exc) for bot_id in affected}
             return {}
@@ -195,17 +207,18 @@ class HostMaintenance:
 
     async def _apply_dependency_report(
         self, report: Dict[str, Any], *, automatic: bool, allow_install: bool = True,
+        resume_after_install: bool = True,
     ) -> Dict[str, Any]:
         snapshot = json.dumps((report["bots"], report["all_requirements"]), sort_keys=True)
         pending = report["requirements"] or report["conflicts"]
+        if pending and not allow_install:
+            return {**report, "installed": False}
         if automatic and snapshot == self._failed_dependency_snapshot and pending:
             if self._failed_during_planning:
                 raise _DependencyPlanError(self.dependency_error)
             raise RuntimeError(self.dependency_error)
-        if pending and not allow_install:
-            return {**report, "installed": False}
         try:
-            result = await self._install_plugin_dependencies(report)
+            result = await self._install_plugin_dependencies(report, resume_after_install=resume_after_install)
         except Exception as exc:
             self._failed_dependency_snapshot = snapshot
             self._failed_during_planning = isinstance(exc, _DependencyPlanError)
@@ -216,7 +229,9 @@ class HostMaintenance:
         self.dependency_error = ""
         return result
 
-    async def _install_plugin_dependencies(self, report: Dict[str, Any]) -> Dict[str, Any]:
+    async def _install_plugin_dependencies(
+        self, report: Dict[str, Any], *, resume_after_install: bool = True,
+    ) -> Dict[str, Any]:
         if report["conflicts"]:
             raise _DependencyPlanError("插件依赖与共享环境冲突，未修改环境：\n" + "\n".join(report["conflicts"]))
         if not report["requirements"]:
@@ -233,6 +248,8 @@ class HostMaintenance:
         if not succeeded:
             origins = "\n".join(f"{item['requirement']}: {', '.join(item['plugin_ids'])}" for item in report["all_requirements"])
             raise _DependencyPlanError(f"依赖联合解析失败，Bot 未停止、环境未修改：{error}\n声明来源：\n{origins}")
+        if self.supervisor._closing:
+            raise RuntimeError("宿主正在关闭，已取消插件依赖安装")
         await self.supervisor.enter_maintenance()
         try:
             # 解析期间 Bot 仍可修改插件。停止后重读完整声明，避免按过期快照安装。
@@ -246,5 +263,8 @@ class HostMaintenance:
             if verified["requirements"] or verified["conflicts"]:
                 raise RuntimeError("安装后依赖检查未通过: " + json.dumps(verified, ensure_ascii=False))
         finally:
-            self.supervisor.leave_maintenance()
+            if resume_after_install:
+                self.supervisor.leave_maintenance()
+            else:
+                self.supervisor.leave_maintenance(resume=False)
         return {**report, "installed": True}

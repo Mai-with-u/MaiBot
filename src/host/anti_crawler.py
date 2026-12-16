@@ -93,7 +93,7 @@ ASSET_SCANNER_USER_AGENTS = frozenset({
     "theharvester",
 })
 
-# 资产测绘工具常用的HTTP头标识
+# 资产测绘工具常用的HTTP头标识；值为空集合时仅出现非空值即视为可疑头，同时仍继续匹配扫描器关键词。
 ASSET_SCANNER_HEADERS = {
     # 常见的扫描工具自定义头
     "x-scan": frozenset({"shodan", "censys", "zoomeye", "fofa"}),
@@ -107,17 +107,6 @@ ASSET_SCANNER_HEADERS = {
     # - "x-forwarded-proto" (反向代理标准头)
     # - "x-real-ip" (反向代理标准头，已在 get_client_ip 中使用)
 }
-
-# 仅检查特定HTTP头中的可疑模式（收紧匹配范围）
-# 只检查这些特定头，不检查所有头
-SCANNER_SPECIFIC_HEADERS = frozenset({
-    "x-scan",
-    "x-scanner",
-    "x-probe",
-    "x-originating-ip",
-    "x-remote-ip",
-    "x-remote-addr",
-})
 
 # 静态资源白名单（.json 已移除，避免 API 路径绕过防护）
 _STATIC_EXTENSIONS = frozenset({
@@ -354,66 +343,53 @@ class ClientIPResolver:
         return _match_ip_rules(ip, self.trusted_proxies)
 
     def get_client_ip(self, request: Request) -> str:
-        """
-        获取客户端真实IP地址（带基本验证和代理信任检查）
+        """获取客户端真实 IP 地址（从右向左剥离可信代理，遇非法片段停止继续向左信任）。"""
+        direct_client_ip = self._normalize_ip(request.client.host) if request.client else None
 
-        Args:
-            request: 请求对象
-
-        Returns:
-            客户端IP地址
-        """
-        # 获取直接连接的客户端IP（用于验证代理）
-        direct_client_ip = None
-        if request.client:
-            direct_client_ip = request.client.host
-
-        # 检查是否信任X-Forwarded-For头
         # trust_xff 只表示"启用代理解析能力"，但仍要求直连 IP 在 trusted_proxies 中
-        use_xff = False
-        if self.trust_xff and self.trusted_proxies and direct_client_ip:
-            # 只有在启用 trust_xff 且直连 IP 在信任列表中时，才信任 XFF
-            use_xff = self._is_trusted_proxy(direct_client_ip)
+        use_xff = bool(
+            self.trust_xff and self.trusted_proxies and direct_client_ip and self._is_trusted_proxy(direct_client_ip)
+        )
 
-        # 如果信任代理，优先从 X-Forwarded-For 获取
         if use_xff:
-            forwarded_for = request.headers.get("X-Forwarded-For")
-            if forwarded_for:
-                # X-Forwarded-For 可能包含多个IP，取第一个
-                ip = forwarded_for.split(",")[0].strip()
-                # 基本验证IP格式
-                if self._validate_ip(ip):
-                    return ip
+            forwarded_headers = [header for header in request.headers.getlist("x-forwarded-for") if header.strip()]
+            if forwarded_headers:
+                hops = [part.strip() for header in forwarded_headers for part in header.split(",")]
+                last_trusted_ip: Optional[str] = None
+                for raw_ip in reversed(hops):
+                    normalized_ip = self._normalize_ip(raw_ip)
+                    if normalized_ip is None:
+                        break
+                    if not self._is_trusted_proxy(normalized_ip):
+                        return normalized_ip
+                    last_trusted_ip = normalized_ip
+                if last_trusted_ip is not None:
+                    return last_trusted_ip
+                assert direct_client_ip is not None
+                return direct_client_ip
 
-        # 从 X-Real-IP 获取（如果信任代理）
-        if use_xff:
             real_ip = request.headers.get("X-Real-IP")
             if real_ip:
-                ip = real_ip.strip()
-                if self._validate_ip(ip):
-                    return ip
+                normalized_real_ip = self._normalize_ip(real_ip.strip())
+                if normalized_real_ip is not None:
+                    return normalized_real_ip
 
-        # 使用直接连接的客户端IP
-        if direct_client_ip and self._validate_ip(direct_client_ip):
+        if direct_client_ip is not None:
             return direct_client_ip
 
         return "unknown"
 
-    def _validate_ip(self, ip: str) -> bool:
-        """
-        验证IP地址格式
-
-        Args:
-            ip: IP地址字符串
-
-        Returns:
-            如果格式有效则返回 True
-        """
+    @staticmethod
+    def _normalize_ip(ip: str) -> Optional[str]:
+        """校验并规范化 IP 地址字符串，非法输入返回 None。"""
         try:
-            ipaddress.ip_address(ip)
-            return True
+            return str(ipaddress.ip_address(ip))
         except (ValueError, AttributeError):
-            return False
+            return None
+
+    def _validate_ip(self, ip: str) -> bool:
+        """验证 IP 地址格式是否合法。"""
+        return self._normalize_ip(ip) is not None
 
 
 class AntiCrawlerMiddleware:
@@ -487,23 +463,21 @@ class AntiCrawlerMiddleware:
         suspicious_header = False
         for header_name, header_value in request.headers.items():
             header_name_lower = header_name.lower()
-            if header_name_lower not in ASSET_SCANNER_HEADERS and header_name_lower not in SCANNER_SPECIFIC_HEADERS:
-                continue
-            header_value_lower = (header_value or "").lower()
-
             expected_tools = ASSET_SCANNER_HEADERS.get(header_name_lower)
-            if expected_tools is not None:
-                if expected_tools:
-                    for tool in expected_tools:
-                        if tool in header_value_lower:
-                            return True, tool
-                elif header_value_lower:
-                    suspicious_header = True
+            if expected_tools is None:
+                continue
+            header_value_lower = header_value.lower()
 
-            if header_name_lower in SCANNER_SPECIFIC_HEADERS:
-                for tool in self.scanner_keywords_set:
+            if expected_tools:
+                for tool in expected_tools:
                     if tool in header_value_lower:
                         return True, tool
+            elif header_value_lower:
+                suspicious_header = True
+
+            for tool in self.scanner_keywords_set:
+                if tool in header_value_lower:
+                    return True, tool
 
         if suspicious_header:
             return True, "unknown_scanner"
