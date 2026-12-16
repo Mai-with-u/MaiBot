@@ -1,3 +1,4 @@
+from contextlib import closing
 from datetime import datetime
 from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple
 
@@ -274,32 +275,26 @@ class MetadataFTSMixin:
             meta_row = cur.fetchone()
             indexed_docs = int(meta_row[0]) if meta_row and meta_row[0] is not None else -1
             if indexed_docs == para_count:
-                return True
+                # 旧索引的完成计数来自段落表，曾经只写入首批时该计数也会相等。
+                cur.execute("SELECT COUNT(*) FROM paragraphs_tokenized_fts")
+                if int(cur.fetchone()[0]) == para_count:
+                    return True
 
             cur.execute("DELETE FROM paragraphs_tokenized_fts")
-            cur.execute("""
+            # 用单独的游标保持读取位置，写入批次不能覆盖仍在迭代的 SELECT。
+            with closing(c.execute("""
                 SELECT hash, content
                 FROM paragraphs
                 WHERE is_deleted IS NULL OR is_deleted = 0
-            """)
-            batch: List[Tuple[str, str]] = []
-            batch_size = 1000
-            while True:
-                rows = cur.fetchmany(batch_size)
-                if not rows:
-                    break
-                for row in rows:
-                    batch.append((str(row["hash"]), self._tokenize_paragraph_for_fts(str(row["content"] or ""))))
-                cur.executemany(
-                    "INSERT INTO paragraphs_tokenized_fts(paragraph_hash, tokenized) VALUES (?, ?)",
-                    batch,
-                )
-                batch.clear()
-            if batch:
-                cur.executemany(
-                    "INSERT INTO paragraphs_tokenized_fts(paragraph_hash, tokenized) VALUES (?, ?)",
-                    batch,
-                )
+            """)) as reader:
+                while rows := reader.fetchmany(1000):
+                    cur.executemany(
+                        "INSERT INTO paragraphs_tokenized_fts(paragraph_hash, tokenized) VALUES (?, ?)",
+                        [
+                            (str(row["hash"]), self._tokenize_paragraph_for_fts(str(row["content"] or "")))
+                            for row in rows
+                        ],
+                    )
             self._refresh_paragraph_tokenized_fts_meta(c)
             c.commit()
             elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -373,6 +368,40 @@ class MetadataFTSMixin:
             logger.warning(f"paragraph tokenized FTS delete 失败: {e}")
             return False
 
+    @staticmethod
+    def common_tokenized_doc_count(
+        conn: sqlite3.Connection, match_query: str, allowed_hashes: Collection[str],
+    ) -> int:
+        """只在高频词覆盖大半语料时为小范围检索准备行号。"""
+        row = conn.execute(
+            "SELECT value FROM paragraph_tokenized_fts_meta WHERE key='paragraph_count'"
+        ).fetchone()
+        count = int(row[0]) if row else 0
+        if count < max(32768, 32 * len(allowed_hashes)):
+            return 0
+        # MATCH 只取行号，不读取正文或计算 BM25。稀有词直接走原来的按哈希过滤。
+        common = conn.execute(
+            "SELECT rowid FROM paragraphs_tokenized_fts WHERE paragraphs_tokenized_fts MATCH ? LIMIT 1 OFFSET ?",
+            (match_query, count // 2),
+        ).fetchone()
+        return count if common is not None else 0
+
+    @staticmethod
+    def tokenized_scope_rowids(
+        conn: sqlite3.Connection, allowed_hashes: Collection[str],
+    ) -> Optional[Tuple[int, ...]]:
+        """只返回当前会话的候选行号。重复记录超出候选预算时仍按完整哈希过滤。"""
+        rows = conn.execute(
+            """
+            SELECT rowid FROM paragraphs_tokenized_fts
+            WHERE CAST(paragraph_hash AS TEXT) IN (SELECT value FROM json_each(?))
+            LIMIT ?
+            """,
+            (json.dumps(list(allowed_hashes), ensure_ascii=False), len(allowed_hashes) + 1),
+        )
+        rowids = tuple(row[0] for row in rows)
+        return rowids if len(rowids) <= len(allowed_hashes) else None
+
     def fts_search_tokenized_paragraphs_bm25(
         self,
         match_query: str,
@@ -380,6 +409,7 @@ class MetadataFTSMixin:
         max_doc_len: int = 2000,
         conn: Optional[sqlite3.Connection] = None,
         allowed_hashes: Optional[Collection[str]] = None,
+        scope_rowids: Optional[Sequence[int]] = None,
     ) -> List[Dict[str, Any]]:
         """使用预分词段落 FTS5 shadow index 执行 BM25 检索。"""
         if not match_query.strip():
@@ -387,7 +417,16 @@ class MetadataFTSMixin:
 
         c = self._resolve_conn(conn)
         cur = c.cursor()
-        scope_clause, scope_params = self._allowed_hash_filter("p.hash", allowed_hashes)
+        # 在 FTS 记录上先过滤可见范围，避免为高频词的每个命中回表读取段落。
+        # 与连接条件中 paragraphs.hash 的 TEXT 亲和性一致。
+        scope_clause, scope_params = self._allowed_hash_filter(
+            "CAST(paragraphs_tokenized_fts.paragraph_hash AS TEXT)", allowed_hashes,
+        )
+        if scope_rowids is not None:
+            # 一元 + 让 SQLite 顺序扫描 MATCH 的行号，避免每个可见行都重新计算全库词频。
+            # 先比较整数，命中后再按完整哈希检查权限，排序仍以原索引的 BM25 为准。
+            scope_clause = " AND +paragraphs_tokenized_fts.rowid IN (SELECT value FROM json_each(?))" + scope_clause
+            scope_params.insert(0, json.dumps(scope_rowids))
         try:
             cur.execute(
                 f"""
@@ -395,8 +434,8 @@ class MetadataFTSMixin:
                 FROM paragraphs_tokenized_fts
                 JOIN paragraphs p ON p.hash = paragraphs_tokenized_fts.paragraph_hash
                 WHERE paragraphs_tokenized_fts MATCH ?
-                  AND (p.is_deleted IS NULL OR p.is_deleted = 0)
                   {scope_clause}
+                  AND (p.is_deleted IS NULL OR p.is_deleted = 0)
                 ORDER BY bm25_score ASC
                 LIMIT ?
                 """,
@@ -626,28 +665,26 @@ class MetadataFTSMixin:
                 return True
 
             cur.execute("DELETE FROM paragraph_ngrams")
-            cur.execute("""
-                SELECT hash, content
-                FROM paragraphs
-                WHERE is_deleted IS NULL OR is_deleted = 0
-            """)
-            rows = cur.fetchall()
-
             batch: List[Tuple[str, str]] = []
             batch_size = 2000
             term_count = 0
-            for row in rows:
-                p_hash = str(row["hash"])
-                terms = list(dict.fromkeys(self._char_ngrams(str(row["content"] or ""), n)))
-                term_count += len(terms)
-                for term in terms:
-                    batch.append((term, p_hash))
-                if len(batch) >= batch_size:
-                    cur.executemany(
-                        "INSERT OR IGNORE INTO paragraph_ngrams(term, paragraph_hash) VALUES (?, ?)",
-                        batch,
-                    )
-                    batch.clear()
+            with closing(c.execute("""
+                SELECT hash, content
+                FROM paragraphs
+                WHERE is_deleted IS NULL OR is_deleted = 0
+            """)) as reader:
+                for row in reader:
+                    p_hash = str(row["hash"])
+                    terms = list(dict.fromkeys(self._char_ngrams(str(row["content"] or ""), n)))
+                    term_count += len(terms)
+                    for term in terms:
+                        batch.append((term, p_hash))
+                    if len(batch) >= batch_size:
+                        cur.executemany(
+                            "INSERT OR IGNORE INTO paragraph_ngrams(term, paragraph_hash) VALUES (?, ?)",
+                            batch,
+                        )
+                        batch.clear()
             if batch:
                 cur.executemany(
                     "INSERT OR IGNORE INTO paragraph_ngrams(term, paragraph_hash) VALUES (?, ?)",

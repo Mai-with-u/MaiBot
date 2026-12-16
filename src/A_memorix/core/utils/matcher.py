@@ -5,11 +5,11 @@
 """
 
 from collections import deque
-from typing import Dict, List, Optional, Set, Tuple
+from threading import Lock
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+import os
 
 from src.common.logger import get_logger
-
-import os
 
 try:
     import ahocorasick_rs  # type: ignore
@@ -38,7 +38,20 @@ class AhoCorasick:
         self._native_matcher: Optional[object] = None
         self._native_patterns: List[str] = []
         self._python_built = False
+        self._pending_patterns: List[str] = []
+        self._build_lock = Lock()
         self.native_min_patterns = self._resolve_native_min_patterns(native_min_patterns)
+
+    @classmethod
+    def from_patterns(cls, patterns: Iterable[str], *, native_min_patterns: Optional[int] = None) -> "AhoCorasick":
+        """已知全部模式时优先创建原生匹配器，按插入顺序保留重建 Python 状态所需的引用。"""
+        matcher = cls(native_min_patterns=native_min_patterns)
+        for pattern in patterns:
+            if pattern and pattern not in matcher.patterns:
+                matcher.patterns.add(pattern)
+                matcher._pending_patterns.append(pattern)
+        matcher.build()
+        return matcher
 
     @staticmethod
     def _resolve_native_min_patterns(native_min_patterns: Optional[int]) -> int:
@@ -52,13 +65,22 @@ class AhoCorasick:
                 logger.warning(f"忽略无效的原生匹配阈值: {raw_value}")
         return 3000
 
-    def add_pattern(self, pattern: str):
+    def add_pattern(self, pattern: str) -> None:
         """添加模式"""
         if not pattern:
             return
         self._native_matcher = None
         self._python_built = False
+        self._insert_pending_patterns()
         self.patterns.add(pattern)
+        self._insert_pattern(pattern)
+
+    def _insert_pending_patterns(self) -> None:
+        for pattern in self._pending_patterns:
+            self._insert_pattern(pattern)
+        self._pending_patterns.clear()
+
+    def _insert_pattern(self, pattern: str) -> None:
         state = 0
         for char in pattern:
             if char not in self.next_states[state]:
@@ -80,6 +102,13 @@ class AhoCorasick:
     def _build_python_matcher(self) -> None:
         if self._python_built:
             return
+        # 多个检索线程可能同时遇到原生查询异常，只构造一次状态表。
+        with self._build_lock:
+            if not self._python_built:
+                self._insert_pending_patterns()
+                self._build_failure_links()
+
+    def _build_failure_links(self) -> None:
         queue = deque()
         # 处理第一层
         for _char, state in self.next_states[0].items():
