@@ -188,6 +188,7 @@ default_sample_size = 24
 - `embedding.fallback.probe_interval_seconds` (默认 `180`)
 - `embedding.fallback.allow_metadata_only_write` (默认 `true`)
 - `embedding.paragraph_vector_backfill.enabled` (默认 `true`)
+- `embedding.paragraph_vector_backfill.adaptive_scheduling` 默认关闭。启用后，本地事件循环延迟或向量检索等待锁时，定时回填每轮最多额外等待 5 秒再领取任务。手动回填和模型恢复后的回填立即按原流程执行。
 - `embedding.paragraph_vector_backfill.interval_seconds` (默认 `60`)
 - `embedding.paragraph_vector_backfill.batch_size` (默认 `64`)
 - `embedding.paragraph_vector_backfill.max_retry` (默认 `5`)

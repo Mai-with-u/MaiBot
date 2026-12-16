@@ -130,6 +130,9 @@ class MemoryVectorRuntimeService(KernelServiceBase):
         )
         if not rows:
             return {"success": True, "processed": 0, "done": 0, "failed": 0, "trigger": trigger}
+        if trigger == "loop" and self._cfg("embedding.paragraph_vector_backfill.adaptive_scheduling", False):
+            oldest_age = max(0.0, time.time() - min(row["created_at"] for row in rows))
+            logger.debug(f"自动段落回填领取 {len(rows)} 条，本批最早入队任务已等待 {oldest_age:.1f} 秒")
 
         pending_hashes = [
             str(row.get("paragraph_hash", "") or "").strip()

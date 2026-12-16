@@ -327,6 +327,19 @@
           "hint": "建议与 metadata-only 写入配合使用。",
           "choices": null
         },
+        "adaptive_scheduling": {
+          "name": "adaptive_scheduling",
+          "type": "boolean",
+          "default": false,
+          "description": "本地事件循环延迟或向量检索等锁时，自动回填每轮最多延后 5 秒领取任务。",
+          "label": "繁忙时延后自动回填",
+          "ui_type": "switch",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 5,
+          "choices": null
+        },
         "batch_size": {
           "name": "batch_size",
           "type": "integer",

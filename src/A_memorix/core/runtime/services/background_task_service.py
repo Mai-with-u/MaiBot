@@ -16,6 +16,8 @@ from .base import KernelServiceBase
 logger = get_logger("A_Memorix.SDKMemoryKernel")
 
 RUNTIME_VECTOR_TRAIN_CHECK_INTERVAL_SECONDS = 60.0
+BACKFILL_PRESSURE_WINDOW_SECONDS = 2.0
+BACKFILL_MAX_DEFERRAL_SECONDS = 5.0
 
 
 class MemoryBackgroundTaskService(KernelServiceBase):
@@ -381,13 +383,21 @@ class MemoryBackgroundTaskService(KernelServiceBase):
     async def _paragraph_vector_backfill_loop(self) -> None:
         try:
             while not self._background_stopping:
-                await asyncio.sleep(self._paragraph_vector_backfill_interval_seconds())
+                interval = self._paragraph_vector_backfill_interval_seconds()
+                wake_at = time.monotonic() + interval
+                await self._sleep_background(interval)
                 if self._background_stopping:
                     break
                 if not self._paragraph_vector_backfill_enabled():
                     continue
                 if self._is_embedding_degraded():
                     continue
+                if self._cfg("embedding.paragraph_vector_backfill.adaptive_scheduling", False):
+                    await self._wait_for_backfill_capacity(wake_at)
+                    if self._background_stopping:
+                        break
+                    if not self._paragraph_vector_backfill_enabled() or self._is_embedding_degraded():
+                        continue
                 await self._run_paragraph_backfill_once(
                     limit=self._paragraph_vector_backfill_batch_size(),
                     max_retry=self._paragraph_vector_backfill_max_retry(),
@@ -397,6 +407,23 @@ class MemoryBackgroundTaskService(KernelServiceBase):
             raise
         except Exception as exc:
             logger.warning(f"paragraph_vector_backfill loop 异常: {exc}")
+
+    async def _wait_for_backfill_capacity(self, wake_at: float) -> None:
+        """只在领任务前让出时间。即使检索持续繁忙，每轮也保留一次回填机会。"""
+        now = time.monotonic()
+        deadline = now + BACKFILL_MAX_DEFERRAL_SECONDS
+        while not self._background_stopping:
+            loop_late = now - wake_at >= 0.1
+            search_waited = any(
+                store.has_search_pressure(now, BACKFILL_PRESSURE_WINDOW_SECONDS)
+                for _, store in self._runtime_vector_training_targets()
+            )
+            if not (loop_late or search_waited) or now >= deadline:
+                return
+            delay = min(0.5, deadline - now)
+            wake_at = now + delay
+            await self._sleep_background(delay)
+            now = time.monotonic()
 
     async def _legacy_vector_copy_loop(self) -> None:
         """持续复制可信旧向量；该任务从不调用 embedding。"""

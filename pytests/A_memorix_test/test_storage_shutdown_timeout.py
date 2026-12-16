@@ -196,6 +196,52 @@ async def test_backfill_marks_done_only_after_durable_save(fail_save):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("adaptive", "pressure", "expected_delay"),
+    [(False, "continuous", 0), (True, "none", 0), (True, "late", 0.5),
+     (True, "recent", 2), (True, "continuous", 5), (True, "shutdown", 0.5)],
+)
+async def test_backfill_defers_only_before_claim_and_has_bounded_progress(monkeypatch, adaptive, pressure, expected_delay):
+    now = 100.0
+    sleeps, claims = [], []
+    store = SimpleNamespace(last_slow_search_lock_at=-float("inf"))
+    store.has_search_pressure = lambda at, window: at - store.last_slow_search_lock_at < window
+    monkeypatch.setattr(background_task_service, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def sleep(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+        if len(sleeps) == 1 and pressure == "late":
+            now += 0.2
+        if pressure in {"continuous", "shutdown"} or pressure == "recent" and len(sleeps) == 1:
+            store.last_slow_search_lock_at = now
+        if pressure == "shutdown" and len(sleeps) == 2:
+            kernel._background_stopping = True
+
+    async def claim(**kwargs):
+        claims.append(kwargs)
+        kernel._background_stopping = True
+
+    kernel = SimpleNamespace(
+        _background_stopping=False,
+        _cfg=lambda key, default: adaptive,
+        _paragraph_vector_backfill_enabled=lambda: True,
+        _paragraph_vector_backfill_interval_seconds=lambda: 60,
+        _paragraph_vector_backfill_batch_size=lambda: 64,
+        _paragraph_vector_backfill_max_retry=lambda: 5,
+        _is_embedding_degraded=lambda: False,
+        _dual_vector_pools_enabled=lambda: False,
+        vector_store=store,
+        _sleep_background=sleep,
+        _run_paragraph_backfill_once=claim,
+    )
+    await MemoryBackgroundTaskService(kernel)._paragraph_vector_backfill_loop()
+    assert sleeps[0] == 60 and sum(sleeps[1:]) == expected_delay
+    assert claims == ([] if pressure == "shutdown" else [{"limit": 64, "max_retry": 5, "trigger": "loop"}])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["training", "legacy_copy"])
 async def test_repeated_shutdown_keeps_actual_vector_workers_locked(monkeypatch, operation):
     monkeypatch.setattr(async_work, "TASK_STOP_TIMEOUT_SECONDS", 0.02)

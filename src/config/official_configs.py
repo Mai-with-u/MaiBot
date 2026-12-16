@@ -2064,6 +2064,18 @@ class AMemorixParagraphVectorBackfillConfig(ConfigBase):
     )
     """是否启用回填任务"""
 
+    adaptive_scheduling: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "繁忙时延后自动回填",
+                "en_US": "Defer automatic backfill under load",
+                "ja_JP": "高負荷時に自動バックフィルを遅延",
+            },
+        },
+    )
+    """事件循环延迟或向量检索等锁时，每轮最多额外等待 5 秒再领取任务"""
+
     interval_seconds: int = Field(
         default=60,
         ge=5,
