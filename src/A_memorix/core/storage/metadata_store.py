@@ -6,7 +6,7 @@
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, ContextManager, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, ContextManager, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import json
 import sqlite3
@@ -30,6 +30,7 @@ from .metadata_episode import MetadataEpisodeMixin
 from .metadata_fact import MetadataFactMixin
 from .metadata_feedback import MetadataFeedbackMixin
 from .metadata_fts import MetadataFTSMixin
+from .paragraph_reads import ParagraphReads
 from .metadata_image import MetadataImageMixin
 from .person_verification import PersonVerificationMixin
 from .metadata_identity import MetadataIdentityMixin
@@ -72,19 +73,24 @@ class MetadataStore(
         self,
         data_dir: Optional[Union[str, Path]] = None,
         db_name: str = "metadata.db",
-    ):
+        *,
+        cache_kib: int = 64000,
+    ) -> None:
         """
         初始化元数据存储
 
         Args:
             data_dir: 数据目录
             db_name: 数据库文件名
+            cache_kib: 每个工作线程的 SQLite 页缓存预算，单位为 KiB
         """
         self.data_dir = Path(data_dir) if data_dir else None
         self.db_name = db_name
+        self.cache_kib = cache_kib
         self._connection_manager: Optional[SQLiteConnectionManager] = None
         self._connection_override: Optional[sqlite3.Connection] = None
         self._db_path: Optional[Path] = None
+        self.paragraph_reads: Optional[ParagraphReads] = None
 
         logger.debug(f"元数据存储初始化: db={db_name}")
 
@@ -115,7 +121,8 @@ class MetadataStore(
         if self._connection_manager is not None:
             self._connection_manager.close_all()
         self._connection_override = None
-        self._connection_manager = SQLiteConnectionManager(db_path)
+        self.paragraph_reads = None
+        self._connection_manager = SQLiteConnectionManager(db_path, cache_kib=self.cache_kib)
         self._connection_manager.connection()
 
         logger.debug(f"数据库已连接: {db_path}")
@@ -128,6 +135,10 @@ class MetadataStore(
             self._initialize_tables()
         if enforce_schema:
             self._assert_schema_compatible(db_existed=schema_existed)
+            ParagraphReads.ensure_scope_index(self._resolve_conn())
+            with self.transaction() as conn:
+                self._ensure_query_indexes(conn.cursor())
+                self.paragraph_reads = ParagraphReads(conn)
 
         # 初始化 FTS schema（幂等）
         try:
@@ -137,6 +148,7 @@ class MetadataStore(
 
     def close(self) -> None:
         """关闭数据库连接"""
+        self.paragraph_reads = None
         if self._connection_override is not None:
             self._connection_override.close()
             self._connection_override = None
@@ -157,6 +169,7 @@ class MetadataStore(
     @_conn.setter
     def _conn(self, connection: Optional[sqlite3.Connection]) -> None:
         """保留测试和迁移工具直接注入连接的能力。"""
+        self.paragraph_reads = None
         self._connection_override = connection
 
     def transaction(self, *, immediate: bool = False) -> ContextManager[sqlite3.Connection]:
@@ -216,8 +229,10 @@ class MetadataStore(
         normalized_time = normalize_time_meta(time_meta)
 
         try:
-            with self.transaction(immediate=True):
-                cursor = self._conn.cursor()
+            with self.transaction(immediate=True) as conn:
+                # 其他连接可能刚完成 FTS 建表。在编译带触发器的 INSERT 前同步主库 schema。
+                conn.execute("SELECT 1 FROM main.sqlite_schema LIMIT 1").fetchone()
+                cursor = conn.cursor()
                 cursor.execute(
                     """
                     INSERT INTO paragraphs
@@ -1624,6 +1639,17 @@ class MetadataStore(
         )
         self._conn.commit()
         return cursor.rowcount > 0
+
+    def iter_query(self, sql: str, params: Tuple[Any, ...] = ()) -> Iterator[sqlite3.Row]:
+        """在调用线程按原顺序迭代大结果集，避免同时保留所有行和字典副本。"""
+        connection = self._conn
+        if connection is None:
+            raise RuntimeError("MetadataStore 未连接数据库")
+        cursor = connection.execute(sql, params)
+        try:
+            yield from cursor
+        finally:
+            cursor.close()
 
     def query(
         self,

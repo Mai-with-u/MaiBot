@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set
 
 import json
 import time
@@ -11,6 +11,8 @@ from src.common.logger import get_logger
 from src.A_memorix.core.storage.person_verification import bindings, untracked_summary
 
 from ...retrieval import RetrievalResult, RetrievalScope
+from ...storage.metadata_store import MetadataStore
+from ...storage.paragraph_reads import SCOPE_BUCKET
 from ...utils.feedback_policy import (
     feedback_cfg_episode_query_block_enabled,
     feedback_cfg_paragraph_hard_filter_enabled,
@@ -300,6 +302,8 @@ class MemorySearchHitProcessingService(KernelServiceBase):
         self,
         chat_id: str,
         shared_chat_ids: Sequence[str] = (),
+        *,
+        paragraphs_only: bool = False,
     ) -> Optional[RetrievalScope]:
         allowed_chat_ids = self._resolve_allowed_chat_ids(chat_id, shared_chat_ids)
         if not allowed_chat_ids:
@@ -308,10 +312,44 @@ class MemorySearchHitProcessingService(KernelServiceBase):
         if self.metadata_store is None:
             return RetrievalScope(key=scope_key)
 
+        store = self.metadata_store
+        if isinstance(store, MetadataStore) and store.paragraph_reads is not None:
+            paragraph_ids = store.paragraph_reads.visible_ids(
+                store._resolve_conn(), frozenset(allowed_chat_ids),
+                lambda: self._visible_paragraph_ids(allowed_chat_ids),
+            )
+        else:
+            paragraph_ids = self._visible_paragraph_ids(allowed_chat_ids)
+        if paragraphs_only:
+            return RetrievalScope(key=scope_key, paragraph_ids=paragraph_ids)
+        return self._scope_associations(scope_key, paragraph_ids)
+
+    def _visible_paragraph_ids(self, allowed_chat_ids: Set[str]) -> FrozenSet[str]:
         allowed_chat_ids_json = json.dumps(sorted(allowed_chat_ids), ensure_ascii=False)
         paragraph_ids: set[str] = set()
+        # 单会话下先用原文排除无关 JSON。转义字符串、非文本和可能有全局来源的记录
+        # 仍由下方完整条件检查。数字经 json_tree 转为文本后可能已改变写法。
+        params = (allowed_chat_ids_json,)
+        store = self.metadata_store
+        bucket_filter = ""
+        index_hint = ""
+        if isinstance(store, MetadataStore) and store.paragraph_reads is not None:
+            bucket_filter = f"({SCOPE_BUCKET}) IN (SELECT value FROM allowed_chat_ids UNION ALL SELECT '') AND"
+            index_hint = "INDEXED BY idx_paragraphs_scope_bucket"
+        prefilter = ""
+        if len(allowed_chat_ids) == 1:
+            chat_id = next(iter(allowed_chat_ids))
+            try:
+                float(chat_id)
+            except ValueError:
+                prefilter = """
+                    (typeof(p.metadata) <> 'text' OR instr(p.metadata, char(92))
+                     OR instr(p.metadata, ?) OR instr(lower(p.metadata), 'global')
+                     OR p.metadata LIKE '%web_import:%') AND
+                """
+                params = (allowed_chat_ids_json, chat_id)
         paragraph_rows = self.metadata_store.query(
-            """
+            f"""
             WITH allowed_chat_ids(value) AS (
                 SELECT CAST(value AS TEXT) FROM json_each(?)
             ), paragraph_candidates AS (
@@ -319,56 +357,63 @@ class MemorySearchHitProcessingService(KernelServiceBase):
                     hash,
                     source,
                     metadata,
-                    CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END AS metadata_json
-                FROM paragraphs
-                WHERE is_deleted IS NULL OR is_deleted = 0
+                    CASE WHEN json_valid(metadata) THEN metadata ELSE '{{}}' END AS metadata_json
+                FROM paragraphs {index_hint}
+                WHERE {bucket_filter} (is_deleted IS NULL OR is_deleted = 0)
             )
             SELECT hash, source, metadata
             FROM paragraph_candidates p
-            WHERE LOWER(COALESCE(json_extract(p.metadata_json, '$.scope_type'), '')) = 'global'
-               OR p.source LIKE 'web_import:%'
-               OR COALESCE(json_extract(p.metadata_json, '$.source'), '') LIKE 'web_import:%'
-               OR EXISTS (
-                    SELECT 1
-                    FROM allowed_chat_ids allowed
-                    WHERE p.source = 'chat_summary:' || allowed.value
-               )
-               OR EXISTS (
-                    SELECT 1
-                    FROM json_tree(p.metadata_json) metadata_value
-                    JOIN allowed_chat_ids allowed
-                      ON CAST(metadata_value.value AS TEXT) = allowed.value
-                    WHERE metadata_value.type IN ('text', 'integer', 'real')
-               )
+            WHERE p.source LIKE 'web_import:%'
+               OR p.source IN (SELECT 'chat_summary:' || value FROM allowed_chat_ids)
+               OR ({prefilter} p.metadata_json <> '{{}}' AND (
+                    LOWER(COALESCE(json_extract(p.metadata_json, '$.scope_type'), '')) = 'global'
+                    OR COALESCE(json_extract(p.metadata_json, '$.source'), '') LIKE 'web_import:%'
+                    OR EXISTS (
+                        SELECT 1
+                        FROM json_tree(p.metadata_json) metadata_value
+                        WHERE metadata_value.type IN ('text', 'integer', 'real')
+                          AND CAST(metadata_value.value AS TEXT) IN (SELECT value FROM allowed_chat_ids)
+                    )
+               ))
             """,
-            (allowed_chat_ids_json,),
+            params,
         )
+        summary_sources = {"chat_summary:" + chat_id for chat_id in allowed_chat_ids}
         for paragraph in paragraph_rows:
-            scope_kind, paragraph_chat_ids = self._paragraph_scope_identity(paragraph)
-            if scope_kind == "global" or (scope_kind == "chat" and paragraph_chat_ids & allowed_chat_ids):
-                paragraph_hash = str(paragraph.get("hash", "") or "").strip()
-                if paragraph_hash:
-                    paragraph_ids.add(paragraph_hash)
+            # 无元数据的旧摘要仅由来源决定归属。
+            if paragraph.get("metadata") not in (None, "", "{}") or paragraph.get("source") not in summary_sources:
+                scope_kind, paragraph_chat_ids = self._paragraph_scope_identity(paragraph)
+                if scope_kind != "global" and not (scope_kind == "chat" and paragraph_chat_ids & allowed_chat_ids):
+                    continue
+            paragraph_hash = str(paragraph.get("hash", "") or "").strip()
+            if paragraph_hash:
+                paragraph_ids.add(paragraph_hash)
 
+        return frozenset(paragraph_ids)
+
+    def _scope_associations(self, scope_key: str, paragraph_ids: FrozenSet[str]) -> RetrievalScope:
         relation_ids: set[str] = set()
         entity_ids: set[str] = set()
         episode_ids: set[str] = set()
         if paragraph_ids:
+            paragraph_ids_json = json.dumps(list(paragraph_ids), ensure_ascii=False)
             for row in self.metadata_store.query(
                 """
-                WITH allowed_paragraphs(value) AS (
+                WITH allowed_paragraphs(value) AS MATERIALIZED (
                     SELECT CAST(value AS TEXT) FROM json_each(?)
                 )
-                SELECT r.hash, r.source_paragraph, pr.paragraph_hash
-                FROM relations r
-                LEFT JOIN paragraph_relations pr ON pr.relation_hash = r.hash
+                SELECT r.hash, r.source_paragraph, NULL AS paragraph_hash
+                FROM allowed_paragraphs ap
+                CROSS JOIN relations r ON r.source_paragraph = ap.value
                 WHERE (r.is_inactive IS NULL OR r.is_inactive = 0)
-                  AND (
-                       r.source_paragraph IN (SELECT value FROM allowed_paragraphs)
-                    OR pr.paragraph_hash IN (SELECT value FROM allowed_paragraphs)
-                  )
+                UNION ALL
+                SELECT r.hash, NULL, pr.paragraph_hash
+                FROM allowed_paragraphs ap
+                CROSS JOIN paragraph_relations pr ON pr.paragraph_hash = ap.value
+                CROSS JOIN relations r ON r.hash = pr.relation_hash
+                WHERE r.is_inactive IS NULL OR r.is_inactive = 0
                 """,
-                (json.dumps(sorted(paragraph_ids), ensure_ascii=False),),
+                (paragraph_ids_json,),
             ):
                 if (
                     str(row.get("source_paragraph", "") or "").strip() in paragraph_ids
@@ -380,12 +425,12 @@ class MemorySearchHitProcessingService(KernelServiceBase):
             for row in self.metadata_store.query(
                 """
                 SELECT pe.entity_hash, pe.paragraph_hash
-                FROM paragraph_entities pe
-                JOIN entities e ON e.hash = pe.entity_hash
-                WHERE (e.is_deleted IS NULL OR e.is_deleted = 0)
-                  AND pe.paragraph_hash IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+                FROM json_each(?) ap
+                CROSS JOIN paragraph_entities pe ON pe.paragraph_hash = CAST(ap.value AS TEXT)
+                CROSS JOIN entities e ON e.hash = pe.entity_hash
+                WHERE e.is_deleted IS NULL OR e.is_deleted = 0
                 """,
-                (json.dumps(sorted(paragraph_ids), ensure_ascii=False),),
+                (paragraph_ids_json,),
             ):
                 if str(row.get("paragraph_hash", "") or "").strip() in paragraph_ids:
                     entity_hash = str(row.get("entity_hash", "") or "").strip()
@@ -397,7 +442,7 @@ class MemorySearchHitProcessingService(KernelServiceBase):
                 FROM episode_paragraphs
                 WHERE paragraph_hash IN (SELECT CAST(value AS TEXT) FROM json_each(?))
                 """,
-                (json.dumps(sorted(paragraph_ids), ensure_ascii=False),),
+                (paragraph_ids_json,),
             ):
                 if str(row.get("paragraph_hash", "") or "").strip() in paragraph_ids:
                     episode_id = str(row.get("episode_id", "") or "").strip()
@@ -406,7 +451,7 @@ class MemorySearchHitProcessingService(KernelServiceBase):
 
         return RetrievalScope(
             key=scope_key,
-            paragraph_ids=frozenset(paragraph_ids),
+            paragraph_ids=paragraph_ids,
             relation_ids=frozenset(relation_ids),
             entity_ids=frozenset(entity_ids),
             episode_ids=frozenset(episode_ids),

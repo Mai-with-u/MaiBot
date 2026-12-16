@@ -50,9 +50,12 @@ class ManagedSQLiteConnection(sqlite3.Connection):
 class SQLiteConnectionManager:
     """按线程管理 SQLite 连接，并统一事务提交与回滚边界。"""
 
-    def __init__(self, db_path: Path, *, timeout: float = 30.0) -> None:
+    def __init__(self, db_path: Path, *, timeout: float = 30.0, cache_kib: int = 64000) -> None:
         self.db_path = db_path
         self.timeout = timeout
+        self.cache_kib = int(cache_kib)
+        if self.cache_kib <= 0:
+            raise ValueError("SQLite 连接缓存必须为正数")
         self._connections: Dict[Thread, ManagedSQLiteConnection] = {}
         self._lock = RLock()
         self._closed = False
@@ -79,7 +82,7 @@ class SQLiteConnectionManager:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA synchronous=NORMAL")
-        connection.execute("PRAGMA cache_size=-64000")
+        connection.execute(f"PRAGMA cache_size=-{self.cache_kib}")
         connection.execute("PRAGMA temp_store=MEMORY")
         connection.execute("PRAGMA foreign_keys = ON")
         return connection

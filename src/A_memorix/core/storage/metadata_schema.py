@@ -2473,6 +2473,24 @@ class MetadataSchemaMixin:
         if "event_time_end" in columns:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_paragraphs_event_end ON paragraphs(event_time_end)")
 
+    @staticmethod
+    def _ensure_query_indexes(cursor: sqlite3.Cursor) -> None:
+        """为来源过滤和按最近记录浏览补齐索引，包括已是当前版本的数据库。"""
+        indexes = {
+            "idx_relations_source_paragraph": "relations(source_paragraph)",
+            "idx_paragraphs_normalized_source_created": "paragraphs(TRIM(COALESCE(source, '')), created_at, hash)",
+            "idx_episodes_normalized_source": "episodes(TRIM(COALESCE(source, '')))",
+            "idx_entities_normalized_name": "entities(LOWER(TRIM(name)))",
+            "idx_entities_browse": "entities(appearance_count DESC, created_at DESC)",
+            "idx_paragraphs_browse": "paragraphs(COALESCE(updated_at, created_at, 0) DESC)",
+            "idx_relations_browse": "relations(COALESCE(last_reinforced, created_at, 0) DESC)",
+            "idx_episodes_browse": "episodes(COALESCE(updated_at, event_time_end, created_at, 0) DESC)",
+            "idx_fact_claims_browse": "fact_claims(COALESCE(updated_at, last_confirmed_at, created_at, 0) DESC)",
+            "idx_profile_snapshots_updated": "person_profile_snapshots(updated_at DESC)",
+        }
+        for name, columns in indexes.items():
+            cursor.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {columns}")
+
     def _create_performance_indexes(self) -> None:
         """创建热点查询使用的补充索引。"""
         cursor = self._conn.cursor()

@@ -43,8 +43,8 @@ class MemorySearchService(KernelServiceBase):
         limit = max(1, int(request.limit or 5))
         shared_chat_ids = tuple(str(item or "").strip() for item in request.shared_chat_ids if str(item or "").strip())
         hit_service = self._kernel._get_search_hit_service()
-        scope = type(hit_service)._resolve_retrieval_scope(
-            hit_service, request.chat_id, shared_chat_ids
+        scope = await cancellation_safe_to_thread(
+            type(hit_service)._resolve_retrieval_scope, hit_service, request.chat_id, shared_chat_ids,
         )
         supported_modes = {"search", "time", "hybrid", "episode", "aggregate"}
         if mode not in supported_modes:
@@ -310,8 +310,8 @@ class MemorySearchService(KernelServiceBase):
     ) -> SearchExecutionResult:
         if scope is None:
             service = self._kernel._get_search_hit_service()
-            scope = type(service)._resolve_retrieval_scope(
-                service, request.chat_id, request.shared_chat_ids
+            scope = await cancellation_safe_to_thread(
+                type(service)._resolve_retrieval_scope, service, request.chat_id, request.shared_chat_ids
             )
         return await self._search_execution_once(
             caller=caller,
@@ -342,8 +342,8 @@ class MemorySearchService(KernelServiceBase):
         assert self.episode_retriever is not None
         if scope is None:
             service = self._kernel._get_search_hit_service()
-            scope = type(service)._resolve_retrieval_scope(
-                service, chat_id, shared_chat_ids
+            scope = await cancellation_safe_to_thread(
+                type(service)._resolve_retrieval_scope, service, chat_id, shared_chat_ids
             )
         return await self.episode_retriever.query(
             query=query,
