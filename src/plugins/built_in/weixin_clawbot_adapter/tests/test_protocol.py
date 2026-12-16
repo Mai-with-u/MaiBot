@@ -7,7 +7,7 @@ import base64
 import pytest
 
 import weixin_clawbot_adapter.client as protocol
-from weixin_clawbot_adapter.client import APIError, Client, decode_key
+from weixin_clawbot_adapter.client import APIError, CDNError, Client, decode_key
 
 
 @pytest.fixture
@@ -93,5 +93,11 @@ async def test_encrypted_media_round_trip(service, monkeypatch):
         client.max_bytes = 2
         with pytest.raises(ValueError, match="大小限制"):
             await client.download_image(media)
+        client.max_bytes = 1024
+        monkeypatch.setattr(protocol, "CDN_URL", url + "/missing")
+        with pytest.raises(CDNError) as cdn_error:
+            await client.download_image(media)
+        assert cdn_error.value.status == 404
+        assert not isinstance(cdn_error.value, APIError)
     finally:
         await client.close()

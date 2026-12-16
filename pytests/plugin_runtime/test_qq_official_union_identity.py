@@ -1,7 +1,8 @@
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, cast
+from typing import Any, AsyncIterator, Dict, List, cast
 from unittest.mock import AsyncMock, Mock
 
 from maibot_sdk.context import PluginContext
@@ -11,7 +12,9 @@ import json
 import time
 
 import pytest
+import pytest_asyncio
 
+from src.plugins.built_in.qq_official_adapter import plugin as qq_plugin
 from src.plugins.built_in.qq_official_adapter.codec import decode_message
 from src.plugins.built_in.qq_official_adapter.identity_sync import UserProfile, text_fingerprint
 from src.plugins.built_in.qq_official_adapter.plugin import QQOfficialAdapterPlugin
@@ -43,8 +46,8 @@ def _posted(plugin: QQOfficialAdapterPlugin) -> Any:
     return call
 
 
-@pytest.fixture
-def adapter(tmp_path: Path) -> QQOfficialAdapterPlugin:
+@pytest_asyncio.fixture
+async def adapter(tmp_path: Path) -> AsyncIterator[QQOfficialAdapterPlugin]:
     plugin = QQOfficialAdapterPlugin()
     plugin._plugin_config_instance = AdapterSettings()
     _settings(plugin).qq_official.enable_mapping = True
@@ -64,7 +67,14 @@ def adapter(tmp_path: Path) -> QQOfficialAdapterPlugin:
     plugin._union_identities = UnionIdentities().updated("app", "group-a", "member-a", "union-user")
     plugin._ready = True
     plugin._inbound_ready.set()
-    return plugin
+    try:
+        yield plugin
+    finally:
+        task = plugin._union_persist_task
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 def incoming(group: bool = True, **author: Any) -> Dict[str, Any]:
@@ -93,6 +103,7 @@ async def test_identity_persistence_and_scene_specific_routes(adapter: QQOfficia
     assert adapter._resolve_user_openid("member-a") == "private-openid"
     assert adapter._resolve_member_openid("union-user", None, "group-a") == "member-a"
     assert adapter._resolve_member_openid("private-openid", None, "group-a") == "member-a"
+    await adapter._await_union_persist()
     restored = UnionIdentities.load(_ctx(adapter).paths.data_dir / UNION_IDENTITIES_FILE)
     assert restored.reverse_map("app", "group-a") == {"union-user": "member-a"}
     assert restored.reverse_map("app") == {"union-user": "private-openid"}
@@ -297,14 +308,13 @@ async def test_group_and_private_replies_share_original_window(
     assert group_result["success"]
     assert _posted(adapter).args[1]["msg_seq"] == 1
     results = await asyncio.gather(*(
-        adapter._reply_group_message_privately("incoming", "私聊回复", stream_id="stream")
+        adapter._claim_passive_fields("group", "group-a", "incoming")
         for _ in range(limit)
     ))
-    assert sum(result["success"] for result in results) == limit - 1
-    private_calls = _api_post(adapter).call_args_list[1:]
-    assert sorted(call.args[1]["msg_seq"] for call in private_calls) == list(range(2, limit + 1))
-    assert all(call.args[0] == "/v2/users/private-openid/messages" and
-               call.args[1]["msg_id"] == "incoming" for call in private_calls)
+    claimed = [item for item in results if item]
+    assert len(claimed) == limit - 1
+    assert sorted(item["msg_seq"] for item in claimed) == list(range(2, limit + 1))
+    assert all(item["msg_id"] == "incoming" for item in claimed)
 
 
 @pytest.mark.asyncio
@@ -313,8 +323,48 @@ async def test_private_group_reply_requires_current_stream_and_live_credential(a
     event = incoming()
     event["timestamp"] = datetime.fromtimestamp(time.time() - 3601).astimezone().isoformat()
     await adapter._receive_message("GROUP_MESSAGE_CREATE", event, account_id="bot", bot_name="麦麦")
-    source = dict(_ctx(adapter).gateway.route_message.call_args.kwargs["message"], session_id="stream")
-    _ctx(adapter).message = SimpleNamespace(get_by_id=AsyncMock(return_value=source))
-    for stream in ("", "other-stream", "stream"):
-        assert not (await adapter._reply_group_message_privately("incoming", "正文", stream_id=stream))["success"]
+    for group_openid in ("group-a", "group-b"):
+        assert await adapter._claim_passive_fields("group", group_openid, "incoming") == {}
     _api_post(adapter).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_union_persist_returns_immediately_and_flushes_on_event(
+    adapter: QQOfficialAdapterPlugin, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(qq_plugin, "UNION_SAVE_DEBOUNCE_SEC", 10.0)
+    monkeypatch.setattr("time.monotonic", lambda: 100.0)
+    started = time.perf_counter()
+    await adapter._record_union_identity("", "private-openid", "union-user")
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.2
+    assert adapter._union_persist_task is not None and not adapter._union_persist_task.done()
+    async with asyncio.timeout(1):
+        await adapter._await_union_persist()
+    restored = UnionIdentities.load(_ctx(adapter).paths.data_dir / UNION_IDENTITIES_FILE)
+    assert restored.reverse_map("app") == {"union-user": "private-openid"}
+
+
+@pytest.mark.asyncio
+async def test_outbound_reuses_reverse_map_and_webui_mappings_index(
+    adapter: QQOfficialAdapterPlugin, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await adapter._record_union_identity("", "private-openid", "union-user")
+    reverse_calls = 0
+    original_reverse = adapter._reverse_user_map
+
+    def _counting_reverse(group_openid: str = "") -> Dict[str, str]:
+        nonlocal reverse_calls
+        reverse_calls += 1
+        return original_reverse(group_openid)
+
+    monkeypatch.setattr(adapter, "_reverse_user_map", _counting_reverse)
+    outbound = {
+        "message_info": {"group_info": None, "additional_config": {"platform_io_target_user_id": "union-user"}},
+        "raw_message": [{"type": "text", "data": "回复正文"}],
+        "reply_to": "incoming",
+    }
+    assert (await adapter.handle_qq_official_gateway(outbound))["success"] is True
+    assert reverse_calls == 1
+    mappings = await adapter.webui_mappings()
+    assert any(row["union_openid"] == "union-user" and row["openid"] == "private-openid" for row in mappings["user"])

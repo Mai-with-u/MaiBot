@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from hashlib import md5, sha1, sha256
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Mapping, Optional, Set, Tuple, Type, cast
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Set, Tuple, Type
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -55,6 +55,7 @@ REF_IDX_TTL_SEC = 24 * 3600
 MAX_REF_IDX_ENTRIES = 4096
 MAX_REPLY_CACHE = 10000
 MAX_USER_AVATARS = 4096
+PRUNE_INTERVAL_SEC = 60.0
 MAX_PENDING_DISPATCHES = 32
 DISPATCH_WAIT_SEC = 1.0
 MAX_INBOUND_ATTACHMENTS = 10
@@ -178,6 +179,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         self._ws: Optional[ClientWebSocketResponse] = None
         self._access_token = ""
         self._token_expires_at = 0.0
+        self._token_lock = asyncio.Lock()
         self._session_id = ""
         self._seq: Optional[int] = None
         self._account_id = ""
@@ -196,7 +198,9 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         # 平台消息 id（ROBOT1.0_...）→ 官方引用索引（REFIDX），入站取 message_scene.ext.msg_idx，
         # 自发消息取发送响应 ext_info.ref_idx；用于出站引用，也供入站按账号、场景、目标反查。
         self._ref_idx: OrderedDict[MessageKey, Tuple[float, str]] = OrderedDict()
-        self._reply_lock = asyncio.Lock()
+        self._ref_idx_reverse: Dict[Tuple[MessageScope, str], str] = {}
+        self._last_reply_prune = 0.0
+        self._last_ref_idx_prune = 0.0
         self._dispatch_tasks: Dict[MessageKey, asyncio.Task[None]] = {}
         self._id_map: Dict[str, Dict[str, str]] = {"group": {}, "user": {}}
         self._id_map_lock = asyncio.Lock()
@@ -208,11 +212,13 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         self._gateway_state_lock = asyncio.Lock()
         self._inbound_ready = asyncio.Event()
         # 群基本信息查询按应用和 OpenID 缓存，失败同样缓存，避免耗尽接口配额。
-        self._group_names: Dict[Tuple[str, str], Tuple[str, float]] = {}
+        self._group_names: OrderedDict[Tuple[str, str], Tuple[str, float]] = OrderedDict()
         self._group_name_lock = asyncio.Lock()
         # 消息直接下发的用户头像按应用缓存，避免额外查询用户资料。
         self._user_avatars: OrderedDict[Tuple[str, str], Tuple[str, float]] = OrderedDict()
         self._union_persist_task: Optional[asyncio.Task[None]] = None
+        self._union_persist_event = asyncio.Event()
+        self._union_flush_event = asyncio.Event()
         self._identity_sync = SilentIdentitySync()
         self._identity_task: Optional[asyncio.Task[None]] = None
         self._identity_dirty = False
@@ -240,15 +246,76 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         await self._stop()
         await self._await_union_persist()
 
+    def _connection_signature(self) -> Tuple[bool, str, str, str, str]:
+        settings = self.config
+        qq = settings.qq_official
+        return (
+            settings.plugin.enabled,
+            qq.app_id.strip(),
+            qq.app_secret.strip(),
+            qq.api_base_url.rstrip("/"),
+            qq.unified_account_id.strip(),
+        )
+
     async def on_config_update(self, scope: str, config_data: Dict[str, Any], version: str) -> None:
+        del version
         if scope != "self":
             return
         async with self._connection_lock:
+            previous = self._connection_signature()
+            prev_silent = self.config.qq_official.silent_user_sync
+            prev_sl_only = self.config.qq_official.snowluma_identity_only
             self.set_plugin_config(config_data)
             await self._sync_tool_states()
-            await self._stop()
-            if self.config.plugin.enabled:
+            current = self._connection_signature()
+            curr_silent = self.config.qq_official.silent_user_sync
+            curr_sl_only = self.config.qq_official.snowluma_identity_only
+            worker_running = self._worker is not None and not self._worker.done()
+            if not self.config.plugin.enabled:
+                if (
+                    worker_running
+                    or self._ready
+                    or self._identity_task is not None
+                    or self._identity_only_task is not None
+                ):
+                    await self._stop()
+                return
+            has_credentials = bool(
+                self.config.qq_official.app_id.strip() and self.config.qq_official.app_secret.strip()
+            )
+            if current != previous:
+                await self._stop()
                 self._start()
+                return
+            if not worker_running:
+                if has_credentials:
+                    self._start()
+                return
+            if curr_silent != prev_silent:
+                if curr_silent and (self._identity_task is None or self._identity_task.done()):
+                    self._identity_task = asyncio.create_task(
+                        self._identity_loop(), name="qq-official-identity-sync"
+                    )
+                elif not curr_silent and self._identity_task is not None:
+                    task = self._identity_task
+                    self._identity_task = None
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                    self._identity_sync.clear_pending()
+            if curr_sl_only != prev_sl_only:
+                if curr_sl_only and (self._identity_only_task is None or self._identity_only_task.done()):
+                    self._identity_only_task = asyncio.create_task(
+                        self._identity_only_loop(), name="qq-official-identity-only"
+                    )
+                elif not curr_sl_only:
+                    task = self._identity_only_task
+                    self._identity_only_task = None
+                    if task is not None:
+                        task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task
+                    await self._release_identity_only()
 
     async def _apply_qr_credentials(self, app_id: str, secret: str) -> None:
         """保存至插件配置并立即应用，重启后仍使用同一机器人凭据。"""
@@ -342,6 +409,9 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         await self._disconnect()
         self._replies.clear()
         self._ref_idx.clear()
+        self._ref_idx_reverse.clear()
+        self._last_reply_prune = 0.0
+        self._last_ref_idx_prune = 0.0
         self._group_names.clear()
         self._user_avatars.clear()
         self._session_id = ""
@@ -399,33 +469,41 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             if identities is self._union_identities:
                 return
             self._union_identities = identities
+            self._union_persist_event.set()
             if self._union_persist_task is None or self._union_persist_task.done():
-                self._union_persist_task = asyncio.create_task(self._persist_union_identities())
-            saving = self._union_persist_task
-        try:
-            await asyncio.shield(saving)
-        except asyncio.CancelledError:
-            await saving
-            raise
+                self._union_persist_task = asyncio.create_task(
+                    self._persist_union_identities(), name="qq-official-union-persist"
+                )
 
     async def _persist_union_identities(self) -> None:
-        """合并短时间内的多次身份更新，只原子落盘最终快照。
-
-        等待用操作系统 sleep。事件循环的 monotonic 会被身份测试冻结，不能用来防抖。
-        """
-        await asyncio.to_thread(time.sleep, UNION_SAVE_DEBOUNCE_SEC)
-        while True:
-            async with self._union_identity_lock:
-                identities = self._union_identities
-                path = self.ctx.paths.data_dir / UNION_IDENTITIES_FILE
-            await asyncio.to_thread(identities.save, path)
-            async with self._union_identity_lock:
-                if self._union_identities is identities:
-                    return
+        """合并短时间内的多次身份更新，只原子落盘最终快照。"""
+        try:
+            while True:
+                self._union_persist_event.clear()
+                if not self._union_flush_event.is_set():
+                    try:
+                        await asyncio.wait_for(self._union_flush_event.wait(), timeout=UNION_SAVE_DEBOUNCE_SEC)
+                    except asyncio.TimeoutError:
+                        pass
+                async with self._union_identity_lock:
+                    identities = self._union_identities
+                    path = self.ctx.paths.data_dir / UNION_IDENTITIES_FILE
+                await asyncio.to_thread(identities.save, path)
+                async with self._union_identity_lock:
+                    if self._union_identities is identities and not self._union_persist_event.is_set():
+                        return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.ctx.logger.exception("QQ Union 身份快照持久化失败")
+            raise
+        finally:
+            self._union_flush_event.clear()
 
     async def _await_union_persist(self) -> None:
         task = self._union_persist_task
         if task is not None and not task.done():
+            self._union_flush_event.set()
             await task
 
     def _member_identity_ids(self, group_openid: str, openid: str, user_id: str) -> Set[str]:
@@ -438,28 +516,24 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
 
     def _reverse_user_map(self, group_openid: str = "") -> Dict[str, str]:
         app_id = self.config.qq_official.app_id.strip()
-        scoped = self._group_union_map(group_openid)
-        known = {row.openid for row in self._union_identities.bindings.values() if row.app_id == app_id}
-        result = {qq: openid for openid, qq in self._legacy_group_user_map(group_openid).items()
-                  if openid not in known or openid in scoped}
+        index = self._union_identities.app_index(app_id)
+        scoped = self._union_identities.user_map_view(app_id, group_openid)
+        scoped_reverse = self._union_identities.reverse_map_view(app_id, group_openid)
+        result = {
+            qq: openid
+            for openid, qq in self._legacy_group_user_map(group_openid).items()
+            if (openid not in index.known_openids or openid in scoped)
+            and qq not in index.multi_union_qqs
+            and qq not in index.conflicting_sources
+        }
         # 同一 QQ 号若指向不同 Union，不能拿它来选择任意一个人的平台路由。
-        owners: Dict[str, Set[str]] = {}
-        for row in self._union_identities.bindings.values():
-            if row.app_id == app_id and row.qq_id:
-                owners.setdefault(row.qq_id, set()).add(row.union_openid)
-        scoped_reverse = self._union_identities.reverse_map(app_id, group_openid)
-        for qq_id, unions in owners.items():
-            if len(unions) == 1 and (openid := scoped_reverse.get(next(iter(unions)))):
-                result[qq_id] = openid
-        for row in self._union_identities.bindings.values():
-            if row.app_id == app_id and row.union_openid in scoped_reverse:
-                result[row.openid] = scoped_reverse[row.union_openid]
-        for qq_id, unions in owners.items():
-            if len(unions) > 1:
-                result.pop(qq_id, None)
-        for row in self._union_identities.relations(app_id):
-            if row["conflict"]:
-                result.pop(row["source"], None)
+        for union_openid, openid in scoped_reverse.items():
+            for qq_id in index.union_unique_qqs.get(union_openid, ()):
+                if qq_id not in index.conflicting_sources:
+                    result[qq_id] = openid
+            for alias_openid in index.union_openids.get(union_openid, ()):
+                if alias_openid not in index.conflicting_sources:
+                    result[alias_openid] = openid
         result.update(scoped_reverse)
         return result
 
@@ -623,13 +697,15 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             })
         result["user"].sort(key=lambda row: (row["id"], row["source"], row["group_id"], row["openid"]))
         app_id = self.config.qq_official.app_id.strip()
-        bindings = [row for row in self._union_identities.bindings.values() if row.app_id == app_id]
+        app_index = self._union_identities.app_index(app_id)
         for row in result["user"]:
-            unions = {item.union_openid for item in bindings if item.openid == row["openid"]
-                      and (not row["group_openid"] or item.group_openid == row["group_openid"])}
-            row["union_openid"] = next(iter(unions)) if len(unions) == 1 else ""
+            if row["group_openid"]:
+                row["union_openid"] = self._union_identities.user_map_view(app_id, row["group_openid"]).get(row["openid"], "")
+            else:
+                unions = app_index.openid_unions.get(row["openid"], frozenset())
+                row["union_openid"] = next(iter(unions)) if len(unions) == 1 else ""
         represented = {(row["openid"], row["union_openid"]) for row in result["user"]}
-        for binding in bindings:
+        for binding in app_index.bindings:
             if (binding.openid, binding.union_openid) not in represented:
                 result["user"].append({
                     "openid": binding.openid, "id": binding.qq_id or "—", "source": "union",
@@ -674,6 +750,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             # 暂停接收与静默同步，等待其持久化任务结束，避免删除后被旧快照覆盖。
             was_running = self._worker is not None
             await self._stop()
+            await self._await_union_persist()
             async with self._id_map_lock, self._union_identity_lock:
                 def recover_pending() -> Optional[Tuple[SilentIdentitySync, UnionIdentities]]:
                     if not (self.ctx.paths.data_dir / JOURNAL).exists():
@@ -700,12 +777,19 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                     row for row in self._union_identities.bindings.values()
                     if not (row.app_id == app_id and (row.group_openid if kind == "group" else row.openid) in selected)
                 ])
-                contents = {
-                    ID_MAP_FILE_NAME: json.dumps(id_map, ensure_ascii=False),
-                    "auto_user_profiles.json": json.dumps(sync.dump(), ensure_ascii=False),
-                    UNION_IDENTITIES_FILE: json.dumps({"version": 1, "bindings": [asdict(row) for row in identities.bindings.values()]}, ensure_ascii=False),
-                }
-                saving = asyncio.create_task(asyncio.to_thread(commit_binding_delete, self.ctx.paths.data_dir, contents))
+
+                def persist_delete() -> None:
+                    contents = {
+                        ID_MAP_FILE_NAME: json.dumps(id_map, ensure_ascii=False),
+                        "auto_user_profiles.json": json.dumps(sync.dump(), ensure_ascii=False),
+                        UNION_IDENTITIES_FILE: json.dumps(
+                            {"version": 1, "bindings": [asdict(row) for row in identities.bindings.values()]},
+                            ensure_ascii=False,
+                        ),
+                    }
+                    commit_binding_delete(self.ctx.paths.data_dir, contents)
+
+                saving = asyncio.create_task(asyncio.to_thread(persist_delete))
                 try:
                     await asyncio.shield(saving)
                 except asyncio.CancelledError:
@@ -908,32 +992,38 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
 
     async def _authorize(self) -> str:
         session = self._require_session()
-        if self._access_token and time.time() < self._token_expires_at - 50:
+        now = time.monotonic()
+        if self._access_token and now < self._token_expires_at - 50:
             return self._access_token
-        async with session.post(
-            self._api_url("/app/getAppAccessToken"),
-            json={
-                "appId": self.config.qq_official.app_id.strip(),
-                "clientSecret": self.config.qq_official.app_secret.strip(),
-            },
-        ) as response:
-            payload = await response.json()
-            if response.status != 200 or not isinstance(payload, dict) or "access_token" not in payload:
-                raise RuntimeError(
-                    f"获取 QQ 访问凭证失败: HTTP {response.status}, code={payload.get('code') if isinstance(payload, dict) else 'unknown'}"
-                )
-        self._access_token = str(payload["access_token"])
-        self._token_expires_at = time.time() + int(payload["expires_in"])
-        return self._access_token
+        async with self._token_lock:
+            now = time.monotonic()
+            if self._access_token and now < self._token_expires_at - 50:
+                return self._access_token
+            async with session.post(
+                self._api_url("/app/getAppAccessToken"),
+                json={
+                    "appId": self.config.qq_official.app_id.strip(),
+                    "clientSecret": self.config.qq_official.app_secret.strip(),
+                },
+            ) as response:
+                payload = await response.json()
+                if response.status != 200 or not isinstance(payload, dict) or "access_token" not in payload:
+                    raise RuntimeError(
+                        f"获取 QQ 访问凭证失败: HTTP {response.status}, code={payload.get('code') if isinstance(payload, dict) else 'unknown'}"
+                    )
+            self._access_token = str(payload["access_token"])
+            self._token_expires_at = time.monotonic() + int(payload["expires_in"])
+            return self._access_token
 
     def _require_session(self) -> ClientSession:
         if self._session is None or self._session.closed:
             raise RuntimeError("QQ 官方适配器 HTTP 会话未就绪")
         return self._session
 
-    def _invalidate_token(self) -> None:
-        self._access_token = ""
-        self._token_expires_at = 0.0
+    def _invalidate_token(self, token: Optional[str] = None) -> None:
+        if token is None or self._access_token == token:
+            self._access_token = ""
+            self._token_expires_at = 0.0
 
     def _reset_gateway_session(self) -> None:
         """重置恢复游标；账号身份保留给断线前已接收的任务。"""
@@ -959,6 +1049,8 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         token = await self._authorize()
         auth = {"Authorization": f"QQBot {token}"}
         async with session.get(self._api_url("/gateway"), headers=auth) as response:
+            if response.status == 401:
+                self._invalidate_token(token)
             response.raise_for_status()
             gateway = await response.json()
         url = str(gateway.get("url") or "")
@@ -1165,25 +1257,19 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 message["raw_message"].insert(0, {"type": "reply", "data": {"target_message_id": quoted_id}})
             else:
                 self.ctx.logger.debug("QQ 官方入站引用未命中内存缓存: message_id=%s", message_id)
-        async with self._reply_lock:
-            now = time.time()
-            expired = [
-                reply_key for reply_key, reply in self._replies.items()
-                if now - reply[0] >= REPLY_LIMITS[reply_key[0]][0]
-            ]
-            for reply_key in expired:
-                self._replies.pop(reply_key, None)
-            inserted = key not in self._replies
-            if inserted:
-                self._replies[key] = (float(message["timestamp"]), 0)
-            else:
-                self._replies.move_to_end(key)
-            while len(self._replies) > MAX_REPLY_CACHE:
-                self._replies.popitem(last=False)
-            if inbound_msg_idx:
-                self._store_ref_idx(
-                    message_id, inbound_msg_idx, received_at=float(message["timestamp"]), scope=reference_scope
-                )
+        now = time.time()
+        self._prune_replies(now)
+        inserted = key not in self._replies
+        if inserted:
+            self._replies[key] = (float(message["timestamp"]), 0)
+        else:
+            self._replies.move_to_end(key)
+        while len(self._replies) > MAX_REPLY_CACHE:
+            self._replies.popitem(last=False)
+        if inbound_msg_idx:
+            self._store_ref_idx(
+                message_id, inbound_msg_idx, received_at=float(message["timestamp"]), scope=reference_scope
+            )
         accepted = False
         uncertain = False
         delay = 0.25
@@ -1213,8 +1299,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                     delay = min(delay * 2, self.config.advanced.reconnect_delay_sec)
         finally:
             if inserted and not accepted and not uncertain:
-                async with self._reply_lock:
-                    self._replies.pop(key, None)
+                self._replies.pop(key, None)
 
     async def _build_attachments(
         self, payload: Mapping[str, Any], *, include_quoted: bool = True
@@ -1430,17 +1515,18 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 return openid
         if openid := self._reverse_user_map(group_openid).get(user_id):
             return openid
-        if any(row.app_id == self.config.qq_official.app_id.strip() and user_id in {row.union_openid, row.openid}
-               for row in self._union_identities.bindings.values()):
+        if self._union_identities.is_known_identity(self.config.qq_official.app_id.strip(), user_id):
             return ""
         return "" if user_id.isdigit() else user_id
 
-    def _resolve_user_openid(self, user_id: str) -> str:
+    def _resolve_user_openid(
+        self, user_id: str, *, reverse_map: Optional[Mapping[str, str]] = None
+    ) -> str:
         """私聊 Union 或历史 QQ 号只能使用已确认的 C2C OpenID。"""
-        if openid := self._reverse_user_map().get(user_id):
+        mapping = self._reverse_user_map() if reverse_map is None else reverse_map
+        if openid := mapping.get(user_id):
             return openid
-        if any(row.app_id == self.config.qq_official.app_id.strip() and user_id in {row.union_openid, row.openid}
-               for row in self._union_identities.bindings.values()):
+        if self._union_identities.is_known_identity(self.config.qq_official.app_id.strip(), user_id):
             return ""
         # 旧记录仍可以携带原始 OpenID；已知 Union 没有 C2C 记录时明确拒绝。
         return "" if user_id.isdigit() else user_id
@@ -1467,13 +1553,16 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 # 接口可能未开通（11253）；失败和空值也缓存，避免每条消息都重试。
                 self.ctx.logger.info("获取 QQ 群名称失败，保留已有群名: group_openid=%s | %s", group_openid, exc)
             now = time.time()
-            self._group_names = {
-                cached_key: value for cached_key, value in self._group_names.items()
-                if now - value[1] < GROUP_NAME_TTL_SEC
-            }
-            if key not in self._group_names and len(self._group_names) >= 2000:
-                del self._group_names[min(self._group_names, key=lambda item: self._group_names[item][1])]
+            while self._group_names:
+                _, (_, cached_at) = next(iter(self._group_names.items()))
+                if now - cached_at >= GROUP_NAME_TTL_SEC:
+                    self._group_names.popitem(last=False)
+                else:
+                    break
             self._group_names[key] = (name, now)
+            self._group_names.move_to_end(key)
+            while len(self._group_names) > 2000:
+                self._group_names.popitem(last=False)
             return name
 
     def _remember_user_avatar(self, message: Mapping[str, Any]) -> None:
@@ -1485,9 +1574,12 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             return
         now = time.time()
         app_id = self.config.qq_official.app_id.strip()
-        expired = [key for key, value in self._user_avatars.items() if value[1] <= now]
-        for key in expired:
-            self._user_avatars.pop(key, None)
+        while self._user_avatars:
+            _, (_, expires_at) = next(iter(self._user_avatars.items()))
+            if expires_at <= now:
+                self._user_avatars.popitem(last=False)
+            else:
+                break
         for user_id in {config["qq_official_user_openid"], info["user_info"]["user_id"]}:
             avatar_key = (app_id, user_id)
             self._user_avatars[avatar_key] = (url, now + AVATAR_TTL_SEC)
@@ -1542,10 +1634,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             return {"status": "unsupported"}
         avatar_openid = self._resolve_user_openid(effective_id)
         if not avatar_openid:
-            candidates = [row for row in self._union_identities.bindings.values()
-                          if row.app_id == self.config.qq_official.app_id.strip() and effective_id in {row.union_openid, row.openid}]
-            if candidates:
-                avatar_openid = max(candidates, key=lambda row: row.observed_at).openid
+            avatar_openid = self._union_identities.latest_openid(self.config.qq_official.app_id.strip(), effective_id)
         url = self._openid_avatar_url(avatar_openid)
         if not url:
             return {"status": "unsupported"}
@@ -1591,40 +1680,6 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             self._bot_profile_account = account
             self._bot_profile_expires_at = time.time() + BOT_PROFILE_TTL_SEC
             return avatar
-
-    async def _reply_group_message_privately(
-        self, msg_id: str, message: str, stream_id: str = "", **kwargs: Any
-    ) -> Dict[str, Any]:
-        if not self._ready:
-            return {"success": False, "error": "QQ 官方网关未连接"}
-        msg_id, content = msg_id.strip(), message.strip()
-        if not stream_id or not msg_id or not content:
-            return {"success": False, "error": "需要当前群聊、目标消息 ID 和私聊正文"}
-        source = await self.ctx.message.get_by_id(msg_id, stream_id=stream_id, include_binary_data=False)
-        if source and source.get("success") is False:
-            return {"success": False, "error": source["error"]}
-        if not source or source["session_id"] != stream_id or not source["message_info"]["group_info"]:
-            return {"success": False, "error": "在当前群聊中找不到目标群消息"}
-        config = source["message_info"]["additional_config"] or {}
-        group_openid = config.get("qq_official_group_openid")
-        author_openid = config.get("qq_official_user_openid")
-        if not isinstance(group_openid, str) or not isinstance(author_openid, str) or not group_openid or not author_openid:
-            return {"success": False, "error": "目标消息缺少 QQ 官方群或发言人 OpenID"}
-        union = config.get("qq_official_author_union_openid") or self._group_union_map(group_openid).get(author_openid)
-        recipient = self._union_identities.reverse_map(self.config.qq_official.app_id.strip()).get(cast(str, union), author_openid)
-        fields = await self._claim_passive_fields("group", group_openid, msg_id)
-        if not fields:
-            return {"success": False, "error": "目标群消息的被动回复凭证不存在、已过期或次数已耗尽"}
-        try:
-            result = await self._api_post(
-                f"/v2/users/{quote(recipient, safe='')}/messages",
-                {"msg_type": 0, "content": content, **fields},
-            )
-        except (ClientError, RuntimeError, TimeoutError) as exc:
-            return {"success": False, "error": str(exc)}
-        if not result.get("id"):
-            return {"success": False, "error": "QQ 私聊回复响应缺少消息 ID"}
-        return {"success": True, "external_message_id": str(result["id"])}
 
     @Tool(
         SET_MUTE_TOOL_NAME,
@@ -1996,10 +2051,9 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             }
             if not group_openid:
                 user_id = str(message.get("message_info", {}).get("additional_config", {}).get("platform_io_target_user_id") or "")
-                if not self._resolve_user_openid(user_id):
+                if not self._resolve_user_openid(user_id, reverse_map=reverse_map["user"]):
                     raise ValueError("目标 Union 身份没有已确认的单聊 OpenID，不能使用群成员 OpenID 私聊")
-            known_unions = {row.union_openid for row in self._union_identities.bindings.values()
-                            if row.app_id == self.config.qq_official.app_id.strip()}
+            known_unions = self._union_identities.known_unions(self.config.qq_official.app_id.strip())
             for segment in message.get("raw_message", []):
                 if segment.get("type") == "at":
                     data = segment.get("data")
@@ -2069,6 +2123,43 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             self.ctx.logger.warning("QQ 官方消息发送失败: %s", exc)
             return {"success": False, "error": str(exc)}
 
+    def _prune_replies(self, now: float) -> None:
+        while self._replies:
+            first_key, (received_at, _) = next(iter(self._replies.items()))
+            if now - received_at >= REPLY_LIMITS[first_key[0]][0]:
+                self._replies.popitem(last=False)
+            else:
+                break
+        if abs(now - self._last_reply_prune) >= PRUNE_INTERVAL_SEC:
+            self._last_reply_prune = now
+            expired = [
+                reply_key for reply_key, reply in self._replies.items()
+                if now - reply[0] >= REPLY_LIMITS[reply_key[0]][0]
+            ]
+            for reply_key in expired:
+                self._replies.pop(reply_key, None)
+
+    def _pop_ref_idx(self, key: MessageKey) -> None:
+        item = self._ref_idx.pop(key, None)
+        if item is not None:
+            scope, message_id = key
+            reverse_key = (scope, item[1])
+            if self._ref_idx_reverse.get(reverse_key) == message_id:
+                self._ref_idx_reverse.pop(reverse_key, None)
+
+    def _prune_ref_idx(self, now: float) -> None:
+        while self._ref_idx:
+            first_key, (stored_at, _) = next(iter(self._ref_idx.items()))
+            if now - stored_at >= REF_IDX_TTL_SEC:
+                self._pop_ref_idx(first_key)
+            else:
+                break
+        if abs(now - self._last_ref_idx_prune) >= PRUNE_INTERVAL_SEC:
+            self._last_ref_idx_prune = now
+            expired = [key for key, item in self._ref_idx.items() if now - item[0] >= REF_IDX_TTL_SEC]
+            for key in expired:
+                self._pop_ref_idx(key)
+
     def _store_ref_idx(
         self,
         message_id: str,
@@ -2084,30 +2175,30 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             return
         now = time.time()
         stored_at = received_at if received_at is not None else now
-        expired = [mid for mid, item in self._ref_idx.items() if now - item[0] >= REF_IDX_TTL_SEC]
-        for mid in expired:
-            self._ref_idx.pop(mid, None)
+        self._prune_ref_idx(now)
         key = (scope, message_id)
+        self._pop_ref_idx(key)
         self._ref_idx[key] = (stored_at, ref_idx)
         self._ref_idx.move_to_end(key)
+        self._ref_idx_reverse[(scope, ref_idx)] = message_id
         while len(self._ref_idx) > MAX_REF_IDX_ENTRIES:
-            self._ref_idx.popitem(last=False)
+            self._pop_ref_idx(next(iter(self._ref_idx)))
 
     def _lookup_message_id(self, ref_idx: str, scope: MessageScope) -> str:
         """在同一账号和会话内反查消息 ID，与出站引用复用同一份有界缓存。"""
         now = time.time()
-        # 反查时也清理过期条目；容量淘汰、停用清空直接沿用同一份缓存的生命周期。
-        expired = [mid for mid, item in self._ref_idx.items() if now - item[0] >= REF_IDX_TTL_SEC]
-        for mid in expired:
-            self._ref_idx.pop(mid, None)
-        return next(
-            (
-                mid
-                for (cached_scope, mid), (_, cached_idx) in self._ref_idx.items()
-                if cached_idx == ref_idx and cached_scope == scope
-            ),
-            "",
-        )
+        message_id = self._ref_idx_reverse.get((scope, ref_idx), "")
+        if not message_id:
+            return ""
+        key = (scope, message_id)
+        item = self._ref_idx.get(key)
+        if item is None or item[1] != ref_idx or now - item[0] >= REF_IDX_TTL_SEC:
+            if item is not None and now - item[0] >= REF_IDX_TTL_SEC:
+                self._pop_ref_idx(key)
+            else:
+                self._ref_idx_reverse.pop((scope, ref_idx), None)
+            return ""
+        return message_id
 
     def _build_message_reference(self, target_message_id: str, scope: MessageScope) -> Dict[str, Any]:
         """把被回复消息 id 转成官方 message_reference；没有可用 REFIDX 时返回空字典。"""
@@ -2117,7 +2208,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             return {}
         stored_at, ref_idx = item
         if time.time() - stored_at >= REF_IDX_TTL_SEC:
-            del self._ref_idx[key]
+            self._pop_ref_idx(key)
             return {}
         return {"message_reference": {"message_id": ref_idx}}
 
@@ -2139,24 +2230,27 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         """
         if not reply_to:
             return {}
-        async with self._reply_lock:
-            key = (scene, route_target, reply_to)
-            reference = self._replies.get(key)
-            if reference is None:
-                return {}
-            received_at, used = reference
-            ttl, limit = REPLY_LIMITS[scene]
-            if scene == "group" and used >= limit:
-                group_ids = {route_target, self._id_map["group"].get(route_target)}
-                if any(group.id in group_ids for group in self.config.qq_official.developer_admin_groups):
-                    limit = 50
-            if time.time() - received_at >= ttl or used >= limit:
-                return {}
-            # HTTP 超时无法证明 QQ 未接受消息，发起发送后不再复用该序号。
-            sequence = used + 1
-            self._replies[key] = (received_at, sequence)
-            self._replies.move_to_end(key)
-            return {"msg_id": key[2], "msg_seq": sequence}
+        key = (scene, route_target, reply_to)
+        reference = self._replies.get(key)
+        if reference is None:
+            return {}
+        received_at, used = reference
+        ttl, limit = REPLY_LIMITS[scene]
+        if scene == "group" and used >= limit:
+            group_ids = {route_target, self._id_map["group"].get(route_target)}
+            if any(group.id in group_ids for group in self.config.qq_official.developer_admin_groups):
+                limit = 50
+        now = time.time()
+        if now - received_at >= ttl:
+            self._replies.pop(key, None)
+            return {}
+        if used >= limit:
+            return {}
+        # HTTP 超时无法证明 QQ 未接受消息，发起发送后不再复用该序号。
+        sequence = used + 1
+        self._replies[key] = (received_at, sequence)
+        self._replies.move_to_end(key)
+        return {"msg_id": key[2], "msg_seq": sequence}
 
     def _proactive_fields(self) -> Dict[str, int]:
         """主动消息不携带 msg_id，但不能反复使用平台默认的 msg_seq=1。"""
@@ -2173,29 +2267,38 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
     ) -> Tuple[int, Optional[Mapping[str, Any]], str]:
         """发送带 QQBot 鉴权的官方 OpenAPI 请求并解析 JSON 响应。"""
         session = self._require_session()
-        token = await self._authorize()
-        request_options: Dict[str, Any] = {"headers": {"Authorization": f"QQBot {token}"}}
-        if payload is not None:
-            request_options["json"] = dict(payload)
-        if timeout is not None:
-            request_options["timeout"] = ClientTimeout(total=timeout)
         url = self._api_url(path)
-        if method == "GET":
-            request_ctx = session.get(url, **request_options)
-        elif method == "POST":
-            request_ctx = session.post(url, **request_options)
-        elif method == "DELETE":
-            request_ctx = session.delete(url, **request_options)
-        else:
-            raise ValueError(f"不支持的 QQ OpenAPI 请求方法: {method}")
-        async with request_ctx as response:
-            text = await response.text()
+        for attempt in range(2):
+            token = await self._authorize()
+            request_options: Dict[str, Any] = {"headers": {"Authorization": f"QQBot {token}"}}
+            if payload is not None:
+                request_options["json"] = dict(payload)
+            if timeout is not None:
+                request_options["timeout"] = ClientTimeout(total=timeout)
+            if method == "GET":
+                request_ctx = session.get(url, **request_options)
+            elif method == "POST":
+                request_ctx = session.post(url, **request_options)
+            elif method == "DELETE":
+                request_ctx = session.delete(url, **request_options)
+            else:
+                raise ValueError(f"不支持的 QQ OpenAPI 请求方法: {method}")
+            async with request_ctx as response:
+                status = response.status
+                text = await response.text()
             try:
                 parsed = json.loads(text) if text.strip() else {}
             except ValueError:
                 parsed = None
             result = parsed if isinstance(parsed, Mapping) else None
-            return response.status, result, text
+            if status == 401:
+                self._invalidate_token(token)
+                if attempt == 0:
+                    refreshed = await self._authorize()
+                    if refreshed != token:
+                        continue
+            return status, result, text
+        raise RuntimeError("QQ OpenAPI 请求重试失败")
 
     async def _api_json(
         self,

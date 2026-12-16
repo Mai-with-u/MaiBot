@@ -9,7 +9,7 @@ import logging
 
 import pytest
 
-from weixin_clawbot_adapter.client import APIError, Client, trusted_url
+from weixin_clawbot_adapter.client import APIError, CDNError, Client, trusted_url
 from weixin_clawbot_adapter.codec import inbound, outbound
 from weixin_clawbot_adapter.plugin import WeixinClawbotPlugin
 from weixin_clawbot_adapter.storage import Store
@@ -332,3 +332,62 @@ async def test_remark_not_assigned_to_another_sender(plugin):
     await plugin.process_batch({"msgs": [raw(user="guest")]}, plugin.client)
     message = plugin.ctx.gateway.route_message.call_args.kwargs["message"]
     assert message["message_info"]["user_info"]["user_nickname"] == "guest"
+
+
+async def test_set_ready_dedups_and_idle_cursor_skips_save(plugin, monkeypatch):
+    plugin.ctx.gateway.update_state.reset_mock()
+    plugin.ready = False
+    await plugin.set_ready(True)
+    await plugin.set_ready(True)
+    assert plugin.ctx.gateway.update_state.await_count == 1
+    await plugin.set_ready(True, force=True)
+    assert plugin.ctx.gateway.update_state.await_count == 2
+
+    plugin.store.state["remark"] = "旧备注"
+    await plugin.owner.rename_account(0, "新备注")
+    assert plugin.ctx.gateway.update_state.await_count == 3
+
+    save_mock = AsyncMock()
+    monkeypatch.setattr(plugin.store, "save", save_mock)
+    plugin.store.state["cursor"] = "same-cursor"
+    await plugin.process_batch({"msgs": [], "get_updates_buf": "same-cursor"}, plugin.client)
+    save_mock.assert_not_awaited()
+    await plugin.process_batch({"msgs": [], "get_updates_buf": "next-cursor"}, plugin.client)
+    save_mock.assert_awaited_once()
+
+
+async def test_cdn_4xx_degrades_without_invalidating_login(plugin):
+    image_msg = raw("img-1")
+    image_msg["item_list"] = [{"type": 2, "image_item": {"media": {"encrypt_query_param": "q"}}}]
+    plugin.client.download_image = AsyncMock(side_effect=CDNError(401, "cdn/download"))
+    await plugin.process_batch({"msgs": [image_msg], "get_updates_buf": "next"}, plugin.client)
+    assert plugin.store.state["token"] == "test-token"
+    assert plugin.store.state["cursor"] == "next"
+    routed = plugin.ctx.gateway.route_message.call_args.kwargs["message"]
+    assert routed["raw_message"] == [{"type": "text", "data": "[图片已失效或无法下载]"}]
+
+    plugin.store.state["contexts"]["user"] = "ctx"
+    plugin.client.upload_image = AsyncMock(side_effect=CDNError(401, "cdn/upload"))
+    with pytest.raises(RuntimeError, match="CDN HTTP 401"):
+        await plugin.send_to_platform(outgoing([{"type": "image", "binary_data_base64": base64.b64encode(b"x").decode()}]))
+    assert not plugin.expired
+    assert plugin.ready
+
+
+async def test_cdn_429_retries_without_advancing_cursor_or_clearing_login(plugin, monkeypatch):
+    from weixin_clawbot_adapter import connection as conn_mod
+
+    image_msg = raw("img-429")
+    image_msg["item_list"] = [{"type": 2, "image_item": {"media": {"encrypt_query_param": "q"}}}]
+    client = plugin.client
+    client.updates = AsyncMock(side_effect=[
+        {"msgs": [image_msg], "get_updates_buf": "next"},
+        asyncio.CancelledError(),
+    ])
+    client.download_image = AsyncMock(side_effect=CDNError(429, "cdn/download"))
+    monkeypatch.setattr(conn_mod, "Client", lambda *a: client)
+    monkeypatch.setattr(conn_mod.asyncio, "sleep", AsyncMock())
+    with pytest.raises(asyncio.CancelledError):
+        await plugin.run(False)
+    assert plugin.store.state["token"] == "test-token"
+    assert plugin.store.state["cursor"] == ""

@@ -12,7 +12,7 @@ import qrcode
 
 from src.plugin_runtime.protocol.errors import RPCError
 
-from .client import APIError, Client, trusted_url
+from .client import APIError, CDNError, Client, trusted_url
 from .codec import PLATFORM, inbound, message_id, outbound
 from .storage import Store
 
@@ -41,7 +41,9 @@ class AccountConnection:
         self.worker: Optional[asyncio.Task[None]] = None
         self.action_task: Optional[asyncio.Task[None]] = None
         self.send_lock = asyncio.Lock()
+        self._ready_lock = asyncio.Lock()
         self.ready = False
+        self._reported_ready = False
         self.status = "等待扫码"
         self.qr: Optional[str] = None
         self.expired = False
@@ -74,17 +76,21 @@ class AccountConnection:
         else:
             self.status = "等待扫码或重新登录"
 
-    async def set_ready(self, ready: bool) -> None:
-        accepted = await self.ctx.gateway.update_state(
-            gateway_name=self.gateway_name,
-            ready=ready,
-            platform=PLATFORM,
-            account_id=self.store.state["account_id"],
-            metadata={"protocol": "weixin_ilink", "account_name": self.store.state["remark"]},
-        )
-        self.ready = ready and accepted
-        if ready and not accepted:
-            raise RuntimeError("麦麦未接受微信网关状态")
+    async def set_ready(self, ready: bool, *, force: bool = False) -> None:
+        async with self._ready_lock:
+            if not force and self.ready == ready and self._reported_ready == ready:
+                return
+            accepted = await self.ctx.gateway.update_state(
+                gateway_name=self.gateway_name,
+                ready=ready,
+                platform=PLATFORM,
+                account_id=self.store.state["account_id"],
+                metadata={"protocol": "weixin_ilink", "account_name": self.store.state["remark"]},
+            )
+            self.ready = ready and accepted
+            self._reported_ready = self.ready
+            if ready and not accepted:
+                raise RuntimeError("麦麦未接受微信网关状态")
 
     async def stop(self) -> None:
         if self.worker is not None:
@@ -180,7 +186,7 @@ class AccountConnection:
                     self.status = f"微信接口错误（{exc.code}），等待重试"
                     self.ctx.logger.warning("微信轮询接口错误，code=%s", exc.code)
                     await asyncio.sleep(self.config.weixin.retry_seconds)
-                except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError) as exc:
+                except (CDNError, aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError) as exc:
                     await self.set_ready(False)
                     self.status = "连接或消息处理失败，等待重试；详见日志"
                     self.ctx.logger.warning("微信接收失败，类型=%s", type(exc).__name__)
@@ -237,6 +243,16 @@ class AccountConnection:
                             binary = await client.download_image(item.get("image_item") or {})
                         except ValueError:
                             segments.append({"type": "text", "data": "[图片无法读取或超过适配器大小限制]"})
+                        except CDNError as exc:
+                            if 400 <= exc.status < 500 and exc.status != 429:
+                                self.ctx.logger.warning(
+                                    "微信入站图片 CDN 返回永久错误，已降级为占位文本: status=%s message=%s",
+                                    exc.status,
+                                    key,
+                                )
+                                segments.append({"type": "text", "data": "[图片已失效或无法下载]"})
+                            else:
+                                raise
                         else:
                             segments.append(
                                 {"type": "image", "data": "[图片]", "binary_data_base64": base64.b64encode(binary).decode()}
@@ -275,8 +291,10 @@ class AccountConnection:
                 dirty = True
             # RPC exceptions leave the cursor unchanged; explicit filtering is acknowledged.
             if "get_updates_buf" in data:
-                store.state["cursor"] = str(data["get_updates_buf"])
-                dirty = True
+                new_cursor = str(data["get_updates_buf"])
+                if new_cursor != store.state["cursor"]:
+                    store.state["cursor"] = new_cursor
+                    dirty = True
         finally:
             if dirty:
                 await store.save()
@@ -305,6 +323,10 @@ class AccountConnection:
                     identifier = secrets.token_hex(16)
                     await self.client.send(target, context, [item], identifier)
                     sent.append(identifier)
+            except CDNError as exc:
+                raise RuntimeError(
+                    f"微信图片上传失败（CDN HTTP {exc.status}），已发送 {len(sent)} 段；未自动重试"
+                ) from exc
             except APIError as exc:
                 if exc.code in {-14, 401}:
                     self.expired = True

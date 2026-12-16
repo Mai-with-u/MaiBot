@@ -1,9 +1,9 @@
 """官方确认的 Union 身份、场景 OpenID 和历史 QQ 号；与消息指纹推断分开保存。"""
 
-from collections import OrderedDict
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple
 
 import json
 import time
@@ -29,12 +29,32 @@ class UnionBinding:
     observed_at: float = 0.0
 
 
+@dataclass(frozen=True)
+class AppUnionIndex:
+    """不可变快照内按 app_id 懒构建的只读索引。"""
+
+    bindings: Tuple[UnionBinding, ...]
+    known_openids: FrozenSet[str]
+    known_unions: FrozenSet[str]
+    known_identities: FrozenSet[str]
+    openid_unions: Mapping[str, FrozenSet[str]]
+    union_openids: Mapping[str, Tuple[str, ...]]
+    union_qq_ids: Mapping[str, Tuple[str, ...]]
+    union_unique_qqs: Mapping[str, Tuple[str, ...]]
+    multi_union_qqs: FrozenSet[str]
+    latest_openid_by_identity: Mapping[str, str]
+    conflicting_sources: FrozenSet[str]
+
+
 class UnionIdentities:
     def __init__(self, bindings: Optional[List[UnionBinding]] = None) -> None:
         self.bindings: Dict[_BindingKey, UnionBinding] = {}
         self._user_maps: Dict[_ScopeKey, Dict[str, str]] = {}
         self._reverse_maps: Dict[_ScopeKey, Dict[str, str]] = {}
-        self._order: OrderedDict[_BindingKey, None] = OrderedDict()
+        self._app_indices: Dict[str, AppUnionIndex] = {}
+        self._conflict_cache: Optional[
+            Tuple[Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, List[UnionBinding]]]
+        ] = None
         for binding in sorted(bindings or [], key=lambda row: row.observed_at):
             self._validate_binding(binding)
             key = (binding.app_id, binding.group_openid, binding.openid)
@@ -58,7 +78,8 @@ class UnionIdentities:
         clone.bindings = dict(self.bindings)
         clone._user_maps = dict(self._user_maps)
         clone._reverse_maps = dict(self._reverse_maps)
-        clone._order = OrderedDict(self._order)
+        clone._app_indices = {}
+        clone._conflict_cache = None
         return clone
 
     def _scope_map(
@@ -78,6 +99,7 @@ class UnionIdentities:
     def _put(self, binding: UnionBinding, *, copy_scope: bool) -> None:
         key = (binding.app_id, binding.group_openid, binding.openid)
         scope = (binding.app_id, binding.group_openid)
+        self.bindings.pop(key, None)
         self.bindings[key] = binding
         user_map = self._scope_map(self._user_maps, scope, copy_scope=copy_scope)
         user_map[binding.openid] = binding.union_openid
@@ -89,13 +111,10 @@ class UnionIdentities:
             current = self.bindings.get((binding.app_id, binding.group_openid, current_openid))
             if current is None or binding.observed_at >= current.observed_at:
                 reverse[binding.union_openid] = binding.openid
-        self._order[key] = None
-        self._order.move_to_end(key)
         self._evict(copy_scope=copy_scope)
 
     def _remove(self, key: _BindingKey, *, copy_scope: bool) -> None:
         binding = self.bindings.pop(key)
-        self._order.pop(key, None)
         scope = (binding.app_id, binding.group_openid)
         user_map = self._scope_map(self._user_maps, scope, copy_scope=copy_scope)
         if user_map.get(binding.openid) == binding.union_openid:
@@ -114,8 +133,100 @@ class UnionIdentities:
 
     def _evict(self, *, copy_scope: bool) -> None:
         while len(self.bindings) > MAX_UNION_BINDINGS:
-            key, _marker = self._order.popitem(last=False)
-            self._remove(key, copy_scope=copy_scope)
+            oldest_key = next(iter(self.bindings))
+            self._remove(oldest_key, copy_scope=copy_scope)
+
+    def _get_conflict_cache(
+        self,
+    ) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, List[UnionBinding]]]:
+        if self._conflict_cache is not None:
+            return self._conflict_cache
+        targets: Dict[str, Set[str]] = {}
+        qq_owners: Dict[str, Set[str]] = {}
+        by_app: Dict[str, List[UnionBinding]] = {}
+        for row in self.bindings.values():
+            by_app.setdefault(row.app_id, []).append(row)
+            if row.qq_id:
+                qq_owners.setdefault(row.union_openid, set()).add(row.qq_id)
+            for source in (row.openid, row.qq_id):
+                if source and source != row.union_openid:
+                    targets.setdefault(source, set()).add(row.union_openid)
+        self._conflict_cache = (targets, qq_owners, by_app)
+        return self._conflict_cache
+
+    def app_index(self, app_id: str) -> AppUnionIndex:
+        cached = self._app_indices.get(app_id)
+        if cached is not None:
+            return cached
+        targets, qq_owners, by_app = self._get_conflict_cache()
+        app_rows = tuple(by_app.get(app_id, ()))
+        known_openids: Set[str] = set()
+        known_unions: Set[str] = set()
+        openid_unions_mut: Dict[str, Set[str]] = {}
+        union_openids_mut: Dict[str, Dict[str, None]] = {}
+        union_qq_ids_mut: Dict[str, Set[str]] = {}
+        qq_unions_app: Dict[str, Set[str]] = {}
+        latest_obs: Dict[str, Tuple[float, str]] = {}
+        conflicting_sources: Set[str] = set()
+
+        for row in app_rows:
+            known_openids.add(row.openid)
+            known_unions.add(row.union_openid)
+            openid_unions_mut.setdefault(row.openid, set()).add(row.union_openid)
+            union_openids_mut.setdefault(row.union_openid, {})[row.openid] = None
+            if row.qq_id:
+                union_qq_ids_mut.setdefault(row.union_openid, set()).add(row.qq_id)
+                qq_unions_app.setdefault(row.qq_id, set()).add(row.union_openid)
+            for identity in (row.openid, row.union_openid):
+                prev = latest_obs.get(identity)
+                if prev is None or row.observed_at > prev[0]:
+                    latest_obs[identity] = (row.observed_at, row.openid)
+            for source, evidence in ((row.openid, "official_openid"), (row.qq_id, row.qq_source)):
+                if not source or source == row.union_openid:
+                    continue
+                if len(targets[source]) != 1 or (
+                    evidence in {"manual", "silent"} and len(qq_owners[row.union_openid]) > 1
+                ):
+                    conflicting_sources.add(source)
+
+        union_unique_qqs_mut: Dict[str, List[str]] = {}
+        multi_union_qqs: Set[str] = set()
+        for qq_id, unions in qq_unions_app.items():
+            if len(unions) == 1:
+                union_unique_qqs_mut.setdefault(next(iter(unions)), []).append(qq_id)
+            elif len(unions) > 1:
+                multi_union_qqs.add(qq_id)
+
+        index = AppUnionIndex(
+            bindings=app_rows,
+            known_openids=frozenset(known_openids),
+            known_unions=frozenset(known_unions),
+            known_identities=frozenset(known_openids | known_unions),
+            openid_unions=MappingProxyType({k: frozenset(v) for k, v in openid_unions_mut.items()}),
+            union_openids=MappingProxyType({k: tuple(v) for k, v in union_openids_mut.items()}),
+            union_qq_ids=MappingProxyType({k: tuple(sorted(v)) for k, v in union_qq_ids_mut.items()}),
+            union_unique_qqs=MappingProxyType({k: tuple(v) for k, v in union_unique_qqs_mut.items()}),
+            multi_union_qqs=frozenset(multi_union_qqs),
+            latest_openid_by_identity=MappingProxyType({k: v[1] for k, v in latest_obs.items()}),
+            conflicting_sources=frozenset(conflicting_sources),
+        )
+        self._app_indices[app_id] = index
+        return index
+
+    def is_known_identity(self, app_id: str, identity: str) -> bool:
+        return identity in self.app_index(app_id).known_identities
+
+    def known_unions(self, app_id: str) -> FrozenSet[str]:
+        return self.app_index(app_id).known_unions
+
+    def latest_openid(self, app_id: str, identity: str) -> str:
+        return self.app_index(app_id).latest_openid_by_identity.get(identity, "")
+
+    def user_map_view(self, app_id: str, group_openid: str = "") -> Mapping[str, str]:
+        return self._user_maps.get((app_id, group_openid), {})
+
+    def reverse_map_view(self, app_id: str, group_openid: str = "") -> Mapping[str, str]:
+        return self._reverse_maps.get((app_id, group_openid), {})
 
     @classmethod
     def load(cls, path: Path) -> "UnionIdentities":
@@ -162,26 +273,20 @@ class UnionIdentities:
         return dict(self._reverse_maps.get((app_id, group_openid), {}))
 
     def legacy_qq_ids(self, app_id: str, union_openid: str) -> List[str]:
-        return sorted({row.qq_id for row in self.bindings.values()
-                       if row.app_id == app_id and row.union_openid == union_openid and row.qq_id})
+        return list(self.app_index(app_id).union_qq_ids.get(union_openid, ()))
 
     def relations(self, app_id: str = "") -> List[Dict[str, Any]]:
         """同一个旧 ID 指向多个 Union 时只报告冲突，不猜测合并方向。"""
-        targets: Dict[str, Set[str]] = {}
-        qq_owners: Dict[str, Set[str]] = {}
-        for binding in self.bindings.values():
-            if binding.qq_id:
-                qq_owners.setdefault(binding.union_openid, set()).add(binding.qq_id)
+        targets, qq_owners, by_app = self._get_conflict_cache()
         rows: Dict[Tuple[str, str], List[Dict[str, str]]] = {}
-        for row in self.bindings.values():
+        source_rows = by_app.get(app_id, ()) if app_id else self.bindings.values()
+        for row in source_rows:
             for source, evidence in ((row.openid, "official_openid"), (row.qq_id, row.qq_source)):
                 if not source or source == row.union_openid:
                     continue
-                targets.setdefault(source, set()).add(row.union_openid)
-                if not app_id or row.app_id == app_id:
-                    rows.setdefault((source, row.union_openid), []).append({
-                        "app_id": row.app_id, "group_openid": row.group_openid, "evidence": evidence,
-                    })
+                rows.setdefault((source, row.union_openid), []).append({
+                    "app_id": row.app_id, "group_openid": row.group_openid, "evidence": evidence,
+                })
         return [{"source": source, "target": target, "evidence": evidence,
                  "conflict": len(targets[source]) != 1 or (
                      any(item["evidence"] in {"manual", "silent"} for item in evidence) and len(qq_owners[target]) > 1

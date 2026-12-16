@@ -148,43 +148,6 @@
     }
     return panel;
   }
-  function migrationSection(data) {
-    const panel = make('section', 'maibot-card');
-    const heading = make('h2', '', '迁回 OpenID');
-    const pending = data.candidates.filter(item => !['migrated', 'empty'].includes(item.status));
-    heading.append(make('span', 'badge', `${data.candidates.length - pending.length} / ${data.candidates.length} 已处理`));
-    panel.append(heading);
-    const table = make('table'), head = make('tr');
-    for (const label of ['QQ 号', '目标 OpenID', '迁移状态', '操作']) head.append(make('th', '', label));
-    const thead = make('thead'); thead.append(head); table.append(thead);
-    const body = make('tbody'); table.append(body);
-    for (const item of data.candidates) {
-      const row = make('tr'), targetCell = make('td');
-      const select = make('select', 'maibot-input');
-      const placeholder = make('option', '', '选择目标 OpenID'); placeholder.value = ''; select.append(placeholder);
-      for (const target of item.targets) { const option = make('option', '', target); option.value = target; select.append(option); }
-      select.value = item.target || (item.targets.length === 1 ? item.targets[0] : '');
-      select.disabled = item.status !== 'pending'; targetCell.append(select);
-      const action = make('td'), button = make('button', 'maibot-button', '迁移预览');
-      button.disabled = item.status !== 'pending' || !select.value;
-      select.onchange = () => { button.disabled = !select.value; };
-      button.onclick = () => maibot.navigate('group-mappings', {view: 'injection', fromMapping: true, source: item.source, target: select.value});
-      action.append(button);
-      const labels = {migrated: '已迁移', pending: '待迁移', empty: '无人物或消息数据', conflict: '身份冲突，需核对'};
-      row.append(make('td', 'openid', item.source), targetCell, make('td', item.status === 'conflict' ? 'conflict' : '', labels[item.status]), action);
-      body.append(row);
-    }
-    const wrap = make('div', 'table-wrap'); wrap.append(table); panel.append(wrap);
-    const finish = make('button', 'maibot-button maibot-button-primary', '完成并关闭映射');
-    finish.disabled = pending.length > 0;
-    finish.onclick = async () => {
-      finish.disabled = true;
-      try { await request('action', 'finish_mapping'); await refresh(); }
-      catch (error) { document.getElementById('status').textContent = String(error); finish.disabled = false; }
-    };
-    panel.append(finish);
-    return panel;
-  }
   let view = 'group';
   async function refresh() {
     const button = document.getElementById('refresh'), status = document.getElementById('status');

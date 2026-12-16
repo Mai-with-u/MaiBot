@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from maibot_sdk.context import PluginContext
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Dict, cast
+from typing import Any, AsyncIterator, Dict, List, cast
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
@@ -223,3 +223,106 @@ async def test_active_stop_cancels_pending_delivery(adapter):
     assert task.cancelled()
     assert not adapter._dispatch_tasks
     assert not adapter._replies
+
+
+async def test_api_request_401_invalidates_and_refreshes_token_with_monotonic_lock(
+    adapter: plugin.QQOfficialAdapterPlugin, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monotonic_now = 100.0
+    monkeypatch.setattr(plugin.time, "monotonic", lambda: monotonic_now)
+
+    class _FakeResponse:
+        def __init__(self, status: int, text: str, payload: Any = None) -> None:
+            self.status = status
+            self._text = text
+            self._payload = payload
+
+        async def __aenter__(self) -> "_FakeResponse":
+            return self
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+        async def text(self) -> str:
+            return self._text
+
+        async def json(self) -> Any:
+            return self._payload
+
+    tokens_issued = 0
+    get_tokens: List[str] = []
+
+    def fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+        nonlocal tokens_issued
+        tokens_issued += 1
+        return _FakeResponse(200, "{}", {"access_token": f"tok-{tokens_issued}", "expires_in": 7200})
+
+    def fake_get(url: str, **kwargs: Any) -> _FakeResponse:
+        get_tokens.append(kwargs["headers"]["Authorization"])
+        if len(get_tokens) == 1:
+            return _FakeResponse(401, '{"message":"unauthorized"}')
+        return _FakeResponse(200, '{"ok":true}')
+
+    adapter._plugin_config_instance.qq_official.app_id = "app"
+    adapter._plugin_config_instance.qq_official.app_secret = "secret"
+    adapter._session = cast(Any, SimpleNamespace(closed=False, post=fake_post, get=fake_get))
+    adapter._access_token = "stale-tok"
+    adapter._token_expires_at = 5000.0
+
+    status, result, _ = await adapter._api_request("GET", "/users/@me")
+    assert status == 200
+    assert result == {"ok": True}
+    assert get_tokens == ["QQBot stale-tok", "QQBot tok-1"]
+    assert adapter._access_token == "tok-1"
+
+
+async def test_on_config_update_skips_reconnect_for_mapping_toggle(
+    adapter: plugin.QQOfficialAdapterPlugin, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter._plugin_config_instance.plugin.enabled = True
+    adapter._plugin_config_instance.qq_official.app_id = "app"
+    adapter._plugin_config_instance.qq_official.app_secret = "secret"
+    adapter._replies[("private", "user", "m1")] = (100.0, 1)
+    gate = asyncio.Event()
+    adapter._worker = asyncio.create_task(gate.wait())
+    stop_calls = 0
+    start_calls = 0
+
+    async def fake_stop() -> None:
+        nonlocal stop_calls
+        stop_calls += 1
+
+    def fake_start() -> None:
+        nonlocal start_calls
+        start_calls += 1
+
+    monkeypatch.setattr(adapter, "_stop", fake_stop)
+    monkeypatch.setattr(adapter, "_start", fake_start)
+    monkeypatch.setattr(adapter, "_sync_tool_states", AsyncMock())
+
+    updated = adapter.config.model_dump()
+    updated["qq_official"]["enable_mapping"] = True
+    await adapter.on_config_update("self", updated, "1")
+    assert stop_calls == 0
+    assert start_calls == 0
+    assert ("private", "user", "m1") in adapter._replies
+
+    updated_creds = adapter.config.model_dump()
+    updated_creds["qq_official"]["app_secret"] = "new-secret"
+    await adapter.on_config_update("self", updated_creds, "2")
+    assert stop_calls == 1
+    assert start_calls == 1
+
+    gate.set()
+    await adapter._worker
+
+
+async def test_ref_idx_reverse_map_lookup_and_eviction(adapter: plugin.QQOfficialAdapterPlugin) -> None:
+    scope = ("bot", "group", "g1")
+    adapter._store_ref_idx("msg-1", "ref-1", received_at=1000.0, scope=scope)
+    assert adapter._lookup_message_id("ref-1", scope) == ""
+    adapter._store_ref_idx("msg-2", "ref-2", scope=scope)
+    assert adapter._lookup_message_id("ref-2", scope) == "msg-2"
+    adapter._store_ref_idx("msg-2", "ref-2b", scope=scope)
+    assert adapter._lookup_message_id("ref-2", scope) == ""
+    assert adapter._lookup_message_id("ref-2b", scope) == "msg-2"

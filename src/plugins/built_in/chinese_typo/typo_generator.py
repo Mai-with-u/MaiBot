@@ -3,10 +3,10 @@
 """
 
 from collections import defaultdict
-from functools import cache
-from pypinyin import Style, pinyin
 from threading import Lock
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
+
+from pypinyin import Style, pinyin
 
 import jieba
 import logging
@@ -16,6 +16,12 @@ import random
 
 logger = logging.getLogger("typo_gen")
 _data_lock = Lock()
+_cache_state_lock = Lock()
+
+_pinyin_dict_cache: Optional[Dict[str, List[str]]] = None
+_char_frequency_cache: Optional[Dict[str, float]] = None
+_homophone_index_cache: Optional[Dict[Tuple[str, ...], List[Tuple[str, int]]]] = None
+_cache_generation = 0
 
 
 class ChineseTypoGenerator:
@@ -36,84 +42,140 @@ class ChineseTypoGenerator:
         self.word_replace_rate = word_replace_rate
         self.max_freq_diff = max_freq_diff
 
-        # 基础数据在进程内共享；锁避免多个线程首次使用时重复初始化。
-        # print("正在加载汉字数据库，请稍候...")
-        # logger.info("正在加载汉字数据库，请稍候...")
+        self.pinyin_dict, self.char_frequency, self._word_homophone_index = self._ensure_loaded(
+            build_homophones=word_replace_rate > 0
+        )
+
+    @staticmethod
+    def _is_cache_stale(generation: int) -> bool:
+        with _cache_state_lock:
+            return generation != _cache_generation
+
+    @classmethod
+    def clear_caches(cls, *, homophone_only: bool = False) -> None:
+        """释放进程内共享字典与拼音索引缓存。"""
+        global _cache_generation, _char_frequency_cache, _homophone_index_cache, _pinyin_dict_cache
+        with _cache_state_lock:
+            _cache_generation += 1
+            _homophone_index_cache = None
+            if not homophone_only:
+                _pinyin_dict_cache = None
+                _char_frequency_cache = None
+
+    @classmethod
+    def warm_up(cls, *, build_homophones: bool = True) -> None:
+        """单趟加载共享字频、拼音映射及按需构建的整词同音索引。"""
+        global _char_frequency_cache, _homophone_index_cache, _pinyin_dict_cache
+        with _cache_state_lock:
+            if (
+                _pinyin_dict_cache is not None
+                and _char_frequency_cache is not None
+                and (not build_homophones or _homophone_index_cache is not None)
+            ):
+                return
 
         with _data_lock:
-            self.pinyin_dict = self._create_pinyin_dict()
-            self.char_frequency = self._load_or_create_char_frequency()
-            # 反向拼音索引只建一次；同音词查询不能再扫笛卡尔积。
-            self._homophone_index()
+            with _cache_state_lock:
+                generation = _cache_generation
+                need_pinyin = _pinyin_dict_cache is None
+                need_char_freq = _char_frequency_cache is None
+                need_homophones = build_homophones and _homophone_index_cache is None
+
+            if not (need_pinyin or need_char_freq or need_homophones):
+                return
+
+            if need_pinyin:
+                pinyin_dict = cls._create_pinyin_dict()
+                with _cache_state_lock:
+                    if generation != _cache_generation:
+                        return
+                    _pinyin_dict_cache = pinyin_dict
+
+            if need_char_freq or need_homophones:
+                dict_path = os.path.join(os.path.dirname(jieba.__file__), "dict.txt")
+                char_freq: Dict[str, int] = defaultdict(int)
+                word_freqs: Dict[str, int] = {}
+                with open(dict_path, "r", encoding="utf-8") as f:
+                    for line_no, line in enumerate(f):
+                        if line_no & 4095 == 0 and cls._is_cache_stale(generation):
+                            return
+                        parts = line.strip().split()
+                        if len(parts) < 2:
+                            continue
+                        word, freq = parts[0], int(parts[1])
+                        if need_char_freq:
+                            for char in word:
+                                if "\u4e00" <= char <= "\u9fff":
+                                    char_freq[char] += freq
+                        if (
+                            need_homophones
+                            and freq > 0
+                            and len(word) > 1
+                            and all("\u4e00" <= char <= "\u9fff" for char in word)
+                        ):
+                            word_freqs[word] = freq
+
+                if need_char_freq:
+                    max_freq = max(char_freq.values())
+                    normalized_freq = {char: freq / max_freq * 1000 for char, freq in char_freq.items()}
+                    with _cache_state_lock:
+                        if generation != _cache_generation:
+                            return
+                        _char_frequency_cache = normalized_freq
+
+                if need_homophones:
+                    grouped: Dict[Tuple[str, ...], List[Tuple[str, int]]] = defaultdict(list)
+                    for idx, (word, freq) in enumerate(word_freqs.items()):
+                        if idx & 2047 == 0 and cls._is_cache_stale(generation):
+                            return
+                        syllables = tuple(cls._get_word_pinyin(word))
+                        if len(syllables) != len(word) or any(not syllable for syllable in syllables):
+                            continue
+                        grouped[syllables].append((word, freq))
+                    index = {
+                        syllables: sorted(items, key=lambda item: item[1], reverse=True)
+                        for syllables, items in grouped.items()
+                    }
+                    with _cache_state_lock:
+                        if generation != _cache_generation:
+                            return
+                        _homophone_index_cache = index
+
+    @classmethod
+    def _ensure_loaded(
+        cls, *, build_homophones: bool
+    ) -> Tuple[
+        Dict[str, List[str]],
+        Dict[str, float],
+        Optional[Dict[Tuple[str, ...], List[Tuple[str, int]]]],
+    ]:
+        while True:
+            cls.warm_up(build_homophones=build_homophones)
+            with _cache_state_lock:
+                pinyin_dict = _pinyin_dict_cache
+                char_frequency = _char_frequency_cache
+                homophone_index = _homophone_index_cache if build_homophones else None
+            if pinyin_dict is not None and char_frequency is not None and (not build_homophones or homophone_index is not None):
+                return pinyin_dict, char_frequency, homophone_index
 
     @staticmethod
-    @cache
-    def _load_or_create_char_frequency() -> Dict[str, float]:
-        """
-        从 jieba 词典生成字频并在 Runner 进程内缓存
-        """
-        # 使用内置的词频文件
-        char_freq = defaultdict(int)
-        dict_path = os.path.join(os.path.dirname(jieba.__file__), "dict.txt")
-
-        # 读取jieba的词典文件
-        with open(dict_path, "r", encoding="utf-8") as f:
-            for line in f:
-                word, freq = line.strip().split()[:2]
-                # 对词中的每个字进行频率累加
-                for char in word:
-                    if ChineseTypoGenerator._is_chinese_char(char):
-                        char_freq[char] += int(freq)
-
-        # 归一化频率值
-        max_freq = max(char_freq.values())
-        normalized_freq = {char: freq / max_freq * 1000 for char, freq in char_freq.items()}
-
-        return normalized_freq
-
-    @staticmethod
-    @cache
     def _create_pinyin_dict() -> Dict[str, List[str]]:
         """
         创建拼音到汉字的映射字典
         """
-        # 常用汉字范围
-        chars = [chr(i) for i in range(0x4E00, 0x9FFF)]
-        pinyin_dict = defaultdict(list)
-
-        # 为每个汉字建立拼音映射
-        for char in chars:
-            try:
-                py = pinyin(char, style=Style.TONE3)[0][0]
-                pinyin_dict[py].append(char)
-            except Exception:
-                continue
-
+        pinyin_dict: Dict[str, List[str]] = defaultdict(list)
+        for codepoint in range(0x4E00, 0x9FFF):
+            char = chr(codepoint)
+            py = pinyin(char, style=Style.TONE3)[0][0]
+            pinyin_dict[py].append(char)
         return dict(pinyin_dict)
 
     @staticmethod
-    @cache
-    def _load_word_frequencies() -> Dict[str, float]:
-        """缓存内置词典，保持候选词与词频不受 jieba 用户词典调整影响。"""
-        dict_path = os.path.join(os.path.dirname(jieba.__file__), "dict.txt")
-        valid_words = {}
-        with open(dict_path, "r", encoding="utf-8") as f:
-            for line in f:
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    valid_words[parts[0]] = float(parts[1])  # 获取词频
-        return valid_words
-
-    @staticmethod
-    def _is_chinese_char(char):
+    def _is_chinese_char(char: str) -> bool:
         """
         判断是否为汉字
         """
-        try:
-            return "\u4e00" <= char <= "\u9fff"
-        except Exception as e:
-            logger.debug(str(e))
-            return False
+        return len(char) == 1 and "\u4e00" <= char <= "\u9fff"
 
     @staticmethod
     def _get_similar_tone_pinyin(py):
@@ -217,42 +279,30 @@ class ChineseTypoGenerator:
         """
         return list(jieba.cut(sentence))
 
-    @staticmethod
-    @cache
-    def _homophone_index() -> Dict[Tuple[str, ...], List[Tuple[str, int]]]:
-        """按整词拼音元组索引词典，词频降序，进程内只构建一次。"""
-        grouped: Dict[Tuple[str, ...], List[Tuple[str, int]]] = defaultdict(list)
-        for word, freq in ChineseTypoGenerator._load_word_frequencies().items():
-            if freq <= 0 or len(word) <= 1:
-                continue
-            if any(not ChineseTypoGenerator._is_chinese_char(char) for char in word):
-                continue
-            syllables = tuple(ChineseTypoGenerator._get_word_pinyin(word))
-            if len(syllables) != len(word) or any(not syllable for syllable in syllables):
-                continue
-            grouped[syllables].append((word, int(freq)))
-        index: Dict[Tuple[str, ...], List[Tuple[str, int]]] = {}
-        for syllables, items in grouped.items():
-            items.sort(key=lambda item: item[1], reverse=True)
-            index[syllables] = items
-        return index
-
-    def _get_word_homophones(self, word: str) -> List[str]:
+    def _get_word_homophones(
+        self, word: str, *, syllables: Optional[Tuple[str, ...]] = None
+    ) -> List[str]:
         """
         获取整个词的同音词，只返回高频的有意义词语
         """
-        if len(word) <= 1:
+        if len(word) <= 1 or self.word_replace_rate <= 0 or self._word_homophone_index is None:
+            return []
+        if any(not self._is_chinese_char(char) for char in word):
             return []
 
-        syllables = tuple(self._get_word_pinyin(word))
+        if syllables is None:
+            syllables = tuple(self._get_word_pinyin(word))
         if len(syllables) != len(word):
             return []
-        # 获取原词的词频作为参考
-        original_word_freq = self._load_word_frequencies().get(word, 0)
+        candidates = self._word_homophone_index.get(syllables, [])
+        if not candidates:
+            return []
+        # 原始词频直接来自同一整词索引，不再常驻第二份全量词典。
+        original_word_freq = next((freq for candidate_word, freq in candidates if candidate_word == word), 0)
         min_word_freq = original_word_freq * 0.1  # 设置最小词频为原词频的10%
 
         homophones = []
-        for new_word, new_word_freq in self._homophone_index().get(syllables, []):
+        for new_word, new_word_freq in candidates:
             if new_word == word or new_word_freq <= 0 or new_word_freq < min_word_freq:
                 continue
             # 计算词的平均字频（考虑字频和词频）
@@ -285,17 +335,17 @@ class ChineseTypoGenerator:
         words = self._segment_sentence(sentence)
 
         for word in words:
-            # 如果是标点符号或空格，直接添加
-            if all(not self._is_chinese_char(c) for c in word):
+            # 含非汉字的词（标点、空格、中英/数字混合词如 "QQ号"）直接原样保留，避免 pypinyin 长度不齐导致截断。
+            if not word or any(not self._is_chinese_char(c) for c in word):
                 result.append(word)
                 continue
 
-            # 获取词语的拼音
-            word_pinyin = self._get_word_pinyin(word)
+            word_pinyin: Optional[List[str]] = None
 
-            # 尝试整词替换
-            if len(word) > 1 and random.random() < self.word_replace_rate:
-                word_homophones = self._get_word_homophones(word)
+            # 尝试整词替换；仅在抽签命中后计算一次拼音并复用。
+            if self.word_replace_rate > 0 and len(word) > 1 and random.random() < self.word_replace_rate:
+                word_pinyin = self._get_word_pinyin(word)
+                word_homophones = self._get_word_homophones(word, syllables=tuple(word_pinyin))
                 if word_homophones:
                     typo_word = random.choice(word_homophones)
                     result.append(typo_word)
@@ -305,8 +355,8 @@ class ChineseTypoGenerator:
             # 如果不进行整词替换，则进行单字替换
             if len(word) == 1:
                 char = word
-                py = word_pinyin[0]
                 if random.random() < self.error_rate:
+                    py = word_pinyin[0] if word_pinyin is not None else self._get_word_pinyin(char)[0]
                     similar_chars = self._get_similar_frequency_chars(char, py)
                     if similar_chars:
                         typo_char = random.choice(similar_chars)
@@ -319,11 +369,17 @@ class ChineseTypoGenerator:
                             continue
                 result.append(char)
             else:
-                # 处理多字词的单字替换
-                word_result = []
+                # 处理多字词的单字替换；先抽签，命中后再按需计算拼音。
                 word_error_rate = self.error_rate * (0.7 ** (len(word) - 1))
-                for char, py in zip(word, word_pinyin, strict=False):
-                    if random.random() < word_error_rate:
+                hit_mask = [random.random() < word_error_rate for _ in word]
+                if not any(hit_mask):
+                    result.append(word)
+                    continue
+                if word_pinyin is None:
+                    word_pinyin = self._get_word_pinyin(word)
+                word_result = []
+                for char, py, hit in zip(word, word_pinyin, hit_mask, strict=True):
+                    if hit:
                         similar_chars = self._get_similar_frequency_chars(char, py)
                         if similar_chars:
                             typo_char = random.choice(similar_chars)

@@ -32,6 +32,7 @@ from .storage import AdapterStore
 
 GATEWAY_NAME = "telegram_gateway"
 MAX_GATEWAY_MESSAGE_BYTES = 16 * 1024 * 1024 - 64 * 1024
+AVATAR_DOWNLOAD_CONCURRENCY = 4
 
 
 def validate_message_size(message: Dict[str, Any]) -> None:
@@ -89,6 +90,7 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         self._ready = False
         self._lifecycle_lock = asyncio.Lock()
         self._send_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+        self._avatar_semaphore = asyncio.Semaphore(AVATAR_DOWNLOAD_CONCURRENCY)
         self._avatar_lock = asyncio.Lock()
         self._avatar_relay = AvatarRelay()
         self._typing_tasks: Dict[Tuple[int, Optional[int]], asyncio.Task[None]] = {}
@@ -137,6 +139,8 @@ class TelegramAdapterPlugin(MaiBotPlugin):
             await self._avatar_relay.close()
         self._account_id = ""
         self._username = ""
+        self._telegram_session_ids.clear()
+        self._telegram_streams.clear()
         self._known_telegram_targets.clear()
 
     def _require_store(self) -> AdapterStore:
@@ -599,11 +603,12 @@ class TelegramAdapterPlugin(MaiBotPlugin):
             raise ValueError("Telegram 群 ID 必须为负整数")
         if target_type == "user" and chat_id <= 0:
             raise ValueError("Telegram 用户 ID 必须为正整数")
-        async with self._avatar_lock:
-            if not self._ready or self._client is None:
+        async with self._avatar_semaphore:
+            client = self._client
+            if not self._ready or client is None:
                 raise RuntimeError("Telegram 网关尚未就绪")
             if target_type == "user":
-                profile = await self._client.call("getUserProfilePhotos", {"user_id": chat_id, "limit": 1})
+                profile = await client.call("getUserProfilePhotos", {"user_id": chat_id, "limit": 1})
                 photos = profile["photos"]
                 if not photos:
                     return {"status": "missing"}
@@ -611,17 +616,20 @@ class TelegramAdapterPlugin(MaiBotPlugin):
                 photo = max(photos[0], key=lambda item: item["width"] * item["height"])
                 file_id = photo["file_id"]
             else:
-                chat = await self._client.call("getChat", {"chat_id": chat_id})
+                chat = await client.call("getChat", {"chat_id": chat_id})
                 if chat.get("type") not in {"group", "supergroup"}:
                     raise ValueError("目标不是 Telegram 群聊")
                 photo = chat.get("photo")
                 if photo is None:
                     return {"status": "missing"}
                 file_id = photo["big_file_id"]
-            binary = await self._client.download(file_id)
-            mime = await asyncio.to_thread(avatar_mime, binary)
+            binary = await client.download(file_id)
+        mime = await asyncio.to_thread(avatar_mime, binary)
+        async with self._avatar_lock:
+            if not self._ready or self._client is None:
+                raise RuntimeError("Telegram 网关尚未就绪")
             url = await self._avatar_relay.publish(binary, mime)
-            return {"status": "available", "url": url, "expires_in": AVATAR_TTL}
+        return {"status": "available", "url": url, "expires_in": AVATAR_TTL}
 
     @MessageGateway(
         name=GATEWAY_NAME,

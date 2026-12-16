@@ -125,8 +125,11 @@ class WeixinClawbotPlugin(MaiBotPlugin):
         remark = self.validate_remark(remark)
         async with self.lifecycle_lock:
             c = self.connection(slot)
+            changed = c.store.state["remark"] != remark
             c.store.state["remark"] = remark
             await c.store.save()
+            if changed and c.ready:
+                await c.set_ready(True, force=True)
         return {"success": True}
 
     def schedule(self, c: AccountConnection, action: str) -> None:

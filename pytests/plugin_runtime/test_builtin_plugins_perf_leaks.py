@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 from maibot_sdk.context import PluginContext
 
+import asyncio
 import signal
 import sqlite3
 import time
@@ -16,6 +17,8 @@ import pytest
 from src.plugin_runtime.protocol.envelope import Envelope, MessageType
 from src.plugin_runtime.runner.plugin_loader import PluginLoader
 from src.plugin_runtime.runner.runner_main import PluginRunner
+from src.plugins.built_in.chinese_typo import plugin as chinese_typo_plugin
+from src.plugins.built_in.chinese_typo import typo_generator as chinese_typo_generator
 from src.plugins.built_in.chinese_typo.typo_generator import ChineseTypoGenerator
 from src.plugins.built_in.telegram_adapter.api import TelegramClient
 from src.plugins.built_in.telegram_adapter.plugin import TelegramAdapterPlugin
@@ -152,3 +155,107 @@ async def test_runner_skips_debug_log_and_drops_button_locks(
     assert ("test.pet", "volume") in runner._desktop_pet_button_locks
     await runner._unregister_plugin("test.pet", reason="button_removed")
     assert ("test.pet", "volume") not in runner._desktop_pet_button_locks
+
+
+def test_chinese_typo_skips_homophone_index_when_disabled_and_preserves_mixed_words(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ChineseTypoGenerator.clear_caches()
+    generator = ChineseTypoGenerator(error_rate=0.0, word_replace_rate=0.0)
+    assert chinese_typo_generator._homophone_index_cache is None
+    assert generator._word_homophone_index is None
+
+    pinyin_calls = 0
+
+    def _forbid_pinyin(word: str) -> List[str]:
+        nonlocal pinyin_calls
+        pinyin_calls += 1
+        return []
+
+    monkeypatch.setattr(generator, "_get_word_pinyin", _forbid_pinyin)
+    for sample in ("QQ号", "IP地址", "SIM卡", "我的QQ号和IP地址"):
+        text, suggestion = generator.create_typo_sentence(sample)
+        assert text == sample
+        assert suggestion is None
+    assert pinyin_calls == 0
+
+    aggressive = ChineseTypoGenerator(error_rate=1.0, word_replace_rate=0.0)
+    for sample in ("QQ号", "IP地址", "SIM卡"):
+        text, _ = aggressive.create_typo_sentence(sample)
+        assert text == sample
+
+
+@pytest.mark.asyncio
+async def test_chinese_typo_on_load_warms_and_on_unload_clears_caches() -> None:
+    ChineseTypoGenerator.clear_caches()
+    chinese_typo_plugin._get_rule_generator.cache_clear()
+    plugin = chinese_typo_plugin.ChineseTypoPlugin()
+    plugin.set_plugin_config({
+        "plugin": {"enabled": True, "config_version": "1.0.0"},
+        "typo": {"enabled": True, "mode": "rule"},
+    })
+    await plugin.on_load()
+    assert plugin._warmup_task is not None
+    await plugin._warmup_task
+    assert chinese_typo_generator._homophone_index_cache is not None
+    assert chinese_typo_plugin._get_rule_generator.cache_info().currsize == 1
+    await plugin.on_unload()
+    assert chinese_typo_generator._homophone_index_cache is None
+    assert chinese_typo_generator._char_frequency_cache is None
+    assert chinese_typo_generator._pinyin_dict_cache is None
+    assert chinese_typo_plugin._get_rule_generator.cache_info().currsize == 0
+
+
+@pytest.mark.asyncio
+async def test_telegram_avatar_downloads_concurrently_and_stop_clears_sessions(tmp_path: Path) -> None:
+    from io import BytesIO
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (8, 8), color=(255, 0, 0)).save(buffer, format="PNG")
+    png_bytes = buffer.getvalue()
+
+    started = 0
+    both_running = asyncio.Event()
+    release = asyncio.Event()
+
+    async def download(file_id: str) -> bytes:
+        nonlocal started
+        started += 1
+        if started == 2:
+            both_running.set()
+        await release.wait()
+        return png_bytes
+
+    plugin = TelegramAdapterPlugin()
+    plugin._ready = True
+    plugin._account_id = "bot"
+    plugin._client = cast(
+        Optional[TelegramClient],
+        SimpleNamespace(
+            call=AsyncMock(return_value={"photos": [[{"width": 100, "height": 100, "file_id": "f1"}]]}),
+            download=download,
+        ),
+    )
+    plugin._remember_message_session({
+        "session_id": "tg-1",
+        "platform": "telegram",
+        "account_id": "bot",
+        "message_info": {"group_info": {"group_id": "-100"}, "additional_config": {}},
+    })
+    assert plugin._telegram_session_ids == {"tg-1"}
+
+    async with asyncio.timeout(2):
+        tasks = [
+            asyncio.create_task(plugin.api_get_avatar("telegram", "123", "user")),
+            asyncio.create_task(plugin.api_get_avatar("telegram", "456", "user")),
+        ]
+        await both_running.wait()
+        release.set()
+        results = await asyncio.gather(*tasks)
+    assert all(result["status"] == "available" for result in results)
+
+    await plugin._stop()
+    assert not plugin._telegram_session_ids
+    assert not plugin._telegram_streams
+    assert not plugin._known_telegram_targets

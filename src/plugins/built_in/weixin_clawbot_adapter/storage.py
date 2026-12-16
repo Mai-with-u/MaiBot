@@ -88,9 +88,16 @@ class Store:
 
     async def save(self) -> None:
         async with self.lock:
-            payload = json.dumps(self.state, ensure_ascii=False)
+            contexts = self.state.get("contexts")
+            seen = self.state.get("seen")
+            snapshot = {
+                **self.state,
+                "contexts": dict(contexts) if isinstance(contexts, dict) else contexts,
+                "seen": dict(seen) if isinstance(seen, dict) else list(seen) if isinstance(seen, list) else seen,
+            }
 
             def write() -> None:
+                payload = json.dumps(snapshot, ensure_ascii=False)
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 temp = self.path.with_suffix(".tmp")
                 with open(temp, "w", encoding="utf-8") as stream:

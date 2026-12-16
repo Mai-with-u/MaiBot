@@ -24,6 +24,12 @@ class APIError(RuntimeError):
         super().__init__(f"微信接口 {endpoint} 返回错误码 {code}")
 
 
+class CDNError(RuntimeError):
+    def __init__(self, status: int, endpoint: str) -> None:
+        self.status = status
+        super().__init__(f"微信 CDN {endpoint} 返回状态码 {status}")
+
+
 def trusted_url(url: str) -> str:
     parsed = urlsplit(url)
     host = parsed.hostname or ""
@@ -137,7 +143,7 @@ class Client:
         chunks = bytearray()
         async with session.get(url, allow_redirects=False) as response:
             if response.status != 200:
-                raise APIError(response.status, "cdn/download")
+                raise CDNError(response.status, "cdn/download")
             async for chunk in response.content.iter_chunked(65536):
                 chunks.extend(chunk)
                 if len(chunks) > self.max_bytes + 16:
@@ -185,7 +191,7 @@ class Client:
             url, data=encrypted, headers={"Content-Type": "application/octet-stream"}, allow_redirects=False
         ) as response:
             if response.status != 200:
-                raise APIError(response.status, "cdn/upload")
+                raise CDNError(response.status, "cdn/upload")
             query = response.headers.get("x-encrypted-param")
             if not query:
                 raise ValueError("微信图片上传响应缺少下载参数")

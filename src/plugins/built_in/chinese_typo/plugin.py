@@ -1,10 +1,13 @@
 """麦麦小工具：断句后注入错字，以及按关键词追加反应提示。纠正消息仍由主程序编排。"""
 
+from contextlib import suppress
 from functools import lru_cache
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, TypedDict, cast
+
 from maibot_sdk import HookHandler, MaiBotPlugin, PluginConfigBase
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, TypedDict, cast
 
 import asyncio
+import logging
 import random
 
 from .keyword_reaction import build_reaction_prompt
@@ -12,6 +15,8 @@ from .settings import ChineseTypoPluginConfig, TypoSettings
 
 if TYPE_CHECKING:
     from .typo_generator import ChineseTypoGenerator
+
+logger = logging.getLogger("typo_gen")
 
 
 @lru_cache(maxsize=8)
@@ -29,6 +34,13 @@ def _get_rule_generator(
         tone_error_rate=tone_error_rate,
         word_replace_rate=word_replace_rate,
     )
+
+
+def _clear_rule_caches(*, homophone_only: bool = False) -> None:
+    from .typo_generator import ChineseTypoGenerator
+
+    _get_rule_generator.cache_clear()
+    ChineseTypoGenerator.clear_caches(homophone_only=homophone_only)
 
 
 class ReplySegment(TypedDict):
@@ -82,14 +94,82 @@ def apply_typos(segments: List[ReplySegment], config: TypoSettings) -> List[Repl
 class ChineseTypoPlugin(MaiBotPlugin):
     config_model: ClassVar[type[PluginConfigBase] | None] = ChineseTypoPluginConfig
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._active = False
+        self._warmup_task: Optional[asyncio.Task[None]] = None
+
     async def on_load(self) -> None:
-        pass
+        self._active = True
+        self._schedule_warmup()
 
     async def on_unload(self) -> None:
-        pass
+        self._active = False
+        _clear_rule_caches()
+        await self._cancel_warmup()
+        _clear_rule_caches()
 
     async def on_config_update(self, scope: str, config_data: Dict[str, object], version: str) -> None:
-        pass
+        del version
+        if scope != "self":
+            return
+        self.set_plugin_config(config_data)
+        await self._cancel_warmup()
+        config = cast(ChineseTypoPluginConfig, self.config)
+        if not config.plugin.enabled or not config.typo.enabled or config.typo.mode != "rule":
+            _clear_rule_caches()
+            return
+        _get_rule_generator.cache_clear()
+        if config.typo.word_replace_rate <= 0:
+            from .typo_generator import ChineseTypoGenerator
+
+            ChineseTypoGenerator.clear_caches(homophone_only=True)
+        if self._active:
+            self._schedule_warmup()
+
+    def _schedule_warmup(self) -> None:
+        config = cast(ChineseTypoPluginConfig, self.config)
+        if not self._active or not config.plugin.enabled or not config.typo.enabled or config.typo.mode != "rule":
+            return
+        if self._warmup_task is not None and not self._warmup_task.done():
+            self._warmup_task.cancel()
+        self._warmup_task = asyncio.create_task(
+            self._warmup_rule_generator(
+                config.typo.error_rate,
+                config.typo.min_freq,
+                config.typo.tone_error_rate,
+                config.typo.word_replace_rate,
+            ),
+            name="chinese-typo-warmup",
+        )
+
+    async def _cancel_warmup(self) -> None:
+        task = self._warmup_task
+        self._warmup_task = None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    async def _warmup_rule_generator(
+        self,
+        error_rate: float,
+        min_freq: int,
+        tone_error_rate: float,
+        word_replace_rate: float,
+    ) -> None:
+        from .typo_generator import ChineseTypoGenerator
+
+        try:
+            await asyncio.to_thread(ChineseTypoGenerator.warm_up, build_homophones=word_replace_rate > 0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("中文错别字规则生成器后台预热失败")
+            return
+        if not self._active:
+            return
+        _get_rule_generator(error_rate, min_freq, tone_error_rate, word_replace_rate)
 
     @HookHandler("maisaka.reply.after_split", name="inject_chinese_typos")
     async def inject_chinese_typos(
