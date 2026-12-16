@@ -123,6 +123,8 @@ AMEMORIX_ADVANCED_FIELD_PATHS: set[str] = {
     "a_memorix.retrieval.top_k_final",
     "a_memorix.retrieval.top_k_paragraphs",
     "a_memorix.retrieval.top_k_relations",
+    "a_memorix.retrieval.topic_index_snapshot",
+    "a_memorix.retrieval.topic_build_scratch_dir",
     "a_memorix.retrieval.vector_pools.graph_expand_paragraph_k",
     "a_memorix.retrieval.vector_pools.graph_top_k",
     "a_memorix.retrieval.vector_pools.paragraph_top_k",

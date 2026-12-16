@@ -479,6 +479,35 @@
           "order": 9,
           "hint": "允许多路候选召回并发执行。",
           "choices": null
+        },
+        "topic_index_snapshot": {
+          "name": "topic_index_snapshot",
+          "type": "boolean",
+          "default": false,
+          "description": "保存完整话题索引的数值结果，重启后校验通过时复用。",
+          "label": "复用群聊话题索引快照",
+          "ui_type": "switch",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 10,
+          "hint": "首次群聊召回会顺序校验向量文件与元数据。输入有变更时仍需全量构建，慢盘启用前应评估读取时间。",
+          "choices": null
+        },
+        "topic_build_scratch_dir": {
+          "name": "topic_build_scratch_dir",
+          "type": "string",
+          "default": "",
+          "description": "群聊话题全量构建时存放临时向量矩阵的已有目录。",
+          "label": "群聊话题构建临时目录",
+          "ui_type": "text",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 11,
+          "hint": "留空使用内存。相对路径基于记忆数据目录。文件映射仍会占用内存，建议使用高速本地盘。",
+          "choices": null,
+          "advanced": true
         }
       }
     },

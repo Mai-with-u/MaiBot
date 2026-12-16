@@ -2823,6 +2823,30 @@ class AMemorixRetrievalConfig(ConfigBase):
     )
     """是否启用并行检索"""
 
+    topic_index_snapshot: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "复用群聊话题索引快照",
+                "en_US": "Reuse group chat topic index snapshots",
+                "ja_JP": "グループチャットのトピック索引スナップショットを再利用",
+            },
+        },
+    )
+    """完整构建后保存数值结果。重启后首次群聊召回顺序校验向量和元数据，输入一致时跳过重新聚类。"""
+
+    topic_build_scratch_dir: str = Field(
+        default="",
+        json_schema_extra={
+            "label": {
+                "zh_CN": "群聊话题构建临时目录",
+                "en_US": "Group chat topic build scratch directory",
+                "ja_JP": "グループチャットのトピック構築用一時ディレクトリ",
+            },
+        },
+    )
+    """留空时使用内存。指定已有目录后，全量构建将向量矩阵映射到临时文件。相对路径基于记忆数据目录，建议使用高速本地盘。"""
+
     search: AMemorixRetrievalSearchConfig = Field(
         default_factory=AMemorixRetrievalSearchConfig,
         json_schema_extra={

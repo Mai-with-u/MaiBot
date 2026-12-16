@@ -2798,6 +2798,30 @@ class TopicGraphRetriever:
                     return projected
 
             prev_builds = self._cached_index.full_build_count if self._cached_index is not None else 0
+            persistent = None
+            if self.config.topic_index_snapshot and not self.metadata_store._resolve_conn().in_transaction:
+                from .topic_graph_snapshot import TopicGraphSnapshot
+
+                restore = not force_rebuild and self._cached_index is None
+                # 摘要和行号必须属于同一个 SQLite 读视图。WAL 下人物核验等后台任务仍可提交进度。
+                with self.metadata_store.transaction() if restore else nullcontext():
+                    persistent = TopicGraphSnapshot(
+                        paragraphs=self.paragraph_vector_store, graph_vectors=self.graph_vector_store,
+                        graph=snapshot, metadata=self.metadata_store, solver=self.solver,
+                    )
+                    restored = persistent.load(cache_key) if restore else None
+                if restored is not None:
+                    # 读事务结束后再核对在线索引的版本，避免把并发新增的段落算进旧快照。
+                    current_key = self._vector_and_metadata_key()
+                    with self._graph_projection_lock, self.graph_store._state_lock:
+                        unchanged = (
+                            self.graph_store.graph_revision, self.graph_store.node_revision, *current_key,
+                        ) == cache_key
+                    if unchanged:
+                        self._cached_index = restored
+                        return restored
+                    del restored
+
             # 临时文件只用于全量构建。目录不参与求解签名，热查询和增量投影无需访问它。
             directory = self.build_scratch_dir
             if directory is not None:
@@ -2814,6 +2838,11 @@ class TopicGraphRetriever:
                 previous_full_builds=prev_builds,
                 vector_buffer=partial(topic_graph_workspace.scratch_matrix, directory) if directory else None,
             )
+            if persistent is not None:
+                try:
+                    persistent.save(index)
+                except OSError:
+                    logger.exception("话题索引已构建，但无法保存重启快照")
             self._cached_index = index
             return index
 
