@@ -237,3 +237,19 @@ async def test_cancelling_upload_holds_budget_until_worker_finishes(monkeypatch)
             await task
     with budget.reserve("test.plugin"):
         pass
+
+
+def test_http_service_create_app_runs_upload_lifespan(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.common.http_service import app as http_app
+
+    cleanup_called = Event()
+
+    def fake_cleanup() -> None:
+        cleanup_called.set()
+
+    monkeypatch.setattr(routes, "cleanup_uploads", fake_cleanup)
+    monkeypatch.setattr("src.webui.logs_ws.broadcast_log", AsyncMock())
+
+    app = http_app.create_app()
+    with TestClient(app):
+        assert cleanup_called.wait(timeout=2.0)
