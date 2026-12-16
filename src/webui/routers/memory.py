@@ -5217,7 +5217,23 @@ async def backfill_image_memories(
     """按固定消息上界分页检查，预览不写入，执行时重新校验每张图片。"""
 
     # 旧消息的 is_picture 标志不一定覆盖嵌套转发，必须按持久化组件树逐条识别。
-    records = await asyncio.to_thread(_load_backfill_message_records, limit, before_id, upper_id)
+    def read_page() -> Tuple[List[int], List[Tuple[int, SessionMessage | str, List[Tuple[str, Any]]]]]:
+        record_ids = []
+        matches = []
+        records = _load_backfill_message_records(limit, before_id, upper_id)
+        for record in records:
+            record_ids.append(record.id)
+            try:
+                message = SessionMessage.from_db_instance(record)
+            except Exception as exc:
+                matches.append((record.id, str(exc), []))
+                continue
+            components = list(iter_message_image_components(message.raw_message.components))
+            if components:
+                matches.append((record.id, message, components))
+        return record_ids, matches
+
+    record_ids, matches = await asyncio.to_thread(read_page)
     kernel = get_runtime_kernel()
     if kernel is None or kernel.image_memory_runtime is None:
         raise HTTPException(status_code=503, detail="图片记忆未启用")
@@ -5226,22 +5242,16 @@ async def backfill_image_memories(
     counts: dict[str, int] = {}
     processed_ids = set()
     failed_ids = set()
-    for record in records:
-        try:
-            message = SessionMessage.from_db_instance(record)
-        except Exception as exc:
-            items.append({"record_id": record.id, "category": "missing_source", "error": str(exc)})
+    for record_id, message, components in matches:
+        if isinstance(message, str):
+            items.append({"record_id": record_id, "category": "missing_source", "error": message})
             counts["missing_source"] = counts.get("missing_source", 0) + 1
-            failed_ids.add(record.id)
+            failed_ids.add(record_id)
             continue
-        for component_path, component in iter_message_image_components(message.raw_message.components):
-            chat_session = await asyncio.to_thread(_find_real_chat_session, str(message.session_id))
-            chat_name = (
-                await asyncio.to_thread(_get_chat_name, chat_session, {})
-                if chat_session
-                else "来源聊天流无法解析"
-            )
-            item = {"record_id": record.id, "message_id": message.message_id, "component_path": component_path,
+        chat_session = await asyncio.to_thread(_find_real_chat_session, str(message.session_id))
+        chat_name = await asyncio.to_thread(_get_chat_name, chat_session, {}) if chat_session else "来源聊天流无法解析"
+        for component_path, component in components:
+            item = {"record_id": record_id, "message_id": message.message_id, "component_path": component_path,
                     "chat_name": chat_name}
             category = "ready"
             try:
@@ -5266,26 +5276,25 @@ async def backfill_image_memories(
                         message, component_paths=[component_path],
                     )
                     category = "processed"
-                    processed_ids.add(record.id)
+                    processed_ids.add(record_id)
             except Exception as exc:
                 item["error"] = str(exc)
-                failed_ids.add(record.id)
+                failed_ids.add(record_id)
             finally:
                 component.binary_data = b""
             item["category"] = category
             items.append(item)
             counts[category] = counts.get(category, 0) + 1
-    record_ids = [int(record.id) for record in records if record.id is not None]
     return {
         "success": not failed_ids,
         "preview": preview,
-        "scanned_messages": len(records),
+        "scanned_messages": len(record_ids),
         "processed_messages": len(processed_ids),
         "failed_messages": len(failed_ids),
         "items": items,
         "counts": counts,
         "upper_id": upper_id or (max(record_ids) if record_ids else None),
-        "next_before_id": min(record_ids) if len(records) == limit and record_ids else None,
+        "next_before_id": min(record_ids) if len(record_ids) == limit and record_ids else None,
     }
 
 @router.delete("/images/occurrences/{occurrence_id}")
