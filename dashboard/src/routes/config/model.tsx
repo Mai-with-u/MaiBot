@@ -211,6 +211,7 @@ export function ModelConfigPage() {
     editingIndex,
     formErrors,
     setFormErrors,
+    openEditDialog: openEditDialogBase,
     handleSaveEdit,
     handleBatchAddModels,
     handleEditDialogClose,
@@ -242,7 +243,9 @@ export function ModelConfigPage() {
     handleTestModelCapability,
     // 模型批量
     selectedModels,
+    setSelectedModels,
     toggleModelSelection,
+    toggleSelectAll,
     batchDeleteDialogOpen,
     setBatchDeleteDialogOpen,
     openBatchDeleteDialog,
@@ -273,7 +276,7 @@ export function ModelConfigPage() {
   const changeModelKindFilter = (kind: ModelKindFilter) => {
     if (kind === modelKindFilter) return
     setModelKindFilter(kind)
-    mc.setSelectedModels(new Set())
+    setSelectedModels(new Set())
   }
   const shownModels = useMemo(
     () =>
@@ -552,31 +555,44 @@ export function ModelConfigPage() {
   }
 
   // 打开模型编辑对话框：重置高级设置可见性后委托核心 hook
-  const openEditDialog = (
-    model: ModelInfo | null,
-    index: number | null,
-    preferredProvider?: string,
-    modelType: ModelInfo['model_type'] = 'llm'
-  ) => {
-    setSpeechProviderDraft(null)
-    setModelNameTouched(false)
-    setExcludedDatesDraft((model?.price_excluded_dates ?? []).join(', '))
-    mc.openEditDialog(
-      model,
-      index,
-      () => setAdvancedModelSettingsVisible(false),
-      preferredProvider,
-      modelType
-    )
-  }
+  const openEditDialog = useCallback(
+    (
+      model: ModelInfo | null,
+      index: number | null,
+      preferredProvider?: string,
+      modelType: ModelInfo['model_type'] = 'llm'
+    ) => {
+      setSpeechProviderDraft(null)
+      setModelNameTouched(false)
+      setExcludedDatesDraft((model?.price_excluded_dates ?? []).join(', '))
+      openEditDialogBase(
+        model,
+        index,
+        () => setAdvancedModelSettingsVisible(false),
+        preferredProvider,
+        modelType
+      )
+    },
+    [openEditDialogBase]
+  )
 
-  const openAddModelDialog = (type: ModelCreationType) => {
-    openEditDialog(null, null, modelProviderFilter || undefined, type)
-  }
+  const openAddModelDialog = useCallback(
+    (type: ModelCreationType) => {
+      openEditDialog(null, null, modelProviderFilter || undefined, type)
+    },
+    [modelProviderFilter, openEditDialog]
+  )
 
-  const openProviderDialog = (provider: APIProvider | null, index: number | null) => {
-    openProviderDialogBase(provider, index)
-  }
+  const handleToggleSelectAll = useCallback(() => {
+    toggleSelectAll(shownModels)
+  }, [shownModels, toggleSelectAll])
+
+  const openProviderDialog = useCallback(
+    (provider: APIProvider | null, index: number | null) => {
+      openProviderDialogBase(provider, index)
+    },
+    [openProviderDialogBase]
+  )
 
   const handleModelEditDialogOpenChange = (open: boolean) => {
     // 移动端触摸嵌套弹窗时，Radix 可能把内层操作判定为外层的 outside-interaction。
@@ -1010,7 +1026,7 @@ export function ModelConfigPage() {
                         onDelete={openDeleteDialog}
                         onTest={handleTestModelCapability}
                         onToggleSelection={toggleModelSelection}
-                        onToggleSelectAll={() => mc.toggleSelectAll(shownModels)}
+                        onToggleSelectAll={handleToggleSelectAll}
                         isModelUsed={isModelUsed}
                         getModelTasks={getModelTasks}
                         testingModels={testingModels}
@@ -2777,7 +2793,7 @@ export function ModelConfigPage() {
           open={activeTab === 'configuration' && selectedModels.size > 0}
           count={selectedModels.size}
           countLabel="个模型"
-          onClear={() => mc.setSelectedModels(new Set())}
+          onClear={() => setSelectedModels(new Set())}
         >
           <Button
             type="button"

@@ -7,9 +7,9 @@ import { ScopedUserSelect } from '@/components/ScopedUserSelect'
 import { Input } from '@/components/ui/input'
 import { MultiSelect } from '@/components/ui/multi-select'
 import { Switch } from '@/components/ui/switch'
-import { getChatStreams } from '@/lib/chat-management-api'
 import { getRuntimeCommands, type RuntimeCommand } from '@/lib/plugin-api'
 import { cn } from '@/lib/utils'
+import { useChatStreamsQuery } from './hooks/useChatStreamsQuery'
 
 interface CommandRule {
   allow_chats: string[]
@@ -23,27 +23,42 @@ interface Props {
 
 export function CommandPermissions({ pluginSection, onChange }: Props) {
   const [commands, setCommands] = useState<RuntimeCommand[]>([])
-  const [chatOptions, setChatOptions] = useState<Array<{ label: string; value: string }>>([])
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState('')
-  const [error, setError] = useState('')
+  const [commandsError, setCommandsError] = useState<unknown>(null)
+  const chatsQuery = useChatStreamsQuery()
 
   useEffect(() => {
-    Promise.all([getRuntimeCommands(), getChatStreams()])
-      .then(([commandItems, chats]) => {
+    let cancelled = false
+    getRuntimeCommands()
+      .then((commandItems) => {
+        if (cancelled) return
         setCommands(commandItems)
         setSelectedId((current) => current || commandItems[0]?.id || '')
-        setChatOptions(
-          chats.map((chat) => ({
-            value: chat.session_id,
-            label: `${chat.display_name} · ${chat.platform}`,
-          }))
-        )
       })
-      .catch((reason: unknown) =>
-        setError(reason instanceof Error ? reason.message : '加载命令失败')
-      )
+      .catch((reason: unknown) => {
+        if (!cancelled) setCommandsError(reason)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [])
+
+  const chatOptions = useMemo(
+    () =>
+      (chatsQuery.data ?? []).map((chat) => ({
+        value: chat.session_id,
+        label: `${chat.display_name} · ${chat.platform}`,
+      })),
+    [chatsQuery.data]
+  )
+
+  const rawError = commandsError ?? chatsQuery.error
+  const error = rawError
+    ? rawError instanceof Error
+      ? rawError.message
+      : '加载命令失败'
+    : ''
 
   const filteredCommands = useMemo(() => {
     const keyword = query.trim().toLocaleLowerCase()

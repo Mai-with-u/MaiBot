@@ -111,16 +111,27 @@ function isRecord(value: unknown): value is ConfigSectionData {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-const serverKeyMap = new WeakMap<MCPServerDraft, string>()
-
-function getServerKey(server: MCPServerDraft): string {
-  let key = serverKeyMap.get(server)
-  if (!key) {
-    key = generateId()
-    serverKeyMap.set(server, key)
+function createWeakKeyHelper<T extends object>() {
+  const keyMap = new WeakMap<T, string>()
+  return {
+    get(item: T): string {
+      let key = keyMap.get(item)
+      if (!key) {
+        key = generateId()
+        keyMap.set(item, key)
+      }
+      return key
+    },
+    transfer(from: T, to: T): string {
+      const key = this.get(from)
+      keyMap.set(to, key)
+      return key
+    },
   }
-  return key
 }
+
+const serverKeys = createWeakKeyHelper<MCPServerDraft>()
+const rootKeys = createWeakKeyHelper<MCPRootConfig>()
 
 // TOML 允许省略有默认值的字段。只在展示和校验时补齐，保留原始草稿。
 function serverFields(server: MCPServerDraft): MCPServerConfig {
@@ -219,7 +230,10 @@ const MCPRootItemsEditor: FieldHookComponent = ({ value, onChange }) => {
   const roots = (value ?? []) as MCPRootConfig[]
 
   const updateRoot = (index: number, patch: Partial<MCPRootConfig>) => {
-    onChange?.(roots.map((root, rootIndex) => (rootIndex === index ? { ...root, ...patch } : root)))
+    const currentRoot = roots[index]
+    const nextRoot = { ...currentRoot, ...patch }
+    rootKeys.transfer(currentRoot, nextRoot)
+    onChange?.(roots.map((root, rootIndex) => (rootIndex === index ? nextRoot : root)))
   }
 
   return (
@@ -244,11 +258,13 @@ const MCPRootItemsEditor: FieldHookComponent = ({ value, onChange }) => {
           尚未暴露任何 Root。
         </div>
       ) : (
-        roots.map(({ enabled = true, name = '', uri = '' }, index) => (
-          <div
-            key={`${uri}-${index}`}
-            className="bg-muted/20 grid gap-2 rounded-md border p-3 md:grid-cols-[auto_1fr_1fr_auto]"
-          >
+        roots.map((root, index) => {
+          const { enabled = true, name = '', uri = '' } = root
+          return (
+            <div
+              key={rootKeys.get(root)}
+              className="bg-muted/20 grid gap-2 rounded-md border p-3 md:grid-cols-[auto_1fr_1fr_auto]"
+            >
             <Switch
               checked={enabled}
               onCheckedChange={(enabled) => updateRoot(index, { enabled })}
@@ -279,7 +295,8 @@ const MCPRootItemsEditor: FieldHookComponent = ({ value, onChange }) => {
               <p className="text-destructive text-xs md:col-start-3">启用的 Root 必须填写 URI</p>
             )}
           </div>
-        ))
+          )
+        })
       )}
     </div>
   )
@@ -315,10 +332,10 @@ function MCPServersBlockEditor({
   }
 
   const updateServer = (index: number, patch: Partial<MCPServerDraft>) => {
-    const key = getServerKey(servers[index])
+    const key = serverKeys.get(servers[index])
     clearTest(key)
     const nextServer = { ...servers[index], ...patch }
-    serverKeyMap.set(nextServer, key)
+    serverKeys.transfer(servers[index], nextServer)
     onChange(
       servers.map((server, serverIndex) => (serverIndex === index ? nextServer : server))
     )
@@ -348,7 +365,7 @@ function MCPServersBlockEditor({
   }
 
   const removeServer = (index: number) => {
-    clearTest(getServerKey(servers[index]))
+    clearTest(serverKeys.get(servers[index]))
     onChange(servers.filter((_, serverIndex) => serverIndex !== index))
   }
 
@@ -405,7 +422,7 @@ function MCPServersBlockEditor({
         ) : (
           servers.map((draft, index) => {
             const server = serverFields(draft)
-            const key = getServerKey(draft)
+            const key = serverKeys.get(draft)
             const errors = validateMCPServer(server, servers, index)
             const testErrors = server.enabled
               ? errors
@@ -708,7 +725,7 @@ export function MCPExtensionList({
   const servers = mcp?.servers ?? []
   const query = searchQuery.trim().toLowerCase()
   const visible = servers
-    .map((draft) => ({ key: getServerKey(draft), server: serverFields(draft) }))
+    .map((draft) => ({ key: serverKeys.get(draft), server: serverFields(draft) }))
     .filter(({ server }) =>
       `${server.name} MCP ${server.transport}`.toLowerCase().includes(query)
     )

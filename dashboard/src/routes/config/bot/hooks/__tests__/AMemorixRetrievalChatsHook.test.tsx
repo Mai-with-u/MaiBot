@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -8,7 +10,14 @@ import {
   buildAMemorixRetrievalChatTokenOptions,
   resolveAMemorixRetrievalChatsCopy,
 } from '../AMemorixRetrievalChatsHook.utils'
-import type { ChatStream } from '@/lib/chat-management-api'
+import { getChatStreams, type ChatStream } from '@/lib/chat-management-api'
+
+function renderWithQueryClient(ui: ReactNode) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  return render(<QueryClientProvider client={client}>{ui}</QueryClientProvider>)
+}
 
 vi.mock('@/lib/chat-management-api', () => ({
   getChatStreams: vi.fn(
@@ -69,7 +78,7 @@ describe('AMemorixRetrievalChatsHook', () => {
     const user = userEvent.setup()
     const onChange = vi.fn()
 
-    render(
+    renderWithQueryClient(
       <AMemorixRetrievalChatsHook
         fieldPath="a_memorix.filter.retrieval.chat_summary.chats"
         onChange={onChange}
@@ -112,7 +121,7 @@ describe('AMemorixRetrievalChatsHook', () => {
   it('keeps the entry filter chat list inside the add dialog', async () => {
     const user = userEvent.setup()
 
-    render(
+    renderWithQueryClient(
       <AMemorixRetrievalChatsHook
         fieldPath="a_memorix.filter.chats"
         schema={{
@@ -172,5 +181,33 @@ describe('AMemorixRetrievalChatsHook', () => {
     expect(screen.getByText('已启用，黑名单，1 个来源 token')).toBeInTheDocument()
     expect(screen.getByText('未启用，黑名单，0 个来源 token')).toBeInTheDocument()
     expect(screen.getByText('已启用，白名单，2 个来源 token')).toBeInTheDocument()
+  })
+
+  it('shares a single getChatStreams request across multiple retrieval chat hooks', async () => {
+    vi.mocked(getChatStreams).mockClear()
+    const user = userEvent.setup()
+
+    renderWithQueryClient(
+      <>
+        <AMemorixRetrievalChatsHook fieldPath="a_memorix.filter.chats" value={[]} />
+        <AMemorixRetrievalChatsHook
+          fieldPath="a_memorix.filter.retrieval.chat_stream.chats"
+          value={[]}
+        />
+        <AMemorixRetrievalChatsHook
+          fieldPath="a_memorix.filter.retrieval.chat_summary.chats"
+          value={[]}
+        />
+        <AMemorixRetrievalChatsHook
+          fieldPath="a_memorix.filter.retrieval.episode.chats"
+          value={[]}
+        />
+      </>
+    )
+
+    const addButtons = screen.getAllByRole('button', { name: '添加聊天流' })
+    await user.click(addButtons[0])
+    expect(await screen.findByLabelText('选择 stream:session-group')).toBeInTheDocument()
+    expect(getChatStreams).toHaveBeenCalledTimes(1)
   })
 })
