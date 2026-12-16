@@ -323,11 +323,12 @@ client_type = "gemini"
 
     assert result["network_ok"] is True
     assert result["api_key_valid"] is True
-    assert captured_kwargs == {
-        "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "api_key": "valid-gemini-key",
-        "client_type": "gemini",
-    }
+    provider = captured_kwargs["provider"]
+    assert isinstance(provider, model_routes.APIProvider)
+    assert provider.name == "Gemini"
+    assert provider.base_url == "https://generativelanguage.googleapis.com/v1beta"
+    assert provider.api_key == "valid-gemini-key"
+    assert provider.client_type == "gemini"
 
 
 @pytest.mark.asyncio
@@ -602,3 +603,157 @@ async def test_get_models_by_url_rejects_unknown_client_type_or_parser(monkeypat
             parser="unknown_parser",
         )
     assert bad_parser_exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_test_configured_model_runs_plugin_provider_on_main_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WBE-P1-01：插件注册的 LLM Client 必须在主循环上创建、调用与关闭。"""
+    from src.llm_models.model_client.base_client import APIResponse, ClientProviderRegistration
+    from src.llm_models.payload_content.context_item import build_portable_output_items
+
+    model_routes = load_model_routes(monkeypatch)
+    events: list[str] = []
+
+    async def run_main(coro):
+        events.append("main_loop:enter")
+        try:
+            return await coro
+        finally:
+            events.append("main_loop:exit")
+
+    async def to_thread_probe(fn, *args, **kwargs):
+        events.append(f"to_thread:{getattr(fn, '__name__', fn)}")
+        return fn(*args, **kwargs)
+
+    fake_client = SimpleNamespace(
+        api_provider=None,
+        aclose=AsyncMock(side_effect=lambda: events.append("client:aclose")),
+        get_support_image_formats=lambda: ["png"],
+    )
+
+    def get_client(provider, *, force_new):
+        assert force_new is True
+        events.append("client:create")
+        fake_client.api_provider = provider
+        return fake_client
+
+    async def attempt(self, api_provider, client, request, model_name):
+        events.append("orchestrator:attempt")
+        return APIResponse(output_items=build_portable_output_items(content="ok", logical_turn_id="plugin-test"))
+
+    plugin_registration = ClientProviderRegistration(
+        client_type="plugin.custom_llm",
+        factory=lambda provider: fake_client,
+        owner_plugin_id="plugin.provider",
+    )
+    monkeypatch.setattr(model_routes, "is_client_type_loaded", lambda ct: True)
+    monkeypatch.setattr(model_routes.client_registry, "client_registry", {"plugin.custom_llm": plugin_registration})
+    monkeypatch.setattr(model_routes.client_registry, "get_client_class_instance", get_client)
+    monkeypatch.setattr(model_routes, "run_on_main_loop", run_main)
+    monkeypatch.setattr(model_routes.asyncio, "to_thread", to_thread_probe)
+    monkeypatch.setattr(model_routes.LLMOrchestrator, "_attempt_request_on_model_with_timeout", attempt)
+    monkeypatch.setattr(model_routes, "_build_model_test_tools", lambda: [])
+
+    result = await model_routes._test_configured_model(
+        {
+            "name": "插件回复模型",
+            "model_type": "llm",
+            "model_identifier": "mai_replier",
+            "api_provider": "PluginProv",
+        },
+        {
+            "name": "PluginProv",
+            "base_url": "https://plugin.local/v1",
+            "client_type": "plugin.custom_llm",
+        },
+    )
+
+    assert result.success is True
+    assert events[0] == "to_thread:_build_replyer_test_context_factory"
+    assert events[1:3] == ["main_loop:enter", "client:create"]
+    assert "to_thread:get_client_class_instance" not in events
+    assert events[-2:] == ["client:aclose", "main_loop:exit"]
+    assert events.index("main_loop:enter") < events.index("orchestrator:attempt") < events.index("client:aclose")
+
+
+@pytest.mark.asyncio
+async def test_test_provider_connection_forwards_provider_auth_headers_query_and_reuses_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WBE-P2-20：按保存配置透传鉴权头/自定义头/查询参数/模型列表路径并复用单 AsyncClient。"""
+    import httpx
+
+    model_routes = load_model_routes(monkeypatch)
+    sentinel_ssl = object()
+    monkeypatch.setattr(model_routes, "get_shared_ssl_context_async", AsyncMock(return_value=sentinel_ssl))
+
+    calls: list[dict[str, Any]] = []
+    client_inits: list[dict[str, Any]] = []
+    base_client_factory = build_async_client_factory(
+        responses=[FakeResponse(200), FakeResponse(200)],
+        calls=calls,
+    )
+
+    class RecordingAsyncClient(base_client_factory):
+        def __init__(self, *args: Any, **kwargs: Any):
+            super().__init__(*args, **kwargs)
+            client_inits.append(kwargs)
+
+    monkeypatch.setattr(model_routes.httpx, "AsyncClient", RecordingAsyncClient)
+
+    provider = model_routes.APIProvider(
+        name="CustomAuth",
+        base_url="https://api.example.com/v1/",
+        api_key="secret-k",
+        client_type="openai",
+        auth_type="header",
+        auth_header_name="X-Api-Key",
+        auth_header_prefix="Token",
+        default_headers={"X-Custom": "1"},
+        default_query={"api-version": "2025-01"},
+        model_list_endpoint="/custom/models",
+    )
+    result = await model_routes._test_provider_connection(provider=provider)
+
+    assert result["network_ok"] is True
+    assert result["api_key_valid"] is True
+    assert len(client_inits) == 1
+    assert client_inits[0]["verify"] is sentinel_ssl
+    assert client_inits[0]["follow_redirects"] is False
+    assert isinstance(client_inits[0]["timeout"], httpx.Timeout)
+    assert len(calls) == 2
+    assert calls[0]["url"] == "https://api.example.com/v1"
+    assert calls[1]["url"] == "https://api.example.com/v1/custom/models"
+    assert calls[1]["headers"]["X-Api-Key"] == "Token secret-k"
+    assert calls[1]["headers"]["X-Custom"] == "1"
+    assert calls[1]["params"] == {"api-version": "2025-01"}
+
+
+@pytest.mark.asyncio
+async def test_test_provider_connection_skips_key_probe_when_auth_type_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WBE-P2-20：auth_type='none' 时仅测网络连通性，不执行 API Key 探测。"""
+    model_routes = load_model_routes(monkeypatch)
+    monkeypatch.setattr(model_routes, "get_shared_ssl_context_async", AsyncMock(return_value=None))
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        model_routes.httpx,
+        "AsyncClient",
+        build_async_client_factory(responses=[FakeResponse(200)], calls=calls),
+    )
+
+    provider = model_routes.APIProvider(
+        name="LocalOllama",
+        base_url="http://127.0.0.1:11434/v1",
+        api_key="ignored",
+        client_type="openai",
+        auth_type="none",
+    )
+    result = await model_routes._test_provider_connection(provider=provider)
+
+    assert result["network_ok"] is True
+    assert result["api_key_valid"] is None
+    assert len(calls) == 1

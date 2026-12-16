@@ -1,5 +1,4 @@
 from email.message import Message
-from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -9,6 +8,7 @@ import json
 import subprocess
 
 from fastapi import HTTPException
+import httpx
 import pytest
 
 from src.webui.services import git_mirror_service as git
@@ -152,48 +152,129 @@ def test_marketplace_listing_only_calls_selected_information_source(monkeypatch,
     assert all(urlsplit(url).hostname == expected for url in calls)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("media_type,size,status", [
     ("image/webp", 32, 200),
     ("text/html", 32, 502),
     ("image/webp", 512 * 1024 + 1, 502),
 ])
-def test_cnb_icon_proxy_validates_images_and_sets_browser_cache(monkeypatch, media_type, size, status):
-    from fastapi import HTTPException
+async def test_cnb_icon_proxy_validates_images_and_sets_browser_cache(monkeypatch, media_type, size, status):
+    sentinel_ssl = object()
+    monkeypatch.setattr(icon_routes, "get_shared_ssl_context_async", AsyncMock(return_value=sentinel_ssl))
 
-    monkeypatch.setattr(icon_routes, "get_shared_ssl_context", lambda: None)
-    class _IconResponse(BytesIO):
-        def __init__(self, payload: bytes, media_type: str) -> None:
-            super().__init__(payload)
-            self.headers = Message()
-            self.headers["Content-Type"] = media_type
+    client_init_kwargs = {}
+    stream_calls = []
 
-    response = _IconResponse(b"x" * size, media_type)
-    opener = Mock()
-    opener.open.return_value = response
-    monkeypatch.setattr(icon_routes, "build_opener", lambda *args: opener)
+    class _IconStreamResponse:
+        def __init__(self, payload: bytes, content_type: str) -> None:
+            self._payload = payload
+            self.headers = httpx.Headers({"Content-Type": content_type})
+            self.status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> bool:
+            return False
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 300:
+                request = httpx.Request("GET", stream_calls[-1]["url"])
+                response = httpx.Response(self.status_code, request=request)
+                raise httpx.HTTPStatusError(f"HTTP {self.status_code}", request=request, response=response)
+
+        async def aiter_bytes(self):
+            yield self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs):
+            client_init_kwargs.update(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> bool:
+            return False
+
+        def stream(self, method: str, url: str, headers: dict | None = None):
+            stream_calls.append({"method": method, "url": url, "headers": headers})
+            return _IconStreamResponse(b"x" * size, media_type)
+
+    monkeypatch.setattr(icon_routes.httpx, "AsyncClient", _FakeAsyncClient)
     url = "https://cnb.cool/Mai-with-u/plugin-repo/-/git/raw/main/icons/a.webp"
     if status != 200:
         with pytest.raises(HTTPException) as error:
-            icon_routes.get_market_icon(url)
+            await icon_routes.get_market_icon(url)
         assert error.value.status_code == status
     else:
-        result = icon_routes.get_market_icon(url)
+        result = await icon_routes.get_market_icon(url)
         assert result.body == b"x" * size
         assert result.media_type == "image/webp"
         assert result.headers["cache-control"] == "private, max-age=3600"
         assert "cross-origin-resource-policy" not in result.headers
-    assert opener.open.call_count == 1
-    assert opener.open.call_args.args[0].full_url == url
+    assert client_init_kwargs == {"verify": sentinel_ssl, "follow_redirects": False, "timeout": 8.0}
+    assert stream_calls == [{"method": "GET", "url": url, "headers": {"User-Agent": "MaiBot", "Accept": "image/*"}}]
 
 
+@pytest.mark.asyncio
+async def test_cnb_icon_proxy_aborts_streaming_on_oversized_payload_or_redirect(monkeypatch):
+    monkeypatch.setattr(icon_routes, "get_shared_ssl_context_async", AsyncMock(return_value=None))
+    chunks_yielded = 0
+
+    class _ChunkedResponse:
+        def __init__(self, status_code: int) -> None:
+            self.headers = httpx.Headers({"Content-Type": "image/png"})
+            self.status_code = status_code
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> bool:
+            return False
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 300:
+                req = httpx.Request("GET", "https://cnb.cool/Mai-with-u/plugin-repo/-/git/raw/main/a.png")
+                resp = httpx.Response(self.status_code, request=req)
+                raise httpx.HTTPStatusError("redirect blocked", request=req, response=resp)
+
+        async def aiter_bytes(self):
+            nonlocal chunks_yielded
+            for _ in range(10):
+                chunks_yielded += 1
+                yield b"a" * (128 * 1024)
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> bool:
+            return False
+
+        def stream(self, method: str, url: str, headers: dict | None = None):
+            return _ChunkedResponse(302 if "redirect" in url else 200)
+
+    monkeypatch.setattr(icon_routes.httpx, "AsyncClient", _FakeAsyncClient)
+    with pytest.raises(HTTPException) as oversized_exc:
+        await icon_routes.get_market_icon("https://cnb.cool/Mai-with-u/plugin-repo/-/git/raw/main/big.png")
+    assert oversized_exc.value.status_code == 502
+    assert chunks_yielded == 5
+
+    with pytest.raises(HTTPException) as redirect_exc:
+        await icon_routes.get_market_icon("https://cnb.cool/Mai-with-u/plugin-repo/-/git/raw/main/redirect.png")
+    assert redirect_exc.value.status_code == 502
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("url", [
     "https://example.com/icon.webp",
     "https://cnb.cool/other/repo/-/git/raw/main/icon.webp",
     "https://cnb.cool/Mai-with-u/plugin-repo/-/git/raw/main/%2e%2e/icon.webp",
 ])
-def test_cnb_icon_proxy_rejects_non_market_paths(monkeypatch, url):
-    from fastapi import HTTPException
-
+async def test_cnb_icon_proxy_rejects_non_market_paths(monkeypatch, url):
     with pytest.raises(HTTPException) as error:
-        icon_routes.get_market_icon(url)
+        await icon_routes.get_market_icon(url)
     assert error.value.status_code == 400

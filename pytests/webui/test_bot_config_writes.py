@@ -184,3 +184,140 @@ def test_config_editors_reject_stale_snapshots_and_return_updated_revisions(bot_
     raw = config.get_bot_config_raw()
     result = config.update_bot_config_raw(raw["content"].replace("第二次", "第三次"), raw["revision"])
     assert result["revision"] == config.get_bot_config_raw()["revision"]
+
+
+def test_bot_and_model_configs_delete_dynamic_dict_keys_and_preserve_skip_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WBE-P1-05：bot_config 与 model_config 按 Schema replace_paths 删键，且保留 inner.version 与注释。"""
+    bot_path = tmp_path / "bot_config.toml"
+    bot_path.write_text(
+        """[inner]
+version = "9.9.9"
+
+[log]
+# 保留日志注释
+[log.library_log_levels]
+a = "DEBUG"
+old = "INFO"
+
+[plugin]
+# 保留插件注释
+[plugin.command_permissions."/old"]
+allow_users = ["100"]
+
+[plugin.command_permissions."/keep"]
+allow_users = ["200"]
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "shared_settings_path", lambda: None)
+
+    config._save_bot_config_section("log", {"library_log_levels": {"a": "WARNING"}})
+    config.update_bot_config(
+        {
+            "plugin": {"command_permissions": {"/keep": {"allow_users": ["200", "300"], "allow_chats": []}}},
+            "inner": {"version": "0.0.1"},
+        }
+    )
+
+    saved_bot_raw = bot_path.read_text(encoding="utf-8")
+    saved_bot = tomlkit.parse(saved_bot_raw).unwrap()
+    assert saved_bot["inner"]["version"] == "9.9.9"
+    assert saved_bot["log"]["library_log_levels"] == {"a": "WARNING"}
+    assert saved_bot["plugin"]["command_permissions"] == {"/keep": {"allow_users": ["200", "300"], "allow_chats": []}}
+    assert "# 保留日志注释" in saved_bot_raw
+    assert "# 保留插件注释" in saved_bot_raw
+
+    model_path = tmp_path / "model_config.toml"
+    model_path.write_text(
+        """[inner]
+version = "8.8.8"
+
+[web]
+# 保留 web 注释
+[web.services]
+stale = { base_url = "https://old.example" }
+active = { base_url = "https://new.example" }
+
+[model_task_config]
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "shared_models_path", lambda: None)
+    loaded = config.get_model_config()["config"]
+    loaded.pop("_warnings", None)
+    config._save_effective_model_config(
+        {
+            **loaded,
+            "inner": {"version": "0.0.1"},
+            "web": {"services": {"active": {"base_url": "https://new.example"}}},
+        }
+    )
+
+    saved_model_raw = model_path.read_text(encoding="utf-8")
+    saved_model = tomlkit.parse(saved_model_raw).unwrap()
+    assert saved_model["inner"]["version"] == "8.8.8"
+    assert saved_model["web"]["services"] == {"active": {"base_url": "https://new.example"}}
+    assert "# 保留 web 注释" in saved_model_raw
+
+
+def test_list_and_get_prompt_files_skip_validation_io_when_uncustomized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WBE-P2-19：未自定义 Prompt 不触发模板正文读取或占位符提取，仅对已自定义条目执行校验。"""
+    prompts_dir = tmp_path / "prompts"
+    custom_dir = tmp_path / "custom_prompts"
+    zh_default = prompts_dir / "zh_CN"
+    zh_custom = custom_dir / "zh_CN"
+    zh_default.mkdir(parents=True)
+    zh_custom.mkdir(parents=True)
+
+    (zh_default / "a.prompt").write_text("你好 {user}", encoding="utf-8")
+    (zh_default / "b.prompt").write_text("普通模板 {place}", encoding="utf-8")
+    (zh_custom / "a.prompt").write_text("自定义 {user} {extra}", encoding="utf-8")
+
+    monkeypatch.setattr(config, "PROMPTS_DIR", prompts_dir)
+    monkeypatch.setattr(config, "CUSTOM_PROMPTS_DIR", custom_dir)
+    monkeypatch.setattr(
+        config,
+        "list_prompt_templates",
+        lambda locale=None, prompts_root=None: {
+            "a": SimpleNamespace(path=(zh_default / "a.prompt").resolve(), metadata=None),
+            "b": SimpleNamespace(path=(zh_default / "b.prompt").resolve(), metadata=None),
+        },
+    )
+
+    extracted: list[str] = []
+    original_extract = config.extract_prompt_placeholders
+
+    def spy_extract(content: str) -> set[str]:
+        extracted.append(content)
+        return original_extract(content)
+
+    monkeypatch.setattr(config, "extract_prompt_placeholders", spy_extract)
+
+    catalog = config.list_prompt_files()
+    items = {item.name: item for item in catalog.files["zh_CN"]}
+    assert items["a.prompt"].customized is True
+    assert items["a.prompt"].validation.valid is False
+    assert items["b.prompt"].customized is False
+    assert items["b.prompt"].validation.valid is True
+    assert extracted == ["你好 {user}", "自定义 {user} {extra}"]
+
+    extracted.clear()
+    detail = config.get_prompt_file("zh_CN", "b.prompt")
+    assert detail.customized is False
+    assert detail.validation.valid is True
+    assert extracted == []
+
+
+def test_coerce_numeric_value_preserves_booleans() -> None:
+    """WBE-P3-13：target_type=str 时不把布尔值强转为字符串。"""
+    from typing import Union
+
+    assert config._coerce_numeric_value(True, str) is True
+    assert config._coerce_numeric_value(False, str) is False
+    assert config._coerce_value_by_annotation(True, Union[str, bool]) is True
+    assert config._coerce_numeric_value("42", int) == 42

@@ -251,6 +251,7 @@ async def _invoke(
             raise HTTPException(status_code=504, detail="插件调用超时；操作可能仍在执行，请核实结果后再试") from exc
         raise HTTPException(status_code=502, detail="插件运行时调用失败，请查看插件日志") from exc
     except Exception as exc:
+        logger.exception(f"插件 WebUI 扩展调用失败: plugin_id={plugin_id}, page_id={page_id}, kind={kind}, name={name}")
         raise HTTPException(status_code=502, detail="插件运行时调用失败，请查看插件日志") from exc
     finally:
         remaining = _inflight[plugin_id] - 1
