@@ -369,6 +369,7 @@ class SessionMessage(MaiMessage):
 
         # 先保存图片再获取描述；保存失败时上抛并保留原始字节，供调用方处理失败。
         desc = await image_manager.get_image_description(
+            image_hash=component.binary_hash or None,
             image_bytes=component.binary_data,
             wait_for_build=enable_heavy_media_analysis,
         )
@@ -404,6 +405,7 @@ class SessionMessage(MaiMessage):
 
         # 获取表情包描述。原件缓存失败时保留字节，供入站重试。
         tuple_content = await emoji_manager.get_emoji_description(
+            emoji_hash=component.binary_hash or None,
             emoji_bytes=component.binary_data,
             session_id=self.session_id,
             wait_for_build=enable_heavy_media_analysis,

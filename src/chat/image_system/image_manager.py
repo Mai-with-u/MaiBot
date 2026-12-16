@@ -116,7 +116,6 @@ class ImageManager:
             ValueError: 如果未提供有效的图片哈希值或图片字节数据
             Exception: 在查询数据库、保存图片或生成描述过程中发生的其他异常
         """
-        saved_image: Optional[MaiImage] = None
         if image_bytes:
             # 描述可以比缓存文件保留更久，命中描述不能跳过文件恢复。
             # 保存失败必须上抛，调用方才能保留原始字节，避免误认为图片已持久化。
@@ -125,20 +124,20 @@ class ImageManager:
             if saved_image.vlm_processed and saved_image.description:
                 return saved_image.description
         elif image_hash:
-            hash_str = image_hash
             try:
-                record = await asyncio.to_thread(self._get_image_record, hash_str)
+                record = await asyncio.to_thread(self._get_image_record, image_hash)
             except Exception as e:
                 logger.error(f"查询图片描述时发生错误: {e}")
-                record = None
-            if record is not None and record.vlm_processed and record.description:
+                return ""
+            if record is None:
+                logger.warning("图片哈希值未找到，且未提供图片字节数据，返回无描述")
+                return ""
+            if record.vlm_processed and record.description:
                 return record.description
+            return ""
         else:
             raise ValueError("必须提供图片哈希值或图片字节数据")
 
-        if saved_image is None:
-            logger.warning("图片哈希值未找到，且未提供图片字节数据，返回无描述")
-            return ""
         if not config_manager.is_vlm_task_configured():
             logger.info("未配置 VLM 模型，跳过图片识别")
             return ""
