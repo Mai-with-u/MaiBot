@@ -4,7 +4,7 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 import os
 import pytest
@@ -12,12 +12,14 @@ from PIL import Image
 
 from src.agent import images as agent_images
 from src.agent import messaging as agent_messaging
+from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import (
     ForwardComponent,
     ForwardNodeComponent,
     ImageComponent,
     MessageSequence,
     ReplyComponent,
+    TextComponent,
 )
 from src.maisaka.context.message_id_alias import to_display_message_id
 from src.maisaka.context.messages import ContentContextMessage
@@ -29,9 +31,9 @@ def _make_png_bytes(width: int = 32, height: int = 32, color: tuple[int, int, in
     return buf.getvalue()
 
 
-def _make_oversized_png_bytes(target_min_bytes: int = 3_100_000) -> bytes:
+def _make_oversized_png_bytes(target_min_bytes: int = 2_400_000) -> bytes:
     """构造超过出站大小阈值的无损噪声 PNG（带 Alpha 通道）。"""
-    width, height = 1200, 900
+    width, height = 1000, 800
     raw = os.urandom(width * height * 4)
     img = Image.frombytes("RGBA", (width, height), raw)
     buf = BytesIO()
@@ -41,11 +43,10 @@ def _make_oversized_png_bytes(target_min_bytes: int = 3_100_000) -> bytes:
     return data
 
 
-def _fake_session_message(message_id: str, components: List[Any]) -> Any:
-    return SimpleNamespace(
-        message_id=message_id,
-        raw_message=SimpleNamespace(components=components),
-    )
+def _make_session_message(message_id: str, components: List[Any]) -> SessionMessage:
+    msg = SessionMessage(message_id=message_id, timestamp=datetime.now(), platform="qq")
+    msg.raw_message = MessageSequence(components)
+    return msg
 
 
 class _FakeService:
@@ -54,7 +55,11 @@ class _FakeService:
         self.agent_id = agent_id
 
     def image_path(self, reference: str) -> Path:
-        return (self.workspace / reference).resolve()
+        workspace = self.workspace.resolve()
+        path = (workspace / Path(reference).expanduser()).resolve()
+        if not path.is_relative_to(workspace):
+            raise ValueError("附图必须位于当前 Agent 工作目录。")
+        return path
 
 
 @pytest.mark.asyncio
@@ -74,9 +79,10 @@ async def test_outbound_image_db_fallback_handles_compacted_reply_alias_hash_and
     other_chat_png = _make_png_bytes(20, 20, (90, 90, 90, 255))
     other_chat_img = ImageComponent(binary_hash="", binary_data=other_chat_png)
 
-    msg_compacted = _fake_session_message("584880728", [small_img])
-    msg_reply = _fake_session_message("584880999", [ReplyComponent(target_message_id="584880728")])
-    msg_forward = _fake_session_message(
+    msg_compacted = _make_session_message("584880728", [small_img])
+    msg_reply = _make_session_message("584880999", [ReplyComponent(target_message_id="584880728")])
+    msg_text_only = _make_session_message("584881000", [TextComponent("纯文本消息")])
+    msg_forward = _make_session_message(
         "584881111",
         [
             ForwardNodeComponent(
@@ -91,14 +97,15 @@ async def test_outbound_image_db_fallback_handles_compacted_reply_alias_hash_and
             )
         ],
     )
-    msg_other_chat = _fake_session_message("999000111", [other_chat_img])
+    msg_other_chat = _make_session_message("999000111", [other_chat_img])
 
-    db_by_chat = {
-        chat_a: [msg_compacted, msg_reply, msg_forward],
+    db_by_chat: Dict[str, List[SessionMessage]] = {
+        chat_a: [msg_compacted, msg_reply, msg_text_only, msg_forward],
         chat_b: [msg_other_chat],
     }
+    recent_scan_calls = 0
 
-    def fake_get_message_by_id(message_id: str, chat_id: Optional[str] = None) -> Any:
+    def fake_get_message_by_id(message_id: str, chat_id: Optional[str] = None) -> Optional[SessionMessage]:
         pool = db_by_chat.get(chat_id or "", [])
         for item in pool:
             if item.message_id == message_id:
@@ -111,12 +118,14 @@ async def test_outbound_image_db_fallback_handles_compacted_reply_alias_hash_and
         end_time: float,
         limit: int = 0,
         limit_mode: str = "latest",
-    ) -> List[Any]:
+    ) -> List[SessionMessage]:
+        nonlocal recent_scan_calls
+        recent_scan_calls += 1
         del start_time, end_time, limit_mode
         pool = db_by_chat.get(chat_id, [])
         return pool[-limit:] if limit > 0 else list(pool)
 
-    async def empty_in_memory_sources(caller: str) -> dict[str, List[ImageComponent]]:
+    async def empty_in_memory_sources(caller: str) -> Dict[str, List[ImageComponent]]:
         del caller
         return {}
 
@@ -126,38 +135,67 @@ async def test_outbound_image_db_fallback_handles_compacted_reply_alias_hash_and
     monkeypatch.setattr(message_service, "get_message_by_id", fake_get_message_by_id)
     monkeypatch.setattr(message_service, "get_messages_by_time_in_chat", fake_get_messages_by_time_in_chat)
 
-    service = _FakeService(tmp_path)
+    service = cast(Any, _FakeService(tmp_path))
 
     # 1. 被上下文压缩裁出内存的消息：直接按 message_id 回溯，且普通小图保持 PNG 原始字节保真
-    imgs, atts = await agent_images.resolve_images(service, chat_a, ["584880728"])  # type: ignore[arg-type]
+    imgs, atts = await agent_images.resolve_images(service, chat_a, ["584880728"])
     assert len(imgs) == 1
     assert imgs[0].binary_data == small_png
     assert atts[0]["path"].endswith(".png")
 
     # 2. 引用带图消息的纯文本回复：允许 1 跳追溯同一聊天内的被引用消息图片
-    imgs_reply, _ = await agent_images.resolve_images(service, chat_a, ["584880999"])  # type: ignore[arg-type]
+    imgs_reply, _ = await agent_images.resolve_images(service, chat_a, ["584880999"])
     assert len(imgs_reply) == 1
     assert imgs_reply[0].binary_data == small_png
 
-    # 3. 合并转发节点中的图片：通过短显示别名与图片 binary_hash 均可回溯
+    # 3. 精确命中无图消息时应直接返回空并报错，不再冗余扫描最近 200 条消息
+    assert recent_scan_calls == 0
+    with pytest.raises(ValueError, match="当前聊天上下文中没有图片"):
+        await agent_images.resolve_images(service, chat_a, ["584881000"])
+    assert recent_scan_calls == 0
+
+    # 4. 合并转发节点中的图片：通过短显示别名与图片 binary_hash 均可回溯
     short_alias = to_display_message_id("584881111")
-    imgs_alias, _ = await agent_images.resolve_images(service, chat_a, [short_alias])  # type: ignore[arg-type]
+    imgs_alias, _ = await agent_images.resolve_images(service, chat_a, [short_alias])
     assert len(imgs_alias) == 1
     assert imgs_alias[0].binary_data == nested_png
 
-    imgs_hash, _ = await agent_images.resolve_images(service, chat_a, [nested_img.binary_hash])  # type: ignore[arg-type]
+    imgs_hash, _ = await agent_images.resolve_images(service, chat_a, [nested_img.binary_hash])
     assert len(imgs_hash) == 1
     assert imgs_hash[0].binary_data == nested_png
 
-    # 4. 严格聊天隔离：chat_a 不可通过 message_id 或 hash 借用 chat_b 的图片
+    # 5. 严格聊天隔离：chat_a 不可通过 message_id 或 hash 借用 chat_b 的图片
     with pytest.raises(ValueError, match="当前聊天上下文中没有图片"):
-        await agent_images.resolve_images(service, chat_a, ["999000111"])  # type: ignore[arg-type]
+        await agent_images.resolve_images(service, chat_a, ["999000111"])
     with pytest.raises(ValueError, match="当前聊天上下文中没有图片"):
-        await agent_images.resolve_images(service, chat_a, [other_chat_img.binary_hash])  # type: ignore[arg-type]
+        await agent_images.resolve_images(service, chat_a, [other_chat_img.binary_hash])
 
 
 @pytest.mark.asyncio
-async def test_outbound_oversized_image_auto_downscales_while_inbound_preserves_original(
+async def test_outbound_image_db_error_propagates_instead_of_being_swallowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def empty_in_memory_sources(caller: str) -> Dict[str, List[ImageComponent]]:
+        del caller
+        return {}
+
+    def broken_get_message_by_id(message_id: str, chat_id: Optional[str] = None) -> Optional[SessionMessage]:
+        del message_id, chat_id
+        raise RuntimeError("sqlite busy")
+
+    from src.services import message_service
+
+    monkeypatch.setattr(agent_messaging, "source_images", empty_in_memory_sources)
+    monkeypatch.setattr(message_service, "get_message_by_id", broken_get_message_by_id)
+
+    service = cast(Any, _FakeService(tmp_path))
+    with pytest.raises(RuntimeError, match="sqlite busy"):
+        await agent_images.resolve_images(service, "chat_db_err", ["584880728"])
+
+
+@pytest.mark.asyncio
+async def test_outbound_oversized_image_auto_downscales_while_inbound_preserves_original_and_strips_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -165,15 +203,15 @@ async def test_outbound_oversized_image_auto_downscales_while_inbound_preserves_
     oversized_img = ImageComponent(binary_hash="", binary_data=oversized_png)
     chat_id = "chat_big_image"
 
-    async def fake_sources(caller: str) -> dict[str, List[ImageComponent]]:
+    async def fake_sources(caller: str) -> Dict[str, List[ImageComponent]]:
         assert caller == chat_id
         return {"big_msg_1": [oversized_img]}
 
     monkeypatch.setattr(agent_messaging, "source_images", fake_sources)
-    service = _FakeService(tmp_path)
+    service = cast(Any, _FakeService(tmp_path))
 
-    # 出站超过 2.8 MB 自动转为 JPEG 并压到限额以内
-    out_imgs, out_atts = await agent_images.resolve_images(service, chat_id, ["big_msg_1"])  # type: ignore[arg-type]
+    # 出站超过阈值自动转为 JPEG 并压到限额以内
+    out_imgs, out_atts = await agent_images.resolve_images(service, chat_id, [" big_msg_1 "])
     assert len(out_imgs) == 1
     assert len(out_imgs[0].binary_data) <= agent_images.OUTBOUND_ACP_MAX_IMAGE_BYTES
     assert out_atts[0]["path"].endswith(".jpeg")
@@ -181,17 +219,17 @@ async def test_outbound_oversized_image_auto_downscales_while_inbound_preserves_
         assert decoded.format == "JPEG"
         assert decoded.mode == "RGB"
 
-    # 入站（Agent -> IM 聊天）保留原始无损字节不做强制压缩
+    # 入站（Agent -> IM 聊天）保留原始无损字节，并正确处理首尾空白路径
     ws_img = tmp_path / "generated.png"
     ws_img.write_bytes(oversized_png)
-    in_imgs, in_atts = await agent_images.resolve_images(service, service.agent_id, ["generated.png"])  # type: ignore[arg-type]
+    in_imgs, in_atts = await agent_images.resolve_images(service, service.agent_id, ["  generated.png  "])
     assert len(in_imgs) == 1
     assert in_imgs[0].binary_data == oversized_png
     assert in_atts[0]["path"].endswith(".png")
 
 
-def test_fit_outbound_image_bytes_applies_exif_transpose() -> None:
-    """带 EXIF 90° 旋转标记的大图转 JPEG 时应先正确旋正尺寸。"""
+def test_fit_outbound_image_bytes_applies_exif_transpose_and_trns_transparency() -> None:
+    """带 EXIF 90° 旋转标记或 RGB+tRNS 透明块的超限图应先旋正/合白底再转 JPEG。"""
     raw = os.urandom(400 * 200 * 3)
     img = Image.frombytes("RGB", (400, 200), raw)
     exif = Image.Exif()
@@ -206,9 +244,21 @@ def test_fit_outbound_image_bytes_applies_exif_transpose() -> None:
         assert out.format == "JPEG"
         assert out.size[1] > out.size[0]
 
+    # RGB PNG + tRNS 透明色（黑色作为透明色）应通过 has_transparency_data 合成白底
+    trns_large = Image.new("RGB", (320, 320), (0, 0, 0))
+    trns_large_buf = BytesIO()
+    trns_large.save(trns_large_buf, format="PNG", transparency=(0, 0, 0), compress_level=0)
+    trns_large_bytes = trns_large_buf.getvalue()
+    fitted_trns_bytes = agent_images._fit_outbound_image_bytes(trns_large_bytes, max_bytes=len(trns_large_bytes) - 1)
+    with Image.open(BytesIO(fitted_trns_bytes)) as out_trns:
+        assert out_trns.format == "JPEG"
+        pixel = out_trns.getpixel((16, 16))
+        assert isinstance(pixel, tuple)
+        assert pixel[0] > 240 and pixel[1] > 240 and pixel[2] > 240
+
 
 @pytest.mark.asyncio
-async def test_source_images_falls_back_to_raw_message_components_and_skips_empty_hash(
+async def test_source_images_skips_empty_binary_hash(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from src.chat.heart_flow.heartflow_manager import heartflow_manager
@@ -217,27 +267,22 @@ async def test_source_images_falls_back_to_raw_message_components_and_skips_empt
     img_with_hash = ImageComponent(binary_hash="", binary_data=raw_png)
     img_empty_hash = ImageComponent(binary_hash="", binary_data=b"")
 
-    class _EmptyMediaSequenceMessage(ContentContextMessage):
-        @property
-        def media_sequence(self) -> MessageSequence:
-            return MessageSequence([])
-
-    fake_msg = _EmptyMediaSequenceMessage(
+    fake_msg = ContentContextMessage(
         raw_message=MessageSequence([img_with_hash, img_empty_hash]),
         visible_text="[图片]",
         timestamp=datetime.now(),
-        message_id="msg_raw_only_1",
+        message_id="msg_mem_1",
     )
     fake_runtime = SimpleNamespace(_chat_history=[fake_msg])
 
     async def fake_get_chat(session_id: str) -> Any:
-        assert session_id == "chat_raw_fallback"
+        assert session_id == "chat_mem_skip_empty"
         return fake_runtime
 
     monkeypatch.setattr(heartflow_manager, "get_or_create_heartflow_chat", fake_get_chat)
 
-    available = await agent_messaging.source_images("chat_raw_fallback")
-    assert "msg_raw_only_1" in available
-    assert to_display_message_id("msg_raw_only_1") in available
+    available = await agent_messaging.source_images("chat_mem_skip_empty")
+    assert "msg_mem_1" in available
+    assert to_display_message_id("msg_mem_1") in available
     assert img_with_hash.binary_hash in available
     assert "" not in available

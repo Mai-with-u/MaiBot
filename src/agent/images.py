@@ -13,9 +13,10 @@ from src.common.data_models.message_component_data_model import ImageComponent
 if TYPE_CHECKING:
     from .service import AgentService
 
-# 多数 ACP 客户端/外部 Agent 与上游视觉 API 对单张图片存在 3 MiB 左右上限；
+# 压缩后原始字节上限（约 2.00 MiB，经 acp_agent.py Base64 编码后约 2.67 MiB），
+# 可同时满足按 3 MiB 原始字节或按 3 MiB Base64 载荷限流的外部 ACP 对端与上游视觉 API；
 # 仅在出站图片超过该阈值时自动降采样转 JPEG，常规尺寸图片保持原始字节保真。
-OUTBOUND_ACP_MAX_IMAGE_BYTES = 2_800_000
+OUTBOUND_ACP_MAX_IMAGE_BYTES = 2_100_000
 
 
 def _fit_outbound_image_bytes(data: bytes, *, max_bytes: int = OUTBOUND_ACP_MAX_IMAGE_BYTES) -> bytes:
@@ -26,7 +27,7 @@ def _fit_outbound_image_bytes(data: bytes, *, max_bytes: int = OUTBOUND_ACP_MAX_
     with Image.open(BytesIO(data)) as decoded:
         transposed = ImageOps.exif_transpose(decoded)
         img = transposed if transposed is not None else decoded
-        if img.mode in {"RGBA", "LA", "PA"} or (img.mode == "P" and "transparency" in img.info):
+        if img.has_transparency_data:
             rgba = img.convert("RGBA")
             rgb = Image.new("RGB", rgba.size, (255, 255, 255))
             rgb.paste(rgba, mask=rgba.getchannel("A"))
@@ -58,9 +59,7 @@ def _fit_outbound_image_bytes(data: bytes, *, max_bytes: int = OUTBOUND_ACP_MAX_
             if len(candidate) <= max_bytes:
                 return candidate
 
-    if len(best) > max_bytes:
-        raise ValueError(f"图片压缩后仍超过单图大小上限（{len(best)} > {max_bytes} 字节）")
-    return best
+    raise ValueError(f"图片压缩后仍超过单图大小上限（{len(best)} > {max_bytes} 字节）")
 
 
 async def resolve_images(
@@ -91,11 +90,7 @@ async def resolve_images(
             decoded.verify()
         if outbound and len(data) > OUTBOUND_ACP_MAX_IMAGE_BYTES:
             data = _fit_outbound_image_bytes(data)
-            with Image.open(BytesIO(data)) as fitted:
-                fitted_format = fitted.format
-                if not isinstance(fitted_format, str) or not fitted_format:
-                    raise ValueError("无法识别图片格式")
-                suffix = fitted_format.lower()
+            suffix = "jpeg"
         image = ImageComponent(binary_hash="", binary_data=data)
         folder = workspace / "relay_images"
         folder.mkdir(parents=True, exist_ok=True)
@@ -106,26 +101,19 @@ async def resolve_images(
 
     for reference in references:
         ref = reference.strip()
-        matched_in_memory = available.get(reference) or available.get(ref)
-        if matched_in_memory is not None:
-            for original in matched_in_memory:
+        if is_outbound:
+            matched = available.get(reference) or available.get(ref)
+            if matched is None:
+                matched = await resolve_chat_source_image(caller, ref)
+            if not matched:
+                raise ValueError(f"当前聊天上下文中没有图片：{reference}；请使用带图消息 ID 或图片 hash")
+            for original in matched:
                 image = original.clone()
                 await image.load_image_binary()
                 image, attachment = await asyncio.to_thread(save, image.binary_data, outbound=True)
                 images.append(image)
                 attachments.append(attachment)
             continue
-        if is_outbound:
-            fallback_images = await resolve_chat_source_image(caller, ref)
-            if fallback_images:
-                for original in fallback_images:
-                    image = original.clone()
-                    await image.load_image_binary()
-                    image, attachment = await asyncio.to_thread(save, image.binary_data, outbound=True)
-                    images.append(image)
-                    attachments.append(attachment)
-                continue
-            raise ValueError(f"当前聊天上下文中没有图片：{reference}；请使用带图消息 ID 或图片 hash")
         if re.fullmatch(r"[a-f0-9]{64}", ref):
             matches = await asyncio.to_thread(
                 lambda target_hash=ref: list((workspace / "relay_images").glob(target_hash + ".*"))
@@ -134,7 +122,7 @@ async def resolve_images(
                 raise ValueError(f"没有唯一的工作区图片：{reference}")
             data = await asyncio.to_thread(matches[0].read_bytes)
         else:
-            path = await asyncio.to_thread(service.image_path, reference)
+            path = await asyncio.to_thread(service.image_path, ref)
             data = await asyncio.to_thread(path.read_bytes)
         image, attachment = await asyncio.to_thread(save, data, outbound=False)
         images.append(image)
