@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Optional
 
 import asyncio
 
@@ -14,8 +14,14 @@ from src.platform_io.dedupe import mark_inbound_consumed
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
+    from src.maisaka.runtime import MaisakaHeartFlowChatting
 
 logger = get_logger("chat")
+
+
+def _is_runtime_stopped(chat: Any) -> bool:
+    """判断获取到的心流运行时是否已停止或正在停止。"""
+    return getattr(chat, "stop_pending", False) is True or getattr(chat, "_running", True) is False
 
 
 async def store_inbound_message(message: "SessionMessage") -> None:
@@ -35,6 +41,14 @@ class HeartFCMessageReceiver:
 
     def __init__(self):
         pass
+
+    @staticmethod
+    async def _acquire_chat_runtime(session_id: str) -> Optional["MaisakaHeartFlowChatting"]:
+        try:
+            return await heartflow_manager.get_or_create_heartflow_chat(session_id)
+        except (ChatPausedError, HeartflowPolicyDeniedError) as exc:
+            logger.debug(f"当前会话仅接收消息: session_id={session_id} 原因={exc}")
+            return None
 
     async def process_message(self, message: "SessionMessage"):
         """处理接收到的原始消息数据
@@ -66,14 +80,23 @@ class HeartFCMessageReceiver:
             # message.is_mentioned = is_mentioned
             # message.is_at = is_at
 
-            chat = None
-            try:
-                chat = await heartflow_manager.get_or_create_heartflow_chat(message.session_id)
-            except (ChatPausedError, HeartflowPolicyDeniedError) as exc:
-                logger.debug(f"当前会话仅接收消息: session_id={message.session_id} 原因={exc}")
+            chat = await self._acquire_chat_runtime(message.session_id)
             await store_inbound_message(message)  # 存储消息到数据库
-            if chat is not None and not chat_pause_state.is_paused(message.session_id, chat.chat_stream.is_group_session):
-                await chat.register_message(message)
+            if chat is not None and _is_runtime_stopped(chat):
+                chat = await self._acquire_chat_runtime(message.session_id)
+            if chat is not None and not chat_pause_state.is_paused(
+                message.session_id, chat.chat_stream.is_group_session
+            ):
+                try:
+                    await chat.register_message(message)
+                except RuntimeError:
+                    if not _is_runtime_stopped(chat):
+                        raise
+                    chat = await self._acquire_chat_runtime(message.session_id)
+                    if chat is not None and not chat_pause_state.is_paused(
+                        message.session_id, chat.chat_stream.is_group_session
+                    ):
+                        await chat.register_message(message)
             from src.services.memory_flow_service import memory_automation_service
 
             await memory_automation_service.on_incoming_message(message)

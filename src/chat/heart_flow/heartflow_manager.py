@@ -219,18 +219,34 @@ class HeartflowManager:
         self._idle_sweep_task = None
         if task is None:
             return
+        if task.done():
+            if not task.cancelled():
+                sweep_error = task.exception()
+                if sweep_error is not None:
+                    logger.error(
+                        f"心流空闲巡检已异常退出: {sweep_error}",
+                        exc_info=(type(sweep_error), sweep_error, sweep_error.__traceback__),
+                    )
+            return
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            logger.error(f"停止心流空闲巡检任务时发生异常: {exc}", exc_info=True)
 
     async def _idle_sweep_loop(self) -> None:
         while not self._stopping:
             await asyncio.sleep(self.idle_sweep_interval_seconds)
             if self._stopping:
                 return
-            await self._sweep_idle_chats()
+            try:
+                await self._sweep_idle_chats()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("心流空闲巡检执行失败")
 
     async def _sweep_idle_chats(self) -> None:
         """回收超过活跃保护期的静默会话，并继续守住硬上限。"""
@@ -243,36 +259,54 @@ class HeartflowManager:
         ]
         for session_id in stale_session_ids:
             if session_id in self.heartflow_chat_list:
-                await self._evict_chat(session_id, reason="idle_sweep")
-        await self._evict_over_limit_chats(protected_session_id="")
+                try:
+                    await self._evict_chat(session_id, reason="idle_sweep")
+                except Exception:
+                    logger.exception(f"空闲巡检回收心流聊天失败: session_id={session_id}")
+        await self._evict_over_limit_chats(protected_session_id="", isolate_errors=True)
 
-    async def _evict_over_limit_chats(self, *, protected_session_id: str) -> None:
+    async def _evict_over_limit_chats(
+        self, *, protected_session_id: str, isolate_errors: bool = False
+    ) -> None:
         """软上限只淘汰超出 24 小时保护期的会话；硬上限按 LRU 强制淘汰。"""
+        skipped_ids = {protected_session_id} if protected_session_id else set()
         while len(self.heartflow_chat_list) > self.hard_max_active_sessions:
-            session_id = self._oldest_session_id(protected_session_id=protected_session_id)
+            session_id = self._oldest_session_id(skipped_ids=skipped_ids)
             if session_id is None:
                 break
-            await self._evict_chat(session_id, reason="hard_limit")
+            try:
+                await self._evict_chat(session_id, reason="hard_limit")
+            except Exception:
+                if not isolate_errors:
+                    raise
+                skipped_ids.add(session_id)
+                logger.exception(f"空闲巡检强制淘汰心流聊天失败: session_id={session_id}")
         while len(self.heartflow_chat_list) > self.max_active_chats:
-            session_id = self._find_evictable_session_id(protected_session_id=protected_session_id)
+            session_id = self._find_evictable_session_id(skipped_ids=skipped_ids)
             if session_id is None:
                 return
-            await self._evict_chat(session_id, reason="cache_limit")
+            try:
+                await self._evict_chat(session_id, reason="cache_limit")
+            except Exception:
+                if not isolate_errors:
+                    raise
+                skipped_ids.add(session_id)
+                logger.exception(f"空闲巡检淘汰超限心流聊天失败: session_id={session_id}")
 
-    def _oldest_session_id(self, *, protected_session_id: str) -> str | None:
-        """返回最久未活跃、且不是当前正在创建的会话。"""
+    def _oldest_session_id(self, *, skipped_ids: set[str]) -> str | None:
+        """返回最久未活跃、且未在本轮淘汰中跳过的会话。"""
 
         for session_id in self.heartflow_chat_list:
-            if session_id == protected_session_id:
+            if session_id in skipped_ids:
                 continue
             return session_id
         return None
 
-    def _find_evictable_session_id(self, *, protected_session_id: str) -> str | None:
+    def _find_evictable_session_id(self, *, skipped_ids: set[str]) -> str | None:
         """按 LRU 查找超过活跃保护窗口的可淘汰会话。"""
         expire_before = time.time() - self.active_retention_seconds
         for session_id in self.heartflow_chat_list:
-            if session_id == protected_session_id:
+            if session_id in skipped_ids:
                 continue
             last_active_at = self._chat_last_active_at.get(session_id, 0.0)
             if last_active_at <= expire_before:

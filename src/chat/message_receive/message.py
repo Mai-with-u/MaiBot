@@ -1,5 +1,6 @@
 from asyncio import Task
-from typing import Any, Awaitable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from contextvars import ContextVar
+from typing import Any, Awaitable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from sqlmodel import col, select
 
@@ -100,6 +101,12 @@ def _load_mention_names(platform: str, group_id: Optional[str], user_ids: List[s
     return names
 
 
+_current_forward_node_task: ContextVar[Optional[Task[Any]]] = ContextVar(
+    "_current_forward_node_task",
+    default=None,
+)
+
+
 class MsgIDMapping:
     """单条消息及其转发节点共享的引用内容和 @ 名称缓存。"""
 
@@ -107,6 +114,41 @@ class MsgIDMapping:
         """初始化消息 ID 到内容的映射缓存。"""
         self.mapping: Dict[str, Tuple[str | Task[str], UserInfo]] = {}
         self.mention_names: Optional[Dict[str, _MentionName]] = None
+        self._wait_edges: Dict[Task[Any], Dict[Task[Any], int]] = {}
+
+    def add_wait_edge(self, waiter: Task[Any], target: Task[Any]) -> None:
+        """记录一次转发节点任务之间的等待依赖。"""
+        targets = self._wait_edges.setdefault(waiter, {})
+        targets[target] = targets.get(target, 0) + 1
+
+    def remove_wait_edge(self, waiter: Task[Any], target: Task[Any]) -> None:
+        """移除一次转发节点任务之间的等待依赖。"""
+        targets = self._wait_edges.get(waiter)
+        if not targets:
+            return
+        remaining = targets.get(target, 0) - 1
+        if remaining > 0:
+            targets[target] = remaining
+            return
+        targets.pop(target, None)
+        if not targets:
+            self._wait_edges.pop(waiter, None)
+
+    def would_create_cycle(self, waiter: Task[Any], target: Task[Any]) -> bool:
+        """检查 ``waiter`` 等待 ``target`` 是否会构成引用环路。"""
+        if waiter is target:
+            return True
+        visited: Set[Task[Any]] = set()
+        stack: List[Task[Any]] = [target]
+        while stack:
+            current = stack.pop()
+            if current is waiter:
+                return True
+            if current in visited:
+                continue
+            visited.add(current)
+            stack.extend(self._wait_edges.get(current, ()))
+        return False
 
 
 async def _gather_component_texts(tasks: Sequence[Awaitable[str]]) -> List[str]:
@@ -476,6 +518,10 @@ class SessionMessage(MaiMessage):
         if not enable_voice_transcription:
             component.content = "[语音消息]"
             return component.content
+        if not voice_bytes:
+            await component.load_voice_binary()
+            voice_bytes = component.binary_data
+            component.binary_data = b""
         from src.common.utils.utils_voice import get_voice_text
 
         text = await get_voice_text(voice_bytes)
@@ -495,23 +541,36 @@ class SessionMessage(MaiMessage):
                 or component.target_message_sender_id
             )
             return f"[回复了{target_name}的消息: {component.target_message_content}]"
-        if result_item := id_content_map.mapping.get(component.target_message_id):  # ID映射缓存优先
+        target_message_id = str(component.target_message_id or "").strip()
+        if target_message_id and (result_item := id_content_map.mapping.get(target_message_id)):  # ID映射缓存优先
             content, sender_info = result_item
             if isinstance(content, Task):  # 如果是Task，说明是转发组件传入的占位结果，需要等待其完成
-                content = await content  # 获取最终结果
-                id_content_map.mapping[component.target_message_id] = (content, sender_info)  # 更新为实际内容
+                target_task = content
+                waiter = _current_forward_node_task.get()
+                if waiter is not None and id_content_map.would_create_cycle(waiter, target_task):
+                    logger.warning(f"检测到合并转发引用等待环，已短路占位: target_message_id={target_message_id}")
+                    content = "[循环引用消息]"
+                else:
+                    if waiter is not None:
+                        id_content_map.add_wait_edge(waiter, target_task)
+                    try:
+                        content = await target_task  # 获取最终结果
+                    finally:
+                        if waiter is not None:
+                            id_content_map.remove_wait_edge(waiter, target_task)
+                    id_content_map.mapping[target_message_id] = (content, sender_info)  # 更新为实际内容
             component.target_message_content = content
             tgt_msg_s_name = sender_info.user_cardname or sender_info.user_nickname or sender_info.user_id
             component.target_message_sender_cardname = sender_info.user_cardname
             component.target_message_sender_nickname = sender_info.user_nickname
             component.target_message_sender_id = sender_info.user_id
             return f"[回复了{tgt_msg_s_name}的消息: {content}]"
-        else:  # 尝试从数据库根据消息id查找消息内容
+        elif target_message_id:  # 尝试从数据库根据消息id查找消息内容
             try:
                 def load_original() -> Optional[Messages]:
                     with get_db_session(auto_commit=False) as session:
                         statement = select(Messages).filter_by(
-                            platform=self.platform, session_id=self.session_id, message_id=component.target_message_id,
+                            platform=self.platform, session_id=self.session_id, message_id=target_message_id,
                         ).limit(2)
                         matches = session.exec(statement).all()
                         if len(matches) > 1:
@@ -528,9 +587,9 @@ class SessionMessage(MaiMessage):
             except Exception as e:
                 logger.error(f"查询回复消息时发生错误: {e}")
 
-            if component.target_message_content:
-                return f"[回复了一条作者未核验的消息: {component.target_message_content}]"
-            return "[回复了一条消息，但原消息已无法访问]"
+        if component.target_message_content:
+            return f"[回复了一条作者未核验的消息: {component.target_message_content}]"
+        return "[回复了一条消息，但原消息已无法访问]"
 
     async def process_forward_component(
         self,
@@ -555,24 +614,42 @@ class SessionMessage(MaiMessage):
         """
         task_list: List[Task[str]] = []
         node_user_info_list: List[UserInfo] = []
-        for node in component.forward_components:
-            task = asyncio.create_task(
-                self._process_multiple_components(
-                    node.content,
+        parent_task = _current_forward_node_task.get()
+
+        async def _run_forward_node(node_content: Sequence[StandardMessageComponents]) -> str:
+            current = asyncio.current_task()
+            assert current is not None
+            token = _current_forward_node_task.set(current)
+            try:
+                return await self._process_multiple_components(
+                    node_content,
                     id_content_map,
                     recursion_depth + 1,
                     enable_heavy_media_analysis=enable_heavy_media_analysis,
                     enable_voice_transcription=enable_voice_transcription,
                 )
-            )
+            finally:
+                _current_forward_node_task.reset(token)
+
+        for node in component.forward_components:
+            task = asyncio.create_task(_run_forward_node(node.content))
             node_user_info = UserInfo(node.user_id or "未知用户", node.user_nickname, node.user_cardname)
-            # 传入ID缓存映射，方便Reply组件获取并等待处理结果
-            id_content_map.mapping[node.message_id] = (task, node_user_info)
+            # 仅登记非空消息 ID，避免空 ID 互相覆盖导致引用错位或自等死锁。
+            node_message_id = str(node.message_id or "").strip()
+            if node_message_id:
+                id_content_map.mapping.setdefault(node_message_id, (task, node_user_info))
+            if parent_task is not None:
+                id_content_map.add_wait_edge(parent_task, task)
 
             task_list.append(task)
             node_user_info_list.append(node_user_info)
 
-        results = await _gather_component_texts(task_list)  # 并行处理节点内容
+        try:
+            results = await _gather_component_texts(task_list)  # 并行处理节点内容
+        finally:
+            if parent_task is not None:
+                for task in task_list:
+                    id_content_map.remove_wait_edge(parent_task, task)
         forward_texts = []
         for usr_info, result in zip(node_user_info_list, results, strict=True):
             msg_sender_name = usr_info.user_cardname or usr_info.user_nickname or usr_info.user_id or "未知用户"
