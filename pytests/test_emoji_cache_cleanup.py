@@ -143,3 +143,155 @@ def test_v63_upgrade_preserves_missing_emoji_and_detects_new_column() -> None:
         connection.exec_driver_sql("PRAGMA user_version = 0")
         assert bootstrap.manager.resolver.resolve(connection).version == V64_SCHEMA_VERSION
     engine.dispose()
+
+
+def test_emoji_cache_cleanup_uses_short_projection_off_pool_and_ignores_images(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+    from src.common.database.database_model import ImageType
+
+    emoji_dir = tmp_path / "emoji"
+    image_dir = tmp_path / "images"
+    emoji_dir.mkdir()
+    image_dir.mkdir()
+
+    now = datetime(2026, 4, 10)
+    old_ts = now - timedelta(days=20)
+    fresh_ts = now - timedelta(days=1)
+
+    expired_emoji = emoji_dir / "expired.png"
+    expired_emoji.write_bytes(b"123456")
+    fresh_emoji = emoji_dir / "fresh.png"
+    fresh_emoji.write_bytes(b"abcdef")
+    registered_emoji = emoji_dir / "registered.png"
+    registered_emoji.write_bytes(b"reg")
+    restored_emoji = emoji_dir / "restored.png"
+    restored_emoji.write_bytes(b"restored")
+    orphan_emoji = emoji_dir / "orphan.png"
+    orphan_emoji.write_bytes(b"orphan")
+    normal_img = image_dir / "pic.png"
+    normal_img.write_bytes(b"img")
+    os.utime(orphan_emoji, (old_ts.timestamp(), old_ts.timestamp()))
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'emoji_cleanup.db'}")
+    SQLModel.metadata.tables["images"].create(engine)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                Images(
+                    image_hash="e_expired",
+                    description="过期",
+                    image_type=ImageType.EMOJI,
+                    full_path=str(expired_emoji),
+                    is_registered=False,
+                    no_file_flag=False,
+                    last_used_time=old_ts,
+                ),
+                Images(
+                    image_hash="e_fresh",
+                    description="新鲜",
+                    image_type=ImageType.EMOJI,
+                    full_path=str(fresh_emoji),
+                    is_registered=False,
+                    no_file_flag=False,
+                    last_used_time=fresh_ts,
+                ),
+                Images(
+                    image_hash="e_registered",
+                    description="已注册",
+                    image_type=ImageType.EMOJI,
+                    full_path=str(registered_emoji),
+                    is_registered=True,
+                    no_file_flag=False,
+                    last_used_time=old_ts,
+                ),
+                Images(
+                    image_hash="e_restored",
+                    description="恢复",
+                    image_type=ImageType.EMOJI,
+                    full_path=str(restored_emoji),
+                    is_registered=False,
+                    no_file_flag=True,
+                    file_missing_since=old_ts,
+                    last_used_time=fresh_ts,
+                ),
+                Images(
+                    image_hash="e_delete_rec",
+                    description="过期记录",
+                    image_type=ImageType.EMOJI,
+                    full_path=str(emoji_dir / "gone.png"),
+                    is_registered=False,
+                    is_banned=False,
+                    no_file_flag=True,
+                    file_missing_since=old_ts,
+                    last_used_time=old_ts,
+                ),
+                Images(
+                    image_hash="normal_img",
+                    description="普通图片",
+                    image_type=ImageType.IMAGE,
+                    full_path=str(normal_img),
+                    is_registered=False,
+                    no_file_flag=False,
+                    last_used_time=old_ts,
+                ),
+            ]
+        )
+        session.commit()
+
+    open_sessions = 0
+    session_opens = 0
+    resolve_calls = 0
+
+    class _TrackedSession:
+        def __init__(self, *, auto_commit: bool = True) -> None:
+            self._auto_commit = auto_commit
+            self._session = Session(engine)
+
+        def __enter__(self):
+            nonlocal open_sessions, session_opens
+            open_sessions += 1
+            session_opens += 1
+            return self._session.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            nonlocal open_sessions
+            try:
+                if exc_type is None and self._auto_commit:
+                    self._session.commit()
+            finally:
+                open_sessions -= 1
+                self._session.__exit__(exc_type, exc, tb)
+            return False
+
+    def tracked_resolve(path_text: str):
+        nonlocal resolve_calls
+        assert open_sessions == 0
+        resolve_calls += 1
+        return Path(path_text).resolve()
+
+    monkeypatch.setattr(cleanup, "EMOJI_DIR", emoji_dir)
+    monkeypatch.setattr(cleanup, "get_db_session", lambda auto_commit=True: _TrackedSession(auto_commit=auto_commit))
+    monkeypatch.setattr(cleanup, "resolve_stored_image_path", tracked_resolve)
+    monkeypatch.setattr(cleanup, "datetime", SimpleNamespace(now=lambda: now))
+
+    config = EmojiCacheCleanupConfig(emoji_file_retention_days=7, no_file_record_retention_days=7)
+    result = cleanup.run_emoji_cache_cleanup(config)
+    engine.dispose()
+
+    assert result.removed_files == 1
+    assert result.removed_bytes == 6
+    assert result.marked_no_file_records == 1
+    assert result.restored_file_flags == 1
+    assert result.removed_records == 1
+    assert result.removed_orphan_files == 1
+    assert result.removed_orphan_bytes == 6
+    assert session_opens == 2  # 1 短投影查询 + 1 短批写提交
+    assert resolve_calls == 5  # 仅 5 条 EMOJI 记录，每条仅 1 次 resolve
+    assert not expired_emoji.exists()
+    assert not orphan_emoji.exists()
+    assert fresh_emoji.exists()
+    assert registered_emoji.exists()
+    assert restored_emoji.exists()
+    assert normal_img.exists()

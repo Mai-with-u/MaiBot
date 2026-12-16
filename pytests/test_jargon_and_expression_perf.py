@@ -58,7 +58,14 @@ async def test_learning_failure_propagates_without_output_list(monkeypatch: pyte
         (expression_learner, expression_learner.express_learn_model),
         (jargon_learner, jargon_learner.jargon_learn_model),
     ):
-        monkeypatch.setattr(module, "prompt_manager", Mock(render_prompt=AsyncMock(return_value="学习")))
+        monkeypatch.setattr(
+            module,
+            "prompt_manager",
+            Mock(
+                get_prompt_async=AsyncMock(return_value=Mock()),
+                render_prompt=AsyncMock(return_value="学习"),
+            ),
+        )
         monkeypatch.setattr(model, "generate_response_with_context", AsyncMock(side_effect=TimeoutError("学习超时")))
     expressions = expression_learner.ExpressionLearner("a")
     jargons = jargon_learner.JargonLearner("a")
@@ -115,7 +122,14 @@ async def test_learned_expression_style_is_cleaned_once(monkeypatch: pytest.Monk
     )
     monkeypatch.setattr(expression_learner, "global_config", config)
     monkeypatch.setattr(expression_learner, "is_bot_self", lambda *_: False)
-    monkeypatch.setattr(expression_learner, "prompt_manager", Mock(render_prompt=AsyncMock(return_value="学习表达")))
+    monkeypatch.setattr(
+        expression_learner,
+        "prompt_manager",
+        Mock(
+            get_prompt_async=AsyncMock(return_value=Mock()),
+            render_prompt=AsyncMock(return_value="学习表达"),
+        ),
+    )
     styles = ["使用使用说明", "使用说明", "使用使用", "使用技巧", "使用小麦", "使用SELF"]
     response = json.dumps([{"situation": "介绍", "style": style, "id": 1} for style in styles])
     generate = AsyncMock(return_value=SimpleNamespace(response=response))
@@ -553,3 +567,188 @@ def test_index_payload_cache_enforces_ttl_and_lru(tmp_path: Path, monkeypatch: p
         assert paths[2] in expression_index_module._index_payload_cache
     finally:
         expression_index_module.clear_index_payload_cache()
+
+
+@pytest.mark.asyncio
+async def test_jargon_learner_does_not_mutate_miner_and_propagates_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.learners import jargon_miner as miner_module
+
+    miner = miner_module.JargonMiner("base-session", "Base Chat")
+    learner = jargon_learner.JargonLearner("override-session")
+
+    recorded_hooks: list[tuple[str, str, str]] = []
+    recorded_collect: list[str] = []
+    recorded_llm_sessions: list[str] = []
+    inference_done = asyncio.Event()
+
+    async def fake_invoke_hook(name: str, **kwargs: Any) -> HookDispatchResult:
+        recorded_hooks.append((name, kwargs["session_id"], kwargs["session_name"]))
+        return HookDispatchResult(name, kwargs=kwargs)
+
+    monkeypatch.setattr(miner, "_get_runtime_manager", lambda: SimpleNamespace(invoke_hook=fake_invoke_hook))
+    monkeypatch.setattr(
+        miner_module,
+        "collect_learning_batch",
+        lambda session_id, batch_items: (
+            recorded_collect.append(session_id)
+            or [(SimpleNamespace(id=101, count=5, last_inference_count=0, is_complete=False), True, None)]
+        ),
+    )
+    monkeypatch.setattr(miner_module, "should_infer_meaning", lambda _row: True)
+    monkeypatch.setattr(miner_module, "learning_material", lambda _jid: (["1"], []))
+    monkeypatch.setattr(miner, "_load_evidence_contexts", lambda _c, _r: ["语境1"])
+    monkeypatch.setattr(
+        miner_module,
+        "prompt_manager",
+        SimpleNamespace(
+            get_prompt=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("不应在异步方法同步调用 get_prompt")),
+            get_prompt_async=AsyncMock(return_value=Mock()),
+            render_prompt=AsyncMock(return_value="prompt"),
+        ),
+    )
+
+    async def fake_generate_response(_prompt: str, *, session_id: str = "") -> SimpleNamespace:
+        recorded_llm_sessions.append(session_id)
+        if len(recorded_llm_sessions) == 1:
+            return SimpleNamespace(
+                response='{"meaning":"测试含义","no_info":false}',
+                output_items=[],
+                model_name="m",
+                generation_attempts=[],
+            )
+        if len(recorded_llm_sessions) == 2:
+            return SimpleNamespace(
+                response='{"meaning":"字面含义"}',
+                output_items=[],
+                model_name="m",
+                generation_attempts=[],
+            )
+        return SimpleNamespace(
+            response='{"is_similar":false}',
+            output_items=[],
+            model_name="m",
+            generation_attempts=[],
+        )
+
+    monkeypatch.setattr(miner_module.llm_inference, "generate_response", fake_generate_response)
+    monkeypatch.setattr(miner, "_log_inference_prompt_preview", lambda **_kw: None)
+    monkeypatch.setattr(miner, "_modify_jargon_entry", lambda _obj: inference_done.set())
+
+    class _FakeSession:
+        def get(self, _model: Any, _jid: int) -> Any:
+            return SimpleNamespace(
+                id=101,
+                content="黑话词",
+                raw_content="[]",
+                meaning="",
+                is_jargon=None,
+                count=5,
+                last_inference_count=0,
+                is_complete=False,
+                scope_kind="chat",
+                is_global=False,
+                archived=False,
+                allow_update=True,
+                revision=1,
+            )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(miner_module, "get_db_session", lambda auto_commit=False: _FakeSession())
+    monkeypatch.setattr(
+        miner_module.MaiJargon,
+        "from_db_instance",
+        staticmethod(
+            lambda row: SimpleNamespace(
+                item_id=row.id,
+                content=row.content,
+                meaning=row.meaning,
+                is_jargon=row.is_jargon,
+                count=row.count,
+                last_inference_count=row.last_inference_count,
+                is_complete=row.is_complete,
+                scope_kind=row.scope_kind,
+                is_global=row.is_global,
+                allow_update=row.allow_update,
+                revision=row.revision,
+            )
+        ),
+    )
+
+    msg = SimpleNamespace(
+        platform="qq",
+        message_id="m1",
+        session_id="override-session",
+        is_notify=False,
+        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="u1", user_nickname="用户1")),
+    )
+    source_items = [jargon_learner.JargonLearningSourceItem(msg, "这是黑话词")]
+    monkeypatch.setattr(jargon_learner, "_is_learnable_session_message", lambda _m: True)
+    monkeypatch.setattr(jargon_learner.global_config.jargon, "learning_blacklist", [])
+
+    persisted = await learner._process_jargon_entries(
+        [("黑话词", "1")],
+        source_items,
+        miner,
+        session_id="override-session",
+        session_name="Override Chat",
+    )
+    assert persisted is True
+    assert miner.session_id == "base-session"
+    assert miner.session_name == "Base Chat"
+
+    await asyncio.wait_for(inference_done.wait(), timeout=2.0)
+    await asyncio.gather(*list(miner._active_tasks))
+    assert miner.session_id == "base-session"
+    assert miner.session_name == "Base Chat"
+    assert recorded_collect == ["override-session"]
+    assert recorded_llm_sessions == ["override-session", "override-session", "override-session"]
+    assert recorded_hooks == [
+        ("jargon.extract.before_persist", "override-session", "Override Chat"),
+        ("jargon.inference.before_finalize", "override-session", "Override Chat"),
+    ]
+
+
+def test_review_log_reads_share_review_log_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    jsonl_path = tmp_path / "review_logs.jsonl"
+    monkeypatch.setattr(expression_review_store, "REVIEW_LOG_PATH", tmp_path / "review_logs.json")
+    monkeypatch.setattr(expression_review_store, "REVIEW_LOG_JSONL_PATH", jsonl_path)
+    monkeypatch.setattr(expression_review_store, "REVIEW_LOG_MAX_ENTRIES", 5000)
+    expression_review_store.append_ai_review_log(
+        session_id="s1",
+        situation="情景",
+        style="风格",
+        passed=True,
+        reason="ok",
+        source="test",
+    )
+
+    real_lock = threading.Lock()
+    acquires = {"n": 0}
+
+    class _TrackingLock:
+        def __enter__(self):
+            acquires["n"] += 1
+            return real_lock.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            return real_lock.__exit__(exc_type, exc, tb)
+
+    monkeypatch.setattr(expression_review_store, "_REVIEW_LOG_LOCK", _TrackingLock())
+    entries = expression_review_store.read_review_log_entries()
+    recent = expression_review_store.get_recent_ai_review_logs(limit=10)
+    one = expression_review_store.get_ai_review_log(entries[0]["id"])
+    assert len(entries) == 1
+    assert len(recent) == 1
+    assert one is not None
+    assert acquires["n"] == 3

@@ -305,6 +305,8 @@ class JargonMiner:
     def _log_inference_prompt_preview(
         self,
         *,
+        session_id: str,
+        session_name: str,
         jargon_content: str,
         stage_name: str,
         prompt: str,
@@ -316,11 +318,11 @@ class JargonMiner:
             preview_access = PromptCLIVisualizer.build_prompt_preview_access(
                 [ContextItemBuilder().set_role(RoleType.User).add_text_content(prompt).build()],
                 category="jargon_learning_update",
-                chat_id=self.session_id,
+                chat_id=session_id,
                 request_kind="jargon_learning_update",
                 selection_reason=(
-                    f"会话ID: {self.session_id}\n"
-                    f"会话名: {self.session_name}\n"
+                    f"会话ID: {session_id}\n"
+                    f"会话名: {session_name}\n"
                     f"词条: {jargon_content}\n"
                     f"推断阶段: {stage_name}\n"
                     "用途: 基于数据库消息证据推断或更新黑话含义，本记录保存单次 LLM prompt，可在推理过程页面直接重放。"
@@ -341,12 +343,22 @@ class JargonMiner:
             f"JSON={preview_access.record_path}"
         )
 
-    async def infer_meaning(self, jargon_obj: MaiJargon) -> None:
+    async def infer_meaning(
+        self,
+        jargon_obj: MaiJargon,
+        *,
+        session_id: Optional[str] = None,
+        session_name: Optional[str] = None,
+    ) -> None:
         """对黑话条目执行含义推断。
 
         Args:
             jargon_obj: 待推断的黑话数据对象。
+            session_id: 本次推断归属的会话 ID；未指定时沿用默认会话。
+            session_name: 本次推断归属的会话展示名称；未指定时沿用默认名称。
         """
+        target_session_id = session_id if session_id is not None else self.session_id
+        target_session_name = session_name if session_name is not None else self.session_name
         content = jargon_obj.content
         if not jargon_obj.allow_update:
             logger.debug(f"jargon {content} 已暂停更新，跳过含义推断")
@@ -378,7 +390,7 @@ class JargonMiner:
             previous_meaning_section = f"\n**上一次推断的含义（仅供参考）**\n{previous_meaning}"
             previous_meaning_instruction = "- 请参考上一次推断的含义，结合新的上下文信息，给出更准确或更新的推断结果"
 
-        prompt1_template = prompt_manager.get_prompt("jargon_inference_with_context")
+        prompt1_template = await prompt_manager.get_prompt_async("jargon_inference_with_context")
         prompt1_template.add_context("bot_name", global_config.bot.nickname)
         prompt1_template.add_context("content", str(content))
         prompt1_template.add_context("raw_content_list", raw_content_text)
@@ -386,9 +398,11 @@ class JargonMiner:
         prompt1_template.add_context("previous_meaning_instruction", previous_meaning_instruction)
         prompt1 = await prompt_manager.render_prompt(prompt1_template)
 
-        generation_result_1 = await llm_inference.generate_response(prompt1, session_id=self.session_id)
+        generation_result_1 = await llm_inference.generate_response(prompt1, session_id=target_session_id)
         llm_response_1 = generation_result_1.response
         self._log_inference_prompt_preview(
+            session_id=target_session_id,
+            session_name=target_session_name,
             jargon_content=content,
             stage_name="with_context",
             prompt=prompt1,
@@ -418,13 +432,15 @@ class JargonMiner:
             return
 
         # 步骤2: 基于content-only进行推断
-        prompt2_template = prompt_manager.get_prompt("jargon_inference_content_only")
+        prompt2_template = await prompt_manager.get_prompt_async("jargon_inference_content_only")
         prompt2_template.add_context("content", content)
         prompt2 = await prompt_manager.render_prompt(prompt2_template)
 
-        generation_result_2 = await llm_inference.generate_response(prompt2, session_id=self.session_id)
+        generation_result_2 = await llm_inference.generate_response(prompt2, session_id=target_session_id)
         llm_response_2 = generation_result_2.response
         self._log_inference_prompt_preview(
+            session_id=target_session_id,
+            session_name=target_session_name,
             jargon_content=content,
             stage_name="content_only",
             prompt=prompt2,
@@ -441,14 +457,16 @@ class JargonMiner:
             return
 
         # 步骤3: 比较两个推断结果
-        prompt3_template = prompt_manager.get_prompt("jargon_compare_inference")
+        prompt3_template = await prompt_manager.get_prompt_async("jargon_compare_inference")
         prompt3_template.add_context("inference1", json.dumps(inference1, ensure_ascii=False))
         prompt3_template.add_context("inference2", json.dumps(inference2, ensure_ascii=False))
         prompt3 = await prompt_manager.render_prompt(prompt3_template)
 
-        generation_result_3 = await llm_inference.generate_response(prompt3, session_id=self.session_id)
+        generation_result_3 = await llm_inference.generate_response(prompt3, session_id=target_session_id)
         llm_response_3 = generation_result_3.response
         self._log_inference_prompt_preview(
+            session_id=target_session_id,
+            session_name=target_session_name,
             jargon_content=content,
             stage_name="compare",
             prompt=prompt3,
@@ -472,8 +490,8 @@ class JargonMiner:
         last_inference_count = jargon_obj.count or 0
         finalize_result = await self._get_runtime_manager().invoke_hook(
             "jargon.inference.before_finalize",
-            session_id=self.session_id,
-            session_name=self.session_name,
+            session_id=target_session_id,
+            session_name=target_session_name,
             content=content,
             count=current_count,
             raw_content_list=list(raw_content_list),
@@ -521,19 +539,29 @@ class JargonMiner:
             if is_global:
                 logger.info(f"[黑话]{content}的含义是 {meaning}")
             else:
-                logger.info(f"[{self.session_name}]{content}的含义是 {meaning}")
+                logger.info(f"[{target_session_name}]{content}的含义是 {meaning}")
         else:
             # 不是黑话，输出格式：[聊天名]xxx 不是黑话
-            logger.info(f"[{self.session_name}]{content} 不是黑话")
+            logger.info(f"[{target_session_name}]{content} 不是黑话")
 
-    async def process_extracted_entries(self, entries: List[JargonEntry]) -> Tuple[int, int, int]:
+    async def process_extracted_entries(
+        self,
+        entries: List[JargonEntry],
+        *,
+        session_id: Optional[str] = None,
+        session_name: Optional[str] = None,
+    ) -> Tuple[int, int, int]:
         """处理已提取的黑话条目。
 
         Args:
             entries: 黑话条目列表
+            session_id: 本批次提取归属的会话 ID；未指定时沿用默认会话
+            session_name: 本批次提取归属的会话展示名称；未指定时沿用默认名称
         """
         if not entries:
             return 0, 0, 0
+        target_session_id = session_id if session_id is not None else self.session_id
+        target_session_name = session_name if session_name is not None else self.session_name
         merged_entries: Dict[str, JargonEntry] = {}
         for entry in entries:
             content = entry["content"].strip()
@@ -555,19 +583,19 @@ class JargonMiner:
         uniq_entries: List[JargonEntry] = list(merged_entries.values())
         before_persist_result = await self._get_runtime_manager().invoke_hook(
             "jargon.extract.before_persist",
-            session_id=self.session_id,
-            session_name=self.session_name,
+            session_id=target_session_id,
+            session_name=target_session_name,
             entries=self._serialize_jargon_entries(uniq_entries),
         )
         if before_persist_result.aborted:
-            logger.info(f"[{self.session_name}] 黑话提取中止写入：{HookAbortedError(before_persist_result)}")
+            logger.info(f"[{target_session_name}] 黑话提取中止写入：{HookAbortedError(before_persist_result)}")
             return 0, 0, 0
 
         raw_hook_entries = before_persist_result.kwargs.get("entries")
         if raw_hook_entries is not None:
             uniq_entries = self._deserialize_jargon_entries(raw_hook_entries)
             if not uniq_entries:
-                logger.info(f"[{self.session_name}] Hook 过滤后没有可写入的黑话条目")
+                logger.info(f"[{target_session_name}] Hook 过滤后没有可写入的黑话条目")
                 return 0, 0, 0
 
         saved = 0
@@ -577,7 +605,7 @@ class JargonMiner:
             (entry["content"], entry["evidence_messages"], entry["raw_content"])
             for entry in uniq_entries
         ]
-        persisted = await asyncio.to_thread(collect_learning_batch, self.session_id, batch_items)
+        persisted = await asyncio.to_thread(collect_learning_batch, target_session_id, batch_items)
         for entry, (row, created, common) in zip(uniq_entries, persisted, strict=True):
             content = entry["content"]
             self._add_to_cache(content)
@@ -585,7 +613,7 @@ class JargonMiner:
                 common_id = common.id
                 if common_id is None:
                     raise ValueError("全局黑话缺少 id，无法安排推断")
-                self._schedule_inference(common_id)
+                self._schedule_inference(common_id, session_id=target_session_id, session_name=target_session_name)
             if row is None:
                 deferred += 1
                 continue
@@ -595,25 +623,37 @@ class JargonMiner:
                 row_id = row.id
                 if row_id is None:
                     raise ValueError("黑话缺少 id，无法安排推断")
-                self._schedule_inference(row_id)
+                self._schedule_inference(row_id, session_id=target_session_id, session_name=target_session_name)
         # 固定输出提取的jargon结果，格式化为可读形式（只要有提取结果就输出）
         if uniq_entries:
             # 收集所有提取的jargon内容
             jargon_list = [entry["content"] for entry in uniq_entries]
             jargon_str = ",".join(jargon_list)
-            logger.info(f"[{self.session_name}]疑似黑话: {jargon_str}")
+            logger.info(f"[{target_session_name}]疑似黑话: {jargon_str}")
 
         if saved or updated:
-            logger.debug(f"jargon写入: 新增 {saved} 条，更新 {updated} 条，session_id={self.session_id}")
+            logger.debug(f"jargon写入: 新增 {saved} 条，更新 {updated} 条，session_id={target_session_id}")
 
         return saved, updated, deferred
 
-    def _schedule_inference(self, jargon_id: int) -> None:
+    def _schedule_inference(
+        self,
+        jargon_id: int,
+        *,
+        session_id: Optional[str] = None,
+        session_name: Optional[str] = None,
+    ) -> None:
         """登记推断任务，限制同时推断数量，并消费后台任务异常。"""
+        target_session_id = session_id if session_id is not None else self.session_id
+        target_session_name = session_name if session_name is not None else self.session_name
 
         async def _run() -> None:
             async with self._inference_semaphore:
-                await self._infer_meaning_by_id(jargon_id)
+                await self._infer_meaning_by_id(
+                    jargon_id,
+                    session_id=target_session_id,
+                    session_name=target_session_name,
+                )
 
         def _on_done(finished: asyncio.Task[None]) -> None:
             self._active_tasks.discard(finished)
@@ -622,7 +662,7 @@ class JargonMiner:
             exc = finished.exception()
             if exc is not None:
                 logger.error(
-                    f"后台黑话含义推断任务异常: session_id={self.session_id} jargon_id={jargon_id}",
+                    f"后台黑话含义推断任务异常: session_id={target_session_id} jargon_id={jargon_id}",
                     exc_info=(type(exc), exc, exc.__traceback__),
                 )
 
@@ -699,7 +739,13 @@ class JargonMiner:
                         raise ValueError("黑话记录缺少 id，无法结束延迟推断")
                     finish_deferred_inference(session, record_id)
 
-    async def _infer_meaning_by_id(self, jargon_id: int) -> None:
+    async def _infer_meaning_by_id(
+        self,
+        jargon_id: int,
+        *,
+        session_id: Optional[str] = None,
+        session_name: Optional[str] = None,
+    ) -> None:
         def load() -> Optional[MaiJargon]:
             with get_db_session(auto_commit=False) as session:
                 row = session.get(Jargon, jargon_id)
@@ -712,7 +758,16 @@ class JargonMiner:
         async with lock:
             jargon_obj = await asyncio.to_thread(load)
             if jargon_obj:
-                await self.infer_meaning(jargon_obj)
+                if (session_id is None and session_name is None) or (
+                    session_id == self.session_id and session_name == self.session_name
+                ):
+                    await self.infer_meaning(jargon_obj)
+                else:
+                    await self.infer_meaning(
+                        jargon_obj,
+                        session_id=session_id if session_id is not None else self.session_id,
+                        session_name=session_name if session_name is not None else self.session_name,
+                    )
 
 
 async def replay_deferred_learning() -> None:

@@ -156,20 +156,22 @@ def _review_entry(value: Any, location: str) -> Tuple[float, Dict[str, Any]]:
 
 def _iter_review_entries() -> Iterator[Tuple[float, Dict[str, Any]]]:
     """先读取旧版 JSON 数组，再逐行读取追加的 JSONL。"""
+    entries: List[Tuple[float, Dict[str, Any]]] = []
+    with _REVIEW_LOG_LOCK:
+        if REVIEW_LOG_PATH.exists():
+            legacy = _decode_review_json(REVIEW_LOG_PATH.read_bytes(), str(REVIEW_LOG_PATH))
+            if not isinstance(legacy, list):
+                raise ValueError(f"{REVIEW_LOG_PATH} 应为 JSON 数组")
+            for index, entry in enumerate(legacy, start=1):
+                entries.append(_review_entry(entry, f"{REVIEW_LOG_PATH} 第 {index} 项"))
 
-    if REVIEW_LOG_PATH.exists():
-        legacy = _decode_review_json(REVIEW_LOG_PATH.read_bytes(), str(REVIEW_LOG_PATH))
-        if not isinstance(legacy, list):
-            raise ValueError(f"{REVIEW_LOG_PATH} 应为 JSON 数组")
-        for index, entry in enumerate(legacy, start=1):
-            yield _review_entry(entry, f"{REVIEW_LOG_PATH} 第 {index} 项")
-
-    if REVIEW_LOG_JSONL_PATH.exists():
-        with REVIEW_LOG_JSONL_PATH.open("rb") as log_file:
-            for number, line in enumerate(log_file, start=1):
-                if line.strip():
-                    location = f"{REVIEW_LOG_JSONL_PATH} 第 {number} 行"
-                    yield _review_entry(_decode_review_json(line, location), location)
+        if REVIEW_LOG_JSONL_PATH.exists():
+            with REVIEW_LOG_JSONL_PATH.open("rb") as log_file:
+                for number, line in enumerate(log_file, start=1):
+                    if line.strip():
+                        location = f"{REVIEW_LOG_JSONL_PATH} 第 {number} 行"
+                        entries.append(_review_entry(_decode_review_json(line, location), location))
+    return iter(entries)
 
 
 def read_review_log_entries() -> List[Dict[str, Any]]:

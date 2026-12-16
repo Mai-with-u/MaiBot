@@ -687,3 +687,69 @@ def test_update_person_invalidates_registration_cache_for_all_merged_accounts(en
             assert "p2" in person_runtime._KNOWN_PERSON_CACHE
     finally:
         person_runtime.invalidate_known_person_cache()
+
+
+def test_merge_individuals_invalidates_cache_only_after_commit(engine):
+    from src.person_info import person_info as person_runtime
+
+    person_runtime.invalidate_known_person_cache()
+    try:
+        with Session(engine) as session:
+            people = add_people(session)
+            target = people[0].individual_id
+            unrelated = people[2].individual_id
+            for person in people:
+                person_runtime._store_known_person(
+                    person.person_id,
+                    person_runtime._KnownPersonSnapshot(
+                        nickname=person.user_nickname,
+                        person_name=person.user_nickname,
+                        individual_id=person.individual_id,
+                        know_times=1,
+                        know_since=1.0,
+                        last_know=1.0,
+                        cards={},
+                    ),
+                )
+
+            snapshot = {person.person_id: person.individual_id for person in people[:2]}
+            merge_individuals(session, target_individual_id=target, expected_members=snapshot)
+            # 提交前缓存仍不得提前失效，避免并发读回填旧归属。
+            with person_runtime._known_person_cache_lock:
+                assert {"p0", "p1", "p2"} <= set(person_runtime._KNOWN_PERSON_CACHE)
+
+            # 回滚后清理监听器，后续无关提交不得误删缓存。
+            session.rollback()
+            session.exec(select(Individual)).all()
+            session.commit()
+            with person_runtime._known_person_cache_lock:
+                assert {"p0", "p1", "p2"} <= set(person_runtime._KNOWN_PERSON_CACHE)
+
+            merge_individuals(session, target_individual_id=target, expected_members=snapshot)
+            with person_runtime._known_person_cache_lock:
+                assert {"p0", "p1", "p2"} <= set(person_runtime._KNOWN_PERSON_CACHE)
+            session.commit()
+            with person_runtime._known_person_cache_lock:
+                assert "p0" not in person_runtime._KNOWN_PERSON_CACHE
+                assert "p1" not in person_runtime._KNOWN_PERSON_CACHE
+                assert person_runtime._KNOWN_PERSON_CACHE["p2"].individual_id == unrelated
+
+            # once=True：同一会话再次提交不会重复清理已重新缓存的数据。
+            person_runtime._store_known_person(
+                "p0",
+                person_runtime._KnownPersonSnapshot(
+                    nickname="新昵称",
+                    person_name="新昵称",
+                    individual_id=target,
+                    know_times=1,
+                    know_since=1.0,
+                    last_know=1.0,
+                    cards={},
+                ),
+            )
+            session.exec(select(Individual)).all()
+            session.commit()
+            with person_runtime._known_person_cache_lock:
+                assert "p0" in person_runtime._KNOWN_PERSON_CACHE
+    finally:
+        person_runtime.invalidate_known_person_cache()

@@ -50,7 +50,7 @@ async def check_expression_suitability(
 
     criteria_list = "\n".join([f"{i + 1}. {criterion}" for i, criterion in enumerate(base_criteria)])
 
-    prompt_template = prompt_manager.get_prompt("expression_evaluation")
+    prompt_template = await prompt_manager.get_prompt_async("expression_evaluation")
     prompt_template.add_context("situation", situation)
     prompt_template.add_context("style", style)
     prompt_template.add_context("criteria_list", criteria_list)

@@ -3,19 +3,18 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import List, Set
+from typing import List, Protocol, Sequence, Set
 
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from sqlmodel import col, select
 
 import asyncio
 
-from src.common.paths import get_instance_root
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Images, ImageType
 from src.common.logger import get_logger
+from src.common.paths import get_instance_root
 from src.common.utils.image_path import StoredImagePathError, resolve_stored_image_path
-from src.config.official_configs import EmojiCacheCleanupConfig
 
 logger = get_logger("emoji_cache_cleanup")
 
@@ -33,6 +32,27 @@ _CACHE_EMOJI_EXTENSIONS = {
 }
 _DISABLED_POLL_SECONDS = 300
 _CLEANUP_BATCH_SIZE = 1000
+_WRITE_CHUNK_SIZE = 500
+
+
+class EmojiCacheCleanupConfigLike(Protocol):
+    enabled: bool
+    check_interval_hours: float
+    emoji_file_retention_days: int
+    no_file_record_retention_days: int
+
+
+@dataclass(frozen=True, slots=True)
+class _EmojiCleanupRow:
+    id: int
+    full_path: str
+    is_registered: bool
+    is_banned: bool
+    no_file_flag: bool
+    file_missing_since: datetime | None
+    last_used_time: datetime | None
+    register_time: datetime | None
+    record_time: datetime | None
 
 
 @dataclass
@@ -61,12 +81,12 @@ class EmojiCacheCleanupResult:
         )
 
 
-def _interval_seconds(config: EmojiCacheCleanupConfig) -> float:
+def _interval_seconds(config: EmojiCacheCleanupConfigLike) -> float:
     return max(float(config.check_interval_hours or 0) * 3600.0, 60.0)
 
 
-def _record_reference_time(record: Images, fallback: datetime) -> datetime:
-    return record.last_used_time or record.register_time or record.record_time or fallback
+def _row_reference_time(row: _EmojiCleanupRow, fallback: datetime) -> datetime:
+    return row.last_used_time or row.register_time or row.record_time or fallback
 
 
 def _resolve_path(path_text: str | None) -> Path | None:
@@ -78,22 +98,107 @@ def _resolve_path(path_text: str | None) -> Path | None:
         return None
 
 
-def _resolve_cache_emoji_path(path_text: str | None, emoji_root: Path | None = None) -> Path | None:
-    path = _resolve_path(path_text)
+def _is_cache_emoji_path(path: Path | None, emoji_root: Path) -> bool:
     if path is None or path.suffix.lower() not in _CACHE_EMOJI_EXTENSIONS:
-        return None
-
-    root = emoji_root if emoji_root is not None else EMOJI_DIR.resolve()
+        return False
     try:
-        path.relative_to(root)
+        path.relative_to(emoji_root)
     except (OSError, RuntimeError, ValueError):
-        return None
-    return path
+        return False
+    return True
 
 
-def _record_file_exists(record: Images) -> bool:
-    path = _resolve_path(record.full_path)
-    return path is not None and path.is_file()
+def _load_emoji_cleanup_rows() -> list[_EmojiCleanupRow]:
+    """短投影读取全部表情包记录，查询完毕立即归还数据库连接。"""
+    with get_db_session(auto_commit=False) as session:
+        statement = select(
+            col(Images.id),
+            col(Images.full_path),
+            col(Images.is_registered),
+            col(Images.is_banned),
+            col(Images.no_file_flag),
+            col(Images.file_missing_since),
+            col(Images.last_used_time),
+            col(Images.register_time),
+            col(Images.record_time),
+        ).where(col(Images.image_type) == ImageType.EMOJI)
+        return [
+            _EmojiCleanupRow(
+                id=int(row_id),
+                full_path=full_path,
+                is_registered=bool(is_registered),
+                is_banned=bool(is_banned),
+                no_file_flag=bool(no_file_flag),
+                file_missing_since=file_missing_since,
+                last_used_time=last_used_time,
+                register_time=register_time,
+                record_time=record_time,
+            )
+            for (
+                row_id,
+                full_path,
+                is_registered,
+                is_banned,
+                no_file_flag,
+                file_missing_since,
+                last_used_time,
+                register_time,
+                record_time,
+            ) in session.exec(statement).all()
+            if row_id is not None
+        ]
+
+
+def _apply_emoji_cleanup_mutations(
+    *,
+    mark_no_file_ids: Sequence[int],
+    restore_file_ids: Sequence[int],
+    expired_ids: Sequence[int],
+    now: datetime,
+    record_cutoff: datetime,
+    result: EmojiCacheCleanupResult,
+) -> None:
+    """短事务批量提交表情包缓存状态更新与过期无文件记录删除。"""
+    if not mark_no_file_ids and not restore_file_ids and not expired_ids:
+        return
+
+    with get_db_session() as session:
+        for start in range(0, len(mark_no_file_ids), _WRITE_CHUNK_SIZE):
+            chunk = mark_no_file_ids[start : start + _WRITE_CHUNK_SIZE]
+            session.execute(
+                update(Images)
+                .where(
+                    col(Images.id).in_(chunk),
+                    col(Images.image_type) == ImageType.EMOJI,
+                    col(Images.is_registered).is_(False),
+                )
+                .values(no_file_flag=True, file_missing_since=now)
+            )
+        for start in range(0, len(restore_file_ids), _WRITE_CHUNK_SIZE):
+            chunk = restore_file_ids[start : start + _WRITE_CHUNK_SIZE]
+            session.execute(
+                update(Images)
+                .where(
+                    col(Images.id).in_(chunk),
+                    col(Images.image_type) == ImageType.EMOJI,
+                    col(Images.is_registered).is_(False),
+                )
+                .values(no_file_flag=False, file_missing_since=None)
+            )
+        for start in range(0, len(expired_ids), _WRITE_CHUNK_SIZE):
+            chunk = expired_ids[start : start + _WRITE_CHUNK_SIZE]
+            # 扫描过程中可能有用户禁用、注册或恢复表情，删除时再次核对状态。
+            removed = session.exec(
+                delete(Images).where(
+                    col(Images.id).in_(chunk),
+                    col(Images.image_type) == ImageType.EMOJI,
+                    col(Images.is_registered).is_(False),
+                    col(Images.is_banned).is_(False),
+                    col(Images.no_file_flag).is_(True),
+                    col(Images.file_missing_since) <= record_cutoff,
+                )
+            )
+            result.removed_records += removed.rowcount
 
 
 def _cleanup_unregistered_emojis(
@@ -103,82 +208,78 @@ def _cleanup_unregistered_emojis(
     file_cutoff: datetime,
     record_cutoff: datetime,
     batch_size: int,
+    emoji_root: Path,
 ) -> tuple[Set[Path], Set[Path]]:
+    rows = _load_emoji_cleanup_rows()
     processed_records = 0
+    mark_no_file_ids: List[int] = []
+    restore_file_ids: List[int] = []
     expired_ids: List[int] = []
-    emoji_root = EMOJI_DIR.resolve()
     registered_paths: Set[Path] = set()
     tracked_paths: Set[Path] = set()
-    unregistered_records: List[Images] = []
+    unregistered_items: List[tuple[_EmojiCleanupRow, Path | None, Path | None]] = []
 
-    with get_db_session() as session:
-        statement = select(Images).where(col(Images.image_type) == ImageType.EMOJI)
-        for record in session.exec(statement).all():
-            cache_path = _resolve_cache_emoji_path(record.full_path, emoji_root)
-            if cache_path is not None:
-                tracked_paths.add(cache_path)
-                if record.is_registered:
-                    registered_paths.add(cache_path)
-            if not record.is_registered:
-                unregistered_records.append(record)
+    for row in rows:
+        resolved_path = _resolve_path(row.full_path)
+        cache_path = resolved_path if _is_cache_emoji_path(resolved_path, emoji_root) else None
+        if cache_path is not None:
+            tracked_paths.add(cache_path)
+            if row.is_registered:
+                registered_paths.add(cache_path)
+        if not row.is_registered:
+            unregistered_items.append((row, resolved_path, cache_path))
 
-        for record in unregistered_records:
-            if processed_records >= batch_size:
-                break
+    for row, resolved_path, cache_path in unregistered_items:
+        if processed_records >= batch_size:
+            break
 
-            if not _record_file_exists(record):
-                if not record.no_file_flag or record.file_missing_since is None:
-                    record.mark_file_missing(now)
-                    result.marked_no_file_records += 1
-                    processed_records += 1
-                elif not record.is_banned and record.file_missing_since <= record_cutoff:
-                    if record.id is not None:
-                        expired_ids.append(record.id)
-                    processed_records += 1
-                continue
-
-            if record.no_file_flag:
-                record.mark_file_present()
-                result.restored_file_flags += 1
+        file_exists = resolved_path is not None and resolved_path.is_file()
+        if not file_exists:
+            if not row.no_file_flag or row.file_missing_since is None:
+                mark_no_file_ids.append(row.id)
+                result.marked_no_file_records += 1
                 processed_records += 1
-                continue
+            elif not row.is_banned and row.file_missing_since <= record_cutoff:
+                expired_ids.append(row.id)
+                processed_records += 1
+            continue
 
-            if _record_reference_time(record, now) > file_cutoff:
-                continue
-            cache_path = _resolve_cache_emoji_path(record.full_path, emoji_root)
-            if cache_path is None:
-                logger.warning(f"跳过不在表情包缓存目录内的文件清理: {record.full_path}")
-                continue
-            if cache_path in registered_paths:
-                result.skipped_registered_files += 1
-                continue
-
-            try:
-                file_size = cache_path.stat().st_size
-                cache_path.unlink()
-            except OSError as exc:
-                logger.warning(f"清理表情包缓存文件失败: {cache_path}, error={exc}")
-                continue
-
-            record.mark_file_missing(now)
-            result.removed_files += 1
-            result.removed_bytes += file_size
-            result.marked_no_file_records += 1
+        if row.no_file_flag:
+            restore_file_ids.append(row.id)
+            result.restored_file_flags += 1
             processed_records += 1
+            continue
 
-        if expired_ids:
-            # 扫描过程中可能有用户禁用、注册或恢复表情，删除时再次核对状态。
-            removed = session.exec(
-                delete(Images).where(
-                    col(Images.id).in_(expired_ids),
-                    col(Images.is_registered).is_(False),
-                    col(Images.is_banned).is_(False),
-                    col(Images.no_file_flag).is_(True),
-                    col(Images.file_missing_since) <= record_cutoff,
-                )
-            )
-            result.removed_records = removed.rowcount
+        if _row_reference_time(row, now) > file_cutoff:
+            continue
+        if cache_path is None:
+            logger.warning(f"跳过不在表情包缓存目录内的文件清理: {row.full_path}")
+            continue
+        if cache_path in registered_paths:
+            result.skipped_registered_files += 1
+            continue
 
+        try:
+            file_size = cache_path.stat().st_size
+            cache_path.unlink()
+        except OSError as exc:
+            logger.warning(f"清理表情包缓存文件失败: {cache_path}, error={exc}")
+            continue
+
+        mark_no_file_ids.append(row.id)
+        result.removed_files += 1
+        result.removed_bytes += file_size
+        result.marked_no_file_records += 1
+        processed_records += 1
+
+    _apply_emoji_cleanup_mutations(
+        mark_no_file_ids=mark_no_file_ids,
+        restore_file_ids=restore_file_ids,
+        expired_ids=expired_ids,
+        now=now,
+        record_cutoff=record_cutoff,
+        result=result,
+    )
     return registered_paths, tracked_paths
 
 
@@ -189,12 +290,12 @@ def _cleanup_orphan_emoji_files(
     tracked_paths: Set[Path],
     cutoff_time: datetime,
     batch_size: int,
+    emoji_root: Path,
 ) -> None:
     if not EMOJI_DIR.exists() or not EMOJI_DIR.is_dir():
         return
 
     cutoff_timestamp = cutoff_time.timestamp()
-    emoji_root = EMOJI_DIR.resolve()
 
     for file_path in EMOJI_DIR.rglob("*"):
         if result.removed_orphan_files >= batch_size:
@@ -226,11 +327,12 @@ def _cleanup_orphan_emoji_files(
         result.removed_orphan_bytes += file_stat.st_size
 
 
-def run_emoji_cache_cleanup(config: EmojiCacheCleanupConfig) -> EmojiCacheCleanupResult:
-    """清理未注册表情。原件缺失后单独计算描述保留期，手动禁用标记持续生效。"""
+def run_emoji_cache_cleanup(config: EmojiCacheCleanupConfigLike) -> EmojiCacheCleanupResult:
+    """清理未注册表情：短投影读取 → 释池后单次 resolve 清理文件 → 短批写提交。"""
     now = datetime.now()
     file_cutoff = now - timedelta(days=max(1, int(config.emoji_file_retention_days or 1)))
     record_cutoff = now - timedelta(days=max(1, int(config.no_file_record_retention_days or 1)))
+    emoji_root = EMOJI_DIR.resolve()
     result = EmojiCacheCleanupResult()
     registered_paths, tracked_paths = _cleanup_unregistered_emojis(
         result=result,
@@ -238,6 +340,7 @@ def run_emoji_cache_cleanup(config: EmojiCacheCleanupConfig) -> EmojiCacheCleanu
         file_cutoff=file_cutoff,
         record_cutoff=record_cutoff,
         batch_size=_CLEANUP_BATCH_SIZE,
+        emoji_root=emoji_root,
     )
     _cleanup_orphan_emoji_files(
         result=result,
@@ -245,6 +348,7 @@ def run_emoji_cache_cleanup(config: EmojiCacheCleanupConfig) -> EmojiCacheCleanu
         tracked_paths=tracked_paths,
         cutoff_time=file_cutoff,
         batch_size=_CLEANUP_BATCH_SIZE,
+        emoji_root=emoji_root,
     )
 
     if result.changed:

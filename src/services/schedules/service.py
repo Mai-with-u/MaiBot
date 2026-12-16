@@ -83,8 +83,7 @@ class ScheduleService:
     def _refresh_desktop() -> None:
         from src.desktop_pet.service import desktop_pet_service
 
-        if desktop_pet_service.status()["ready"]:
-            desktop_pet_service._observe(desktop_pet_service._command({"type": "todo_refresh"}))
+        desktop_pet_service.refresh_todos()
 
     async def _run(self) -> None:
         while True:
@@ -157,15 +156,7 @@ class ScheduleService:
         from src.desktop_pet.service import desktop_pet_service
 
         if item["kind"] == "user":
-            await desktop_pet_service.control("show")
-            await desktop_pet_service._command(
-                {
-                    "type": "reply",
-                    "parts": [
-                        {"kind": "text", "text": "⏰ 提醒：" + item["text"]},
-                    ],
-                }
-            )
+            await desktop_pet_service.notify_reminder("⏰ 提醒：" + item["text"])
             return
         session = chat_manager.get_session_by_session_id(item["session_id"])
         if session is None:

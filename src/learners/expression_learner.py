@@ -336,7 +336,7 @@ class ExpressionLearner:
 
         pending_messages = self._prepare_learning_messages(pending_messages)
         readable_message = "聊天记录将在后续多条 user message 中给出；请以每条消息中的 id 作为来源行编号。"
-        prompt_template = prompt_manager.get_prompt("learn_style")
+        prompt_template = await prompt_manager.get_prompt_async("learn_style")
         prompt_template.add_context("bot_name", global_config.bot.nickname)
         prompt_template.add_context("chat_str", readable_message)
         prompt = await prompt_manager.render_prompt(prompt_template)

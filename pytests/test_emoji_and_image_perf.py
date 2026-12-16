@@ -502,3 +502,283 @@ def test_image_cache_cleanup_uses_short_projection_off_pool_and_ignores_emoji(mo
     assert fresh_img.exists()
     assert restored_img.exists()
     assert emoji_img.exists()
+
+
+def test_scan_registered_emojis_preserves_records_on_non_missing_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from contextlib import contextmanager
+    from sqlalchemy import create_engine
+    from sqlmodel import SQLModel, Session, select
+    from src.common.database.database_model import ImageType, Images
+    from src.emoji_system import emoji_manager as emoji_mod
+
+    emoji_dir = tmp_path / "data" / "emoji"
+    emoji_dir.mkdir(parents=True)
+    valid_path = emoji_dir / "valid.png"
+    valid_path.write_bytes(_png_bytes((1, 2, 3)))
+    locked_path = emoji_dir / "locked.png"
+    locked_path.write_bytes(_png_bytes((4, 5, 6)))
+    missing_path = emoji_dir / "missing.png"
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'scan.db'}")
+    SQLModel.metadata.tables["images"].create(engine)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                Images(
+                    image_hash="h_valid",
+                    description="正常",
+                    image_type=ImageType.EMOJI,
+                    full_path="data/emoji/valid.png",
+                    is_registered=True,
+                    is_banned=False,
+                ),
+                Images(
+                    image_hash="h_missing",
+                    description="缺失",
+                    image_type=ImageType.EMOJI,
+                    full_path="data/emoji/missing.png",
+                    is_registered=True,
+                    is_banned=False,
+                ),
+                Images(
+                    image_hash="h_locked",
+                    description="权限错误",
+                    image_type=ImageType.EMOJI,
+                    full_path="data/emoji/locked.png",
+                    is_registered=True,
+                    is_banned=False,
+                ),
+                Images(
+                    image_hash="h_outside",
+                    description="越界路径",
+                    image_type=ImageType.EMOJI,
+                    full_path="../outside.png",
+                    is_registered=True,
+                    is_banned=False,
+                ),
+            ]
+        )
+        session.commit()
+
+    @contextmanager
+    def db(auto_commit: bool = True):
+        with Session(engine) as session:
+            yield session
+            if auto_commit:
+                session.commit()
+
+    original_stat = Path.stat
+
+    def failing_stat(self: Path, *, follow_symlinks: bool = True):
+        if self.name == "locked.png":
+            raise PermissionError(f"permission denied: {self}")
+        return original_stat(self, follow_symlinks=follow_symlinks)
+
+    logged_exceptions: list[tuple[object, ...]] = []
+    monkeypatch.setattr("src.common.utils.image_path.PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(emoji_mod, "EMOJI_DIR", emoji_dir)
+    monkeypatch.setattr(emoji_mod, "get_db_session", db)
+    monkeypatch.setattr(Path, "stat", failing_stat)
+    monkeypatch.setattr(emoji_mod.logger, "exception", lambda *args, **_kw: logged_exceptions.append(args))
+
+    manager = emoji_mod.EmojiManager()
+    try:
+        catalog, removed_count, candidate_count, _, _ = manager._scan_registered_emojis()
+        assert set(catalog) == {"h_valid"}
+        assert removed_count == 1
+        assert candidate_count == 4
+        assert len(logged_exceptions) == 2
+
+        with Session(engine) as session:
+            remaining = {row.image_hash for row in session.exec(select(Images)).all()}
+        # 仅明确缺失文件的 h_missing 被清理；权限异常与越界路径记录必须保留。
+        assert remaining == {"h_valid", "h_locked", "h_outside"}
+        assert not missing_path.exists()
+    finally:
+        manager.shutdown()
+        engine.dispose()
+
+
+def test_collect_maintenance_known_paths_resolves_off_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from sqlalchemy import create_engine
+    from sqlmodel import SQLModel, Session
+    from src.common.database.database_model import ImageType, Images
+    from src.emoji_system import emoji_manager as emoji_mod
+
+    emoji_dir = tmp_path / "data" / "emoji"
+    emoji_dir.mkdir(parents=True)
+    reg_file = emoji_dir / "reg.png"
+    reg_file.write_bytes(_png_bytes())
+    vlm_file = emoji_dir / "vlm.png"
+    vlm_file.write_bytes(_png_bytes())
+    raw_file = emoji_dir / "raw.png"
+    raw_file.write_bytes(_png_bytes())
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'known.db'}")
+    SQLModel.metadata.tables["images"].create(engine)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                Images(
+                    image_hash="reg",
+                    description="d",
+                    image_type=ImageType.EMOJI,
+                    full_path="data/emoji/reg.png",
+                    is_registered=True,
+                ),
+                Images(
+                    image_hash="vlm",
+                    description="d",
+                    image_type=ImageType.EMOJI,
+                    full_path="data/emoji/vlm.png",
+                    vlm_processed=True,
+                ),
+                Images(
+                    image_hash="untracked",
+                    description="",
+                    image_type=ImageType.EMOJI,
+                    full_path="data/emoji/raw.png",
+                    is_registered=False,
+                    is_banned=False,
+                    vlm_processed=False,
+                ),
+            ]
+        )
+        session.commit()
+
+    open_sessions = 0
+    resolve_calls = 0
+
+    class _TrackedSession:
+        def __enter__(self):
+            nonlocal open_sessions
+            open_sessions += 1
+            self._session = Session(engine)
+            return self._session.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            nonlocal open_sessions
+            open_sessions -= 1
+            return self._session.__exit__(exc_type, exc, tb)
+
+    original_resolve = emoji_mod._resolve_existing_emoji_path
+
+    def tracked_resolve(raw_path):
+        nonlocal resolve_calls
+        assert open_sessions == 0
+        resolve_calls += 1
+        return original_resolve(raw_path)
+
+    monkeypatch.setattr("src.common.utils.image_path.PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(emoji_mod, "EMOJI_DIR", emoji_dir)
+    monkeypatch.setattr(emoji_mod, "get_db_session", lambda auto_commit=False: _TrackedSession())
+    monkeypatch.setattr(emoji_mod, "_resolve_existing_emoji_path", tracked_resolve)
+
+    manager = emoji_mod.EmojiManager()
+    try:
+        known = manager._collect_maintenance_known_paths()
+        assert known == {reg_file.resolve(), vlm_file.resolve()}
+        assert resolve_calls == 2
+    finally:
+        manager.shutdown()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_periodic_maintenance_skips_overwrite_when_catalog_version_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from src.emoji_system import emoji_manager as emoji_mod
+    from src.emoji_system import semantic_match
+
+    emoji_dir = tmp_path / "emoji"
+    emoji_dir.mkdir()
+    old_path = emoji_dir / "old.png"
+    old_path.write_bytes(_png_bytes((10, 10, 10)))
+    new_path = emoji_dir / "new.png"
+    new_path.write_bytes(_png_bytes((20, 20, 20)))
+    old_emoji = MaiEmoji(full_path=old_path)
+    old_emoji.file_hash = "old-hash"
+    new_emoji = MaiEmoji(full_path=new_path)
+    new_emoji.file_hash = "new-hash"
+
+    manager = emoji_mod.EmojiManager()
+    monkeypatch.setattr(emoji_mod, "EMOJI_DIR", emoji_dir)
+    monkeypatch.setattr(emoji_mod.global_config.emoji, "steal_emoji", False)
+    monkeypatch.setattr(semantic_match, "backfill_emoji_index", lambda: asyncio.sleep(0))
+
+    wait_calls = {"n": 0}
+
+    async def fake_wait_for(awaitable, timeout):
+        del timeout
+        wait_calls["n"] += 1
+        if wait_calls["n"] == 1:
+            awaitable.close()
+            raise asyncio.TimeoutError()
+        awaitable.close()
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(emoji_mod.asyncio, "wait_for", fake_wait_for)
+
+    def scan_with_concurrent_publish():
+        # 模拟扫描期间主循环并发发布新表情，递增 _catalog_version。
+        manager.publish_registered_emoji(new_emoji)
+        return {"old-hash": old_emoji}, 0, 1, 0.0, 0.0
+
+    monkeypatch.setattr(manager, "_scan_registered_emojis", scan_with_concurrent_publish)
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await manager.periodic_emoji_maintenance()
+        assert "new-hash" in manager._emoji_by_hash
+        assert "old-hash" not in manager._emoji_by_hash
+
+        # 版本未变化时允许原子替换。
+        wait_calls["n"] = 0
+        monkeypatch.setattr(manager, "_scan_registered_emojis", lambda: ({"old-hash": old_emoji}, 0, 1, 0.0, 0.0))
+        with pytest.raises(asyncio.CancelledError):
+            await manager.periodic_emoji_maintenance()
+        assert list(manager._emoji_by_hash) == ["old-hash"]
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_review_emoji_for_registration_uses_get_prompt_async(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from unittest.mock import AsyncMock
+    from src.emoji_system import emoji_manager as emoji_mod
+
+    emoji_path = tmp_path / "review.png"
+    emoji_path.write_bytes(_png_bytes())
+    target_emoji = MaiEmoji(full_path=emoji_path)
+    target_emoji.image_format = "png"
+
+    manager = emoji_mod.EmojiManager()
+    monkeypatch.setattr(emoji_mod.global_config.emoji, "content_filtration", True)
+    monkeypatch.setattr(emoji_mod.config_manager, "is_vlm_task_configured", lambda: True)
+    get_prompt_async = AsyncMock(return_value=SimpleNamespace())
+    monkeypatch.setattr(
+        emoji_mod,
+        "prompt_manager",
+        SimpleNamespace(
+            get_prompt=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("不应在事件循环直调同步 get_prompt")),
+            get_prompt_async=get_prompt_async,
+            render_prompt=AsyncMock(return_value="review"),
+        ),
+    )
+    monkeypatch.setattr(
+        emoji_mod.emoji_manager_vlm,
+        "generate_response_for_image",
+        AsyncMock(return_value=SimpleNamespace(response="是")),
+    )
+    try:
+        assert await manager.review_emoji_for_registration(target_emoji, session_id="s1") is True
+        get_prompt_async.assert_awaited_once_with("emoji_content_filtration")
+    finally:
+        manager.shutdown()

@@ -5,16 +5,20 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+import asyncio
 import hashlib
 import json
 import sqlite3
 import threading
 import time
 
+from src.common.logger import get_logger
 from src.common.paths import get_instance_root
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
+
+logger = get_logger("person_info")
 
 
 # 查找表挂在实例属性上，不能放进字典键，否则迁移 JSON 哈希会变化。
@@ -26,29 +30,55 @@ class AliasMap(dict):
 
 
 _alias_cache_lock = threading.Lock()
+_alias_refresh_lock = threading.Lock()
 _alias_cache_value: Optional[AliasMap] = None
 _alias_cache_db_path: Optional[Path] = None
 _alias_cache_path: Optional[Path] = None
+_alias_cache_raw_path: Optional[Path] = None
 _alias_cache_loaded_at: float = 0.0
 _alias_cache_signature: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = None
+_alias_cache_generation: int = 0
+_alias_refresh_inflight: bool = False
 _ALIAS_CACHE_REFRESH_SECONDS = 2.0
+
+
+@lru_cache(maxsize=32)
+def _resolve_alias_targets(path: Path) -> Tuple[Path, Path]:
+    """缓存别名文件与主库路径的规范化结果，避免热路径重复调用 Path.resolve()。"""
+    resolved_path = path.resolve()
+    database = (resolved_path.parent / "MaiBot.db").resolve()
+    return resolved_path, database
 
 
 def invalidate_alias_cache() -> None:
     """丢弃进程内别名缓存，下次解析重新读取。"""
-    global _alias_cache_value, _alias_cache_db_path, _alias_cache_path, _alias_cache_loaded_at, _alias_cache_signature
+    global _alias_cache_value, _alias_cache_db_path, _alias_cache_path, _alias_cache_raw_path
+    global _alias_cache_loaded_at, _alias_cache_signature, _alias_cache_generation, _alias_refresh_inflight
     with _alias_cache_lock:
         _alias_cache_value = None
         _alias_cache_db_path = None
         _alias_cache_path = None
+        _alias_cache_raw_path = None
         _alias_cache_loaded_at = 0.0
         _alias_cache_signature = None
+        _alias_cache_generation += 1
+        _alias_refresh_inflight = False
+        _resolve_alias_targets.cache_clear()
 
 
 def alias_cache_loaded() -> bool:
-    """别名表已在内存中时，解析不会打开 SQLite。"""
+    """别名表已在内存中且未过刷新周期时，解析不会打开 SQLite。"""
+    expected_path = get_instance_root() / "data" / "person_identity_aliases.json"
+    now = time.monotonic()
     with _alias_cache_lock:
-        return _alias_cache_value is not None
+        if _alias_cache_value is None:
+            return False
+        if now - _alias_cache_loaded_at >= _ALIAS_CACHE_REFRESH_SECONDS:
+            return False
+        if _alias_cache_raw_path == expected_path:
+            return True
+        resolved_expected, _ = _resolve_alias_targets(expected_path)
+        return _alias_cache_path == resolved_expected
 
 
 def person_id_for(platform: str, user_id: str) -> str:
@@ -89,26 +119,125 @@ def _read_aliases(path: Path, database: Path) -> AliasMap:
     return read_aliases_snapshot(path, None)
 
 
+def _refresh_aliases_sync(
+    raw_path: Path,
+    resolved_path: Path,
+    database: Path,
+    expected_generation: Optional[int] = None,
+) -> Optional[AliasMap]:
+    """在刷新锁保护下读取别名，并在未发生并发失效时原子更新缓存。"""
+    global _alias_cache_value, _alias_cache_db_path, _alias_cache_path, _alias_cache_raw_path
+    global _alias_cache_loaded_at, _alias_cache_signature, _alias_refresh_inflight
+
+    with _alias_refresh_lock:
+        try:
+            with _alias_cache_lock:
+                if expected_generation is not None and expected_generation != _alias_cache_generation:
+                    return _alias_cache_value
+                generation = _alias_cache_generation
+                cached = _alias_cache_value
+                now = time.monotonic()
+                if (
+                    cached is not None
+                    and _alias_cache_db_path == database
+                    and _alias_cache_path == resolved_path
+                ):
+                    if now - _alias_cache_loaded_at < _ALIAS_CACHE_REFRESH_SECONDS:
+                        return cached
+                    current_sig = _alias_source_signature(resolved_path, database)
+                    if current_sig == _alias_cache_signature:
+                        _alias_cache_loaded_at = now
+                        return cached
+
+            loaded = _read_aliases(resolved_path, database)
+            loaded_sig = _alias_source_signature(resolved_path, database)
+            loaded_at = time.monotonic()
+
+            with _alias_cache_lock:
+                if generation != _alias_cache_generation:
+                    return _alias_cache_value
+                _alias_cache_value = loaded
+                _alias_cache_db_path = database
+                _alias_cache_path = resolved_path
+                _alias_cache_raw_path = raw_path
+                _alias_cache_loaded_at = loaded_at
+                _alias_cache_signature = loaded_sig
+                return loaded
+        finally:
+            with _alias_cache_lock:
+                _alias_refresh_inflight = False
+
+
+def _running_event_loop() -> Optional[asyncio.AbstractEventLoop]:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _log_background_refresh_result(future: asyncio.Future[Optional[AliasMap]]) -> None:
+    if future.cancelled():
+        return
+    exc = future.exception()
+    if exc is not None:
+        logger.exception("后台刷新身份别名缓存失败", exc_info=exc)
+
+
 def load_aliases(path: Path) -> AliasMap:
-    global _alias_cache_value, _alias_cache_db_path, _alias_cache_path, _alias_cache_loaded_at, _alias_cache_signature
-    resolved_path = path.resolve()
-    database = (resolved_path.parent / "MaiBot.db").resolve()
+    global _alias_cache_loaded_at, _alias_refresh_inflight
+
     now = time.monotonic()
     with _alias_cache_lock:
         cached = _alias_cache_value
-        if cached is not None and _alias_cache_db_path == database and _alias_cache_path == resolved_path:
+        if (
+            cached is not None
+            and _alias_cache_raw_path == path
+            and _alias_cache_path is not None
+            and _alias_cache_db_path is not None
+        ):
+            resolved_path = _alias_cache_path
+            database = _alias_cache_db_path
+        else:
+            resolved_path, database = _resolve_alias_targets(path)
+
+        cache_matches = (
+            cached is not None
+            and _alias_cache_db_path == database
+            and _alias_cache_path == resolved_path
+        )
+        if cache_matches and cached is not None:
             if now - _alias_cache_loaded_at < _ALIAS_CACHE_REFRESH_SECONDS:
                 return cached
             if _alias_source_signature(resolved_path, database) == _alias_cache_signature:
                 _alias_cache_loaded_at = now
                 return cached
-        loaded = _read_aliases(resolved_path, database)
-        _alias_cache_value = loaded
-        _alias_cache_db_path = database
-        _alias_cache_path = resolved_path
-        _alias_cache_loaded_at = now
-        _alias_cache_signature = _alias_source_signature(resolved_path, database)
-        return loaded
+
+            running_loop = _running_event_loop()
+            if running_loop is not None:
+                # 已有可用缓存且运行在事件循环上时，采用 stale-while-revalidate 避免阻塞循环。
+                if not _alias_refresh_inflight:
+                    _alias_refresh_inflight = True
+                    generation = _alias_cache_generation
+                    try:
+                        future = running_loop.run_in_executor(
+                            None,
+                            _refresh_aliases_sync,
+                            path,
+                            resolved_path,
+                            database,
+                            generation,
+                        )
+                        future.add_done_callback(_log_background_refresh_result)
+                        return cached
+                    except RuntimeError:
+                        _alias_refresh_inflight = False
+                else:
+                    return cached
+
+    loaded = _refresh_aliases_sync(path, resolved_path, database)
+    if loaded is None:
+        return _read_aliases(resolved_path, database)
+    return loaded
 
 
 @lru_cache(maxsize=16)

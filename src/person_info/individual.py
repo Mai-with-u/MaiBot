@@ -3,6 +3,7 @@
 from typing import Any, Dict, List, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from sqlalchemy import event
 from sqlmodel import Session, col, select
 
 import hashlib
@@ -184,6 +185,19 @@ def merge_individuals(
     session.flush()
     from src.person_info.person_info import invalidate_known_person_cache
 
-    for merged_person_id in expected_members:
-        invalidate_known_person_cache(merged_person_id)
+    # 必须在事务提交后再清缓存，防止并发 WAL 读在提交前将旧归属写回缓存。
+    member_ids = tuple(expected_members)
+
+    def _invalidate_after_commit(_session: Session) -> None:
+        if event.contains(session, "after_rollback", _cleanup_after_rollback):
+            event.remove(session, "after_rollback", _cleanup_after_rollback)
+        for merged_person_id in member_ids:
+            invalidate_known_person_cache(merged_person_id)
+
+    def _cleanup_after_rollback(_session: Session) -> None:
+        if event.contains(session, "after_commit", _invalidate_after_commit):
+            event.remove(session, "after_commit", _invalidate_after_commit)
+
+    event.listen(session, "after_commit", _invalidate_after_commit, once=True)
+    event.listen(session, "after_rollback", _cleanup_after_rollback, once=True)
     return target

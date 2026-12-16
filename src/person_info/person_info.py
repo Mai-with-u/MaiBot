@@ -317,9 +317,15 @@ class Person:
         person.person_id = person_id
         if person._load_record():
             logger.debug(f"用户 {nickname} 已存在")
-            # 如果是群聊，更新群昵称
-            if group_id and group_nick_name:
-                person.add_group_nick_name(group_id, group_nick_name)
+            nickname_changed = person.nickname != nickname
+            if nickname_changed:
+                person.nickname = nickname
+            # 平台昵称或群名片发生变化时同步写库，避免缓存快照与输入昵称长期不一致。
+            card_changed = bool(
+                group_id and group_nick_name and person._upsert_group_nick_name(group_id, group_nick_name)
+            )
+            if nickname_changed or card_changed:
+                person.sync_to_database()
             if person.is_known:
                 _remember_known_person(person)
             return person
@@ -416,7 +422,24 @@ class Person:
             return
         logger.debug(f"已从数据库加载用户 {self.person_id} 的信息")
 
-    def add_group_nick_name(self, group_id: str, group_nick_name: str):
+    def _upsert_group_nick_name(self, group_id: str, group_nick_name: str) -> bool:
+        """在内存中新增或更新群名片，有变更时返回 True。"""
+        if not group_id or not group_nick_name:
+            return False
+
+        for item in self.group_cardname_list:
+            if item.get("group_id") == group_id:
+                if item.get("group_cardname") == group_nick_name:
+                    return False
+                item["group_cardname"] = group_nick_name
+                logger.debug(f"更新用户 {self.person_id} 在群 {group_id} 的群昵称为 {group_nick_name}")
+                return True
+
+        self.group_cardname_list.append({"group_id": group_id, "group_cardname": group_nick_name})
+        logger.debug(f"添加用户 {self.person_id} 在群 {group_id} 的群昵称 {group_nick_name}")
+        return True
+
+    def add_group_nick_name(self, group_id: str, group_nick_name: str) -> None:
         """
         添加或更新群昵称
 
@@ -424,24 +447,8 @@ class Person:
             group_id: 群号
             group_nick_name: 群昵称
         """
-        if not group_id or not group_nick_name:
-            return
-
-        # 检查是否已存在该群号的记录
-        for item in self.group_cardname_list:
-            if item.get("group_id") == group_id:
-                if item.get("group_cardname") == group_nick_name:
-                    return
-                # 更新现有记录
-                item["group_cardname"] = group_nick_name
-                self.sync_to_database()
-                logger.debug(f"更新用户 {self.person_id} 在群 {group_id} 的群昵称为 {group_nick_name}")
-                return
-
-        # 添加新记录
-        self.group_cardname_list.append({"group_id": group_id, "group_cardname": group_nick_name})
-        self.sync_to_database()
-        logger.debug(f"添加用户 {self.person_id} 在群 {group_id} 的群昵称 {group_nick_name}")
+        if self._upsert_group_nick_name(group_id, group_nick_name):
+            self.sync_to_database()
 
     def _load_record(self) -> bool:
         with get_db_session(auto_commit=False) as session:

@@ -202,7 +202,7 @@ class JargonLearner:
             return False
 
         readable_message = "聊天上下文将在后续多条 user message 中给出；请以每条消息中的 id 作为来源行编号。"
-        prompt_template = prompt_manager.get_prompt("learn_jargon")
+        prompt_template = await prompt_manager.get_prompt_async("learn_jargon")
         prompt_template.add_context("bot_name", global_config.bot.nickname)
         prompt_template.add_context("chat_str", readable_message)
         prompt = await prompt_manager.render_prompt(prompt_template)
@@ -232,12 +232,14 @@ class JargonLearner:
                 existing_contents.add(content)
                 logger.info(f"从缓存中找到黑话: {content}")
 
+        learning_session_name = self._get_session_display_name(learning_session_id)
         if not jargon_entries:
             logger.info("没有可学习的黑话")
             self.learning_status, self.learning_detail = "no_results", "模型未提取出黑话候选，已有黑话缓存也未命中"
             self._log_jargon_update_process(
                 status="no_extracted_entries",
-                jargon_miner=jargon_miner,
+                session_id=learning_session_id,
+                session_name=learning_session_name,
                 source_items=source_items,
                 parsed_entries=[],
                 accepted_entries=[],
@@ -247,18 +249,14 @@ class JargonLearner:
             )
             return False
 
-        original_jargon_session_id = jargon_miner.session_id
-        original_jargon_session_name = jargon_miner.session_name
-        if learning_session_id != original_jargon_session_id:
-            jargon_miner.session_id = learning_session_id
-            jargon_miner.session_name = self._get_session_display_name(learning_session_id)
-        try:
-            return await self._process_jargon_entries(
-                jargon_entries, source_items, jargon_miner, learned_contents=learned_contents
-            )
-        finally:
-            jargon_miner.session_id = original_jargon_session_id
-            jargon_miner.session_name = original_jargon_session_name
+        return await self._process_jargon_entries(
+            jargon_entries,
+            source_items,
+            jargon_miner,
+            session_id=learning_session_id,
+            session_name=learning_session_name,
+            learned_contents=learned_contents,
+        )
 
     def _resolve_learning_session_id(
         self,
@@ -369,7 +367,8 @@ class JargonLearner:
         self,
         *,
         status: str,
-        jargon_miner: JargonMiner,
+        session_id: str,
+        session_name: str,
         source_items: Sequence[JargonLearningSourceItem],
         parsed_entries: Sequence[Tuple[str, str]],
         accepted_entries: Sequence[JargonEntry],
@@ -382,8 +381,8 @@ class JargonLearner:
 
         logger.info(
             f"{self.session_id} 黑话学习更新过程: "
-            f"status={status}, learning_session_id={jargon_miner.session_id}, "
-            f"session_name={jargon_miner.session_name}, source_items={len(source_items)}, "
+            f"status={status}, learning_session_id={session_id}, "
+            f"session_name={session_name}, source_items={len(source_items)}, "
             f"parsed={len(parsed_entries)}, accepted={len(accepted_entries)}, "
             f"skipped={len(skipped_entries)}, saved={saved}, updated={updated}, deferred={deferred}"
         )
@@ -454,14 +453,20 @@ class JargonLearner:
         messages: Sequence[JargonLearningSourceItem],
         jargon_miner: JargonMiner,
         *,
+        session_id: Optional[str] = None,
+        session_name: Optional[str] = None,
         learned_contents: Optional[List[str]] = None,
     ) -> bool:
         """处理黑话条目，并路由到 JargonMiner。"""
 
+        target_session_id = session_id if session_id is not None else jargon_miner.session_id
+        target_session_name = session_name if session_name is not None else jargon_miner.session_name
+
         if not jargon_entries or not messages:
             self._log_jargon_update_process(
                 status="empty_input",
-                jargon_miner=jargon_miner,
+                session_id=target_session_id,
+                session_name=target_session_name,
                 source_items=messages,
                 parsed_entries=jargon_entries,
                 accepted_entries=[],
@@ -545,7 +550,8 @@ class JargonLearner:
             self.learning_status, self.learning_detail = "no_results", f"{len(jargon_entries)} 个黑话候选均未通过内容或来源校验"
             self._log_jargon_update_process(
                 status="no_accepted_entries",
-                jargon_miner=jargon_miner,
+                session_id=target_session_id,
+                session_name=target_session_name,
                 source_items=messages,
                 parsed_entries=jargon_entries,
                 accepted_entries=[],
@@ -555,14 +561,19 @@ class JargonLearner:
             )
             return False
 
-        saved, updated, deferred = await jargon_miner.process_extracted_entries(entries)
+        saved, updated, deferred = await jargon_miner.process_extracted_entries(
+            entries,
+            session_id=target_session_id,
+            session_name=target_session_name,
+        )
         persisted = saved + updated + deferred > 0
         # 展示本批交给黑话矿工处理的候选，不能把候选数量当成新增词条数量。
         if learned_contents is not None:
             learned_contents.extend(str(entry["content"]) for entry in entries)
         self._log_jargon_update_process(
             status="persisted" if persisted else "no_database_change",
-            jargon_miner=jargon_miner,
+            session_id=target_session_id,
+            session_name=target_session_name,
             source_items=messages,
             parsed_entries=jargon_entries,
             accepted_entries=entries,

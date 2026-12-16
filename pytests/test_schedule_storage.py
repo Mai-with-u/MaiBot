@@ -607,3 +607,38 @@ def test_readonly_list_for_missing_session_does_not_cache_empty_store(tmp_path: 
     assert repository.due_sessions(None) == ([], [])
     with pytest.raises(ValueError):
         repository.list(session_id="../escape")
+
+
+@pytest.mark.asyncio
+async def test_schedule_service_uses_public_desktop_pet_methods_with_sound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions
+) -> None:
+    repository = ScheduleRepository(tmp_path)
+    item = add(repository, "owner", due_at="2035-01-01T00:00:00+00:00", kind="user")
+    monkeypatch.setattr("src.services.schedules.store.time.time", lambda: 2100000000.0)
+    service = ScheduleService(tmp_path)
+    service._store = repository
+
+    refresh = Mock()
+    monkeypatch.setattr(desktop_pet_service, "refresh_todos", refresh)
+    monkeypatch.setattr(desktop_pet_service, "status", lambda: {"ready": True})
+    control = AsyncMock()
+    sent: list[Dict[str, Any]] = []
+
+    async def capture_command(command: Dict[str, Any]) -> None:
+        sent.append(command)
+
+    monkeypatch.setattr(desktop_pet_service, "control", control)
+    monkeypatch.setattr(desktop_pet_service, "_command", capture_command)
+    await service.tick()
+
+    control.assert_awaited_once_with("show")
+    assert len(sent) == 1
+    assert sent[0]["type"] == "reply"
+    assert "sound" in sent[0]
+    assert item["text"] in sent[0]["parts"][0]["text"]
+    refresh.assert_called_once()
+
+    refresh.reset_mock()
+    await service.command({"action": "add", "text": "新事项"})
+    refresh.assert_called_once()

@@ -4,15 +4,18 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Deque, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
 
+from rapidfuzz.distance import Levenshtein
+from sqlalchemy import or_
+from sqlmodel import col, select, update
+
 import asyncio
 import hashlib
 import heapq
 import random
 import re
+import stat
+import threading
 import weakref
-
-from rapidfuzz.distance import Levenshtein
-from sqlmodel import col, select, update
 
 from src.common.paths import get_instance_root
 from src.common.data_models.image_data_model import MaiEmoji
@@ -188,18 +191,17 @@ def _is_available_emoji_record(record: Images) -> bool:
     return record_path.exists() and record_path.is_file()
 
 
-def _is_known_emoji_maintenance_record(record: Images) -> bool:
-    """判断维护扫描是否应把数据库记录对应文件视为已处理。"""
-    return record.is_registered or record.is_banned or record.vlm_processed
-
-
 def _resolve_existing_emoji_path(raw_path: str | Path | None) -> Optional[Path]:
-    """将表情包路径归一化；路径为空或不存在时返回 ``None``。"""
+    """将表情包路径归一化；路径为空或明确缺失时返回 ``None``。"""
     if not raw_path:
         return None
 
     record_path = resolve_stored_image_path(raw_path)
-    if not record_path.exists() or not record_path.is_file():
+    try:
+        file_stat = record_path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(file_stat.st_mode):
         return None
     return record_path
 
@@ -237,6 +239,8 @@ class EmojiManager:
         _ensure_directories()
 
         self._emoji_by_hash: Dict[str, MaiEmoji] = {}
+        self._catalog_lock = threading.RLock()
+        self._catalog_version: int = 0
         # 按成功发送顺序记录；重复发送也占一次，最近一次使用重新开始冷却。
         self.recent_emoji_hashes: Deque[str] = deque(maxlen=RECENT_EMOJI_WINDOW)
         self._maintenance_wakeup_event: asyncio.Event = asyncio.Event()
@@ -503,17 +507,28 @@ class EmojiManager:
                     self._cache_normalized_emotions(emoji)
                     if emoji.file_hash:
                         catalog[emoji.file_hash] = emoji
-                except Exception as e:
-                    logger.error(
-                        f"[数据库] 加载表情包记录时出错，将删除异常记录: {e}\n"
-                        f"记录ID: {record.id}, 路径: {record.full_path}"
+                except FileNotFoundError:
+                    logger.warning(
+                        f"[数据库] 已注册表情包缺少实际文件，删除破损注册记录: "
+                        f"id={record.id}, path={record.full_path}"
                     )
                     session.delete(record)
                     removed_record_count += 1
+                except Exception:
+                    logger.exception(
+                        "[数据库] 加载表情包记录时出错，已保留记录并跳过: id=%s, path=%s",
+                        record.id,
+                        record.full_path,
+                    )
             build_elapsed = perf_counter() - build_started_at
             if removed_record_count > 0:
                 session.commit()
         return catalog, removed_record_count, len(results), query_elapsed, build_elapsed
+
+    def _replace_catalog(self, catalog: Dict[str, MaiEmoji]) -> None:
+        with self._catalog_lock:
+            self._emoji_by_hash = catalog
+            self._catalog_version += 1
 
     def load_emojis_from_db(self) -> None:
         """
@@ -528,7 +543,7 @@ class EmojiManager:
             catalog, removed_record_count, candidate_count, query_elapsed, build_elapsed = (
                 self._scan_registered_emojis()
             )
-            self._emoji_by_hash = catalog
+            self._replace_catalog(catalog)
             total_elapsed = perf_counter() - started_at
             finalize_elapsed = max(0.0, total_elapsed - query_elapsed - build_elapsed)
             logger.info(
@@ -541,7 +556,7 @@ class EmojiManager:
             )
         except Exception as e:
             logger.critical(f"[数据库] 加载表情包记录时发生不可恢复错误: {e}")
-            self._emoji_by_hash = {}
+            self._replace_catalog({})
             raise e
 
     def register_emoji_to_db(self, emoji: MaiEmoji, *, replace_hash: Optional[str] = None) -> EmojiRegisterStatus:
@@ -745,9 +760,11 @@ class EmojiManager:
             incoming_by_hash[emoji.file_hash] = emoji
         if not incoming_by_hash:
             return
-        updated = dict(self._emoji_by_hash)
-        updated.update(incoming_by_hash)
-        self._emoji_by_hash = updated
+        with self._catalog_lock:
+            updated = dict(self._emoji_by_hash)
+            updated.update(incoming_by_hash)
+            self._emoji_by_hash = updated
+            self._catalog_version += 1
 
     def publish_registered_emoji(self, emoji: MaiEmoji) -> None:
         """在主循环中更新刚提交的可发送表情。"""
@@ -758,11 +775,13 @@ class EmojiManager:
         targets = {str(h).strip() for h in emoji_hashes if str(h).strip()}
         if not targets:
             return
-        self._emoji_by_hash = {
-            file_hash: item
-            for file_hash, item in self._emoji_by_hash.items()
-            if file_hash not in targets
-        }
+        with self._catalog_lock:
+            self._emoji_by_hash = {
+                file_hash: item
+                for file_hash, item in self._emoji_by_hash.items()
+                if file_hash not in targets
+            }
+            self._catalog_version += 1
 
     def get_emoji_by_hash_from_db(self, emoji_hash: str) -> Optional[MaiEmoji]:
         """
@@ -855,7 +874,7 @@ class EmojiManager:
             )
             emoji_info_list.append(emoji_info)
 
-        emoji_replace_prompt_template = await asyncio.to_thread(prompt_manager.get_prompt, "emoji_replace")
+        emoji_replace_prompt_template = await prompt_manager.get_prompt_async("emoji_replace")
         emoji_replace_prompt_template.add_context("nickname", global_config.bot.nickname)
         emoji_replace_prompt_template.add_context("emoji_num", str(self._emoji_num))
         emoji_replace_prompt_template.add_context("emoji_num_max", str(global_config.emoji.max_reg_num))
@@ -901,14 +920,16 @@ class EmojiManager:
 
                     new_emoji.image_bytes = None
                     self._cache_normalized_emotions(new_emoji)
-                    updated = {
-                        file_hash: item
-                        for file_hash, item in self._emoji_by_hash.items()
-                        if file_hash != emoji_to_unregister.file_hash
-                    }
-                    if new_emoji.file_hash:
-                        updated[new_emoji.file_hash] = new_emoji
-                    self._emoji_by_hash = updated
+                    with self._catalog_lock:
+                        updated = {
+                            file_hash: item
+                            for file_hash, item in self._emoji_by_hash.items()
+                            if file_hash != emoji_to_unregister.file_hash
+                        }
+                        if new_emoji.file_hash:
+                            updated[new_emoji.file_hash] = new_emoji
+                        self._emoji_by_hash = updated
+                        self._catalog_version += 1
                     schedule_emoji_index(new_emoji.file_hash)
                     logger.info(f"[register_emoji] 成功替换并注册新表情包: {new_emoji.description}")
                     return True
@@ -932,7 +953,7 @@ class EmojiManager:
         )
         image_base64 = ImageUtils.image_bytes_to_base64(image_bytes)
         try:
-            review_prompt_template = prompt_manager.get_prompt("emoji_content_filtration")
+            review_prompt_template = await prompt_manager.get_prompt_async("emoji_content_filtration")
             review_prompt = await prompt_manager.render_prompt(review_prompt_template)
             filtration_result = await emoji_manager_vlm.generate_response_for_image(
                 review_prompt,
@@ -1019,7 +1040,7 @@ class EmojiManager:
         """使用同一视觉流程识别已保存或待上传的表情。"""
         if image_format == "gif":
             image_bytes = await asyncio.to_thread(ImageUtils.gif_2_static_image, image_bytes)
-        template = prompt_manager.get_prompt(prompt_name)
+        template = await prompt_manager.get_prompt_async(prompt_name)
         template.add_context("image_type", "GIF" if image_format == "gif" else "STATIC")
         prompt = await prompt_manager.render_prompt(template)
         image_base64 = await asyncio.to_thread(ImageUtils.image_bytes_to_base64, image_bytes)
@@ -1113,12 +1134,24 @@ class EmojiManager:
 
             try:
                 logger.info("[完整性检查] 开始检查表情包文件和注册记录一致性...")
+                with self._catalog_lock:
+                    scan_version = self._catalog_version
                 catalog, removed_count, _, _, _ = await asyncio.to_thread(self._scan_registered_emojis)
-                self._emoji_by_hash = catalog
-                logger.info(
-                    f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {removed_count} 条，"
-                    f"当前可发送表情包 {self._emoji_num} 个"
-                )
+                with self._catalog_lock:
+                    catalog_updated = self._catalog_version == scan_version
+                    if catalog_updated:
+                        self._emoji_by_hash = catalog
+                        self._catalog_version += 1
+                if catalog_updated:
+                    logger.info(
+                        f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {removed_count} 条，"
+                        f"当前可发送表情包 {self._emoji_num} 个"
+                    )
+                else:
+                    logger.info(
+                        f"[完整性检查] 扫描期间内存表情包目录已更新（删除数据库记录 {removed_count} 条），"
+                        "跳过覆盖当前内存目录"
+                    )
             except Exception as e:
                 logger.error(f"[emoji_maintenance] Maintenance task failed: {e}")
             try:
@@ -1127,14 +1160,20 @@ class EmojiManager:
                 logger.exception("定时补算表情包向量索引失败")
 
     def _collect_maintenance_known_paths(self) -> set[Path]:
-        known_paths: set[Path] = set()
         with get_db_session(auto_commit=False) as session:
-            statement = select(Images).filter_by(image_type=ImageType.EMOJI)
-            for record in session.exec(statement).all():
-                if not _is_known_emoji_maintenance_record(record):
-                    continue
-                if record_path := _resolve_existing_emoji_path(record.full_path):
-                    known_paths.add(record_path)
+            statement = select(col(Images.full_path)).where(
+                col(Images.image_type) == ImageType.EMOJI,
+                or_(
+                    col(Images.is_registered).is_(True),
+                    col(Images.is_banned).is_(True),
+                    col(Images.vlm_processed).is_(True),
+                ),
+            )
+            raw_paths = list(session.exec(statement).all())
+        known_paths: set[Path] = set()
+        for raw_path in raw_paths:
+            if record_path := _resolve_existing_emoji_path(raw_path):
+                known_paths.add(record_path)
         return known_paths
 
     def _list_maintenance_candidates(self, known_paths: set[Path]) -> list[tuple[Path, int]]:
