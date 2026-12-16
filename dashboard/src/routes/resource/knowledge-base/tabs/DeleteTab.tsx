@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 
 import { RotateCcw, Trash2, X } from 'lucide-react'
 
@@ -72,7 +72,7 @@ export interface DeleteTabProps {
   delete: UseMemoryDeleteResult
 }
 
-export function DeleteTab({ delete: memoryDelete }: DeleteTabProps) {
+export const DeleteTab = memo(function DeleteTab({ delete: memoryDelete }: DeleteTabProps) {
   const {
     sourceKindFilter,
     setSourceKindFilter,
@@ -682,4 +682,4 @@ export function DeleteTab({ delete: memoryDelete }: DeleteTabProps) {
       </Dialog>
     </TabsContent>
   )
-}
+})

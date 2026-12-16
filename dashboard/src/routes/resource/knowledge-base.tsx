@@ -57,14 +57,11 @@ import {
   type MemoryTimelineJumpTargetPayload,
 } from '@/lib/memory-api'
 
-import { useImportForm } from './knowledge-base/hooks/useImportForm'
-import { useImportQueue } from './knowledge-base/hooks/useImportQueue'
 import { useMemoryCorrection } from './knowledge-base/hooks/useMemoryCorrection'
 import { useMemoryDelete } from './knowledge-base/hooks/useMemoryDelete'
 import { useMemoryFeedback } from './knowledge-base/hooks/useMemoryFeedback'
 import { useMemoryProfileConsole } from './knowledge-base/hooks/useMemoryProfileConsole'
 import { useMemoryRuntimeConfig } from './knowledge-base/hooks/useMemoryRuntimeConfig'
-import { useMemoryTuning } from './knowledge-base/hooks/useMemoryTuning'
 import { CorrectionTab } from './knowledge-base/tabs/CorrectionTab'
 import { DeleteTab } from './knowledge-base/tabs/DeleteTab'
 import { FeedbackTab } from './knowledge-base/tabs/FeedbackTab'
@@ -548,17 +545,8 @@ export function KnowledgeBasePage() {
     deepLinkRef.current.inspectionMode ?? 'correction'
   )
 
-  // 聊天流列表供审计时间线面板使用（导入面板的聊天流由 useImportForm 自管）
+  // 聊天流列表供审计时间线面板使用（导入面板的聊天流由 ImportTab 内部 useImportForm 自管）
   const [importChatTargets, setImportChatTargets] = useState<MemoryImportChatTargetPayload[]>([])
-  const importQueue = useImportQueue({
-    active: activeTab === 'import',
-    // 重试沿用表单当前公共参数作 overrides（拆分前 retry 直接读这些 state）
-    buildRetryOverrides: () => importForm.buildCommonImportPayload(),
-  })
-  const importForm = useImportForm({
-    active: activeTab === 'import',
-    onCreated: (taskId) => importQueue.afterCreated(taskId),
-  })
 
   // 运行时配置：服务于概览区/图谱，默认即拉取（非懒加载）；自检与向量重建一并下沉
   const memoryRuntime = useMemoryRuntimeConfig(runtimeStatusDialogOpen)
@@ -580,8 +568,8 @@ export function KnowledgeBasePage() {
     active: activeTab === 'inspection' && inspectionMode === 'feedback',
     initialSearch: deepLinkRef.current.taskId ? String(deepLinkRef.current.taskId) : '',
     initialTaskId: deepLinkRef.current.taskId ?? 0,
-    onRuntimeChanged: () => memoryRuntime.refreshRuntimeConfig(),
-    onSourcesChanged: () => memoryDelete.refreshSources(),
+    onRuntimeChanged: memoryRuntime.refreshRuntimeConfig,
+    onSourcesChanged: memoryDelete.refreshSources,
   })
 
   const memoryCorrection = useMemoryCorrection({
@@ -590,14 +578,8 @@ export function KnowledgeBasePage() {
     initialPlanId: deepLinkRef.current.correctionPlanId ?? '',
     initialPersonId: deepLinkRef.current.personId ?? '',
     initialChatId: deepLinkRef.current.chatId ?? '',
-    onRuntimeChanged: () => memoryRuntime.refreshRuntimeConfig(),
-    onSourcesChanged: () => memoryDelete.refreshSources(),
-  })
-
-  // 调优领域：调优配置/任务列表懒加载、调优参数、创建任务、应用最佳；应用后刷新运行时配置
-  const memoryTuning = useMemoryTuning({
-    active: activeTab === 'inspection' && inspectionMode === 'tuning',
-    onRuntimeChanged: () => memoryRuntime.refreshRuntimeConfig(),
+    onRuntimeChanged: memoryRuntime.refreshRuntimeConfig,
+    onSourcesChanged: memoryDelete.refreshSources,
   })
 
   // 人物画像领域：查询侧在顶层「人物画像」，维护侧在「记忆检修 → 画像维护」，
@@ -829,6 +811,23 @@ export function KnowledgeBasePage() {
         return
       }
 
+      // 纠错历史已并入记忆检修；后端跳转目标仍是 tab=feedback，须在主 tab 白名单校验前转译为检修子模式
+      if (rawTab === 'feedback') {
+        const taskId = Math.floor(readJumpNumber(target, 'task_id') ?? 0)
+        if (taskId > 0) {
+          memoryFeedback.setSelectedFeedbackTaskId(taskId)
+          memoryFeedback.setFeedbackSearch(String(taskId))
+          memoryFeedback.setFeedbackActionLogPage(1)
+        }
+        setInspectionMode('feedback')
+        switchMemoryTab('inspection', {
+          mode: 'feedback',
+          task_id: taskId > 0 ? taskId : undefined,
+        })
+        // 纠错数据由 useMemoryFeedback 自管加载（enabled:active），切到该子模式即触发拉取
+        return
+      }
+
       const tab = rawTab as MemoryConsoleTab
       if (!MEMORY_CONSOLE_TABS.includes(tab)) {
         return
@@ -842,22 +841,6 @@ export function KnowledgeBasePage() {
           return
         }
         switchMemoryTab('graph')
-        return
-      }
-
-      // 纠错历史已并入记忆检修；后端跳转目标仍是 tab=feedback，这里转译为检修子模式
-      if (rawTab === 'feedback') {
-        const taskId = Math.floor(readJumpNumber(target, 'task_id') ?? 0)
-        if (taskId > 0) {
-          memoryFeedback.setSelectedFeedbackTaskId(taskId)
-          memoryFeedback.setFeedbackSearch(String(taskId))
-          memoryFeedback.setFeedbackActionLogPage(1)
-        }
-        switchMemoryTab('inspection', {
-          mode: 'feedback',
-          task_id: taskId > 0 ? taskId : undefined,
-        })
-        // 纠错数据由 useMemoryFeedback 自管加载（enabled:active），切到该子模式即触发拉取
         return
       }
 
@@ -887,6 +870,60 @@ export function KnowledgeBasePage() {
     },
     [locateProfile, memoryCorrection, memoryDelete, memoryFeedback, switchMemoryTab]
   )
+
+  const searchModeTabsNode = useMemo(() => <MemorySearchModeTabs />, [])
+
+  const { setDetailOpen: setProfileDetailOpen } = memoryProfile
+  const handleSearchRecordsTabValueChange = useCallback(
+    (value: string) => {
+      setProfileDetailOpen(false)
+      switchMemoryTab(value as MemoryConsoleTab)
+    },
+    [setProfileDetailOpen, switchMemoryTab]
+  )
+
+  const {
+    setRequestText: setCorrectionRequestText,
+    setScope: setCorrectionScope,
+    setPersonId: setCorrectionPersonId,
+    setPersonKeyword: setCorrectionPersonKeyword,
+    setChatId: setCorrectionChatId,
+    setSelectedPlanId: setCorrectionSelectedPlanId,
+    setPlanSearch: setCorrectionPlanSearch,
+  } = memoryCorrection
+  const handleCorrectionPlan = useCallback(
+    (planId: string, requestText: string) => {
+      setCorrectionRequestText(requestText)
+      setCorrectionScope('memory')
+      setCorrectionPersonId('')
+      setCorrectionPersonKeyword('')
+      setCorrectionChatId('')
+      setCorrectionSelectedPlanId(planId)
+      setCorrectionPlanSearch(planId)
+      setInspectionMode('correction')
+      switchMemoryTab('inspection', { mode: 'correction', plan_id: planId })
+    },
+    [
+      setCorrectionChatId,
+      setCorrectionPersonId,
+      setCorrectionPersonKeyword,
+      setCorrectionPlanSearch,
+      setCorrectionRequestText,
+      setCorrectionScope,
+      setCorrectionSelectedPlanId,
+      switchMemoryTab,
+    ]
+  )
+
+  const handleOpenImportTab = useCallback(() => {
+    switchMemoryTab('import')
+  }, [switchMemoryTab])
+
+  const handleInspectionModeChange = useCallback((value: string) => {
+    const nextMode = value as InspectionMode
+    setInspectionMode(nextMode)
+    updateKnowledgeBaseDeepLink('inspection', { mode: nextMode })
+  }, [])
 
   const loadPage = useCallback(async () => {
     try {
@@ -1014,12 +1051,6 @@ export function KnowledgeBasePage() {
             isFixedMemoryPage && 'pb-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden'
           )}
         >
-          <div className="hidden">
-            <Button variant="outline" size="sm" onClick={() => void loadPage()}>
-              <RefreshCw className="mr-2 h-4 w-4" />
-              刷新数据
-            </Button>
-          </div>
           <Dialog open={runtimeStatusDialogOpen} onOpenChange={setRuntimeStatusDialogOpen}>
             <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-4xl">
               <DialogHeader>
@@ -1362,27 +1393,14 @@ export function KnowledgeBasePage() {
             >
               <Tabs
                 value={activeTab}
-                onValueChange={(value) => {
-                  memoryProfile.setDetailOpen(false)
-                  switchMemoryTab(value as MemoryConsoleTab)
-                }}
+                onValueChange={handleSearchRecordsTabValueChange}
                 className="flex min-h-0 flex-1 flex-col overflow-hidden"
               >
                 {shouldRenderMemoryTab('records') && (
                   <MemoryRecordsTab
-                    searchModeTabs={<MemorySearchModeTabs />}
+                    searchModeTabs={searchModeTabsNode}
                     onAction={handleMemoryRecordAction}
-                    onCorrectionPlan={(planId, requestText) => {
-                      memoryCorrection.setRequestText(requestText)
-                      memoryCorrection.setScope('memory')
-                      memoryCorrection.setPersonId('')
-                      memoryCorrection.setPersonKeyword('')
-                      memoryCorrection.setChatId('')
-                      memoryCorrection.setSelectedPlanId(planId)
-                      memoryCorrection.setPlanSearch(planId)
-                      setInspectionMode('correction')
-                      switchMemoryTab('inspection', { mode: 'correction', plan_id: planId })
-                    }}
+                    onCorrectionPlan={handleCorrectionPlan}
                   />
                 )}
                 {shouldRenderMemoryTab('profiles') && (
@@ -1392,7 +1410,7 @@ export function KnowledgeBasePage() {
                   >
                     <ProfileSearchPanel
                       profile={memoryProfile}
-                      searchModeTabs={<MemorySearchModeTabs />}
+                      searchModeTabs={searchModeTabsNode}
                     />
                   </TabsContent>
                 )}
@@ -1411,7 +1429,7 @@ export function KnowledgeBasePage() {
                 <KnowledgeGraphPage
                   embedded
                   initialParagraphHash={graphInitialParagraphHash}
-                  onOpenConsole={() => switchMemoryTab('import')}
+                  onOpenConsole={handleOpenImportTab}
                 />
               </TabsContent>
             )}
@@ -1434,19 +1452,14 @@ export function KnowledgeBasePage() {
                 </TabsContent>
               ))}
 
-            {/* 导入导出面板的数据由 useImportQueue/useImportForm 自管加载（useQuery enabled:active），
-                不再走 loadedPanelDataRef 懒加载门控；表单即时可交互，任务列表异步填充 */}
-            {shouldRenderMemoryTab('import') && <ImportTab queue={importQueue} form={importForm} />}
+            {/* 导入导出面板的数据由 ImportTab 内部自管加载，切离时挂起查询，不占主页面重渲染 */}
+            {shouldRenderMemoryTab('import') && <ImportTab active={activeTab === 'import'} />}
 
             <TabsContent value="inspection" className="space-y-4">
               {shouldRenderMemoryTab('inspection') ? (
                 <Tabs
                   value={inspectionMode}
-                  onValueChange={(value) => {
-                    const nextMode = value as InspectionMode
-                    setInspectionMode(nextMode)
-                    updateKnowledgeBaseDeepLink('inspection', { mode: nextMode })
-                  }}
+                  onValueChange={handleInspectionModeChange}
                   className="space-y-4"
                 >
                   <TabsList className="grid h-auto w-full grid-cols-3 gap-2 lg:grid-cols-6">
@@ -1477,7 +1490,10 @@ export function KnowledgeBasePage() {
                     <ProfileMaintenancePanel profile={memoryProfile} />
                   </TabsContent>
                   <FeedbackTab feedback={memoryFeedback} />
-                  <TuningTab tuning={memoryTuning} />
+                  <TuningTab
+                    active={activeTab === 'inspection' && inspectionMode === 'tuning'}
+                    onRuntimeChanged={memoryRuntime.refreshRuntimeConfig}
+                  />
                 </Tabs>
               ) : null}
             </TabsContent>

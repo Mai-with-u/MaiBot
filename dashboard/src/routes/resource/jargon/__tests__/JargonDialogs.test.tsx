@@ -9,7 +9,6 @@ import {
   DeleteConfirmDialog,
   JargonCreateDialog,
   JargonDetailDialog,
-  JargonExportDialog,
 } from '../JargonDialogs'
 import { JargonList } from '../JargonList'
 import * as jargonApi from '@/lib/jargon-api'
@@ -447,82 +446,6 @@ describe('JargonCreateDialog', () => {
   it('取消按钮回调 onOpenChange(false)', async () => {
     const user = userEvent.setup()
     const { onOpenChange } = renderCreate()
-    await user.click(screen.getByRole('button', { name: '取消' }))
-    expect(onOpenChange).toHaveBeenCalledWith(false)
-  })
-})
-
-describe('JargonExportDialog', () => {
-  function renderExport(
-    overrides: Partial<{
-      selectedCount: number
-      scope: 'all' | 'selected'
-      includeChatInfo: boolean
-      exporting: boolean
-    }> = {}
-  ) {
-    const onExport = vi.fn(async () => {})
-    const onScopeChange = vi.fn()
-    const onIncludeChatInfoChange = vi.fn()
-    const onOpenChange = vi.fn()
-    render(
-      <JargonExportDialog
-        open
-        onOpenChange={onOpenChange}
-        selectedCount={overrides.selectedCount ?? 0}
-        scope={overrides.scope ?? 'all'}
-        includeChatInfo={overrides.includeChatInfo ?? false}
-        exporting={overrides.exporting ?? false}
-        onScopeChange={onScopeChange}
-        onIncludeChatInfoChange={onIncludeChatInfoChange}
-        onExport={onExport}
-      />
-    )
-    return { onExport, onScopeChange, onIncludeChatInfoChange, onOpenChange }
-  }
-
-  it('无选中项时 scope=selected 回退为 all 导出', async () => {
-    const user = userEvent.setup()
-    const { onExport } = renderExport({ selectedCount: 0, scope: 'selected' })
-    await user.click(screen.getByRole('button', { name: '导出' }))
-    expect(onExport).toHaveBeenCalledWith('all', false)
-  })
-
-  it('有选中项时按 selected 与包含聊天信息导出', async () => {
-    const user = userEvent.setup()
-    const { onExport } = renderExport({
-      selectedCount: 2,
-      scope: 'selected',
-      includeChatInfo: true,
-    })
-    await user.click(screen.getByRole('button', { name: '导出' }))
-    expect(onExport).toHaveBeenCalledWith('selected', true)
-  })
-
-  it('切换开关回调 onIncludeChatInfoChange', async () => {
-    const user = userEvent.setup()
-    const { onIncludeChatInfoChange } = renderExport()
-    await user.click(screen.getByRole('switch'))
-    expect(onIncludeChatInfoChange).toHaveBeenCalledWith(true)
-  })
-
-  it('导出中：按钮文案变化且取消/导出均禁用', () => {
-    renderExport({ exporting: true })
-    expect(screen.getByRole('button', { name: '导出中...' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '取消' })).toBeDisabled()
-  })
-
-  it('有选中项时切换范围为 selected', async () => {
-    const user = userEvent.setup({ pointerEventsCheck: 0 })
-    const { onScopeChange } = renderExport({ selectedCount: 2, scope: 'all' })
-    await user.click(screen.getByRole('combobox'))
-    await user.click(await screen.findByRole('option', { name: '已选择 2 个' }))
-    expect(onScopeChange).toHaveBeenCalledWith('selected')
-  })
-
-  it('取消按钮回调 onOpenChange(false)', async () => {
-    const user = userEvent.setup()
-    const { onOpenChange } = renderExport()
     await user.click(screen.getByRole('button', { name: '取消' }))
     expect(onOpenChange).toHaveBeenCalledWith(false)
   })

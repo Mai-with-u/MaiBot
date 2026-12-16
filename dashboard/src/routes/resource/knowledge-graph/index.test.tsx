@@ -971,6 +971,65 @@ describe('KnowledgeGraphPage 证据节点点击', () => {
     expect(memoryApi.getMemoryGraphNodeDetail).toHaveBeenCalledWith('alpha')
   })
 
+  it('点击证据实体时仅显示详情加载态而不卸载证据画布', async () => {
+    const user = userEvent.setup()
+    await renderLoadedPage()
+    await openNodeDialog(user)
+    await switchToEvidence(user)
+
+    let resolveEntity!: (value: ReturnType<typeof makeNodeDetail>) => void
+    vi.mocked(memoryApi.getMemoryGraphNodeDetail).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEntity = resolve
+        }) as never
+    )
+
+    await user.click(screen.getByRole('button', { name: 'click-node-entity:alpha' }))
+    expect(screen.getByTestId('graph-visualization')).toBeInTheDocument()
+    expect(screen.queryByTestId('graph-loading')).not.toBeInTheDocument()
+
+    resolveEntity(makeNodeDetail())
+    expect(await screen.findByRole('dialog', { name: '实体详情' })).toBeInTheDocument()
+  })
+
+  it('慢节点详情响应不会覆盖后发起的新节点详情', async () => {
+    const user = userEvent.setup()
+    await renderLoadedPage()
+    await screen.findByTestId('graph-visualization')
+
+    let resolveAlpha!: (value: ReturnType<typeof makeNodeDetail>) => void
+    vi.mocked(memoryApi.getMemoryGraphNodeDetail)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAlpha = resolve
+          }) as never
+      )
+      .mockResolvedValueOnce(
+        makeNodeDetail({
+          node: { id: 'beta', type: 'entity', content: 'Beta 最新实体', hash: 'h-beta' },
+        }) as never
+      )
+
+    await user.click(screen.getByRole('button', { name: 'click-node-alpha' }))
+    const dialog = await screen.findByRole('dialog', { name: '实体详情' })
+    await user.click(within(dialog).getByRole('button', { name: '关闭' }))
+
+    await user.click(screen.getByRole('button', { name: 'click-node-beta' }))
+    expect(await screen.findByText('Beta 最新实体')).toBeInTheDocument()
+
+    resolveAlpha(
+      makeNodeDetail({
+        node: { id: 'alpha', type: 'entity', content: 'Alpha 迟到实体', hash: 'h-alpha' },
+      })
+    )
+    await waitFor(() => {
+      expect(screen.getByText('Beta 最新实体')).toBeInTheDocument()
+      expect(screen.queryByText('Alpha 迟到实体')).not.toBeInTheDocument()
+    })
+  })
+
   it('证据实体详情失败会 toast；不存在的节点被忽略', async () => {
     const user = userEvent.setup()
     await renderLoadedPage()

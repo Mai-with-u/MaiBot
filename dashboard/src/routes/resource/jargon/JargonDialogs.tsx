@@ -1,4 +1,4 @@
-import { ArrowLeft, ChevronLeft, ChevronRight, Upload } from 'lucide-react'
+import { ArrowLeft, ChevronLeft, ChevronRight } from 'lucide-react'
 import { JargonMeaningOverview } from './JargonMeaningOverview'
 import { JargonScopeEditor, type DetailTab } from './JargonScopeEditor'
 import { useEffect, useRef, useState } from 'react'
@@ -621,98 +621,6 @@ export function JargonCreateDialog({
           </Button>
           <Button data-dialog-action="confirm" onClick={handleCreate} disabled={saving}>
             {saving ? '创建中...' : '创建'}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-// ====================
-// 黑话导出对话框
-// ====================
-export type JargonExportScope = 'all' | 'selected'
-
-interface JargonExportDialogProps {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  selectedCount: number
-  scope: JargonExportScope
-  includeChatInfo: boolean
-  exporting: boolean
-  onScopeChange: (scope: JargonExportScope) => void
-  onIncludeChatInfoChange: (includeChatInfo: boolean) => void
-  onExport: (scope: JargonExportScope, includeChatInfo: boolean) => Promise<void>
-}
-
-export function JargonExportDialog({
-  open,
-  onOpenChange,
-  selectedCount,
-  scope,
-  includeChatInfo,
-  exporting,
-  onScopeChange,
-  onIncludeChatInfoChange,
-  onExport,
-}: JargonExportDialogProps) {
-  const effectiveScope = selectedCount === 0 && scope === 'selected' ? 'all' : scope
-
-  const handleExport = async () => {
-    await onExport(effectiveScope, includeChatInfo)
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
-        <DialogHeader>
-          <DialogTitle>导出黑话</DialogTitle>
-          <DialogDescription>选择导出范围和文件包含的信息</DialogDescription>
-        </DialogHeader>
-
-        <DialogBody>
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <Label>导出范围</Label>
-              <Select
-                value={effectiveScope}
-                onValueChange={(value) => onScopeChange(value as JargonExportScope)}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">全部黑话</SelectItem>
-                  <SelectItem value="selected" disabled={selectedCount === 0}>
-                    已选择 {selectedCount} 个
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 rounded-md border p-3">
-              <div className="space-y-0.5">
-                <Label htmlFor="jargon_export_include_chat">包含聊天目标信息</Label>
-                <p className="text-muted-foreground text-xs">
-                  导出 platform、id、type 等目标信息，不包含聊天显示名。
-                </p>
-              </div>
-              <Switch
-                id="jargon_export_include_chat"
-                checked={includeChatInfo}
-                onCheckedChange={onIncludeChatInfoChange}
-              />
-            </div>
-          </div>
-        </DialogBody>
-
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={exporting}>
-            取消
-          </Button>
-          <Button onClick={handleExport} disabled={exporting}>
-            <Upload className="mr-1 h-4 w-4" />
-            {exporting ? '导出中...' : '导出'}
           </Button>
         </DialogFooter>
       </DialogContent>
