@@ -490,7 +490,7 @@ export function ChatPage() {
   const agentActive = agentEnabled && agentSelected
   const filesEnabled = featureFlags?.files === true
   const [isLoadingHistory, setIsLoadingHistory] = useState(true)
-  const [userName, setUserName] = useState(getStoredUserName())
+  const [userName, setUserName] = useState(getStoredUserName)
   const [userAvatarVersion, setUserAvatarVersion] = useState(getStoredUserAvatarVersion)
   const [isUploadingUserAvatar, setIsUploadingUserAvatar] = useState(false)
   // 页内聊天流设置弹窗：非空时打开
@@ -1255,13 +1255,35 @@ export function ChatPage() {
       (message) => message.timestamp <= activeTab.clearedAt!
     )
 
+  const handleOpenMobileAgent = useCallback(() => {
+    setAgentSelected(true)
+    setMobileRoomOpen(true)
+  }, [])
+
+  const handleOpenMobileTab = useCallback(
+    (tabId: string) => {
+      switchTab(tabId)
+      setMobileRoomOpen(true)
+    },
+    [switchTab]
+  )
+
+  const handleOpenMobileObserved = useCallback(
+    (sessionId: string) => {
+      selectObservedSession(sessionId)
+      setMobileRoomOpen(true)
+    },
+    [selectObservedSession]
+  )
+
+  const activeTabStage = activeTab ? findStageForTab(activeTab, observedStageStatuses) : undefined
+  const activeTabNotice = activeTab ? findNoticeForTab(activeTab, llmNotices) : undefined
+
   const displayedRuntimeStatus = useMemo(() => {
     if (!activeTab) return null
-    const stage = findStageForTab(activeTab, observedStageStatuses)
-    const notice = findNoticeForTab(activeTab, llmNotices)
-    const monitorRuntime = runtimeFromMonitor(activeTab, stage, notice)
+    const monitorRuntime = runtimeFromMonitor(activeTab, activeTabStage, activeTabNotice)
     return mergeRuntimeStatus(activeTab, monitorRuntime)
-  }, [activeTab, llmNotices, observedStageStatuses])
+  }, [activeTab, activeTabNotice, activeTabStage])
 
   return (
     <div data-chat-workspace="true">
@@ -1288,29 +1310,20 @@ export function ChatPage() {
       )}
 
       {/* 移动端：会话列表（未进入对话时） */}
-      {!mobileRoomOpen && (
+      {isMobileChat && !mobileRoomOpen && (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col md:hidden">
           <MobileChatList
             agentEnabled={agentEnabled}
-            onOpenAgent={() => {
-              setAgentSelected(true)
-              setMobileRoomOpen(true)
-            }}
+            onOpenAgent={handleOpenMobileAgent}
             tabs={tabs}
             observedSessions={knownSessions}
             observedSessionsError={knownChatStreamsError}
             observedStageStatuses={observedStageStatuses}
             observedLatestMessages={observedLatestMessages}
-            onOpenTab={(tabId) => {
-              switchTab(tabId)
-              setMobileRoomOpen(true)
-            }}
-            onOpenObserved={(sessionId) => {
-              selectObservedSession(sessionId)
-              setMobileRoomOpen(true)
-            }}
+            onOpenTab={handleOpenMobileTab}
+            onOpenObserved={handleOpenMobileObserved}
             onOpenObservedSettings={openObservedSettings}
-            onClose={(tabId) => closeTab(tabId)}
+            onClose={closeTab}
           />
         </div>
       )}
@@ -1498,7 +1511,7 @@ export function ChatPage() {
                       activeTab?.type === 'virtual'
                         ? activeTab.virtualConfig?.platform
                         : userAvatarVersion
-                          ? 'webui'
+                          ? 'internal'
                           : undefined
                     }
                     userAvatarId={
