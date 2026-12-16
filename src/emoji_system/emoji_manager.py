@@ -190,9 +190,16 @@ def _is_available_emoji_record(record: Images) -> bool:
     return record_path.exists() and record_path.is_file()
 
 
-def _is_known_emoji_maintenance_record(record: Images) -> bool:
-    """判断维护扫描是否应把数据库记录对应文件视为已处理。"""
-    return record.is_registered or record.is_banned or record.vlm_processed
+def _known_emoji_paths() -> set[Path]:
+    """读取已处理表情的路径并核对文件是否存在。"""
+    with get_db_session() as session:
+        paths = session.exec(
+            select(Images.full_path).where(
+                col(Images.image_type) == ImageType.EMOJI,
+                col(Images.is_registered) | col(Images.is_banned) | col(Images.vlm_processed),
+            )
+        ).all()
+    return {path for raw_path in paths if (path := _resolve_existing_emoji_path(raw_path))}
 
 
 def _resolve_existing_emoji_path(raw_path: str | Path | None) -> Optional[Path]:
@@ -1305,15 +1312,7 @@ class EmojiManager:
                 logger.exception("定时补算表情包向量索引失败")
 
     def _collect_maintenance_known_paths(self) -> set[Path]:
-        known_paths: set[Path] = set()
-        with get_db_session() as session:
-            statement = select(Images).filter_by(image_type=ImageType.EMOJI)
-            for record in session.exec(statement).all():
-                if not _is_known_emoji_maintenance_record(record):
-                    continue
-                if record_path := _resolve_existing_emoji_path(record.full_path):
-                    known_paths.add(record_path)
-        return known_paths
+        return _known_emoji_paths()
 
     def _list_maintenance_candidates(self, known_paths: set[Path]) -> list[tuple[Path, int]]:
         # .tmp 由缓存流程管理，可能尚未完成写入或格式识别。
