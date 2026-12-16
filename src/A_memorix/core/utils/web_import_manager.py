@@ -1051,6 +1051,8 @@ class ImportTaskManager:
             return False
 
         try:
+            if hasattr(metadata_store, "has_live_paragraphs_by_source"):
+                return metadata_store.has_live_paragraphs_by_source(source)
             if hasattr(metadata_store, "get_live_paragraphs_by_source"):
                 return bool(metadata_store.get_live_paragraphs_by_source(source))
             if hasattr(metadata_store, "get_paragraphs_by_source"):

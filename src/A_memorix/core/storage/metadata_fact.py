@@ -1,7 +1,7 @@
 """结构化事实账本存储与确定性状态机。"""
 
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import hashlib
 import json
@@ -172,8 +172,8 @@ class MetadataFactMixin:
         except (TypeError, ValueError):
             metadata = {}
         payload["metadata"] = metadata if isinstance(metadata, dict) else {}
-        payload["weight"] = float(payload.get("weight", 1.0) or 1.0)
-        payload["observed_at"] = float(payload.get("observed_at", 0.0) or 0.0)
+        payload["weight"] = float(payload["weight"])
+        payload["observed_at"] = float(payload["observed_at"])
         return payload
 
     @staticmethod
@@ -1222,7 +1222,7 @@ class MetadataFactMixin:
             """,
             tuple(hashes) + tuple(hashes),
         )
-        evidence = [self._fact_evidence_row(row) or {} for row in cursor.fetchall()]
+        evidence = [self._fact_evidence_row(row) or {} for row in cursor]
         claim_ids = list(
             dict.fromkeys(
                 str(item.get("claim_id", "") or "").strip()
@@ -1241,8 +1241,28 @@ class MetadataFactMixin:
                 """,
                 tuple(claim_ids),
             )
-            claims = [self._fact_claim_row(row) or {} for row in cursor.fetchall()]
+            claims = [self._fact_claim_row(row) or {} for row in cursor]
         return {"paragraph_hashes": hashes, "claims": claims, "evidence": evidence}
+
+    @staticmethod
+    def split_fact_evidence_by_paragraph(snapshot: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """按查询时的归属拆分快照。同一事实在每个有对应证据的段落中各保留一次。"""
+        snapshots = {
+            paragraph_hash: {"paragraph_hashes": [paragraph_hash], "claims": [], "evidence": []}
+            for paragraph_hash in snapshot["paragraph_hashes"]
+        }
+        claims = {claim["claim_id"]: claim for claim in snapshot["claims"]}
+        for evidence in snapshot["evidence"]:
+            paragraph_hash = (
+                evidence["metadata"]["paragraph_hash"]
+                if evidence["evidence_type"] == "source"
+                else evidence["evidence_id"]
+            )
+            snapshots[paragraph_hash]["evidence"].append(evidence)
+        for item in snapshots.values():
+            claim_ids = dict.fromkeys(row["claim_id"] for row in item["evidence"])
+            item["claims"] = [claims[claim_id] for claim_id in claim_ids]
+        return snapshots
 
     def detach_fact_evidence_for_paragraphs(
         self,
@@ -1264,7 +1284,7 @@ class MetadataFactMixin:
                 )
 
         snapshot = self.snapshot_fact_evidence_for_paragraphs(paragraph_hashes, conn=conn)
-        return self._detach_fact_evidence_snapshot(snapshot, reason=reason, conn=conn, detached_at=detached_at)
+        return self.detach_fact_evidence_snapshot(snapshot, reason=reason, conn=conn, detached_at=detached_at)
 
     def detach_fact_evidence_for_sources(
         self, observation_ids: Sequence[str], *, reason: str, detached_at: Optional[float] = None,
@@ -1295,22 +1315,22 @@ class MetadataFactMixin:
                         "AND json_extract(metadata_json, '$.source_managed')=1", (claim_id,),
                     ).fetchall()
                     evidence.extend(self._fact_evidence_row(row) for row in anchors)
-            return self._detach_fact_evidence_snapshot(
+            return self.detach_fact_evidence_snapshot(
                 {"paragraph_hashes": [], "claims": claims, "evidence": evidence},
                 reason=reason, conn=conn, detached_at=detached_at,
             )
 
-    def _detach_fact_evidence_snapshot(
-        self, snapshot: Dict[str, Any], *, reason: str, conn: Any, detached_at: Optional[float],
+    def detach_fact_evidence_snapshot(
+        self, snapshot: Dict[str, Any], *, reason: str, conn: Any, detached_at: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """共享段落删除与来源撤销的证据移除和状态更新。"""
-        evidence = [dict(item) for item in snapshot.get("evidence", []) if isinstance(item, dict)]
+        """按同一写事务读取的快照移除证据，统一处理段落删除和来源撤销的事实状态。"""
+        evidence = snapshot["evidence"]
         if not evidence:
             return {**snapshot, "detached_evidence_count": 0, "retracted_claim_ids": []}
 
         now = float(detached_at) if detached_at is not None else datetime.now().timestamp()
         cursor = self._resolve_conn(conn).cursor()
-        removed_support_by_claim: Dict[str, List[str]] = {}
+        removed_support_by_claim: Dict[str, Tuple[str, str]] = {}
         for item in evidence:
             claim_id = str(item.get("claim_id", "") or "").strip()
             evidence_type = str(item.get("evidence_type", "") or "").strip()
@@ -1324,10 +1344,12 @@ class MetadataFactMixin:
                 (claim_id, evidence_type, evidence_id, stance),
             )
             if stance == "support":
-                removed_support_by_claim.setdefault(claim_id, []).append(evidence_id)
+                identity = (evidence_id, evidence_type)
+                if claim_id not in removed_support_by_claim or identity < removed_support_by_claim[claim_id]:
+                    removed_support_by_claim[claim_id] = identity
 
         retracted_claim_ids: List[str] = []
-        for claim_id, removed_evidence_ids in removed_support_by_claim.items():
+        for claim_id, (evidence_id, evidence_type) in removed_support_by_claim.items():
             cursor.execute(
                 """
                 SELECT COUNT(*)
@@ -1357,15 +1379,16 @@ class MetadataFactMixin:
                 new_claim_id=None,
                 transition_type="detach_evidence",
                 reason=reason,
-                evidence_type="paragraph",
-                evidence_id=sorted(removed_evidence_ids)[0],
+                evidence_type=evidence_type,
+                evidence_id=evidence_id,
                 created_at=now,
             )
             retracted_claim_ids.append(claim_id)
 
         if retracted_claim_ids:
+            retracted = set(retracted_claim_ids)
             for claim in snapshot.get("claims", []):
-                if claim["claim_id"] in retracted_claim_ids and claim["scope_type"] == "person":
+                if claim["claim_id"] in retracted and claim["scope_type"] == "person":
                     cursor.execute("UPDATE person_profile_snapshots SET expires_at=0 WHERE person_id=?", (claim["scope_id"],))
             paragraph_ids = {row["metadata"].get("paragraph_hash") for row in evidence
                              if row.get("evidence_type") == "source" and row.get("metadata")}
@@ -1463,6 +1486,7 @@ class MetadataFactMixin:
             touched_claim_ids.add(claim_id)
 
         restored_evidence_count = 0
+        audit_evidence: Dict[str, Tuple[str, str]] = {}
         for item in evidence:
             claim_id = str(item.get("claim_id", "") or "").strip()
             evidence_type, evidence_id = _evidence_identity(
@@ -1471,6 +1495,9 @@ class MetadataFactMixin:
             )
             if not evidence_type:
                 raise ValueError("fact evidence snapshot 包含空证据")
+            identity = (evidence_id, evidence_type)
+            if claim_id not in audit_evidence or identity < audit_evidence[claim_id]:
+                audit_evidence[claim_id] = identity
             stance = _enum_token("stance", item.get("stance"), _EVIDENCE_STANCES)
             cursor.execute(
                 """
@@ -1484,8 +1511,8 @@ class MetadataFactMixin:
                     evidence_type,
                     evidence_id,
                     stance,
-                    min(1.0, max(0.0, float(item.get("weight", 1.0) or 1.0))),
-                    float(item.get("observed_at", now) or now),
+                    min(1.0, max(0.0, float(item["weight"] if item.get("weight") is not None else 1.0))),
+                    float(item["observed_at"] if item.get("observed_at") is not None else now),
                     json.dumps(
                         item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
                         ensure_ascii=False,
@@ -1498,20 +1525,15 @@ class MetadataFactMixin:
                 touched_claim_ids.add(claim_id)
 
         for claim_id in sorted(touched_claim_ids):
-            claim_evidence_ids = sorted(
-                str(item.get("evidence_id", "") or "").strip()
-                for item in evidence
-                if str(item.get("claim_id", "") or "").strip() == claim_id
-                and str(item.get("evidence_id", "") or "").strip()
-            )
+            evidence_id, evidence_type = audit_evidence[claim_id]
             self._append_fact_transition(
                 cursor,
                 old_claim_id=claim_id,
                 new_claim_id=claim_id,
                 transition_type="restore_evidence",
                 reason=reason,
-                evidence_type="paragraph",
-                evidence_id=claim_evidence_ids[0] if claim_evidence_ids else "",
+                evidence_type=evidence_type,
+                evidence_id=evidence_id,
                 created_at=now,
             )
 

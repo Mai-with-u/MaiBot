@@ -1,12 +1,15 @@
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, Sequence, cast
+from typing import Any, Callable, Dict, Generator, List, Sequence, cast
+from unittest.mock import Mock
 
 import asyncio
+import json
 import sqlite3
 
 import pytest
 
 from src.A_memorix.core.runtime.services.delete_admin_service import MemoryDeleteAdminService
+from src.A_memorix.core.runtime.services.graph_admin_service import MemoryGraphAdminService
 from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.storage.metadata_store import MetadataStore
 from src.A_memorix.core.utils.memory_lifecycle_policy import (
@@ -16,6 +19,8 @@ from src.A_memorix.core.utils.memory_lifecycle_policy import (
 
 
 class _DeleteKernel:
+    _trim_text = staticmethod(MemoryGraphAdminService._trim_text)
+
     def __init__(self, metadata_store: MetadataStore) -> None:
         self.metadata_store = metadata_store
         self.vector_store = _DeleteVectorStore()
@@ -257,6 +262,155 @@ def _prepare_pending_paragraph_delete(
     refreshed = metadata_store.get_delete_operation(operation_id)
     assert refreshed is not None
     return refreshed
+
+
+@pytest.mark.asyncio
+async def test_source_delete_snapshots_follow_fact_ownership_and_restore_exact_evidence(
+    metadata_store: MetadataStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = metadata_store
+    service = MemoryDeleteAdminService(_DeleteKernel(store))
+    first, second, empty = [store.add_paragraph(text, source="group") for text in ("甲", "乙", "丙")]
+    outside = store.add_paragraph("丁", source="other")
+
+    def claim(key: str, paragraph: str) -> str:
+        return store.upsert_fact_claim(
+            scope_type="person",
+            scope_id=key,
+            fact_key="preference",
+            value_text=key,
+            evidence_type="paragraph",
+            evidence_id=paragraph,
+        )["claim_id"]
+
+    first_claim = claim("first", first)
+    second_claim = claim("second", second)
+    shared = claim("shared", first)
+    store.add_fact_evidence(shared, evidence_type="paragraph", evidence_id=second)
+    store.add_fact_evidence(second_claim, evidence_type="paragraph", evidence_id=outside)
+    # 来源 ID 即使碰巧等于另一段的哈希，也只能归入元数据指定的段落。
+    store.add_fact_evidence(
+        first_claim, evidence_type="source", evidence_id=second, metadata={"paragraph_hash": first},
+        weight=0.0, observed_at=0.0,
+    )
+    source_claim = store.upsert_fact_claim(
+        scope_type="person", scope_id="source", fact_key="preference", value_text="绿茶",
+        evidence_type="source", evidence_id="observation", evidence_metadata={"paragraph_hash": first},
+    )["claim_id"]
+
+    def evidence_rows() -> List[Dict[str, Any]]:
+        return store.query("SELECT * FROM fact_evidence ORDER BY claim_id, evidence_type, evidence_id, stance")
+
+    original = evidence_rows()
+    expected = {key: store.snapshot_fact_evidence_for_paragraphs([key]) for key in (first, second, empty)}
+    with monkeypatch.context() as patch:
+        readback = Mock(wraps=store.get_delete_operation)
+        snapshot_batch = Mock(wraps=store.snapshot_fact_evidence_for_paragraphs)
+        patch.setattr(store, "get_delete_operation", readback)
+        patch.setattr(store, "snapshot_fact_evidence_for_paragraphs", snapshot_batch)
+        preview = await service._preview_delete_action(mode="source", selector={"sources": ["group"]})
+        assert preview["counts"]["paragraphs"] == 3
+        snapshot_batch.assert_not_called()
+        deleted = await service._execute_delete_action(mode="source", selector={"sources": ["group"]})
+        snapshot_batch.assert_called_once()
+        readback.assert_not_called()
+    assert deleted["success"]
+    assert set(deleted["profile_refresh_person_ids"]) == {"first", "second", "shared", "source"}
+    assert store.get_fact_claim(second_claim)["status"] == "active"
+    assert store.get_fact_claim(source_claim)["status"] == "retracted"
+    assert [row["evidence_id"] for row in evidence_rows()] == [outside]
+    operation_id = deleted["operation_id"]
+    operation = store.get_delete_operation(operation_id)
+    snapshots = {item["item_hash"]: item["payload"]["fact_evidence_snapshot"] for item in operation["items"]}
+    assert snapshots == expected
+    assert sum(len(snapshot["claims"]) for snapshot in snapshots.values()) == 5
+
+    for _ in range(2):
+        restored = await service._restore_delete_action(mode="source", selector={}, operation_id=operation_id)
+        assert restored["success"]
+        assert evidence_rows() == original
+        assert store.get_fact_claim(source_claim)["status"] == "active"
+    transitions = store.get_fact_transitions(source_claim)
+    assert [(row["transition_type"], row["evidence_type"], row["evidence_id"]) for row in transitions[-2:]] == [
+        ("detach_evidence", "source", "observation"),
+        ("restore_evidence", "source", "observation"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_restore_discards_unrelated_claims_from_legacy_snapshots(
+    metadata_store: MetadataStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = metadata_store
+    service = MemoryDeleteAdminService(_DeleteKernel(store))
+    hashes = [store.add_paragraph(text, source="group") for text in ("甲", "乙")]
+    for paragraph in hashes:
+        store.upsert_fact_claim(
+            scope_type="person", scope_id="same", fact_key="item", value_text=paragraph,
+            evidence_type="paragraph", evidence_id=paragraph,
+        )
+    before = store.snapshot_fact_evidence_for_paragraphs(hashes)
+    result = await service._execute_delete_action(mode="source", selector={"sources": ["group"]})
+    operation_id = result["operation_id"]
+    with store.transaction() as conn:
+        conn.execute(
+            """UPDATE delete_operation_items
+               SET payload_json = json_set(payload_json, '$.fact_evidence_snapshot.claims', json(?))
+               WHERE operation_id = ? AND item_type = 'paragraph'""",
+            (json.dumps(before["claims"]), operation_id),
+        )
+    stored_items = store.get_delete_operation(operation_id)["items"]
+    assert all(len(item["payload"]["fact_evidence_snapshot"]["claims"]) == 2 for item in stored_items)
+    restore = store.restore_fact_evidence_snapshot
+
+    def checked_restore(snapshot: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+        assert len(snapshot["claims"]) == 1
+        return restore(snapshot, **kwargs)
+
+    monkeypatch.setattr(store, "restore_fact_evidence_snapshot", checked_restore)
+    restored = await service._restore_delete_action(mode="source", selector={}, operation_id=operation_id)
+    assert restored["success"]
+    assert store.snapshot_fact_evidence_for_paragraphs(hashes)["evidence"] == before["evidence"]
+
+
+def test_delete_snapshot_serialization_failure_rolls_back_partial_insert(metadata_store: MetadataStore) -> None:
+    store = metadata_store
+    with pytest.raises(TypeError):
+        store.create_delete_operation(
+            mode="paragraph", selector={}, operation_id="bad-snapshot",
+            items=[
+                {"item_type": "paragraph", "item_hash": "first", "payload": {"value": 1}},
+                {"item_type": "paragraph", "item_hash": "second", "payload": {"value": object()}},
+            ],
+        )
+    assert not store.get_connection().in_transaction
+    assert store.get_delete_operation("bad-snapshot") is None
+    assert store.query("SELECT id FROM delete_operation_items WHERE operation_id = 'bad-snapshot'") == []
+
+
+@pytest.mark.asyncio
+async def test_source_delete_outbox_failure_rolls_back_snapshot_and_evidence(
+    metadata_store: MetadataStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = metadata_store
+    kernel = _DeleteKernel(store)
+    service = MemoryDeleteAdminService(kernel)
+    paragraph = store.add_paragraph("甲", source="group")
+    claim = store.upsert_fact_claim(
+        scope_type="person", scope_id="first", fact_key="item", value_text="绿茶",
+        evidence_type="source", evidence_id="observation", evidence_metadata={"paragraph_hash": paragraph},
+    )
+    before = store.snapshot_fact_evidence_for_paragraphs([paragraph])
+    monkeypatch.setattr(store, "enqueue_storage_cleanup_jobs", Mock(side_effect=RuntimeError("outbox failed")))
+    result = await service._execute_delete_action(mode="source", selector={"sources": ["group"]})
+    assert not result["success"]
+    assert "outbox failed" in result["error"]
+    assert store.list_delete_operations() == []
+    assert store.get_paragraph(paragraph)["is_deleted"] == 0
+    assert store.snapshot_fact_evidence_for_paragraphs([paragraph]) == before
+    assert len(store.get_fact_transitions(claim["claim_id"])) == 1
+    assert kernel.vector_delete_calls == []
 
 
 def test_paragraph_gc_requires_explicit_expiration(metadata_store: MetadataStore) -> None:

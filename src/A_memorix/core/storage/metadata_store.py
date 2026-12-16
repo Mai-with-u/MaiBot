@@ -2280,74 +2280,62 @@ class MetadataStore(
         status: str = "executed",
         summary: Optional[Dict[str, Any]] = None,
         operation_id: Optional[str] = None,
+        return_id_only: bool = False,
     ) -> Dict[str, Any]:
+        """在同一事务内写入操作和明细，内部调用可只取操作 ID。"""
         op_id = str(operation_id or f"del_{uuid.uuid4().hex}").strip()
         created_at = datetime.now().timestamp()
-        normalized_items: List[Dict[str, Any]] = []
-        for item in items or []:
-            if not isinstance(item, dict):
-                continue
-            item_type = str(item.get("item_type", "") or "").strip()
-            if not item_type:
-                continue
-            normalized_items.append(
-                {
-                    "item_type": item_type,
-                    "item_hash": str(item.get("item_hash", "") or "").strip() or None,
-                    "item_key": str(item.get("item_key", "") or item.get("item_hash", "") or "").strip() or None,
-                    "payload": item.get("payload") if isinstance(item.get("payload"), dict) else {},
-                }
-            )
 
-        cursor = self._conn.cursor()
-        cursor.execute(
-            """
-            INSERT INTO delete_operations (
-                operation_id, mode, selector, reason, requested_by, status, created_at, restored_at, summary_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
-            """,
-            (
-                op_id,
-                str(mode or "").strip(),
-                self._json_dumps(selector if selector is not None else {}),
-                str(reason or "").strip() or None,
-                str(requested_by or "").strip() or None,
-                str(status or "executed").strip(),
-                created_at,
-                self._json_dumps(summary or {}),
-            ),
-        )
-        if normalized_items:
-            cursor.executemany(
+        def item_rows() -> Iterator[Tuple[str, str, Optional[str], Optional[str], str, float]]:
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                item_type = str(item.get("item_type", "") or "").strip()
+                if not item_type:
+                    continue
+                payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+                yield (
+                    op_id,
+                    item_type,
+                    str(item.get("item_hash", "") or "").strip() or None,
+                    str(item.get("item_key", "") or item.get("item_hash", "") or "").strip() or None,
+                    self._json_dumps(payload),
+                    created_at,
+                )
+
+        # 逐条编码时可能在中途失败。独立调用和外层删除事务都需要完整回滚。
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO delete_operations (
+                    operation_id, mode, selector, reason, requested_by, status, created_at, restored_at, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    op_id,
+                    str(mode or "").strip(),
+                    self._json_dumps(selector if selector is not None else {}),
+                    str(reason or "").strip() or None,
+                    str(requested_by or "").strip() or None,
+                    str(status or "executed").strip(),
+                    created_at,
+                    self._json_dumps(summary or {}),
+                ),
+            )
+            conn.executemany(
                 """
                 INSERT INTO delete_operation_items (
                     operation_id, item_type, item_hash, item_key, payload_json, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                [
-                    (
-                        op_id,
-                        item["item_type"],
-                        item["item_hash"],
-                        item["item_key"],
-                        self._json_dumps(item["payload"]),
-                        created_at,
-                    )
-                    for item in normalized_items
-                ],
+                item_rows(),
             )
-        self._conn.commit()
-        return self.get_delete_operation(op_id) or {
-            "operation_id": op_id,
-            "mode": str(mode or "").strip(),
-            "selector": selector,
-            "reason": str(reason or "").strip(),
-            "requested_by": str(requested_by or "").strip(),
-            "status": str(status or "executed").strip(),
-            "created_at": created_at,
-            "summary": summary or {},
-            "items": normalized_items,
-        }
+            if return_id_only:
+                return {"operation_id": op_id}
+            operation = self.get_delete_operation(op_id)
+            if operation is None:
+                raise RuntimeError(f"未能读取刚写入的删除操作: {op_id}")
+            return operation
 
     def mark_delete_operation_restored(
         self,
@@ -2448,7 +2436,9 @@ class MetadataStore(
             items.append(payload)
         return items
 
-    def get_delete_operation(self, operation_id: str) -> Optional[Dict[str, Any]]:
+    def get_delete_operation(
+        self, operation_id: str, *, include_items: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         token = str(operation_id or "").strip()
         if not token:
             return None
@@ -2470,26 +2460,28 @@ class MetadataStore(
         payload["selector"] = self._json_loads(payload.get("selector"), {})
         payload["summary"] = self._json_loads(payload.get("summary_json"), {})
 
-        cursor.execute(
+        if include_items:
+            payload["items"] = list(self.iter_delete_operation_items(token))
+        return payload
+
+    def iter_delete_operation_items(self, operation_id: str) -> Iterator[Dict[str, Any]]:
+        """按写入顺序解码明细，避免同时保留整批 JSON 和反序列化结果。"""
+        for item in self.iter_query(
             """
             SELECT item_type, item_hash, item_key, payload_json, created_at
             FROM delete_operation_items
             WHERE operation_id = ?
             ORDER BY id ASC
             """,
-            (token,),
-        )
-        payload["items"] = [
-            {
+            (operation_id,),
+        ):
+            yield {
                 "item_type": str(item["item_type"] or ""),
                 "item_hash": str(item["item_hash"] or ""),
                 "item_key": str(item["item_key"] or ""),
                 "payload": self._json_loads(item["payload_json"], {}),
                 "created_at": item["created_at"],
             }
-            for item in cursor.fetchall()
-        ]
-        return payload
 
     def purge_deleted_relations(self, *, cutoff_time: float, limit: int = 1000) -> List[str]:
         cursor = self._conn.cursor()
