@@ -176,8 +176,19 @@ function localizeItemFields(
         placeholder:
           resolveLocalizedText(field.placeholder, language, '', field.i18n, 'placeholder') ||
           undefined,
+        hint: resolveLocalizedText(field.hint, language, '', field.i18n, 'hint') || undefined,
+        item_fields: localizeItemFields(field.item_fields, language),
       },
     ])
+  )
+}
+
+function FieldHint({ hint }: { hint?: string }) {
+  if (!hint) return null
+  return (
+    <p className="text-muted-foreground text-xs leading-relaxed whitespace-pre-line [overflow-wrap:anywhere]">
+      {hint}
+    </p>
   )
 }
 
@@ -222,7 +233,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             label={label}
             disabled={field.disabled}
           />
-          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          <FieldHint hint={hint} />
         </div>
       )
     }
@@ -245,7 +256,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             disabled={field.disabled}
             placeholder={placeholder}
           />
-          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          <FieldHint hint={hint} />
         </div>
       )
     }
@@ -255,7 +266,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
         <div className="flex items-center justify-between">
           <div className="space-y-0.5">
             <Label>{label}</Label>
-            {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+            <FieldHint hint={hint} />
           </div>
           <Switch
             checked={Boolean(value ?? field.default)}
@@ -279,7 +290,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             placeholder={placeholder}
             disabled={field.disabled}
           />
-          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          <FieldHint hint={hint} />
         </div>
       )
 
@@ -300,7 +311,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             step={field.step ?? 1}
             disabled={field.disabled}
           />
-          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          <FieldHint hint={hint} />
         </div>
       )
 
@@ -335,7 +346,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
               placeholder={placeholder || '请选择'}
               disabled={field.disabled}
             />
-            {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+            <FieldHint hint={hint} />
           </div>
         )
       }
@@ -359,7 +370,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
               ))}
             </SelectContent>
           </Select>
-          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          <FieldHint hint={hint} />
         </div>
       )
     }
@@ -375,7 +386,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             rows={field.rows ?? 3}
             disabled={field.disabled}
           />
-          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          <FieldHint hint={hint} />
         </div>
       )
 
@@ -402,7 +413,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
               {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
             </Button>
           </div>
-          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          <FieldHint hint={hint} />
         </div>
       )
 
@@ -420,7 +431,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             disabled={field.disabled}
             placeholder={placeholder}
           />
-          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          <FieldHint hint={hint} />
         </div>
       )
 
@@ -433,7 +444,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             onChange={onChange}
             placeholder={placeholder || undefined}
           />
-          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          <FieldHint hint={hint} />
         </fieldset>
       )
 
@@ -450,7 +461,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             maxLength={field.max_length}
             disabled={field.disabled}
           />
-          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          <FieldHint hint={hint} />
         </div>
       )
   }

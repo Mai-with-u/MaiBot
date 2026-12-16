@@ -53,6 +53,7 @@ export interface ItemFieldDefinition {
   type: string
   label?: string
   placeholder?: string
+  hint?: string
   default?: unknown
   /** select 是否允许多选 */
   multiple?: boolean
@@ -290,6 +291,19 @@ interface ObjectItemEditorProps {
   disabled?: boolean
 }
 
+function ItemFieldLabel({ children }: { children: ReactNode }) {
+  return <Label className="leading-snug [overflow-wrap:anywhere]">{children}</Label>
+}
+
+function ItemFieldHint({ hint }: { hint?: string }) {
+  if (!hint) return null
+  return (
+    <p className="text-muted-foreground text-xs leading-relaxed whitespace-pre-line [overflow-wrap:anywhere]">
+      {hint}
+    </p>
+  )
+}
+
 function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEditorProps) {
   const handleFieldChange = useCallback(
     (fieldName: string, fieldValue: unknown) => {
@@ -308,9 +322,13 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
     // boolean / switch
     if (fieldDef.type === 'boolean' || fieldDef.type === 'switch') {
       return (
-        <div className="flex items-center justify-between py-1">
-          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+        <div className="flex items-start justify-between gap-3 py-1">
+          <div className="min-w-0 space-y-1">
+            <ItemFieldLabel>{fieldDef.label ?? fieldName}</ItemFieldLabel>
+            <ItemFieldHint hint={fieldDef.hint} />
+          </div>
           <Switch
+            className="shrink-0"
             checked={Boolean(fieldValue ?? fieldDef.default)}
             onCheckedChange={(checked) => handleFieldChange(fieldName, checked)}
             disabled={disabled}
@@ -326,10 +344,10 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
     ) {
       const numValue = (fieldValue as number) ?? (fieldDef.default as number) ?? fieldDef.min ?? 0
       return (
-        <div className="space-y-1">
-          <div className="flex items-center justify-between">
-            <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
-            <span className="text-muted-foreground text-xs">{numValue}</span>
+        <div className="space-y-1.5">
+          <div className="flex items-start justify-between gap-2">
+            <ItemFieldLabel>{fieldDef.label ?? fieldName}</ItemFieldLabel>
+            <span className="text-muted-foreground shrink-0 text-xs">{numValue}</span>
           </div>
           <Slider
             value={[numValue]}
@@ -340,6 +358,7 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
             disabled={disabled}
             className="py-1"
           />
+          <ItemFieldHint hint={fieldDef.hint} />
         </div>
       )
     }
@@ -353,8 +372,8 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
           : []
 
       return (
-        <div className="space-y-1">
-          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+        <div className="space-y-1.5">
+          <ItemFieldLabel>{fieldDef.label ?? fieldName}</ItemFieldLabel>
           {fieldDef.multiple ? (
             <MultiSelect
               options={fieldDef.choices.map((choice) => ({
@@ -385,6 +404,7 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
               </SelectContent>
             </Select>
           )}
+          <ItemFieldHint hint={fieldDef.hint} />
         </div>
       )
     }
@@ -392,8 +412,8 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
     // number / integer
     if (isNumericField) {
       return (
-        <div className="space-y-1">
-          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+        <div className="space-y-1.5">
+          <ItemFieldLabel>{fieldDef.label ?? fieldName}</ItemFieldLabel>
           <DraftNumberInput
             value={fieldValue}
             defaultValue={fieldDef.default}
@@ -406,6 +426,7 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
             disabled={disabled}
             className="h-8 text-sm"
           />
+          <ItemFieldHint hint={fieldDef.hint} />
         </div>
       )
     }
@@ -420,8 +441,8 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
       const itemType = fieldDef.item_type ?? 'string'
 
       return (
-        <div className="space-y-1">
-          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+        <div className="space-y-1.5">
+          <ItemFieldLabel>{fieldDef.label ?? fieldName}</ItemFieldLabel>
           {itemType === 'string' ? (
             <ChipListInput
               value={selectedValues.map(String)}
@@ -441,6 +462,7 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
               placeholder={fieldDef.placeholder}
             />
           )}
+          <ItemFieldHint hint={fieldDef.hint} />
         </div>
       )
     }
@@ -448,8 +470,8 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
     // string (default)：内容随长度自动增高，长文本不会被截断
     const textValue = (fieldValue as string) ?? (fieldDef.default as string) ?? ''
     return (
-      <div className="space-y-1">
-        <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+      <div className="space-y-1.5">
+        <ItemFieldLabel>{fieldDef.label ?? fieldName}</ItemFieldLabel>
         <Textarea
           value={textValue}
           onChange={(e) => handleFieldChange(fieldName, e.target.value)}
@@ -461,6 +483,7 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
           )}
           className="min-h-8 resize-y py-1.5 text-sm leading-6"
         />
+        <ItemFieldHint hint={fieldDef.hint} />
       </div>
     )
   }
