@@ -74,9 +74,13 @@ vi.mock('@tanstack/react-router', () => ({
   },
 }))
 
-vi.mock('@/lib/plugin-progress-client', () => ({
-  pluginProgressClient: { subscribe: progressClient.subscribe },
-}))
+vi.mock('@/lib/plugin-progress-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/plugin-progress-client')>()
+  return {
+    ...actual,
+    pluginProgressClient: { subscribe: progressClient.subscribe },
+  }
+})
 
 vi.mock('@/lib/plugin-api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/plugin-api')>()

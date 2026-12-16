@@ -259,11 +259,7 @@ export function PersonManagementPage() {
 
   const mergeSearchQuery = useQuery({
     queryKey: ['persons', 'merge-search', effectiveMergeSearch],
-    // TODO(Wave 3): 待 lib/person-api.ts 的 getPersonList 接入 AbortSignal 后直接透传 signal。
-    queryFn: ({ signal }) => {
-      void signal
-      return getPersonList({ search: effectiveMergeSearch, page_size: 20 })
-    },
+    queryFn: ({ signal }) => getPersonList({ search: effectiveMergeSearch, page_size: 20 }, signal),
     enabled: mergePreview !== null && effectiveMergeSearch.length > 0,
   })
 

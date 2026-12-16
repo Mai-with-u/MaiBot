@@ -314,7 +314,7 @@ async def clone_repository(
         raise HTTPException(status_code=502, detail=error)
     finally:
         if not completed:
-            from src.webui.routers.plugin.support import remove_tree
+            from .plugin_config_service import remove_tree
 
             # _run_git_process 在取消和超时时也会先终止 Git 进程树。
             await asyncio.to_thread(remove_tree, target_path)
