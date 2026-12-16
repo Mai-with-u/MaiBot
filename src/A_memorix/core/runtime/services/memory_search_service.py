@@ -25,6 +25,13 @@ class MemorySearchService(KernelServiceBase):
         和检索类型过滤。普通检索交给 ``SearchExecutionService``，Episode 与聚合
         模式保留各自的执行器，最终统一转换为 SDK 命中结构。
         """
+        if request.purpose == "knowledge":
+            from .knowledge_search_service import KnowledgeSearchService
+
+            return await KnowledgeSearchService(self._kernel).search(request)
+        if request.purpose != "memory" or request.installation_ids:
+            return {"success": False, "hits": [], "error": "invalid_purpose_or_installation_selection"}
+
         if self._is_chat_filtered(
             respect_filter=request.respect_filter,
             stream_id=request.chat_id,

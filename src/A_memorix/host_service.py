@@ -307,8 +307,21 @@ class AMemorixHostService:
 
             chat_id = str(payload.get("chat_id", "") or "").strip()
             shared_ids, global_memory_sharing_enabled = resolve_scope(chat_id, "memory")
-            search_chat_id = "" if global_memory_sharing_enabled else chat_id
-            shared_chat_ids = () if global_memory_sharing_enabled else tuple(shared_ids)
+            purpose = str(payload.get("purpose", "memory"))
+            limit = payload.get("limit", 5)
+            if purpose == "knowledge" and (type(limit) is not int or not 1 <= limit <= 20):
+                return {"success": False, "hits": [], "purpose": purpose,
+                        "retrieval_status": "error", "error": "invalid_knowledge_limit"}
+            installation_ids = payload.get("installation_ids", [])
+            if not isinstance(installation_ids, (list, tuple)) or any(
+                not isinstance(item, str) or not item.strip() for item in installation_ids
+            ):
+                return {"success": False, "hits": [], "purpose": purpose,
+                        "retrieval_status": "error", "error": "invalid_installation_ids"}
+            search_chat_id = "" if global_memory_sharing_enabled and purpose == "memory" else chat_id
+            shared_chat_ids = ()
+            if not global_memory_sharing_enabled or purpose == "knowledge":
+                shared_chat_ids = tuple(shared_ids)
 
             return await kernel.search_memory(
                 KernelSearchRequest(
@@ -317,6 +330,7 @@ class AMemorixHostService:
                     mode=str(payload.get("mode", "search") or "search"),
                     chat_id=search_chat_id,
                     shared_chat_ids=shared_chat_ids,
+                    purpose=purpose, installation_ids=tuple(installation_ids),
                     person_id=str(payload.get("person_id", "") or ""),
                     time_start=payload.get("time_start"),
                     time_end=payload.get("time_end"),
@@ -367,6 +381,11 @@ class AMemorixHostService:
                 scoped_payload["chat_ids"] = None if is_global else sorted(shared_ids)
             scoped_payload.pop("action", None)
             return await kernel.image_memory(action=action, **scoped_payload)
+
+        if component_name == "memory_bundle_admin" and payload.get("action") == "catalog":
+            chat_id = str(payload.get("chat_id", "")).strip()
+            payload = {**payload, "chat_id": chat_id,
+                       "shared_chat_ids": tuple(resolve_scope(chat_id, "memory")[0])}
 
         if is_admin_component(component_name):
             try:
@@ -659,7 +678,8 @@ class AMemorixHostService:
             **status,
         }
         if component_name in {"search_memory", "retrieve_recent_chat_context"}:
-            return {**base, "summary": "", "hits": [], "filtered": False, "retrieval_status": "unavailable"}
+            return {**base, "summary": "", "hits": [], "filtered": False,
+                    "purpose": str(payload.get("purpose", "memory")), "retrieval_status": "unavailable"}
         if component_name == "get_person_profile":
             return {**base, "summary": "", "traits": [], "evidence": []}
         if component_name == "memory_stats":

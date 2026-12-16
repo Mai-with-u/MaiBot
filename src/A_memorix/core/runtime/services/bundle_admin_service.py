@@ -250,6 +250,13 @@ class MemoryBundleAdminService(KernelServiceBase):
             return {"success": False, "error": "metadata store 未初始化"}
 
         act = str(action or "").strip().lower()
+        if act == "catalog":
+            from .knowledge_search_service import KnowledgeSearchService
+
+            return await KnowledgeSearchService(self._kernel).catalog(
+                str(kwargs.get("chat_id", "")), tuple(kwargs.get("shared_chat_ids", ())),
+                group_id=str(kwargs.get("group_id") or ""), user_id=str(kwargs.get("user_id") or ""),
+            )
         if act == "export":
             return await self._export_bundle(kwargs)
         if act == "inspect":

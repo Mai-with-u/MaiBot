@@ -171,7 +171,7 @@ _IMPORT_ACTIONS = {
     "cancel",
     "retry_failed",
 }
-_BUNDLE_ACTIONS = {"export", "inspect", "import", "list", "resolve_file", "uninstall"}
+_BUNDLE_ACTIONS = {"catalog", "export", "inspect", "import", "list", "resolve_file", "uninstall"}
 _TUNING_ACTIONS = {
     "settings",
     "get_settings",

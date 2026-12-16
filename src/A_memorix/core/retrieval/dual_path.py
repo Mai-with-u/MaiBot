@@ -27,6 +27,7 @@ from ..utils.time_parser import format_timestamp
 from .graph_relation_recall import GraphRelationRecallConfig, GraphRelationRecallService
 from .pagerank import PersonalizedPageRank, PageRankConfig
 from .posterior_graph import PosteriorGraphConfig, apply_posterior_graph_gate
+from .policy import KnowledgeRetrievalPolicy
 from .score_calibration import fuse_score_maps, normalize_calibration_method
 from .sparse_bm25 import SparseBM25Config, SparseBM25Index
 
@@ -444,6 +445,7 @@ class DualPathRetriever:
         temporal: Optional[TemporalQueryOptions] = None,
         enable_ppr: Optional[bool] = None,
         scope: Optional[RetrievalScope] = None,
+        policy: Optional[KnowledgeRetrievalPolicy] = None,
     ) -> List[RetrievalResult]:
         """
         执行检索（异步方法）
@@ -477,6 +479,12 @@ class DualPathRetriever:
             f"strategy={strategy.value}, "
             f"relation_intent={relation_intent_ctx.get('enabled', False)}"
         )
+
+        if policy is not None:
+            return await self._retrieve_dual_vector_pools(
+                query, top_k, temporal=temporal, relation_intent=relation_intent_ctx,
+                enable_ppr=request_enable_ppr, scope=scope, policy=policy,
+            )
 
         if temporal and not (query or "").strip():
             return self._retrieve_temporal_only(temporal, top_k, scope=scope)
@@ -896,9 +904,10 @@ class DualPathRetriever:
         top_k: int,
         temporal: Optional[TemporalQueryOptions] = None,
         scope: Optional[RetrievalScope] = None,
+        policy: Optional[KnowledgeRetrievalPolicy] = None,
     ) -> List[RetrievalResult]:
         """BM25 段落召回。"""
-        if not self.sparse_index or not self.config.sparse.enabled:
+        if not self.sparse_index or (policy is None and not self.config.sparse.enabled):
             return []
 
         candidate_k = max(top_k, self.config.sparse.candidate_k)
@@ -911,7 +920,8 @@ class DualPathRetriever:
             )
         else:
             sparse_rows = self.sparse_index.search(query=query, k=candidate_k)
-        sparse_rows = self._filter_sparse_paragraph_rows(sparse_rows)
+        if policy is None:
+            sparse_rows = self._filter_sparse_paragraph_rows(sparse_rows)
         hash_values = [str(row.get("hash", "") or "") for row in sparse_rows]
         scores = [float(row.get("score", 0.0)) for row in sparse_rows]
         bm25_scores = {str(row.get("hash", "") or ""): float(row.get("bm25_score", 0.0)) for row in sparse_rows}
@@ -1126,7 +1136,9 @@ class DualPathRetriever:
             检索结果列表
         """
         if self._is_sparse_only_runtime():
-            sparse_results = self._search_paragraphs_sparse(query, top_k, temporal=temporal, scope=scope)
+            sparse_results = await asyncio.to_thread(
+                self._search_paragraphs_sparse, query, top_k, temporal=temporal, scope=scope,
+            )
             return sparse_results[:top_k]
 
         query_emb = None
@@ -1161,7 +1173,9 @@ class DualPathRetriever:
 
         sparse_results: List[RetrievalResult] = []
         if self._should_use_sparse(embedding_ok, vector_results):
-            sparse_results = self._search_paragraphs_sparse(query, top_k, temporal=temporal, scope=scope)
+            sparse_results = await asyncio.to_thread(
+                self._search_paragraphs_sparse, query, top_k, temporal=temporal, scope=scope,
+            )
 
         if self.config.fusion.method == "weighted_rrf" and (vector_results and sparse_results):
             results = self._fuse_ranked_lists_weighted_rrf(vector_results, sparse_results)
@@ -1196,7 +1210,9 @@ class DualPathRetriever:
             检索结果列表
         """
         if self._is_sparse_only_runtime():
-            sparse_results = self._search_relations_sparse(query=query, top_k=top_k, temporal=temporal, scope=scope)
+            sparse_results = await asyncio.to_thread(
+                self._search_relations_sparse, query=query, top_k=top_k, temporal=temporal, scope=scope,
+            )
             graph_results = self._search_relations_graph(query=query, temporal=temporal, scope=scope)
             if graph_results:
                 merged = self._merge_relation_results_graph_enhanced(
@@ -1266,7 +1282,9 @@ class DualPathRetriever:
 
         sparse_results: List[RetrievalResult] = []
         if self._should_use_sparse_relations(embedding_ok, vector_results):
-            sparse_results = self._search_relations_sparse(query=query, top_k=top_k, temporal=temporal, scope=scope)
+            sparse_results = await asyncio.to_thread(
+                self._search_relations_sparse, query=query, top_k=top_k, temporal=temporal, scope=scope,
+            )
 
         graph_results = self._search_relations_graph(query=query, temporal=temporal, scope=scope)
         if graph_results:
@@ -1342,7 +1360,8 @@ class DualPathRetriever:
                 temporal=temporal,
                 scope=scope,
             )
-            sparse_rel_results = self._search_relations_sparse(
+            sparse_rel_results = await asyncio.to_thread(
+                self._search_relations_sparse,
                 query=query,
                 top_k=max(
                     top_k,
@@ -1427,7 +1446,8 @@ class DualPathRetriever:
 
         sparse_para_results: List[RetrievalResult] = []
         if self._should_use_sparse(embedding_ok, para_results):
-            sparse_para_results = self._search_paragraphs_sparse(
+            sparse_para_results = await asyncio.to_thread(
+                self._search_paragraphs_sparse,
                 query=query,
                 top_k=max(top_k * 2, self.config.sparse.candidate_k),
                 temporal=temporal,
@@ -1439,7 +1459,8 @@ class DualPathRetriever:
             rel_results,
             force_enable=force_relation_sparse,
         ):
-            sparse_rel_results = self._search_relations_sparse(
+            sparse_rel_results = await asyncio.to_thread(
+                self._search_relations_sparse,
                 query=query,
                 top_k=max(
                     top_k,
@@ -1960,6 +1981,8 @@ class DualPathRetriever:
                 [f"relation:{hash_value}" for hash_value in scope.relation_ids]
                 + [f"entity:{hash_value}" for hash_value in scope.entity_ids]
             )
+        if scope and cfg.mode != "dual":
+            allowed_graph_ids = scope.relation_ids | scope.entity_ids
         graph_ids, graph_scores = await asyncio.to_thread(
             self._search_vector_store,
             graph_store,
@@ -1972,6 +1995,9 @@ class DualPathRetriever:
         entity_hashes: List[str] = []
         for raw_id, raw_score in zip(graph_ids, graph_scores, strict=False):
             item_type, hash_value = self._parse_graph_vector_id(raw_id)
+            if scope and cfg.mode != "dual" and item_type not in {"relation", "entity"}:
+                hash_value = str(raw_id)
+                item_type = "relation" if hash_value in scope.relation_ids else "entity"
             if item_type not in {"relation", "entity"} or not hash_value:
                 continue
             score = float(raw_score)
@@ -1982,21 +2008,16 @@ class DualPathRetriever:
                 entity_hashes.append(hash_value)
         normalized_items = self._normalize_graph_scores_by_type(parsed_items)
 
-        relation_rows = self.metadata_store.get_relations_by_hashes(
+        relation_rows = await asyncio.to_thread(
+            self.metadata_store.get_relations_by_hashes,
             relation_hashes,
             include_inactive=False,
         )
-        entity_rows = self.metadata_store.get_entities_by_hashes(entity_hashes)
-        relation_paragraphs = self.metadata_store.get_paragraphs_by_relation_hashes(relation_hashes)
-        entity_paragraphs_getter = getattr(
-            self.metadata_store,
-            "get_paragraphs_by_entity_hashes",
-            None,
+        entity_rows = await asyncio.to_thread(self.metadata_store.get_entities_by_hashes, entity_hashes)
+        relation_paragraphs = await asyncio.to_thread(self.metadata_store.get_paragraphs_by_relation_hashes, relation_hashes)
+        entity_paragraphs = await asyncio.to_thread(
+            self.metadata_store.get_paragraphs_by_entity_hashes, entity_hashes,
         )
-        if callable(entity_paragraphs_getter):
-            entity_paragraphs = entity_paragraphs_getter(entity_hashes)
-        else:
-            entity_paragraphs = {}
 
         expanded_entries: List[Tuple[float, int, Dict[str, Any], Dict[str, Any]]] = []
         for item_index, (item_type, hash_value, raw_score, normalized_score) in enumerate(normalized_items):
@@ -2005,7 +2026,8 @@ class DualPathRetriever:
                 if relation is None:
                     continue
                 evidence_score = float(normalized_score) * float(cfg.relation_evidence_weight)
-                paragraphs = relation_paragraphs.get(hash_value, [])[: cfg.relation_expand_per_hit]
+                paragraphs = [p for p in relation_paragraphs.get(hash_value, [])
+                              if scope is None or p.get("hash") in scope.paragraph_ids][: cfg.relation_expand_per_hit]
                 evidence = {
                     "type": "relation",
                     "hash": hash_value,
@@ -2021,7 +2043,8 @@ class DualPathRetriever:
                 if entity is None:
                     continue
                 evidence_score = float(normalized_score) * float(cfg.entity_evidence_weight)
-                paragraphs = entity_paragraphs.get(hash_value, [])[: cfg.entity_expand_per_hit]
+                paragraphs = [p for p in entity_paragraphs.get(hash_value, [])
+                              if scope is None or p.get("hash") in scope.paragraph_ids][: cfg.entity_expand_per_hit]
                 evidence = {
                     "type": "entity",
                     "hash": hash_value,
@@ -2091,16 +2114,19 @@ class DualPathRetriever:
         if not legacy_ids:
             return
 
-        paragraph_map = self.metadata_store.get_paragraphs_by_hashes(legacy_ids)
-        relation_map = self.metadata_store.get_relations_by_hashes(
+        paragraph_map = await asyncio.to_thread(self.metadata_store.get_paragraphs_by_hashes, legacy_ids)
+        relation_map = await asyncio.to_thread(
+            self.metadata_store.get_relations_by_hashes,
             legacy_ids,
             include_inactive=False,
         )
-        entity_map = self.metadata_store.get_entities_by_hashes(legacy_ids)
-        relation_paragraphs = self.metadata_store.get_paragraphs_by_relation_hashes(
+        entity_map = await asyncio.to_thread(self.metadata_store.get_entities_by_hashes, legacy_ids)
+        relation_paragraphs = await asyncio.to_thread(
+            self.metadata_store.get_paragraphs_by_relation_hashes,
             list(relation_map)
         )
-        entity_paragraphs = self.metadata_store.get_paragraphs_by_entity_hashes(
+        entity_paragraphs = await asyncio.to_thread(
+            self.metadata_store.get_paragraphs_by_entity_hashes,
             list(entity_map)
         )
         for hash_value, raw_score in zip(legacy_ids, legacy_scores, strict=False):
@@ -2158,17 +2184,10 @@ class DualPathRetriever:
                     score=max(0.0, min(1.0, score)),
                 )
 
-    async def _retrieve_dual_vector_pools(
-        self,
-        query: str,
-        top_k: int,
-        temporal: Optional[TemporalQueryOptions] = None,
-        relation_intent: Optional[Dict[str, Any]] = None,
-        enable_ppr: bool = True,
-        scope: Optional[RetrievalScope] = None,
-    ) -> List[RetrievalResult]:
-        relation_intent = relation_intent or {}
-        semantic_weight, sparse_weight, graph_weight, graph_top_k = self._dual_pool_weights(relation_intent)
+    async def _collect_dual_semantic_candidates(
+        self, query: str, top_k: int, graph_top_k: int,
+        temporal: Optional[TemporalQueryOptions], scope: Optional[RetrievalScope],
+    ) -> Tuple[Dict[str, RetrievalResult], bool]:
         try:
             query_emb = await self.embedding_manager.encode(query)
             embedding_ok = self._is_embedding_ready_for_vector_search(
@@ -2193,7 +2212,7 @@ class DualPathRetriever:
                 k=paragraph_top_k,
                 allowed_ids=scope.paragraph_ids if scope else None,
             )
-            paragraph_map = self.metadata_store.get_paragraphs_by_hashes(para_ids)
+            paragraph_map = await asyncio.to_thread(self.metadata_store.get_paragraphs_by_hashes, para_ids)
             for hash_value, score in zip(para_ids, para_scores, strict=False):
                 paragraph = paragraph_map.get(hash_value)
                 if paragraph is None:
@@ -2240,14 +2259,36 @@ class DualPathRetriever:
         else:
             logger.warning("embedding 不可用，跳过双向量池向量召回")
 
-        sparse_para_results: List[RetrievalResult] = []
-        if self._should_use_sparse(embedding_ok, list(candidates.values())):
-            sparse_para_results = self._search_paragraphs_sparse(
-                query=query,
-                top_k=max(top_k * 2, self.config.sparse.candidate_k),
-                temporal=temporal,
-                scope=scope,
+        return candidates, embedding_ok
+
+    async def _retrieve_dual_vector_pools(
+        self,
+        query: str,
+        top_k: int,
+        temporal: Optional[TemporalQueryOptions] = None,
+        relation_intent: Optional[Dict[str, Any]] = None,
+        enable_ppr: bool = True,
+        scope: Optional[RetrievalScope] = None,
+        policy: Optional[KnowledgeRetrievalPolicy] = None,
+    ) -> List[RetrievalResult]:
+        relation_intent = relation_intent or {}
+        semantic_weight, sparse_weight, graph_weight, graph_top_k = self._dual_pool_weights(relation_intent)
+        sparse_kwargs = {"query": query, "top_k": max(top_k * 2, self.config.sparse.candidate_k),
+                         "temporal": temporal, "scope": scope}
+        if policy is not None:
+            # 关键词与语义召回并行，避免 auto 模式在高向量分数下省略专有名词召回。
+            semantic_result, sparse_para_results = await asyncio.gather(
+                self._collect_dual_semantic_candidates(query, top_k, graph_top_k, temporal, scope),
+                asyncio.to_thread(self._search_paragraphs_sparse, **sparse_kwargs, policy=policy),
             )
+            candidates, embedding_ok = semantic_result
+        else:
+            candidates, embedding_ok = await self._collect_dual_semantic_candidates(
+                query, top_k, graph_top_k, temporal, scope,
+            )
+            sparse_para_results = []
+            if self._should_use_sparse(embedding_ok, list(candidates.values())):
+                sparse_para_results = await asyncio.to_thread(self._search_paragraphs_sparse, **sparse_kwargs)
         for sparse_item in sparse_para_results:
             paragraph = {
                 "hash": sparse_item.hash_value,
@@ -2307,7 +2348,7 @@ class DualPathRetriever:
                 "sparse": sparse_weight,
                 "graph": graph_weight,
             },
-            method=self.config.vector_pools.score_calibration_method,
+            method=policy.fusion_method if policy else self.config.vector_pools.score_calibration_method,
             rrf_k=self.config.vector_pools.score_calibration_rrf_k,
         )
         for item in results:
@@ -2327,7 +2368,7 @@ class DualPathRetriever:
                     "calibrated_semantic": calibrated_semantic_score,
                     "calibrated_sparse": calibrated_sparse_score,
                     "calibrated_graph": calibrated_graph_score,
-                    "score_calibration_method": self.config.vector_pools.score_calibration_method,
+                    "score_calibration_method": policy.fusion_method if policy else self.config.vector_pools.score_calibration_method,
                     "semantic_weight": semantic_weight,
                     "sparse_weight": sparse_weight,
                     "graph_weight": graph_weight,
@@ -2354,6 +2395,9 @@ class DualPathRetriever:
 
         if temporal:
             results = self._sort_results_with_temporal(results, temporal)
+
+        if policy is not None:
+            return results[:top_k]
 
         results = apply_posterior_graph_gate(
             self,
@@ -2742,7 +2786,8 @@ class DualPathRetriever:
 
         # 调整结果分数
         ppr_scores_by_name = {str(name).strip().lower(): float(score) for name, score in ppr_scores.items()}
-        paragraph_entity_map = self.metadata_store.get_paragraph_entities_by_hashes(
+        paragraph_entity_map = await asyncio.to_thread(
+            self.metadata_store.get_paragraph_entities_by_hashes,
             [result.hash_value for result in results if result.result_type == "paragraph"]
         )
         for result in results:
@@ -3215,21 +3260,17 @@ class DualPathRetriever:
         if self.graph_store is None:
             return {}
 
-        # 获取所有实体
-        all_entities = self.graph_store.get_nodes()
-        if not all_entities:
-            return {}
-
         # 检查是否需要更新 Aho-Corasick 匹配器
         node_revision = self.graph_store.node_revision
         if self._ac_matcher is None or self._ac_node_revision != node_revision:
-            self._ac_matcher = AhoCorasick()
-            for entity in all_entities:
-                self._ac_matcher.add_pattern(entity.lower())
-            self._ac_matcher.build()
+            all_entities = self.graph_store.get_nodes()
+            if not all_entities:
+                return {}
+            node_map = {node.lower(): node for node in all_entities}
+            self._ac_matcher = AhoCorasick.from_patterns(node_map)
+            self._ac_node_map = node_map
             self._ac_nodes_count = len(all_entities)
             self._ac_node_revision = node_revision
-            self._ac_node_map = {node.lower(): node for node in all_entities}
 
         # 执行匹配
         text_lower = text.lower()

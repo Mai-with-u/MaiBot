@@ -17,6 +17,8 @@ class KernelSearchRequest:
     respect_filter: bool = True
     user_id: str = ""
     group_id: str = ""
+    purpose: str = "memory"
+    installation_ids: Sequence[str] = ()
 
 
 @dataclass

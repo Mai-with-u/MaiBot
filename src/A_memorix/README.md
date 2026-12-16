@@ -310,3 +310,24 @@ python src/A_memorix/scripts/runtime_self_check.py --json
 当前不接受 PR，只接受 issue。
 
 **作者**: `A_Dawn`
+
+## 知识包检索用途
+
+`KernelSearchRequest(purpose="knowledge", mode="search")` 查询已安装的 knowledge 级记忆包。
+`installation_ids` 为空时检索全部当前可见安装，显式指定时只能选择全局、当前聊天或配置允许共享的聊天安装。
+此用途保持真实聊天 ID，不沿用全局回忆共享时清空聊天 ID 的行为，也不隐式使用当前私聊人物过滤。
+
+知识检索复用现有段落、图证据、PPR 和 weighted RRF。语义与关键词并行召回，策略按请求传入，
+不改写检索器配置，不使用回忆检索的分布阈值、最低条数保证或包含去重。
+返回 `candidates` 只代表待核验资料；`empty`、`filtered`、`unavailable` 和 `error` 分别表示未召回、策略过滤、运行时或安装不可用、执行失败。
+候选分数只表示排名，不能据此判断回答充分性。
+
+`memory_bundle_admin(action="catalog", chat_id=...)` 返回最多20项轻量目录及总数和截断状态。
+目录和检索使用同一安装可见性规则，包管理页的图片统计不参与目录查询。
+段落归属及出处保存在 `knowledge_package_paragraphs` 中；相同正文跨安装复用时，不使用段落上的单值聊天元数据判断权限。
+
+映射的可空 `document_metadata_json` 保存 `original_source`、`document_id`、`section_path`、`chunk_index`。
+导入接受文档顶层或 `a_memorix` 扩展中的相应字段；v1、v2 包都可继续使用。
+旧安装没有记录的出处不会从本地文件路径推测。可靠顺序存在时补充同文档同章节前后各一段，
+最多8个补充段落，全部证据正文最多16000字符；超限先移除补充段，再移除低排名命中，保留完整正文。
+数据库字段在运行时幂等升级，不依赖配置升级钩子。
