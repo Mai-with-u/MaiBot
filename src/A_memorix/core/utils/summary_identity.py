@@ -207,7 +207,19 @@ class SummaryIdentityContext:
                 line += " | " + " | ".join(quotes)
             lines.append(line)
         history = "\n".join(lines)
-        # 全部历史称呼留在程序侧；模型只需看到窗口正文中实际出现的称呼。
+        # 历史称呼只用于解释窗口中的原文，不能作为当前群已观察到的发送者证据。
+        groups = {msg.message_info.group_info.group_id for msg in self.messages if msg.message_info.group_info}
+        for identity in self.identities.values():
+            pid = identity["person_id"]
+            override = self.store.get_person_profile_alias_override(pid)
+            manual = override["aliases"] if override else []
+            mentioned = self.store.query(
+                "SELECT DISTINCT alias FROM person_identity_aliases WHERE person_id=? "
+                "AND (group_id='' OR group_id IN (SELECT value FROM json_each(?))) "
+                "AND instr(?,alias)>0 ORDER BY alias LIMIT 16",
+                (pid, json.dumps(sorted(groups)), history),
+            )
+            identity["aliases"] = list(dict.fromkeys([*manual, *identity["aliases"], *(r["alias"] for r in mentioned)]))
         catalog = [
             {
                 "ref": ref,

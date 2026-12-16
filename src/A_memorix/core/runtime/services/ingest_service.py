@@ -393,7 +393,7 @@ class MemoryIngestService(KernelServiceBase):
                                paragraph_hash=paragraph_hash, source_type="person_fact",
                                metadata={**saved, "dedup_phase": "complete", "claim_ids": claim_ids})
         await cancellation_safe_to_thread(self.metadata_store.finish_writeback_candidate, candidate_id)
-        self._enqueue_person_profile_refresh(person_id, reason="person_fact_deduplicated")
+        await cancellation_safe_to_thread(self._enqueue_person_profile_refresh, person_id, reason="person_fact_deduplicated")
         return {"success": True, "stored_ids": [] if reused else [paragraph_hash],
                 "skipped_ids": [paragraph_hash] if reused else [], "fact_claim_ids": claim_ids,
                 "detail": "fact_reused" if reused else "fact_added"}
@@ -483,22 +483,27 @@ class MemoryIngestService(KernelServiceBase):
                 # 幂等重放只重新分类原段落，不能用同一来源 ID 写入不同正文。
                 if paragraph is None or normalize_text(paragraph["content"]) != content:
                     raise ValueError(f"person_fact external_id={external_token} 与已保存的段落正文不一致")
-                claim_ids = self._write_person_fact_claims(
-                    paragraph_hash=paragraph_hash,
-                    content=content,
-                    person_ids=tokens(person_ids),
-                    metadata=coerce_metadata_dict(metadata),
-                    timestamp=timestamp,
-                )
-                if (metadata or {}).get("evidence_message_ids"):
-                    self.metadata_store.update_paragraph_metadata(
-                        paragraph_hash,
-                        {"evidence_message_ids": metadata["evidence_message_ids"]},
-                        merge=True,
+
+                def reverify() -> List[str]:
+                    claim_ids = self._write_person_fact_claims(
+                        paragraph_hash=paragraph_hash,
+                        content=content,
+                        person_ids=tokens(person_ids),
+                        metadata=coerce_metadata_dict(metadata),
+                        timestamp=timestamp,
                     )
-                for person_id in tokens(person_ids):
-                    self._enqueue_person_profile_refresh(person_id, reason="person_fact_reverified")
-                self._persist()
+                    if (metadata or {}).get("evidence_message_ids"):
+                        self.metadata_store.update_paragraph_metadata(
+                            paragraph_hash,
+                            {"evidence_message_ids": metadata["evidence_message_ids"]},
+                            merge=True,
+                        )
+                    for person_id in tokens(person_ids):
+                        self._enqueue_person_profile_refresh(person_id, reason="person_fact_reverified")
+                    self._persist()
+                    return claim_ids
+
+                claim_ids = await cancellation_safe_to_thread(reverify)
                 return {
                     "success": True,
                     "stored_ids": [paragraph_hash],
@@ -601,7 +606,9 @@ class MemoryIngestService(KernelServiceBase):
         await cancellation_safe_to_thread(self._persist)
         for person_id in person_tokens:
             self._mark_person_active(person_id)
-            self._enqueue_person_profile_refresh(person_id, reason=str(source_type or "ingest_text"))
+            await cancellation_safe_to_thread(
+                self._enqueue_person_profile_refresh, person_id, reason=str(source_type or "ingest_text"),
+            )
         payload = {
             "stored_ids": [paragraph_hash, *stored_relations],
             "skipped_ids": [],
@@ -630,7 +637,8 @@ class MemoryIngestService(KernelServiceBase):
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=heartbeat_interval)
             except asyncio.TimeoutError:
-                renewed = self.metadata_store.renew_episode_source_rebuild_lease(
+                renewed = await cancellation_safe_to_thread(
+                    self.metadata_store.renew_episode_source_rebuild_lease,
                     source,
                     lease_token=lease_token,
                     claimed_revision=claimed_revision,

@@ -62,8 +62,12 @@ def expected_statement(fact: str, name: str, *, target_bound: bool = False) -> s
             break
     if text.endswith(("吗", "么", "吧", "呢")):
         return ""
-    if re.fullmatch(r"(?:喜欢|不喜欢|爱吃|不吃|住在|来自|擅长|是|每周)[\w\u3400-\u9fff]{1,32}", text):
+    if re.fullmatch(r"(?:喜欢|不喜欢|爱吃|不吃|住在|来自|擅长|是|每周|养了|最近在|最近买了|收藏|正在|在学|使用|毕业于|就读于|工作于)[\w\u3400-\u9fff]{1,64}|对\w{1,48}过敏", text):
         return "我" + text
+    if re.fullmatch(r"I (?:like|love|live in|am from|am allergic to|have) [\w -]{1,64}", text):
+        return text
+    if re.fullmatch(r"私は\w{1,48}(?:が好きです|に住んでいます|出身です)", text):
+        return text
     return ""
 
 
@@ -192,19 +196,19 @@ class PersonVerificationMixin:
     def hold_writeback_candidate(self, candidate_id: str, person_id: str, kwargs: Dict[str, Any]) -> None:
         with self.transaction(immediate=True) as conn:
             conn.execute(
-                "INSERT INTO person_writeback_candidates VALUES(?,?,?,unixepoch()+3600) ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO person_writeback_candidates(id,person_id,payload,retry_at) VALUES(?,?,?,unixepoch()+3600) ON CONFLICT(id) DO NOTHING",
                 (candidate_id, person_id, json.dumps(kwargs, ensure_ascii=False)),
             )
 
     def take_due_writeback_candidate(self) -> Optional[Dict[str, Any]]:
         row = self._conn.execute(
-            "SELECT id,payload FROM person_writeback_candidates WHERE retry_at<=unixepoch() ORDER BY retry_at LIMIT 1"
+            "SELECT id,payload FROM person_writeback_candidates WHERE attempts<3 AND retry_at<=unixepoch() ORDER BY retry_at LIMIT 1"
         ).fetchone()
         if row is None:
             return None
         with self.transaction(immediate=True) as conn:
             claimed = conn.execute(
-                "UPDATE person_writeback_candidates SET retry_at=unixepoch()+3600 WHERE id=? AND retry_at<=unixepoch()",
+                "UPDATE person_writeback_candidates SET attempts=attempts+1, retry_at=unixepoch()+3600 WHERE id=? AND attempts<3 AND retry_at<=unixepoch()",
                 (row[0],),
             ).rowcount
             if not claimed:

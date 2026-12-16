@@ -63,6 +63,8 @@ def build_person_migration(plan: PersonMigrationPlanner, context: Mapping[str, A
 
     def rewrite(value: Any, key: str = "") -> Any:
         if isinstance(value, dict):
+            if key == "attribution_fact_people":
+                return {fact: rewrite(ids, "person_ids") for fact, ids in value.items()}
             result = {field: rewrite(item, field) for field, item in value.items()}
             if value.get("scope_type") == "person" and value.get("scope_id") == source:
                 result["scope_id"] = target
@@ -74,7 +76,7 @@ def build_person_migration(plan: PersonMigrationPlanner, context: Mapping[str, A
             return list(dict.fromkeys(result)) if all(isinstance(item, str) for item in result) else result
         if not isinstance(value, str):
             return value
-        if key in {"person_id", "person_ids", "target_person_id"}:
+        if key in {"person_id", "person_ids", "target_person_id", "participants"}:
             return target if value == source else value
         if key in {"user_id", "user_ids", "target_user_id", "sender_id"}:
             return users.get(value, value)
@@ -90,7 +92,8 @@ def build_person_migration(plan: PersonMigrationPlanner, context: Mapping[str, A
     latest_version = max((row["profile_version"] for row in snapshots if row["person_id"] == target), default=0)
     versions = {row["snapshot_id"]: latest_version + index + 1 for index, row in enumerate(
         sorted((row for row in snapshots if row["person_id"] == source), key=lambda row: row["profile_version"]))}
-    direct_tables = {"person_identities", "person_identity_aliases", "person_profile_switches",
+    direct_tables = {"identity_binding_conflicts", "observed_person_names", "person_fact_verification",
+                     "person_writeback_candidates", "person_identities", "person_identity_aliases", "person_profile_switches",
                      "person_profile_snapshots", "person_profile_active_persons", "person_profile_overrides",
                      "person_profile_alias_overrides", "person_profile_refresh_queue", "memory_fuzzy_modify_plans"}
     known_chats = {item["stream_id"] for item in (
@@ -110,18 +113,40 @@ def build_person_migration(plan: PersonMigrationPlanner, context: Mapping[str, A
             platform_matches = row.get("platform", context["platform"]) == context["platform"]
             if table == "person_profile_switches" and row["user_id"] in users and row["stream_id"] not in known_chats | set(sessions):
                 raise ValueError("画像开关引用了无法确认平台归属的聊天流，不能猜测其用户身份")
+            if table == "identity_binding_conflicts":
+                if not platform_matches:
+                    return row
+                row["expected_id"] = rewrite(row["expected_id"], "person_id")
+                # previous 为冲突发生时的原始记录，可能是账号或人物 ID。
+            if table == "person_fact_verification" and old_person in {source, target}:
+                row.update(state="pending", proof="", supplement="[]", revision="")
+                for column in ("retry_at", "was_verified"):
+                    if column in row:
+                        row[column] = 0
             for field, value in list(row.items()):
                 if field == "user_id" and (not platform_matches or (
                     table == "person_profile_switches" and row["stream_id"] not in known_chats | set(sessions)
                 ) or (table == "person_profile_active_persons" and old_person not in {source, target})):
                     continue
-                if isinstance(value, str) and (field.endswith("_json") or field == "metadata") and value:
+                if isinstance(value, str) and (field.endswith("_json") or field == "metadata" or (table == "person_writeback_candidates" and field == "payload")) and value:
                     data = json.loads(value)
                     changed = rewrite(data, field.removesuffix("_json"))
                     if changed != data:
                         row[field] = json.dumps(changed, ensure_ascii=False)
                 else:
                     row[field] = rewrite(value, field)
+            if table == "person_writeback_candidates" and old_person in {source, target}:
+                from .utils.fact_deduplication import observation_id
+                from .utils.hash import compute_hash, normalize_text
+
+                payload = json.loads(row["payload"])
+                meta = payload["metadata"]
+                origin = observation_id(platform=meta.get("platform", ""), chat_id=payload["chat_id"],
+                                        message_ids=meta["evidence_message_ids"])
+                row["id"] = compute_hash(f"{target}:{payload['external_id']}:{origin}:{normalize_text(payload['text'])}")
+                row["retry_at"] = 0
+                if "attempts" in row:
+                    row["attempts"] = 0
             if table == "person_profile_snapshots" and old_person in {source, target}:
                 if old_person == source:
                     row["profile_version"] = versions[row["snapshot_id"]]

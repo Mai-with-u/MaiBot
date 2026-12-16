@@ -121,17 +121,20 @@ class MemorySearchHitProcessingService(KernelServiceBase):
         relation_paragraphs = self.metadata_store.get_paragraphs_by_relation_hashes(relation_ids) if relation_ids else {}
         result = []
         for hit in hits:
-            if person_id and hit.get("type") != "paragraph":
+            if person_id and hit.get("type") not in {"paragraph", "episode", "relation"}:
                 continue
             if hit.get("type") == "episode":
+                participants = (hit.get("metadata") or {}).get("participants") or []
+                # participants 保存的是展示名，归属必须由来源段落的有效证据确认。
                 links = self.metadata_store.query("SELECT paragraph_hash FROM episode_paragraphs WHERE episode_id=? LIMIT 33",
                                                   (hit.get("episode_id", ""),))
                 if len(links) > 32:
                     continue
                 linked = self.metadata_store.get_paragraphs_by_hashes([r["paragraph_hash"] for r in links])
-                if len(links) != len(linked) or any(bindings(row) for row in linked.values()) or bindings(hit) or (
-                    not linked and (hit.get("metadata") or {}).get("participants")
-                ):
+                if len(links) != len(linked) or bindings(hit) or (not linked and (participants or person_id)):
+                    continue
+                # 已生成的经历摘要不能安全地裁掉单条失效事实，所有来源都须仍完整可见。
+                if not all(self._whole_source_visible(row, person_id) for row in linked.values()):
                     continue
                 hit = {**hit, "metadata": {**(hit.get("metadata") or {}),
                                            "summary_subjects_recorded": bool(linked) and not any(
@@ -144,13 +147,16 @@ class MemorySearchHitProcessingService(KernelServiceBase):
                 if paragraph is None:
                     continue
                 hit = {**hit, "content": paragraph["content"], "metadata": paragraph["metadata"]}
-            elif hit.get("type") == "relation" and bindings(hit):
+            elif hit.get("type") == "relation" and (
+                bindings(hit) or (person_id and not relation_paragraphs.get(hit.get("hash")))
+            ):
                 continue
             elif hit.get("type") == "relation" and relation_paragraphs.get(hit.get("hash")):
                 supported = False
                 safe_for_recall = False
                 for row in relation_paragraphs[hit["hash"]]:
-                    if not bindings(row) and self.metadata_store.fact_relation_has_support(hit["hash"], row):
+                    if (self._whole_source_visible(row, person_id)
+                            and self.metadata_store.fact_relation_has_support(hit["hash"], row)):
                         supported = True
                         if not untracked_summary(row):
                             safe_for_recall = True
@@ -160,6 +166,16 @@ class MemorySearchHitProcessingService(KernelServiceBase):
                 hit = {**hit, "metadata": {**(hit.get("metadata") or {}), "summary_subjects_recorded": safe_for_recall}}
             result.append(hit)
         return result
+
+    def _whole_source_visible(self, row: Dict[str, Any], person_id: str) -> bool:
+        if row.get("is_deleted"):
+            return False
+        if not person_id and bindings(row):
+            return False
+        projected = self.metadata_store.project_fact_paragraph(row, person_id)
+        if projected is None or projected["content"] != row["content"]:
+            return False
+        return not person_id or bool(projected["metadata"].get("attribution_verified"))
 
     def _filter_current_effective_hits(self, hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if self.metadata_store is None:

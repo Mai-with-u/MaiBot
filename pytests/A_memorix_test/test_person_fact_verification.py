@@ -145,7 +145,11 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
                 metadata=metadata,
                 timestamp=None,
             )
-        service = MemoryProfileAdminService(cast(SDKMemoryKernel, SimpleNamespace(metadata_store=store)))
+        profiles = PersonProfileService(metadata_store=store)
+        monkeypatch.setattr(profiles, "_verified_profile_evidence", lambda pid, limit: [{"content": "她收藏藏品256。"}])
+        service = MemoryProfileAdminService(cast(SDKMemoryKernel, SimpleNamespace(
+            metadata_store=store, person_profile_service=profiles,
+        )))
         candidates = service._uncertain_profile_candidates("test:alice", "你还收藏藏品256吗")
         assert candidates["uncertain_fact_count"] == 257
         assert any("藏品256" in item["text"] for item in candidates["uncertain_candidates"])
@@ -159,7 +163,7 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
                 SDKMemoryKernel,
                 SimpleNamespace(
                     metadata_store=store,
-                    person_profile_service=PersonProfileService(metadata_store=store),
+                    person_profile_service=profiles,
                     initialize=initialize,
                 ),
             )
@@ -173,14 +177,12 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
 
         host = SimpleNamespace(get_runtime_data_dir=lambda: tmp_path)
         monkeypatch.setattr(person_fact_reverification, "a_memorix_host_service", host)
-        monkeypatch.setattr(person_fact_verifier, "get_person_id", lambda platform, user_id: f"{platform}:{user_id}")
+        def inspect(row, pid, fact):
+            if pid == "test:alice" and row["metadata"]["evidence_message_ids"] == ["m-256"] and fact == "她收藏藏品256。":
+                return "verified", "m-256"
+            return "insufficient", ""
 
-        def find_messages(**kwargs: Any) -> list[SimpleNamespace]:
-            if kwargs["session_id"] == "stream-1" and kwargs["message_id"] == "m-256":
-                return [_message("m-256", "alice", "我收藏藏品256。")]
-            return []
-
-        monkeypatch.setattr(person_fact_verifier, "find_messages", find_messages)
+        monkeypatch.setattr(person_fact_reverification, "inspect_source", inspect)
 
         async def fact_admin(*, action: str, **kwargs: Any) -> Dict[str, Any]:
             claim_id = str(kwargs["claim_id"])
@@ -207,9 +209,9 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
             promoted += result["promoted"]
             if not result["has_more"]:
                 break
-        assert promoted == 257
-        assert len(store.list_current_person_fact_claims("test:alice", limit=300)) == 257
-        assert len(store.list_uncertain_person_fact_claims("test:alice")) == 0
+        assert promoted == 1
+        assert len(store.list_current_person_fact_claims("test:alice", limit=300)) == 1
+        assert store.count_uncertain_person_fact_claims("test:alice") == 256
         assert (await person_fact_reverification.reclassify_historical_person_facts("", limit=300))["promoted"] == 0
     finally:
         store.close()

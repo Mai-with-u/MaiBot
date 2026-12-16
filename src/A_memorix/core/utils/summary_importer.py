@@ -727,6 +727,13 @@ class SummaryImporter:
             await cancellation_safe_to_thread(self.metadata_store.update_paragraph_metadata, paragraph_hash,
                                    {"fact_claim_ids": [claim_map[row["fact_id"]] for row in kept], "dedup_phase": "complete",
                                     "dedup_relation_claims": relation_claims}, merge=True)
+            # 摘要写完后立即核验单一主体，避免下一个窗口在后台核验前读不到已确认的事实。
+            for fact in kept:
+                people = fact.get("person_ids", [])
+                if len(people) == 1:
+                    await cancellation_safe_to_thread(
+                        self.metadata_store.verify_written_fact, paragraph_hash, people[0], fact["text"],
+                    )
             await cancellation_safe_to_thread(
                 self.metadata_store.upsert_external_memory_ref, external_id=external_id,
                 paragraph_hash=paragraph_hash, source_type="chat_summary",
