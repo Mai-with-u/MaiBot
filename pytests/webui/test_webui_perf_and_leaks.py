@@ -1,21 +1,29 @@
 """WebUI 背压、日志尾读、批量删图与插件市场解析缓存。"""
 
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List
+
+from sqlalchemy import event
+from sqlmodel import SQLModel, Session, create_engine
+from starlette.websockets import WebSocketState
 
 import asyncio
 import io
 import json
-
+import os
 import pytest
-from starlette.websockets import WebSocketState
+import sqlite3
+import threading
 
+from src.common.database.database_model import Images, ImageType
 from src.common.git_source import GitSource
 from src.plugin_market import service
 from src.plugin_runtime.runner.manifest_validator import ManifestValidator
 from src.webui.logs_ws import load_recent_logs
+from src.webui.routers import system as system_routes
 from src.webui.routers.websocket.manager import UnifiedWebSocketManager
 
 
@@ -307,3 +315,179 @@ def test_format_log_entry_populates_module_display_name() -> None:
 
     unknown_entry = _format_log_entry({"module": "custom_mod", "message": "hi"}, "log-2")
     assert unknown_entry["moduleDisplayName"] == "custom_mod"
+
+
+def test_system_image_list_scans_paginates_before_page_db_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_dir = tmp_path / "images"
+    image_dir.mkdir(parents=True)
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+
+    executed_in_counts: List[int] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _track_select(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        params: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        if "FROM images" in statement:
+            if isinstance(params, tuple):
+                executed_in_counts.append(len(params) - 1)
+            elif isinstance(params, dict):
+                executed_in_counts.append(max(len(params) - 1, 0))
+
+    @contextmanager
+    def fake_db_session(*_args: Any, **_kwargs: Any) -> Iterator[Session]:
+        with Session(engine) as session:
+            yield session
+
+    monkeypatch.setattr(system_routes, "get_db_session", fake_db_session)
+    monkeypatch.setattr(system_routes, "_IMAGE_DIR", image_dir)
+    monkeypatch.setattr(system_routes, "resolve_stored_image_path", lambda p: Path(p).resolve())
+
+    base_ts = datetime(2026, 6, 10, 12, 0, 0)
+    with Session(engine) as session:
+        for idx in range(7):
+            fp = image_dir / f"img-{idx}.png"
+            fp.write_bytes(b"x" * (10 + idx))
+            mtime = (base_ts - timedelta(days=idx)).timestamp()
+            os.utime(fp, (mtime, mtime))
+            session.add(
+                Images(
+                    image_hash=f"h-{idx}",
+                    description=f"desc-{idx}",
+                    full_path=str(fp.resolve()),
+                    image_type=ImageType.IMAGE,
+                    is_registered=(idx % 2 == 0),
+                    is_banned=False,
+                )
+            )
+        session.commit()
+
+    resp = system_routes._build_local_cache_image_list_response(
+        target="images",
+        page=2,
+        page_size=2,
+        start_date=None,
+        end_date=None,
+    )
+    assert resp.total == 7
+    assert resp.total_size == sum(10 + idx for idx in range(7))
+    assert len(resp.date_groups) == 7
+    assert [item.file_name for item in resp.data] == ["img-2.png", "img-3.png"]
+    assert [item.description for item in resp.data] == ["desc-2", "desc-3"]
+    # 仅查询第 2 页的 2 张图片路径（2 个 candidate 路径，而非全表 7 条记录）
+    assert executed_in_counts == [2]
+    engine.dispose()
+
+
+def test_system_stats_cache_single_flight_and_generation_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    system_routes._invalidate_local_cache_stats_cache()
+
+    started = threading.Event()
+    proceed = threading.Event()
+    build_calls = {"count": 0}
+
+    def fake_build_database_stats(_include_tables: bool) -> Any:
+        build_calls["count"] += 1
+        started.set()
+        if not proceed.wait(timeout=2):
+            raise TimeoutError("waiting for test signal")
+        return SimpleNamespace(tag=f"gen-{build_calls['count']}")
+
+    monkeypatch.setattr(system_routes, "_build_database_stats", fake_build_database_stats)
+
+    results: List[Any] = []
+    errors: List[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            results.append(system_routes.get_local_cache_database_stats())
+        except BaseException as exc:  # pragma: no cover - 仅失败诊断用
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    assert started.wait(timeout=2)
+    t2.start()
+    # 构建进行中触发失效：允许当前响应返回，但禁止将过期结果写入缓存
+    system_routes._invalidate_local_cache_stats_cache()
+    proceed.set()
+    t1.join(timeout=2)
+    t2.join(timeout=2)
+
+    assert not errors
+    assert len(results) == 2
+    assert build_calls["count"] == 2
+    # 再次读取：由于第二个等待者拿到的是被标记过期或重建的结果，此时若 generation 未再变更仅命中最新缓存
+    cached = system_routes.get_local_cache_database_stats()
+    assert cached.tag == results[1].tag
+    assert build_calls["count"] == 2
+
+
+def test_system_sqlite_helpers_close_connections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_file = tmp_path / "test.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute("CREATE TABLE demo (id INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(system_routes, "_DATABASE_FILE", db_file)
+
+    tracked_conns: List[Any] = []
+    real_connect = sqlite3.connect
+
+    class _TrackingConnection:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self.closed = False
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            return self._inner.execute(sql, *args, **kwargs)
+
+        @property
+        def isolation_level(self) -> Any:
+            return self._inner.isolation_level
+
+        @isolation_level.setter
+        def isolation_level(self, value: Any) -> None:
+            self._inner.isolation_level = value
+
+        def close(self) -> None:
+            self.closed = True
+            self._inner.close()
+
+    def tracking_connect(*args: Any, **kwargs: Any) -> Any:
+        wrapper = _TrackingConnection(real_connect(*args, **kwargs))
+        tracked_conns.append(wrapper)
+        return wrapper
+
+    monkeypatch.setattr(system_routes.sqlite3, "connect", tracking_connect)
+
+    page_size, page_count, _freelist = system_routes._get_database_page_stats()
+    assert page_size > 0 and page_count > 0
+    assert len(tracked_conns) == 1
+    assert tracked_conns[-1].closed is True
+
+    system_routes._checkpoint_database()
+    assert len(tracked_conns) == 2
+    assert tracked_conns[-1].closed is True
+
+    vacuum_resp = system_routes._vacuum_database_response()
+    assert vacuum_resp.success is True
+    # _vacuum_database_response 会打开 1 次 VACUUM 连接 + 2 次 _checkpoint_database 连接
+    assert len(tracked_conns) == 5
+    assert all(conn.closed is True for conn in tracked_conns)

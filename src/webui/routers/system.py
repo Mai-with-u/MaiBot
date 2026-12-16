@@ -4,10 +4,11 @@
 提供系统重启、状态查询等功能
 """
 
-from dataclasses import asdict
+from contextlib import closing
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Dict, Iterable, List, Literal, Optional, Set, Tuple
+from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple, TypeVar, cast
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -20,6 +21,7 @@ import errno
 import mimetypes
 import os
 import sqlite3
+import threading
 import time
 
 from src.common.paths import get_instance_root
@@ -33,7 +35,7 @@ from src.common.update_notice import (
     mark_update_notice_seen,
 )
 from src.common.utils.audio_format import detect_audio_format
-from src.common.utils.image_path import StoredImagePathError, resolve_stored_image_path
+from src.common.utils.image_path import StoredImagePathError, resolve_stored_image_path, serialize_stored_image_path
 from src.common.utils.utils_file import FileUtils
 from src.config.config import MMC_VERSION
 from src.plugin_runtime.update_compatibility_notice import collect_update_incompatible_plugins
@@ -129,6 +131,23 @@ _DATABASE_CLEANUP_TABLES: dict[str, dict[str, str]] = {
         "description": "模型任务的分钟级调用与失败尝试汇总。",
         "date_column": "bucket_time",
     },
+}
+_HOURLY_CUMULATIVE_CLEANUP_TABLES = frozenset(
+    {
+        "statistics_message_hourly",
+        "statistics_tool_hourly",
+        "statistics_model_hourly",
+        "statistics_usage_hourly",
+    }
+)
+_CLEANUP_CURSOR_SOURCES: dict[str, tuple[str, ...]] = {
+    "mai_messages": ("messages",),
+    "statistics_message_hourly": ("messages",),
+    "tool_records": ("tool_records",),
+    "statistics_tool_hourly": ("tool_records",),
+    "llm_usage": ("model_usage", "usage_hourly_v1"),
+    "statistics_model_hourly": ("model_usage",),
+    "statistics_usage_hourly": ("usage_hourly_v1",),
 }
 _PROTECTED_DATA_PATHS = {
     _DATABASE_FILE.resolve(),
@@ -262,8 +281,13 @@ class LocalCacheStatsResponse(BaseModel):
     database: DatabaseStorageStats
 
 
-_local_cache_stats_cache: tuple[float, LocalCacheStatsResponse] | None = None
-_database_stats_cache: tuple[float, DatabaseStorageStats] | None = None
+_TStats = TypeVar("_TStats")
+_stats_cache_lock = threading.Lock()
+_stats_cache_generation = 0
+_local_cache_stats_build_lock = threading.Lock()
+_database_stats_build_lock = threading.Lock()
+_local_cache_stats_cache: tuple[int, float, LocalCacheStatsResponse] | None = None
+_database_stats_cache: tuple[int, float, DatabaseStorageStats] | None = None
 
 
 class LocalCacheImageItem(BaseModel):
@@ -436,12 +460,6 @@ class LocalCacheDataEntryDeleteRequest(BaseModel):
     relative_path: str
 
 
-def _iter_files(directory: Path) -> list[Path]:
-    if not directory.exists() or not directory.is_dir():
-        return []
-    return [path for path in directory.rglob("*") if path.is_file()]
-
-
 def _get_path_summary(path: Path) -> tuple[int, int, float]:
     if not path.exists():
         return 0, 0, 0.0
@@ -458,18 +476,32 @@ def _get_path_summary(path: Path) -> tuple[int, int, float]:
     file_count = 0
     total_size = 0
     modified_time = 0.0
-    for file_path in _iter_files(path):
+    stack: list[Path] = [path]
+    while stack:
+        current_dir = stack.pop()
         try:
-            file_stat = file_path.stat()
+            with os.scandir(current_dir) as dir_entries:
+                for entry in dir_entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        file_stat = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        # 目录扫描后文件可能被缓存清理任务删除，正常跳过。
+                        continue
+                    except OSError as exc:
+                        logger.warning(f"读取目录文件信息失败: {entry.path}, error={exc}")
+                        continue
+                    file_count += 1
+                    total_size += file_stat.st_size
+                    modified_time = max(modified_time, file_stat.st_mtime)
         except FileNotFoundError:
-            # 目录扫描后文件可能被缓存清理任务删除，正常跳过。
             continue
         except OSError as exc:
-            logger.warning(f"读取目录文件信息失败: {file_path}, error={exc}")
-            continue
-        file_count += 1
-        total_size += file_stat.st_size
-        modified_time = max(modified_time, file_stat.st_mtime)
+            logger.warning(f"扫描目录失败: {current_dir}, error={exc}")
     return file_count, total_size, modified_time
 
 
@@ -617,63 +649,134 @@ def _resolve_monitor_media_file(media_kind: MonitorMediaKind, media_hash: str) -
     return file_path
 
 
-def _get_image_records_by_path(image_type: ImageType) -> dict[Path, list[Images]]:
-    records_by_path: dict[Path, list[Images]] = {}
-    with get_db_session(auto_commit=False) as session:
-        statement = select(Images).where(col(Images.image_type) == image_type)
-        records = session.exec(statement).all()
-
-    for record in records:
-        try:
-            record_path = resolve_stored_image_path(record.full_path)
-        except (OSError, RuntimeError, StoredImagePathError):
-            continue
-        records_by_path.setdefault(record_path, []).append(record)
-    return records_by_path
+@dataclass(frozen=True, slots=True)
+class _ScannedImageEntry:
+    relative_path: str
+    file_name: str
+    full_path: str
+    size: int
+    modified_time: float
+    file_format: str
 
 
-def _build_cache_image_items(target: CacheImageTarget) -> list[LocalCacheImageItem]:
-    root_dir, image_type, _ = _get_cache_image_target(target)
+def _candidate_stored_image_paths(resolved_path: Path) -> set[str]:
+    candidates = {str(resolved_path)}
+    try:
+        stored = serialize_stored_image_path(resolved_path)
+    except StoredImagePathError:
+        return candidates
+    candidates.add(stored)
+    candidates.add(f"./{stored}")
+    backslash = stored.replace("/", "\\")
+    candidates.add(backslash)
+    candidates.add(f".\\{backslash}")
+    return candidates
+
+
+def _scan_cache_image_entries(target: CacheImageTarget) -> list[_ScannedImageEntry]:
+    root_dir, _, _ = _get_cache_image_target(target)
     if not root_dir.exists() or not root_dir.is_dir():
         return []
 
     root_path = root_dir.resolve()
-    records_by_path = _get_image_records_by_path(image_type)
-    items: list[LocalCacheImageItem] = []
+    entries: list[_ScannedImageEntry] = []
+    stack: list[tuple[str, str]] = [(str(root_path), "")]
 
-    for file_path in _iter_files(root_path):
-        if not _is_cache_image_file(file_path):
-            continue
-
+    while stack:
+        current_dir, rel_prefix = stack.pop()
         try:
-            file_stat = file_path.stat()
-            resolved_path = file_path.resolve()
-            relative_path = resolved_path.relative_to(root_path).as_posix()
+            with os.scandir(current_dir) as dir_entries:
+                for entry in dir_entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, f"{rel_prefix}{entry.name}/"))
+                            continue
+                        name = entry.name
+                        dot_index = name.rfind(".")
+                        suffix = name[dot_index:].lower() if dot_index != -1 else ""
+                        if suffix not in _CACHE_IMAGE_EXTENSIONS:
+                            continue
+
+                        if entry.is_symlink():
+                            resolved = Path(entry.path).resolve()
+                            if not resolved.is_file():
+                                continue
+                            rel_path = resolved.relative_to(root_path).as_posix()
+                            full_path_str = str(resolved)
+                            file_stat = resolved.stat()
+                        else:
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            rel_path = f"{rel_prefix}{name}"
+                            full_path_str = entry.path
+                            file_stat = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        logger.warning(f"读取缓存图片信息失败: {entry.path}, error={exc}")
+                        continue
+
+                    entries.append(
+                        _ScannedImageEntry(
+                            relative_path=rel_path,
+                            file_name=name,
+                            full_path=full_path_str,
+                            size=file_stat.st_size,
+                            modified_time=file_stat.st_mtime,
+                            file_format=suffix.lstrip(".") or "unknown",
+                        )
+                    )
         except FileNotFoundError:
             continue
-        except (OSError, RuntimeError, ValueError) as exc:
-            logger.warning(f"读取缓存图片信息失败: {file_path}, error={exc}")
-            continue
+        except OSError as exc:
+            logger.warning(f"扫描缓存图片目录失败: {current_dir}, error={exc}")
 
-        record = next(iter(records_by_path.get(resolved_path, [])), None)
-        items.append(
-            LocalCacheImageItem(
-                relative_path=relative_path,
-                file_name=file_path.name,
-                full_path=str(resolved_path),
-                size=file_stat.st_size,
-                modified_time=file_stat.st_mtime,
-                format=file_path.suffix.lower().lstrip(".") or "unknown",
-                db_id=record.id if record is not None else None,
-                image_hash=record.image_hash if record is not None else None,
-                description=record.description if record is not None else "",
-                is_registered=record.is_registered if record is not None else None,
-                is_banned=record.is_banned if record is not None else None,
-                no_file_flag=record.no_file_flag if record is not None else None,
+    entries.sort(key=lambda item: item.modified_time, reverse=True)
+    return entries
+
+
+def _load_page_image_records(
+    image_type: ImageType,
+    page_paths: Sequence[Path],
+) -> dict[Path, tuple[Optional[int], str, str, bool, bool, bool]]:
+    """仅查询当前分页文件关联的数据库记录元数据，避免全库 ORM 加载。"""
+    if not page_paths:
+        return {}
+
+    candidate_paths: set[str] = set()
+    for path in page_paths:
+        candidate_paths.update(_candidate_stored_image_paths(path))
+
+    records_by_path: dict[Path, tuple[Optional[int], str, str, bool, bool, bool]] = {}
+    with get_db_session(auto_commit=False) as session:
+        rows = session.exec(
+            cast(
+                Any,
+                select(
+                    col(Images.id),
+                    col(Images.image_hash),
+                    col(Images.description),
+                    col(Images.is_registered),
+                    col(Images.is_banned),
+                    col(Images.no_file_flag),
+                    col(Images.full_path),
+                ),
+            ).where(
+                col(Images.image_type) == image_type,
+                col(Images.full_path).in_(candidate_paths),
             )
-        )
+        ).all()
 
-    return sorted(items, key=lambda item: item.modified_time, reverse=True)
+    for row_id, image_hash, description, is_registered, is_banned, no_file_flag, full_path in rows:
+        try:
+            record_path = resolve_stored_image_path(full_path)
+        except (OSError, RuntimeError, StoredImagePathError):
+            continue
+        records_by_path.setdefault(
+            record_path,
+            (row_id, image_hash, description, is_registered, is_banned, no_file_flag),
+        )
+    return records_by_path
 
 
 def _parse_date_filter(value: str | None, field_name: str) -> datetime | None:
@@ -685,38 +788,44 @@ def _parse_date_filter(value: str | None, field_name: str) -> datetime | None:
         raise HTTPException(status_code=400, detail=f"{field_name} 必须是 YYYY-MM-DD 格式") from exc
 
 
-def _get_cache_image_item_date(item: LocalCacheImageItem) -> str:
-    return datetime.fromtimestamp(item.modified_time).date().isoformat()
-
-
-def _filter_cache_image_items_by_date(
-    items: list[LocalCacheImageItem],
-    start_date: str | None = None,
-    end_date: str | None = None,
-) -> list[LocalCacheImageItem]:
+def _parse_date_range(start_date: str | None, end_date: str | None) -> tuple[datetime | None, datetime | None]:
     start = _parse_date_filter(start_date, "start_date")
     end = _parse_date_filter(end_date, "end_date")
     if start is not None and end is not None and start > end:
         raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
+    return start, end
 
-    filtered_items: list[LocalCacheImageItem] = []
-    for item in items:
-        item_date = datetime.fromtimestamp(item.modified_time).date()
-        if start is not None and item_date < start.date():
+
+def _filter_scanned_entries_by_date(
+    entries: Sequence[_ScannedImageEntry],
+    start: datetime | None,
+    end: datetime | None,
+) -> list[_ScannedImageEntry]:
+    if start is None and end is None:
+        return list(entries)
+    start_date_val = start.date() if start is not None else None
+    end_date_val = end.date() if end is not None else None
+    filtered: list[_ScannedImageEntry] = []
+    for entry in entries:
+        entry_date = datetime.fromtimestamp(entry.modified_time).date()
+        if start_date_val is not None and entry_date < start_date_val:
             continue
-        if end is not None and item_date > end.date():
+        if end_date_val is not None and entry_date > end_date_val:
             continue
-        filtered_items.append(item)
-    return filtered_items
+        filtered.append(entry)
+    return filtered
 
 
-def _build_cache_image_date_groups(items: list[LocalCacheImageItem]) -> list[LocalCacheImageDateGroup]:
+def _build_cache_image_date_groups_from_entries(entries: Sequence[_ScannedImageEntry]) -> list[LocalCacheImageDateGroup]:
     groups: dict[str, LocalCacheImageDateGroup] = {}
-    for item in items:
-        date_key = _get_cache_image_item_date(item)
-        group = groups.setdefault(date_key, LocalCacheImageDateGroup(date=date_key, file_count=0, total_size=0))
-        group.file_count += 1
-        group.total_size += item.size
+    for entry in entries:
+        date_key = datetime.fromtimestamp(entry.modified_time).date().isoformat()
+        group = groups.get(date_key)
+        if group is None:
+            groups[date_key] = LocalCacheImageDateGroup(date=date_key, file_count=1, total_size=entry.size)
+        else:
+            group.file_count += 1
+            group.total_size += entry.size
     return sorted(groups.values(), key=lambda group: group.date, reverse=True)
 
 
@@ -877,7 +986,7 @@ def _get_database_page_stats() -> tuple[int, int, int]:
         return 0, 0, 0
 
     try:
-        with sqlite3.connect(_DATABASE_FILE, timeout=_SQLITE_BUSY_TIMEOUT_SECONDS) as connection:
+        with closing(sqlite3.connect(_DATABASE_FILE, timeout=_SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
             connection.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_SECONDS * 1000}")
             page_size = int(connection.execute("PRAGMA page_size").fetchone()[0] or 0)
             page_count = int(connection.execute("PRAGMA page_count").fetchone()[0] or 0)
@@ -1010,49 +1119,74 @@ def _build_local_cache_stats_response() -> LocalCacheStatsResponse:
     )
 
 
-def _get_cached_local_cache_stats_response() -> LocalCacheStatsResponse | None:
-    cached = _local_cache_stats_cache
-    if cached is None:
+def _read_cached_stats(entry: tuple[int, float, _TStats] | None) -> _TStats | None:
+    if entry is None:
         return None
-
-    expires_at, response = cached
-    if time.monotonic() >= expires_at:
+    cached_generation, expires_at, response = entry
+    if cached_generation != _stats_cache_generation or time.monotonic() >= expires_at:
         return None
     return response
 
 
-def _store_local_cache_stats_response(response: LocalCacheStatsResponse) -> LocalCacheStatsResponse:
+def _get_or_build_local_cache_stats() -> LocalCacheStatsResponse:
     global _local_cache_stats_cache
 
-    expires_at = time.monotonic() + _LOCAL_CACHE_STATS_CACHE_TTL_SECONDS
-    _local_cache_stats_cache = (expires_at, response)
-    return response
+    with _stats_cache_lock:
+        cached = _read_cached_stats(_local_cache_stats_cache)
+        if cached is not None:
+            return cached
+
+    with _local_cache_stats_build_lock:
+        with _stats_cache_lock:
+            cached = _read_cached_stats(_local_cache_stats_cache)
+            if cached is not None:
+                return cached
+            build_generation = _stats_cache_generation
+
+        response = _build_local_cache_stats_response()
+        with _stats_cache_lock:
+            if build_generation == _stats_cache_generation:
+                _local_cache_stats_cache = (
+                    build_generation,
+                    time.monotonic() + _LOCAL_CACHE_STATS_CACHE_TTL_SECONDS,
+                    response,
+                )
+        return response
 
 
-def _get_cached_database_stats_response() -> DatabaseStorageStats | None:
-    cached = _database_stats_cache
-    if cached is None:
-        return None
-
-    expires_at, response = cached
-    if time.monotonic() >= expires_at:
-        return None
-    return response
-
-
-def _store_database_stats_response(response: DatabaseStorageStats) -> DatabaseStorageStats:
+def _get_or_build_database_stats() -> DatabaseStorageStats:
     global _database_stats_cache
 
-    expires_at = time.monotonic() + _LOCAL_CACHE_STATS_CACHE_TTL_SECONDS
-    _database_stats_cache = (expires_at, response)
-    return response
+    with _stats_cache_lock:
+        cached = _read_cached_stats(_database_stats_cache)
+        if cached is not None:
+            return cached
+
+    with _database_stats_build_lock:
+        with _stats_cache_lock:
+            cached = _read_cached_stats(_database_stats_cache)
+            if cached is not None:
+                return cached
+            build_generation = _stats_cache_generation
+
+        response = _build_database_stats(True)
+        with _stats_cache_lock:
+            if build_generation == _stats_cache_generation:
+                _database_stats_cache = (
+                    build_generation,
+                    time.monotonic() + _LOCAL_CACHE_STATS_CACHE_TTL_SECONDS,
+                    response,
+                )
+        return response
 
 
 def _invalidate_local_cache_stats_cache() -> None:
-    global _database_stats_cache, _local_cache_stats_cache
+    global _database_stats_cache, _local_cache_stats_cache, _stats_cache_generation
 
-    _local_cache_stats_cache = None
-    _database_stats_cache = None
+    with _stats_cache_lock:
+        _stats_cache_generation += 1
+        _local_cache_stats_cache = None
+        _database_stats_cache = None
 
 
 def _build_local_cache_image_list_response(
@@ -1062,19 +1196,45 @@ def _build_local_cache_image_list_response(
     start_date: str | None,
     end_date: str | None,
 ) -> LocalCacheImageListResponse:
-    all_items = _build_cache_image_items(target)
-    date_groups = _build_cache_image_date_groups(all_items)
-    items = _filter_cache_image_items_by_date(all_items, start_date, end_date)
-    start = (page - 1) * page_size
-    end = start + page_size
+    start_dt, end_dt = _parse_date_range(start_date, end_date)
+    all_entries = _scan_cache_image_entries(target)
+    date_groups = _build_cache_image_date_groups_from_entries(all_entries)
+    filtered_entries = _filter_scanned_entries_by_date(all_entries, start_dt, end_dt)
+    start_idx = (page - 1) * page_size
+    end_idx = start_idx + page_size
+    page_entries = filtered_entries[start_idx:end_idx]
+
+    _, image_type, _ = _get_cache_image_target(target)
+    page_resolved_paths = [Path(entry.full_path).resolve() for entry in page_entries]
+    records_by_path = _load_page_image_records(image_type, page_resolved_paths)
+    page_items: list[LocalCacheImageItem] = []
+    for entry, resolved_path in zip(page_entries, page_resolved_paths, strict=True):
+        record = records_by_path.get(resolved_path)
+        page_items.append(
+            LocalCacheImageItem(
+                relative_path=entry.relative_path,
+                file_name=entry.file_name,
+                full_path=str(resolved_path),
+                size=entry.size,
+                modified_time=entry.modified_time,
+                format=entry.file_format,
+                db_id=record[0] if record is not None else None,
+                image_hash=record[1] if record is not None else None,
+                description=record[2] if record is not None else "",
+                is_registered=record[3] if record is not None else None,
+                is_banned=record[4] if record is not None else None,
+                no_file_flag=record[5] if record is not None else None,
+            )
+        )
+
     return LocalCacheImageListResponse(
         success=True,
         target=target,
-        total=len(items),
+        total=len(filtered_entries),
         page=page,
         page_size=page_size,
-        total_size=sum(item.size for item in items),
-        data=items[start:end],
+        total_size=sum(entry.size for entry in filtered_entries),
+        data=page_items,
         date_groups=date_groups,
     )
 
@@ -1094,20 +1254,21 @@ def _delete_local_cache_image_response(request: LocalCacheImageDeleteRequest) ->
 
 
 def _delete_local_cache_images_bulk_response(request: LocalCacheImageBulkDeleteRequest) -> LocalCacheCleanupResponse:
-    items = _build_cache_image_items(request.target)
     if request.mode == "date_range":
         if not request.start_date and not request.end_date:
             raise HTTPException(status_code=400, detail="请至少选择开始日期或结束日期")
-        items = _filter_cache_image_items_by_date(items, request.start_date, request.end_date)
+        start_dt, end_dt = _parse_date_range(request.start_date, request.end_date)
+        entries = _filter_scanned_entries_by_date(_scan_cache_image_entries(request.target), start_dt, end_dt)
         message = "指定日期区间缓存已删除"
     else:
         if request.keep_recent_days is None:
             raise HTTPException(status_code=400, detail="请选择要保留的最近天数")
         cutoff_time = time.time() - request.keep_recent_days * 24 * 60 * 60
-        items = [item for item in items if item.modified_time < cutoff_time]
+        entries = [entry for entry in _scan_cache_image_entries(request.target) if entry.modified_time < cutoff_time]
         message = f"最近 {request.keep_recent_days} 天以外的缓存已删除"
 
-    removed_files, removed_bytes, removed_records = _delete_cache_image_items(request.target, items)
+    selected_paths = {Path(entry.full_path).resolve() for entry in entries}
+    removed_files, removed_bytes, removed_records = _delete_cache_images(request.target, selected_paths)
     return LocalCacheCleanupResponse(
         success=True,
         message=message,
@@ -1193,7 +1354,7 @@ def _checkpoint_database() -> tuple[int, int, int]:
         return 0, 0, 0
 
     try:
-        with sqlite3.connect(_DATABASE_FILE, timeout=_SQLITE_BUSY_TIMEOUT_SECONDS) as connection:
+        with closing(sqlite3.connect(_DATABASE_FILE, timeout=_SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
             connection.isolation_level = None
             connection.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_SECONDS * 1000}")
             row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
@@ -1214,7 +1375,7 @@ def _vacuum_database_response() -> LocalCacheDatabaseVacuumResponse:
     _checkpoint_database()
 
     try:
-        with sqlite3.connect(_DATABASE_FILE, timeout=_SQLITE_BUSY_TIMEOUT_SECONDS) as connection:
+        with closing(sqlite3.connect(_DATABASE_FILE, timeout=_SQLITE_BUSY_TIMEOUT_SECONDS)) as connection:
             connection.isolation_level = None
             connection.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_SECONDS * 1000}")
             connection.execute("VACUUM")
@@ -1357,6 +1518,13 @@ def _delete_image_records(
     removed_hashes: Set[str] = set()
     with get_db_session() as session:
         statement = select(Images).where(col(Images.image_type) == image_type)
+        if selected is not None and len(selected) <= 200:
+            candidate_paths: set[str] = set()
+            for selected_path in selected:
+                candidate_paths.update(_candidate_stored_image_paths(selected_path.resolve()))
+            if not candidate_paths:
+                return 0, set()
+            statement = statement.where(col(Images.full_path).in_(candidate_paths))
         for record in session.exec(statement).all():
             try:
                 path = resolve_stored_image_path(record.full_path)
@@ -1421,11 +1589,22 @@ def _reject_invalid_cleanup_tables(table_names: list[str]) -> None:
         raise HTTPException(status_code=400, detail=f"不支持清理这些表: {', '.join(sorted(invalid_tables))}")
 
 
-def _database_cleanup_cutoff(mode: DatabaseCleanupMode, older_than_days: int | None) -> datetime | None:
+def _database_cleanup_cutoff(
+    table_names: list[str],
+    mode: DatabaseCleanupMode,
+    older_than_days: int | None,
+) -> datetime | None:
+    _reject_invalid_cleanup_tables(table_names)
     if mode != "older_than_days":
         return None
     if older_than_days is None:
         raise HTTPException(status_code=400, detail="按时间清理时必须设置保留天数")
+    disallowed_hourly = sorted(set(table_names) & _HOURLY_CUMULATIVE_CLEANUP_TABLES)
+    if disallowed_hourly:
+        raise HTTPException(
+            status_code=400,
+            detail=f"累加统计表不支持按天数部分清理，请改用全表清空: {', '.join(disallowed_hourly)}",
+        )
     return datetime.now() - timedelta(days=older_than_days)
 
 
@@ -1434,8 +1613,7 @@ def _count_database_cleanup_records(
     mode: DatabaseCleanupMode,
     older_than_days: int | None,
 ) -> tuple[int, dict[str, int]]:
-    _reject_invalid_cleanup_tables(table_names)
-    cutoff_time = _database_cleanup_cutoff(mode, older_than_days)
+    cutoff_time = _database_cleanup_cutoff(table_names, mode, older_than_days)
     per_table: dict[str, int] = {}
     existing_tables = set(inspect(engine).get_table_names())
     with engine.connect() as connection:
@@ -1456,17 +1634,56 @@ def _count_database_cleanup_records(
     return sum(per_table.values()), per_table
 
 
+def _sync_cleanup_aggregation_cursors(
+    connection: Any,
+    *,
+    table_name: str,
+    quoted_table_name: str,
+    cutoff_time: datetime | None,
+) -> None:
+    cursor_sources = _CLEANUP_CURSOR_SOURCES.get(table_name)
+    if not cursor_sources:
+        return
+
+    if cutoff_time is None:
+        for source_name in cursor_sources:
+            connection.execute(
+                text(
+                    "UPDATE statistics_aggregation_cursors "
+                    "SET last_processed_id = 0, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE source_name = :source_name"
+                ),
+                {"source_name": source_name},
+            )
+        return
+
+    # 部分清理后若主键回缩或全表恰好清空，按最新最大 ID 钳制游标以免新写入 ID 被跳过。
+    max_id = int(
+        connection.execute(text(f"SELECT COALESCE(MAX(id), 0) FROM {quoted_table_name}")).scalar_one() or 0
+    )
+    for source_name in cursor_sources:
+        connection.execute(
+            text(
+                "UPDATE statistics_aggregation_cursors "
+                "SET last_processed_id = MIN(last_processed_id, :max_id), "
+                "    updated_at = CURRENT_TIMESTAMP "
+                "WHERE source_name = :source_name"
+            ),
+            {"max_id": max_id, "source_name": source_name},
+        )
+
+
 def _delete_database_records(
     table_names: list[str],
     mode: DatabaseCleanupMode,
     older_than_days: int | None,
 ) -> tuple[int, dict[str, int]]:
-    _reject_invalid_cleanup_tables(table_names)
-    cutoff_time = _database_cleanup_cutoff(mode, older_than_days)
+    cutoff_time = _database_cleanup_cutoff(table_names, mode, older_than_days)
 
     removed_records = 0
     per_table_counts: dict[str, int] = {}
     existing_tables = set(inspect(engine).get_table_names())
+    has_cursors_table = "statistics_aggregation_cursors" in existing_tables
     with engine.begin() as connection:
         for table_name in table_names:
             if table_name not in existing_tables:
@@ -1485,6 +1702,13 @@ def _delete_database_records(
             removed = int(result.rowcount or 0)
             per_table_counts[table_name] = removed
             removed_records += removed
+            if has_cursors_table:
+                _sync_cleanup_aggregation_cursors(
+                    connection,
+                    table_name=table_name,
+                    quoted_table_name=quoted_table_name,
+                    cutoff_time=cutoff_time,
+                )
     return removed_records, per_table_counts
 
 
@@ -1639,23 +1863,13 @@ def get_update_history(
 @router.get("/local-cache", response_model=LocalCacheStatsResponse)
 def get_local_cache_stats() -> LocalCacheStatsResponse:
     """获取本地存储概览，数据库表详情会按需单独加载以加快首屏速度。"""
-    cached_response = _get_cached_local_cache_stats_response()
-    if cached_response is not None:
-        return cached_response
-
-    response = _build_local_cache_stats_response()
-    return _store_local_cache_stats_response(response)
+    return _get_or_build_local_cache_stats()
 
 
 @router.get("/local-cache/database", response_model=DatabaseStorageStats)
 def get_local_cache_database_stats() -> DatabaseStorageStats:
     """获取数据库文件、分页空闲空间和表级存储详情。"""
-    cached_response = _get_cached_database_stats_response()
-    if cached_response is not None:
-        return cached_response
-
-    response = _build_database_stats(True)
-    return _store_database_stats_response(response)
+    return _get_or_build_database_stats()
 
 
 @router.post("/local-cache/database/vacuum", response_model=LocalCacheDatabaseVacuumResponse)
