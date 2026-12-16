@@ -6,6 +6,7 @@ import hashlib
 import json
 import pytest
 
+from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.storage import input_fingerprints
 from src.A_memorix.core.storage.input_fingerprints import InputFingerprints
 
@@ -53,3 +54,22 @@ def test_input_fingerprints_legacy_and_corrupt_json(tmp_path: Path) -> None:
     path.write_text('{"a": "b", "c": ', encoding="utf-8")
     with pytest.raises(json.JSONDecodeError):
         InputFingerprints.read(path)
+
+
+@pytest.mark.parametrize("budget", [0, 8])
+def test_vector_space_saves_only_snapshot_and_preserves_distinct_inputs(tmp_path: Path, budget: int) -> None:
+    kernel = SDKMemoryKernel(
+        plugin_root=tmp_path,
+        config={"storage": {"data_dir": str(tmp_path)}, "embedding": {"paragraph_index_cache_mib": budget}},
+    )
+    service = kernel._vector_space_service
+    paragraph_id = _hash("a b")
+    service.record_input("paragraph", paragraph_id, "a  b")
+    service._save_inputs()
+    kernel._vector_space_inputs = service._read_inputs()
+    assert isinstance(kernel._vector_space_inputs, InputFingerprints) == bool(budget)
+    assert kernel._vector_space_inputs["paragraph:" + paragraph_id] == _hash("a  b")
+    service.record_input("paragraph", paragraph_id, "a b")
+    service.record_input("entity", "legacy", "实体")
+    service._save_inputs()
+    assert dict(service._read_inputs()) == {"paragraph:" + paragraph_id: paragraph_id, "entity:legacy": _hash("实体")}

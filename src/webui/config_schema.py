@@ -34,6 +34,8 @@ AMEMORIX_ADVANCED_FIELD_PATHS: set[str] = {
     "a_memorix.advanced.debug",
     "a_memorix.embedding.batch_size",
     "a_memorix.embedding.dimension_request_mode",
+    "a_memorix.embedding.graph_index_cache_mib",
+    "a_memorix.embedding.paragraph_index_cache_mib",
     "a_memorix.embedding.enable_cache",
     "a_memorix.embedding.fallback.enabled",
     "a_memorix.embedding.fallback.probe_interval_seconds",

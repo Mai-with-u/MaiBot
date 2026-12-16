@@ -5,10 +5,13 @@ from typing import List, Optional
 
 import hashlib
 import json
+import numpy as np
 import pytest
 
+from src.A_memorix.core.storage import VectorStore
 from src.A_memorix.core.storage.packed_hashes import PackedHashSet
 from src.A_memorix.core.storage.vector_metadata import read_vector_metadata
+from src.A_memorix.core.storage.vector_store import _DiskIdOffsets, _SortedOwners
 
 
 def _keys(count: int) -> List[str]:
@@ -77,3 +80,98 @@ def test_binary_keys_keep_leading_zeroes_mixed_ids_and_snapshot_order() -> None:
     assert not packed and base[0] == keys[0]
     assert isinstance(PackedHashSet.build(keys[:128]), set)
     assert isinstance(PackedHashSet.build([f"entity:{x}" for x in keys]), set)
+
+
+def test_packed_selection_keeps_first_disk_row_and_freezes_deletes_and_additions() -> None:
+    keys = _keys(4500)
+    packed = PackedHashSet.build(keys)
+    assert isinstance(packed, PackedHashSet)
+    owners = _SortedOwners(packed)
+    a, b, c = [VectorStore._generate_id(x) for x in keys[:3]]
+    owners.update([(17, "appended")])
+    deleted = {b, 19}
+    select = owners.snapshot_selector(deleted)
+    deleted.clear()
+    owners.update([(23, "later")])
+    assert select(np.array([a, a, b, 23, 17, -1], dtype=">i8")) == [(0, keys[0]), (4, "appended")]
+    assert select(np.array([17, b, c, a], dtype=">i8")) == [(2, keys[2])]
+
+
+def test_rebuilding_owners_merges_new_hashes_without_mutating_an_old_reader(tmp_path: Path) -> None:
+    keys = _keys(12290)
+    pool = VectorStore(8, data_dir=tmp_path, index_cache_mib=1)
+    pool._known_hashes = set(keys[:4096])
+    pool._invalidate_id_map()
+    first = pool._int_to_str_map
+    assert isinstance(pool._known_hashes, PackedHashSet)
+    old = pool._known_hashes.base
+    pool._known_hashes.update([*keys[4096:], "other"])
+    pool._invalidate_id_map()
+    second = pool._int_to_str_map
+    assert len(old) == len(first) == 4096
+    assert first[pool._generate_id(keys[0])] == keys[0]
+    assert pool._generate_id(keys[-1]) not in first
+    assert second[pool._generate_id(keys[-1])] == keys[-1]
+    assert list(pool._known_hashes.base) == sorted(keys)
+    assert pool._known_hashes.extra == {"other"}
+
+
+def test_disk_offsets_preserve_signed_ids_and_report_the_first_physical_duplicate() -> None:
+    raw = np.array([-(2**63), 7, 0, 2**63 - 1, 15, -2], dtype=">i8")
+    offsets = _DiskIdOffsets.build(raw)
+    assert len(offsets) == len(raw) and offsets.rows.dtype == np.int32
+    assert [offsets.get(int(key)) for key in raw] == list(range(len(raw)))
+    assert offsets.get(42) is None
+    with pytest.raises(RuntimeError, match="重复 int64 ID: 15$"):
+        _DiskIdOffsets.build(np.array([15, 10, 15, 10, 10], dtype=">i8"))
+
+
+def test_packed_replay_append_restore_compact_and_reload(tmp_path: Path) -> None:
+    keys = [*_keys(5300), "UPPER", '换行\n"\\', "entity:abc"]
+    values = np.random.default_rng(603).standard_normal((len(keys), 8), dtype=np.float32)
+    path = tmp_path / "vectors"
+    pool = VectorStore(8, data_dir=path, index_cache_mib=1)
+    pool.add(values, keys)
+    pool.warmup_index(force_train=True)
+    pool.save()
+    original = pool.vector_source_digest()
+    pool.load()
+    assert isinstance(pool._known_hashes, PackedHashSet)
+    assert original == pool.vector_source_digest()
+    frozen = pool.snapshot_hash_references(compact=True)
+    assert frozen is pool._known_hashes.base
+    assert pool.delete(keys[1:4]) == 3
+    assert pool.restore([keys[2]]) == 1
+    assert isinstance(pool._id_offsets, _DiskIdOffsets)
+    assert pool.add(values[:1], ["extra"]) == 1
+    selected = [*keys[1:], "extra", "not-in-store"]
+    positions = {key: i for i, key in enumerate(selected)}
+    expected = pool.get_vectors(selected)
+    assert not pool._id_offsets
+    out = np.empty((len(positions), 8), dtype=np.float32)
+    with pool.open_vector_replay(positions) as replay:
+        assert replay is not None
+        replay(out)
+        pool.delete([keys[4]])
+        pool.rebuild_index()
+        again = np.zeros_like(out)
+        replay(again)
+    assert out.tobytes() == again.tobytes()
+    for row, key in enumerate(selected):
+        if key in expected:
+            assert out[row].tobytes() == expected[key].tobytes()
+        else:
+            assert not out[row].any()
+    assert frozen[frozen.find(keys[1])] == keys[1] and keys[1] not in pool
+    assert pool.add(values[1:2], [keys[1]]) == 1
+    pool.save()
+    meta = json.loads((path / "vectors_metadata.json").read_text(encoding="utf-8"))
+    assert set(meta["known_hashes"]) == (set(keys) - {keys[3], keys[4]}) | {"extra"}
+    assert len(meta["known_hashes"]) == pool.num_vectors
+    digest = pool.vector_source_digest()
+    hits = pool.search(values[0], k=8)
+    pool.load()
+    assert pool.vector_source_digest() == digest and pool.search(values[0], k=8) == hits
+    assert pool._int_to_str_map[pool._generate_id(keys[1])] == keys[1]
+    pool.clear()
+    assert not pool._cached_map and not pool._known_hashes and frozen[0] == min(keys[:5300])

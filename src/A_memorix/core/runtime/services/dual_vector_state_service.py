@@ -298,10 +298,14 @@ class MemoryDualVectorStateService(KernelServiceBase):
                 shutil.rmtree(child, ignore_errors=True)
 
     def _make_vector_store(self, data_dir: Path, *, dimension: Optional[int] = None) -> VectorStore:
+        cache_mib = 0
+        if data_dir.name in {"paragraph", "graph"}:
+            cache_mib = int(self._cfg(f"embedding.{data_dir.name}_index_cache_mib", 0))
         return VectorStore(
             dimension=max(1, int(dimension or self.embedding_dimension)),
             quantization_type=QuantizationType.INT8,
             data_dir=data_dir,
+            index_cache_mib=cache_mib,
         )
 
     def _save_vector_store(self, store: Optional[VectorStore]) -> None:
@@ -390,14 +394,14 @@ class MemoryDualVectorStateService(KernelServiceBase):
             if paragraph_store.has_data():
                 paragraph_store.load(
                     expected_embedding_fingerprint=expected_fingerprint,
-                    v1_valid_hashes=self._v1_valid_hashes_for_pool("paragraph"),
+                    v1_valid_hashes=lambda: self._v1_valid_hashes_for_pool("paragraph"),
                     v1_evidence_root=evidence_root,
                 )
                 paragraph_store.warmup_index(force_train=True)
             if graph_store.has_data():
                 graph_store.load(
                     expected_embedding_fingerprint=expected_fingerprint,
-                    v1_valid_hashes=self._v1_valid_hashes_for_pool("graph"),
+                    v1_valid_hashes=lambda: self._v1_valid_hashes_for_pool("graph"),
                     v1_evidence_root=evidence_root,
                 )
                 graph_store.warmup_index(force_train=True)
@@ -434,13 +438,13 @@ class MemoryDualVectorStateService(KernelServiceBase):
             if paragraph_store.has_data():
                 paragraph_store.load(
                     expected_embedding_fingerprint=expected_fingerprint,
-                    v1_valid_hashes=self._v1_valid_hashes_for_pool("paragraph"),
+                    v1_valid_hashes=lambda: self._v1_valid_hashes_for_pool("paragraph"),
                     v1_evidence_root=self._v1_reconciliation_evidence_root(),
                 )
             if graph_store.has_data():
                 graph_store.load(
                     expected_embedding_fingerprint=expected_fingerprint,
-                    v1_valid_hashes=self._v1_valid_hashes_for_pool("graph"),
+                    v1_valid_hashes=lambda: self._v1_valid_hashes_for_pool("graph"),
                     v1_evidence_root=self._v1_reconciliation_evidence_root(),
                 )
         except Exception as exc:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
-from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Sequence, Union
 
 import asyncio
 import time  # noqa: F401
@@ -17,6 +17,7 @@ from ..embedding import create_embedding_api_adapter  # noqa: F401
 from ..retrieval import SparseBM25Config, SparseBM25Index  # noqa: F401
 from ..storage import GraphStore, MetadataStore, SparseMatrixFormat, VectorStore  # noqa: F401
 from ..storage.format_migration import run_startup_format_migration  # noqa: F401
+from ..storage.input_fingerprints import InputFingerprints
 from ..utils.aggregate_query_service import AggregateQueryService
 from ..utils.episode_retrieval_service import EpisodeRetrievalService
 from ..utils.episode_segmentation_service import EpisodeSegmentationService
@@ -130,11 +131,14 @@ class SDKMemoryKernel(KernelCompatibilityMixin):
         self._last_maintenance_at: Optional[float] = None
         self._request_dedup_tasks: Dict[str, asyncio.Task] = {}
         self._vector_rebuild_lock = asyncio.Lock()
+        # 目录切换与定时保存互斥。普通落盘不会让手动重建报告已有重建任务。
+        self._vector_space_write_lock = asyncio.Lock()
         self._vector_rebuild_configuration_key: Optional[str] = None
         self._vector_rebuild_fingerprint: Optional[Dict[str, Any]] = None
         self._active_vector_space_id = ""
         self._target_vector_space_id = ""
-        self._vector_space_inputs: Dict[str, str] = {}
+        self._vector_space_inputs: Union[Dict[str, str], InputFingerprints] = {}
+        self._vector_inputs_save_lock = RLock()
         self._vector_space_sources: Dict[str, VectorStore] = {}
         # 关系图是整图快照，单个 SDK 内的投影发布必须覆盖领取到 CAS 的完整临界区。
         self._relation_graph_projection_lock = RLock()

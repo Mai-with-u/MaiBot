@@ -2132,6 +2132,32 @@ class AMemorixEmbeddingConfig(ConfigBase):
     )
     """记忆向量的维度，需要与向量化模型保持一致"""
 
+    paragraph_index_cache_mib: int = Field(
+        default=0,
+        ge=0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "段落索引缓存预算（MiB）",
+                "en_US": "Paragraph index cache budget (MiB)",
+                "ja_JP": "段落インデックスのキャッシュ容量（MiB）",
+            },
+        },
+    )
+    """双池模式下，0 表示段落索引全量常驻。正值按检索范围缓存 SQ8 编码，超出预算时分块读取，慢盘上的全局检索会变慢。重启生效。"""
+
+    graph_index_cache_mib: int = Field(
+        default=0,
+        ge=0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "图向量索引缓存预算（MiB）",
+                "en_US": "Graph vector index cache budget (MiB)",
+                "ja_JP": "グラフベクトルインデックスのキャッシュ容量（MiB）",
+            },
+        },
+    )
+    """双池模式下，0 表示实体和关系的 SQ8 索引全量常驻。正值限制编码缓存，未缓存部分需要读盘，慢盘上群聊召回会变慢。重启生效。"""
+
     dimension_request_mode: Literal["explicit", "always", "never"] = Field(
         default="explicit",
         json_schema_extra={

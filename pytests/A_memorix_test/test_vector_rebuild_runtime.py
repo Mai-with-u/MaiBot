@@ -535,6 +535,60 @@ async def test_runtime_admin_rebuild_all_vectors_replaces_existing_store(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("paragraph_cache", "graph_cache"), [(1, 0), (0, 1), (1, 2)])
+async def test_dual_rebuild_reopens_windowed_pools_with_native_faiss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, paragraph_cache: int, graph_cache: int,
+) -> None:
+    faiss = pytest.importorskip("faiss")
+    if not hasattr(faiss, "ZeroCopyIOReader") or not hasattr(faiss, "IO_FLAG_MMAP_IFC"):
+        pytest.skip("当前 FAISS 不支持 SQ8 编码分块访问")
+    embedding = _FakeEmbeddingManager(dimension=8)
+    monkeypatch.setattr(kernel_module, "create_embedding_api_adapter", lambda **kwargs: embedding)
+    monkeypatch.setattr(kernel_module, "run_embedding_runtime_self_check", _fake_runtime_self_check)
+    data_dir = tmp_path / "data"
+    config = _dual_kernel_config(data_dir, embedding.default_dimension)
+    config["embedding"]["paragraph_index_cache_mib"] = paragraph_cache
+    config["embedding"]["graph_index_cache_mib"] = graph_cache
+    kernel = SDKMemoryKernel(plugin_root=tmp_path / "plugin", config=config)
+    await kernel.initialize()
+    try:
+        keys = [kernel.metadata_store.add_paragraph(f"测试段落 {i}", source="test") for i in range(48)]
+        for i in range(48):
+            kernel.metadata_store.add_entity(f"测试实体 {i}")
+        report = await kernel.memory_runtime_admin(action="rebuild_all_vectors", batch_size=16)
+        assert report["success"], report
+        assert kernel._dual_vector_pools_enabled()
+        graph = kernel.graph_vector_store
+        assert graph.index_cache_bytes == graph_cache * 1024**2
+        assert graph._is_trained and graph._index.ntotal == 48
+        graph_query = await embedding.encode("测试实体 13")
+        expected_graph = graph.search(graph_query, k=5)
+        assert len(expected_graph[0]) == 5
+        assert kernel.vector_store.index_cache_bytes == 0
+        store = kernel.paragraph_vector_store
+        assert store.index_cache_bytes == paragraph_cache * 1024**2
+        assert store._is_trained and store._index.ntotal == len(keys)
+        query = await embedding.encode("测试段落 13")
+        expected = store.search(query, k=5)
+        assert len(expected[0]) == 5
+    finally:
+        await kernel.shutdown()
+
+    reopened = SDKMemoryKernel(
+        plugin_root=tmp_path / "reopened", config=_dual_kernel_config(data_dir, embedding.default_dimension),
+    )
+    await reopened.initialize()
+    try:
+        assert reopened._dual_vector_pools_enabled()
+        assert isinstance(reopened.paragraph_vector_store._index, faiss.IndexIDMap2)
+        assert reopened.paragraph_vector_store.search(query, k=5) == expected
+        assert isinstance(reopened.graph_vector_store._index, faiss.IndexIDMap2)
+        assert reopened.graph_vector_store.search(graph_query, k=5) == expected_graph
+    finally:
+        await reopened.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_dual_rebuild_copies_existing_single_pool_vectors_without_embedding(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

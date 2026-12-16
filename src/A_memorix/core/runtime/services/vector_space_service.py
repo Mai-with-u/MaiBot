@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import asyncio
 import hashlib
@@ -10,8 +10,10 @@ import re
 import shutil
 import time
 
+from src.common.atomic_file import replace_file
 from src.common.logger import get_logger
 
+from ...storage.input_fingerprints import InputFingerprints
 from .base import KernelServiceBase
 from .vector_rebuild_checkpoint import EmbeddingConfigurationChanged
 
@@ -43,14 +45,28 @@ class MemoryVectorSpaceService(KernelServiceBase):
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-        temporary.replace(path)
+        replace_file(temporary, path)
 
-    def _read_inputs(self) -> Dict[str, str]:
+    def _read_inputs(self) -> Union[Dict[str, str], InputFingerprints]:
         path = self._vectors_root() / "embedding_inputs.json"
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if not path.exists():
+            return {}
+        if int(self._cfg("embedding.paragraph_index_cache_mib", 0)) > 0:
+            return InputFingerprints.read(path)
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def _save_inputs(self) -> None:
-        self._write_json(self._vectors_root() / "embedding_inputs.json", self._vector_space_inputs)
+        # 保存之间依次发布，写入时允许前台继续登记新的字符串哈希。
+        with self._vector_inputs_save_lock:
+            path = self._vectors_root() / "embedding_inputs.json"
+            snapshot = self._vector_space_inputs.copy()
+            if isinstance(snapshot, InputFingerprints):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = path.with_suffix(".json.tmp")
+                snapshot.write(temporary)
+                replace_file(temporary, path)
+            else:
+                self._write_json(path, snapshot)
 
     def record_input(self, item_type: str, item_id: str, text: str) -> None:
         self._vector_space_inputs[f"{item_type}:{item_id}"] = self.input_hash(text)
@@ -191,14 +207,14 @@ class MemoryVectorSpaceService(KernelServiceBase):
         space_id = self.space_id(fingerprint)
         if not force and space_id == self._active_vector_space_id and self._runtime_capabilities["vector_read"]:
             return {"success": True, "changed": False}
-        async with self._vector_rebuild_lock:
+        async with self._vector_rebuild_lock, self._vector_space_write_lock:
             if not force and space_id == self._active_vector_space_id and self._runtime_capabilities["vector_read"]:
                 return {"success": True, "changed": False}
             self._target_vector_space_id = space_id
             self._set_embedding_degraded(active=True, reason="正在同步当前模型向量库")
             self._set_runtime_capability("vector_read", False)
             self._set_runtime_capability("vector_write", False)
-            original_inputs = dict(self._vector_space_inputs)
+            original_inputs = self._vector_space_inputs.copy()
             try:
                 # 先保存仍属于旧模型的内存向量，再改动当前库引用和目录。
                 old_fingerprint = self._stored_embedding_fingerprint()
@@ -210,7 +226,7 @@ class MemoryVectorSpaceService(KernelServiceBase):
                 await self.run_io(self._migrate_legacy_space)
                 self._active_vector_space_id = space_id
                 self._vector_space_inputs = await self.run_io(self._read_inputs)
-                original_inputs = dict(self._vector_space_inputs)
+                original_inputs = self._vector_space_inputs.copy()
                 self._vector_space_sources = {}
                 self._dual_vector_pools_ready = False
                 self._legacy_vector_view = None

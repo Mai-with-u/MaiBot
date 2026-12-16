@@ -4,10 +4,18 @@
 基于Faiss的高效向量存储与检索，支持SQ8量化、Append-Only磁盘存储和内存映射。
 """
 
+from bisect import bisect_left
 from collections import Counter
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
+from itertools import islice
+from operator import itemgetter
 from pathlib import Path
-from typing import Any, Collection, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
+from typing import (
+    Any, BinaryIO, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar,
+    Union,
+)
 
 import hashlib
 import json
@@ -26,11 +34,20 @@ try:
 except ImportError:
     HAS_FAISS = False
 
+from src.common.atomic_file import open_shared_reader, replace_file
 from src.common.logger import get_logger
 from ..utils.quantization import QuantizationType
 from ..utils.io import atomic_write, atomic_save_path
+from .packed_hashes import HashRowView, PackedHashRows, PackedHashSet
+from .vector_metadata import read_vector_metadata
+
+if HAS_FAISS:
+    from .windowed_sq8 import LegacyIndexFormat, WindowedIndexUnsupported, WindowedSQ8
 
 logger = get_logger("A_Memorix.VectorStore")
+_RowKey = TypeVar("_RowKey", str, int)
+_VectorBlocks = Iterator[Tuple[int, List[Tuple[int, str]]]]
+_VECTOR_ID_BLOCK = 10000
 
 
 class VectorStoreIntegrityError(RuntimeError):
@@ -98,6 +115,155 @@ class TrustedVectorViewReport:
         }
 
 
+SearchResult = Tuple[List[str], List[float]]
+
+
+@dataclass(frozen=True)
+class _DiskIdOffsets:
+    """已落盘的 ID 包括被标记删除的行，不能用当前活跃索引的行号代替。"""
+
+    ids: np.ndarray
+    rows: np.ndarray
+
+    @classmethod
+    def build(cls, raw_ids: np.ndarray) -> "_DiskIdOffsets":
+        order = raw_ids.argsort(kind="stable")
+        ids = raw_ids[order].astype(np.int64, copy=False)
+        duplicates = ids[1:] == ids[:-1]
+        if duplicates.any():
+            # 同一 ID 的物理行号按原顺序排列，沿用顺序扫描最先遇到的重复 ID。
+            first = int(order[1:][duplicates].min())
+            raise RuntimeError(f"向量磁盘文件存在重复 int64 ID: {int(raw_ids[first])}")
+        rows = order.astype(np.int32 if len(ids) <= 2**31 else np.int64, copy=False)
+        return cls(ids, rows)
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def get(self, key: int) -> Optional[int]:
+        pos = self.ids.searchsorted(key)
+        if pos == len(self.ids) or self.ids[pos] != key:
+            return None
+        return int(self.rows[pos])
+
+
+class _SortedOwners(Mapping[int, str]):
+    """按 int64 排序的 ID 反查表。复用字符串对象，新增记录先进入小字典。"""
+
+    def __init__(self, keys: Union[Set[str], PackedHashSet]):
+        self._packed = HashRowView(keys.base, tail=tuple(keys.extra)) if isinstance(keys, PackedHashSet) else None
+        names = self._packed if self._packed is not None else np.fromiter(keys, dtype=object, count=len(keys))
+        ids = np.fromiter((VectorStore._generate_id(key) for key in names), dtype=np.int64, count=len(keys))
+        order = ids.argsort(kind="stable")
+        self._ids = ids[order]
+        if self._packed is None:
+            self._names = names[order]
+        else:
+            self._names = order.astype(np.int32 if len(keys) <= 2**31 else np.int64, copy=False)
+        self._added: Dict[int, str] = {}
+        if np.any(self._ids[1:] == self._ids[:-1]):
+            # 保留原字典推导式中同一 ID 最后出现的项，冲突时禁用小范围过滤。
+            keep = np.r_[self._ids[1:] != self._ids[:-1], True]
+            self._ids = self._ids[keep]
+            self._names = self._names[keep]
+
+    def __len__(self) -> int:
+        return len(self._ids) + len(self._added)
+
+    @property
+    def sorted_ids(self) -> np.ndarray:
+        """刚构造完成的静态区，供加载时复用其排序结果。"""
+        return self._ids
+
+    def __iter__(self) -> Iterator[int]:
+        yield from map(int, self._ids)
+        yield from self._added
+
+    def __getitem__(self, key: int) -> str:
+        if key in self._added:
+            return self._added[key]
+        pos = self._ids.searchsorted(key)
+        if pos == len(self._ids) or self._ids[pos] != key:
+            raise KeyError(key)
+        return self._packed[int(self._names[pos])] if self._packed is not None else self._names[pos]
+
+    def update(self, pairs: Iterable[Tuple[int, str]]) -> None:
+        self._added.update(pairs)
+
+    def snapshot_selector(self, deleted: Set[int]) -> Callable[[np.ndarray], List[Tuple[int, str]]]:
+        """复用不可变的反查表，仅复制新增项和删除状态，按物理行号取每个 ID 的首次命中。"""
+        ids, names, packed = self._ids, self._names, self._packed
+        added = {k: v for k, v in self._added.items() if k not in deleted}
+        seen = np.zeros(len(ids), dtype=bool)
+        if deleted:
+            removed = np.fromiter(deleted, dtype=np.int64, count=len(deleted))
+            pos = np.searchsorted(ids, removed)
+            valid = pos < len(ids)
+            pos = pos[valid]
+            seen[pos[ids[pos] == removed[valid]]] = True
+
+        def select(block: np.ndarray) -> List[Tuple[int, str]]:
+            positions = np.searchsorted(ids, block)
+            matches = []
+            for offset, position in enumerate(positions):
+                if position == len(ids) or ids[position] != block[offset]:
+                    if added and (key := added.pop(int(block[offset]), None)) is not None:
+                        matches.append((offset, key))
+                    continue
+                if seen[position]:
+                    continue
+                seen[position] = True
+                key = packed[int(names[position])] if packed is not None else names[position]
+                matches.append((offset, key))
+            return matches
+
+        return select
+
+    @property
+    def needs_merge(self) -> bool:
+        return len(self._added) >= max(8192, len(self._ids) // 8)
+
+
+def _search_narrow_scope(
+    index: "Union[faiss.IndexIDMap2, WindowedSQ8]",
+    query: np.ndarray,
+    k: int,
+    allowed: Set[str],
+    owners: Mapping[int, str],
+    deleted: Collection[int],
+) -> List[Optional[SearchResult]]:
+    """小范围在原索引上精确打分。候选同分时由原全局排名决定顺序。"""
+    if len(allowed) * 2 >= index.ntotal:
+        return [None] * len(query)
+    # 历史快照可包含其他 IDMap2 子索引，只对当前使用的精确内积索引启用过滤。
+    if not isinstance(index, WindowedSQ8):
+        base = faiss.downcast_index(index.index)
+        if base.metric_type != faiss.METRIC_INNER_PRODUCT or type(base) not in (faiss.IndexFlatIP, faiss.IndexScalarQuantizer):
+            return [None] * len(query)
+    limit = max(1, int(k))
+    selected = []
+    for key in allowed:
+        int_id = VectorStore._generate_id(key)
+        if owners.get(int_id) == key and int_id not in deleted:
+            selected.append(int_id)
+    if not selected:
+        return [([], []) for _ in query]
+    count = min(limit + 1, len(selected))
+    if isinstance(index, WindowedSQ8):
+        scores, ids = index.search(query, count, selected)
+    else:
+        selector = faiss.IDSelectorBatch(np.asarray(selected, dtype=np.int64))
+        scores, ids = index.search(query, count, params=faiss.SearchParameters(sel=selector))
+    result: List[Optional[SearchResult]] = []
+    for row_ids, row_scores in zip(ids, scores, strict=True):
+        hits = [(owners[i], float(score)) for i, score in zip(row_ids, row_scores, strict=True) if i != -1]
+        if any(a[1] == b[1] for a, b in zip(hits, hits[1:], strict=False)):
+            result.append(None)
+        else:
+            result.append(([key for key, _ in hits[:limit]], [score for _, score in hits[:limit]]))
+    return result
+
+
 class ReadOnlyVectorStoreView:
     """从已验证的旧成对文件加载可信交集，不允许任何持久化变更。"""
 
@@ -116,8 +282,7 @@ class ReadOnlyVectorStoreView:
         self._known_hashes = dict(known_hashes)
         self._row_offsets = dict(row_offsets)
         self._lock = threading.RLock()
-        self._index = faiss.IndexIDMap2(faiss.IndexFlatIP(self.dimension))
-        self._load_index()
+        self._index = self._load_index()
 
     @staticmethod
     def _fingerprint_status(
@@ -139,6 +304,17 @@ class ReadOnlyVectorStoreView:
         expected_embedding_fingerprint: Optional[Dict[str, Any]],
     ) -> "ReadOnlyVectorStoreView":
         root = Path(data_dir)
+        owners, offsets, report = cls._read_trusted_rows(root, dimension, expected_embedding_fingerprint)
+        return cls(data_dir=root, dimension=dimension, known_hashes=owners, row_offsets=offsets, report=report)
+
+    @classmethod
+    def _read_trusted_rows(
+        cls,
+        root: Path,
+        dimension: int,
+        expected_embedding_fingerprint: Optional[Dict[str, Any]],
+    ) -> Tuple[Dict[int, str], Dict[int, int], TrustedVectorViewReport]:
+        """筛出可信行，使校验用的全库映射在构建 FAISS 索引前释放。"""
         meta_path = root / "vectors_metadata.json"
         bin_path = root / "vectors.bin"
         ids_path = root / "vectors_ids.bin"
@@ -239,9 +415,8 @@ class ReadOnlyVectorStoreView:
         }
         trusted_offsets = {int_id: row_offsets[int_id] for int_id in trusted_owners}
         expected_ids = Counter(VectorStore._generate_id(hash_value) for hash_value in raw_hashes)
-        actual_ids = Counter(int(raw_id) for raw_id in raw_disk_ids)
-        missing_count = sum((expected_ids - actual_ids).values())
-        unexpected_count = sum((actual_ids - expected_ids).values())
+        missing_count = sum((expected_ids - disk_counts).values())
+        unexpected_count = sum((disk_counts - expected_ids).values())
         declared_count = len(raw_hashes)
         trusted_count = len(trusted_owners)
         report = TrustedVectorViewReport(
@@ -255,37 +430,38 @@ class ReadOnlyVectorStoreView:
             dimension_status=dimension_status,
             fingerprint_status=fingerprint_status,
         )
-        return cls(
-            data_dir=root,
-            dimension=dimension,
-            known_hashes=trusted_owners,
-            row_offsets=trusted_offsets,
-            report=report,
-        )
+        return trusted_owners, trusted_offsets, report
 
-    def _load_index(self) -> None:
+    def _load_index(self) -> "faiss.IndexIDMap2":
+        index = faiss.IndexIDMap2(faiss.IndexFlatIP(self.dimension))
         if not self._row_offsets:
-            return
+            return index
         vector_item_size = self.dimension * 2
-        int_ids: List[int] = []
-        vectors: List[np.ndarray] = []
+        count = len(self._row_offsets)
+        batch_size = min(count, max(1, VectorStore.REPLAY_BUFFER_BYTES // (self.dimension * 4 + 8)))
+        vectors = np.empty((batch_size, self.dimension), dtype=np.float32)
+        int_ids = np.empty(batch_size, dtype=np.int64)
+        offsets = iter(self._row_offsets.items())
         with (self.data_dir / "vectors.bin").open("rb") as vector_file:
-            for int_id, offset in self._row_offsets.items():
-                vector_file.seek(offset * vector_item_size)
-                raw = vector_file.read(vector_item_size)
-                if len(raw) != vector_item_size:
-                    raise VectorStoreIntegrityError(
-                        f"读取可信旧向量时记录不完整: int_id={int_id}",
-                        error_code="legacy_view_record_truncated",
-                        pair_aligned=False,
-                        dimension_status="matched",
-                        fingerprint_status="matched",
-                    )
-                vectors.append(np.frombuffer(raw, dtype=np.float16).astype(np.float32))
-                int_ids.append(int_id)
-        vector_array = np.asarray(vectors, dtype=np.float32)
-        faiss.normalize_L2(vector_array)
-        self._index.add_with_ids(vector_array, np.asarray(int_ids, dtype=np.int64))
+            for start in range(0, count, batch_size):
+                rows = min(batch_size, count - start)
+                # 沿用元数据的插入顺序，保留相似度相同时的检索次序。
+                for i, (int_id, offset) in enumerate(islice(offsets, rows)):
+                    vector_file.seek(offset * vector_item_size)
+                    raw = vector_file.read(vector_item_size)
+                    if len(raw) != vector_item_size:
+                        raise VectorStoreIntegrityError(
+                            f"读取可信旧向量时记录不完整: int_id={int_id}",
+                            error_code="legacy_view_record_truncated",
+                            pair_aligned=False,
+                            dimension_status="matched",
+                            fingerprint_status="matched",
+                        )
+                    vectors[i] = np.frombuffer(raw, dtype=np.float16)
+                    int_ids[i] = int_id
+                faiss.normalize_L2(vectors[:rows])
+                index.add_with_ids(vectors[:rows], int_ids[:rows])
+        return index
 
     def search(
         self,
@@ -308,6 +484,11 @@ class ReadOnlyVectorStoreView:
             return [], []
         query_local = np.array(query_local, dtype=np.float32, order="C", copy=True)
         faiss.normalize_L2(query_local)
+        if allowed is not None:
+            with self._lock:
+                scoped = _search_narrow_scope(self._index, query_local, k, allowed, self._known_hashes, ())[0]
+                if scoped is not None:
+                    return scoped
         requested_k = max(1, int(k))
         search_k = min(int(self._index.ntotal), requested_k)
         results: List[Tuple[str, float]] = []
@@ -378,6 +559,9 @@ class ReadOnlyVectorStoreView:
     add = save = delete = restore = clear = _read_only_error
 
 
+_V1ValidHashes = Union[Collection[str], Callable[[], Collection[str]]]
+
+
 def _read_json_object(path: Path) -> Dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
@@ -388,6 +572,33 @@ def _read_json_object(path: Path) -> Dict[str, Any]:
 
 def _write_json_object(path: Path, payload: Dict[str, Any]) -> None:
     with atomic_write(path, "w", encoding="utf-8") as handle:
+        if isinstance(payload.get("known_hashes"), PackedHashSet):
+            # 逐项写入原有 JSON 数组，避免保存时恢复百万个常驻字符串。
+            handle.write("{\n")
+            for index, key in enumerate(sorted(payload)):
+                if index:
+                    handle.write(",\n")
+                handle.write(f"  {json.dumps(key, ensure_ascii=False)}: ")
+                if key == "known_hashes":
+                    handle.write("[")
+                    names = payload[key]
+                    base = iter(names.base)
+                    first = True
+                    # 基表只含小写十六进制字符，按块写入。其他字符串仍由 JSON 编码器转义。
+                    for _ in range(0, len(names.base), 4096):
+                        handle.write('\n    "' if first else ',\n    "')
+                        handle.write('",\n    "'.join(islice(base, 4096)))
+                        handle.write('"')
+                        first = False
+                    for name in names.extra:
+                        handle.write("\n    " if first else ",\n    ")
+                        handle.write(json.dumps(name, ensure_ascii=False))
+                        first = False
+                    handle.write("]" if first else "\n  ]")
+                else:
+                    json.dump(payload[key], handle, ensure_ascii=False, sort_keys=True, indent=2)
+            handle.write("\n}\n")
+            return
         json.dump(payload, handle, ensure_ascii=False, sort_keys=True, indent=2)
         handle.write("\n")
 
@@ -408,6 +619,7 @@ class VectorStore:
     DEFAULT_MIN_TRAIN = 40
     # 强制训练样本量
     TRAIN_SIZE = 10000
+    REPLAY_BUFFER_BYTES = 16 * 1024 * 1024
     # 储水池采样上限 (流式处理前 50k 数据)
     RESERVOIR_CAPACITY = 10000
     RESERVOIR_SAMPLE_SCOPE = 50000
@@ -420,6 +632,7 @@ class VectorStore:
         data_dir: Optional[Union[str, Path]] = None,
         use_mmap: bool = True,
         buffer_size: int = 1024,
+        index_cache_mib: int = 0,
     ):
         if not HAS_FAISS:
             raise ImportError("Faiss 未安装，请安装: pip install faiss-cpu")
@@ -440,9 +653,15 @@ class VectorStore:
         self.quantization_type = QuantizationType.INT8
         self.index_type = "sq8"
         self.buffer_size = buffer_size
+        self.index_cache_bytes = int(index_cache_mib) * 1024**2
+        if self.index_cache_bytes < 0:
+            raise ValueError("索引缓存预算不能为负")
         self.min_train_threshold = self.DEFAULT_MIN_TRAIN
 
-        self._index: Optional[faiss.IndexIDMap2] = None
+        self._index: "Union[faiss.IndexIDMap2, WindowedSQ8]"
+        self._saved_index_stamp: Optional[Tuple[int, int, int]] = None
+        self._fingerprint_stamp: Optional[Tuple[int, int, int]] = None
+        self._saved_fingerprint: Optional[Dict[str, Any]] = None
         self._init_index()
 
         self._is_trained = False
@@ -453,12 +672,13 @@ class VectorStore:
         self._fallback_index: Optional[faiss.IndexIDMap2] = None
         self._init_fallback_index()
 
-        self._known_hashes: Set[str] = set()
+        self._known_hashes: Union[Set[str], PackedHashSet] = set()
         self._deleted_ids: Set[int] = set()
         self._known_hashes_revision = 0
+        self._visibility_revision = 0
         self._cached_map_revision = -1
-        self._cached_map: Dict[int, str] = {}
-        self._id_offsets: Dict[int, int] = {}
+        self._cached_map: Union[Dict[int, str], _SortedOwners] = {}
+        self._id_offsets: Union[Dict[int, int], _DiskIdOffsets] = {}
         self._id_offsets_count = -1
 
         self._reservoir_buffer: List[np.ndarray] = []
@@ -470,6 +690,7 @@ class VectorStore:
         self._total_added = 0
         self._total_deleted = 0
         self._bin_count = 0
+        self._pinned_readers: Dict[BinaryIO, int] = {}
 
         # 外部投影任务用短事务保护同步向量变更。checkpoint 期间禁止自动压缩，
         # 失败时才能仅依赖上一份 metadata 提交和 append 尾部回滚恢复原状态。
@@ -479,15 +700,32 @@ class VectorStore:
 
         # 线程安全锁
         self._lock = threading.RLock()
+        self._search_pressure_lock = threading.Lock()
+        self._slow_searches = 0
+        self._last_slow_search_at = -float("inf")
 
         logger.debug(f"向量存储实例已创建: dim={dimension}, mode=SQ8, data_dir={self.data_dir}")
 
-    def _init_index(self):
-        """初始化空的 Faiss 索引"""
+    def _new_sq8_index(self) -> "Union[faiss.IndexIDMap2, WindowedSQ8]":
+        if self.index_cache_bytes:
+            return WindowedSQ8(self.dimension, self.index_cache_bytes)
         quantizer = faiss.IndexScalarQuantizer(
             self.dimension, faiss.ScalarQuantizer.QT_8bit, faiss.METRIC_INNER_PRODUCT
         )
-        self._index = faiss.IndexIDMap2(quantizer)
+        return faiss.IndexIDMap2(quantizer)
+
+    def _read_trained_index(self, path: Path) -> "Union[faiss.IndexIDMap2, WindowedSQ8]":
+        if self.index_cache_bytes:
+            try:
+                return WindowedSQ8.open(path, self.dimension, self.index_cache_bytes)
+            except LegacyIndexFormat:
+                logger.warning("旧版向量索引保留原生常驻加载方式，SQ8 缓存预算对该索引无效")
+        return faiss.read_index(str(path))
+
+    def _init_index(self):
+        """初始化空的 Faiss 索引"""
+        self._saved_index_stamp = None
+        self._index = self._new_sq8_index()
         self._is_trained = False
 
     def _init_fallback_index(self):
@@ -535,11 +773,13 @@ class VectorStore:
     def _ids_recovery_tmp_path(self) -> Path:
         return self.data_dir / "vectors_ids.bin.compaction.restore.tmp"
 
-    def _invalidate_id_map(self) -> None:
+    def _invalidate_id_map(self, *, keep_for_append: bool = False) -> None:
         self._known_hashes_revision += 1
+        if not keep_for_append:
+            self._cached_map = {}
 
     def _invalidate_id_offsets(self) -> None:
-        self._id_offsets.clear()
+        self._id_offsets = {}
         self._id_offsets_count = -1
 
     def _raise_if_cleanup_checkpoint_broken_unlocked(self) -> None:
@@ -690,15 +930,35 @@ class VectorStore:
             handle.flush()
             os.fsync(handle.fileno())
 
-    @staticmethod
-    def _truncate_and_sync(path: Path, size: int) -> None:
+    def _truncate_and_sync(self, path: Path, size: int) -> None:
         if not path.exists():
             if size != 0:
                 raise RuntimeError(f"待回滚文件不存在: {path}")
             path.touch()
-        current_size = path.stat().st_size
+        current = path.stat()
+        current_size = current.st_size
         if current_size < size:
             raise RuntimeError(f"待回滚文件小于已提交长度: {path}, {current_size} < {size}")
+        # 尚未提交的尾部也可能已被话题构建读到。仅在回滚会截断这些行时替换文件，
+        # 让正在读取的旧句柄继续指向原内容；普通追加失败仍直接截断本批尾部。
+        if any(size < limit and os.path.samestat(current, os.fstat(reader.fileno()))
+               for reader, limit in self._pinned_readers.items()):
+            temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback")
+            try:
+                with path.open("rb") as source, temporary.open("xb") as target:
+                    remaining = size
+                    while remaining:
+                        block = source.read(min(remaining, 1024**2))
+                        if not block:
+                            raise RuntimeError(f"回滚过程中向量文件提前结束: {path}")
+                        target.write(block)
+                        remaining -= len(block)
+                    target.flush()
+                    os.fsync(target.fileno())
+                replace_file(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return
         with path.open("r+b") as handle:
             handle.truncate(size)
             handle.flush()
@@ -818,8 +1078,9 @@ class VectorStore:
             os.fsync(target_handle.fileno())
 
     def _replace_compaction_recovery_pair_unlocked(self) -> None:
-        os.replace(self._bin_recovery_tmp_path, self._bin_path)
-        os.replace(self._ids_recovery_tmp_path, self._ids_bin_path)
+        # Windows 的 MoveFileEx 不能覆盖仍有共享删除句柄的文件，其他实例的读者不在本实例的登记表中。
+        replace_file(self._bin_recovery_tmp_path, self._bin_path)
+        replace_file(self._ids_recovery_tmp_path, self._ids_bin_path)
 
     def _restore_compaction_backup_unlocked(self, journal: Dict[str, Any]) -> None:
         """从不可变备份重建旧 pair，恢复中途再中断也可重入。"""
@@ -986,15 +1247,86 @@ class VectorStore:
                 raise RuntimeError("向量压缩回滚后 fallback 索引与基线元数据不一致")
 
     @property
-    def _int_to_str_map(self) -> Dict[int, str]:
+    def _int_to_str_map(self) -> Mapping[int, str]:
         """按需从已知哈希构建易失的 ID 反查表。"""
         # 反查表读取频繁，且依赖可变的 _known_hashes；版本号可以识别等量替换。
         if self._cached_map_revision != self._known_hashes_revision:
             with self._lock:  # 在锁内重建缓存
                 if self._cached_map_revision != self._known_hashes_revision:
-                    self._cached_map = {self._generate_id(k): k for k in self._known_hashes}
+                    if self.index_cache_bytes:
+                        if isinstance(self._known_hashes, set):
+                            self._known_hashes = PackedHashSet.build(self._known_hashes)
+                        elif len(self._known_hashes.extra) >= max(8192, len(self._known_hashes.base) // 8):
+                            self._known_hashes = self._known_hashes.merged(frozenset())
+                        self._cached_map = _SortedOwners(self._known_hashes)
+                    else:
+                        self._cached_map = {self._generate_id(k): k for k in self._known_hashes}
                     self._cached_map_revision = self._known_hashes_revision
         return self._cached_map
+
+    def packed_hash_rows(self) -> Optional[PackedHashRows]:
+        """获取已排序的只读基表，查询时不为非紧凑索引复制哈希字典。"""
+        with self._lock:
+            return self._known_hashes.base if isinstance(self._known_hashes, PackedHashSet) else None
+
+    def snapshot_hash_references(self, *, compact: bool = False) -> Union[Dict[str, str], PackedHashRows]:
+        """为其他索引临时提供相同字符串的引用，不表示向量是否可用。"""
+        # 只在锁内复制引用，建表和后续 SQLite 扫描都不占用向量读写锁。
+        with self._lock:
+            if compact and isinstance(self._known_hashes, PackedHashSet):
+                return self._known_hashes.base
+            keys = list(self._known_hashes)
+        return {key: key for key in keys if type(key) is str}
+
+    def vector_source_version(self) -> Tuple[int, ...]:
+        """标记构建期间的成员和文件变更，包括删除再恢复同一 ID 的情况。"""
+        with self._lock:
+            self._raise_if_cleanup_checkpoint_broken_unlocked()
+            self._flush_write_buffer_unlocked()
+            version = [self._known_hashes_revision, self._visibility_revision, self._bin_count]
+            for path in (self._ids_bin_path, self._bin_path):
+                try:
+                    info = path.stat()
+                except FileNotFoundError:
+                    version.extend((-1, -1, -1))
+                else:
+                    version.extend((info.st_ino, info.st_size, info.st_mtime_ns))
+            return tuple(version)
+
+    def vector_source_digest(self) -> str:
+        """为跨进程复用计算原始向量、行号和可见成员的摘要。调用方在前后核对版本。"""
+        digest = hashlib.sha256()
+        with ExitStack() as files:
+            with self._lock:
+                self._raise_if_cleanup_checkpoint_broken_unlocked()
+                self._flush_write_buffer_unlocked()
+                vector_bytes, id_bytes = self._vector_pair_sizes_unlocked()
+                keys = (
+                    self._known_hashes.ordered()
+                    if isinstance(self._known_hashes, PackedHashSet) else list(self._known_hashes)
+                )
+                deleted = list(self._deleted_ids)
+                header = (self.dimension, self._bin_count, vector_bytes, id_bytes, len(self._known_hashes), len(deleted))
+                digest.update(json.dumps(header).encode())
+                sources = []
+                if vector_bytes:
+                    sources = [files.enter_context(path.open("rb")) for path in (self._ids_bin_path, self._bin_path)]
+
+            if isinstance(keys, list):
+                keys.sort()
+            for key in keys:
+                encoded = key.encode("utf-8")
+                digest.update(len(encoded).to_bytes(8, "big"))
+                digest.update(encoded)
+            del keys
+            deleted.sort()
+            for int_id in deleted:
+                digest.update(int(int_id).to_bytes(8, "big", signed=True))
+            del deleted
+            for source in sources:
+                while chunk := source.read(1024 * 1024):
+                    digest.update(chunk)
+        return digest.hexdigest()
 
     def _expected_active_id_multiset_unlocked(self) -> Counter[int]:
         owners: Dict[int, str] = {}
@@ -1012,12 +1344,34 @@ class VectorStore:
 
     @staticmethod
     def _faiss_id_multiset(index: Any) -> Counter[int]:
-        raw_ids = faiss.vector_to_array(index.id_map)
+        raw_ids = index.labels if isinstance(index, WindowedSQ8) else faiss.vector_to_array(index.id_map)
         if len(raw_ids) != int(index.ntotal):
             raise RuntimeError("Faiss IndexIDMap2 的 id_map 长度与 ntotal 不一致")
         return Counter(int(raw_id) for raw_id in raw_ids)
 
     def _loaded_index_matches_metadata_unlocked(self) -> bool:
+        if isinstance(self._index, WindowedSQ8):
+            # 复用元数据校验时计算的哈希和排序，首个查询无需再处理百万条字符串。
+            owners = _SortedOwners(self._known_hashes)
+            expected = owners.sorted_ids
+            if len(owners) != len(self._known_hashes):
+                # 已删除的冲突 ID 不参与活跃集合校验。
+                known_ids = (self._generate_id(key) for key in self._known_hashes)
+                expected = np.fromiter((key for key in known_ids if key not in self._deleted_ids), dtype=np.int64)
+                expected.sort()
+                if np.any(expected[1:] == expected[:-1]):
+                    raise RuntimeError("向量元数据存在重复的 int64 ID")
+            elif self._deleted_ids:
+                expected = expected[np.fromiter(
+                    (key not in self._deleted_ids for key in expected), dtype=bool, count=len(expected),
+                )]
+            actual = self._index.labels.copy()
+            actual.sort()
+            if not np.array_equal(actual, expected):
+                return False
+            self._cached_map = owners
+            self._cached_map_revision = self._known_hashes_revision
+            return True
         if not isinstance(self._index, faiss.IndexIDMap2):
             return False
         return self._faiss_id_multiset(self._index) == self._expected_active_id_multiset_unlocked()
@@ -1226,8 +1580,8 @@ class VectorStore:
             },
         )
         try:
-            os.replace(tmp_bin, self._bin_path)
-            os.replace(tmp_ids, self._ids_bin_path)
+            replace_file(tmp_bin, self._bin_path)
+            replace_file(tmp_ids, self._ids_bin_path)
             if not self._vector_pair_matches(
                 self._bin_path,
                 self._ids_bin_path,
@@ -1405,7 +1759,7 @@ class VectorStore:
         vector_bytes: int,
         id_bytes: int,
         expected_embedding_fingerprint: Optional[Dict[str, Any]] = None,
-        v1_valid_hashes: Optional[Collection[str]] = None,
+        v1_valid_hashes: Optional[_V1ValidHashes] = None,
         v1_evidence_root: Optional[Path] = None,
     ) -> Dict[str, Any]:
         schema_version = meta.get("schema_version", 1)
@@ -1416,7 +1770,8 @@ class VectorStore:
                 vector_bytes=vector_bytes,
                 id_bytes=id_bytes,
                 expected_embedding_fingerprint=expected_embedding_fingerprint,
-                valid_hashes=v1_valid_hashes,
+                # 只有旧格式对账才需要扫描元数据表。V2 校验只依赖提交记录和文件对。
+                valid_hashes=v1_valid_hashes() if callable(v1_valid_hashes) else v1_valid_hashes,
                 evidence_root=v1_evidence_root,
             )
         if schema_version != 2 or isinstance(schema_version, bool):
@@ -1552,8 +1907,18 @@ class VectorStore:
 
             self._write_buffer_vecs.append(batch_vecs)
             self._write_buffer_ids.extend(processed_int_ids)
+            map_was_current = (
+                self._cached_map_revision == self._known_hashes_revision
+                and len(self._cached_map) == len(self._known_hashes)
+                and not (isinstance(self._cached_map, _SortedOwners) and self._cached_map.needs_merge)
+            )
             self._known_hashes.update(processed_str_ids)
-            self._invalidate_id_map()
+            self._invalidate_id_map(keep_for_append=map_was_current)
+            if map_was_current and len(set(processed_int_ids)) == len(processed_int_ids) and not any(
+                int_id in self._cached_map for int_id in processed_int_ids
+            ):
+                self._cached_map.update(zip(processed_int_ids, processed_str_ids, strict=True))
+                self._cached_map_revision = self._known_hashes_revision
 
             if len(self._write_buffer_ids) >= self.buffer_size:
                 self._flush_write_buffer_unlocked()
@@ -1565,7 +1930,11 @@ class VectorStore:
                 # 这里的 TRAIN_SIZE 取默认 10k，或者根据当前数据量动态判断
                 if len(self._reservoir_buffer) >= 10000:
                     logger.info("训练样本达到上限，开始训练...")
-                    self._train_and_replay_unlocked()
+                    # 本批写入已接收；自动训练失败时仍可通过 Flat 查询并在之后重试。
+                    try:
+                        self._train_and_replay_unlocked()
+                    except Exception:
+                        logger.exception("SQ8 自动训练失败，向量仍由 Flat 索引提供检索")
 
             self._total_added += len(batch_ids)
             return len(batch_ids)
@@ -1628,6 +1997,7 @@ class VectorStore:
             self._sync_append(self._ids_bin_path, ids_bytes)
 
             if self._is_trained and self._index.is_trained:
+                self._saved_index_stamp = None
                 self._index.add_with_ids(batch_vecs, batch_ids)
             else:
                 # 即使在 flush 时，如果未训练，也要同步到 fallback
@@ -1667,71 +2037,105 @@ class VectorStore:
         with self._lock:
             self._train_and_replay_unlocked()
 
-    def _train_and_replay_unlocked(self):
-        if not self._reservoir_buffer:
-            logger.warning("No training data available.")
-            return
-
-        train_data = np.array(self._reservoir_buffer, dtype=np.float32)
+    def _train_and_replay_unlocked(self, train_data: Optional[np.ndarray] = None) -> None:
+        if train_data is None:
+            if not self._reservoir_buffer:
+                logger.warning("No training data available.")
+                return
+            train_data = np.array(self._reservoir_buffer, dtype=np.float32)
         logger.info(f"Training Index with {len(train_data)} samples...")
 
-        try:
-            self._index.train(train_data)
-        except Exception as e:
-            logger.error(f"SQ8 Training failed: {e}. Staying in fallback mode.")
-            return
-
-        self._is_trained = True
-        self._reservoir_buffer = []
+        candidate = self._new_sq8_index()
+        candidate.train(train_data)
+        del train_data
 
         logger.info("Replaying data from disk to populate index...")
-        try:
-            replay_count = self._replay_vectors_to_index()
-            # 只有当 replay 成功且数据量一致时，才释放回退索引
-            if self._index.ntotal >= self._bin_count:
-                logger.info(f"Replay successful ({replay_count}/{self._bin_count}). Releasing fallback index.")
-                self._fallback_index.reset()
-            else:
-                logger.warning(
-                    f"Replay count mismatch: {self._index.ntotal} vs {self._bin_count}. Keeping fallback index."
-                )
-        except Exception as e:
-            logger.error(f"Replay failed: {e}. Keeping fallback index as backup.")
+        self._replay_vectors_to_index(candidate)
+        # 写缓冲仍按原顺序在下次 flush 时以 FP32 加入 SQ8，校验时一并计入尚未落盘的活跃 ID。
+        known_ids = (self._generate_id(key) for key in self._known_hashes)
+        expected = np.fromiter((key for key in known_ids if key not in self._deleted_ids), dtype=np.int64)
+        actual = candidate.labels.copy() if isinstance(candidate, WindowedSQ8) else faiss.vector_to_array(candidate.id_map)
+        if self._write_buffer_ids:
+            pending = (key for key in self._write_buffer_ids if key not in self._deleted_ids)
+            actual = np.concatenate((actual, np.fromiter(pending, dtype=np.int64)))
+        actual.sort()
+        expected.sort()
+        if not np.array_equal(actual, expected) or np.any(actual[1:] == actual[:-1]):
+            raise RuntimeError(
+                f"SQ8 回放的活跃 ID 与元数据不一致: indexed={len(actual)}, expected={len(expected)}"
+            )
 
-    def _replay_vectors_to_index(self) -> int:
-        """从 vectors.bin 读取并添加到 index"""
+        # 持锁发布完整索引；重新创建空 Flat，使旧索引占用的底层容量可以释放。
+        self._init_fallback_index()
+        self._index = candidate
+        self._saved_index_stamp = None
+        self._is_trained = True
+        self._reservoir_buffer.clear()
+        logger.info(f"SQ8 回放完成，已切换 {candidate.ntotal} 个活跃向量")
+
+    def _replay_vectors_to_index(self, index: "Union[faiss.IndexIDMap2, WindowedSQ8]") -> None:
+        """从持久化的 FP16 与 ID 文件回放所有未删除的向量。"""
         if not self._bin_path.exists() or not self._ids_bin_path.exists():
-            return 0
+            return
 
         vec_item_size = self.dimension * 2
         id_item_size = 8
-        chunk_size = 10000
+        # 含删除项时，布尔筛选最多再分配一份 FP32 矩阵和一份 ID 数组。
+        has_deletions = bool(self._deleted_ids)
+        bytes_per_row = self.dimension * (10 if has_deletions else 6) + (33 if has_deletions else 16)
+        chunk_size = min(10000, max(1, self.REPLAY_BUFFER_BYTES // bytes_per_row))
 
-        replay_count = 0
         with open(self._bin_path, "rb") as f_vec, open(self._ids_bin_path, "rb") as f_id:
             while True:
                 vec_data = f_vec.read(chunk_size * vec_item_size)
                 id_data = f_id.read(chunk_size * id_item_size)
 
+                if len(vec_data) * id_item_size != len(id_data) * vec_item_size:
+                    raise RuntimeError("回放时向量与 ID 文件的行数不一致")
                 if not vec_data:
                     break
 
-                batch_fp16 = np.frombuffer(vec_data, dtype=np.float16).reshape(-1, self.dimension)
-                batch_fp32 = batch_fp16.astype(np.float32)
+                batch_fp32 = np.frombuffer(vec_data, dtype=np.float16).reshape(-1, self.dimension).astype(np.float32)
                 faiss.normalize_L2(batch_fp32)
 
                 batch_ids = np.frombuffer(id_data, dtype=">i8").astype(np.int64)
 
-                valid_mask = [id_ not in self._deleted_ids for id_ in batch_ids]
-                if not all(valid_mask):
-                    batch_fp32 = batch_fp32[valid_mask]
-                    batch_ids = batch_ids[valid_mask]
+                if has_deletions:
+                    valid_mask = np.fromiter(
+                        (id_ not in self._deleted_ids for id_ in batch_ids), dtype=np.bool_, count=len(batch_ids)
+                    )
+                    if not valid_mask.all():
+                        batch_fp32 = batch_fp32[valid_mask]
+                        batch_ids = batch_ids[valid_mask]
+                    del valid_mask
 
                 if len(batch_ids) > 0:
-                    self._index.add_with_ids(batch_fp32, batch_ids)
-                    replay_count += len(batch_ids)
+                    index.add_with_ids(batch_fp32, batch_ids)
+                del vec_data, id_data, batch_fp32, batch_ids
 
-        return replay_count
+    def has_search_pressure(self, now: float, window: float) -> bool:
+        with self._search_pressure_lock:
+            return self._slow_searches > 0 or now - self._last_slow_search_at < window
+
+    @contextmanager
+    def _search_lock(self) -> Iterator[None]:
+        if self._lock.acquire(timeout=0.05):
+            try:
+                yield
+            finally:
+                self._lock.release()
+            return
+
+        # 等锁超过 50 ms 时立即通知调度器，长时间写盘期间也能观测到尚未返回的检索。
+        with self._search_pressure_lock:
+            self._slow_searches += 1
+        try:
+            with self._lock:
+                yield
+        finally:
+            with self._search_pressure_lock:
+                self._slow_searches -= 1
+                self._last_slow_search_at = time.monotonic()
 
     def search(
         self,
@@ -1753,53 +2157,87 @@ class VectorStore:
 
         if got_dim != self.dimension:
             raise ValueError(f"query embedding dimension mismatch: expected={self.dimension} got={got_dim}")
+        return self._search_rows(query_local, k, filter_deleted, allowed_ids)[0]
+
+    def search_batch(
+        self, queries: np.ndarray, k: int = 10, filter_deleted: bool = True,
+        allowed_ids: Optional[Collection[str]] = None,
+    ) -> List[SearchResult]:
+        """同一检索范围的多条消息共享一次分块读取，逐行保留原有排名规则。"""
+        matrix = np.array(queries, dtype=np.float32, order="C", copy=True)
+        if matrix.ndim != 2 or matrix.shape[1] != self.dimension:
+            raise ValueError(f"query embeddings must have shape (N, {self.dimension}), got {matrix.shape}")
+        return self._search_rows(matrix, k, filter_deleted, allowed_ids)
+
+    def _search_rows(
+        self, query_local: np.ndarray, k: int, filter_deleted: bool, allowed_ids: Optional[Collection[str]],
+    ) -> List[SearchResult]:
         if not np.all(np.isfinite(query_local)):
             raise ValueError("query embedding contains non-finite values")
 
         allowed = None if allowed_ids is None else {str(value) for value in allowed_ids}
-        if allowed is not None and not allowed:
-            return [], []
+        output: List[SearchResult] = [([], []) for _ in query_local]
+        if not len(query_local) or (allowed is not None and not allowed):
+            return output
 
         faiss.normalize_L2(query_local)
 
         # 查询路径仅负责检索，不在此触发训练/回放。
         # 训练/回放前置到 warmup_index()，并由插件启动阶段触发。
         # Faiss 索引在并发 search 下可能出现阻塞，这里串行化检索调用保证稳定性。
-        with self._lock:
+        with self._search_lock():
             self._raise_if_cleanup_checkpoint_broken_unlocked()
             self._flush_write_buffer_unlocked()
-            search_index = self._index if (self._is_trained and self._index.ntotal > 0) else self._fallback_index
-            if search_index.ntotal == 0:
+            index = self._index if (self._is_trained and self._index.ntotal > 0) else self._fallback_index
+            if index.ntotal == 0:
                 logger.warning("Indices are empty. No data to search.")
-                return [], []
+                return output
+            owners = self._int_to_str_map
+            deleted: Collection[int] = self._deleted_ids if filter_deleted else ()
             requested_k = max(1, int(k))
-            search_k = min(int(search_index.ntotal), max(requested_k * 2, requested_k))
-            results: List[Tuple[str, float]] = []
-            while True:
-                dists, ids = search_index.search(query_local, search_k)
-                results = []
-                for id_val, score in zip(ids[0], dists[0], strict=True):
-                    if id_val == -1:
-                        continue
-                    if filter_deleted and id_val in self._deleted_ids:
-                        continue
-                    str_id = self._int_to_str_map.get(id_val)
-                    if str_id is None or (allowed is not None and str_id not in allowed):
-                        continue
-                    results.append((str_id, float(score)))
-                if len(results) >= requested_k or search_k >= int(search_index.ntotal):
-                    break
-                search_k = min(
-                    int(search_index.ntotal),
-                    max(search_k * 2, requested_k),
-                )
-        results.sort(key=lambda x: x[1], reverse=True)
-        results = results[:requested_k]
+            # 同批查询只扫描一次编码。分块索引内部限制单次排序规模，这里限制结果堆和查询副本。
+            batch_size = 1
+            if isinstance(index, WindowedSQ8):
+                batch_size = max(1, min(256, 65536 // requested_k, 2 * 1024**2 // (self.dimension * 4)))
+            pending: List[int] = []
+            for start in range(0, len(query_local), batch_size):
+                queries = query_local[start:start + batch_size]
+                if allowed is None or len(owners) != len(self._known_hashes):
+                    pending.extend(range(start, start + len(queries)))
+                    continue
+                scoped = _search_narrow_scope(index, queries, k, allowed, owners, deleted)
+                for row, hits in enumerate(scoped, start):
+                    if hits is None:
+                        pending.append(row)
+                    else:
+                        output[row] = hits
 
-        if not results:
-            return [], []
-
-        return [r[0] for r in results], [r[1] for r in results]
+            # 同分和大范围查询遵循原来的翻倍扩展规则，已满足数量的消息不参与下一轮。
+            search_k = min(int(index.ntotal), requested_k * 2)
+            while pending:
+                group_size = min(batch_size, max(1, 65536 // search_k))
+                incomplete: List[int] = []
+                for start in range(0, len(pending), group_size):
+                    rows = pending[start:start + group_size]
+                    queries = query_local if len(rows) == len(query_local) else query_local[rows]
+                    dists, ids = index.search(queries, search_k)
+                    for row, row_ids, scores in zip(rows, ids, dists, strict=True):
+                        results: List[Tuple[str, float]] = []
+                        for id_val, score in zip(row_ids, scores, strict=True):
+                            if id_val == -1 or id_val in deleted:
+                                continue
+                            str_id = owners.get(id_val)
+                            if str_id is not None and (allowed is None or str_id in allowed):
+                                results.append((str_id, float(score)))
+                        if len(results) < requested_k and search_k < index.ntotal:
+                            incomplete.append(row)
+                            continue
+                        results.sort(key=lambda x: x[1], reverse=True)
+                        best = results[:requested_k]
+                        output[row] = [r[0] for r in best], [r[1] for r in best]
+                pending = incomplete
+                search_k = min(int(index.ntotal), search_k * 2)
+        return output
 
     def get_vectors(self, ids: Sequence[str]) -> Dict[str, np.ndarray]:
         """按字符串 ID 读取已持久化向量，用于无 embedding 的池间迁移。"""
@@ -1816,66 +2254,176 @@ class VectorStore:
         """按字符串 ID 分批读取持久化向量，避免迁移时把全部向量集中留在内存。"""
         with self._lock:
             self._raise_if_cleanup_checkpoint_broken_unlocked()
-        requested_ids = [str(item or "").strip() for item in ids if str(item or "").strip()]
-        if not requested_ids:
+        keys = dict.fromkeys(key for raw_id in ids if (key := str(raw_id or "").strip()))
+        if not keys:
             return
-
         safe_batch_size = max(1, int(batch_size or 1024))
-        unique_ids = list(dict.fromkeys(requested_ids))
-        with self._lock:
-            self._raise_if_cleanup_checkpoint_broken_unlocked()
-            self._flush_write_buffer_unlocked()
-            known_hashes = set(self._known_hashes)
-            deleted_ids = set(self._deleted_ids)
-            bin_path = self._bin_path
-            ids_bin_path = self._ids_bin_path
-            dimension = int(self.dimension)
-
-        int_to_str: Dict[int, str] = {}
-        for str_id in unique_ids:
-            if str_id not in known_hashes:
-                continue
-            int_id = self._generate_id(str_id)
-            if int_id in deleted_ids:
-                continue
-            int_to_str[int_id] = str_id
-
-        if not int_to_str or not bin_path.exists() or not ids_bin_path.exists():
-            return
-
         result: Dict[str, np.ndarray] = {}
-        vec_item_size = dimension * 2
-        id_item_size = 8
-        chunk_size = 10000
-
-        with open(bin_path, "rb") as f_vec, open(ids_bin_path, "rb") as f_id:
-            while True:
-                vec_data = f_vec.read(chunk_size * vec_item_size)
-                id_data = f_id.read(chunk_size * id_item_size)
-                if not vec_data:
-                    break
-
-                batch_fp16 = np.frombuffer(vec_data, dtype=np.float16).reshape(-1, dimension)
-                batch_fp32 = batch_fp16.astype(np.float32)
-                faiss.normalize_L2(batch_fp32)
-                batch_ids = np.frombuffer(id_data, dtype=">i8").astype(np.int64)
-
-                for index, int_id in enumerate(batch_ids):
-                    int_key = int(int_id)
-                    key = int_to_str.pop(int_key, None)
-                    if key is None or int_key in deleted_ids:
-                        continue
-                    result[key] = np.array(batch_fp32[index], dtype=np.float32, copy=True)
-                    if len(result) >= safe_batch_size:
+        with self._open_vector_selection(keys) as selection:
+            del keys
+            if selection is None:
+                return
+            vectors, dimension, _, blocks = selection
+            for start, matches in blocks:
+                for key, vector in self._read_matched_vectors(vectors, start, matches, dimension):
+                    result[key] = vector
+                    if len(result) == safe_batch_size:
                         yield result
                         result = {}
-                    if not int_to_str:
-                        break
-                if not int_to_str:
-                    break
-
         if result:
             yield result
+
+    @contextmanager
+    def _pin_vector_reader(self, path: Path, limit: int) -> Iterator[BinaryIO]:
+        """由调用者持锁注册读取范围，关闭文件前解除保护。"""
+        reader = open(path, "rb", opener=open_shared_reader)
+        self._pinned_readers[reader] = limit
+        try:
+            yield reader
+        finally:
+            with self._lock:
+                del self._pinned_readers[reader]
+                reader.close()
+
+    @contextmanager
+    def _open_vector_selection(
+        self, keys: Collection[str], *, replay: bool = False,
+    ) -> Iterator[Optional[Tuple[BinaryIO, int, int, _VectorBlocks]]]:
+        """在锁内固定文件对、行数和可见 ID，扫描与归一化在锁外进行。"""
+        with ExitStack() as files:
+            with self._lock:
+                self._raise_if_cleanup_checkpoint_broken_unlocked()
+                self._flush_write_buffer_unlocked()
+                requested: Dict[int, str] = {}
+                select = None
+                if (
+                    replay and len(keys) >= max(4096, len(self._known_hashes) // 8)
+                    and isinstance(self._known_hashes, PackedHashSet)
+                ):
+                    owners = self._int_to_str_map
+                    if isinstance(owners, _SortedOwners) and len(owners) == len(self._known_hashes):
+                        select = owners.snapshot_selector(self._deleted_ids)
+                if select is None:
+                    for key in keys:
+                        if key in self._known_hashes:
+                            int_id = self._generate_id(key)
+                            if int_id not in self._deleted_ids:
+                                requested[int_id] = key
+                del keys
+                count, dimension = self._bin_count, self.dimension
+                available = (
+                    (select is not None or bool(requested)) and self._bin_path.exists() and self._ids_bin_path.exists()
+                )
+                if available and replay:
+                    vectors = files.enter_context(self._pin_vector_reader(self._bin_path, count * dimension * 2))
+                    disk_ids = files.enter_context(self._pin_vector_reader(self._ids_bin_path, count * 8))
+                elif available:
+                    vectors = files.enter_context(self._bin_path.open("rb"))
+                    disk_ids = files.enter_context(self._ids_bin_path.open("rb"))
+            if not available:
+                yield None
+                return
+
+            def blocks() -> _VectorBlocks:
+                for start in range(0, count, _VECTOR_ID_BLOCK):
+                    rows = min(_VECTOR_ID_BLOCK, count - start)
+                    block_ids = np.fromfile(disk_ids, dtype=">i8", count=rows)
+                    if block_ids.size != rows:
+                        raise RuntimeError("向量 ID 文件长度与已提交的行数不符")
+                    if select is not None:
+                        matches = select(block_ids)
+                    else:
+                        matches = []
+                        for position, int_id in enumerate(block_ids):
+                            key = requested.pop(int(int_id), None)
+                            if key is not None:
+                                matches.append((position, key))
+                    if matches:
+                        yield start, matches
+                    if select is None and not requested:
+                        break
+                requested.clear()
+
+            yield vectors, dimension, count, blocks()
+
+    @contextmanager
+    def open_vector_replay(
+        self, positions: Mapping[str, int],
+    ) -> Iterator[Optional[Callable[[np.ndarray], None]]]:
+        """固定本次构建的物理行到段落行映射。追加和压缩替换文件均不改变已打开的旧行。"""
+        with self._open_vector_selection(positions, replay=True) as selection:
+            if selection is None:
+                yield None
+                return
+            vectors, dimension, count, blocks = selection
+            disk_rows = np.full(count, -1, dtype=np.int32 if len(positions) <= 2**31 else np.int64)
+            missing = np.ones(len(positions), dtype=bool)
+            for start, matches in blocks:
+                for offset, key in matches:
+                    # 大库回读按磁盘行反查，缺少段落记录的孤立向量不进入求解矩阵。
+                    row = positions.get(key)
+                    if row is None:
+                        continue
+                    disk_rows[start + offset] = row
+                    missing[row] = False
+            if missing.all():
+                yield None
+                return
+
+            def restore(out: np.ndarray) -> None:
+                if out.shape != (len(positions), dimension) or out.dtype != np.float32:
+                    raise ValueError("向量回读缓冲区形状或类型不匹配")
+                out[missing] = 0
+                for start in range(0, count, _VECTOR_ID_BLOCK):
+                    rows = disk_rows[start:start + _VECTOR_ID_BLOCK]
+                    selected = [(int(i), int(rows[i])) for i in np.flatnonzero(rows >= 0)]
+                    if selected:
+                        for idx, vector in self._read_matched_vectors(vectors, start, selected, dimension):
+                            out[idx] = vector
+
+            yield restore
+
+    def _read_matched_vectors(
+        self, vectors: BinaryIO, start: int, matches: List[Tuple[int, _RowKey]], dimension: int,
+    ) -> Iterator[Tuple[_RowKey, np.ndarray]]:
+        """稀疏命中只读目标行，密集范围分块顺序读，保持相同的磁盘访问顺序。"""
+        row_bytes = dimension * np.dtype(np.float16).itemsize
+        # FP16 读块、筛出的 FP16 行和 FP32 归一化数组，每维分别按 2、2、4 字节预算。
+        read_rows = max(1, self.REPLAY_BUFFER_BYTES // (dimension * 8))
+        first, last = matches[0][0], matches[-1][0]
+        dense = last - first + 1 <= 4 * len(matches)
+        if dense:
+            vectors.seek((start + first) * row_bytes)
+            starts = range(first, last + 1, read_rows)
+        else:
+            # 稀疏读取按命中数分组，远隔的行也能在同一缓冲区中归一化。
+            starts = range(0, len(matches), read_rows)
+        cursor = 0
+        for left in starts:
+            if dense:
+                right = min(left + read_rows, last + 1)
+                stop = bisect_left(matches, right, lo=cursor, key=itemgetter(0))
+                matched = matches[cursor:stop]
+                cursor = stop
+                count = right - left
+                block = np.frombuffer(vectors.read(count * row_bytes), dtype=np.float16).reshape(count, dimension)
+                if not matched:
+                    del block
+                    continue
+                selected = block if len(block) == len(matched) else block[[pos - left for pos, _ in matched]]
+                del block
+            else:
+                matched = matches[left:left + read_rows]
+                selected = np.empty((len(matched), dimension), dtype=np.float16)
+                for row, (pos, _) in enumerate(matched):
+                    vectors.seek((start + pos) * row_bytes)
+                    selected[row] = np.frombuffer(vectors.read(row_bytes), dtype=np.float16).reshape(dimension)
+            normalized = selected.astype(np.float32)
+            del selected
+            faiss.normalize_L2(normalized)
+            for i, (_, key) in enumerate(matched):
+                yield key, normalized[i].copy()
+            del normalized
 
     def _get_vectors_chunk(self, requested_ids: Sequence[str]) -> Dict[str, np.ndarray]:
         """读取一批向量，调用方负责控制 batch 大小。"""
@@ -1948,16 +2496,17 @@ class VectorStore:
                 else:
                     self._bin_count = 0
 
+                min_train = max(1, int(self.min_train_threshold))
+                needs_train = bool(force_train) and self._bin_count >= min_train and not self._is_trained
                 needs_fallback_bootstrap = (
                     self._bin_count > 0
                     and self._fallback_index.ntotal == 0
                     and (not self._is_trained or self._index.ntotal == 0)
+                    and not (needs_train and self.index_cache_bytes)
                 )
                 if needs_fallback_bootstrap:
                     self._bootstrap_fallback_from_disk()
 
-                min_train = max(1, int(getattr(self, "min_train_threshold", self.DEFAULT_MIN_TRAIN)))
-                needs_train = bool(force_train) and self._bin_count >= min_train and not self._is_trained
                 if needs_train:
                     self._force_train_small_data()
 
@@ -2009,26 +2558,9 @@ class VectorStore:
             return
 
         logger.info("Replaying all disk vectors to fallback index...")
-        vec_item_size = self.dimension * 2
-        id_item_size = 8
-        chunk_size = 10000
-
-        with open(self._bin_path, "rb") as f_vec, open(self._ids_bin_path, "rb") as f_id:
-            while True:
-                vec_data = f_vec.read(chunk_size * vec_item_size)
-                id_data = f_id.read(chunk_size * id_item_size)
-                if not vec_data:
-                    break
-
-                batch_fp16 = np.frombuffer(vec_data, dtype=np.float16).reshape(-1, self.dimension)
-                batch_fp32 = batch_fp16.astype(np.float32)
-                faiss.normalize_L2(batch_fp32)
-                batch_ids = np.frombuffer(id_data, dtype=">i8").astype(np.int64)
-
-                valid_mask = [id_ not in self._deleted_ids for id_ in batch_ids]
-                if any(valid_mask):
-                    self._fallback_index.add_with_ids(batch_fp32[valid_mask], batch_ids[valid_mask])
-
+        candidate = faiss.IndexIDMap2(faiss.IndexFlatIP(self.dimension))
+        self._replay_vectors_to_index(candidate)
+        self._fallback_index = candidate
         logger.info(f"Fallback index self-bootstrapped with {self._fallback_index.ntotal} items.")
 
     def _force_train_small_data(self):
@@ -2037,26 +2569,12 @@ class VectorStore:
 
     def _force_train_small_data_unlocked(self):
         logger.info("Forcing training on small dataset...")
-        self._reservoir_buffer = []
-
-        chunk_size = 10000
-        vec_item_size = self.dimension * 2
-
-        with open(self._bin_path, "rb") as f:
-            while len(self._reservoir_buffer) < self.TRAIN_SIZE:
-                data = f.read(chunk_size * vec_item_size)
-                if not data:
-                    break
-                fp16 = np.frombuffer(data, dtype=np.float16).reshape(-1, self.dimension)
-                fp32 = fp16.astype(np.float32)
-                faiss.normalize_L2(fp32)
-
-                for vec in fp32:
-                    self._reservoir_buffer.append(vec)
-                    if len(self._reservoir_buffer) >= self.TRAIN_SIZE:
-                        break
-
-        self._train_and_replay_unlocked()
+        with self._bin_path.open("rb") as vector_file:
+            samples = np.fromfile(vector_file, dtype=np.float16, count=self.TRAIN_SIZE * self.dimension)
+        if samples.size:
+            train_data = samples.reshape(-1, self.dimension).astype(np.float32)
+            faiss.normalize_L2(train_data)
+            self._train_and_replay_unlocked(train_data)
 
     def _ensure_id_offsets_unlocked(self) -> None:
         """建立磁盘 ID 到行号的唯一映射，供恢复任务随机读取。"""
@@ -2073,6 +2591,10 @@ class VectorStore:
         if self._id_offsets_count == count:
             return
         raw_ids = np.fromfile(self._ids_bin_path, dtype=">i8")
+        if len(raw_ids) >= 4096:
+            self._id_offsets = _DiskIdOffsets.build(raw_ids)
+            self._id_offsets_count = len(raw_ids)
+            return
         id_offsets: Dict[int, int] = {}
         for offset, raw_int_id in enumerate(raw_ids):
             int_id = int(raw_int_id)
@@ -2141,6 +2663,7 @@ class VectorStore:
             faiss.normalize_L2(restored_vectors)
             restored_ids_array = np.asarray(restored_int_ids, dtype=np.int64)
 
+            self._saved_index_stamp = None
             # 删除可能残留的索引项后再写回，保证每个 int64 ID 只有一个活动条目。
             if self._index.ntotal > 0:
                 self._index.remove_ids(restored_ids_array)
@@ -2160,6 +2683,7 @@ class VectorStore:
                 raise
 
             self._deleted_ids.difference_update(restored_int_ids)
+            self._visibility_revision += 1
             return len(restored_int_ids)
 
     def is_tombstoned(self, hash_value: str) -> bool:
@@ -2325,19 +2849,20 @@ class VectorStore:
     def delete(self, ids: List[str]) -> int:
         with self._lock:
             self._raise_if_cleanup_checkpoint_broken_unlocked()
-            count = 0
-            for str_id in ids:
-                if str_id not in self._known_hashes:
-                    continue
-                int_id = self._generate_id(str_id)
-                if int_id not in self._deleted_ids:
-                    self._deleted_ids.add(int_id)
-                    if self._index.is_trained:
-                        self._index.remove_ids(np.array([int_id], dtype=np.int64))
-                    # 同步从 fallback 移除
-                    if self._fallback_index.ntotal > 0:
-                        self._fallback_index.remove_ids(np.array([int_id], dtype=np.int64))
-                    count += 1
+            # 一批删除只遍历一次索引，保留其他行的物理顺序。
+            removed = {self._generate_id(key) for key in ids if key in self._known_hashes}
+            removed.difference_update(self._deleted_ids)
+            count = len(removed)
+            if removed:
+                batch = np.fromiter(removed, dtype=np.int64, count=count)
+                if self._index.is_trained:
+                    self._saved_index_stamp = None
+                    self._index.remove_ids(batch)
+                # 同步从 fallback 移除
+                if self._fallback_index.ntotal > 0:
+                    self._fallback_index.remove_ids(batch)
+                self._deleted_ids.update(removed)
+                self._visibility_revision += 1
             self._total_deleted += count
 
             # 检查是否需要执行垃圾回收
@@ -2422,51 +2947,88 @@ class VectorStore:
         self._ids_backup_path.unlink(missing_ok=True)
         self._copy_and_sync(self._bin_path, self._bin_backup_path)
         self._copy_and_sync(self._ids_bin_path, self._ids_backup_path)
-        _write_json_object(
-            self._compaction_journal_path,
-            {
-                "version": 2,
-                "transaction_id": uuid.uuid4().hex,
-                "dimension": self.dimension,
-                "base_vector_bytes": base_vector_bytes,
-                "base_id_bytes": base_id_bytes,
-                "target_vector_bytes": tmp_bin.stat().st_size,
-                "target_id_bytes": tmp_ids.stat().st_size,
-            },
-        )
-        os.replace(tmp_bin, self._bin_path)
-        os.replace(tmp_ids, self._ids_bin_path)
-        if not self._vector_pair_matches(self._bin_path, self._ids_bin_path, expected_count=new_count):
-            self._recover_interrupted_compaction_unlocked()
-            raise RuntimeError("向量压缩文件切换失败，已恢复原始文件")
+        journal = {
+            "version": 2,
+            "transaction_id": uuid.uuid4().hex,
+            "dimension": self.dimension,
+            "base_vector_bytes": base_vector_bytes,
+            "base_id_bytes": base_id_bytes,
+            "target_vector_bytes": tmp_bin.stat().st_size,
+            "target_id_bytes": tmp_ids.stat().st_size,
+        }
+        _write_json_object(self._compaction_journal_path, journal)
+        try:
+            replace_file(tmp_bin, self._bin_path)
+            replace_file(tmp_ids, self._ids_bin_path)
+            if not self._vector_pair_matches(self._bin_path, self._ids_bin_path, expected_count=new_count):
+                raise RuntimeError("向量压缩文件切换失败")
+            # 删除后的分布可能变化。新索引校验完成前保留原查询索引与成员状态。
+            if new_count:
+                self._force_train_small_data_unlocked()
+            else:
+                self._init_index()
+                self._init_fallback_index()
+                self._reservoir_buffer.clear()
+        except Exception:
+            self._restore_compaction_backup_unlocked(journal)
+            self._finalize_compaction_transaction_unlocked()
+            raise
 
         self._bin_count = new_count
         self._invalidate_id_offsets()
-
-        # 关闭当前索引
-        self._index.reset()
-        if self._fallback_index:
-            self._fallback_index.reset()  # 同时清空回退索引
-        self._is_trained = False
 
         # 已删除哈希必须同时移出成员集合，之后才能重新写入同名向量。
         deleted_hashes = {
             hash_value for hash_value in self._known_hashes if self._generate_id(hash_value) in self._deleted_ids
         }
-        self._known_hashes.difference_update(deleted_hashes)
+        if isinstance(self._known_hashes, PackedHashSet):
+            self._known_hashes = self._known_hashes.merged(deleted_hashes)
+        else:
+            self._known_hashes.difference_update(deleted_hashes)
         self._deleted_ids.clear()
         if deleted_hashes:
             self._invalidate_id_map()
 
-        # 3. 重新加载并训练索引
-        # 删除后的数据分布可能明显变化，因此必须重新训练。
-        self._init_index()
-        self._init_fallback_index()  # 同时重新初始化回退索引
-        self._force_train_small_data()  # 基于新的压缩文件训练并回放数据
         # 压缩会同时改变成对文件、成员集和 tombstone，结束前提交同一版元数据。
         self.save()
 
         logger.info("Compaction Complete.")
+
+    def _save_trained_index(self, path: Path) -> None:
+        """索引内容或目标文件变化时发布快照，元数据仍由 save 单独提交。"""
+        if self._saved_index_stamp is not None and path.is_file():
+            stat = path.stat()
+            if self._saved_index_stamp == (stat.st_ino, stat.st_size, stat.st_mtime_ns):
+                return
+        if isinstance(self._index, WindowedSQ8):
+            self._index.save(path)
+        else:
+            with atomic_save_path(path) as temporary:
+                faiss.write_index(self._index, temporary)
+        stat = path.stat()
+        self._saved_index_stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+    def _remember_fingerprint(self, path: Path, meta: Dict[str, Any]) -> None:
+        """记录已读取的元数据版本，避免仅为继承模型指纹再次解析全部 ID。"""
+        stat = path.stat()
+        self._fingerprint_stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        fingerprint = meta.get("embedding_fingerprint")
+        self._saved_fingerprint = deepcopy(fingerprint) if isinstance(fingerprint, dict) and fingerprint else None
+
+    def _previous_fingerprint(self, path: Path) -> Optional[Dict[str, Any]]:
+        if self.index_cache_bytes and self._fingerprint_stamp is not None:
+            stat = path.stat()
+            if self._fingerprint_stamp == (stat.st_ino, stat.st_size, stat.st_mtime_ns):
+                return self._saved_fingerprint
+        try:
+            previous_meta = _read_json_object(path)
+        except MemoryError:
+            raise
+        except Exception as exc:
+            logger.warning(f"读取旧向量元数据失败，跳过 embedding 指纹继承: {exc}")
+            return None
+        fingerprint = previous_meta.get("embedding_fingerprint")
+        return dict(fingerprint) if isinstance(fingerprint, dict) and fingerprint else None
 
     def save(
         self,
@@ -2511,15 +3073,7 @@ class VectorStore:
             previous_embedding_fingerprint: Optional[Dict[str, Any]] = None
             meta_path = data_dir / "vectors_metadata.json"
             if embedding_fingerprint is None and meta_path.exists():
-                try:
-                    previous_meta = _read_json_object(meta_path)
-                except Exception as exc:
-                    logger.warning(f"读取旧向量元数据失败，跳过 embedding 指纹继承: {exc}")
-                else:
-                    if isinstance(previous_meta, dict):
-                        previous_raw = previous_meta.get("embedding_fingerprint")
-                        if isinstance(previous_raw, dict) and previous_raw:
-                            previous_embedding_fingerprint = dict(previous_raw)
+                previous_embedding_fingerprint = self._previous_fingerprint(meta_path)
 
             meta = {
                 "dimension": self.dimension,
@@ -2527,7 +3081,9 @@ class VectorStore:
                 "is_trained": self._is_trained,
                 "vector_norm": self._vector_norm,
                 "deleted_ids": list(self._deleted_ids),
-                "known_hashes": list(self._known_hashes),
+                "known_hashes": (
+                    self._known_hashes if isinstance(self._known_hashes, PackedHashSet) else list(self._known_hashes)
+                ),
                 "schema_version": 2,
                 "binary_commit": {
                     "transaction_id": binary_transaction_id,
@@ -2543,6 +3099,8 @@ class VectorStore:
                 meta["embedding_fingerprint"] = previous_embedding_fingerprint
 
             _write_json_object(meta_path, meta)
+            if self.index_cache_bytes:
+                self._remember_fingerprint(meta_path, meta)
             if append_journal is not None:
                 self._finalize_append_commit_unlocked()
             if compaction_journal is not None:
@@ -2594,7 +3152,7 @@ class VectorStore:
         data_dir: Optional[Union[str, Path]] = None,
         *,
         expected_embedding_fingerprint: Optional[Dict[str, Any]] = None,
-        v1_valid_hashes: Optional[Collection[str]] = None,
+        v1_valid_hashes: Optional[_V1ValidHashes] = None,
         v1_evidence_root: Optional[Path] = None,
     ) -> None:
         with self._lock:
@@ -2604,10 +3162,12 @@ class VectorStore:
             data_dir = Path(data_dir)
             if self.data_dir is None or data_dir.resolve() != self.data_dir.resolve():
                 raise ValueError("VectorStore 只能从初始化时绑定的 data_dir 加载")
+            self._saved_index_stamp = None
             self._recover_interrupted_append_unlocked()
             self._recover_interrupted_compaction_unlocked()
             meta_path = data_dir / "vectors_metadata.json"
-            preloaded_meta = _read_json_object(meta_path) if meta_path.exists() else None
+            read_metadata = read_vector_metadata if self.index_cache_bytes else _read_json_object
+            preloaded_meta = read_metadata(meta_path) if meta_path.exists() else None
             if preloaded_meta is not None:
                 stored_dimension = preloaded_meta.get("dimension", self.dimension)
                 if stored_dimension != self.dimension or isinstance(stored_dimension, bool):
@@ -2663,7 +3223,12 @@ class VectorStore:
             self._is_trained = meta.get("is_trained", False)
             self._vector_norm = "l2"
             self._deleted_ids = set(meta.get("deleted_ids", []))
-            self._known_hashes = set(meta.get("known_hashes", []))
+            if self.index_cache_bytes:
+                self._remember_fingerprint(meta_path, meta)
+                self._known_hashes = PackedHashSet.build(meta.get("known_hashes", []))
+            else:
+                self._known_hashes = set(meta.get("known_hashes", []))
+            del preloaded_meta
             self._invalidate_id_map()
             self._invalidate_id_offsets()
 
@@ -2680,11 +3245,15 @@ class VectorStore:
                 reason = "索引 SHA-256 校验失败"
             else:
                 try:
-                    self._index = faiss.read_index(str(idx_path))
+                    self._index = self._read_trained_index(idx_path)
+                except (WindowedIndexUnsupported, MemoryError):
+                    raise
                 except RuntimeError as exc:
                     reason = f"FAISS 加载失败: {exc}"
                 else:
                     if self._loaded_index_matches_metadata_unlocked():
+                        if isinstance(self._index, WindowedSQ8):
+                            self._saved_index_stamp = self._index.snapshot_stamp
                         return
                     reason = "索引 ID 与元数据不一致"
 
@@ -2698,10 +3267,8 @@ class VectorStore:
             _write_json_object(meta_path, meta)
 
     def _write_index_with_digest(self, path: Path) -> str:
-        with atomic_save_path(path) as tmp:
-            faiss.write_index(self._index, tmp)
-            digest = self._file_sha256(Path(tmp))
-        return digest
+        self._save_trained_index(path)
+        return self._file_sha256(path)
 
     def _migrate_from_npy(self, npy_path, idx_path, data_dir):
         with self._lock:
@@ -2765,6 +3332,7 @@ class VectorStore:
             # 作为一次压缩结果提交；只有提交完成后才能移除空 metadata。
             self._write_buffer_vecs.clear()
             self._write_buffer_ids.clear()
+            self._saved_index_stamp = None
             self._recover_interrupted_append_unlocked()
             self._recover_interrupted_compaction_unlocked()
             vector_bytes, id_bytes, stored_dimension = self._clear_pair_state_unlocked()
@@ -2796,8 +3364,8 @@ class VectorStore:
                     },
                 )
                 try:
-                    os.replace(tmp_bin, self._bin_path)
-                    os.replace(tmp_ids, self._ids_bin_path)
+                    replace_file(tmp_bin, self._bin_path)
+                    replace_file(tmp_ids, self._ids_bin_path)
                     if not self._vector_pair_matches(self._bin_path, self._ids_bin_path, expected_count=0):
                         raise RuntimeError("向量清空后的成对文件不一致")
 
