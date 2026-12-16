@@ -206,6 +206,15 @@ class ModelConfig(ConfigBase):
         if len(model_names) != len(set(model_names)):
             raise ValueError(t("config.model_name_duplicate"))
 
+        for model in self.models:
+            if model.api_provider and model.api_provider not in provider_names:
+                raise ValueError(f"模型 {model.name} 引用了未定义的 API 服务商 {model.api_provider}")
+        tasks = self.model_task_config
+        for task, config in (("embedding", tasks.embedding), ("image_embedding", tasks.image_embedding)):
+            for name in config.model_list:
+                if name not in model_names:
+                    raise ValueError(f"{task} 引用了未定义的模型 {name}")
+
         return super().model_post_init(context)
 
 
