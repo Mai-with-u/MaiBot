@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef } from 'react'
 
 import type { PluginLoadProgress } from '@/lib/plugin-api/types'
 import {
+  matchesProgressFilter,
   pluginProgressClient,
   type PluginProgressSubscribeOptions,
 } from '@/lib/plugin-progress-client'
@@ -18,34 +19,33 @@ export function usePluginProgress(
   options: UsePluginProgressOptions = {}
 ): void {
   const { pluginId, operations, onError } = options
-  const operationsKey = operations ? operations.join(',') : ''
   const onProgressRef = useRef(onProgress)
   const onErrorRef = useRef(onError)
+  const filterRef = useRef<PluginProgressSubscribeOptions>({ pluginId, operations })
 
   useLayoutEffect(() => {
     onProgressRef.current = onProgress
     onErrorRef.current = onError
+    filterRef.current = { pluginId, operations }
   })
 
   useEffect(() => {
     let disposed = false
     let unsubscribe: (() => Promise<void>) | null = null
-    const filterOptions: PluginProgressSubscribeOptions | undefined =
-      pluginId !== undefined || operations !== undefined
-        ? {
-            ...(pluginId !== undefined ? { pluginId } : {}),
-            ...(operations !== undefined ? { operations } : {}),
-          }
-        : undefined
+    const safeCleanup = (cleanup: () => Promise<void>) => {
+      void cleanup().catch((error: unknown) => {
+        console.error('取消插件进度订阅失败:', error)
+      })
+    }
 
     void pluginProgressClient
       .subscribe((progress) => {
-        if (disposed) return
+        if (disposed || !matchesProgressFilter(progress, filterRef.current)) return
         onProgressRef.current(progress)
-      }, filterOptions)
+      })
       .then((cleanup) => {
         if (disposed) {
-          void cleanup()
+          safeCleanup(cleanup)
           return
         }
         unsubscribe = cleanup
@@ -59,10 +59,8 @@ export function usePluginProgress(
     return () => {
       disposed = true
       if (unsubscribe) {
-        void unsubscribe()
+        safeCleanup(unsubscribe)
       }
     }
-    // operations 按值 key 稳定依赖，避免调用方传入内联数组字面量反复重订。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pluginId, operationsKey])
+  }, [])
 }

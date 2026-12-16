@@ -34,18 +34,30 @@ export interface PersonListData {
   page_size: number
 }
 
+function isSignalOptions(
+  value: AbortSignal | { signal?: AbortSignal } | undefined
+): value is { signal?: AbortSignal } {
+  return typeof value === 'object' && value !== null && 'signal' in value
+}
+
 /**
  * 获取人物信息列表
  */
-export async function getPersonList(params: {
-  page?: number
-  page_size?: number
-  search?: string
-  is_known?: boolean
-  platform?: string
-  user_id?: string
-  exclude_numeric_user_ids?: boolean
-}): Promise<PersonListData> {
+export async function getPersonList(
+  params: {
+    page?: number
+    page_size?: number
+    search?: string
+    is_known?: boolean
+    platform?: string
+    user_id?: string
+    exclude_numeric_user_ids?: boolean
+    signal?: AbortSignal
+  },
+  signalOrOptions?: AbortSignal | { signal?: AbortSignal }
+): Promise<PersonListData> {
+  const signal =
+    params.signal ?? (isSignalOptions(signalOrOptions) ? signalOrOptions.signal : signalOrOptions)
   const data = await backendApi.get<PersonListResponse>(`${API_BASE}/list`, {
     query: {
       page: params.page || undefined,
@@ -56,6 +68,7 @@ export async function getPersonList(params: {
       user_id: params.user_id || undefined,
       exclude_numeric_user_ids: params.exclude_numeric_user_ids,
     },
+    ...(signal !== undefined ? { signal } : {}),
     errorMessage: '获取人物列表失败',
   })
   const checked = requireSuccess(data, '获取人物列表失败')

@@ -1,16 +1,9 @@
-import { useContext, useMemo } from 'react'
-import { MotionGlobalConfig, useReducedMotion } from 'motion/react'
+import { useContext } from 'react'
+import { MotionGlobalConfig } from 'motion/react'
 
-import { useAnimation } from '@/hooks/use-animation'
-import { ThemeProviderContext } from '@/lib/theme-context'
 import { DEFAULT_DASHBOARD_STYLE, type DashboardStyle } from '@/lib/theme/tokens'
 import { MotionContext, type MotionRuntime } from './context'
-import {
-  buildMotionTransitions,
-  getMotionProfile,
-  resolveMotionSpeedScale,
-  scaleDuration,
-} from './profiles'
+import { buildMotionTransitions, getMotionProfile, scaleDuration } from './profiles'
 
 export function createMotionRuntime(
   style: DashboardStyle,
@@ -38,27 +31,20 @@ export function createMotionRuntime(
   }
 }
 
+const DEFAULT_MOTION_RUNTIME: MotionRuntime = Object.freeze(
+  createMotionRuntime(DEFAULT_DASHBOARD_STYLE, 1, true, false)
+)
+const SKIPPED_MOTION_RUNTIME: MotionRuntime = Object.freeze(
+  createMotionRuntime(DEFAULT_DASHBOARD_STYLE, 1, true, true)
+)
+
 /**
  * 读取当前风格与用户偏好对应的统一动效运行时。
- * 在 `<MotionProvider>` 外（如独立组件单测）也可安全读取，不抛出异常。
+ * 在 `<MotionProvider>` 外（如独立组件单测）仅返回静态默认运行时，不挂载额外上下文或全局监听。
  */
 export function useMotion(): MotionRuntime {
-  const provided = useContext(MotionContext)
-  const { enableAnimations } = useAnimation()
-  const themeContext = useContext(ThemeProviderContext)
-  const reducedMotion = useReducedMotion() === true || MotionGlobalConfig.skipAnimations === true
-
-  const fallbackStyle = themeContext.themeConfig.dashboardStyle ?? DEFAULT_DASHBOARD_STYLE
-  const durationToken =
-    themeContext.themeConfig.styleTokenOverrides?.[fallbackStyle]?.animation?.[
-      'anim-duration-normal'
-    ]
-  const speedScale = resolveMotionSpeedScale(durationToken)
-
-  const fallbackRuntime = useMemo(
-    () => createMotionRuntime(fallbackStyle, speedScale, enableAnimations, reducedMotion),
-    [enableAnimations, fallbackStyle, reducedMotion, speedScale]
+  return (
+    useContext(MotionContext) ??
+    (MotionGlobalConfig.skipAnimations === true ? SKIPPED_MOTION_RUNTIME : DEFAULT_MOTION_RUNTIME)
   )
-
-  return provided ?? fallbackRuntime
 }

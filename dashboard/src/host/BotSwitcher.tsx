@@ -16,10 +16,10 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { useToast } from '@/hooks/use-toast'
+import { toast } from '@/hooks/use-toast'
 
-import { selectHostBot, type BotAction } from './api'
-import { botStatusKey, runBotAction, useHostRuntime, usePendingBotActions } from './state'
+import { runBotAction, selectHostBot, type BotAction } from './api'
+import { botStatusKey, useHostRuntime, usePendingBotActions } from './state'
 
 const actionIcons = { start: Play, stop: Square, restart: RotateCw }
 
@@ -31,7 +31,6 @@ export function BotSwitcher({
   submenu?: boolean
 }) {
   const { t } = useTranslation()
-  const { toast } = useToast()
   const runtime = useHostRuntime()
   const [switching, setSwitching] = useState(false)
   const pending = usePendingBotActions()

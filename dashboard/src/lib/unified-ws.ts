@@ -1,5 +1,6 @@
 import { getWsBaseUrl } from '@/lib/api-base'
 
+import { isDeepEqual } from './deep-equal'
 import { getSetting } from './settings-manager'
 
 export type ConnectionStatus = 'idle' | 'connecting' | 'connected'
@@ -65,6 +66,7 @@ class UnifiedWebSocketClient {
   private eventListeners: Set<EventListener> = new Set()
   private hasConnectedOnce = false
   private heartbeatIntervalId: number | null = null
+  private inflightSubscribes: Map<string, Promise<Record<string, unknown>>> = new Map()
   private lastInboundAt = 0
   private manualDisconnect = false
   private pendingRequests: Map<string, PendingRequest> = new Map()
@@ -74,6 +76,7 @@ class UnifiedWebSocketClient {
   private recoveryWatchEnabled = false
   private requestCounter = 0
   private status: ConnectionStatus = 'idle'
+  private subscriptionCounts: Map<string, number> = new Map()
   private subscriptions: Map<string, SubscriptionDefinition> = new Map()
   private ws: WebSocket | null = null
 
@@ -218,7 +221,8 @@ class UnifiedWebSocketClient {
     payload: Record<string, unknown>,
     timeoutMs = 10000
   ): Promise<Record<string, unknown>> {
-    if (this.ws?.readyState !== WebSocket.OPEN) {
+    const socket = this.ws
+    if (socket?.readyState !== WebSocket.OPEN) {
       throw new Error('统一 WebSocket 尚未连接')
     }
 
@@ -234,7 +238,13 @@ class UnifiedWebSocketClient {
         reject,
         timeoutId,
       })
-      this.ws?.send(JSON.stringify(payload))
+      try {
+        socket.send(JSON.stringify(payload))
+      } catch (error) {
+        clearTimeout(timeoutId)
+        this.pendingRequests.delete(requestId)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
     })
   }
 
@@ -364,11 +374,21 @@ class UnifiedWebSocketClient {
       return await this.connectPromise
     }
 
+    if (this.ws) {
+      this.releaseSocket(new Error('统一 WebSocket 连接已重置'))
+    }
+
     this.manualDisconnect = false
     this.setStatus('connecting')
 
-    const connectPromise = (async () => {
+    let connectPromise: Promise<void> | null = null
+    connectPromise = (async () => {
       const wsUrl = await this.createWebSocketUrl()
+      if (this.manualDisconnect || this.connectPromise !== connectPromise) {
+        throw new Error(
+          this.manualDisconnect ? '统一 WebSocket 已手动断开' : '统一 WebSocket 正在重启'
+        )
+      }
       if (!wsUrl) {
         this.setStatus('idle')
         // 后端重启期间 token 接口也不可用；此时尚未创建 socket，不会有 close 事件驱动重连
@@ -430,7 +450,7 @@ class UnifiedWebSocketClient {
       await connectPromise
     } finally {
       // restart 可能已换上新的握手 Promise，只清理属于本次握手的引用
-      if (this.connectPromise === connectPromise && this.status !== 'connected') {
+      if (this.connectPromise === connectPromise) {
         this.connectPromise = null
       }
     }
@@ -486,31 +506,71 @@ class UnifiedWebSocketClient {
   ): Promise<Record<string, unknown>> {
     await this.connect()
     const key = this.getSubscriptionKey(domain, topic)
+    const existing = this.subscriptions.get(key)
+    const previousCount = this.subscriptionCounts.get(key) ?? 0
+
+    if (existing && previousCount > 0 && isDeepEqual(existing.data ?? {}, data ?? {})) {
+      this.subscriptionCounts.set(key, previousCount + 1)
+      const inflight = this.inflightSubscribes.get(key)
+      if (inflight) {
+        return await inflight
+      }
+      return {}
+    }
+
     const subscription: SubscriptionDefinition = {
       domain,
       topic,
       data,
     }
     this.subscriptions.set(key, subscription)
+    this.subscriptionCounts.set(key, previousCount + 1)
 
-    try {
-      return await this.sendRequest({
-        op: 'subscribe',
-        id: this.nextRequestId(),
-        domain,
-        topic,
-        data: data ?? {},
+    const request = this.sendRequest({
+      op: 'subscribe',
+      id: this.nextRequestId(),
+      domain,
+      topic,
+      data: data ?? {},
+    })
+      .catch((error: unknown) => {
+        if (this.subscriptions.get(key) === subscription) {
+          if (existing && previousCount > 0) {
+            const remaining = (this.subscriptionCounts.get(key) ?? 1) - 1
+            if (remaining > 0) {
+              this.subscriptions.set(key, existing)
+              this.subscriptionCounts.set(key, remaining)
+            } else {
+              this.subscriptions.delete(key)
+              this.subscriptionCounts.delete(key)
+            }
+          } else {
+            this.subscriptions.delete(key)
+            this.subscriptionCounts.delete(key)
+          }
+        }
+        throw error
       })
-    } catch (error) {
-      if (this.subscriptions.get(key) === subscription) {
-        this.subscriptions.delete(key)
-      }
-      throw error
-    }
+      .finally(() => {
+        if (this.inflightSubscribes.get(key) === request) {
+          this.inflightSubscribes.delete(key)
+        }
+      })
+
+    this.inflightSubscribes.set(key, request)
+    return await request
   }
 
   async unsubscribe(domain: string, topic: string): Promise<Record<string, unknown> | null> {
-    this.subscriptions.delete(this.getSubscriptionKey(domain, topic))
+    const key = this.getSubscriptionKey(domain, topic)
+    const currentCount = this.subscriptionCounts.get(key) ?? 0
+    if (currentCount > 1) {
+      this.subscriptionCounts.set(key, currentCount - 1)
+      return null
+    }
+
+    this.subscriptions.delete(key)
+    this.subscriptionCounts.delete(key)
     if (this.ws?.readyState !== WebSocket.OPEN) {
       return null
     }

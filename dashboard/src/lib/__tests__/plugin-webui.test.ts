@@ -198,4 +198,60 @@ describe('plugin WebUI gateway', () => {
     await refreshPluginWebUI()
     expect(getCachedCustomPageDocument('plugin.a', 'overview', 'rev-1')).toBeNull()
   })
+
+  it('页面隐藏时停止轮询并在重新可见时立即刷新，内容未变时复用快照引用', async () => {
+    vi.useFakeTimers()
+    const visibility = { value: 'visible' as DocumentVisibilityState }
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility.value)
+
+    const unsupportedExtension: WebUIExtension = {
+      schema_version: 2,
+      plugin_id: 'future.plugin',
+      workspace_title: 'Future',
+      pages: [],
+      required_capabilities: ['future_cap'],
+    }
+    vi.mocked(backendApi.get).mockResolvedValue({
+      schema_version: 2,
+      capabilities: [],
+      extensions: [unsupportedExtension],
+    })
+
+    let renderCount = 0
+    const hook = renderHook(() => {
+      renderCount += 1
+      return usePluginWebUI(true)
+    })
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(vi.mocked(backendApi.get)).toHaveBeenCalledTimes(1)
+    const firstSnapshot = hook.result.current
+    const firstRenderCount = renderCount
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30000)
+    })
+    expect(vi.mocked(backendApi.get)).toHaveBeenCalledTimes(2)
+    expect(hook.result.current).toBe(firstSnapshot)
+    expect(renderCount).toBe(firstRenderCount)
+
+    visibility.value = 'hidden'
+    document.dispatchEvent(new Event('visibilitychange'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(90000)
+    })
+    expect(vi.mocked(backendApi.get)).toHaveBeenCalledTimes(2)
+
+    visibility.value = 'visible'
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      await Promise.resolve()
+    })
+    expect(vi.mocked(backendApi.get)).toHaveBeenCalledTimes(3)
+
+    hook.unmount()
+    vi.useRealTimers()
+  })
 })

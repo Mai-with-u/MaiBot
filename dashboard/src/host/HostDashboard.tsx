@@ -29,13 +29,13 @@ import {
   createHostBot,
   type HostBot,
   refreshHostBots,
+  runBotAction,
   selectHostBot,
 } from './api'
 import { BotOperations } from './BotOperations'
 import {
   botStatusKey,
   getPendingBotActions,
-  runBotAction,
   useHostListStatus,
   useHostRuntime,
   usePendingBotActions,
