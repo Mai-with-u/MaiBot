@@ -2,16 +2,19 @@
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Iterator, List, Tuple
+from types import SimpleNamespace
+from typing import Any, BinaryIO, Dict, Iterator, List, Tuple
 
 from fastapi import FastAPI
 from sqlmodel import SQLModel, create_engine
 from starlette.types import Message, Scope
 
 import asyncio
+import json
 import pytest
 import threading
 
+from src.common import runtime_loop
 from src.files.config import FilesConfig
 from src.files.http import router
 from src.files.service import FileService
@@ -142,3 +145,156 @@ async def test_cancel_during_open_releases_reader_before_first_header(
     with pytest.raises(asyncio.CancelledError):
         await transfer
     assert (await asyncio.to_thread(service.store.get, ref, "chat")).open_readers == service._active_readers == 0
+
+
+@pytest.mark.asyncio
+async def test_file_service_resolve_url_and_send_bridges_to_main_loop(
+    download: Download,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _app, service, ref, _scope = download
+    main_loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    observed_loops: Dict[str, asyncio.AbstractEventLoop] = {}
+
+    def run_main_loop() -> None:
+        asyncio.set_event_loop(main_loop)
+        ready.set()
+        main_loop.run_forever()
+
+    thread = threading.Thread(target=run_main_loop, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=5)
+
+    try:
+        runtime_loop.set_main_loop(main_loop)
+        caller_loop = asyncio.get_running_loop()
+        assert caller_loop is not main_loop
+
+        async def fake_invoke_api(**_kwargs: Any) -> SimpleNamespace:
+            observed_loops["resolve_url"] = asyncio.get_running_loop()
+            return SimpleNamespace(error="", payload={"success": True, "result": {"url": "https://example.com/a.txt"}})
+
+        fake_driver = SimpleNamespace(
+            descriptor=SimpleNamespace(plugin_id="p1", account_id="acc", scope="sc", platform="qq")
+        )
+        fake_supervisor = SimpleNamespace(
+            api_registry=SimpleNamespace(get_api=lambda *_args, **_kwargs: SimpleNamespace(handler_name="resolve")),
+            invoke_api=fake_invoke_api,
+        )
+        monkeypatch.setattr(
+            "src.platform_io.get_platform_io_manager",
+            lambda: SimpleNamespace(driver_registry={"drv": fake_driver}),
+        )
+        monkeypatch.setattr(
+            "src.plugin_runtime.integration.get_plugin_runtime_manager",
+            lambda: SimpleNamespace(supervisors=[fake_supervisor]),
+        )
+
+        url = await service.resolve_url(
+            {"driver_id": "drv", "plugin_id": "p1", "account_id": "acc", "scope": "sc", "platform": "qq"}
+        )
+        assert url == "https://example.com/a.txt"
+        assert observed_loops["resolve_url"] is main_loop
+
+        monkeypatch.setattr(FileService, "require_session", staticmethod(lambda sid: SimpleNamespace(session_id=sid)))
+
+        async def fake_custom_to_stream(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+            observed_loops["send"] = asyncio.get_running_loop()
+            return SimpleNamespace(message_id="msg-1")
+
+        monkeypatch.setattr("src.services.send_service.custom_to_stream_with_message", fake_custom_to_stream)
+        sent = await service.send(ref, "chat")
+        assert sent["status"] == "sent"
+        assert sent["message_id"] == "msg-1"
+        assert observed_loops["send"] is main_loop
+    finally:
+        runtime_loop.set_main_loop(None)
+        main_loop.call_soon_threadsafe(main_loop.stop)
+        thread.join(timeout=5)
+        main_loop.close()
+
+
+@pytest.mark.asyncio
+async def test_webui_file_router_endpoints_bridge_via_file_service_to_main_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.webui.routers import files as files_router
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'files_router.db'}")
+    tables = [SQLModel.metadata.tables[name] for name in ("file_assets", "file_bindings", "file_parses")]
+    SQLModel.metadata.create_all(engine, tables=tables)
+    store = FileStore(tmp_path / "files", engine, FilesConfig())
+    source = json.dumps({"driver_id": "drv", "plugin_id": "p1", "account_id": "acc", "scope": "sc", "platform": "qq"})
+    asset = store.register_remote("chat", "m1", "note.txt", 3, "text/plain", json.loads(source), "k1")
+    service = FileService(store, enabled_provider=lambda: True)
+
+    main_loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    observed_loops: Dict[str, asyncio.AbstractEventLoop] = {}
+
+    def run_main_loop() -> None:
+        asyncio.set_event_loop(main_loop)
+        ready.set()
+        main_loop.run_forever()
+
+    thread = threading.Thread(target=run_main_loop, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=5)
+
+    try:
+        runtime_loop.set_main_loop(main_loop)
+        caller_loop = asyncio.get_running_loop()
+        assert caller_loop is not main_loop
+
+        async def fake_invoke_api(**_kwargs: Any) -> SimpleNamespace:
+            observed_loops["resolve_url"] = asyncio.get_running_loop()
+            return SimpleNamespace(error="", payload={"success": True, "result": {"url": "https://example.com/note.txt"}})
+
+        async def fake_download_chunks(*_args: Any, **_kwargs: Any):
+            yield b"abc"
+
+        fake_driver = SimpleNamespace(
+            descriptor=SimpleNamespace(plugin_id="p1", account_id="acc", scope="sc", platform="qq")
+        )
+        fake_supervisor = SimpleNamespace(
+            api_registry=SimpleNamespace(get_api=lambda *_args, **_kwargs: SimpleNamespace(handler_name="resolve")),
+            invoke_api=fake_invoke_api,
+        )
+        monkeypatch.setattr(files_router, "get_file_service", lambda: service)
+        monkeypatch.setattr("src.files.service.runtime_context", lambda: SimpleNamespace(bot_id="bot-1"))
+        monkeypatch.setattr(
+            "src.platform_io.get_platform_io_manager",
+            lambda: SimpleNamespace(driver_registry={"drv": fake_driver}),
+        )
+        monkeypatch.setattr(
+            "src.plugin_runtime.integration.get_plugin_runtime_manager",
+            lambda: SimpleNamespace(supervisors=[fake_supervisor]),
+        )
+        monkeypatch.setattr("src.files.service.download_chunks", fake_download_chunks)
+        monkeypatch.setattr(FileService, "require_session", staticmethod(lambda sid: SimpleNamespace(session_id=sid)))
+
+        async def fake_custom_to_stream(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+            observed_loops["send"] = asyncio.get_running_loop()
+            return SimpleNamespace(message_id="msg-router")
+
+        monkeypatch.setattr("src.services.send_service.custom_to_stream_with_message", fake_custom_to_stream)
+
+        download_res = await files_router.prepare_download(asset.file_ref)
+        assert download_res["url"].startswith("/api/files/transfers/")
+        assert observed_loops["resolve_url"] is main_loop
+
+        text_res = await files_router.read_text(asset.file_ref)
+        assert text_res["text"] == "abc"
+
+        send_res = await files_router.send_file(asset.file_ref, files_router.SendFileRequest(session_id="chat"))
+        assert send_res["status"] == "sent"
+        assert send_res["message_id"] == "msg-router"
+        assert observed_loops["send"] is main_loop
+    finally:
+        runtime_loop.set_main_loop(None)
+        main_loop.call_soon_threadsafe(main_loop.stop)
+        thread.join(timeout=5)
+        main_loop.close()
+        engine.dispose()

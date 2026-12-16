@@ -1,8 +1,11 @@
 """提供 WebUI 聊天路由使用的消息序列化能力。"""
 
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import base64
+import hashlib
 import mimetypes
 
 from src.common.data_models.message_component_data_model import (
@@ -20,13 +23,132 @@ from src.common.data_models.message_component_data_model import (
     VoiceComponent,
 )
 from src.common.logger import get_logger
+from src.common.paths import get_instance_root
 from src.common.utils.audio_format import detect_audio_format
 from src.common.utils.image_path import resolve_stored_image_path
 
 logger = get_logger("webui.chat")
 
+_MEDIA_BATCH_QUERY_SIZE = 450
 
-def serialize_message_sequence(message_sequence: MessageSequence) -> List[Dict[str, Any]]:
+
+@dataclass
+class _MediaBatchCache:
+    """单次消息批序列化共享的媒体索引与去重编码结果。"""
+
+    image_records: Dict[Tuple[Any, str], Any] = field(default_factory=dict)
+    voice_paths: Dict[str, Path] = field(default_factory=dict)
+    encoded_data_urls: Dict[Tuple[str, str], Optional[str]] = field(default_factory=dict)
+
+
+def _collect_media_refs(
+    components: Sequence[StandardMessageComponents],
+    image_hashes_by_type: Dict[str, Set[str]],
+    voice_hashes: Set[str],
+) -> None:
+    """递归收集批内缺失二进制内容的图片、表情与语音哈希。"""
+
+    for component in components:
+        if isinstance(component, ImageComponent):
+            if not component.binary_data:
+                normalized_hash = str(component.binary_hash or "").strip()
+                if normalized_hash:
+                    image_hashes_by_type.setdefault("IMAGE", set()).add(normalized_hash)
+        elif isinstance(component, EmojiComponent):
+            if not component.binary_data:
+                normalized_hash = str(component.binary_hash or "").strip()
+                if normalized_hash:
+                    image_hashes_by_type.setdefault("EMOJI", set()).add(normalized_hash)
+        elif isinstance(component, VoiceComponent):
+            if not component.binary_data:
+                normalized_hash = str(component.binary_hash or "").strip()
+                if normalized_hash:
+                    voice_hashes.add(normalized_hash)
+        elif isinstance(component, ForwardNodeComponent):
+            for item in component.forward_components:
+                _collect_media_refs(item.content, image_hashes_by_type, voice_hashes)
+
+
+def _build_media_batch_cache(message_sequences: Sequence[Optional[MessageSequence]]) -> _MediaBatchCache:
+    """使用单次数据库会话按 IN 批量预取缺失媒体路径。"""
+
+    image_hashes_by_type: Dict[str, Set[str]] = {}
+    voice_hashes: Set[str] = set()
+    for message_sequence in message_sequences:
+        if message_sequence is not None and message_sequence.components:
+            _collect_media_refs(message_sequence.components, image_hashes_by_type, voice_hashes)
+
+    cache = _MediaBatchCache()
+    if not image_hashes_by_type and not voice_hashes:
+        return cache
+
+    from sqlalchemy import and_, or_
+    from sqlmodel import col, select
+
+    from src.common.database.database import get_db_session
+    from src.common.database.database_model import BinaryData, Images, ImageType
+
+    def store_image_rows(rows: Sequence[Images]) -> None:
+        for row in rows:
+            key = (row.image_type, row.image_hash)
+            existing = cache.image_records.get(key)
+            if existing is None or (existing.no_file_flag and not row.no_file_flag):
+                cache.image_records[key] = row
+
+    with get_db_session(auto_commit=False) as db:
+        total_image_hashes = sum(len(hashes) for hashes in image_hashes_by_type.values())
+        if total_image_hashes > 0:
+            if total_image_hashes <= _MEDIA_BATCH_QUERY_SIZE:
+                clauses = [
+                    and_(col(Images.image_type) == ImageType[type_name], col(Images.image_hash).in_(sorted(hashes)))
+                    for type_name, hashes in image_hashes_by_type.items()
+                    if hashes
+                ]
+                store_image_rows(db.exec(select(Images).where(or_(*clauses))).all())
+            else:
+                for type_name, hashes in image_hashes_by_type.items():
+                    image_type = ImageType[type_name]
+                    hash_list = sorted(hashes)
+                    for start in range(0, len(hash_list), _MEDIA_BATCH_QUERY_SIZE):
+                        chunk = hash_list[start : start + _MEDIA_BATCH_QUERY_SIZE]
+                        store_image_rows(
+                            db.exec(
+                                select(Images).where(
+                                    col(Images.image_type) == image_type,
+                                    col(Images.image_hash).in_(chunk),
+                                )
+                            ).all()
+                        )
+
+        if voice_hashes:
+            hash_list = sorted(voice_hashes)
+            root = get_instance_root()
+            for start in range(0, len(hash_list), _MEDIA_BATCH_QUERY_SIZE):
+                chunk = hash_list[start : start + _MEDIA_BATCH_QUERY_SIZE]
+                voice_rows = db.exec(select(BinaryData).where(col(BinaryData.data_hash).in_(chunk))).all()
+                for row in voice_rows:
+                    cache.voice_paths.setdefault(row.data_hash, root / row.full_path)
+
+    return cache
+
+
+def serialize_message_sequences(message_sequences: Sequence[Optional[MessageSequence]]) -> List[List[Dict[str, Any]]]:
+    """批量将多条消息组件序列转换为 WebUI 消息段，共享媒体预取与哈希编码缓存。"""
+
+    media_cache = _build_media_batch_cache(message_sequences)
+    return [
+        serialize_message_sequence(message_sequence, _media_cache=media_cache)
+        if message_sequence is not None and message_sequence.components
+        else []
+        for message_sequence in message_sequences
+    ]
+
+
+def serialize_message_sequence(
+    message_sequence: MessageSequence,
+    *,
+    _media_cache: Optional[_MediaBatchCache] = None,
+) -> List[Dict[str, Any]]:
     """将内部统一消息组件序列转换为 WebUI 富文本消息段。
 
     Args:
@@ -35,15 +157,20 @@ def serialize_message_sequence(message_sequence: MessageSequence) -> List[Dict[s
     Returns:
         List[Dict[str, Any]]: 可直接广播给 WebUI 前端的消息段列表。
     """
+    media_cache = _media_cache if _media_cache is not None else _build_media_batch_cache([message_sequence])
     serialized_segments: List[Dict[str, Any]] = []
     for component in message_sequence.components:
-        serialized_segment = serialize_message_component(component)
+        serialized_segment = serialize_message_component(component, _media_cache=media_cache)
         if serialized_segment is not None:
             serialized_segments.append(serialized_segment)
     return serialized_segments
 
 
-def serialize_message_component(component: StandardMessageComponents) -> Optional[Dict[str, Any]]:
+def serialize_message_component(
+    component: StandardMessageComponents,
+    *,
+    _media_cache: Optional[_MediaBatchCache] = None,
+) -> Optional[Dict[str, Any]]:
     """将单个内部消息组件转换为 WebUI 消息段。
 
     Args:
@@ -63,6 +190,7 @@ def serialize_message_component(component: StandardMessageComponents) -> Optiona
             binary_hash=component.binary_hash,
             image_type_name="IMAGE",
             fallback_text=component.content,
+            media_cache=_media_cache,
         )
 
     if isinstance(component, EmojiComponent):
@@ -73,20 +201,11 @@ def serialize_message_component(component: StandardMessageComponents) -> Optiona
             binary_hash=component.binary_hash,
             image_type_name="EMOJI",
             fallback_text=component.content,
+            media_cache=_media_cache,
         )
 
     if isinstance(component, VoiceComponent):
-        from src.common.utils.utils_file import FileUtils
-
-        data = component.binary_data
-        if not data and component.binary_hash:
-            try:
-                data = FileUtils.read_voice(component.binary_hash)
-            except FileNotFoundError:
-                # 旧消息可能只保存了转写文字和哈希。
-                pass
-        _, mime_type = detect_audio_format(data)
-        return _binary_segment("voice", mime_type, data, component.content)
+        return _serialize_voice_component(component, media_cache=_media_cache)
 
     if isinstance(component, FileComponent):
         return {"type": "file", "data": component.to_payload()}
@@ -116,13 +235,59 @@ def serialize_message_component(component: StandardMessageComponents) -> Optiona
     if isinstance(component, ForwardNodeComponent):
         return {
             "type": "forward",
-            "data": [_serialize_forward_component(item) for item in component.forward_components],
+            "data": [_serialize_forward_component(item, media_cache=_media_cache) for item in component.forward_components],
         }
 
     if isinstance(component, DictComponent):
         return _serialize_dict_component(component.data)
 
     return {"type": "unknown", "data": str(component)}
+
+
+def _serialize_voice_component(
+    component: VoiceComponent,
+    *,
+    media_cache: Optional[_MediaBatchCache],
+) -> Dict[str, Any]:
+    if component.binary_data:
+        _, mime_type = detect_audio_format(component.binary_data)
+        return _binary_segment("voice", mime_type, component.binary_data, component.content)
+
+    normalized_hash = str(component.binary_hash or "").strip()
+    if not normalized_hash:
+        return _binary_segment("voice", "audio/mpeg", b"", component.content)
+
+    cache_key = ("VOICE", normalized_hash)
+    if media_cache is not None and cache_key in media_cache.encoded_data_urls:
+        return _segment_from_data_url("voice", media_cache.encoded_data_urls[cache_key], component.content)
+
+    data = b""
+    if media_cache is not None:
+        voice_path = media_cache.voice_paths.get(normalized_hash)
+        if voice_path is not None:
+            try:
+                data = voice_path.read_bytes()
+            except FileNotFoundError:
+                data = b""
+            else:
+                if hashlib.sha256(data).hexdigest() != normalized_hash:
+                    raise ValueError(f"语音文件内容与记录的哈希不一致: {voice_path}")
+    else:
+        from src.common.utils.utils_file import FileUtils
+
+        try:
+            data = FileUtils.read_voice(normalized_hash)
+        except FileNotFoundError:
+            # 旧消息可能只保存了转写文字和哈希。
+            data = b""
+
+    data_url: Optional[str] = None
+    if data:
+        _, mime_type = detect_audio_format(data)
+        data_url = f"data:{mime_type};base64,{base64.b64encode(data).decode()}"
+    if media_cache is not None:
+        media_cache.encoded_data_urls[cache_key] = data_url
+    return _segment_from_data_url("voice", data_url, component.content)
 
 
 def _serialize_binary_component(
@@ -132,25 +297,44 @@ def _serialize_binary_component(
     binary_hash: str,
     image_type_name: str,
     fallback_text: str,
+    media_cache: Optional[_MediaBatchCache] = None,
 ) -> Dict[str, Any]:
-    """序列化带二进制负载的消息组件。
+    """序列化带二进制负载的消息组件。"""
 
-    Args:
-        segment_type: WebUI 消息段类型。
-        mime_type: 对应的数据 MIME 类型。
-        binary_data: 组件二进制数据。
-        fallback_text: 二进制缺失时可退化展示的文本。
+    if binary_data:
+        return _binary_segment(segment_type, _detect_binary_mime_type(binary_data, mime_type), binary_data, fallback_text)
 
-    Returns:
-        Dict[str, Any]: 序列化后的 WebUI 消息段。
-    """
+    normalized_hash = str(binary_hash or "").strip()
+    if not normalized_hash or not image_type_name:
+        return _binary_segment(segment_type, mime_type, b"", fallback_text)
+
+    cache_key = (image_type_name, normalized_hash)
+    if media_cache is not None and cache_key in media_cache.encoded_data_urls:
+        return _segment_from_data_url(segment_type, media_cache.encoded_data_urls[cache_key], fallback_text)
+
     loaded_binary_data, loaded_mime_type = _load_cached_binary_data(
         binary_data=binary_data,
-        binary_hash=binary_hash,
+        binary_hash=normalized_hash,
         image_type_name=image_type_name,
         default_mime_type=mime_type,
+        media_cache=media_cache,
     )
-    return _binary_segment(segment_type, loaded_mime_type, loaded_binary_data, fallback_text)
+    data_url = (
+        f"data:{loaded_mime_type};base64,{base64.b64encode(loaded_binary_data).decode()}"
+        if loaded_binary_data
+        else None
+    )
+    if media_cache is not None:
+        media_cache.encoded_data_urls[cache_key] = data_url
+    return _segment_from_data_url(segment_type, data_url, fallback_text)
+
+
+def _segment_from_data_url(segment_type: str, data_url: Optional[str], fallback_text: str) -> Dict[str, Any]:
+    if data_url:
+        return {"type": segment_type, "data": data_url}
+    if fallback_text:
+        return {"type": "text", "data": fallback_text}
+    return {"type": "unknown", "original_type": segment_type, "data": ""}
 
 
 def _binary_segment(segment_type: str, mime_type: str, data: bytes, fallback_text: str) -> Dict[str, Any]:
@@ -170,6 +354,7 @@ def _load_cached_binary_data(
     binary_hash: str,
     image_type_name: str,
     default_mime_type: str,
+    media_cache: Optional[_MediaBatchCache] = None,
 ) -> tuple[bytes, str]:
     """从组件自身或图片缓存中读取 WebUI 可展示的二进制数据。"""
 
@@ -180,15 +365,20 @@ def _load_cached_binary_data(
     if not normalized_hash or not image_type_name:
         return b"", default_mime_type
 
-    from sqlmodel import select
-
-    from src.common.database.database import get_db_session
-    from src.common.database.database_model import Images, ImageType
+    from src.common.database.database_model import ImageType
 
     image_type = ImageType[image_type_name]
-    with get_db_session(auto_commit=False) as db:
-        statement = select(Images).filter_by(image_hash=normalized_hash, image_type=image_type).limit(1)
-        image_record = db.exec(statement).first()
+    if media_cache is not None:
+        image_record = media_cache.image_records.get((image_type, normalized_hash))
+    else:
+        from sqlmodel import select
+
+        from src.common.database.database import get_db_session
+        from src.common.database.database_model import Images
+
+        with get_db_session(auto_commit=False) as db:
+            statement = select(Images).filter_by(image_hash=normalized_hash, image_type=image_type).limit(1)
+            image_record = db.exec(statement).first()
     if image_record is None or image_record.no_file_flag:
         return b"", default_mime_type
 
@@ -218,21 +408,18 @@ def _detect_binary_mime_type(binary_data: bytes, default_mime_type: str) -> str:
     return default_mime_type
 
 
-def _serialize_forward_component(component: ForwardComponent) -> Dict[str, Any]:
-    """序列化单个转发节点。
-
-    Args:
-        component: 待序列化的转发节点组件。
-
-    Returns:
-        Dict[str, Any]: WebUI 可消费的转发节点字典。
-    """
+def _serialize_forward_component(
+    component: ForwardComponent,
+    *,
+    media_cache: Optional[_MediaBatchCache] = None,
+) -> Dict[str, Any]:
+    """序列化单个转发节点。"""
     return {
         "message_id": component.message_id,
         "user_id": component.user_id,
         "user_nickname": component.user_nickname,
         "user_cardname": component.user_cardname,
-        "content": serialize_message_sequence(MessageSequence(component.content)),
+        "content": serialize_message_sequence(MessageSequence(component.content), _media_cache=media_cache),
     }
 
 

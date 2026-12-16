@@ -296,42 +296,69 @@ def _resolve_chat_targets(targets: List[ChatTargetResolveItem]) -> List[Dict[str
         if platform and item_id
     }
 
-    with get_db_session(auto_commit=False) as session:
-        for rule_type, target_column, target_getter in (
-            ("group", col(ChatSession.group_id), lambda row: row.group_id),
-            ("private", col(ChatSession.user_id), lambda row: row.user_id),
-        ):
-            scoped_keys = [(platform, item_id) for platform, item_id, key_rule_type in query_keys if key_rule_type == rule_type]
-            if not scoped_keys:
-                continue
+    latest_identities: Dict[str, Dict[str, Optional[str]]] = {}
+    if query_keys:
+        with get_db_session(auto_commit=False) as session:
+            for rule_type, target_column, target_getter, scope_filters in (
+                (
+                    "group",
+                    col(ChatSession.group_id),
+                    lambda row: row.group_id,
+                    (col(ChatSession.group_id).is_not(None), col(ChatSession.group_id) != ""),
+                ),
+                (
+                    "private",
+                    col(ChatSession.user_id),
+                    lambda row: row.user_id,
+                    (
+                        or_(col(ChatSession.group_id).is_(None), col(ChatSession.group_id) == ""),
+                        col(ChatSession.user_id).is_not(None),
+                        col(ChatSession.user_id) != "",
+                    ),
+                ),
+            ):
+                scoped_keys = [
+                    (platform, item_id)
+                    for platform, item_id, key_rule_type in query_keys
+                    if key_rule_type == rule_type
+                ]
+                if not scoped_keys:
+                    continue
 
-            platform_values = {platform for platform, _ in scoped_keys}
-            item_values = {item_id for _, item_id in scoped_keys}
-            statement = (
-                select(ChatSession)
-                .where(
-                    col(ChatSession.platform).in_(platform_values),
-                    target_column.in_(item_values),
+                platform_values = {platform for platform, _ in scoped_keys}
+                item_values = {item_id for _, item_id in scoped_keys}
+                statement = (
+                    select(ChatSession)
+                    .where(
+                        col(ChatSession.platform).in_(platform_values),
+                        target_column.in_(item_values),
+                        *scope_filters,
+                    )
+                    .order_by(
+                        case((col(ChatSession.last_active_timestamp).is_(None), 1), else_=0),
+                        col(ChatSession.last_active_timestamp).desc(),
+                        col(ChatSession.created_timestamp).desc(),
+                    )
                 )
-                .order_by(
-                    case((col(ChatSession.last_active_timestamp).is_(None), 1), else_=0),
-                    col(ChatSession.last_active_timestamp).desc(),
-                    col(ChatSession.created_timestamp).desc(),
-                )
-            )
-            for chat_session in session.exec(statement).all():
-                platform = str(chat_session.platform or "").strip()
-                item_id = str(target_getter(chat_session) or "").strip()
-                key = (platform, item_id, rule_type)
-                if key in query_keys and key not in resolved_by_key:
-                    resolved_by_key[key] = chat_session
+                for chat_session in session.exec(statement).all():
+                    platform = str(chat_session.platform or "").strip()
+                    item_id = str(target_getter(chat_session) or "").strip()
+                    if not core_chat_manager._db_row_matches_chat_type(
+                        chat_session,
+                        chat_type=rule_type,
+                        target_id=item_id,
+                    ):
+                        continue
+                    key = (platform, item_id, rule_type)
+                    if key in query_keys and key not in resolved_by_key:
+                        resolved_by_key[key] = chat_session
 
-        fallback_session_ids = [
-            chat_session.session_id
-            for chat_session in resolved_by_key.values()
-            if chat_session.session_id and session_needs_latest_message_name(chat_session)
-        ]
-        latest_identities = batch_latest_message_identities(fallback_session_ids, session)
+            fallback_session_ids = [
+                chat_session.session_id
+                for chat_session in resolved_by_key.values()
+                if chat_session.session_id and session_needs_latest_message_name(chat_session)
+            ]
+            latest_identities = batch_latest_message_identities(fallback_session_ids, session)
 
     results: List[Dict[str, Any]] = []
     for key in normalized_targets:

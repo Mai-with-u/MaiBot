@@ -7,9 +7,11 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 import asyncio
+import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 
 from src.common.code_update import backup_code, git, replace_code, restore_code, update_conflict
@@ -56,9 +58,8 @@ async def _run_git_process(cmd: List[str], cwd: Optional[Path] = None) -> subpro
                 if result.returncode and process.poll() is None:
                     raise RuntimeError(f"终止 Git 进程失败: {result.stderr!r}") from exc
             else:
-                import signal
-
-                os.killpg(process.pid, signal.SIGKILL)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
         if communicate is not None:
             await communicate
         else:
@@ -208,8 +209,6 @@ async def _pull_github_repository(
             resolved_branch = current.stdout.strip()
         else:
             resolved_branch = branch
-        if not isinstance(resolved_branch, str):
-            raise HTTPException(status_code=400, detail="无效的更新分支")
         # 不允许以选项或 refspec 注入 Git 参数。
         checked = await _run_git_process(
             ["git", "check-ref-format", f"refs/heads/{resolved_branch}"], cwd=repository_path
@@ -315,5 +314,7 @@ async def clone_repository(
         raise HTTPException(status_code=502, detail=error)
     finally:
         if not completed:
+            from src.webui.routers.plugin.support import remove_tree
+
             # _run_git_process 在取消和超时时也会先终止 Git 进程树。
-            await asyncio.to_thread(shutil.rmtree, target_path)
+            await asyncio.to_thread(remove_tree, target_path)

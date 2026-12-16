@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.common.llm_json import validate_llm_json
 from src.common.logger import get_logger
@@ -26,13 +26,6 @@ class LearnedCandidate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=1000)
     evidence: str = Field(default="", max_length=500)
-
-    @field_validator("title", "description")
-    @classmethod
-    def reject_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("候选字段不能为空")
-        return value
 
 
 class ExtractedCandidate(BaseModel):
