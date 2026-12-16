@@ -10,8 +10,11 @@ import threading
 import pytest
 
 from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
+from src.A_memorix.core.runtime.services import background_task_service
 from src.A_memorix.core.runtime.services.background_task_service import MemoryBackgroundTaskService
+from src.A_memorix.core.runtime.services.runtime_dependency_service import MemoryRuntimeDependencyService
 from src.A_memorix.core.runtime.services.runtime_lifecycle_service import MemoryRuntimeLifecycleService
+from src.A_memorix.core.runtime.services.vector_runtime_service import MemoryVectorRuntimeService
 from src.A_memorix.core.utils import async_work
 from src.A_memorix.core.utils.retrieval_tuning_manager import RetrievalTuningManager
 from src.A_memorix.core.utils.web_import_manager import ImportTaskManager
@@ -99,6 +102,97 @@ async def test_shutdown_consumes_completed_task_errors():
     await asyncio.sleep(0)
     await async_work.cancel_and_wait_for_tasks([worker], operation="test")
     await async_work.cancel_and_wait_for_tasks([], operation="test")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["auto_save", "trained_store_save"])
+async def test_inflight_save_does_not_block_loop_or_release_locks_on_cancel(operation):
+    started, release = threading.Event(), threading.Event()
+    loop_thread = threading.get_ident()
+
+    def save(*args):
+        assert threading.get_ident() != loop_thread
+        started.set()
+        assert release.wait(5)
+
+    async def wake(_seconds):
+        return
+
+    kernel = SimpleNamespace(
+        _background_stopping=False,
+        _storage_cleanup_lock=asyncio.Lock(),
+        _vector_rebuild_lock=asyncio.Lock(),
+        _vector_space_write_lock=asyncio.Lock(),
+        _vector_persist_blocked_until_rebuild=False,
+        _cfg=lambda key, default: default,
+        _dual_vector_pools_enabled=lambda: False,
+        _sleep_background=wake,
+        _persist=save,
+        _save_vector_store=save,
+        vector_store=SimpleNamespace(needs_training=lambda threshold: True, warmup_index=lambda **kw: {"trained": True}),
+    )
+    kernel._runtime_dependency_service = MemoryRuntimeDependencyService(kernel)
+    service = MemoryBackgroundTaskService(kernel)
+    if operation == "auto_save":
+        run = service._auto_save_loop
+        locks = [kernel._storage_cleanup_lock, kernel._vector_space_write_lock]
+    else:
+        run = service._train_runtime_vector_indexes_once
+        locks = [kernel._vector_rebuild_lock]
+    task = asyncio.create_task(run())
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert all(lock.locked() for lock in locks)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled() and all(not lock.locked() for lock in locks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_save", [False, True])
+async def test_backfill_marks_done_only_after_durable_save(fail_save):
+    entered, release = threading.Event(), threading.Event()
+    events = []
+
+    def persist():
+        entered.set()
+        assert release.wait(5)
+        if fail_save:
+            raise OSError("write failed")
+        events.append("saved")
+
+    async def encode(**kwargs):
+        assert kwargs["items"] == []
+        return 0, 0, "", [], []
+
+    kernel = SimpleNamespace(
+        _vector_space_write_lock=asyncio.Lock(), _storage_cleanup_lock=asyncio.Lock(),
+        _persist=persist, _vector_rebuild_status=lambda: {}, _paragraph_store=lambda: {"a"},
+        _is_embedding_degraded=lambda: False, embedding_manager=object(),
+        _encode_and_add_rebuild_vectors=encode,
+        metadata_store=SimpleNamespace(
+            fetch_paragraph_vector_backfill_batch=lambda **kw: [{"paragraph_hash": "a"}],
+            get_paragraphs_by_hashes=lambda hashes: {},
+            mark_paragraph_vector_backfill_done=lambda hashes: events.append("done"),
+        ),
+    )
+    task = asyncio.create_task(MemoryVectorRuntimeService(kernel)._run_paragraph_backfill_once(limit=1, max_retry=1))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        if not fail_save:
+            task.cancel()
+            await asyncio.sleep(0)
+        assert not task.done() and not events and kernel._vector_space_write_lock.locked()
+    finally:
+        release.set()
+    with pytest.raises(OSError if fail_save else asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    assert events == ([] if fail_save else ["saved", "done"])
 
 
 @pytest.mark.asyncio

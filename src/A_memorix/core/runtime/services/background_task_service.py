@@ -225,11 +225,11 @@ class MemoryBackgroundTaskService(KernelServiceBase):
         try:
             while not self._background_stopping:
                 interval_minutes = max(1.0, float(self._cfg("advanced.auto_save_interval_minutes", 5) or 5))
-                await asyncio.sleep(interval_minutes * 60.0)
+                await self._sleep_background(interval_minutes * 60.0)
                 if self._background_stopping:
                     break
                 if bool(self._cfg("advanced.enable_auto_save", True)):
-                    self._persist()
+                    await self._runtime_dependency_service.persist_in_background()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -300,12 +300,12 @@ class MemoryBackgroundTaskService(KernelServiceBase):
             for name, store in self._runtime_vector_training_targets():
                 if self._background_stopping:
                     break
-                if not store.needs_training(runtime_threshold):
+                if not await cancellation_safe_to_thread(store.needs_training, runtime_threshold):
                     continue
                 summary = await self._warmup_vector_store_in_thread(store)
                 summaries[name] = summary
                 if bool(summary.get("trained", False)):
-                    self._save_vector_store(store)
+                    await cancellation_safe_to_thread(self._save_vector_store, store)
                     logger.info(
                         "运行期向量索引训练完成: "
                         f"pool={name}, vectors={summary.get('bin_count', 0)}, "

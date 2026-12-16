@@ -14,6 +14,7 @@ from src.common.logger import get_logger
 from src.config.config import config_manager
 
 from ...storage import VectorStore
+from ...utils.async_work import cancellation_safe_to_thread
 from ...utils.relation_write_service import RelationWriteService
 from ...utils.runtime_payloads import optional_int
 from ..search_runtime_initializer import build_search_runtime
@@ -102,6 +103,13 @@ class MemoryVectorRuntimeService(KernelServiceBase):
         max_retry: Optional[int] = None,
         trigger: str = "manual",
     ) -> Dict[str, Any]:
+        # 回填只对领取时的向量空间有效，切换模型和清理必须等待同一批次结束。
+        async with self._vector_space_write_lock, self._storage_cleanup_lock:
+            return await self._backfill_locked(limit, max_retry, trigger)
+
+    async def _backfill_locked(
+        self, limit: Optional[int], max_retry: Optional[int], trigger: str,
+    ) -> Dict[str, Any]:
         target_store = self._paragraph_store()
         if self.metadata_store is None or target_store is None or self.embedding_manager is None:
             return {"success": False, "processed": 0, "done": 0, "failed": 0, "trigger": trigger}
@@ -117,7 +125,9 @@ class MemoryVectorRuntimeService(KernelServiceBase):
 
         safe_limit = max(1, int(limit or self._paragraph_vector_backfill_batch_size()))
         safe_retry = max(1, int(max_retry or self._paragraph_vector_backfill_max_retry()))
-        rows = self.metadata_store.fetch_paragraph_vector_backfill_batch(limit=safe_limit, max_retry=safe_retry)
+        rows = await cancellation_safe_to_thread(
+            self.metadata_store.fetch_paragraph_vector_backfill_batch, limit=safe_limit, max_retry=safe_retry,
+        )
         if not rows:
             return {"success": True, "processed": 0, "done": 0, "failed": 0, "trigger": trigger}
 
@@ -126,12 +136,10 @@ class MemoryVectorRuntimeService(KernelServiceBase):
             for row in rows
             if str(row.get("paragraph_hash", "") or "").strip()
         ]
-        if pending_hashes:
-            self.metadata_store.mark_paragraph_vector_backfill_running(pending_hashes)
-
+        # 写锁串行化领取。完成前保留原队列状态，进程退出时无需恢复 running 任务。
         done_hashes: List[str] = []
         encode_items: List[tuple[str, str]] = []
-        paragraph_map = self.metadata_store.get_paragraphs_by_hashes(pending_hashes)
+        paragraph_map = await cancellation_safe_to_thread(self.metadata_store.get_paragraphs_by_hashes, pending_hashes)
         for paragraph_hash in pending_hashes:
             if paragraph_hash in target_store:
                 done_hashes.append(paragraph_hash)
@@ -164,13 +172,18 @@ class MemoryVectorRuntimeService(KernelServiceBase):
             if paragraph_hash in encoded_set:
                 self._vector_space_service.record_input("paragraph", paragraph_hash, content)
         for paragraph_hash in failed_hashes:
-            self.metadata_store.mark_paragraph_vector_backfill_failed(paragraph_hash, last_error)
+            await cancellation_safe_to_thread(self.metadata_store.mark_paragraph_vector_backfill_failed, paragraph_hash, last_error)
         if failed_hashes and self._embedding_fallback_enabled():
             self._set_embedding_degraded(active=True, reason=last_error[:500], checked_at=time.time())
 
         if done_hashes:
-            self.metadata_store.mark_paragraph_vector_backfill_done(done_hashes)
-            self._persist()
+            def persist_batch() -> None:
+                if self._vector_rebuild_status().get("vector_rebuild_required"):
+                    raise RuntimeError("向量库需要重建，无法提交段落回填")
+                self._persist()
+                self.metadata_store.mark_paragraph_vector_backfill_done(done_hashes)
+
+            await cancellation_safe_to_thread(persist_batch)
 
         return {
             "success": failed_count == 0,
@@ -413,7 +426,7 @@ class MemoryVectorRuntimeService(KernelServiceBase):
         item_type: str = "paragraph",
         checkpoint: Optional[VectorRebuildCheckpoint] = None,
     ) -> tuple[int, int, str, List[str], List[str]]:
-        target_store = vector_store or self.vector_store
+        target_store = vector_store if vector_store is not None else self.vector_store
         source_store = self._vector_space_sources.get("single")
         if source_store is not None and vector_store is None:
             reusable = [
@@ -656,7 +669,7 @@ class MemoryVectorRuntimeService(KernelServiceBase):
                 "detail": "已有向量重建任务正在运行",
             }
         switch_space = False
-        async with self._vector_rebuild_lock:
+        async with self._vector_rebuild_lock, self._vector_space_write_lock:
             stored_fingerprint = await self._vector_space_service.run_io(self._stored_embedding_fingerprint)
             if not dry_run and (self._active_vector_space_id or stored_fingerprint is not None):
                 await self._detect_current_embedding_dimension_for_rebuild()
@@ -794,7 +807,7 @@ class MemoryVectorRuntimeService(KernelServiceBase):
                 dimension=self._current_embedding_status_dimension(),
             )
 
-        original_inputs = dict(self._vector_space_inputs)
+        original_inputs = self._vector_space_inputs.copy()
         if not reuse_space:
             self._vector_space_sources = {}
         started = time.time()
