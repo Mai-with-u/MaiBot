@@ -328,11 +328,12 @@ async def test_planner_consumes_private_observation_without_preview_or_hook_payl
         assert result.private_screen
         assert result.request_messages == []
         assert service.planner_request_snapshot is not None
-        history_parts = [
-            part for item in service.planner_request_snapshot.request.context_items for part in _parts(item)
-        ]
-        assert any(isinstance(part, ContextTextPart) and MARKER in part.text for part in history_parts)
-        assert any(isinstance(part, ContextImagePart) for part in history_parts) is (expected == "image")
+        assert MARKER not in repr(service.planner_request_snapshot.request.context_items)
+        assert not any(
+            isinstance(part, ContextImagePart)
+            for item in service.planner_request_snapshot.request.context_items
+            for part in _parts(item)
+        )
         assert result.private_reply_snapshot is not None
         assert MARKER not in repr(result.private_reply_snapshot.request.context_items)
         assert not any(

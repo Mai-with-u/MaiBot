@@ -69,7 +69,7 @@ class FocusModeManager:
             return False
         targets = global_config.experimental.focus_chat_whitelist
         if targets and not any(
-            ChatConfigUtils.target_matches_session_with_wildcards(target, session_id, is_group_chat)
+            ChatConfigUtils.target_matches_session(target, session_id, is_group_chat)
             for target in targets
         ):
             return False
@@ -83,7 +83,7 @@ class FocusModeManager:
         groups = global_config.experimental.focus_groups
         for group in groups:
             if any(
-                ChatConfigUtils.target_matches_session_with_wildcards(target, session_id, session.is_group_session)
+                ChatConfigUtils.target_matches_session(target, session_id, session.is_group_session)
                 for target in group.targets
             ):
                 rules = [target.model_dump(mode="json") for target in group.targets]
