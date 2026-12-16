@@ -83,7 +83,7 @@ async def test_outbound_image_db_fallback_handles_compacted_reply_alias_hash_and
     msg_reply = _make_session_message("584880999", [ReplyComponent(target_message_id="584880728")])
     msg_text_only = _make_session_message("584881000", [TextComponent("纯文本消息")])
     msg_forward = _make_session_message(
-        "584881111",
+        "ROBOT1.0_forward_584881111",
         [
             ForwardNodeComponent(
                 [
@@ -155,8 +155,10 @@ async def test_outbound_image_db_fallback_handles_compacted_reply_alias_hash_and
     assert recent_scan_calls == 0
 
     # 4. 合并转发节点中的图片：通过短显示别名与图片 binary_hash 均可回溯
-    short_alias = to_display_message_id("584881111")
+    short_alias = to_display_message_id(msg_forward.message_id)
+    assert short_alias != msg_forward.message_id
     imgs_alias, _ = await agent_images.resolve_images(service, chat_a, [short_alias])
+    assert recent_scan_calls == 1
     assert len(imgs_alias) == 1
     assert imgs_alias[0].binary_data == nested_png
 
@@ -255,6 +257,23 @@ def test_fit_outbound_image_bytes_applies_exif_transpose_and_trns_transparency()
         pixel = out_trns.getpixel((16, 16))
         assert isinstance(pixel, tuple)
         assert pixel[0] > 240 and pixel[1] > 240 and pixel[2] > 240
+
+
+def test_fit_outbound_image_bytes_clamps_jpeg_max_dimension() -> None:
+    """超过 JPEG 单边像素上限（65500px）的超长条图应先等比限缩再压缩。"""
+    width, height = 66_000, 16
+    raw = os.urandom(width * height * 3)
+    img = Image.frombytes("RGB", (width, height), raw)
+    buf = BytesIO()
+    img.save(buf, format="PNG", compress_level=0)
+    tall_or_wide_bytes = buf.getvalue()
+    assert len(tall_or_wide_bytes) > agent_images.OUTBOUND_ACP_MAX_IMAGE_BYTES
+
+    fitted = agent_images._fit_outbound_image_bytes(tall_or_wide_bytes)
+    assert len(fitted) <= agent_images.OUTBOUND_ACP_MAX_IMAGE_BYTES
+    with Image.open(BytesIO(fitted)) as out:
+        assert out.format == "JPEG"
+        assert max(out.size) <= agent_images.OUTBOUND_JPEG_MAX_DIMENSION
 
 
 @pytest.mark.asyncio

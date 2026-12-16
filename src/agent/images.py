@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 # 可同时满足按 3 MiB 原始字节或按 3 MiB Base64 载荷限流的外部 ACP 对端与上游视觉 API；
 # 仅在出站图片超过该阈值时自动降采样转 JPEG，常规尺寸图片保持原始字节保真。
 OUTBOUND_ACP_MAX_IMAGE_BYTES = 2_100_000
+OUTBOUND_JPEG_MAX_DIMENSION = 65500
 
 
 def _fit_outbound_image_bytes(data: bytes, *, max_bytes: int = OUTBOUND_ACP_MAX_IMAGE_BYTES) -> bytes:
@@ -39,6 +40,12 @@ def _fit_outbound_image_bytes(data: bytes, *, max_bytes: int = OUTBOUND_ACP_MAX_
     base_w, base_h = rgb.size
     if base_w <= 0 or base_h <= 0:
         raise ValueError("图片尺寸无效")
+    max_dim = max(base_w, base_h)
+    if max_dim > OUTBOUND_JPEG_MAX_DIMENSION:
+        clamp_ratio = OUTBOUND_JPEG_MAX_DIMENSION / max_dim
+        base_w = max(1, int(base_w * clamp_ratio))
+        base_h = max(1, int(base_h * clamp_ratio))
+        rgb = rgb.resize((base_w, base_h), Image.Resampling.LANCZOS)
 
     best = data
     scales = (1.0, 0.85, 0.72, 0.6, 0.5, 0.4, 0.32, 0.25, 0.18, 0.12, 0.08, 0.05)
