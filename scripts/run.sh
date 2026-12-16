@@ -668,8 +668,8 @@ run_installation() {
     # Python版本检查
     check_python() {
         PYTHON_VERSION=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
-        if ! python3 -c "import sys; exit(0) if sys.version_info >= (3,10) else exit(1)"; then
-            whiptail --title "⚠️ [3/5] Python 版本过低" --msgbox "检测到 Python 版本为 $PYTHON_VERSION，需要 3.10 或以上！\n请升级 Python 后重新运行本脚本。" 10 60
+        if ! python3 -c "import sys; exit(0) if sys.version_info >= (3,12) else exit(1)"; then
+            whiptail --title "⚠️ [3/5] Python 版本过低" --msgbox "检测到 Python 版本为 $PYTHON_VERSION，需要 3.12 或以上！\n请升级 Python 后重新运行本脚本。" 10 60
             exit 1
         fi
     }
@@ -788,9 +788,8 @@ run_installation() {
 
     echo -e "${GREEN}安装Python依赖...${RESET}"
     select_pypi_index_url
-    pip install -r MaiBot/requirements.txt
     cd MaiBot
-    pip install uv
+    pip install "${UV_PIP_INDEX_OPTION[@]}" uv
     uv pip install "${UV_PIP_INDEX_OPTION[@]}" -r requirements.txt
     cd ..
 
@@ -814,7 +813,7 @@ run_installation() {
         cat > /etc/systemd/system/${SERVICE_NAME}.service <<EOF
 [Unit]
 Description=MaiCore
-After=network.target ${SERVICE_NAME_NBADAPTER}.service
+After=network.target
 
 [Service]
 Type=simple
@@ -846,7 +845,7 @@ EOF
         cat > /etc/systemd/system/${SERVICE_NAME_NBADAPTER}.service <<EOF
 [Unit]
 Description=MaiBot Napcat Adapter
-After=network.target mongod.service ${SERVICE_NAME}.service
+After=network.target ${SERVICE_NAME}.service
 
 [Service]
 Type=simple
@@ -868,7 +867,7 @@ EOF
     if [[ "$IS_MACOS" == true ]]; then
         whiptail --title "🎉 安装完成" --msgbox "MaiCore安装完成！\n已创建 launchctl 服务：${LAUNCHD_LABEL_MAIN}、${LAUNCHD_LABEL_NBADAPTER}\n\n首次加载：launchctl bootstrap ${LAUNCHD_DOMAIN} ${LAUNCHD_PLIST_MAIN}\n重启服务：launchctl kickstart -k ${LAUNCHD_DOMAIN}/${LAUNCHD_LABEL_MAIN}\n查看状态：launchctl print ${LAUNCHD_DOMAIN}/${LAUNCHD_LABEL_MAIN}" 14 100
     else
-        whiptail --title "🎉 安装完成" --msgbox "MaiCore安装完成！\n已创建系统服务：${SERVICE_NAME}、${SERVICE_NAME_WEB}、${SERVICE_NAME_NBADAPTER}\n\n使用以下命令管理服务：\n启动服务：systemctl start ${SERVICE_NAME}\n查看状态：systemctl status ${SERVICE_NAME}" 14 60
+        whiptail --title "🎉 安装完成" --msgbox "MaiCore安装完成！\n已创建系统服务：${SERVICE_NAME}、${SERVICE_NAME_NBADAPTER}\n\n使用以下命令管理服务：\n启动服务：systemctl start ${SERVICE_NAME}\n查看状态：systemctl status ${SERVICE_NAME}" 14 60
     fi
 }
 

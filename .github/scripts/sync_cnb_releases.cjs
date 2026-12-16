@@ -65,6 +65,16 @@ async function upload(api, repo, releaseId, asset, file, fetcher = fetch) {
   await api(`${verify.pathname.slice(1)}${verify.search}`, 'POST');
 }
 
+function metadataChanged(target, metadata) {
+  return (
+    target.name !== metadata.name ||
+    target.body !== metadata.body ||
+    target.draft !== metadata.draft ||
+    target.prerelease !== metadata.prerelease ||
+    target.is_latest !== (metadata.make_latest === 'true')
+  );
+}
+
 async function syncRelease(source, latestId, api, repo, directory, gh = github,
   transfer = { download, upload, sha256 }) {
   assert.ok(!source.draft, '不允许同步草稿 Release');
@@ -82,10 +92,12 @@ async function syncRelease(source, latestId, api, repo, directory, gh = github,
     // Git refs have already been mirrored; target an existing tag, never a moving branch.
     target = await api(base, 'POST', { ...metadata, tag_name: source.tag_name,
       target_commitish: source.tag_name });
-  } else {
+  } else if (metadataChanged(target, metadata)) {
     await api(`${base}/${encodeURIComponent(target.id)}`, 'PATCH', metadata);
   }
-  const assets = await gh(`releases/${source.id}/assets?per_page=100`, true);
+  const assets = Array.isArray(source.assets) && source.assets.length < 100
+    ? source.assets
+    : await gh(`releases/${source.id}/assets?per_page=100`, true);
   const existing = new Map((target.assets || []).map(asset => [asset.name, asset]));
   const report = { tag: source.tag_name, uploaded: [], skipped: [] };
   for (const asset of assets) {
@@ -93,7 +105,12 @@ async function syncRelease(source, latestId, api, repo, directory, gh = github,
     const prior = existing.get(asset.name);
     const sourceDigest = /^sha256:[a-f0-9]{64}$/.test(asset.digest) ? asset.digest.slice(7) : null;
     const priorDigest = prior?.hash_algo?.toLowerCase() === 'sha256' ? prior.hash_value.toLowerCase() : null;
-    if (prior && sourceDigest && priorDigest === sourceDigest && prior.size === asset.size) {
+    const canTrustTimestamp = Boolean(
+      prior && !sourceDigest && priorDigest && prior.size === asset.size &&
+      asset.updated_at && prior.updated_at &&
+      Date.parse(prior.updated_at) >= Date.parse(asset.updated_at),
+    );
+    if (prior && ((sourceDigest && priorDigest === sourceDigest && prior.size === asset.size) || canTrustTimestamp)) {
       report.skipped.push(asset.name);
       continue;
     }
@@ -133,20 +150,38 @@ async function syncRelease(source, latestId, api, repo, directory, gh = github,
   return report;
 }
 
+async function loadReleases(gh = github, env = process.env, readFile = fs.readFile) {
+  let targetTag = (env.RELEASE_TAG || '').trim();
+  if (!targetTag && env.GITHUB_EVENT_NAME === 'release' && env.GITHUB_EVENT_PATH) {
+    const payload = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, 'utf8'));
+    targetTag = (payload.release?.tag_name || '').trim();
+  }
+  if (targetTag) {
+    const source = await gh(`releases/tags/${encodeURIComponent(targetTag)}`);
+    if (!source || source.draft) {
+      return { releases: [], latestId: null };
+    }
+    const latest = source.prerelease ? null : await gh('releases/latest');
+    return { releases: [source], latestId: latest?.id ?? null };
+  }
+  const releases = (await gh('releases?per_page=100', true)).filter(release => !release.draft);
+  const latest = releases.some(release => !release.prerelease) ? await gh('releases/latest') : null;
+  // Latest is processed last so backfilling older releases cannot change the latest pointer.
+  releases.sort((a, b) => Number(a.id === latest?.id) - Number(b.id === latest?.id));
+  return { releases, latestId: latest?.id ?? null };
+}
+
 async function main() {
   const config = configuration();
   assert.ok(config.token, '请配置 CNB_TOKEN（需 repo-release:rw 权限）');
   const api = apiClient(config.token);
-  const releases = (await github('releases?per_page=100', true)).filter(release => !release.draft);
-  const latest = releases.some(release => !release.prerelease) ? await github('releases/latest') : null;
-  // Latest is processed last so backfilling older releases cannot change the latest pointer.
-  releases.sort((a, b) => Number(a.id === latest?.id) - Number(b.id === latest?.id));
+  const { releases, latestId } = await loadReleases(github);
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'maibot-cnb-releases-'));
   const results = [];
   try {
     for (const source of releases) {
       try {
-        const result = await syncRelease(source, latest?.id, api, config.mirrorPath, directory);
+        const result = await syncRelease(source, latestId, api, config.mirrorPath, directory);
         results.push({ ...result, status: 'synced' });
         console.log(`${source.tag_name}: 上传 ${result.uploaded.length}，已同步 ${result.skipped.length}`);
       } catch (error) {
@@ -167,7 +202,7 @@ async function main() {
   }
 }
 
-module.exports = { syncRelease, upload, download, sha256 };
+module.exports = { syncRelease, upload, download, sha256, metadataChanged, loadReleases };
 if (require.main === module) main().catch(error => {
   console.error(redact(error.message, process.env.CNB_TOKEN));
   process.exitCode = 1;

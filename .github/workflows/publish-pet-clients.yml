@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   resolve:
-    if: github.repository == 'Mai-with-u/MaiBot' && contains(fromJSON('["release","push","workflow_dispatch","workflow_call"]'), github.event_name) && (github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft))
+    if: github.repository == 'Mai-with-u/MaiBot' && contains(fromJSON('["release","workflow_dispatch","workflow_call"]'), github.event_name) && (github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -59,12 +59,12 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.ready == 'true'
     name: Build ${{ matrix.platform }} pet
-    runs-on: windows-2022
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.verify_android_only && '["android"]' || '["windows", "android"]') }}
+        include: ${{ fromJSON(inputs.verify_android_only && '[{"platform":"android","os":"ubuntu-24.04"}]' || '[{"platform":"windows","os":"windows-2022"},{"platform":"android","os":"ubuntu-24.04"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,12 +86,14 @@ jobs:
           package-manager-cache: false
       - name: Install Rust stable
         if: matrix.platform == 'windows'
+        shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup default stable
       - name: Build Windows installer
         if: matrix.platform == 'windows'
+        shell: pwsh
         working-directory: source/pet-clients/desktop
         run: |
           npm ci
@@ -100,38 +102,45 @@ jobs:
 
       - name: Restore Android release signing key
         if: matrix.platform == 'android'
+        shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.MAIBOT_ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.MAIBOT_ANDROID_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.MAIBOT_ANDROID_KEY_ALIAS }}
         run: |
-          if (!$env:KEYSTORE_BASE64 -or !$env:STORE_PASSWORD -or !$env:KEY_ALIAS) {
-            throw 'Configure MAIBOT_ANDROID_KEYSTORE_BASE64, MAIBOT_ANDROID_STORE_PASSWORD and MAIBOT_ANDROID_KEY_ALIAS repository secrets first.'
-          }
-          $keyPath = Join-Path $env:RUNNER_TEMP 'maibot-android-release.jks'
-          [IO.File]::WriteAllBytes($keyPath, [Convert]::FromBase64String($env:KEYSTORE_BASE64))
-          "MAIBOT_ANDROID_KEYSTORE=$keyPath" >> $env:GITHUB_ENV
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo 'Configure MAIBOT_ANDROID_KEYSTORE_BASE64, MAIBOT_ANDROID_STORE_PASSWORD and MAIBOT_ANDROID_KEY_ALIAS repository secrets first.' >&2
+            exit 1
+          fi
+          key_path="$RUNNER_TEMP/maibot-android-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$key_path"
+          echo "MAIBOT_ANDROID_KEYSTORE=$key_path" >> "$GITHUB_ENV"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: matrix.platform == 'android'
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            source/pet-clients/android/**/*.gradle
+            source/pet-clients/android/gradle/wrapper/gradle-wrapper.properties
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         if: matrix.platform == 'android'
         with:
           packages: 'platforms;android-35 build-tools;35.0.0'
       - name: Build and check signed Android APK
         if: matrix.platform == 'android'
+        shell: bash
         working-directory: source/pet-clients/android
         env:
           MAIBOT_ANDROID_STORE_PASSWORD: ${{ secrets.MAIBOT_ANDROID_STORE_PASSWORD }}
           MAIBOT_ANDROID_KEY_ALIAS: ${{ secrets.MAIBOT_ANDROID_KEY_ALIAS }}
           MAIBOT_ANDROID_KEY_PASSWORD: ${{ secrets.MAIBOT_ANDROID_KEY_PASSWORD }}
         run: |
-          ./gradlew.bat :app:assembleRelease :app:lintRelease --console=plain
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:ANDROID_HOME/build-tools/35.0.0/apksigner.bat" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          set -euo pipefail
+          bash gradlew :app:assembleRelease :app:lintRelease --console=plain
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
       - name: Collect installer and checksum
         env:
           PET_PLATFORM: ${{ matrix.platform }}
@@ -144,9 +153,8 @@ jobs:
           retention-days: 30
       - name: Remove signing key
         if: always() && matrix.platform == 'android'
-        run: |
-          $keyPath = Join-Path $env:RUNNER_TEMP 'maibot-android-release.jks'
-          if (Test-Path -LiteralPath $keyPath) { Remove-Item -LiteralPath $keyPath -Force }
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/maibot-android-release.jks"
 
   attach:
     name: Attach successful builds to the existing release

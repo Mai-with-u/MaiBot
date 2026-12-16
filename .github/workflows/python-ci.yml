@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '1' }}
           persist-credentials: false
 
       - name: Check changed paths and build test matrix
@@ -54,8 +54,13 @@ jobs:
           case "$EVENT_NAME" in
             pull_request) BASE_REF='HEAD^1' ;;
             push)
-              if [[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-                BASE_REF="$PUSH_BEFORE"
+              if [[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
+                if ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                  git fetch --no-tags --depth=1 origin "$PUSH_BEFORE" || true
+                fi
+                if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                  BASE_REF="$PUSH_BEFORE"
+                fi
               fi
               ;;
           esac
@@ -101,7 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name != 'push' && '0' || '1' }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '2' || '1' }}
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -110,8 +115,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
+          enable-cache: false
 
       - name: Check pyproject.toml and requirements.txt sync
         id: sync
@@ -130,6 +134,9 @@ jobs:
         env:
           EVENT_BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
+          if [[ "$EVENT_BASE" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$EVENT_BASE" =~ ^0+$ ]] && ! git cat-file -e "${EVENT_BASE}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$EVENT_BASE" || true
+          fi
           for base in "$EVENT_BASE" 'HEAD^1'; do
             if [[ -n "$base" ]] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
               echo "Checking Ruff formatting against $base"
@@ -166,6 +173,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
+          cache-suffix: dev-typecheck-${{ runner.os }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

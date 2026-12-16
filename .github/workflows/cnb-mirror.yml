@@ -4,16 +4,28 @@ on:
   push:
     branches: ['**']
     tags: ['**']
-  create:
   delete:
   # GITHUB_TOKEN pushes do not trigger another push workflow.
   # The completion event wakes the mirror. Both scripts come from main and read published refs/releases.
   workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: ['Publish MaiBot', 'Prepare Main Release']
+    workflows: ['Publish MaiBot', 'Prepare Main Release', 'Build Pet Clients (Manual)']
     types: [completed]
+  release:
+    types: [published, edited]
   schedule:
     - cron: '30 7,18 * * *'
   workflow_dispatch:
+    inputs:
+      sync_releases:
+        description: '同时同步 GitHub Releases 与附件'
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: '仅同步指定 Release tag（留空则全量对账）'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -25,8 +37,8 @@ concurrency:
 jobs:
   sync:
     if: github.repository == 'Mai-with-u/MaiBot' && vars.CNB_GROUP != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,11 +57,32 @@ jobs:
           CNB_GROUP: ${{ vars.CNB_GROUP }}
           CNB_MAIBOT_REPO: ${{ vars.CNB_MAIBOT_REPO }}
         run: node .github/scripts/sync_cnb_mirror.cjs
+      - name: Synchronize published releases and attachments
+        if: |
+          github.event_name == 'release' ||
+          github.event_name == 'schedule' ||
+          (github.event_name == 'workflow_dispatch' && inputs.sync_releases) ||
+          (github.event_name == 'workflow_run' && contains(fromJSON('["Build Pet Clients (Manual)","Publish MaiBot"]'), github.event.workflow_run.name))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_GROUP: ${{ vars.CNB_GROUP }}
+          CNB_MAIBOT_REPO: ${{ vars.CNB_MAIBOT_REPO }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: node .github/scripts/sync_cnb_releases.cjs
       - name: Upload synchronization status
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: maibot-cnb-mirror-status
           path: cnb-sync-output/maibot.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload release synchronization report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cnb-release-sync-status
+          path: cnb-sync-output/releases.json
           if-no-files-found: ignore
           retention-days: 14

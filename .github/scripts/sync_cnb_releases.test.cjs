@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { syncRelease, upload, sha256 } = require('./sync_cnb_releases.cjs');
+const { syncRelease, upload, sha256, loadReleases } = require('./sync_cnb_releases.cjs');
 
 const bytes = Buffer.from('installer');
 const hash = createHash('sha256').update(bytes).digest('hex');
@@ -135,4 +135,91 @@ test('上传失败不调用确认', async t => {
     return new Response('', { status: 500 });
   }), /上传失败/);
   assert.equal(calls, 1);
+});
+
+test('元数据一致且复用 source.assets 时跳过 PATCH 与额外 assets 请求', async t => {
+  const calls = [];
+  const sourceWithAssets = { ...source, assets: [asset] };
+  const result = await syncRelease(sourceWithAssets, 3, async (...args) => {
+    calls.push(args);
+    return {
+      id: 'cnb1', name: '标题', body: '发布说明', draft: false, prerelease: false, is_latest: true,
+      assets: [saved],
+    };
+  }, 'org/repo', await directory(t), () => assert.fail('已有完整 source.assets 时不应额外请求 assets'), {
+    download: () => assert.fail('无需重新下载'), upload: () => assert.fail('无需重新上传'), sha256,
+  });
+  assert.deepEqual(result.skipped, ['pet.apk']);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], ['org/repo/-/releases/tags/v1']);
+});
+
+test('元数据变化时触发 PATCH 更新', async t => {
+  const calls = [];
+  const sourceWithAssets = { ...source, assets: [asset] };
+  await syncRelease(sourceWithAssets, 3, async (...args) => {
+    calls.push(args);
+    return {
+      id: 'cnb1', name: '旧标题', body: '发布说明', draft: false, prerelease: false, is_latest: true,
+      assets: [saved],
+    };
+  }, 'org/repo', await directory(t), () => assert.fail('不应额外请求 assets'), {
+    download: () => assert.fail('无需重新下载'), upload: () => assert.fail('无需重新上传'), sha256,
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][1], 'PATCH');
+});
+
+test('缺少 digest 的历史附件在时间戳与大小匹配且已有 CNB SHA256 时跳过重下', async t => {
+  const legacyAsset = {
+    name: 'pet.apk', state: 'uploaded', size: bytes.length,
+    browser_download_url: 'https://github.com/asset', updated_at: '2025-01-01T00:00:00Z',
+  };
+  const cnbAsset = {
+    ...saved, updated_at: '2025-01-02T00:00:00Z',
+  };
+  const result = await syncRelease(
+    { ...source, assets: [legacyAsset] },
+    3,
+    async () => ({
+      id: 'cnb1', name: '标题', body: '发布说明', draft: false, prerelease: false, is_latest: true,
+      assets: [cnbAsset],
+    }),
+    'org/repo',
+    await directory(t),
+    () => assert.fail('不应额外请求 assets'),
+    { download: () => assert.fail('无需重新下载'), upload: () => assert.fail('无需重新上传'), sha256 },
+  );
+  assert.deepEqual(result.skipped, ['pet.apk']);
+});
+
+test('release 事件或 RELEASE_TAG 仅增量查询目标 tag', async t => {
+  const dir = await directory(t);
+  const eventPath = path.join(dir, 'event.json');
+  await fs.writeFile(eventPath, JSON.stringify({ release: { tag_name: 'v1.2.0' } }));
+  const ghRoutes = [];
+  const gh = async (route) => {
+    ghRoutes.push(route);
+    if (route === 'releases/tags/v1.2.0') {
+      return { id: 10, tag_name: 'v1.2.0', prerelease: false, draft: false };
+    }
+    if (route === 'releases/latest') {
+      return { id: 10, tag_name: 'v1.2.0' };
+    }
+    assert.fail(`不应全量请求: ${route}`);
+  };
+  const loaded = await loadReleases(gh, { GITHUB_EVENT_NAME: 'release', GITHUB_EVENT_PATH: eventPath });
+  assert.equal(loaded.releases.length, 1);
+  assert.equal(loaded.releases[0].tag_name, 'v1.2.0');
+  assert.equal(loaded.latestId, 10);
+  assert.deepEqual(ghRoutes, ['releases/tags/v1.2.0', 'releases/latest']);
+
+  const tagRoutes = [];
+  const loadedByEnv = await loadReleases(async (route) => {
+    tagRoutes.push(route);
+    return { id: 11, tag_name: 'v1.3.0-rc1', prerelease: true, draft: false };
+  }, { RELEASE_TAG: 'v1.3.0-rc1' });
+  assert.equal(loadedByEnv.releases.length, 1);
+  assert.equal(loadedByEnv.latestId, null);
+  assert.deepEqual(tagRoutes, ['releases/tags/v1.3.0-rc1']);
 });

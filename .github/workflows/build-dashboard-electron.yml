@@ -41,8 +41,32 @@ jobs:
           test -n "$(git for-each-ref --format='%(refname)' --contains "$commit" refs/remotes/origin/ refs/tags/)"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
-  build:
+  check:
     needs: source
+    name: Quality Checks (Typecheck, Lint, Test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Dashboard (Bun + Cache)
+        uses: ./.github/actions/setup-dashboard # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
+        with:
+          skip-electron-download: "true"
+
+      - name: Run quality checks
+        working-directory: dashboard
+        shell: bash
+        run: |
+          bun run typecheck
+          bun run lint
+          bun run test:run
+
+  build:
+    needs: [source, check]
     name: Build Electron (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -60,14 +84,6 @@ jobs:
         uses: ./.github/actions/setup-dashboard # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
         with:
           skip-electron-download: "false"
-
-      - name: Run quality checks before packaging
-        working-directory: dashboard
-        shell: bash
-        run: |
-          bun run typecheck
-          bun run lint
-          bun run test:run
 
       - name: Package Electron installer
         working-directory: dashboard

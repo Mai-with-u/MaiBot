@@ -67,6 +67,7 @@ jobs:
         uses: crowdin/github-action@c056ce8775da27bb0648edc1b2164349b2a25cc0 # v3.6.1
         with:
           config: crowdin.yml
+          crowdin_branch_name: ${{ matrix.base_branch }}
           skip_ref_checkout: true
           upload_sources: true
           upload_translations: false
@@ -105,6 +106,7 @@ jobs:
         uses: crowdin/github-action@c056ce8775da27bb0648edc1b2164349b2a25cc0 # v3.6.1
         with:
           config: crowdin.yml
+          crowdin_branch_name: ${{ inputs.base_branch }}
           skip_ref_checkout: true
           upload_sources: true
           upload_translations: true

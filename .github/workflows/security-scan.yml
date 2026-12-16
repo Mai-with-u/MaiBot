@@ -176,8 +176,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: needs.changes.outputs.python == 'true'
         with:
-          enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
+          enable-cache: false
 
       - name: Resolve Python runtime dependencies for this runner
         if: needs.changes.outputs.python == 'true'

@@ -9,12 +9,13 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
+from collections import defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from sys import path as sys_path
-from typing import Any, List, Optional, Sequence, cast
+from typing import Any, DefaultDict, List, Optional, Sequence, cast
 
 import asyncio
 import io
@@ -328,36 +329,50 @@ def run_kmeans(normalized_vectors: np.ndarray, *, cluster_count: int, seed: int,
         return np.zeros(sample_count, dtype=np.int32)
 
     rng = np.random.default_rng(seed)
-    centroid_indices = [int(rng.integers(0, sample_count))]
+    first_index = int(rng.integers(0, sample_count))
+    centroid_indices = [first_index]
+    selected_indices = {first_index}
+    # 增量维护每个样本到最近已选中心的距离，初始化复杂度由 O(N*K^2*D) 降为 O(N*K*D)。
+    closest_distances = np.maximum(1.0 - normalized_vectors @ normalized_vectors[first_index], 0.0)
+    closest_distances[first_index] = 0.0
     while len(centroid_indices) < cluster_count:
-        selected = normalized_vectors[centroid_indices]
-        similarity = normalized_vectors @ selected.T
-        distance = 1.0 - np.max(similarity, axis=1)
-        distance = np.maximum(distance, 0.0)
-        distance[centroid_indices] = 0.0
-        total_distance = float(distance.sum())
+        total_distance = float(closest_distances.sum())
         if total_distance <= 0:
-            remaining_indices = [index for index in range(sample_count) if index not in centroid_indices]
-            centroid_indices.append(remaining_indices[0])
-            continue
-        probabilities = distance / total_distance
-        centroid_indices.append(int(rng.choice(sample_count, p=probabilities)))
+            next_index = next(index for index in range(sample_count) if index not in selected_indices)
+        else:
+            probabilities = closest_distances / total_distance
+            next_index = int(rng.choice(sample_count, p=probabilities))
+            if next_index in selected_indices:
+                next_index = next(index for index in range(sample_count) if index not in selected_indices)
+        centroid_indices.append(next_index)
+        selected_indices.add(next_index)
+        if len(centroid_indices) < cluster_count:
+            next_distances = np.maximum(1.0 - normalized_vectors @ normalized_vectors[next_index], 0.0)
+            np.minimum(closest_distances, next_distances, out=closest_distances)
+            closest_distances[centroid_indices] = 0.0
 
     centroids = normalized_vectors[centroid_indices].copy()
     labels = np.full(sample_count, -1, dtype=np.int32)
     for _ in range(max_iter):
-        next_labels = np.argmax(normalized_vectors @ centroids.T, axis=1).astype(np.int32)
+        similarity_matrix = normalized_vectors @ centroids.T
+        next_labels = np.argmax(similarity_matrix, axis=1).astype(np.int32)
         if np.array_equal(next_labels, labels):
             break
         labels = next_labels
-        for cluster_index in range(cluster_count):
-            member_vectors = normalized_vectors[labels == cluster_index]
-            if len(member_vectors) == 0:
-                farthest_index = int(np.argmin(np.max(normalized_vectors @ centroids.T, axis=1)))
+        order = np.argsort(labels, kind="stable")
+        counts = np.bincount(labels, minlength=cluster_count)
+        groups = np.split(order, np.cumsum(counts[:-1]))
+        max_similarities: Optional[np.ndarray] = None
+        for cluster_index, member_indices in enumerate(groups):
+            if len(member_indices) == 0:
+                if max_similarities is None:
+                    max_similarities = np.max(similarity_matrix, axis=1)
+                farthest_index = int(np.argmin(max_similarities))
                 centroids[cluster_index] = normalized_vectors[farthest_index]
                 labels[farthest_index] = cluster_index
+                max_similarities[farthest_index] = 1.0
                 continue
-            centroid = member_vectors.mean(axis=0)
+            centroid = normalized_vectors[member_indices].mean(axis=0)
             norm = float(np.linalg.norm(centroid))
             if norm <= 0:
                 raise ValueError(f"聚类 {cluster_index} 中心向量为零")
@@ -368,12 +383,14 @@ def run_kmeans(normalized_vectors: np.ndarray, *, cluster_count: int, seed: int,
 def build_cluster_centers(normalized_vectors: np.ndarray, labels: np.ndarray, cluster_count: int) -> np.ndarray:
     """根据聚类标签计算中心向量。"""
 
+    order = np.argsort(labels, kind="stable")
+    counts = np.bincount(labels, minlength=cluster_count)
+    groups = np.split(order, np.cumsum(counts[:-1]))
     centers: List[np.ndarray] = []
-    for cluster_id in range(cluster_count):
-        member_vectors = normalized_vectors[labels == cluster_id]
-        if len(member_vectors) == 0:
+    for cluster_id, member_indices in enumerate(groups):
+        if len(member_indices) == 0:
             raise ValueError(f"聚类 {cluster_id} 没有成员")
-        center = member_vectors.mean(axis=0)
+        center = normalized_vectors[member_indices].mean(axis=0)
         norm = float(np.linalg.norm(center))
         if norm <= 0:
             raise ValueError(f"聚类 {cluster_id} 中心向量为零")
@@ -389,9 +406,13 @@ def build_cluster_summaries(
 ) -> List[dict[str, Any]]:
     """生成轻量聚类摘要。"""
 
+    members_by_cluster: DefaultDict[int, List[int]] = defaultdict(list)
+    for index, label in enumerate(labels):
+        members_by_cluster[int(label)].append(index)
+
     summaries: List[dict[str, Any]] = []
-    for cluster_id in sorted(set(int(label) for label in labels)):
-        member_indices = [index for index, label in enumerate(labels) if int(label) == cluster_id]
+    for cluster_id in sorted(members_by_cluster):
+        member_indices = members_by_cluster[cluster_id]
         top_members = [
             {
                 "id": samples[index].id,

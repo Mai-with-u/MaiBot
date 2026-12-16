@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -47,6 +48,14 @@ class UsageRecord:
     completion_tokens: int
     total_tokens: int
     model_assign_name: str
+
+
+@dataclass(frozen=True)
+class UsageStageIndex:
+    """按 request_type 分组并按时间排序的用量索引，用于二分窗口检索。"""
+
+    records: list[UsageRecord]
+    timestamps: list[datetime]
 
 
 @dataclass
@@ -209,6 +218,7 @@ def load_prompt_record(
     *,
     stage: str,
     usage: Optional[UsageRecord],
+    timestamp: Optional[datetime] = None,
 ) -> PromptRecord:
     data = json.loads(path.read_text(encoding="utf-8"))
     section_texts: DefaultDict[str, list[str]] = defaultdict(list)
@@ -257,7 +267,7 @@ def load_prompt_record(
         path=path,
         stage=stage,
         chat_dir=path.parent.name,
-        timestamp=parse_file_timestamp(path),
+        timestamp=timestamp if timestamp is not None else parse_file_timestamp(path),
         section_chars=section_chars,
         section_estimated_tokens=section_estimated_tokens,
         tool_definition_chars=tool_definition_chars,
@@ -326,6 +336,23 @@ def load_usage_records(db_path: Path, since: datetime | None, until: datetime | 
     return usage_records
 
 
+def build_usage_index(usage_records: Iterable[UsageRecord]) -> dict[str, UsageStageIndex]:
+    """构建按阶段分组且按时间升序排列的用量索引。"""
+
+    grouped: DefaultDict[str, list[UsageRecord]] = defaultdict(list)
+    for usage in usage_records:
+        grouped[usage.request_type].append(usage)
+
+    index: dict[str, UsageStageIndex] = {}
+    for request_type, records in grouped.items():
+        records.sort(key=lambda item: (item.timestamp, item.id))
+        index[request_type] = UsageStageIndex(
+            records=records,
+            timestamps=[item.timestamp for item in records],
+        )
+    return index
+
+
 def find_matching_usage(
     *,
     usage_records: Iterable[UsageRecord],
@@ -333,14 +360,25 @@ def find_matching_usage(
     stage: str,
     timestamp: datetime,
     max_seconds: float,
+    usage_index: Optional[dict[str, UsageStageIndex]] = None,
 ) -> Optional[UsageRecord]:
     request_type = REQUEST_TYPE_BY_STAGE.get(stage, "")
+    if usage_index is not None:
+        stage_index = usage_index.get(request_type)
+        if stage_index is None or max_seconds < 0:
+            return None
+        # 边界外扩 1ms 防止浮点数与 timedelta 舍入差异漏掉边界样本，精确比较仍在循环内执行。
+        window = timedelta(seconds=max_seconds, milliseconds=1)
+        lo = bisect_left(stage_index.timestamps, timestamp - window)
+        hi = bisect_right(stage_index.timestamps, timestamp + window)
+        candidates: Iterable[UsageRecord] = (stage_index.records[idx] for idx in range(lo, hi))
+    else:
+        candidates = (usage for usage in usage_records if usage.request_type == request_type)
+
     best_record: Optional[UsageRecord] = None
     best_delta = max_seconds + 1.0
-    for usage in usage_records:
+    for usage in candidates:
         if usage.id in used_usage_ids:
-            continue
-        if usage.request_type != request_type:
             continue
         delta = abs((usage.timestamp - timestamp).total_seconds())
         if delta <= max_seconds and delta < best_delta:
@@ -351,15 +389,15 @@ def find_matching_usage(
     return best_record
 
 
-def iter_prompt_files(
+def iter_prompt_files_with_timestamps(
     root: Path,
     stages: list[str],
     *,
     chat_filter: str,
     since: datetime | None,
     until: datetime | None,
-) -> list[tuple[str, Path]]:
-    files: list[tuple[str, Path]] = []
+) -> list[tuple[str, Path, datetime]]:
+    dated_files: list[tuple[str, Path, datetime]] = []
     for stage in stages:
         stage_dir = root / stage
         if not stage_dir.exists():
@@ -372,12 +410,32 @@ def iter_prompt_files(
                 continue
             if until is not None and timestamp > until:
                 continue
-            files.append((stage, path))
-    files.sort(key=lambda item: parse_file_timestamp(item[1]))
-    return files
+            dated_files.append((stage, path, timestamp))
+    dated_files.sort(key=lambda item: item[2])
+    return dated_files
 
 
-def apply_limit(files: list[tuple[str, Path]], limit: int) -> list[tuple[str, Path]]:
+def iter_prompt_files(
+    root: Path,
+    stages: list[str],
+    *,
+    chat_filter: str,
+    since: datetime | None,
+    until: datetime | None,
+) -> list[tuple[str, Path]]:
+    return [
+        (stage, path)
+        for stage, path, _ in iter_prompt_files_with_timestamps(
+            root,
+            stages,
+            chat_filter=chat_filter,
+            since=since,
+            until=until,
+        )
+    ]
+
+
+def apply_limit(files: list[Any], limit: int) -> list[Any]:
     if limit <= 0 or len(files) <= limit:
         return files
     return files[-limit:]
@@ -415,6 +473,17 @@ def variance(values: list[float]) -> float:
         return 0.0
     mean_value = sum(values) / len(values)
     return sum((value - mean_value) ** 2 for value in values) / len(values)
+
+
+def variance_from_nonzeros(values: list[float], total_count: int) -> float:
+    """基于非零样本列表与总样本数一次计算总体方差，其余样本视为 0。"""
+
+    if total_count <= 0:
+        return 0.0
+    mean_value = sum(values) / total_count
+    zero_count = total_count - len(values)
+    sq_sum = sum((value - mean_value) ** 2 for value in values) + zero_count * (mean_value**2)
+    return sq_sum / total_count
 
 
 def standard_deviation(value: float) -> float:
@@ -468,10 +537,38 @@ def format_percent(value: float) -> str:
 
 def build_section_rows(records: list[PromptRecord]) -> list[dict[str, Any]]:
     aggregates = aggregate_records(records)
+    records_by_stage: dict[str, list[PromptRecord]] = {"all": records, **{stage: [] for stage in DEFAULT_STAGES}}
+    matched_by_stage: dict[str, list[PromptRecord]] = {"all": [], **{stage: [] for stage in DEFAULT_STAGES}}
+    estimated_values: dict[str, DefaultDict[str, list[float]]] = {
+        stage: defaultdict(list) for stage in ("all", *DEFAULT_STAGES)
+    }
+    calibrated_values: dict[str, DefaultDict[str, list[float]]] = {
+        stage: defaultdict(list) for stage in ("all", *DEFAULT_STAGES)
+    }
+
+    for record in records:
+        if record.stage in records_by_stage:
+            records_by_stage[record.stage].append(record)
+        has_usage = record.usage is not None
+        if has_usage:
+            matched_by_stage["all"].append(record)
+            if record.stage in matched_by_stage:
+                matched_by_stage[record.stage].append(record)
+        estimated_total = max(record.estimated_prompt_tokens, 1)
+        actual_prompt_tokens = record.actual_prompt_tokens
+        stages_for_record = ("all", record.stage) if record.stage in DEFAULT_STAGES else ("all",)
+        for section, estimated_tokens in record.section_estimated_tokens.items():
+            est_float = float(estimated_tokens)
+            cal_float = actual_prompt_tokens * estimated_tokens / estimated_total if has_usage else 0.0
+            for stage in stages_for_record:
+                estimated_values[stage][section].append(est_float)
+                if has_usage:
+                    calibrated_values[stage][section].append(cal_float)
+
     rows: list[dict[str, Any]] = []
     for stage in ("all", *DEFAULT_STAGES):
-        stage_records = get_stage_records(records, stage)
-        matched_stage_records = [record for record in stage_records if record.usage is not None]
+        stage_records = records_by_stage[stage]
+        matched_stage_records = matched_by_stage[stage]
         section_map = aggregates.get(stage)
         if not section_map:
             continue
@@ -482,12 +579,8 @@ def build_section_rows(records: list[PromptRecord]) -> list[dict[str, Any]]:
             key=lambda item: item[1].calibrated_tokens or item[1].estimated_tokens,
             reverse=True,
         ):
-            estimated_variance = variance(
-                [float(record.section_estimated_tokens.get(section, 0)) for record in stage_records]
-            )
-            calibrated_variance = variance(
-                [calibrated_section_value(record, section) for record in matched_stage_records]
-            )
+            estimated_variance = variance_from_nonzeros(estimated_values[stage][section], len(stage_records))
+            calibrated_variance = variance_from_nonzeros(calibrated_values[stage][section], len(matched_stage_records))
             rows.append(
                 {
                     "stage": stage,
@@ -513,18 +606,39 @@ def build_section_rows(records: list[PromptRecord]) -> list[dict[str, Any]]:
 
 def build_tool_rows(records: list[PromptRecord]) -> list[dict[str, Any]]:
     aggregates = aggregate_tool_definitions(records)
-    rows: list[dict[str, Any]] = []
-    prompt_totals = {
-        stage: sum(
-            record.actual_prompt_tokens
-            for record in (records if stage == "all" else [item for item in records if item.stage == stage])
-            if record.usage is not None
-        )
-        for stage in ("all", *DEFAULT_STAGES)
+    records_by_stage: dict[str, list[PromptRecord]] = {"all": records, **{stage: [] for stage in DEFAULT_STAGES}}
+    matched_by_stage: dict[str, list[PromptRecord]] = {"all": [], **{stage: [] for stage in DEFAULT_STAGES}}
+    prompt_totals: dict[str, int] = {"all": 0, **{stage: 0 for stage in DEFAULT_STAGES}}
+    estimated_values: dict[str, DefaultDict[str, list[float]]] = {
+        stage: defaultdict(list) for stage in ("all", *DEFAULT_STAGES)
     }
+    calibrated_values: dict[str, DefaultDict[str, list[float]]] = {
+        stage: defaultdict(list) for stage in ("all", *DEFAULT_STAGES)
+    }
+
+    for record in records:
+        if record.stage in records_by_stage:
+            records_by_stage[record.stage].append(record)
+        has_usage = record.usage is not None
+        actual_prompt_tokens = record.actual_prompt_tokens
+        stages_for_record = ("all", record.stage) if record.stage in DEFAULT_STAGES else ("all",)
+        if has_usage:
+            for stage in stages_for_record:
+                matched_by_stage[stage].append(record)
+                prompt_totals[stage] += actual_prompt_tokens
+        estimated_total = max(record.estimated_prompt_tokens, 1)
+        for tool_name, estimated_tokens in record.tool_definition_estimated_tokens.items():
+            est_float = float(estimated_tokens)
+            cal_float = actual_prompt_tokens * estimated_tokens / estimated_total if has_usage else 0.0
+            for stage in stages_for_record:
+                estimated_values[stage][tool_name].append(est_float)
+                if has_usage:
+                    calibrated_values[stage][tool_name].append(cal_float)
+
+    rows: list[dict[str, Any]] = []
     for stage in ("all", *DEFAULT_STAGES):
-        stage_records = get_stage_records(records, stage)
-        matched_stage_records = [record for record in stage_records if record.usage is not None]
+        stage_records = records_by_stage[stage]
+        matched_stage_records = matched_by_stage[stage]
         tool_map = aggregates.get(stage)
         if not tool_map:
             continue
@@ -536,14 +650,9 @@ def build_tool_rows(records: list[PromptRecord]) -> list[dict[str, Any]]:
             key=lambda item: item[1].calibrated_tokens or item[1].estimated_tokens,
             reverse=True,
         ):
-            estimated_variance = variance(
-                [
-                    float(record.tool_definition_estimated_tokens.get(tool_name, 0))
-                    for record in stage_records
-                ]
-            )
-            calibrated_variance = variance(
-                [calibrated_tool_value(record, tool_name) for record in matched_stage_records]
+            estimated_variance = variance_from_nonzeros(estimated_values[stage][tool_name], len(stage_records))
+            calibrated_variance = variance_from_nonzeros(
+                calibrated_values[stage][tool_name], len(matched_stage_records)
             )
             rows.append(
                 {
@@ -573,7 +682,11 @@ def build_tool_rows(records: list[PromptRecord]) -> list[dict[str, Any]]:
     return rows
 
 
-def print_section_table(records: list[PromptRecord]) -> None:
+def print_section_table(
+    records: list[PromptRecord],
+    *,
+    section_rows: Optional[list[dict[str, Any]]] = None,
+) -> None:
     matched_records = [record for record in records if record.usage is not None]
     actual_total = sum(record.actual_prompt_tokens for record in matched_records)
     estimated_total = sum(record.estimated_prompt_tokens for record in records)
@@ -585,14 +698,21 @@ def print_section_table(records: list[PromptRecord]) -> None:
     print("- calibrated_tokens 为按估算比例分摊真实 prompt_tokens；无法单独拆出模型协议开销。")
     print()
 
-    rows = build_section_rows(records)
+    rows = section_rows if section_rows is not None else build_section_rows(records)
+    rows_by_stage: DefaultDict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        rows_by_stage[str(row["stage"])].append(row)
+    records_by_stage: dict[str, list[PromptRecord]] = {"all": records, **{stage: [] for stage in DEFAULT_STAGES}}
+    for record in records:
+        if record.stage in records_by_stage:
+            records_by_stage[record.stage].append(record)
+
     for stage in ("all", *DEFAULT_STAGES):
-        stage_rows = [row for row in rows if row["stage"] == stage]
+        stage_rows = rows_by_stage.get(stage)
         if not stage_rows:
             continue
-        stage_records = records if stage == "all" else [record for record in records if record.stage == stage]
-        stage_matched_records = [record for record in stage_records if record.usage is not None]
-        stage_actual_total = sum(record.actual_prompt_tokens for record in stage_matched_records)
+        stage_records = records_by_stage[stage]
+        stage_actual_total = sum(record.actual_prompt_tokens for record in stage_records if record.usage is not None)
         print(f"[{stage}] 请求数={len(stage_records)} 真实prompt={format_int(stage_actual_total)}")
         print("section                 calibrated  cal%   mean   std    var       estimated  est%    chars    count")
         for row in stage_rows:
@@ -611,29 +731,39 @@ def print_section_table(records: list[PromptRecord]) -> None:
         print()
 
 
-def print_tool_table(records: list[PromptRecord], top_tools: int) -> None:
+def print_tool_table(
+    records: list[PromptRecord],
+    top_tools: int,
+    *,
+    section_rows: Optional[list[dict[str, Any]]] = None,
+    tool_rows: Optional[list[dict[str, Any]]] = None,
+) -> None:
     if top_tools <= 0:
         return
 
-    rows = build_tool_rows(records)
-    section_rows = build_section_rows(records)
-    stage_prompt_totals = {
-        stage: sum(
-            record.actual_prompt_tokens
-            for record in (records if stage == "all" else [item for item in records if item.stage == stage])
-            if record.usage is not None
-        )
-        for stage in ("all", *DEFAULT_STAGES)
-    }
+    rows = tool_rows if tool_rows is not None else build_tool_rows(records)
+    resolved_section_rows = section_rows if section_rows is not None else build_section_rows(records)
+    rows_by_stage: DefaultDict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        rows_by_stage[str(row["stage"])].append(row)
+
+    stage_prompt_totals: dict[str, int] = {"all": 0, **{stage: 0 for stage in DEFAULT_STAGES}}
+    for record in records:
+        if record.usage is None:
+            continue
+        stage_prompt_totals["all"] += record.actual_prompt_tokens
+        if record.stage in stage_prompt_totals:
+            stage_prompt_totals[record.stage] += record.actual_prompt_tokens
+
     tool_definition_totals = {
         str(row["stage"]): float(row["calibrated_tokens"])
-        for row in section_rows
+        for row in resolved_section_rows
         if row["section"] == "tool_definitions"
     }
 
     print(f"Top {top_tools} 工具 schema 明细")
     for stage in ("all", *DEFAULT_STAGES):
-        stage_rows = [row for row in rows if row["stage"] == stage][:top_tools]
+        stage_rows = rows_by_stage.get(stage, [])[:top_tools]
         if not stage_rows:
             continue
         print(
@@ -713,23 +843,27 @@ def describe_component(mean_value: float, stddev_value: float) -> str:
     return f"avg {format_int(mean_value)}, std {format_int(stddev_value)}"
 
 
-def build_component_model_rows(records: list[PromptRecord]) -> list[dict[str, Any]]:
-    section_rows = build_section_rows(records)
+def build_component_model_rows(
+    records: list[PromptRecord],
+    *,
+    section_rows: Optional[list[dict[str, Any]]] = None,
+) -> list[dict[str, Any]]:
+    resolved_section_rows = section_rows if section_rows is not None else build_section_rows(records)
+    section_rows_by_stage: DefaultDict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for row in resolved_section_rows:
+        section_rows_by_stage[str(row["stage"])][str(row["section"])] = row
+    matched_by_stage: DefaultDict[str, list[PromptRecord]] = defaultdict(list)
+    for record in records:
+        if record.usage is not None:
+            matched_by_stage[record.stage].append(record)
+
     rows: list[dict[str, Any]] = []
     for stage in DEFAULT_STAGES:
-        stage_records = [
-            record
-            for record in records
-            if record.stage == stage and record.usage is not None
-        ]
+        stage_records = matched_by_stage.get(stage)
         if not stage_records:
             continue
 
-        section_by_name = {
-            str(row["section"]): row
-            for row in section_rows
-            if row["stage"] == stage
-        }
+        section_by_name = section_rows_by_stage.get(stage, {})
         chat_history_values = [
             calibrated_section_value(record, "chat_message") / record.chat_message_count
             for record in stage_records
@@ -778,15 +912,31 @@ def build_component_model_rows(records: list[PromptRecord]) -> list[dict[str, An
     return rows
 
 
-def write_component_model_csv(records: list[PromptRecord], output_path: Path) -> None:
-    write_csv(build_component_model_rows(records), output_path)
+def write_component_model_csv(
+    records: list[PromptRecord],
+    output_path: Path,
+    *,
+    component_rows: Optional[list[dict[str, Any]]] = None,
+) -> None:
+    resolved_rows = component_rows if component_rows is not None else build_component_model_rows(records)
+    write_csv(resolved_rows, output_path)
 
 
-def write_benchmark_markdown(records: list[PromptRecord], output_path: Path, report_label: str = "") -> None:
-    rows = build_component_model_rows(records)
+def write_benchmark_markdown(
+    records: list[PromptRecord],
+    output_path: Path,
+    report_label: str = "",
+    *,
+    component_rows: Optional[list[dict[str, Any]]] = None,
+) -> None:
+    rows = component_rows if component_rows is not None else build_component_model_rows(records)
     rows_by_stage: DefaultDict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         rows_by_stage[str(row["stage"])].append(row)
+    matched_by_stage: DefaultDict[str, list[PromptRecord]] = defaultdict(list)
+    for record in records:
+        if record.usage is not None:
+            matched_by_stage[record.stage].append(record)
 
     title_suffix = f" {report_label.strip()}" if report_label.strip() else ""
     lines = [
@@ -799,11 +949,7 @@ def write_benchmark_markdown(records: list[PromptRecord], output_path: Path, rep
     ]
 
     for stage in DEFAULT_STAGES:
-        stage_records = [
-            record
-            for record in records
-            if record.stage == stage and record.usage is not None
-        ]
+        stage_records = matched_by_stage.get(stage)
         if not stage_records:
             continue
 
@@ -864,7 +1010,13 @@ def write_csv(rows: list[dict[str, Any]], output_path: Path) -> None:
             writer.writerows(rows)
 
 
-def write_json(records: list[PromptRecord], output_path: Path) -> None:
+def write_json(
+    records: list[PromptRecord],
+    output_path: Path,
+    *,
+    section_rows: Optional[list[dict[str, Any]]] = None,
+    tool_rows: Optional[list[dict[str, Any]]] = None,
+) -> None:
     payload = {
         "records": [
             {
@@ -896,8 +1048,8 @@ def write_json(records: list[PromptRecord], output_path: Path) -> None:
             }
             for record in records
         ],
-        "sections": build_section_rows(records),
-        "tools": build_tool_rows(records),
+        "sections": section_rows if section_rows is not None else build_section_rows(records),
+        "tools": tool_rows if tool_rows is not None else build_tool_rows(records),
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -944,7 +1096,7 @@ def main() -> int:
     since = parse_datetime_filter(args.since) or parse_recent_filter(args.recent)
     until = parse_datetime_filter(args.until)
     prompt_files = apply_limit(
-        iter_prompt_files(
+        iter_prompt_files_with_timestamps(
             args.root,
             stages,
             chat_filter=str(args.chat_filter or "").strip(),
@@ -958,20 +1110,21 @@ def main() -> int:
         return 0
 
     usage_records = load_usage_records(args.db, since, until)
+    usage_index = build_usage_index(usage_records)
     used_usage_ids: set[int] = set()
     records: list[PromptRecord] = []
     invalid_json_paths: list[Path] = []
-    for stage, path in prompt_files:
-        timestamp = parse_file_timestamp(path)
+    for stage, path, timestamp in prompt_files:
         usage = find_matching_usage(
             usage_records=usage_records,
             used_usage_ids=used_usage_ids,
             stage=stage,
             timestamp=timestamp,
             max_seconds=float(args.usage_match_window),
+            usage_index=usage_index,
         )
         try:
-            records.append(load_prompt_record(path, stage=stage, usage=usage))
+            records.append(load_prompt_record(path, stage=stage, usage=usage, timestamp=timestamp))
         except json.JSONDecodeError as exc:
             if not args.skip_invalid_json:
                 print(f"无法解析 prompt JSON: {path} ({exc})", file=sys.stderr)
@@ -989,22 +1142,34 @@ def main() -> int:
         print("没有可统计的有效 prompt 日志。")
         return 0
 
-    print_section_table(records)
-    print_tool_table(records, int(args.top_tools))
+    section_rows = build_section_rows(records)
+    tool_rows = build_tool_rows(records) if (int(args.top_tools) > 0 or args.json is not None) else None
+    component_rows = (
+        build_component_model_rows(records, section_rows=section_rows)
+        if (args.component_csv is not None or args.benchmark_md is not None)
+        else None
+    )
+
+    print_section_table(records, section_rows=section_rows)
+    print_tool_table(records, int(args.top_tools), section_rows=section_rows, tool_rows=tool_rows)
     print_top_records(records, int(args.top))
 
-    rows = build_section_rows(records)
     if args.csv is not None:
-        write_csv(rows, args.csv)
+        write_csv(section_rows, args.csv)
         print(f"CSV 已导出: {args.csv}")
     if args.json is not None:
-        write_json(records, args.json)
+        write_json(records, args.json, section_rows=section_rows, tool_rows=tool_rows)
         print(f"JSON 已导出: {args.json}")
     if args.component_csv is not None:
-        write_component_model_csv(records, args.component_csv)
+        write_component_model_csv(records, args.component_csv, component_rows=component_rows)
         print(f"组件模型 CSV 已导出: {args.component_csv}")
     if args.benchmark_md is not None:
-        write_benchmark_markdown(records, args.benchmark_md, str(args.report_label or ""))
+        write_benchmark_markdown(
+            records,
+            args.benchmark_md,
+            str(args.report_label or ""),
+            component_rows=component_rows,
+        )
         print(f"Benchmark Markdown 已导出: {args.benchmark_md}")
     return 0
 
