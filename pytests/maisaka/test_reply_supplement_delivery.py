@@ -129,7 +129,26 @@ async def test_supplemental_image_failure_is_independent_of_body_delivery(monkey
     body_call = delivery.send.await_args_list[0 if failure_stage == "send_after" else -1]
     assert body_call.kwargs["processed_plain_text"] == "正文"
     if failure_stage == "body":
-        assert not result.success
+        assert result.success
+        assert result.metadata["sent_message_ids"] == ["first"]
+        assert result.structured_content["reply_text"] == "[图片，识别中.....]"
+        assert result.structured_content["reply_segments"] == ["[图片，识别中.....]"]
+        assert result.metadata["send_results"] == [
+            {
+                "index": 0,
+                "segment": "[图片，识别中.....]",
+                "set_quote": False,
+                "success": True,
+                "message_id": "first",
+            },
+            {
+                "index": 1,
+                "segment": "正文",
+                "set_quote": False,
+                "success": False,
+                "message_id": "",
+            },
+        ]
         return
     assert result.success and result.structured_content["reply_text"] == "正文"
     assert result.metadata["reply_supplement"] == {"status": "partial", "failed_items": ["图片"]}

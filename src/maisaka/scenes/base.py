@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Sequence, Tuple
 import re
 
@@ -100,23 +101,42 @@ def mention_context(message: SessionMessage) -> MentionContext:
     )
 
 
+_REPLY_SELF_HALFWIDTH_RE = re.compile(r"\[回复 [^\[\]\n]+\(你\)：")
+_REPLY_SELF_FULLWIDTH_RE = re.compile(r"\[回复 [^\[\]\n]+（你）：")
+_AT_FULLWIDTH_RE = re.compile(r"@([^@\n（）]+)（\d+）")
+_AT_ANGLE_RE = re.compile(r"@<([^<>\n:]+):\d+>")
+_REPLY_STRIP_PAREN_RE = re.compile(r"\[回复 ([^\[\]\(\)\n]+)\((?:\d+|未知id|你)\)：([^\]\n]+)\]，说：")
+_REPLY_STRIP_ANGLE_RE = re.compile(r"\[回复<([^<>\n:]+):\d+>：([^\]\n]+)\]，说：")
+
+
+@lru_cache(maxsize=64)
+def _compile_account_reply_patterns(account: str) -> Tuple[re.Pattern[str], re.Pattern[str]]:
+    escaped = re.escape(account)
+    return (
+        re.compile(rf"\[回复 ([^\[\]\(\)\n]+)\({escaped}\)：([^\]\n]+)\]，说："),
+        re.compile(rf"\[回复<([^<>\n:]+):{escaped}>：([^\]\n]+)\]，说："),
+    )
+
+
 def detect_text_mention(context: MentionContext, is_mentioned: bool) -> bool:
     text, current_accounts, keywords = context.text, context.current_accounts, context.keywords
+    has_reply_prefix = "[回复" in text
+    has_reply_suffix = "]，说：" in text
     # 统一的回复检测逻辑
-    if not is_mentioned:
+    if not is_mentioned and has_reply_prefix:
         # 通用回复格式：包含 "(你)" 或 "（你）"
-        if re.search(r"\[回复 .*?\(你\)：", text) or re.search(r"\[回复 .*?（你）：", text):
+        if (
+            ("(你)：" in text and _REPLY_SELF_HALFWIDTH_RE.search(text))
+            or ("（你）：" in text and _REPLY_SELF_FULLWIDTH_RE.search(text))
+        ):
             is_mentioned = True
         # ID 形式的回复检测
-        elif current_accounts:
+        elif current_accounts and has_reply_suffix:
             for current_account in current_accounts:
-                if re.search(rf"\[回复 (.+?)\({re.escape(current_account)}\)：(.+?)\]，说：", text):
-                    is_mentioned = True
-                    break
-                if re.search(
-                    rf"\[回复<(.+?)(?=:{re.escape(current_account)}>)\:{re.escape(current_account)}>：(.+?)\]，说：",
-                    text,
-                ):
+                if not current_account or current_account not in text:
+                    continue
+                paren_pattern, angle_pattern = _compile_account_reply_patterns(current_account)
+                if paren_pattern.search(text) or angle_pattern.search(text):
                     is_mentioned = True
                     break
 
@@ -124,10 +144,14 @@ def detect_text_mention(context: MentionContext, is_mentioned: bool) -> bool:
     if not is_mentioned and keywords:
         msg_content = text
         # 去除各种 @ 与 回复标记，避免误判
-        msg_content = re.sub(r"@(.+?)（(\d+)）", "", msg_content)
-        msg_content = re.sub(r"@<(.+?)(?=:(\d+))\:(\d+)>", "", msg_content)
-        msg_content = re.sub(r"\[回复 (.+?)\(((\d+)|未知id|你)\)：(.+?)\]，说：", "", msg_content)
-        msg_content = re.sub(r"\[回复<(.+?)(?=:(\d+))\:(\d+)>：(.+?)\]，说：", "", msg_content)
+        if "@" in msg_content and "（" in msg_content:
+            msg_content = _AT_FULLWIDTH_RE.sub("", msg_content)
+        if "@<" in msg_content:
+            msg_content = _AT_ANGLE_RE.sub("", msg_content)
+        if "[回复 " in msg_content and "]，说：" in msg_content:
+            msg_content = _REPLY_STRIP_PAREN_RE.sub("", msg_content)
+        if "[回复<" in msg_content and "]，说：" in msg_content:
+            msg_content = _REPLY_STRIP_ANGLE_RE.sub("", msg_content)
         for kw in keywords:
             if kw and kw in msg_content:
                 is_mentioned = True

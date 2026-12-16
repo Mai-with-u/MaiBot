@@ -15,9 +15,15 @@ import os
 import uuid
 
 from src.config.config import PROJECT_ROOT
-from src.common.data_models.message_component_data_model import ImageComponent, MessageSequence, TextComponent
+from src.common.data_models.message_component_data_model import (
+    EmojiComponent,
+    ImageComponent,
+    MessageSequence,
+    TextComponent,
+)
 from src.llm_models.payload_content import context_item as items
 from src.maisaka.context.messages import (
+    ContentContextMessage,
     LLMContextMessage,
     ModelOutputContextMessage,
     ReferenceMessage,
@@ -140,11 +146,45 @@ def _decode(value: Any) -> Any:
     return {key: _decode(item) for key, item in value.items()}
 
 
+def _checkpoint_image_refs(message: LLMContextMessage) -> List[Dict[str, str]]:
+    if not isinstance(message, ContentContextMessage):
+        return []
+    refs: List[Dict[str, str]] = []
+    for component in message.raw_message.components:
+        if not isinstance(component, (ImageComponent, EmojiComponent)):
+            continue
+        image_hash = component.binary_hash
+        if not image_hash and component.binary_data:
+            image_hash = sha256(component.binary_data).hexdigest()
+        if not image_hash:
+            continue
+        refs.append({
+            "kind": "image_ref",
+            "hash": image_hash,
+            "content": component.content.strip() or component.format_name,
+        })
+    return refs
+
+
 def serialize_message(message: LLMContextMessage) -> Dict[str, Any]:
-    # 检查点保存的是恢复后直接使用的模型投影，必须与 Planner 请求采用同一表情包策略。
-    context_items = build_context_items_from_history_entry(message, limit_emoji_size=True)
+    # 检查点保存时只序列化文本与图片引用哈希，避免对全量历史执行读盘与 PIL 转码。
+    context_items = build_context_items_from_history_entry(
+        message,
+        enable_visual_message=False,
+        limit_emoji_size=True,
+    )
+    encoded_item = _encode(context_items[0] if context_items else None)
+    image_refs = _checkpoint_image_refs(message)
+    if (
+        image_refs
+        and isinstance(encoded_item, dict)
+        and isinstance(fields_dict := encoded_item.get("fields"), dict)
+        and isinstance(parts_dict := fields_dict.get("parts"), dict)
+        and isinstance(parts_tuple := parts_dict.get("$tuple"), list)
+    ):
+        parts_tuple.extend(image_refs)
     record = {
-        "item": _encode(context_items[0] if context_items else None),
+        "item": encoded_item,
         "text": message.processed_plain_text,
         "source": message.source,
         "counted": message.count_in_context,
@@ -290,9 +330,18 @@ class FocusCheckpointStore:
             store = cls(payload["scope_id"], root)
             if store.path != path:
                 raise ValueError("Focus 检查点路径与共享组身份不匹配")
-            payload["entries"] = [entry for entry in payload["entries"] if session_id not in entry["session_ids"]]
-            payload["considered"].pop(session_id, None)
-            payload["seen"] = [key for key in payload["seen"] if not key.startswith(session_id + "\0")]
+            filtered_entries = [entry for entry in payload["entries"] if session_id not in entry["session_ids"]]
+            changed = len(filtered_entries) != len(payload["entries"])
+            payload["entries"] = filtered_entries
+            if session_id in payload["considered"]:
+                payload["considered"].pop(session_id)
+                changed = True
+            filtered_seen = [key for key in payload["seen"] if not key.startswith(session_id + "\0")]
+            if len(filtered_seen) != len(payload["seen"]):
+                payload["seen"] = filtered_seen
+                changed = True
             if payload["wait_session_id"] == session_id:
                 payload.update(wait_until=None, wait_session_id=None, consecutive_waits=0)
-            store._write(payload)
+                changed = True
+            if changed:
+                store._write(payload)

@@ -70,14 +70,21 @@ class BuiltinToolEntry:
 def _get_query_memory_tool_spec() -> ToolSpec:
     """根据配置生成 query_memory 工具声明。"""
 
-    return get_query_memory_tool_spec(enabled=bool(global_config.a_memorix.integration.enable_memory_query_tool))
+    return get_query_memory_tool_spec(
+        enabled=bool(
+            global_config.a_memorix.plugin.enabled and global_config.a_memorix.integration.enable_memory_query_tool
+        )
+    )
 
 
 def _get_query_person_profile_tool_spec() -> ToolSpec:
     """根据配置生成 query_person_profile 工具声明。"""
 
     return get_query_person_profile_tool_spec(
-        enabled=bool(global_config.a_memorix.integration.enable_person_profile_query_tool)
+        enabled=bool(
+            global_config.a_memorix.plugin.enabled
+            and global_config.a_memorix.integration.enable_person_profile_query_tool
+        )
     )
 
 

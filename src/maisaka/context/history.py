@@ -245,7 +245,7 @@ def normalize_tool_result_order(
         tool_calls = [
             tool_call
             for output_message in output_messages
-            for tool_call in output_message.tool_calls
+            for tool_call in output_message.tool_call_refs
         ]
         appended_tool_result_count = 0
         for tool_call in tool_calls:
