@@ -72,6 +72,9 @@ async def test_runtime_lifecycle_initialize_preserves_startup_sequence(
             events.append("graph_has_data")
             return True
 
+        def cleanup_stale_snapshot_temps(self) -> None:
+            events.append("graph_cleanup")
+
         def load(self) -> None:
             events.append("graph_load")
 

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from typing import List
+from uuid import uuid4
+from zipfile import BadZipFile
 
-import asyncio
+import json
 import time
 
 from src.common.async_work import run_sync_work
@@ -133,11 +135,11 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
         else:
             self._set_runtime_capability("embedding", True)
 
-        self._active_vector_space_id = await asyncio.to_thread(self._vector_space_service._read_active_space)
-        self._vector_space_inputs = await asyncio.to_thread(self._vector_space_service._read_inputs)
+        self._active_vector_space_id = await run_sync_work(self._vector_space_service._read_active_space)
+        self._vector_space_inputs = await run_sync_work(self._vector_space_service._read_inputs)
 
         try:
-            stored_dimension = self._stored_vector_dimension()
+            stored_dimension = await run_sync_work(self._stored_vector_dimension)
         except Exception as exc:
             stored_dimension = None
             logger.warning(f"读取历史向量维度失败，将使用配置维度并隔离向量加载: {exc}")
@@ -153,8 +155,12 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
             kernel_module.SparseMatrixFormat.CSC if matrix_format == "csc" else kernel_module.SparseMatrixFormat.CSR
         )
 
-        self.metadata_store = kernel_module.MetadataStore(data_dir=self.data_dir / "metadata")
-        self.metadata_store.connect()
+        # SQL 页缓存按线程分配。段落索引采用分块读取时，限制每个连接在扫描后保留的页面。
+        compact = int(self._cfg("embedding.paragraph_index_cache_mib", 0)) > 0
+        self.metadata_store = kernel_module.MetadataStore(
+            data_dir=self.data_dir / "metadata", cache_kib=8192 if compact else 64000,
+        )
+        await run_sync_work(self.metadata_store.connect)
         self._set_runtime_capability("metadata", True)
 
         image_config = self._cfg("image_memory", {}) or {}
@@ -186,18 +192,38 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
             await self.image_memory_runtime.recover_assets()
 
         try:
-            self.graph_store = kernel_module.GraphStore(
-                matrix_format=graph_format,
-                data_dir=self.data_dir / "graph",
-            )
-            if self.graph_store.has_data():
-                self.graph_store.load()
-            projection_service = self._maintenance_service
-            type(projection_service)._reconcile_relation_graph_projection_jobs(
-                projection_service,
-                reset_leases=True,
-                batch_size=10_000,
-            )
+            def initialize_graph() -> None:
+                graph_dir = self.data_dir / "graph"
+
+                def create_graph_store():
+                    return kernel_module.GraphStore(
+                        matrix_format=graph_format,
+                        data_dir=graph_dir,
+                        snapshot_retention=int(self._cfg("storage.graph_snapshot_retention", 2)),
+                        snapshot_tmp_max_age_hours=int(self._cfg("storage.graph_snapshot_tmp_max_age_hours", 24)),
+                    )
+
+                self.graph_store = create_graph_store()
+                if self.graph_store.has_data():
+                    try:
+                        self.graph_store.load()
+                    except (EOFError, BadZipFile, json.JSONDecodeError, FileNotFoundError) as exc:
+                        # 图是 metadata 的派生投影。仅隔离明确损坏的文件，
+                        # 保留整个 generation 及指针，避免新快照清理掉故障现场。
+                        backup_dir = graph_dir.with_name(f"graph.corrupt-{uuid4().hex}")
+                        logger.exception(f"[sdk] 图快照损坏，将隔离到 {backup_dir} 并从元数据重建: {exc}")
+                        graph_dir.rename(backup_dir)
+                        self.graph_store = create_graph_store()
+                self.graph_store.cleanup_stale_snapshot_temps()
+                projection_service = self._maintenance_service
+                type(projection_service)._reconcile_relation_graph_projection_jobs(
+                    projection_service,
+                    reset_leases=True,
+                    batch_size=10_000,
+                )
+
+            # 取消初始化时仍等待线程结束，避免释放写者锁后继续写图快照。
+            await run_sync_work(initialize_graph)
         except Exception as exc:
             self.graph_store = None
             self._set_runtime_capability("graph", False)
@@ -218,7 +244,7 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
             )
             sparse_enabled = bool(getattr(self.sparse_index.config, "enabled", False))
             if sparse_enabled:
-                warmup_summary = self.sparse_index.warmup()
+                warmup_summary = await run_sync_work(self.sparse_index.warmup)
                 if not warmup_summary.get("ok"):
                     raise RuntimeError(str(warmup_summary.get("error", "sparse_warmup_failed")))
                 logger.info(
@@ -250,7 +276,7 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
             self._cleanup_stale_dual_vector_build_dirs()
             self._resume_vector_recovery_if_needed()
 
-            self._embedding_state_service._load_vector_stores_for_runtime()
+            await run_sync_work(self._embedding_state_service._load_vector_stores_for_runtime)
             self._set_runtime_capability("vector_read", True)
             self._set_runtime_capability("vector_write", True)
             if self._legacy_vector_view is None:
@@ -343,7 +369,7 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
                 logger.exception(f"关闭调优任务管理器失败: {exc}")
         if shutdown_errors:
             raise RuntimeError("A_Memorix 任务管理器未能安全退出，底层存储保持打开") from shutdown_errors[0]
-        self._close_runtime()
+        await run_sync_work(self._close_runtime)
 
     def close(self) -> None:
         """同步释放非活动内核；活动内核必须使用 ``shutdown()``。"""
