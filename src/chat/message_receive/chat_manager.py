@@ -94,9 +94,7 @@ class BotChatSession(MaiChatSession):
         session_id = self.__dict__.get("session_id")
         if not isinstance(session_id, str) or not session_id:
             return
-        if chat_manager.sessions.get(session_id) is not self:
-            return
-        with chat_manager._session_creation_lock:
+        with chat_manager._state_lock:
             if chat_manager.sessions.get(session_id) is self:
                 chat_manager._mark_dirty_locked(session_id)
 
@@ -106,6 +104,7 @@ class ChatManager:
 
     def __init__(self) -> None:
         self.sessions: Dict[str, BotChatSession] = {}  # session_id -> BotChatSession
+        self._state_lock = threading.RLock()
         self._session_creation_lock = threading.RLock()
         self._db_save_lock = threading.Lock()
         # 主循环会读取和淘汰最近消息，只与内存操作互斥，不能等落盘锁。
@@ -130,15 +129,18 @@ class ChatManager:
             yield
             # 删除也占用一个版本。已经取出的快照和旧查询结果不能复活会话；
             # 后续入站重新登记同一 ID 时会取得更大的版本。
-            self._persisted_revisions[session_id] = self._next_revision_locked(session_id)
-            self._dirty_session_ids.discard(session_id)
-            self.sessions.pop(session_id, None)
+            with self._state_lock:
+                self._persisted_revisions[session_id] = self._next_revision_locked(session_id)
+                self._dirty_session_ids.discard(session_id)
+                self.sessions.pop(session_id, None)
             self.evict_last_message(session_id)
 
     async def initialize(self) -> None:
         """初始化聊天管理器"""
         await self.load_all_sessions_from_db()
-        logger.debug(f"已加载 {len(self.sessions)} 个会话记录到内存中")
+        with self._state_lock:
+            session_count = len(self.sessions)
+        logger.debug(f"已加载 {session_count} 个会话记录到内存中")
 
     async def get_or_create_session(
         self,
@@ -268,7 +270,9 @@ class ChatManager:
         if message is not None:
             message.session_id = session_id
         last_message = message if message is not None else self._get_last_message(session_id)
-        if session := self.sessions.get(session_id):
+        with self._state_lock:
+            session = self.sessions.get(session_id)
+        if session is not None:
             route_metadata_changed = self._apply_route_metadata(session, account_id=account_id, scope=scope)
             session.update_active_time()
             identity_changed = False
@@ -305,8 +309,9 @@ class ChatManager:
                 except Exception:
                     logger.exception(f"登记聊天流失败: session_id={session_id}")
                     raise
-                self._persisted_revisions[session_id] = self._next_revision_locked(session_id)
-            self.sessions[session_id] = session
+                with self._state_lock:
+                    self._persisted_revisions[session_id] = self._next_revision_locked(session_id)
+                    self.sessions[session_id] = session
 
         if message is not None:
             self._remember_last_message(session_id, message)
@@ -352,8 +357,10 @@ class ChatManager:
         if not normalized_platform or not normalized_target_id:
             return normalized_account_id, normalized_scope, False
 
+        with self._state_lock:
+            sessions_snapshot = tuple(self.sessions.values())
         matching_routes: Set[Tuple[str, Optional[str]]] = set()
-        for candidate in self.sessions.values():
+        for candidate in sessions_snapshot:
             if candidate.is_group_session != is_group:
                 continue
             if str(candidate.platform or "").strip().lower() != normalized_platform:
@@ -457,7 +464,7 @@ class ChatManager:
 
     def save_all_sessions(self):
         """在单次事务中保存脏会话；按单调版本号阻止并发旧快照回退覆盖新状态。"""
-        with self._session_creation_lock:
+        with self._state_lock:
             dirty_ids = list(self._dirty_session_ids)
             versioned_snapshots: List[Tuple[int, ChatSession]] = []
             for session_id in dirty_ids:
@@ -475,7 +482,7 @@ class ChatManager:
             saved_count = self._save_versioned_snapshots(versioned_snapshots)
             logger.debug(f"共 {saved_count} 个脏会话已经保存到数据库中")
         except Exception as e:
-            with self._session_creation_lock:
+            with self._state_lock:
                 for rev, snapshot in versioned_snapshots:
                     if self._persisted_revisions.get(snapshot.session_id, 0) < rev:
                         self._dirty_session_ids.add(snapshot.session_id)
@@ -490,7 +497,7 @@ class ChatManager:
         Returns:
             Optional[str]: 会话名称，如果无法获取则返回None
         """
-        session = self.sessions.get(session_id)
+        session = self.get_session_by_session_id(session_id)
         if not session:
             return None
         if session.is_group_session:
@@ -520,8 +527,10 @@ class ChatManager:
             for platform in (excluded_platforms or set())
             if platform.strip()
         }
+        with self._state_lock:
+            sessions_snapshot = tuple(self.sessions.values())
         named_sessions: List[Tuple[str, BotChatSession]] = []
-        for session in self.sessions.values():
+        for session in sessions_snapshot:
             if session.platform in normalized_excluded_platforms:
                 continue
             session_name = self.get_session_name(session.session_id)
@@ -572,7 +581,8 @@ class ChatManager:
 
         matched_sessions: Dict[str, BotChatSession] = {}
         try:
-            read_revision = self._revision_seq
+            with self._state_lock:
+                read_revision = self._revision_seq
             with get_db_session() as db_session:
                 statement = select(ChatSession).where(
                     ChatSession.platform == normalized_platform,
@@ -638,7 +648,9 @@ class ChatManager:
             statement = statement.where(target == target_id)
         with get_db_session(auto_commit=False) as session:
             matched = set(session.exec(statement).all())
-        for chat in tuple(self.sessions.values()):
+        with self._state_lock:
+            sessions_snapshot = tuple(self.sessions.values())
+        for chat in sessions_snapshot:
             if chat.is_group_session != is_group or platform not in ("*", chat.platform):
                 continue
             if target_id in ("*", chat.group_id if is_group else chat.user_id):
@@ -704,7 +716,8 @@ class ChatManager:
         Returns:
             Optional[BotChatSession]: 会话对象，如果不存在则返回None
         """
-        return self.sessions.get(session_id)
+        with self._state_lock:
+            return self.sessions.get(session_id)
 
     def get_existing_session_by_session_id(self, session_id: str) -> Optional[BotChatSession]:
         """根据会话 ID 获取已存在的真实会话，内存未命中时从数据库加载。"""
@@ -717,7 +730,8 @@ class ChatManager:
             return session
 
         try:
-            read_revision = self._revision_seq
+            with self._state_lock:
+                read_revision = self._revision_seq
             with get_db_session() as db_session:
                 statement = select(ChatSession).filter_by(session_id=normalized_session_id).limit(1)
                 db_instance = db_session.exec(statement).first()
@@ -730,7 +744,7 @@ class ChatManager:
 
     def _register_loaded_session(self, row: ChatSession, read_revision: int) -> Optional[BotChatSession]:
         """查询先归还数据库连接，再登记结果，避免连接池与会话锁互相等待。"""
-        with self._session_creation_lock:
+        with self._state_lock:
             if existing := self.sessions.get(row.session_id):
                 return existing
             if self._persisted_revisions.get(row.session_id, 0) > read_revision:
@@ -744,7 +758,8 @@ class ChatManager:
 
     def _load_sessions_from_db(self) -> None:
         """整批解析成功后再发布，保留并行启动期间已注册或更新的会话。"""
-        read_revision = self._revision_seq
+        with self._state_lock:
+            read_revision = self._revision_seq
         with get_db_session(auto_commit=False) as session:
             rows = session.exec(select(ChatSession)).all()
         loaded: Dict[str, BotChatSession] = {}
@@ -755,7 +770,7 @@ class ChatManager:
                 exc.add_note(f"启动时加载会话失败: session_id={row.session_id}")
                 raise
 
-        with self._session_creation_lock, self._db_save_lock:
+        with self._session_creation_lock, self._db_save_lock, self._state_lock:
             # 读取快照后被删除的会话不能重新登记。
             for session_id in self.sessions:
                 loaded.pop(session_id, None)
@@ -776,11 +791,12 @@ class ChatManager:
             while len(self.last_messages) > MAX_LAST_MESSAGES:
                 evicted_id, _ = self.last_messages.popitem(last=False)
                 evicted_session_ids.append(evicted_id)
-        if session := self.sessions.get(session_id):
-            session.set_context(message)
-        for evicted_id in evicted_session_ids:
-            if evicted_session := self.sessions.get(evicted_id):
-                evicted_session.context = None
+        with self._state_lock:
+            if session := self.sessions.get(session_id):
+                session.set_context(message)
+            for evicted_id in evicted_session_ids:
+                if evicted_session := self.sessions.get(evicted_id):
+                    evicted_session.context = None
 
     def _get_last_message(self, session_id: str) -> Optional["SessionMessage"]:
         with self._last_message_lock:
@@ -794,12 +810,13 @@ class ChatManager:
 
         with self._last_message_lock:
             self.last_messages.pop(session_id, None)
-        if session := self.sessions.get(session_id):
-            session.context = None
+        with self._state_lock:
+            if session := self.sessions.get(session_id):
+                session.context = None
 
     def _save_session(self, session: BotChatSession):
         """将会话记录保存到数据库"""
-        with self._session_creation_lock:
+        with self._state_lock:
             if self.sessions.get(session.session_id) is not session:
                 raise ValueError(f"不能保存已注销的会话实例: {session.session_id}")
             rev = self._next_revision_locked(session.session_id)
@@ -808,7 +825,7 @@ class ChatManager:
         try:
             self._save_versioned_snapshots([(rev, snapshot)])
         except Exception:
-            with self._session_creation_lock:
+            with self._state_lock:
                 if self._persisted_revisions.get(session.session_id, 0) < rev:
                     self._dirty_session_ids.add(session.session_id)
             raise
@@ -816,16 +833,19 @@ class ChatManager:
     def _save_versioned_snapshots(self, versioned_snapshots: List[Tuple[int, ChatSession]]) -> int:
         """串行执行快照落盘，跳过已被更新版本超越的陈旧快照。"""
         with self._db_save_lock:
-            fresh_items = [
-                (rev, snapshot)
-                for rev, snapshot in versioned_snapshots
-                if rev >= self._persisted_revisions.get(snapshot.session_id, 0)
-            ]
+            with self._state_lock:
+                fresh_items = [
+                    (rev, snapshot)
+                    for rev, snapshot in versioned_snapshots
+                    if rev >= self._persisted_revisions.get(snapshot.session_id, 0)
+                ]
             if not fresh_items:
                 return 0
             self._save_session_snapshots([snapshot for _rev, snapshot in fresh_items])
-            for rev, snapshot in fresh_items:
-                self._persisted_revisions[snapshot.session_id] = rev
+            with self._state_lock:
+                for rev, snapshot in fresh_items:
+                    if rev >= self._persisted_revisions.get(snapshot.session_id, 0):
+                        self._persisted_revisions[snapshot.session_id] = rev
             return len(fresh_items)
 
     def _save_session_snapshots(self, snapshots: List[ChatSession]) -> None:
