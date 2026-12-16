@@ -84,6 +84,44 @@ def test_scope_prefilter_preserves_legacy_values_and_shared_chats(paragraphs: Me
     assert read("a", ("b",)).paragraph_ids == {"a", "b", "escaped", "nested", "global", "legacy"}
 
 
+def test_statistics_and_scope_have_independent_revisions(paragraphs: MetadataStore) -> None:
+    vectors = SimpleNamespace(num_vectors=3)
+    retriever = TopicGraphRetriever(
+        paragraph_vector_store=vectors, metadata_store=paragraphs, graph_store=None, embedding_manager=None,
+    )
+    read = MemorySearchHitProcessingService(SimpleNamespace(metadata_store=paragraphs))._resolve_retrieval_scope
+    stats = retriever._vector_and_metadata_key
+    statements: List[str] = []
+    conn = paragraphs.get_connection()
+    conn.set_trace_callback(statements.append)
+    assert read("a").paragraph_ids == {"a"}
+    assert stats() == (3, 3, 3, 30.0)
+    conn.execute("UPDATE paragraphs SET access_count = 1")
+    conn.commit()
+    vectors.num_vectors = 4
+    assert stats() == (4, 4, 3, 30.0)
+    conn.execute("UPDATE paragraphs SET updated_at = 55 WHERE hash='b'")
+    conn.commit()
+    assert read("a").paragraph_ids == {"a"}
+    assert sum("json_tree" in sql for sql in statements) == 1
+    assert stats() == (4, 4, 3, 55.0)
+    conn.execute("UPDATE paragraphs SET source='chat_summary:b' WHERE hash='a'")
+    conn.commit()
+    assert not read("a").paragraph_ids
+    assert stats() == (4, 4, 3, 55.0)
+    assert sum("MAX(updated_at)" in sql for sql in statements) == 2
+    conn.execute("UPDATE paragraphs SET is_deleted=1 WHERE hash='b'")
+    conn.commit()
+    assert stats() == (4, 4, 2, 30.0)
+    conn.execute("INSERT INTO paragraphs(hash, content, source) VALUES('d', 'new', 'web_import:public')")
+    conn.commit()
+    assert stats() == (4, 4, 3, 30.0)
+    assert read("a").paragraph_ids == {"d"}
+    conn.execute("DELETE FROM paragraphs WHERE hash='c'")
+    conn.commit()
+    assert stats() == (4, 4, 2, 10.0)
+
+
 def test_scope_index_matches_full_scan_for_mixed_metadata(paragraphs: MetadataStore) -> None:
     service = MemorySearchHitProcessingService(SimpleNamespace(metadata_store=paragraphs))
     with paragraphs.transaction() as conn:

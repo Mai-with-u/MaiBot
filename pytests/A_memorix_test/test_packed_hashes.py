@@ -7,9 +7,16 @@ import hashlib
 import json
 import numpy as np
 import pytest
+import sqlite3
 
-from src.A_memorix.core.storage import VectorStore
-from src.A_memorix.core.storage.packed_hashes import PackedHashSet
+from src.A_memorix.core.retrieval.topic_graph_retriever import (
+    TopicImportanceSolver,
+    _ParagraphPositions,
+    _extend_paragraph_positions,
+    _paragraph_positions,
+)
+from src.A_memorix.core.storage import MetadataStore, VectorStore
+from src.A_memorix.core.storage.packed_hashes import HashRowView, PackedHashSet
 from src.A_memorix.core.storage.vector_metadata import read_vector_metadata
 from src.A_memorix.core.storage.vector_store import _DiskIdOffsets, _SortedOwners
 
@@ -80,6 +87,50 @@ def test_binary_keys_keep_leading_zeroes_mixed_ids_and_snapshot_order() -> None:
     assert not packed and base[0] == keys[0]
     assert isinstance(PackedHashSet.build(keys[:128]), set)
     assert isinstance(PackedHashSet.build([f"entity:{x}" for x in keys]), set)
+
+
+@pytest.mark.parametrize("kind", ["exact", "subrange", "mixed", "empty", "duplicates"])
+def test_hash_view_obeys_sql_row_order_and_incremental_visibility(kind: str) -> None:
+    keys = sorted(_keys(5003))
+    packed = PackedHashSet.build(keys)
+    assert isinstance(packed, PackedHashSet)
+    rows = {
+        "exact": keys, "subrange": keys[:-9], "mixed": [*keys[3:], "missing", "0" * 64],
+        "empty": [], "duplicates": [*keys, " " + keys[0]],
+    }[kind]
+    store = MetadataStore()
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    store._conn = db
+    try:
+        db.execute(
+            "CREATE TABLE paragraphs(hash TEXT PRIMARY KEY, event_time_end REAL, event_time REAL, "
+            "updated_at REAL, created_at REAL, is_deleted INTEGER)"
+        )
+        db.executemany(
+            "INSERT INTO paragraphs VALUES(?, NULL, ?, NULL, NULL, 0)", ((key, i) for i, key in enumerate(rows)),
+        )
+        expected, times, _ = TopicImportanceSolver._paragraph_timeline(store)
+        view, actual_times, _ = TopicImportanceSolver._paragraph_timeline(store, hash_references=packed.base)
+        assert isinstance(view, HashRowView) and view.base is packed.base
+        assert list(view) == expected and view[::-19] == expected[::-19]
+        assert times.tobytes() == actual_times.tobytes()
+        positions = _paragraph_positions(view, True)
+        assert dict(positions) == {key: i for i, key in enumerate(expected)}
+        if kind in ("empty", "duplicates"):
+            assert isinstance(positions, dict)
+        else:
+            assert isinstance(positions, _ParagraphPositions)
+            assert (positions.slots is packed.base.slots) == (kind == "exact")
+        extended = view.extend(["new"]).extend(["new2"])
+        updated = _extend_paragraph_positions(positions, ["new", "new2"], len(view))
+        assert list(extended) == [*expected, "new", "new2"]
+        assert updated["new2"] == len(view) + 1 and "new" not in positions
+        assert extended[-1] == "new2"
+        with pytest.raises(IndexError):
+            _ = extended[-len(extended) - 1]
+    finally:
+        store.close()
 
 
 def test_packed_selection_keeps_first_disk_row_and_freezes_deletes_and_additions() -> None:
