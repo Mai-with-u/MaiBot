@@ -2,26 +2,41 @@
 
 from pathlib import Path
 from threading import Lock
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
+import os
 import shlex
+import tomllib
 import tomlkit
 
 from src.common.paths import get_instance_root
-from src.webui.utils.toml_utils import save_toml_with_format
+from src.common.utils.toml_utils import save_toml_with_format
 
 PM_COMMAND_ID = "core.pm"
 PM_PATTERN = r"^/pm(?:\s+.+)?\s*$"
 _ALIAS_LOCK = Lock()
+_AliasCacheEntry = Tuple[Path, Tuple[int, int] | None, Dict[str, str], Tuple[Tuple[str, str], ...]]
+_ALIAS_CACHE: _AliasCacheEntry | None = None
 
 
 def _config_path() -> Path:
     return get_instance_root() / "config" / "commands" / "pm.toml"
 
 
-def _read_config() -> Dict[str, Any]:
+def _read_readonly_config(path: Path) -> Tuple[Dict[str, Any], Tuple[int, int] | None]:
+    """使用标准库 tomllib 只读加载别名配置并记录同次打开的文件签名。"""
     try:
-        with _config_path().open("r", encoding="utf-8") as config_file:
+        with path.open("rb") as config_file:
+            stat_result = os.fstat(config_file.fileno())
+            return tomllib.load(config_file), (stat_result.st_mtime_ns, stat_result.st_size)
+    except FileNotFoundError:
+        return {}, None
+
+
+def _read_editable_config(path: Path) -> Dict[str, Any]:
+    """使用 tomlkit 加载可编辑配置以保留注释与格式。"""
+    try:
+        with path.open("r", encoding="utf-8") as config_file:
             return tomlkit.load(config_file)
     except FileNotFoundError:
         return {}
@@ -88,11 +103,44 @@ def build_alias_mapping_from_config(config: Dict[str, Any]) -> Dict[str, str]:
     return mapping
 
 
-def load_aliases() -> Dict[str, str]:
+def _build_aliases_state(config: Dict[str, Any]) -> Tuple[Dict[str, str], Tuple[Tuple[str, str], ...]]:
+    """补全默认管理前缀并生成按长度降序预排序的别名映射。"""
+    if isinstance(config, dict):
+        aliases_section = config.get("aliases")
+        if aliases_section is None:
+            config = {**config, "aliases": {"management_prefixes": ["/插件管理"]}}
+        elif isinstance(aliases_section, dict) and "management_prefixes" not in aliases_section:
+            config = {
+                **config,
+                "aliases": {**aliases_section, "management_prefixes": ["/插件管理"]},
+            }
+    mapping = build_alias_mapping_from_config(config)
+    ordered = tuple(sorted(mapping.items(), key=lambda item: len(item[0]), reverse=True))
+    return mapping, ordered
+
+
+def _get_cached_aliases() -> Tuple[Dict[str, str], Tuple[Tuple[str, str], ...]]:
+    """按 `(path, st_mtime_ns, st_size)` 缓存只读别名映射，避免热路径重复读盘与解析。"""
+    global _ALIAS_CACHE
+    path = _config_path()
+    try:
+        stat_result = path.stat()
+        signature: Tuple[int, int] | None = (stat_result.st_mtime_ns, stat_result.st_size)
+    except FileNotFoundError:
+        signature = None
+
     with _ALIAS_LOCK:
-        config = _read_config()
-    config.setdefault("aliases", {}).setdefault("management_prefixes", ["/插件管理"])
-    return build_alias_mapping_from_config(config)
+        if _ALIAS_CACHE is not None and _ALIAS_CACHE[0] == path and _ALIAS_CACHE[1] == signature:
+            return _ALIAS_CACHE[2], _ALIAS_CACHE[3]
+        config, actual_signature = _read_readonly_config(path)
+        mapping, ordered = _build_aliases_state(config)
+        _ALIAS_CACHE = (path, actual_signature, mapping, ordered)
+        return mapping, ordered
+
+
+def load_aliases() -> Dict[str, str]:
+    mapping, _ = _get_cached_aliases()
+    return dict(mapping)
 
 
 def resolve_alias(raw_command: str) -> str:
@@ -100,8 +148,8 @@ def resolve_alias(raw_command: str) -> str:
     if not normalized_command or is_pm_command(normalized_command):
         return normalized_command
 
-    alias_mapping = load_aliases()
-    for alias, target in sorted(alias_mapping.items(), key=lambda item: len(item[0]), reverse=True):
+    _, ordered_aliases = _get_cached_aliases()
+    for alias, target in ordered_aliases:
         if not command_startswith_alias(normalized_command, alias):
             continue
         suffix = normalized_command[len(alias) :].strip()
@@ -110,8 +158,10 @@ def resolve_alias(raw_command: str) -> str:
 
 
 def update_shortcut(alias: str, target: str | None) -> bool:
+    global _ALIAS_CACHE
     with _ALIAS_LOCK:
-        config = _read_config()
+        path = _config_path()
+        config = _read_editable_config(path)
         shortcuts = config.setdefault("aliases", {}).setdefault("shortcuts", {})
         if target is None:
             if alias not in shortcuts:
@@ -119,7 +169,7 @@ def update_shortcut(alias: str, target: str | None) -> bool:
             del shortcuts[alias]
         else:
             shortcuts[alias] = target
-        path = _config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         save_toml_with_format(config, str(path))
+        _ALIAS_CACHE = None
         return True

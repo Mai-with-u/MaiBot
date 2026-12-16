@@ -21,31 +21,6 @@ class ComponentType(Enum):
         return self.value
 
 
-# 事件类型枚举
-class EventType(Enum):
-    """事件类型枚举。"""
-
-    ON_START = "on_start"  # 启动事件，用于调用按时任务
-    ON_STOP = "on_stop"  # 停止事件，用于调用按时任务
-    ON_MESSAGE_PRE_PROCESS = "on_message_pre_process"
-    ON_MESSAGE = "on_message"
-    ON_PLAN = "on_plan"
-    POST_LLM = "post_llm"
-    AFTER_LLM = "after_llm"
-    POST_SEND_PRE_PROCESS = "post_send_pre_process"
-    POST_SEND = "post_send"
-    AFTER_SEND = "after_send"
-    UNKNOWN = "unknown"  # 未知事件类型
-
-    def __str__(self) -> str:
-        """返回枚举值字符串。
-
-        Returns:
-            str: 当前事件类型对应的字符串值。
-        """
-        return self.value
-
-
 @dataclass(slots=True)
 class ComponentInfo:
     """Host 内部使用的组件信息快照。"""

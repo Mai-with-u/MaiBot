@@ -60,6 +60,17 @@ async def run_periodic(
         await asyncio.sleep(interval)
 
 
+async def run_isolated_task(name: str, awaitable: Awaitable[Any]) -> None:
+    """执行后台维护协程，隔离单协程非取消异常并记录完整日志。"""
+
+    try:
+        await awaitable
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception(f"后台任务 '{name}' 执行异常")
+
+
 class MainSystem:
     def __init__(self) -> None:
         global _active_main_system
@@ -249,6 +260,10 @@ class MainSystem:
             telemetry_heartbeat_task = TelemetryHeartBeatTask()
             telemetry_stats_task = TelemetryStatsUploadTask()
 
+            async def _run_image_path_maintenance_if_needed() -> None:
+                if await asyncio.to_thread(should_schedule_image_path_maintenance_background):
+                    await run_image_path_maintenance_background()
+
             tasks = [
                 run_periodic(
                     "Chat Session Save Task",
@@ -273,18 +288,16 @@ class MainSystem:
                     telemetry_stats_task.run,
                     wait_first=True,
                 ),
-                emoji_manager.periodic_emoji_maintenance(),
-                periodic_emoji_cache_cleanup(),
-                periodic_image_cache_cleanup(),
-                periodic_file_cleanup(),
-                periodically_replay_deferred_learning(),
+                run_isolated_task("Emoji Maintenance", emoji_manager.periodic_emoji_maintenance()),
+                run_isolated_task("Emoji Cache Cleanup", periodic_emoji_cache_cleanup()),
+                run_isolated_task("Image Cache Cleanup", periodic_image_cache_cleanup()),
+                run_isolated_task("File Cleanup", periodic_file_cleanup()),
+                run_isolated_task("Deferred Jargon Replay", periodically_replay_deferred_learning()),
+                run_isolated_task("Image Path Maintenance", _run_image_path_maintenance_if_needed()),
             ]
             if global_config.debug.enable_console_input:
                 # Worker 不读取 stdin，宿主通过专用 IPC 接口投递本地操作员消息。
                 logger.info("终端输入已启用：请在宿主终端使用 /use 选择此 Bot")
-            image_path_maintenance_needed = await asyncio.to_thread(should_schedule_image_path_maintenance_background)
-            if image_path_maintenance_needed:
-                tasks.append(run_image_path_maintenance_background())
 
             await asyncio.gather(*tasks)
         except asyncio.CancelledError:

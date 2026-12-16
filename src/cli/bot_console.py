@@ -88,11 +88,12 @@ class BotConsole:
         "/pm alias help",
         "/pm alias list",
         "/pm alias remove",
+        "/pm cmd",
+        "/pm cmd help",
+        "/pm cmd pic",
         "/pm component",
         "/pm component disable global",
-        "/pm component disable local",
         "/pm component enable global",
-        "/pm component enable local",
         "/pm component help",
         "/pm component list",
         "/pm component list disabled",
@@ -109,7 +110,6 @@ class BotConsole:
         "/pm plugin list_enabled",
         "/pm plugin load",
         "/pm plugin reload",
-        "/pm plugin unload",
         "exit()",
     ]
 

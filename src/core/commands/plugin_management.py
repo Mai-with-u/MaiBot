@@ -1,5 +1,6 @@
 """MaiBot 内置插件管理命令。"""
 
+from enum import Enum
 from typing import Any, Dict, List
 
 import asyncio
@@ -33,15 +34,16 @@ from .pm_aliases import (
 )
 
 _VALID_COMPONENT_TYPES = ("tool", "command", "event_handler")
+_PM_REGEX = re.compile(PM_PATTERN)
 
 
 async def match_pm_command(text: str) -> str | None:
     if not text.startswith("/") or PM_COMMAND_ID in global_config.plugin.disabled_commands:
         return None
-    if re.fullmatch(PM_PATTERN, text):
+    if _PM_REGEX.fullmatch(text):
         return text
     resolved = await asyncio.to_thread(resolve_alias, text)
-    return resolved if re.fullmatch(PM_PATTERN, resolved) else None
+    return resolved if _PM_REGEX.fullmatch(resolved) else None
 
 
 HELP_ALL = (
@@ -419,7 +421,7 @@ class PluginManagementCommand:
         if not components:
             await text_to_stream("没有注册的组件", stream_id)
             return
-        text = ", ".join(f"{c['name']} ({c['type']})" for c in components)
+        text = ", ".join(f"{c['name']} ({self._component_type_text(c['type'])})" for c in components)
         await text_to_stream(f"已注册的组件: {text}", stream_id)
 
     async def _handle_component_list_4(self, sub: str, stream_id: str) -> None:
@@ -434,16 +436,21 @@ class PluginManagementCommand:
         if sub in ("enabled", "disabled"):
             await self._list_filtered_components(sub, arg, stream_id)
         elif sub == "type":
-            if arg not in _VALID_COMPONENT_TYPES:
+            normalized_type = arg.strip().lower()
+            if normalized_type not in _VALID_COMPONENT_TYPES:
                 await text_to_stream(f"未知组件类型: {arg}", stream_id)
                 return
             plugins = get_plugin_runtime_manager().get_all_plugins_info().get("plugins", {})
-            components = [c for c in self._extract_components(plugins) if c.get("type") == arg]
+            components = [
+                c
+                for c in self._extract_components(plugins)
+                if self._normalize_component_type(c.get("type")) == normalized_type
+            ]
             if not components:
-                await text_to_stream(f"没有注册的 {arg} 组件", stream_id)
+                await text_to_stream(f"没有注册的 {normalized_type} 组件", stream_id)
                 return
-            text = ", ".join(f"{c['name']} ({c['type']})" for c in components)
-            await text_to_stream(f"注册的 {arg} 组件: {text}", stream_id)
+            text = ", ".join(f"{c['name']} ({self._component_type_text(c['type'])})" for c in components)
+            await text_to_stream(f"注册的 {normalized_type} 组件: {text}", stream_id)
         else:
             await text_to_stream("插件管理命令不合法", stream_id)
 
@@ -467,7 +474,7 @@ class PluginManagementCommand:
         if not filtered:
             await text_to_stream(f"没有满足条件的{label}全局组件", stream_id)
             return
-        text = ", ".join(f"{c['name']} ({c['type']})" for c in filtered)
+        text = ", ".join(f"{c['name']} ({self._component_type_text(c['type'])})" for c in filtered)
         await text_to_stream(f"满足条件的{label}全局组件: {text}", stream_id)
 
     async def _handle_component_toggle(
@@ -479,13 +486,14 @@ class PluginManagementCommand:
         if scope not in ("global", "local"):
             await text_to_stream("插件管理命令不合法", stream_id)
             return
-        if comp_type not in _VALID_COMPONENT_TYPES:
+        normalized_type = comp_type.strip().lower()
+        if normalized_type not in _VALID_COMPONENT_TYPES:
             await text_to_stream(f"未知组件类型: {comp_type}", stream_id)
             return
 
         result = get_plugin_runtime_manager().toggle_component_enabled(
             name=comp_name,
-            component_type=comp_type,
+            component_type=normalized_type,
             enabled=action == "enable",
             scope=scope,
         )
@@ -497,6 +505,19 @@ class PluginManagementCommand:
         await text_to_stream(f"{scope_label}{action_label}组件{status}: {comp_name}{detail}", stream_id)
 
     # ------ helpers ------
+
+    @staticmethod
+    def _component_type_text(raw_type: Any) -> str:
+        """提取组件类型的字符串值（兼容 str 与 Enum）。"""
+        # Python 3.11+ 中 str(EnumSubclass) 会带上类名，需先读取 .value。
+        if isinstance(raw_type, Enum):
+            return str(raw_type.value)
+        return str(raw_type or "")
+
+    @classmethod
+    def _normalize_component_type(cls, raw_type: Any) -> str:
+        """将组件类型规范化为小写名称。"""
+        return cls._component_type_text(raw_type).strip().lower()
 
     @staticmethod
     def _extract_components(plugins: Dict[str, Any]) -> List[Dict[str, Any]]:

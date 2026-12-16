@@ -19,34 +19,82 @@ from src.llm_models.payload_content.tool_option import ToolDefinitionInput
 logger = get_logger("core.tooling")
 
 
+def _resolve_json_pointer(root: Dict[str, Any], reference: str) -> Dict[str, Any] | None:
+    """安全解析文档内 JSON Pointer（仅支持 `#` 与 `#/...` 对象/数组路径）。"""
+    if reference == "#":
+        return root
+    if not reference.startswith("#/"):
+        return None
+
+    target: Any = root
+    for raw_part in reference[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, Mapping):
+            if part not in target:
+                return None
+            target = target[part]
+        elif isinstance(target, list):
+            if not (part == "0" or (part.isascii() and part.isdigit() and not part.startswith("0"))):
+                return None
+            index = int(part)
+            if index >= len(target):
+                return None
+            target = target[index]
+        else:
+            return None
+    return target if isinstance(target, dict) else None
+
+
 def filter_tool_arguments(arguments: Dict[str, Any], schema: Dict[str, Any] | None) -> Dict[str, Any]:
     """只保留工具声明的参数；参数值本身（正文、字典等）保持原样。"""
 
     root = schema or {}
+    if not isinstance(root, dict):
+        return {}
 
-    def declares(name: str, node: Dict[str, Any]) -> bool:
-        reference = node.get("$ref")
-        if isinstance(reference, str) and reference.startswith("#/"):
-            target = root
-            for part in reference[2:].split("/"):
-                target = target[part.replace("~1", "/").replace("~0", "~")]
-            if declares(name, target):
+    def declares(name: str, node: Dict[str, Any], active_refs: Set[str], active_nodes: Set[int]) -> bool:
+        node_id = id(node)
+        if node_id in active_nodes:
+            return False
+        active_nodes.add(node_id)
+        try:
+            reference = node.get("$ref")
+            if isinstance(reference, str) and reference not in active_refs:
+                target = _resolve_json_pointer(root, reference)
+                if target is not None:
+                    active_refs.add(reference)
+                    try:
+                        if declares(name, target, active_refs, active_nodes):
+                            return True
+                    finally:
+                        active_refs.discard(reference)
+
+            properties = node.get("properties")
+            if isinstance(properties, Mapping) and name in properties:
                 return True
-        if name in node.get("properties", {}):
-            return True
-        if any(re.search(pattern, name) for pattern in node.get("patternProperties", {})):
-            return True
-        additional = node.get("additionalProperties", False)
-        if additional is True or isinstance(additional, dict):
-            return True
-        return any(
-            declares(name, branch)
-            for keyword in ("allOf", "anyOf", "oneOf")
-            for branch in node.get(keyword, [])
-            if isinstance(branch, dict)
-        )
 
-    return {name: value for name, value in arguments.items() if declares(name, root)}
+            pattern_properties = node.get("patternProperties")
+            if isinstance(pattern_properties, Mapping) and any(
+                re.search(pattern, name) for pattern in pattern_properties
+            ):
+                return True
+
+            additional = node.get("additionalProperties", False)
+            if additional is True or isinstance(additional, dict):
+                return True
+
+            for keyword in ("allOf", "anyOf", "oneOf"):
+                branches = node.get(keyword)
+                if not isinstance(branches, list):
+                    continue
+                for branch in branches:
+                    if isinstance(branch, dict) and declares(name, branch, active_refs, active_nodes):
+                        return True
+            return False
+        finally:
+            active_nodes.discard(node_id)
+
+    return {name: value for name, value in arguments.items() if declares(name, root, set(), set())}
 
 
 def normalize_tool_description(metadata: Dict[str, Any]) -> Dict[str, Any]:
@@ -369,6 +417,17 @@ class ToolRegistry:
 
         self._providers = [item for item in self._providers if item.provider_name != provider_name]
 
+    async def list_tools_with_blocked(
+        self,
+        context: Optional[ToolAvailabilityContext] = None,
+    ) -> Tuple[list[ToolSpec], Set[str]]:
+        """在单次路由构建中同时返回可用工具列表与被禁用路由名称集合。"""
+
+        routes = await self._list_routes(context)
+        blocked_names = self._blocked_route_names(routes, self._get_blocked_tool_keys(context))
+        specs = [spec for name, (_, spec) in routes.items() if name not in blocked_names]
+        return specs, blocked_names
+
     async def list_tools(
         self,
         context: Optional[ToolAvailabilityContext] = None,
@@ -379,9 +438,25 @@ class ToolRegistry:
             list[ToolSpec]: 名称唯一的工具列表。
         """
 
+        specs, _ = await self.list_tools_with_blocked(context)
+        return specs
+
+    async def resolve_tool(
+        self,
+        tool_name: str,
+        context: Optional[ToolAvailabilityContext] = None,
+    ) -> Tuple[Optional[ToolSpec], bool]:
+        """单次解析指定工具声明，同时返回是否被当前上下文禁用。"""
+
         routes = await self._list_routes(context)
-        blocked_names = self._blocked_route_names(routes, self._get_blocked_tool_keys(context))
-        return [spec for name, (_, spec) in routes.items() if name not in blocked_names]
+        route = routes.get(tool_name)
+        if route is None:
+            return None, False
+        provider, spec = route
+        blocked_keys = self._get_blocked_tool_keys(context)
+        if blocked_keys and (provider.provider_name, spec.metadata["registry_original_name"]) in blocked_keys:
+            return None, True
+        return spec, False
 
     def _get_blocked_tool_keys(self, context: Optional[ToolAvailabilityContext]) -> Set[Tuple[str, str]]:
         return self._blocked_tools(context) if self._blocked_tools is not None else set()
@@ -461,10 +536,8 @@ class ToolRegistry:
             Optional[ToolSpec]: 匹配到的工具声明。
         """
 
-        for spec in await self.list_tools(context):
-            if spec.name == tool_name:
-                return spec
-        return None
+        spec, _ = await self.resolve_tool(tool_name, context)
+        return spec
 
     async def has_tool(
         self,
@@ -537,17 +610,17 @@ class ToolRegistry:
                     success=False,
                     error_message=f"工具已被插件在当前会话禁用：{invocation.tool_name}",
                 )
-            invocation.arguments = filter_tool_arguments(invocation.arguments, spec.parameters_schema)
-            metadata = dict(invocation.metadata)
-            if provider.provider_type == "mcp":
-                # 服务器选择来自注册表，不接受调用方伪造的路由元数据。
-                metadata["mcp_server_name"] = spec.metadata["server_name"]
-            native_invocation = replace(
-                invocation,
-                tool_name=original_name,
-                metadata=metadata,
-            )
             try:
+                invocation.arguments = filter_tool_arguments(invocation.arguments, spec.parameters_schema)
+                metadata = dict(invocation.metadata)
+                if provider.provider_type == "mcp":
+                    # 服务器选择来自注册表，不接受调用方伪造的路由元数据。
+                    metadata["mcp_server_name"] = spec.metadata["server_name"]
+                native_invocation = replace(
+                    invocation,
+                    tool_name=original_name,
+                    metadata=metadata,
+                )
                 result = await provider.invoke(native_invocation, context)
                 return replace(result, tool_name=invocation.tool_name)
             except Exception as exc:
