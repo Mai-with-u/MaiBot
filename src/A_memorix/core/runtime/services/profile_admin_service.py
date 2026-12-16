@@ -8,6 +8,7 @@ import time
 import unicodedata
 
 from ...utils import profile_policy
+from ...utils.async_work import cancellation_safe_to_thread
 from ...utils.feedback_policy import (
     feedback_cfg_profile_force_refresh_on_read,
     feedback_cfg_profile_refresh_enabled,
@@ -108,11 +109,17 @@ class MemoryProfileAdminService(KernelServiceBase):
 
         pid = str(person_id or "").strip()
         if not pid and person_keyword:
-            pid = self.person_profile_service.resolve_person_id(
-                str(person_keyword or "").strip(), metadata_store=self.metadata_store
+            pid = await cancellation_safe_to_thread(
+                self.person_profile_service.resolve_person_id,
+                str(person_keyword or "").strip(),
+                metadata_store=self.metadata_store,
             )
 
-        dirty_request = self.metadata_store.get_person_profile_refresh_request(pid) if pid else None
+        dirty_request = (
+            await cancellation_safe_to_thread(self.metadata_store.get_person_profile_refresh_request, pid)
+            if pid
+            else None
+        )
         should_force_refresh = bool(force_refresh)
         if (
             pid
@@ -211,7 +218,9 @@ class MemoryProfileAdminService(KernelServiceBase):
             limit=max(4, int(limit or 10)),
             source_note="sdk_memory_kernel.get_person_profile",
         )
-        return await asyncio.to_thread(self._build_person_profile_response, profile, requested_person_id=person_id, limit=limit)
+        return await cancellation_safe_to_thread(
+            self._build_person_profile_response, profile, requested_person_id=person_id, limit=limit
+        )
 
     async def refresh_person_profile(
         self, person_id: str, limit: int = 10, *, mark_active: bool = True
@@ -237,7 +246,7 @@ class MemoryProfileAdminService(KernelServiceBase):
         if act == "list_writeback_candidates":
             rows = await asyncio.to_thread(
                 self.metadata_store.query,
-                "SELECT rowid AS cursor,id,json_extract(payload,'$.text') AS fact,json_extract(payload,'$.chat_id') AS chat_id,"
+                "SELECT rowid AS cursor,id,attempts,attempts>=3 AS review_required,json_extract(payload,'$.text') AS fact,json_extract(payload,'$.chat_id') AS chat_id,"
                 "json_extract(payload,'$.metadata.evidence_message_ids') AS message_ids FROM person_writeback_candidates "
                 "WHERE person_id=? AND rowid>? ORDER BY rowid LIMIT ?",
                 (kwargs["person_id"],int(kwargs.get("cursor",0)),min(100,max(1,int(kwargs.get("limit",20))))),
@@ -293,8 +302,9 @@ class MemoryProfileAdminService(KernelServiceBase):
             person_id = str(profile.get("person_id", "") or "").strip()
             if bool(profile.get("success")) and person_id:
                 profile.update(
-                    await asyncio.to_thread(
-                        self._uncertain_profile_candidates, person_id,
+                    await cancellation_safe_to_thread(
+                        self._uncertain_profile_candidates,
+                        person_id,
                         str(kwargs.get("context_text", "") or ""),
                     )
                 )
@@ -322,12 +332,6 @@ class MemoryProfileAdminService(KernelServiceBase):
                 limit=max(1, int(kwargs.get("limit", kwargs.get("top_k", 12)) or 12)),
             )
 
-        if act == "status":
-            summary = self.metadata_store.get_person_profile_refresh_summary(
-                failed_limit=max(1, int(kwargs.get("limit", 20) or 20))
-            )
-            return {"success": True, **summary}
-
         if act == "process_pending":
             result = await self._process_feedback_profile_refresh_batch(
                 limit=max(
@@ -339,29 +343,50 @@ class MemoryProfileAdminService(KernelServiceBase):
             )
             return {"success": True, **result}
 
+        return await cancellation_safe_to_thread(self._memory_profile_admin_sync, act, kwargs)
+
+    def _memory_profile_admin_sync(self, act: str, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        """在同一工作线程内执行画像管理的数据库操作和事务。"""
+        assert self.metadata_store is not None
+        assert self.person_profile_service is not None
+        if act == "status":
+            summary = self.metadata_store.get_person_profile_refresh_summary(
+                failed_limit=max(1, int(kwargs.get("limit", 20) or 20))
+            )
+            return {"success": True, **summary}
+
         if act == "list":
             limit = max(1, int(kwargs.get("limit", 50) or 50))
             rows = self.metadata_store.query(
                 """
-                SELECT s.person_id, s.profile_version, s.profile_text, s.updated_at, s.expires_at, s.source_note
+                SELECT s.person_id, s.profile_version, s.updated_at, s.expires_at, s.source_note,
+                       o.person_id AS override_person_id, o.override_text, o.updated_at AS override_updated_at,
+                       o.updated_by, o.source AS override_source
                 FROM person_profile_snapshots s
-                JOIN (
-                    SELECT person_id, MAX(profile_version) AS max_version
-                    FROM person_profile_snapshots
-                    GROUP BY person_id
-                ) latest
-                  ON latest.person_id = s.person_id
-                 AND latest.max_version = s.profile_version
+                LEFT JOIN person_profile_overrides o ON o.person_id = s.person_id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM person_profile_snapshots newer
+                    WHERE newer.person_id = s.person_id AND newer.profile_version > s.profile_version
+                )
                 ORDER BY s.updated_at DESC
                 LIMIT ?
                 """,
                 (limit,),
             )
+            previews = self.person_profile_service._verified_profile_evidence_by_person(
+                [row["person_id"] for row in rows if row["override_person_id"] is None], 2,
+            )
             items = []
             for row in rows:
                 person_id = str(row.get("person_id", "") or "").strip()
-                override = await asyncio.to_thread(self.metadata_store.get_person_profile_override, person_id)
-                preview = await asyncio.to_thread(self.person_profile_service._verified_profile_evidence, person_id, 2)
+                override = None
+                if row["override_person_id"] is not None:
+                    override = {
+                        "person_id": person_id, "override_text": str(row["override_text"] or ""),
+                        "updated_at": row["override_updated_at"], "updated_by": str(row["updated_by"] or ""),
+                        "source": str(row["override_source"] or ""),
+                    }
+                preview = previews.get(person_id, [])
                 items.append(
                     {
                         "person_id": person_id,
@@ -613,8 +638,11 @@ class MemoryProfileAdminService(KernelServiceBase):
         requested_person_id = (
             str(profile.get("person_id", "") or person_id or "").strip() if isinstance(profile, dict) else person_id
         )
-        return self._profile_evidence_response(
-            profile if isinstance(profile, dict) else {}, requested_person_id=requested_person_id, limit=limit
+        return await cancellation_safe_to_thread(
+            self._profile_evidence_response,
+            profile if isinstance(profile, dict) else {},
+            requested_person_id=requested_person_id,
+            limit=limit,
         )
 
     async def _profile_correct_evidence_admin(
@@ -684,7 +712,8 @@ class MemoryProfileAdminService(KernelServiceBase):
                 force_refresh=True,
                 source_note="sdk_memory_kernel.memory_profile_admin.correct_evidence",
             )
-            refreshed_evidence = self._profile_evidence_response(
+            refreshed_evidence = await cancellation_safe_to_thread(
+                self._profile_evidence_response,
                 refreshed_profile if isinstance(refreshed_profile, dict) else {},
                 requested_person_id=str(evidence_payload.get("person_id", "") or person_id),
                 limit=limit,

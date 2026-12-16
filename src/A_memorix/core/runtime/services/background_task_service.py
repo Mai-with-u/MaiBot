@@ -446,7 +446,7 @@ class MemoryBackgroundTaskService(KernelServiceBase):
                 with summarize_retrieval_logs() as retrieval:
                     for person_id in candidates:
                         try:
-                            if self._has_pending_person_profile_refresh(person_id):
+                            if await cancellation_safe_to_thread(self._has_pending_person_profile_refresh, person_id):
                                 queued += 1
                                 continue
                             profile = await self.refresh_person_profile(

@@ -5,15 +5,14 @@
 person_id -> 用户名/别名 -> 图谱关系 + 向量证据 -> 证据总结画像 -> 快照版本化存储
 """
 
-import asyncio
-import hashlib
-import json
-import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from json_repair import repair_json
 from sqlmodel import select
 
+import hashlib
+import json
+import time
 
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Individual, PersonInfo
@@ -32,7 +31,8 @@ from ..retrieval import (
     SparseBM25Config,
     VectorPoolsConfig,
 )
-from ..storage import MetadataStore, GraphStore, VectorStore
+from ..storage import GraphStore, MetadataStore, VectorStore
+from .async_work import cancellation_safe_to_thread
 from .metadata import coerce_metadata_dict
 from .fact_deduplication import visible_fact_metadata
 from .model_routing import (
@@ -46,6 +46,7 @@ logger = get_logger("A_Memorix.PersonProfileService")
 
 PROFILE_CLASSIFICATION_REQUEST_TYPE = "A_Memorix.PersonProfileEvidenceClassify"
 PROFILE_GENERATION_VERSION = 4
+PROFILE_RETRIEVAL_ALIAS_LIMIT = 8
 
 
 class PersonProfileService:
@@ -319,6 +320,22 @@ class PersonProfileService:
                     names.append(value)
         return names
 
+    @staticmethod
+    def _select_retrieval_aliases(aliases: List[str]) -> List[str]:
+        """保留称呼优先级，以固定预算召回证据，不裁剪保存的历史别名。"""
+        selected: List[str] = []
+        seen = set()
+        for name in aliases:
+            alias = name.strip()
+            key = alias.casefold()
+            if not alias or key in seen:
+                continue
+            seen.add(key)
+            selected.append(alias)
+            if len(selected) == PROFILE_RETRIEVAL_ALIAS_LIMIT:
+                break
+        return selected
+
     def _collect_alias_suggestions_from_memory(self, person_id: str, trusted_aliases: List[str]) -> List[str]:
         """收集与人物同段出现的实体，仅作为待人工确认的别名候选。"""
         if not person_id:
@@ -331,15 +348,7 @@ class PersonProfileService:
         seen = set(excluded)
 
         paragraphs_by_hash: Dict[str, Dict[str, Any]] = {}
-        query_aliases: List[str] = []
-        query_alias_keys = set()
-        for item in trusted_aliases:
-            alias = str(item or "").strip()
-            alias_key = alias.lower()
-            if not alias or alias_key in query_alias_keys:
-                continue
-            query_alias_keys.add(alias_key)
-            query_aliases.append(alias)
+        query_aliases = self._select_retrieval_aliases(trusted_aliases)
         for alias in query_aliases:
             try:
                 paragraphs = self.metadata_store.get_paragraphs_by_entity(alias)
@@ -378,8 +387,8 @@ class PersonProfileService:
             return aliases, primary_name
         identity = self.metadata_store.get_person_identity(person_id)
         if identity:
-            aliases = list(identity["aliases"])
             primary_name = str(identity["canonical_name"])
+            aliases = list(dict.fromkeys([primary_name, *identity["aliases"]]))
         try:
             with get_db_session(auto_commit=False) as session:
                 record = session.exec(select(PersonInfo).where(PersonInfo.person_id == person_id).limit(1)).first()
@@ -397,7 +406,7 @@ class PersonProfileService:
                 or person_id
             )
 
-            candidates = [*aliases, person_name, nickname] + group_nicks
+            candidates = [primary_name, person_name, nickname, *group_nicks, *aliases]
             aliases = []
             seen = set()
             for item in candidates:
@@ -445,41 +454,63 @@ class PersonProfileService:
 
     def get_person_aliases(self, person_id: str) -> Tuple[List[str], str]:
         """获取画像实际使用的别名集合和主展示名。"""
-        with get_db_session(auto_commit=False) as session:
-            name = session.exec(select(Individual.display_name).join(PersonInfo)
-                                .where(PersonInfo.person_id == person_id)).first()
-        if not name:
-            rows = self.metadata_store.query("SELECT canonical_name FROM person_identities WHERE person_id=?",
-                                             (person_id,))
-            name = rows[0]["canonical_name"] if rows else person_id
+        person_id = person_id.strip()
+        if not person_id:
+            return [], ""
+        aliases, name = self._get_derived_person_aliases(person_id)
         override = self.metadata_store.get_person_profile_alias_override(person_id)
-        return list(override["aliases"]) if override else [name], name
+        return list(override["aliases"]) if override else aliases, name
 
     def _verified_profile_evidence(self, pid: str, limit: int) -> List[Dict[str, Any]]:
-        # 最近使用的人物优先排队。首次访问只取有限候选，不遍历历史别名。
-        direct = self.metadata_store.query(
-            "SELECT hash FROM paragraphs WHERE source=? AND COALESCE(is_deleted,0)=0 ORDER BY rowid DESC LIMIT ?",
-            ("person_fact:" + pid, limit),
+        return self._verified_profile_evidence_by_person([pid], limit)[pid]
+
+    def _verified_profile_evidence_by_person(
+        self, person_ids: List[str], limit: int,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """每人分别限制候选数，共用一次段落回表，逐人核验归属。"""
+        if not person_ids:
+            return {}
+        candidates = self.metadata_store.query(
+            """
+            SELECT person.value AS pid,
+                (SELECT json_group_array(hash) FROM (
+                    SELECT hash FROM paragraphs
+                    WHERE source='person_fact:' || person.value AND COALESCE(is_deleted,0)=0
+                    ORDER BY rowid DESC LIMIT ?
+                )) AS direct,
+                (SELECT json_group_array(paragraph_hash) FROM (
+                    SELECT DISTINCT paragraph_hash FROM person_fact_verification
+                    WHERE person_id=person.value AND state='verified' LIMIT ?
+                )) AS proven,
+                (SELECT json_group_array(paragraph_hash) FROM (
+                    SELECT DISTINCT paragraph_hash FROM person_fact_verification
+                    WHERE person_id=person.value AND was_verified=1 AND state<>'verified' LIMIT ?
+                )) AS revoked
+            FROM json_each(?) person
+            """,
+            (limit, limit, limit, json.dumps(person_ids)),
         )
-        proven = self.metadata_store.query(
-            "SELECT DISTINCT paragraph_hash AS hash FROM person_fact_verification "
-            "WHERE person_id=? AND state='verified' LIMIT ?", (pid, limit),
+        keys_by_person = {
+            row["pid"]: list(dict.fromkeys(
+                key for category in ("proven", "direct", "revoked") for key in json.loads(row[category])
+            ))
+            for row in candidates
+        }
+        rows = self.metadata_store.get_paragraphs_by_hashes(
+            list(dict.fromkeys(key for keys in keys_by_person.values() for key in keys))
         )
-        revoked = self.metadata_store.query(
-            "SELECT DISTINCT paragraph_hash AS hash FROM person_fact_verification "
-            "WHERE person_id=? AND was_verified=1 AND state<>'verified' LIMIT ?", (pid, limit),
-        )
-        keys = list(dict.fromkeys(item["hash"] for item in [*proven, *direct, *revoked]))
-        rows = self.metadata_store.get_paragraphs_by_hashes(keys)
-        evidence = []
-        for key in keys:
-            if key not in rows:
-                continue
-            row = self.metadata_store.project_fact_paragraph(rows[key], pid)
-            if row:
-                evidence.append({"hash": key, "type": "paragraph", "content": row["content"],
-                                 "metadata": row["metadata"], "source": row["source"], "score": 1.0})
-        return evidence[:limit]
+        result = {}
+        for pid, keys in keys_by_person.items():
+            evidence = []
+            for key in keys:
+                if key not in rows:
+                    continue
+                row = self.metadata_store.project_fact_paragraph(rows[key], pid)
+                if row:
+                    evidence.append({"hash": key, "type": "paragraph", "content": row["content"],
+                                     "metadata": row["metadata"], "source": row["source"], "score": 1.0})
+            result[pid] = evidence[:limit]
+        return result
 
     def _collect_relation_evidence(
         self,
@@ -489,7 +520,7 @@ class PersonProfileService:
         person_id: str = "",
     ) -> List[Dict[str, Any]]:
         relation_by_hash: Dict[str, Dict[str, Any]] = {}
-        for alias in aliases:
+        for alias in self._select_retrieval_aliases(aliases):
             for rel in self.metadata_store.get_relations(subject=alias, include_inactive=False):
                 h = str(rel.get("hash", ""))
                 if h:
@@ -622,9 +653,12 @@ class PersonProfileService:
             text = str(claim.get("value_text", "") or "").strip()
             if text:
                 self._append_profile_bucket(merged, section, text)
+        # 分类结果不能把账本中已有的待确认事实再次写入稳定栏目。
+        assigned = {text for values in merged.values() for text in values}
         for section, values in classified_buckets.items():
             for value in values:
-                self._append_profile_bucket(merged, section, value)
+                if value.strip().strip("- ") not in assigned:
+                    self._append_profile_bucket(merged, section, value)
         return merged
 
     @staticmethod
@@ -766,44 +800,48 @@ class PersonProfileService:
             filtered.append(item)
         return filtered
 
+    def _collect_content_evidence(self, aliases: List[str], top_k: int, person_id: str) -> List[Dict[str, Any]]:
+        # 回退：无检索器时只做简单内容匹配
+        fallback: List[Dict[str, Any]] = []
+        seen_hash = set()
+        for alias in aliases:
+            for para in self.metadata_store.search_paragraphs_by_content(alias)[: max(2, top_k // 2)]:
+                h = str(para.get("hash", ""))
+                if not h or h in seen_hash:
+                    continue
+                seen_hash.add(h)
+                payload = {
+                    "hash": h,
+                    "type": "paragraph",
+                    "score": 0.0,
+                    "content": str(para.get("content", ""))[:180],
+                    "source": str(para.get("source", "") or ""),
+                    "metadata": coerce_metadata_dict(para.get("metadata")),
+                }
+                if self._is_evidence_bound_to_person(payload, person_id=person_id):
+                    fallback.append(payload)
+        return self._filter_stale_paragraph_evidence(fallback[:top_k])
+
     async def _collect_vector_evidence(
         self,
         aliases: List[str],
         top_k: int = 12,
         person_id: str = "",
     ) -> List[Dict[str, Any]]:
-        alias_queries = [a for a in aliases if a]
+        alias_queries = self._select_retrieval_aliases(aliases)
         if not alias_queries and not person_id:
             return []
 
         if self.retriever is None:
-            # 回退：无检索器时只做简单内容匹配
-            fallback: List[Dict[str, Any]] = []
-            seen_hash = set()
-            for alias in alias_queries:
-                for para in self.metadata_store.search_paragraphs_by_content(alias)[: max(2, top_k // 2)]:
-                    h = str(para.get("hash", ""))
-                    if not h or h in seen_hash:
-                        continue
-                    seen_hash.add(h)
-                    fallback.append(
-                        {
-                            "hash": h,
-                            "type": "paragraph",
-                            "score": 0.0,
-                            "content": str(para.get("content", ""))[:180],
-                            "source": str(para.get("source", "") or ""),
-                            "metadata": coerce_metadata_dict(para.get("metadata")),
-                        }
-                    )
-                    if not self._is_evidence_bound_to_person(fallback[-1], person_id=person_id):
-                        fallback.pop()
-            return self._filter_stale_paragraph_evidence(fallback[:top_k])
+            return await cancellation_safe_to_thread(self._collect_content_evidence, alias_queries, top_k, person_id)
 
         per_alias_top_k = max(2, int(top_k / max(1, len(alias_queries))))
         seen_hash = set()
         evidence: List[Dict[str, Any]] = []
-        for item in self._collect_person_fact_evidence(person_id, limit=max(2, min(4, top_k))):
+        person_facts = await cancellation_safe_to_thread(
+            self._collect_person_fact_evidence, person_id, limit=max(2, min(4, top_k))
+        )
+        for item in person_facts:
             h = str(item.get("hash", "") or "")
             if not h or h in seen_hash:
                 continue
@@ -820,7 +858,8 @@ class PersonProfileService:
                 h = str(item.hash_value or "")
                 if not h or h in seen_hash:
                     continue
-                metadata, source = self._enrich_paragraph_evidence_metadata(
+                metadata, source = await cancellation_safe_to_thread(
+                    self._enrich_paragraph_evidence_metadata,
                     h,
                     coerce_metadata_dict(item.metadata),
                 )
@@ -837,7 +876,7 @@ class PersonProfileService:
                 seen_hash.add(h)
                 evidence.append(payload)
         evidence.sort(key=lambda x: x.get("score", 0.0), reverse=True)
-        return self._filter_stale_paragraph_evidence(evidence[:top_k])
+        return await cancellation_safe_to_thread(self._filter_stale_paragraph_evidence, evidence[:top_k])
 
     def _build_profile_text(
         self,
@@ -927,7 +966,7 @@ class PersonProfileService:
         prompt = self._build_profile_classification_prompt(
             person_id=person_id,
             primary_name=primary_name,
-            aliases=aliases,
+            aliases=self._select_retrieval_aliases(aliases),
             candidates=candidates,
         )
         try:
@@ -1170,7 +1209,9 @@ class PersonProfileService:
         """查询或刷新人物画像。"""
         pid = str(person_id or "").strip()
         if not pid and person_keyword:
-            pid = await asyncio.to_thread(self.resolve_person_id, person_keyword, metadata_store=self.metadata_store)
+            pid = await cancellation_safe_to_thread(
+                self.resolve_person_id, person_keyword, metadata_store=self.metadata_store
+            )
 
         if not pid:
             return {
@@ -1178,17 +1219,17 @@ class PersonProfileService:
                 "error": "person_id 无效，且未能通过别名解析",
             }
 
-        aliases, primary_name = await asyncio.to_thread(self.get_person_aliases, pid)
-        vector_evidence = await asyncio.to_thread(self._verified_profile_evidence, pid, max(4, top_k))
+        aliases, primary_name = await cancellation_safe_to_thread(self.get_person_aliases, pid)
+        vector_evidence = await cancellation_safe_to_thread(self._verified_profile_evidence, pid, max(4, top_k))
         if not vector_evidence:
-            return await asyncio.to_thread(self._apply_manual_override, pid, {
+            return await cancellation_safe_to_thread(self._apply_manual_override, pid, {
                 "success": True, "person_id": pid, "person_name": primary_name, "aliases": aliases,
                 "profile_text": "", "evidence_ids": [], "from_cache": False,
             })
-        latest = await asyncio.to_thread(self.metadata_store.get_latest_person_profile_snapshot, pid)
+        latest = await cancellation_safe_to_thread(self.metadata_store.get_latest_person_profile_snapshot, pid)
         relation_edges: List[Dict[str, Any]] = []
         verified_texts = {text for item in vector_evidence for text in item["content"].splitlines()}
-        claims = await asyncio.to_thread(self._collect_person_fact_claims, pid, limit=max(32, top_k * 8))
+        claims = await cancellation_safe_to_thread(self._collect_person_fact_claims, pid, limit=max(32, top_k * 8))
         fact_claims = [claim for claim in claims if claim["value_text"] in verified_texts]
         evidence_fingerprint = self._profile_evidence_fingerprint(
             person_id=pid,
@@ -1204,8 +1245,9 @@ class PersonProfileService:
             if snapshot_id is None:
                 raise RuntimeError("人物画像快照缺少 snapshot_id，无法执行证据版本短路")
             refresh_note = source_note if source_note else str(latest.get("source_note", ""))
-            refreshed = await asyncio.to_thread(
-                self.metadata_store.refresh_person_profile_snapshot_cache, int(snapshot_id),
+            refreshed = await cancellation_safe_to_thread(
+                self.metadata_store.refresh_person_profile_snapshot_cache,
+                int(snapshot_id),
                 expires_at=expires_at,
                 source_note=refresh_note,
             )
@@ -1219,7 +1261,7 @@ class PersonProfileService:
             }
             if aliases and not payload.get("aliases"):
                 payload["aliases"] = aliases
-            return await asyncio.to_thread(self._apply_manual_override, pid, payload)
+            return await cancellation_safe_to_thread(self._apply_manual_override, pid, payload)
 
         classified_buckets = await self._classify_profile_evidence(
             person_id=pid,
@@ -1252,14 +1294,14 @@ class PersonProfileService:
             classified_buckets=classified_buckets,
         )
 
-        current = await asyncio.to_thread(self._verified_profile_evidence, pid, max(4, top_k))
+        current = await cancellation_safe_to_thread(self._verified_profile_evidence, pid, max(4, top_k))
         if current != vector_evidence:
-            return await asyncio.to_thread(self._apply_manual_override, pid, {
+            return await cancellation_safe_to_thread(self._apply_manual_override, pid, {
                 "success": True, "person_id": pid, "person_name": primary_name, "profile_text": "",
                 "evidence_ids": [], "from_cache": False,
             })
 
-        snapshot = await asyncio.to_thread(
+        snapshot = await cancellation_safe_to_thread(
             self.metadata_store.upsert_person_profile_snapshot,
             person_id=pid,
             profile_text=profile_text,
@@ -1279,7 +1321,7 @@ class PersonProfileService:
             "from_cache": False,
             **snapshot,
         }
-        return await asyncio.to_thread(self._apply_manual_override, pid, payload)
+        return await cancellation_safe_to_thread(self._apply_manual_override, pid, payload)
 
     @staticmethod
     def format_persona_profile_block(profile: Dict[str, Any]) -> str:
