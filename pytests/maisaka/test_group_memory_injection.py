@@ -14,7 +14,12 @@ async def test_recent_memory_refresh_dispatch_and_cache(monkeypatch, is_group):
     session = SimpleNamespace(session_id="stream", group_id="group", user_id="user", is_group_session=is_group)
     texts = [f"第{i}条消息" for i in range(20)]
     messages = [
-        SimpleNamespace(processed_plain_text=text, message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="")))
+        SimpleNamespace(
+            platform="qq",
+            processed_plain_text=text,
+            message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="")),
+            raw_message=SimpleNamespace(components=[]),
+        )
         for text in texts
     ]
     config = recall.global_config.a_memorix.integration
